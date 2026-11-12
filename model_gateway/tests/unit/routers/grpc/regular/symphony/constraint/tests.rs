@@ -28,6 +28,49 @@ fn an_unspelled_tag_counts_as_a_tag_the_table_does_not_have() {
     }
 }
 
+#[test]
+fn a_prefilled_answer_position_survives_worker_selection_and_restamping() {
+    let prompt = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
+    let format = Arc::new(symphony::formats::kimi_k3());
+    let read = Reading::Table(format, false);
+    let request = request(json!({
+        "model": "moonshotai/Kimi-K3",
+        "response_format": {"type": "json_object"},
+    }));
+    let Prepared::Answer(answer) = constraint_for(
+        &read,
+        Asks::Chat(&request),
+        &[],
+        None,
+        prompt,
+        false,
+        false,
+        symphony::GrammarStart::Unknown,
+        TagVocabulary::Current,
+    )
+    .expect("the request has an answer tag") else {
+        panic!("an answer is prepared for the selected worker");
+    };
+    assert_eq!(answer.position, OutputPosition::InAnswer);
+    for start in [
+        GrammarStart::Unknown,
+        GrammarStart::AfterReasoning,
+        GrammarStart::FirstToken,
+    ] {
+        let tag = answer
+            .tag_for(start, TagVocabulary::Current)
+            .expect("the worker can constrain the answer")
+            .expect("a framed answer keeps its table tag");
+        let tag: Value = serde_json::from_str(&tag).expect("the wire tag");
+        assert_eq!(tag["format"]["begin"], "", "{start:?}");
+        assert_eq!(tag["format"]["content"]["type"], "json_schema");
+        assert_eq!(
+            tag["format"]["end"],
+            "<|close|>response<|sep|><|close|>message<|sep|>",
+        );
+    }
+}
+
 /// A Messages request's untabled schema is its format's, except under a choice that forces a
 /// call to a declared tool: the turn has no text answer to format, whether or not the call has a
 /// constraint; with no callable tool, or a choice naming a tool outside the callable ones (a

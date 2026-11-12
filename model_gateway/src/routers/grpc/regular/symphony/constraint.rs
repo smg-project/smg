@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use smg_worker::identity::basic::{Worker, WorkerType};
 use symphony::{
     grammar::{GrammarStart, Options},
-    Format, Grammar, GrammarBackend, OutputAnswer, OutputChoice, Spelling, Turn, Unspelled,
+    Format, Grammar, GrammarBackend, OutputAnswer, OutputChoice, OutputPosition, Spelling, Turn, Unspelled,
     Whitespace,
 };
 
@@ -295,11 +295,12 @@ fn answer_tag(
     model: &str,
     schema: &Arc<Value>,
     reasoning_open: bool,
+    position: OutputPosition,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     continues: bool,
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
-    let grammar = format.answer_grammar_for(schema, reasoning_open, start);
+    let grammar = format.answer_grammar_at(schema, reasoning_open, start, position);
     // The schema alone is the engine's own constraint only with its whitespace free: a bound is
     // written on the schema's node of a tag, and the engine's schema constraint carries none.
     let engines_own = matches!(
@@ -770,6 +771,7 @@ pub(crate) fn constraint(
         asks,
         tools,
         forced_calls(tools).as_deref(),
+        "",
         reasoning_open,
         thought_closed,
         start,
@@ -798,7 +800,8 @@ pub(crate) fn constraint(
 /// calls, handed down by the preparation that found or kept that very list ([`ForcedCalls`]): a
 /// forced call reads its tag there where a request of the same parts built it before, and adds
 /// the one it builds. The tests ask through `constraint`, which reads the decision first and
-/// finds the set by its tools.
+/// finds the set by its tools. `prompt` retains the rendered output position for answer tags
+/// when worker selection or retry derives a new grammar.
 #[expect(
     clippy::too_many_arguments,
     reason = "the ask, the tools and their kept set, where prompt and engines leave the model"
@@ -808,6 +811,7 @@ pub(crate) fn constraint_for(
     asks: Asks<'_>,
     tools: &[Tool],
     kept: Option<&ForcedCalls>,
+    prompt: &str,
     reasoning_open: bool,
     thought_closed: bool,
     start: GrammarStart,
@@ -879,6 +883,7 @@ pub(crate) fn constraint_for(
                     Some(thought) if !thought.after.is_empty()
                 );
             Prepared::Answer(Arc::new(AnswerTag {
+                position: format.output_position(prompt, continues),
                 format,
                 compiled,
                 model: asks.model().to_string(),
@@ -1163,6 +1168,8 @@ pub(crate) struct AnswerTag {
     schema: Arc<Value>,
     /// The prompt leaves the model inside its thought.
     reasoning_open: bool,
+    /// The rendered prompt's position, retained when a retry selects another worker.
+    position: OutputPosition,
     /// The prompt closed the thought in the model's place and its template writes nothing after
     /// the close: the thought is over where the prompt ends.
     past_the_thought: bool,
@@ -1194,6 +1201,7 @@ impl AnswerTag {
             &self.model,
             &self.schema,
             reasoning_open,
+            self.position,
             start,
             vocabulary,
             self.continues,
@@ -1224,6 +1232,7 @@ impl fmt::Debug for AnswerTag {
             .field("compiled", &self.compiled)
             .field("model", &self.model)
             .field("reasoning_open", &self.reasoning_open)
+            .field("position", &self.position)
             .field("past_the_thought", &self.past_the_thought)
             .field("continues", &self.continues)
             .finish_non_exhaustive()
