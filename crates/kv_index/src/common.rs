@@ -55,6 +55,11 @@ pub(super) fn ensure_tenant_row<V: Default>(
         rows.entry(Arc::clone(tenant)).or_default();
     }
 }
+/// How often an eviction asks its `keep_going`: every this many nodes walked
+/// or entries taken off its heap, so a stop lands within a fraction of a pass
+/// (a pass over a memory-sized tree walks for seconds). The value may change
+/// between releases.
+pub const CANCEL_CHECK_EVERY: usize = 4096;
 
 /// Trait for prefix match results.
 ///
