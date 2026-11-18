@@ -118,6 +118,96 @@ pub(super) fn pay_owed_sweep<N>(hashed: &DashMap<u64, Weak<N>, FxBuildHasher>, o
     }
 }
 
+/// Passes in a row a bounded eviction runs that evict nothing (every entry
+/// they kept went stale under a concurrent insert) before it gives up until
+/// the next eviction.
+pub(crate) const MAX_IDLE_PASSES: usize = 2;
+
+/// What a bounded eviction did (`evict_tenant_by_size_bounded` on either
+/// tree): its passes, the (tenant, leaf) entries it evicted, its longest
+/// pass, and whether `keep_going` stopped it before the budget was met.
+///
+/// An eviction ends in one of three ways: the tree is at or under budget;
+/// `keep_going` stopped it (`cancelled`); or it stopped over budget without
+/// `cancelled`, because its passes reached the limit its first walk set,
+/// because passes in a row evicted nothing (each kept entry had gone stale
+/// under concurrent inserts), or because a pass that left no leaf out ran
+/// out of entries while concurrent inserts kept the tree over budget. On the
+/// token tree that last one can also happen single-threaded: an evicted node
+/// another tenant keeps does not take up its parent in that pass (see the
+/// token tree's `evict_tenant_by_size_bounded`). The next eviction carries
+/// on from there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BoundedEviction {
+    pub passes: usize,
+    pub evicted: usize,
+    pub longest_pass: std::time::Duration,
+    pub cancelled: bool,
+}
+
+/// What one pass of a bounded eviction did.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Pass {
+    /// (tenant, leaf) entries it evicted (freeing chars or tokens).
+    pub evicted: usize,
+    /// Kept entries a concurrent change had left no longer a leaf.
+    pub stale: usize,
+    /// (tenant, node) pairs its walk saw: every entry the tree could evict,
+    /// promoted parents included.
+    pub pairs: usize,
+    /// Whether its walk left leaves out, past `max_entries`.
+    pub truncated: bool,
+    /// Whether `keep_going` stopped it.
+    pub cancelled: bool,
+}
+
+/// The pass loop of `evict_tenant_by_size_bounded`, the same on both trees.
+/// `keep_going` is asked before every pass; another pass runs only after one
+/// that left leaves out, left the tree over budget and made progress
+/// (evicted, or found entries a concurrent insert had moved), and at most
+/// [`MAX_IDLE_PASSES`] in a row evict nothing. The passes are also limited
+/// to what the first walk saw: its (tenant, node) pairs in `max_entries`
+/// steps, plus the final pass and one for concurrent change, so a caller
+/// whose `keep_going` never stops it still ends under sustained inserts.
+/// Each pass is a whole walk, so the limit bounds the passes, not the time:
+/// `keep_going` remains the caller's time bound. `max_entries` is at least 1
+/// (the trees' wrappers clamp it).
+pub(crate) fn evict_in_passes(
+    max_entries: usize,
+    keep_going: &dyn Fn() -> bool,
+    over_budget: impl Fn() -> bool,
+    mut pass: impl FnMut() -> Pass,
+) -> BoundedEviction {
+    let mut done = BoundedEviction::default();
+    let mut limit = usize::MAX;
+    let mut idle = 0;
+    loop {
+        if !keep_going() {
+            done.cancelled = true;
+            break;
+        }
+        let started = std::time::Instant::now();
+        let this = pass();
+        done.passes += 1;
+        done.evicted += this.evicted;
+        done.longest_pass = done.longest_pass.max(started.elapsed());
+        if this.cancelled {
+            done.cancelled = true;
+            break;
+        }
+        if done.passes == 1 {
+            limit = this.pairs.div_ceil(max_entries).saturating_add(2);
+        }
+        idle = if this.evicted == 0 { idle + 1 } else { 0 };
+        let again = this.truncated && over_budget() && (this.evicted > 0 || this.stale > 0);
+        if !again || idle >= MAX_IDLE_PASSES || done.passes >= limit {
+            break;
+        }
+    }
+    done
+}
+
 /// Trait for prefix match results.
 ///
 /// This trait provides a common interface for accessing match results
@@ -149,3 +239,7 @@ pub trait MatchResult {
 /// pressure selection to discriminate, small enough to bound the per-match
 /// allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
+
+#[cfg(test)]
+#[path = "../tests/unit/common/tests.rs"]
+mod tests;
