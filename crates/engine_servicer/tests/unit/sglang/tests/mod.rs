@@ -2939,11 +2939,11 @@ async fn hidden_states_are_kept_to_the_schedulers_launch_time_cap() {
 /// numbers, and stopping the servicer closes the subscription.
 #[tokio::test]
 async fn subscribe_kv_events_relays_a_configured_publisher() {
-    use zeromq::{prelude::*, PubSocket, SocketEvent};
+    use omq_tokio::{MonitorEvent, Options, Socket, SocketType};
 
     use crate::kv_events::golden;
 
-    let mut publisher = PubSocket::new();
+    let publisher = Socket::new(SocketType::Pub, Options::default());
     let mut monitor = publisher.monitor();
     let port = bound_port(
         &publisher
@@ -2991,8 +2991,8 @@ async fn subscribe_kv_events_relays_a_configured_publisher() {
     drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
     let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = monitor.next().bounded().await {
-            if matches!(event, SocketEvent::Disconnected(_)) {
+        while let Ok(event) = monitor.recv().bounded().await {
+            if matches!(event, MonitorEvent::Disconnected { .. }) {
                 return true;
             }
         }
@@ -3010,7 +3010,7 @@ async fn subscribe_kv_events_relays_a_configured_publisher() {
 async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
     use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
 
-    let (mut publisher, endpoint) = bound_publisher().await;
+    let (publisher, endpoint) = bound_publisher().await;
     let mut model = model_info();
     model.kv_events_endpoint = endpoint;
     model.kv_events_topic = "kv".to_string();
@@ -3021,7 +3021,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
         .shared
         .kv_relay()
         .expect("a relay for the publisher");
-    relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+    relay_takes_the_first_two_batches(&publisher, &relay).await;
 
     // The first gateway gets both from the history: the engine's whole state.
     let mut stream = h
@@ -3047,8 +3047,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
 async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_its_start() {
     use crate::testing::{publisher_and_replay_socket, replayed_from_the_publishers_start};
 
-    let (mut publisher, mut router, events_endpoint, replay_endpoint) =
-        publisher_and_replay_socket().await;
+    let (publisher, router, events_endpoint, replay_endpoint) = publisher_and_replay_socket().await;
     let mut model = model_info();
     model.kv_events_endpoint = events_endpoint;
     model.kv_events_replay_endpoint = replay_endpoint;
@@ -3060,7 +3059,7 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
         .shared
         .kv_relay()
         .expect("a relay for the publisher");
-    replayed_from_the_publishers_start(&mut publisher, &mut router, &relay).await;
+    replayed_from_the_publishers_start(&publisher, &router, &relay).await;
 
     // The window is the publisher's whole life: the first gateway gets it.
     let mut stream = h
@@ -3327,11 +3326,9 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
 /// per-rank admission cursors expect.
 #[tokio::test]
 async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
-    use zeromq::prelude::*;
-
     use crate::{kv_events::golden, testing::consecutive_publishers};
 
-    let (base, mut publishers) = consecutive_publishers(2).await;
+    let (base, publishers) = consecutive_publishers(2).await;
     let mut model = model_info();
     model.kv_events_endpoint = format!("tcp://*:{base}");
     model.kv_events_topic = "kv".to_string();
@@ -3347,7 +3344,7 @@ async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
     // until the relay has taken both (repeats are duplicates).
     let batch2 = golden::bytes(golden::BATCH2);
     for _ in 0..250 {
-        for publisher in &mut publishers {
+        for publisher in &publishers {
             publisher
                 .send(golden::frame(b"kv", 0, &batch2))
                 .await
@@ -5510,9 +5507,9 @@ fn prepared_push_terminal_error_keeps_first_error_after_partial_drain() {
 
 #[tokio::test]
 async fn prepared_read_metadata_drops_malformed_frames_without_failing_runtime() {
+    use omq_tokio::{Options, Socket, SocketType};
     use prost::Message;
     use smg_grpc_client::sglang_managed::{proto, VERSION};
-    use zeromq::{PushSocket, Socket, SocketSend, ZmqMessage};
 
     let Harness {
         server,
@@ -5547,16 +5544,20 @@ async fn prepared_read_metadata_drops_malformed_frames_without_failing_runtime()
     assert_eq!(recv_add(&mut engine_in).bounded().await.rid, rid);
 
     let endpoint = format!("ipc://{}", _dir.path().join("layout.ipc").display());
-    let mut push = PushSocket::new();
-    push.connect(&endpoint).await.unwrap();
+    let push = Socket::new(SocketType::Push, Options::default());
+    push.connect(endpoint.as_str()).await.unwrap();
 
     // 1-frame event and invalid UTF-8 rid cannot be attributed safely; they must be dropped
     // without failing the metadata reader or cancelling the active request.
-    push.send(ZmqMessage::from(Bytes::from_static(b"only-one-frame")))
-        .await
-        .unwrap();
-    let mut invalid_rid = ZmqMessage::from(Bytes::from_static(b"\xff\xfe"));
-    invalid_rid.push_back(Bytes::from_static(b"ignored"));
+    push.send(omq_tokio::Message::single(Bytes::from_static(
+        b"only-one-frame",
+    )))
+    .await
+    .unwrap();
+    let invalid_rid = omq_tokio::Message::multipart([
+        Bytes::from_static(b"\xff\xfe"),
+        Bytes::from_static(b"ignored"),
+    ]);
     push.send(invalid_rid).await.unwrap();
 
     let manifest = proto::PreparedDecodeInput {
@@ -5578,8 +5579,10 @@ async fn prepared_read_metadata_drops_malformed_frames_without_failing_runtime()
         ..Default::default()
     }
     .encode_to_vec();
-    let mut valid = ZmqMessage::from(rid.as_bytes().to_vec());
-    valid.push_back(Bytes::from(manifest.clone()));
+    let valid = omq_tokio::Message::multipart([
+        Bytes::copy_from_slice(rid.as_bytes()),
+        Bytes::from(manifest.clone()),
+    ]);
     push.send(valid).await.unwrap();
 
     let response = tokio::time::timeout(Duration::from_secs(2), output.next())
@@ -5894,14 +5897,11 @@ async fn start_tcp_sglang_servicer(
 /// from `EngineCoreReadyResponse.kv_events_config`.
 #[tokio::test]
 async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
-    use zeromq::{
-        prelude::{Socket, SocketSend},
-        PubSocket, ZmqMessage,
-    };
+    use omq_tokio::{Options, Socket, SocketType};
 
-    let mut pub0 = PubSocket::new();
+    let pub0 = Socket::new(SocketType::Pub, Options::default());
     let pub0_ep = pub0.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
-    let mut pub1 = PubSocket::new();
+    let pub1 = Socket::new(SocketType::Pub, Options::default());
     let pub1_ep = pub1.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
 
     let (server, tcp_addr) = start_tcp_sglang_servicer(2, Duration::from_secs(10), |_| {}).await;
@@ -6006,10 +6006,12 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         }], rank]);
         rmp_serde::to_vec_named(&event_batch).expect("encodes")
     };
-    async fn send_kv(sock: &mut PubSocket, topic: &[u8], seq: u64, body: Vec<u8>) {
-        let mut msg = ZmqMessage::from(Bytes::copy_from_slice(topic));
-        msg.push_back(Bytes::from(seq.to_be_bytes().to_vec()));
-        msg.push_back(Bytes::from(body));
+    async fn send_kv(sock: &Socket, topic: &[u8], seq: u64, body: Vec<u8>) {
+        let msg = omq_tokio::Message::multipart([
+            Bytes::copy_from_slice(topic),
+            Bytes::from(seq.to_be_bytes().to_vec()),
+            Bytes::from(body),
+        ]);
         sock.send(msg).await.expect("publish kv batch");
     }
     let stored_hashes = |event_batch: &common::KvEventBatch| -> Vec<i64> {
@@ -6027,10 +6029,10 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
     let mut seen_hashes = BTreeMap::new();
     for _ in 0..250 {
         if !seen_hashes.contains_key(&Some(0)) {
-            send_kv(&mut pub0, b"", 0, payload(0, 100)).await;
+            send_kv(&pub0, b"", 0, payload(0, 100)).await;
         }
         if !seen_hashes.contains_key(&Some(1)) {
-            send_kv(&mut pub1, b"kv", 0, payload(1, 200)).await;
+            send_kv(&pub1, b"kv", 0, payload(1, 200)).await;
         }
         while let Ok(item) =
             tokio::time::timeout(Duration::from_millis(20), kv_stream.message()).await
@@ -6053,8 +6055,8 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         BTreeMap::from([(Some(0), vec![100]), (Some(1), vec![200])])
     );
 
-    send_kv(&mut pub1, b"other", 1, payload(1, 999)).await;
-    send_kv(&mut pub1, b"kv", 1, payload(1, 201)).await;
+    send_kv(&pub1, b"other", 1, payload(1, 999)).await;
+    send_kv(&pub1, b"kv", 1, payload(1, 201)).await;
     let rank1_followup = tokio::time::timeout(MOCK_DEADLINE, async {
         loop {
             let next = kv_stream

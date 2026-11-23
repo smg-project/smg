@@ -1852,7 +1852,7 @@ fn the_kv_events_refusal_falls_back_to_the_standing_text() {
 async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
     use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
 
-    let (mut publisher, endpoint) = bound_publisher().await;
+    let (publisher, endpoint) = bound_publisher().await;
     let mut model = model_info();
     model.kv_events_endpoint = endpoint;
     model.kv_events_topic = "kv".to_string();
@@ -1863,7 +1863,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
         .shared
         .kv_relay()
         .expect("a relay for the publisher");
-    relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+    relay_takes_the_first_two_batches(&publisher, &relay).await;
 
     // The first gateway gets both from the history: the engine's whole state.
     let mut stream = h
@@ -1889,8 +1889,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
 async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_its_start() {
     use crate::testing::{publisher_and_replay_socket, replayed_from_the_publishers_start};
 
-    let (mut publisher, mut router, events_endpoint, replay_endpoint) =
-        publisher_and_replay_socket().await;
+    let (publisher, router, events_endpoint, replay_endpoint) = publisher_and_replay_socket().await;
     let mut model = model_info();
     model.kv_events_endpoint = events_endpoint;
     model.kv_events_replay_endpoint = replay_endpoint;
@@ -1902,7 +1901,7 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
         .shared
         .kv_relay()
         .expect("a relay for the publisher");
-    replayed_from_the_publishers_start(&mut publisher, &mut router, &relay).await;
+    replayed_from_the_publishers_start(&publisher, &router, &relay).await;
 
     // The window is the publisher's whole life: the first gateway gets it.
     let mut stream = h
@@ -2128,11 +2127,9 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
 /// per-rank admission cursors expect.
 #[tokio::test]
 async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
-    use zeromq::prelude::*;
-
     use crate::{kv_events::golden, testing::consecutive_publishers};
 
-    let (base, mut publishers) = consecutive_publishers(2).await;
+    let (base, publishers) = consecutive_publishers(2).await;
     let mut model = model_info();
     model.kv_events_endpoint = format!("tcp://*:{base}");
     model.kv_events_topic = "kv".to_string();
@@ -2148,7 +2145,7 @@ async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
     // until the relay has taken both (repeats are duplicates).
     let batch2 = golden::bytes(golden::BATCH2);
     for _ in 0..250 {
-        for publisher in &mut publishers {
+        for publisher in &publishers {
             publisher
                 .send(golden::frame(b"kv", 0, &batch2))
                 .await
@@ -3237,11 +3234,11 @@ fn long_prompt(id: &str) -> ts::GenerateRequest {
 )]
 async fn kv_events_published_through_a_long_prefill_keep_the_scheduler_alive_past_the_silence_bound(
 ) {
-    use zeromq::{prelude::*, PubSocket};
+    use omq_tokio::{Options, Socket, SocketType};
 
     use crate::{kv_events::golden, testing::bound_port};
 
-    let mut publisher = PubSocket::new();
+    let publisher = Socket::new(SocketType::Pub, Options::default());
     let port = bound_port(
         &publisher
             .bind("tcp://127.0.0.1:0")

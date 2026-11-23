@@ -1,4 +1,4 @@
-use zeromq::ZmqMessage;
+use omq_tokio::Message;
 
 /// `KVEventBatch(ts=1700000000.5, data_parallel_rank=None)` with a
 /// `BlockStored` of two sha256-byte hashes (`00..00 80 00..00`,
@@ -21,9 +21,10 @@ pub(crate) fn bytes(hex: &str) -> Vec<u8> {
 }
 
 /// A publisher message: `[topic, sequence (u64 big-endian), payload]`.
-pub(crate) fn frame(topic: &[u8], sequence: u64, payload: &[u8]) -> ZmqMessage {
-    let mut message = ZmqMessage::from(topic.to_vec());
-    message.push_back(sequence.to_be_bytes().to_vec().into());
-    message.push_back(payload.to_vec().into());
-    message
+pub(crate) fn frame(topic: &[u8], sequence: u64, payload: &[u8]) -> Message {
+    Message::multipart([
+        topic.to_vec(),
+        sequence.to_be_bytes().to_vec(),
+        payload.to_vec(),
+    ])
 }
