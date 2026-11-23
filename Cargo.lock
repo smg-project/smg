@@ -2090,6 +2090,7 @@ dependencies = [
  "llm-tokenizer",
  "metrics",
  "metrics-exporter-prometheus",
+ "omq-tokio",
  "openai-protocol",
  "parking_lot 0.13.0",
  "portpicker",
@@ -2110,7 +2111,6 @@ dependencies = [
  "tonic-health",
  "tracing",
  "tracing-subscriber",
- "zeromq",
  "zip",
 ]
 

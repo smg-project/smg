@@ -22,15 +22,12 @@ use std::{
 use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::codec::TrailingTolerant;
 use futures::stream;
+use omq_tokio::{Message, MonitorEvent, MonitorRecvError, Options, Socket, SocketType};
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
 use tokio::sync::{broadcast, watch, Notify};
 use tonic::Status;
 use tracing::{debug, error, info, warn};
-use zeromq::{
-    prelude::{Socket, SocketRecv, SocketSend},
-    DealerSocket, Endpoint, SocketOptions, SubSocket, ZmqError, ZmqMessage,
-};
 
 pub(crate) use crate::load_report::Sample;
 use crate::{
@@ -90,12 +87,7 @@ const REPLAY_BUDGET_TIMEOUTS: u32 = 4;
 /// brought fewer messages cannot have lost any.
 const ENGINE_REPLAY_SEND_MARK: usize = 1_000;
 const PRIME_RETRY: Duration = Duration::from_secs(1);
-/// The ZMQ crate retries a refused port with a back-off growing to 30 s, so the relay knocks every
-/// second (a plain connect) to join within a second of the engine's bind.
-const DIAL_INTERVAL: Duration = Duration::from_secs(1);
-/// A slower handshake is logged and dialled again, so a starved or distant publisher is visible.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const KNOCKS_PER_LOG: u64 = 60;
+const DIAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const LIVE_CHANNEL: usize = 4_096;
 const SNAPSHOT_COPY_STEP: usize = 16_384;
 
@@ -3534,7 +3526,7 @@ async fn replay_page(
 }
 
 enum RawFrames {
-    Zmq(ZmqMessage),
+    Zmq(Message),
     #[cfg(any(test, feature = "test-util"))]
     Custom(FrameMessage),
 }
@@ -3550,7 +3542,7 @@ impl RawFrames {
 
     fn get(&self, index: usize) -> Option<&[u8]> {
         match self {
-            Self::Zmq(message) => message.get(index).map(AsRef::as_ref),
+            Self::Zmq(message) => message.get(index),
             #[cfg(any(test, feature = "test-util"))]
             Self::Custom(frames) => frames.get(index).map(AsRef::as_ref),
         }
@@ -3558,7 +3550,7 @@ impl RawFrames {
 }
 
 enum LiveSub {
-    Zmq(SubSocket),
+    Zmq(Socket),
     #[cfg(any(test, feature = "test-util"))]
     Custom(Box<dyn SubFrameStream>),
 }
@@ -3595,7 +3587,7 @@ impl LiveSub {
 }
 
 enum ReplaySession {
-    Zmq(DealerSocket),
+    Zmq(Socket),
     #[cfg(any(test, feature = "test-util"))]
     Custom(Box<dyn ReplayFrameStream>),
 }
@@ -3621,16 +3613,20 @@ impl ReplaySession {
                 Err(_) => Err(format!("could not open replay {endpoint} in time")),
             };
         }
-        let mut dealer = DealerSocket::new();
-        match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
-            Ok(Ok(())) => {}
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
+        dealer
+            .connect(endpoint)
+            .await
+            .map_err(|error| format!("could not connect to replay {endpoint}: {error}"))?;
+        let connected = dealer.wait_connected(1, Duration::MAX);
+        match tokio::time::timeout(timeout.min(left()), connected).await {
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 return Err(format!("could not connect to replay {endpoint}: {error}"))
             }
             Err(_) => return Err(format!("could not connect to replay {endpoint} in time")),
         }
-        let mut request = ZmqMessage::from(Vec::new());
-        request.push_back(from.to_be_bytes().to_vec().into());
+        let request = Message::multipart([Vec::new(), from.to_be_bytes().to_vec()]);
         match tokio::time::timeout(left(), dealer.send(request)).await {
             Ok(Ok(())) => Ok(Self::Zmq(dealer)),
             Ok(Err(error)) => Err(format!(
@@ -3655,78 +3651,57 @@ impl ReplaySession {
     }
 }
 
-async fn port_answers(endpoint: &Endpoint) -> bool {
-    match endpoint {
-        Endpoint::Tcp(host, port) => {
-            let connect = tokio::net::TcpStream::connect((host.to_string(), *port));
-            tokio::time::timeout(DIAL_INTERVAL, connect)
-                .await
-                .is_ok_and(|connected| connected.is_ok())
-        }
-        #[cfg(unix)]
-        Endpoint::Ipc(Some(path)) => engine_zmq_adapter::knock_ipc_socket(path).await.is_ok(),
-        // Nothing to knock on (the enum is non-exhaustive): the ZMQ connect
-        // below says what is wrong.
-        _ => true,
-    }
-}
-
-/// The subscription is recorded first and sent on connect (and on the crate's reconnects), as
-/// libzmq does.
-async fn connect(endpoint: &str, topic: &str) -> Result<SubSocket, Status> {
+/// The socket records the subscription first and sends it on every connect. It dials a publisher
+/// that is not bound yet again every 100 ms; only a refused handshake is final.
+async fn connect(endpoint: &str, topic: &str) -> Result<Socket, Status> {
     let started = Instant::now();
-    let failed = |step: &str, error: ZmqError| {
+    let failed = |step: &str, error: String| {
         Status::failed_precondition(format!("SubscribeKvEvents: {step} {endpoint}: {error}"))
     };
-    let parsed: Endpoint = endpoint
-        .parse()
-        .map_err(|error| failed("could not dial", ZmqError::Endpoint(error)))?;
-    let mut knocks: u64 = 0;
-    let mut handshakes_timed_out: u64 = 0;
-    loop {
-        while !port_answers(&parsed).await {
-            knocks += 1;
-            if knocks.is_multiple_of(KNOCKS_PER_LOG) {
-                debug!(
-                    %endpoint,
-                    knocks,
-                    waited_secs = started.elapsed().as_secs(),
-                    "SubscribeKvEvents: the publisher's port is not bound yet; still dialling"
-                );
+    let socket = Socket::new(SocketType::Sub, Options::default());
+    let mut monitor = socket.monitor();
+    let refused = async {
+        loop {
+            match monitor.recv().await {
+                Ok(MonitorEvent::ConnectStopped { reason, .. }) => return format!("{reason:?}"),
+                Ok(_) => {}
+                Err(MonitorRecvError::Lagged(_)) => {}
+                Err(error) => return error.to_string(),
             }
-            tokio::time::sleep(DIAL_INTERVAL).await;
         }
-        let mut options = SocketOptions::default();
-        options.connect_timeout(HANDSHAKE_TIMEOUT);
-        let mut socket = SubSocket::with_options(options);
+    };
+    let connected = async {
         socket
-            .subscribe(topic)
+            .subscribe(topic.to_string())
             .await
-            .map_err(|error| failed("could not subscribe to", error))?;
-        match socket.connect(endpoint).await {
-            Ok(()) => {
-                info!(
+            .map_err(|error| failed("could not subscribe to", error.to_string()))?;
+        socket
+            .connect(endpoint)
+            .await
+            .map_err(|error| failed("could not dial", error.to_string()))?;
+        loop {
+            match socket.wait_connected(1, DIAL_LOG_INTERVAL).await {
+                Ok(_) => return Ok(()),
+                Err(omq_tokio::Error::Timeout) => debug!(
                     %endpoint,
-                    knocks,
-                    handshakes_timed_out,
-                    dialled_secs = started.elapsed().as_secs_f64(),
-                    "SubscribeKvEvents: connected to ZMQ endpoint"
-                );
-                return Ok(socket);
+                    waited_secs = started.elapsed().as_secs(),
+                    "SubscribeKvEvents: the publisher is not connected yet; still dialling"
+                ),
+                Err(error) => return Err(failed("could not connect to", error.to_string())),
             }
-            Err(ZmqError::ConnectTimeout(budget)) => {
-                handshakes_timed_out += 1;
-                warn!(
-                    %endpoint,
-                    ?budget,
-                    handshakes_timed_out,
-                    "SubscribeKvEvents: the publisher's port answered but the ZMQ handshake did \
-                     not complete in time; dialling again"
-                );
-            }
-            Err(error) => return Err(failed("could not connect to", error)),
         }
+    };
+    tokio::select! {
+        biased;
+        outcome = connected => outcome?,
+        reason = refused => return Err(failed("could not connect to", reason)),
     }
+    info!(
+        %endpoint,
+        dialled_secs = started.elapsed().as_secs_f64(),
+        "SubscribeKvEvents: connected to ZMQ endpoint"
+    );
+    Ok(socket)
 }
 
 fn split_frames(message: &RawFrames) -> Option<(u64, &[u8])> {
