@@ -3004,10 +3004,7 @@ mod tests {
     #[tokio::test]
     async fn multi_rank_grpc_worker_publishes_and_unbinds_all_ranks() {
         use engine_servicer::kv_wire::{WireBatch, WireEvent, WireTokens};
-        use zeromq::{
-            prelude::{Socket, SocketRecv, SocketSend},
-            DealerSocket, ZmqMessage,
-        };
+        use omq_tokio::{Message, Options, Socket, SocketType};
 
         use crate::engine::{EngineParams, TimingModel};
 
@@ -3075,19 +3072,18 @@ mod tests {
         }
 
         for (rank, base_tok) in [(0u16, 10_000u32), (1, 20_000)] {
-            let mut dealer = DealerSocket::new();
+            let dealer = Socket::new(SocketType::Dealer, Options::default());
             dealer
                 .connect(&format!("tcp://127.0.0.1:{}", replay_base + rank))
                 .await
                 .expect("dealer connects to rank replay port");
-            let mut req = ZmqMessage::from(Vec::new());
-            req.push_back(0u64.to_be_bytes().to_vec().into());
+            let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
             let first = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     dealer.send(req.clone()).await.expect("replay req");
                     let reply = dealer.recv().await.expect("replay reply");
                     assert_eq!(reply.len(), 4);
-                    if reply.get(2).map(|f| f.as_ref()) != Some(&[0xff; 8][..]) {
+                    if reply.get(2) != Some(&[0xff; 8][..]) {
                         break reply;
                     }
                     tokio::task::yield_now().await;
@@ -3120,7 +3116,7 @@ mod tests {
                 .await
                 .expect("end marker before timeout")
                 .expect("end marker ok");
-            assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+            assert_eq!(end.get(2), Some(&[0xff; 8][..]));
         }
 
         let _ = stop.send(());
@@ -3168,10 +3164,7 @@ mod tests {
 
     #[tokio::test]
     async fn aborting_grpc_worker_aborts_kv_publisher_tasks() {
-        use zeromq::{
-            prelude::{Socket, SocketRecv, SocketSend},
-            DealerSocket, ZmqMessage,
-        };
+        use omq_tokio::{Message, Options, Socket, SocketType};
 
         let (listener, addr) = bind_unregistered_listener().await;
         let pub_base = kv_zmq::alloc_non_ephemeral_port(4);
@@ -3197,7 +3190,7 @@ mod tests {
 
         for rank in 0..2u16 {
             let endpoint = format!("tcp://127.0.0.1:{}", replay_base + rank);
-            let mut dealer = DealerSocket::new();
+            let dealer = Socket::new(SocketType::Dealer, Options::default());
             tokio::time::timeout(Duration::from_secs(2), async {
                 while dealer.connect(&endpoint).await.is_err() {
                     tokio::task::yield_now().await;
@@ -3205,14 +3198,13 @@ mod tests {
             })
             .await
             .expect("dealer connects");
-            let mut req = ZmqMessage::from(Vec::new());
-            req.push_back(0u64.to_be_bytes().to_vec().into());
+            let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
             dealer.send(req).await.expect("probe");
             let reply = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
                 .await
                 .expect("probe reply")
                 .expect("reply ok");
-            assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+            assert_eq!(reply.get(2), Some(&[0xff; 8][..]));
         }
 
         worker.abort();
@@ -3233,10 +3225,7 @@ mod tests {
 
     #[tokio::test]
     async fn serve_on_prebinds_and_serves_kv_replay_on_valid_ports() {
-        use zeromq::{
-            prelude::{Socket, SocketRecv, SocketSend},
-            DealerSocket, ZmqMessage,
-        };
+        use omq_tokio::{Message, Options, Socket, SocketType};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
@@ -3267,7 +3256,7 @@ mod tests {
         });
 
         let endpoint = format!("tcp://127.0.0.1:{replay_port}");
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         tokio::time::timeout(Duration::from_secs(2), async {
             while dealer.connect(&endpoint).await.is_err() {
                 tokio::task::yield_now().await;
@@ -3275,14 +3264,13 @@ mod tests {
         })
         .await
         .expect("dealer connects to prebound replay port");
-        let mut req = ZmqMessage::from(Vec::new());
-        req.push_back(0u64.to_be_bytes().to_vec().into());
+        let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         dealer.send(req).await.expect("send replay probe");
         let reply = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
             .await
             .expect("replay reply before timeout")
             .expect("replay reply ok");
-        assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+        assert_eq!(reply.get(2), Some(&[0xff; 8][..]));
 
         let _ = stop.send(());
         let (pub_free, replay_free) = tokio::time::timeout(Duration::from_secs(5), worker)

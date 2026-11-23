@@ -47,9 +47,9 @@ use crate::{
     stated_load,
 };
 
-// zeromq queues sends and exposes no flush/linger operation. Keep both sockets
-// alive briefly after the last queued output so its background writer and the
-// frontend can consume it before input EOF fails the frontend's requests.
+// A send only queues its message. Keep both sockets alive briefly after the
+// last queued output so the socket writes it and the frontend consumes it
+// before input EOF fails the frontend's requests.
 // This is best-effort transport linger, not a delivery acknowledgement; the
 // process-wide drain deadline still bounds shutdown if the frontend is stuck.
 const OUTPUT_LINGER: Duration = Duration::from_secs(1);
@@ -6943,11 +6943,8 @@ mod tests {
     #[tokio::test]
     async fn serve_until_refuses_colliding_kv_port_and_multi_group_sglang_before_ready() {
         use engine_servicer::kv_wire::WireBatch;
+        use omq_tokio::{Message, Options, Socket, SocketType};
         use tokio::sync::oneshot;
-        use zeromq::{
-            prelude::{Socket, SocketRecv, SocketSend},
-            DealerSocket, RouterSocket, SubSocket, ZmqMessage,
-        };
 
         use crate::{
             engine::{KvCacheGroup, TimingModel},
@@ -6956,7 +6953,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let handshake = format!("ipc://{}", dir.path().join("hs.sock").display());
-        let mut hs_router = RouterSocket::new();
+        let hs_router = Socket::new(SocketType::Router, Options::default());
         hs_router.bind(&handshake).await.expect("bind hs router");
 
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy replay");
@@ -7089,21 +7086,20 @@ mod tests {
         std::net::TcpListener::bind(("127.0.0.1", pub_base + 5))
             .expect("legacy stride-2 replay port must stay unbound");
 
-        let mut dealer = DealerSocket::new();
+        let dealer = Socket::new(SocketType::Dealer, Options::default());
         dealer
             .connect(&format!("tcp://127.0.0.1:{expected_replay}"))
             .await
             .expect("dealer connects to contiguous replay port");
-        let mut req = ZmqMessage::from(Vec::new());
-        req.push_back(0u64.to_be_bytes().to_vec().into());
+        let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
         dealer.send(req.clone()).await.expect("send replay probe");
         let probe = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
             .await
             .expect("replay probe before timeout")
             .expect("replay probe ok");
-        assert_eq!(probe.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+        assert_eq!(probe.get(2), Some(&[0xff; 8][..]));
 
-        let mut sub = SubSocket::new();
+        let sub = Socket::new(SocketType::Sub, Options::default());
         sub.subscribe("kv").await.expect("sub subscribes");
         sub.connect(&format!("tcp://127.0.0.1:{expected_pub}"))
             .await
@@ -7127,7 +7123,7 @@ mod tests {
             }
             if let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_millis(25), sub.recv()).await {
                 assert_eq!(msg.len(), 3, "[topic, seq, payload]");
-                assert_eq!(msg.get(0).map(|f| f.as_ref()), Some(&b"kv"[..]));
+                assert_eq!(msg.get(0), Some(&b"kv"[..]));
                 let wire: WireBatch =
                     rmp_serde::from_slice(msg.get(2).expect("live payload")).expect("decodes");
                 live_batch = Some(wire);
@@ -7144,11 +7140,8 @@ mod tests {
             .expect("replay batch before timeout")
             .expect("replay batch ok");
         assert_eq!(replayed.len(), 4, "[empty, topic, seq, payload]");
-        assert_eq!(replayed.get(1).map(|f| f.as_ref()), Some(&b"kv"[..]));
-        assert_eq!(
-            replayed.get(2).map(|f| f.as_ref()),
-            Some(&0u64.to_be_bytes()[..])
-        );
+        assert_eq!(replayed.get(1), Some(&b"kv"[..]));
+        assert_eq!(replayed.get(2), Some(&0u64.to_be_bytes()[..]));
         let replay_wire: WireBatch =
             rmp_serde::from_slice(replayed.get(3).expect("replay payload")).expect("decodes");
         assert_eq!(replay_wire.dp_rank, Some(1));
@@ -7158,7 +7151,7 @@ mod tests {
                 .await
                 .expect("replay end before timeout")
                 .expect("replay end ok");
-            if next.get(2).map(|f| f.as_ref()) == Some(&[0xff; 8][..]) {
+            if next.get(2) == Some(&[0xff; 8][..]) {
                 break;
             }
         }
@@ -7172,11 +7165,8 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_advertises_non_default_kv_events_config_and_none_by_default() {
+        use omq_tokio::{Options, Socket, SocketType};
         use tokio::sync::oneshot;
-        use zeromq::{
-            prelude::{Socket, SocketRecv},
-            RouterSocket,
-        };
 
         use crate::{engine::KvCacheGroup, kv_zmq::Wire};
 
@@ -7404,7 +7394,7 @@ mod tests {
         assert_eq!(hs.buffer_steps, 1);
 
         let reject_hs = format!("ipc://{}", dir.path().join("reject.sock").display());
-        let mut hs_router = RouterSocket::new();
+        let hs_router = Socket::new(SocketType::Router, Options::default());
         hs_router.bind(&reject_hs).await.expect("bind router");
         let missing_script = dir.path().join("does-not-exist.jsonl");
         let mut bad_script_cfg = test_config();
@@ -7520,15 +7510,12 @@ mod tests {
     #[tokio::test]
     async fn serve_until_with_kv_validates_engine_index_and_prebound_dp_rank() {
         use engine_servicer::kv_wire::WireBatch;
+        use omq_tokio::{Message, Options, Socket, SocketType};
         use tokio::sync::oneshot;
-        use zeromq::{
-            prelude::{Socket, SocketRecv, SocketSend},
-            DealerSocket, RouterSocket, ZmqMessage,
-        };
 
         let dir = tempfile::tempdir().expect("tempdir");
         let reject_hs = format!("ipc://{}", dir.path().join("reject-rank.sock").display());
-        let mut hs_router = RouterSocket::new();
+        let hs_router = Socket::new(SocketType::Router, Options::default());
         hs_router.bind(&reject_hs).await.expect("bind hs router");
 
         let auto_pub = kv_zmq::alloc_non_ephemeral_port(2);
@@ -7720,21 +7707,20 @@ mod tests {
                     break;
                 }
             }
-            let mut dealer = DealerSocket::new();
+            let dealer = Socket::new(SocketType::Dealer, Options::default());
             dealer.connect(&replay_ep).await.expect("dealer connect");
             let (seq_idx, payload_idx, start_seq) = if wire_kind == Wire::Sglang {
                 (1usize, 2usize, 1u64)
             } else {
                 (2usize, 3usize, 0u64)
             };
-            let mut req = ZmqMessage::from(Vec::new());
-            req.push_back(start_seq.to_be_bytes().to_vec().into());
+            let req = Message::multipart([Vec::new(), start_seq.to_be_bytes().to_vec()]);
             let first = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     dealer.send(req.clone()).await.expect("replay req");
                     let reply = dealer.recv().await.expect("replay reply");
                     assert_eq!(reply.len(), payload_idx + 1);
-                    if reply.get(seq_idx).map(|f| f.as_ref()) != Some(&[0xff; 8][..]) {
+                    if reply.get(seq_idx) != Some(&[0xff; 8][..]) {
                         break reply;
                     }
                     tokio::task::yield_now().await;
@@ -7757,11 +7743,8 @@ mod tests {
 
     #[tokio::test]
     async fn zmq_rank_exit_synchronously_unbinds_kv_ports_on_drain_and_input_error() {
+        use omq_tokio::{Message, Options, Socket, SocketType};
         use tokio::sync::oneshot;
-        use zeromq::{
-            prelude::{Socket, SocketRecv, SocketSend},
-            DealerSocket, ZmqMessage,
-        };
 
         let dir = tempfile::tempdir().expect("tempdir");
         for (idx, graceful_drain) in [(0u32, true), (1u32, false)] {
@@ -7819,19 +7802,18 @@ mod tests {
             .await
             .expect("handshake");
 
-            let mut dealer = DealerSocket::new();
+            let dealer = Socket::new(SocketType::Dealer, Options::default());
             dealer
                 .connect(&format!("tcp://127.0.0.1:{replay_port}"))
                 .await
                 .expect("dealer connects");
-            let mut req = ZmqMessage::from(Vec::new());
-            req.push_back(0u64.to_be_bytes().to_vec().into());
+            let req = Message::multipart([Vec::new(), 0u64.to_be_bytes().to_vec()]);
             dealer.send(req).await.expect("probe");
             let reply = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
                 .await
                 .expect("probe reply")
                 .expect("probe ok");
-            assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+            assert_eq!(reply.get(2), Some(&[0xff; 8][..]));
 
             if graceful_drain {
                 let _ = stop_tx.send(());
