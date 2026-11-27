@@ -81,6 +81,10 @@ pub(crate) struct WireConstraint {
     /// plan may use; the gRPC selection helpers derive their candidate
     /// predicate from it as from the flag above.
     pub pipeline: PipelinePin,
+    /// With `requires_media_refs`: the references carry per-item hints, so
+    /// only a worker that applies them may take the plan; the gRPC selection
+    /// helpers derive their candidate predicate from it as from the pin.
+    pub hints: bool,
 }
 
 /// Which of the workers that process media references a forwarded plan may
@@ -2078,7 +2082,7 @@ pub(crate) const NO_AVAILABLE_WORKERS_CODE: &str = "no_available_workers";
 /// The client-visible code of the refusal for a model whose registered
 /// workers include none that processes media references, under a placement
 /// that forwards a request's media to the worker: preparation's verdict over
-/// the pool (`multimodal::resolve_mm_processing`) and worker selection's
+/// the pool (`multimodal::resolve_mm_processing_for`) and worker selection's
 /// backstop of it answer under this code.
 pub(crate) const NO_MEDIA_REF_CAPABLE_WORKER_CODE: &str = "no_media_ref_capable_worker";
 
@@ -5255,6 +5259,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         });
 
         assert_eq!(
@@ -5373,6 +5378,7 @@ pub(crate) mod tests {
                 connection: ConnectionMode::Grpc,
                 requires_media_refs: false,
                 pipeline: PipelinePin::Any,
+                hints: false,
             }),
             None,
             PlacementInputs::default(),
@@ -5509,6 +5515,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         });
         let only_p1 = |w: &dyn Worker| w.url() == "grpc://p:1";
         let failure = select_pair(
@@ -8651,6 +8658,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Http,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
         let mut on_wire = BTreeMap::new();
         let inputs = PlacementInputs::default();
@@ -8731,6 +8739,7 @@ pub(crate) mod tests {
             connection,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         }
     }
 
@@ -9666,6 +9675,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Http,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
 
         let (mut by_rule, mut on_wire) = (BTreeMap::new(), BTreeMap::new());
@@ -11339,6 +11349,7 @@ pub(crate) mod tests {
             connection: grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
         let refuses_one = |worker: &dyn Worker| worker.url() != "grpc://d:2";
         let placed_over = |wire: Option<WireConstraint>, rule: Option<CandidateFilter<'_>>| {
@@ -11585,6 +11596,7 @@ pub(crate) mod tests {
             connection: grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
         let taken = ["grpc://pv:0", "grpc://dv:0", "grpc://p:12", "grpc://d:12"];
         let takes = |worker: &dyn Worker| taken.contains(&worker.url());
