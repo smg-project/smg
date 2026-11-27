@@ -147,7 +147,9 @@ fn a_boundary_past_the_hashes_a_request_carries_keys_nothing() {
 /// A reload that changes how a model's record is keyed takes a new record:
 /// a hash index's keys lie at its boundaries alone, and a tree's read of
 /// them would count the first block and stop. What the model is sent under
-/// the tree is read whole, by a longer prompt too.
+/// the tree is read whole, by a longer prompt too. Under a tree index the
+/// record is read in the column of a profile that is handed its column
+/// whole: a decision that is named its rows reads no record there.
 #[test]
 fn a_reload_to_another_index_kind_takes_a_new_record() {
     use crate::document::spec::{IndexKind, IndexSpec};
@@ -165,15 +167,18 @@ fn a_reload_to_another_index_kind_takes_a_new_record() {
     let asked = prompt(1_000, 4);
     bed.decide(&request(&asked, 7, NOW), Some(3));
     assert_eq!(bed.holders(&asked, NOW), [(3, 0, 4)]);
-    // The same model under a tree: the list's table is read anew.
+    // The same model under a tree, its profile handed its column whole:
+    // the list's table is read anew, and the column holds nothing of what
+    // the hash index's record held.
     document.generation = 2;
     document.index.clear();
-    bed.spec = AppliedSpec::validate(&document).expect("the document validates");
+    let whole = handed_whole_of(document);
+    bed.spec = AppliedSpec::validate(&whole).expect("the document validates");
     bed.pool = PoolAffinity::default();
-    assert!(bed.holders(&asked, NOW).is_empty());
-    bed.decide(&request(&asked, 7, NOW), Some(3));
-    assert_eq!(bed.holders(&asked, NOW), [(3, 0, 4)]);
-    assert_eq!(bed.holders(&prompt(1_000, 6), NOW), [(3, 0, 4)]);
+    assert!(bed.holding(&asked, NOW).is_empty());
+    bed.handed(&request(&asked, 7, NOW), Some(3));
+    assert_eq!(bed.holding(&asked, NOW), [(3, 0, 4)]);
+    assert_eq!(bed.holding(&prompt(1_000, 6), NOW), [(3, 0, 4)]);
 }
 
 /// A pair's side under a hash index reads and writes the record of sent

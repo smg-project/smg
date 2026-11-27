@@ -95,12 +95,18 @@ pub enum AffinitySource {
     /// Each worker by what it has: its cache events where it publishes
     /// them, and the prefixes sent to it where it does not. That is for a
     /// request no placement map names: under a hash index a single request
-    /// whose host lends its map is named by that map alone. Of the others,
-    /// a request hashed by its text reads the prefixes sent to every
+    /// whose host lends its map can be named by that map alone. Of the
+    /// others, a request hashed by its text can read the prefixes sent to every
     /// worker, since cache events are token blocks, and a single request
-    /// of token ids under a model whose index holds a block is read from
+    /// of token ids under a model whose index holds a block can be read from
     /// the index alone. A request whose host names its holders itself is
     /// read by that naming alone, and by no map.
+    /// Under an index of the kind `tree`, the in-process engine reads its
+    /// own record of sent prefixes for a single request only where the
+    /// request's profile is handed a whole column. Where it names any
+    /// other single request its rows, it names sent prefixes only from a
+    /// tree its host lends, by the entry the host names for the request:
+    /// with no tree lent, or no entry named, it names none.
     #[default]
     Merged,
 }
@@ -207,8 +213,12 @@ impl Default for KvPressureParams {
 }
 
 /// The warm-up slice: the share of misses offered to workers whose index is
-/// still thin. A single request warms nobody while the model's index of
-/// cache events holds no block.
+/// still thin. The in-process engine names a single request no warming
+/// worker while the model's index of cache events holds no block, nor
+/// under an index of the kind `tree` where `prefix-affinity` reads sent
+/// prefixes alone and no stage reads the index's holders. A profile that
+/// is handed a whole column is ruled by its column in both cases, and a
+/// host that names a request's rows itself is read as it names them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]

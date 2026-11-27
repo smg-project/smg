@@ -750,7 +750,7 @@
           "const": "predictor"
         },
         {
-          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map is named by that map alone. Of the others,\na request hashed by its text reads the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block is read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.",
+          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map can be named by that map alone. Of the\nothers, a request hashed by its text can read the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block can be read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.\nUnder an index of the kind `tree`, the in-process engine reads its\nown record of sent prefixes for a single request only where the\nrequest's profile is handed a whole column. Where it names any\nother single request its rows, it names sent prefixes only from a\ntree its host lends, by the entry the host names for the request:\nwith no tree lent, or no entry named, it names none.",
           "type": "string",
           "const": "merged"
         }
@@ -830,7 +830,7 @@
       "additionalProperties": false
     },
     "WarmupSliceParams": {
-      "description": "The warm-up slice: the share of misses offered to workers whose index is\nstill thin. A single request warms nobody while the model's index of\ncache events holds no block.",
+      "description": "The warm-up slice: the share of misses offered to workers whose index is\nstill thin. The in-process engine names a single request no warming\nworker while the model's index of cache events holds no block, nor\nunder an index of the kind `tree` where `prefix-affinity` reads sent\nprefixes alone and no stage reads the index's holders. A profile that\nis handed a whole column is ruled by its column in both cases, and a\nhost that names a request's rows itself is read as it names them.",
       "type": "object",
       "properties": {
         "weight": {

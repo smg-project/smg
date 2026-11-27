@@ -475,7 +475,9 @@ fn by_facts<const RETRY: bool>(
         }
         // A profile whose stages read who holds the prompt is named its
         // rows from the gateway's own data, at the decision's instant the
-        // keyed entry wrote, and its pick is recorded behind it.
+        // keyed entry wrote, and its pick can be recorded behind it. Under
+        // a tree index the prefix of a pick that is named its rows by no
+        // tree is recorded nowhere.
         None => overlap::decide_hashed(
             &own.affinity,
             members.affinity(),
@@ -563,9 +565,11 @@ fn refused(
 /// behind this answer what it does behind any pick. It states in the pick
 /// what the pin's worker holds of the request, from the rows it names,
 /// and states no share for a request decided inside a lent placement map.
-/// It hands the prompt to the record of sent prefixes, or to a tree or a
-/// placement map its host lends, by the entry and the target its maker
-/// names. It may read its list's table again, as any decision that finds
+/// It hands the prompt to a tree or a placement map its host lends, by the
+/// entry and the target its maker names, or to the record of sent prefixes
+/// where its rows or its whole column were read there: under a tree index
+/// a pin that is named its rows, and that no tree decides, is handed to
+/// neither. It may read its list's table again, as any decision that finds
 /// the table expired, and a tree's match marks the path it walked as used.
 /// Where no binding of the phase reads affinity, the lookup is one test.
 ///

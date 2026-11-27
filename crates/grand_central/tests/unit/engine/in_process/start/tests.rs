@@ -21,7 +21,7 @@ use crate::{
                 handed, id, in_id_order, register, registry, remove, told, Registry,
             },
             overlap::{CacheIndex, CacheIndexes},
-            single::tests::hearing_spec,
+            single::tests::{hearing_spec, keyed_by_block, whole_cache_aware},
             task::tests::{asks, monitor, picked, reports, settle, spawned, url, MODEL},
             InProcess,
         },
@@ -256,7 +256,9 @@ async fn a_started_engine_reads_the_cache_indexes_it_was_handed() {
 /// (`select_worker_scanned` and `select_worker_with_text`,
 /// `model_gateway/src/policies/cache_aware.rs`). A
 /// request of token ids goes to the worker the index holds its blocks for,
-/// as before.
+/// as before. The profile is handed its column whole
+/// ([`whole_cache_aware`]): under a tree index a request that is named
+/// its rows reads no record.
 #[tokio::test(start_paused = true)]
 async fn a_started_engine_places_a_text_by_the_prefix_it_sent_beside_the_index() {
     let registry = registry(8);
@@ -266,7 +268,7 @@ async fn a_started_engine_places_a_text_by_the_prefix_it_sent_beside_the_index()
         loads: None,
         cache_indexes: Some(indexes(&index)),
     };
-    let (engine, task) = InProcess::start(preset("cache_aware"), data);
+    let (engine, task) = InProcess::start(whole_cache_aware(1), data);
     let task = spawned(task).await;
 
     let tokens: Vec<u32> = (0..1_024).collect();
@@ -333,17 +335,17 @@ async fn placed_beside_blocks(spec: AppliedSpec) -> Vec<u32> {
     places
 }
 
-/// Beside an index of cache events that holds a block for every worker of
-/// its list, an engine whose prefix stage reads sent prefixes alone
+/// Under a hash index and a host that lends no placement map, beside an
+/// index of cache events that holds a block for every worker of its list,
+/// an engine whose prefix stage reads sent prefixes alone
 /// (`source: predictor`) places a request of token ids by the prefixes it
 /// sent: each request of the prompt goes to the worker its first one went
-/// to, whatever its seed. No stage of that profile reads what the index
-/// holds, so the engine's record of sent prefixes speaks to it for every
-/// worker. The gateway's own selection reads its approximate token tree
-/// alone where the model has no index that holds a block, and there for
-/// every worker a prefix was sent to
-/// (`select_worker_scanned` and `select_worker_with_tokens`,
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// to, whatever its seed. Its prefix stage reads no holder from the index,
+/// so the engine's record of sent prefixes speaks to it for every worker.
+/// Among its cache-aware roads the gateway's own selection reads its
+/// approximate token tree alone for such a request where the model has no
+/// index that holds a block (`select_worker_scanned` and
+/// `select_worker_with_tokens`, `model_gateway/src/policies/cache_aware.rs`).
 ///
 /// Under the preset, whose prefix stage reads cache events too, the index
 /// speaks for those workers, as before: the prompt takes its draws.
@@ -357,7 +359,8 @@ async fn a_started_engine_that_reads_sent_prefixes_alone_places_by_them_beside_t
             }
         }
     }
-    let alone = AppliedSpec::validate(&document).expect("the document validates");
+    let keyed = keyed_by_block(document);
+    let alone = AppliedSpec::validate(&keyed).expect("the document validates");
     let places = placed_beside_blocks(alone).await;
     assert_eq!(places, [places[0]; 32], "the worker its first went to");
 

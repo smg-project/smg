@@ -144,7 +144,7 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
         Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
         PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
@@ -283,11 +283,11 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
-    // The cache-aware preset over one prompt at every turn, under a host
-    // that lends no tree. Asked by the one call (`--entry place`), a turn
-    // is named its worker by the engine's record of sent prefixes. Under
-    // `--entry place_text` the prompt is stated as text, hashed by its
-    // windows and read from the same record.
+    // The cache-aware preset over one prompt at every turn, under a tree
+    // index and a host that lends no tree and keeps no index. A turn is
+    // named no holder, asked by the one call (`--entry place`) or with its
+    // prompt stated as text (`--entry place_text`): the preset's other
+    // stages decide it.
     Cell {
         name: "cache_aware_one_prompt",
         document: || preset("cache_aware"),
@@ -302,9 +302,12 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The cache-aware preset under a hash index and a host that lends no
+    // tree and no placement map: a turn is named its worker by the
+    // engine's record of sent prefixes, and its pick is written there.
     Cell {
         name: "cache_aware_recorded",
-        document: || preset("cache_aware"),
+        document: || keyed_by_block("cache_aware"),
         caller: Some(conversations::caller),
         fits: conversations::fits,
         words: conversations::words,
@@ -563,6 +566,20 @@ fn preset(name: &str) -> PolicySpec {
     PolicySpec::preset(name).expect("a preset's name")
 }
 
+/// The preset `name` under a hash index whose view holds a boundary at
+/// every block, as deep as a request carries hashes. The engine's record
+/// of sent prefixes then holds a request by one key a block, the keys a
+/// tree index's record holds, and a decision that is named its rows can
+/// read and write it. Under a tree index such a decision reads no record.
+fn keyed_by_block(name: &str) -> PolicySpec {
+    let mut document = preset(name);
+    let applied = AppliedSpec::validate(&document).expect("a preset validates");
+    let (block, deepest) = (applied.block_size(), document.view.max_block_hashes);
+    document.view.boundaries = (1..=deepest).map(|blocks| blocks * block).collect();
+    document.index.entry("*".into()).or_default().kind = IndexKind::Hash;
+    document
+}
+
 /// The pair document of a round-robin prefill beside the hash ring's
 /// decode: the decode's side alone reads a request's target source.
 fn ring_decode() -> PolicySpec {
@@ -599,7 +616,8 @@ fn sent_cost() -> PolicySpec {
 /// `untold` for the sticky override's rule: a pinned request is kept from
 /// the profile, and its prompt is handed to no record. Under `told`, the
 /// rule's default, a pinned request is the profile's own: it is named its
-/// prompt's holders, and its prompt is handed to the record for its worker.
+/// prompt's holders, and its prompt is written for its worker where the
+/// profile's own decisions write theirs.
 fn sessions_over(name: &str, kept: RulePlaced) -> PolicySpec {
     let mut document = preset("manual");
     document.profiles = preset(name).profiles;

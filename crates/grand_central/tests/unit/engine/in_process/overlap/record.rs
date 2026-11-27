@@ -1,6 +1,8 @@
 //! The engine's record of sent prefixes: a list of no worker, for which none is
 //! made, and the block size the indexes report, which moves its bound.
 
+use std::cell::Cell;
+
 use super::*;
 
 /// A list of no worker is read no table: its request is named no holder, no
@@ -14,6 +16,42 @@ fn a_list_of_no_worker_keeps_no_record() {
     assert!(bed.holders(&asked, NOW).is_empty());
     assert!(bed.affinity.records.lock().is_empty());
     assert_eq!(host.asked.load(Ordering::Relaxed), 0);
+}
+
+/// A decision that is named its rows asks for no block hash over a list of
+/// no worker. The read of such a list's table returns ahead of the naming's
+/// two tests, so the table keeps `false` for both answers: its naming looks
+/// no index up and asks for no hashes. A request whose making left its
+/// hashes to the naming stays unhashed there.
+#[test]
+fn a_naming_over_a_list_of_no_worker_asks_for_no_hashes() {
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 0);
+    let empty = PromptHashes::default();
+    let asked = Cell::new(0);
+    decide_hashed(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&empty, 7, NOW),
+        None,
+        |_| None,
+        || None,
+        |_| true,
+        || {
+            asked.set(asked.get() + 1);
+            None
+        },
+        &|_, _| None,
+        Instant::now,
+        |_| shed(),
+    );
+    assert_eq!(asked.get(), 0, "the prompt's hashes are not asked for");
+    let standing = bed.pool.table.load();
+    let table = standing.as_deref().expect("the list's table");
+    assert!(!table.lookup && !table.hashes, "both answers stand false");
 }
 
 /// The record's bound is the index's size in blocks of the size the

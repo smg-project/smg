@@ -37,7 +37,7 @@ use crate::{
         decision_engine::DecisionEngine,
         in_process::{
             lists::PublishedList,
-            single::tests::{decided, hearing, pool, request, Asks, Heard},
+            single::tests::{decided, hearing, keyed_by_block, pool, request, Asks, Heard},
             InProcess,
         },
         prompt_hashes::HashSeeds,
@@ -827,7 +827,7 @@ fn a_worker_given_another_id_leaves_the_id_it_shared_standing() {
 fn a_join_and_a_leave_of_the_follow_forget_the_ids_sent_prefixes() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
     let engine = InProcess::new(spec);
     let registry = registry(0);
     engine.set_registry(handed(&registry));
@@ -879,7 +879,7 @@ fn a_join_and_a_leave_of_the_follow_forget_the_ids_sent_prefixes() {
 fn a_whole_read_forgets_the_sent_prefixes_of_an_id_that_stands_no_more() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
     let engine = InProcess::new(spec);
     let registry = registry(0);
     engine.set_registry(handed(&registry));
@@ -934,7 +934,7 @@ fn a_whole_read_forgets_the_sent_prefixes_of_an_id_that_stands_no_more() {
 fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
     let engine = InProcess::new(spec);
     let registry = registry(8);
     engine.set_registry(handed(&registry));
@@ -1013,7 +1013,7 @@ fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
 async fn a_record_leaves_once_no_worker_states_its_model() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
     let engine = Arc::new(InProcess::new(spec));
     let registry = registry(2);
     engine.set_registry(handed(&registry));
@@ -1074,7 +1074,7 @@ async fn a_record_of_a_model_listed_behind_the_first_stays() {
     const SHARED: &str = "model-s";
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
     let engine = Arc::new(InProcess::new(spec));
     let registry = registry(2);
     engine.set_registry(handed(&registry));
@@ -1143,7 +1143,7 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
     const SHARED: &str = "model-s";
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
     let engine = InProcess::new(spec);
     let registry = registry(2);
     let host = Arc::new(Counting {
