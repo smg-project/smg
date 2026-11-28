@@ -3735,8 +3735,9 @@ async fn no_row_of_the_cache_trace_carries_a_registered_address_whole() {
 /// decision, the event-driven decision, the warm-up slice and diversion, and
 /// both hash decisions. Each names its worker masked.
 #[test]
-#[traced_test]
 fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // What tells each line among the test's lines.
     const LINES: [(&str, &[&str]); 8] = [
         (
@@ -3837,7 +3838,7 @@ fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
     let novel: Vec<u32> = (100..116).collect();
     route_tokens(&policy, &workers, &novel);
 
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let written = |told_by: &[&str]| -> Vec<&str> {
             lines
                 .iter()

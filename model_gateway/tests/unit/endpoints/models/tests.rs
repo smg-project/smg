@@ -961,9 +961,10 @@ fn the_bearer_scheme_is_case_insensitive_and_a_short_header_falls_through() {
 /// An upstream at an address with a query whose model list is no JSON:
 /// the line about it does not repeat the query. The HTTP client's text of
 /// a failed body read ends with the request URL too.
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     #[expect(
@@ -989,6 +990,6 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
     server.abort();
 
     assert!(models.is_none());
-    assert!(logs_contain("Failed to parse upstream models"));
-    assert!(!logs_contain("s3cret"));
+    assert!(logs.contain("Failed to parse upstream models"));
+    assert!(!logs.contain("s3cret"));
 }

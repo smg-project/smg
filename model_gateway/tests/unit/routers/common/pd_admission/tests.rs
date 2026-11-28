@@ -276,16 +276,17 @@ async fn a_zero_wait_sheds_without_sleeping() {
 
 /// A decode worker that reports no window is announced once, as a WARN,
 /// with the gauge at zero; one that reports a window publishes it.
-#[tracing_test::traced_test]
 #[test]
 fn an_unreported_window_is_announced_and_published_as_zero() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use crate::observability::metrics::test_support::render_with_recorder;
 
     let rendered = render_with_recorder(|| {
         announce_decode_window(decode_worker("grpc://127.0.0.1:9907", None).as_ref());
         announce_decode_window(decode_worker("grpc://127.0.0.1:9908", Some(64)).as_ref());
     });
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let warned: Vec<&&str> = lines
             .iter()
             .filter(|line| line.contains("PD admission is off for this decode worker"))
@@ -311,9 +312,10 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
 
 /// Only decode workers carry the gate's window; a prefill worker without
 /// one is not announced.
-#[tracing_test::traced_test]
 #[test]
 fn only_decode_workers_are_announced() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use crate::observability::metrics::test_support::render_with_recorder;
 
     let prefill: Arc<dyn Worker> = Arc::new(
@@ -325,7 +327,7 @@ fn only_decode_workers_are_announced() {
             .build(),
     );
     let rendered = render_with_recorder(|| announce_decode_window(prefill.as_ref()));
-    assert!(!logs_contain("PD admission is off"));
+    assert!(!logs.contain("PD admission is off"));
     assert!(!rendered.contains("smg_pd_admission_window{"), "{rendered}");
 }
 

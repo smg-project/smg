@@ -1248,8 +1248,9 @@ mod tests {
 
     /// The selection's debug line names the worker it selected masked.
     #[test]
-    #[tracing_test::traced_test]
     fn the_selection_line_names_the_worker_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let workers = [
             make_worker("http://user:s3cret@a:8000/v1?token=s3cret"),
             make_worker("http://user:s3cret@b:8000/v1?token=s3cret"),
@@ -1258,10 +1259,10 @@ mod tests {
             .select_worker(&workers, &SelectWorkerInfo::default())
             .expect("one of two healthy workers");
         let host = ["a", "b"][selected];
-        assert!(logs_contain(&format!(
+        assert!(logs.contain(&format!(
             "least_load selected http://***@{host}:8000/v1 (score"
         )));
-        assert!(!logs_contain("s3cret"));
+        assert!(!logs.contain("s3cret"));
     }
 
     /// Invalid or incomplete rank capacity falls back to the fleet input rate.

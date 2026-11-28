@@ -2397,7 +2397,6 @@ mod processor_kwargs_tests {
 #[cfg(test)]
 mod unsupported_model_tests {
     use llm_tokenizer::MockTokenizer;
-    use tracing_test::traced_test;
 
     use super::{tests::pipeline_settings, *};
 
@@ -2579,8 +2578,9 @@ mod unsupported_model_tests {
     /// own default, `-1`, and a rate inside the range, its edges included,
     /// stay silent.
     #[test]
-    #[traced_test]
     fn a_start_rate_the_interval_walk_does_not_take_is_warned() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         for (stated, rate, warned) in [
             ("0.2", Some(0.2), false),
             ("5", Some(5.0), false),
@@ -2600,7 +2600,7 @@ mod unsupported_model_tests {
                 "{stated}"
             );
             let field = format!("stated=\"{stated}\"");
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let said: Vec<&&str> = lines.iter().filter(|line| line.contains(&field)).collect();
                 let named = said
                     .iter()
@@ -2880,8 +2880,9 @@ mod unsupported_model_tests {
     /// walk does not take draws no warning from a pipeline that walks no
     /// clip, and the one warning from a pipeline that can be handed one.
     #[tokio::test]
-    #[traced_test]
     async fn a_start_rate_is_read_only_where_a_video_can_be_handed_in() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let dir = tempfile::Builder::new()
             .prefix("minimax-m3-")
             .tempdir()
@@ -2908,7 +2909,7 @@ mod unsupported_model_tests {
             let pipeline = WorkerMediaPipeline::new(settings, tokenizer).await.unwrap();
             assert_eq!(pipeline.components.video_start_fps, None, "{stated}");
             let field = format!("stated=\"{stated}\"");
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 match lines.iter().filter(|line| line.contains(&field)).count() {
                     said if said == warnings => Ok(()),
                     said => Err(format!("{stated}: {said} warning lines, not {warnings}")),
