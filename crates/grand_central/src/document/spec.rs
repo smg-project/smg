@@ -31,8 +31,9 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 
-// The crate's own paths through this module still name the type here.
-pub(crate) use crate::document::applied::AppliedSpec;
+// No code of this module names the applied generation: the import serves its two doc links.
+#[cfg(doc)]
+use crate::document::applied::AppliedSpec;
 use crate::{
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
     stages::{

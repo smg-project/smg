@@ -12,7 +12,7 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::document::spec::{AppliedSpec, PolicySpec};
+use crate::document::{applied::AppliedSpec, spec::PolicySpec};
 // Named by the cases that run under debug assertions alone.
 #[cfg(debug_assertions)]
 use crate::engine::view::WorkerId;
