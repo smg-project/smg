@@ -41,6 +41,12 @@
 //! A row records the handoff's form on its encoders. The gateway reads a
 //! prefill's form as it reads an encoder's, from the runtime, so a prefill
 //! here states the form its runtime's encoders state in the row.
+//!
+//! The recorder writes three forms, and this crate's encode rule reads two
+//! of them, a push and a rendezvous. A row with an encoder of the third, a
+//! prepared input, loads with its sheet and is not replayed: the replay
+//! names the row and its first such encoder as one defect, and goes on to
+//! the sheet's other rows.
 
 use std::{sync::Arc, time::Instant};
 
@@ -76,12 +82,16 @@ const PERMANENT: [&str; 3] = [
     "encode_vision_unsupported",
 ];
 
-/// The form a row records for a runtime's encode handoff.
+/// The form a row records for a runtime's encode handoff: one of the three
+/// the recorder writes.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Form {
     Push,
     Rendezvous,
+    /// `prepared_input` in a row. This crate has no word for the form
+    /// ([`handoff`]).
+    PreparedInput,
 }
 
 /// An encoder as the gateway reads it from its registration, and whether
@@ -89,7 +99,8 @@ enum Form {
 #[derive(Debug, Deserialize)]
 struct Encoder {
     runtime: String,
-    /// `None` when its runtime states no form.
+    /// `None` where the row records no form: its runtime states none, or
+    /// states the third and the encoder does not advertise it.
     handoff: Option<Form>,
     ec_producer: bool,
     connector: Option<String>,
@@ -184,35 +195,51 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-fn handoff(form: Option<Form>) -> EncodeHandoff {
+/// A row's form in this crate's words: `None` for the one form this crate
+/// has no word for, a prepared input.
+fn handoff(form: Option<Form>) -> Option<EncodeHandoff> {
     match form {
-        Some(Form::Push) => EncodeHandoff::Push,
-        Some(Form::Rendezvous) => EncodeHandoff::Rendezvous,
-        None => EncodeHandoff::None,
+        Some(Form::Push) => Some(EncodeHandoff::Push),
+        Some(Form::Rendezvous) => Some(EncodeHandoff::Rendezvous),
+        Some(Form::PreparedInput) => None,
+        None => Some(EncodeHandoff::None),
     }
 }
 
 /// Each worker's end of the encode handoff in this crate's shape: the
-/// encoders', then the prefills'. `None` when the encoders of one runtime
-/// state two forms, which leaves its prefills no one form.
-fn offers(row: &Row) -> Option<(Vec<EncodeOffer>, Vec<EncodeOffer>)> {
+/// encoders', then the prefills'. A row has none, and the error says why,
+/// when an encoder states the form this crate has no word for, or when the
+/// encoders of a prefill's runtime state two forms, which leaves that
+/// prefill no one form.
+fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
+    let mut forms = Vec::with_capacity(row.encoders.len());
+    for (at, encoder) in row.encoders.iter().enumerate() {
+        let Some(form) = handoff(encoder.handoff) else {
+            return Err(format!(
+                "encoder {at} states the prepared-input form, which this crate's encode rule does not read: the row is not replayed"
+            ));
+        };
+        forms.push(form);
+    }
     let form_of = |runtime: &str| {
         let mut stated = row
             .encoders
             .iter()
-            .filter(|encoder| encoder.runtime == runtime)
-            .map(|encoder| encoder.handoff);
+            .zip(&forms)
+            .filter(|(encoder, _)| encoder.runtime == runtime)
+            .map(|(_, form)| *form);
         let first = stated.next();
         stated
             .all(|form| Some(form) == first)
-            .then_some(first.flatten())
+            .then_some(first.unwrap_or_default())
     };
     let encoders = row
         .encoders
         .iter()
-        .map(|encoder| {
+        .zip(&forms)
+        .map(|(encoder, form)| {
             let mut offer = EncodeOffer::default();
-            offer.handoff = handoff(encoder.handoff);
+            offer.handoff = *form;
             offer.producer = encoder.ec_producer;
             offer.consumer = false;
             offer.connector.clone_from(&encoder.connector);
@@ -225,22 +252,25 @@ fn offers(row: &Row) -> Option<(Vec<EncodeOffer>, Vec<EncodeOffer>)> {
         .iter()
         .map(|prefill| {
             let mut offer = EncodeOffer::default();
-            offer.handoff = handoff(form_of(&prefill.runtime)?);
+            offer.handoff = form_of(&prefill.runtime)?;
             offer.producer = false;
             offer.consumer = prefill.ec_consumer;
             offer.connector.clone_from(&prefill.connector);
             offer.references = false;
             Some(offer)
         })
-        .collect::<Option<Vec<_>>>()?;
-    Some((encoders, prefills))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "the encoders of one runtime state two forms".to_string())?;
+    Ok((encoders, prefills))
 }
 
 /// What of the encode rule's part of one row does not replay, request by
-/// request.
+/// request. A row with no offers in this crate's shape ([`offers`]) is not
+/// replayed: the one line says why.
 fn replay(row: &Row) -> Vec<String> {
-    let Some((of_encoders, of_prefills)) = offers(row) else {
-        return vec!["the encoders of one runtime state two forms".to_string()];
+    let (of_encoders, of_prefills) = match offers(row) {
+        Ok(offers) => offers,
+        Err(why) => return vec![why],
     };
     let classes = EncodeClasses::derive(
         row.encoders

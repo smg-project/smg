@@ -29,7 +29,9 @@
 //! verdicts state.
 //! An encode-pair row holds the gateway's answers to requests that carry
 //! encode items. The encode rule's part of each answer replays: the
-//! encoders a prefill is handed items by.
+//! encoders a prefill is handed items by. A row with an encoder of the
+//! form that rule does not read, a prepared input, is not replayed: it is
+//! a defect by its name, and the replay goes on to its sheet's other rows.
 //! A sticky rank row holds the rank each request of one grouped worker was
 //! pinned to by its key. Two hashes place no key alike, so it must replay
 //! with the requests of one key on one rank, and a counted row count for
@@ -1316,7 +1318,9 @@ fn a_sheet_of_a_policy_no_module_replays_is_a_defect() {
 /// class's ready encoders out is a defect of the rule's part, and so is an
 /// encoder offered to a request that carries no item. An offered encoder
 /// that is not ready, and a permanent gap's refusal beside a class that
-/// serves the request, are a defect of each part. A copied row is its
+/// serves the request, are a defect of each part. A row in which the
+/// encoders of a prefill's runtime state two forms is one defect of its
+/// own, and none of its requests is replayed. A copied row is its
 /// sheet's row under one renaming of its runtimes: other names in the same
 /// order are no defect, two names made one are.
 #[test]
@@ -1373,6 +1377,18 @@ fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
         matches!(read.as_slice(), [one] if one.contains("carries no item")),
         "{read:#?}"
     );
+    // The second encoder of the first prefill's runtime, a push like the
+    // first, records a rendezvous.
+    let two_forms = defects_of(placed, &|row| {
+        let form = row.pointer_mut("/encoders/1/handoff");
+        *form.expect("the second encoder's form") = Value::from("rendezvous");
+    });
+    assert_eq!(
+        two_forms,
+        [format!(
+            "sheet: {placed}: the encoders of one runtime state two forms"
+        )]
+    );
 
     let held = classic::pair_index::copied_row_defects;
     assert_eq!(held(inline, inline, "sheet"), Vec::<String>::new());
@@ -1385,6 +1401,64 @@ fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
     assert!(defects
         .iter()
         .all(|defect| defect.contains("under one renaming")));
+}
+
+/// A sheet with an encoder of the recorder's third form, a prepared input,
+/// is a sheet of these rows all the same: it loads, and each of its rows
+/// counts. A row with such an encoder is not replayed: it is one defect, by
+/// the row's name and the place of its first such encoder, be that the
+/// row's last. The replay goes on behind such a row: a defect of a later
+/// row is found.
+#[test]
+fn an_encode_pair_sheet_with_a_prepared_input_encoder_loads_and_names_its_row() {
+    let inline = classic::encode_pair::INLINE;
+    let (rows, defects) = replay_sheet(inline, "sheet");
+    assert_eq!(defects, Vec::<String>::new(), "the copied rows replay");
+    let mut sheet: Value = serde_json::from_str(inline).expect("the inline sheet");
+    let all = sheet.get_mut("rows").and_then(Value::as_array_mut);
+    let all = all.expect("its rows");
+    // Of the first row's four encoders, the second and the third record the
+    // third form. Of the third row's three encoders, the last alone does.
+    let placed = "two-runtimes-the-items-go-to-the-encoders-of-the-pushing-pair";
+    let fewer = "push-a-prefill-takes-the-encoders-of-its-connector-the-one-that-holds-fewer";
+    let mut record = |at: usize, name: &str, encoders: usize, places: &[usize]| {
+        let row = all.get_mut(at).expect("the row");
+        assert_eq!(row.get("name").and_then(Value::as_str), Some(name));
+        let count = row.get("encoders").and_then(Value::as_array).map(Vec::len);
+        assert_eq!(count, Some(encoders));
+        for place in places {
+            let form = row.pointer_mut(&format!("/encoders/{place}/handoff"));
+            *form.expect("the encoder's form") = Value::from("prepared_input");
+        }
+    };
+    record(0, placed, 4, &[1, 2]);
+    record(2, fewer, 3, &[2]);
+    // The last row: an encoder is offered to its request that carries no
+    // item, a defect the replay finds only where it goes on behind the two
+    // rows.
+    let bare = "an-encoder-whose-runtime-states-no-handoff-serves-no-item";
+    let last = all.last_mut().expect("a last row");
+    assert_eq!(last.get("name").and_then(Value::as_str), Some(bare));
+    let offered = last.pointer_mut("/outcome/sequence/2/placed/offered");
+    *offered.expect("the offered encoders") = Value::from(vec![0]);
+    let (with_them, defects) = replay_sheet(&sheet.to_string(), "sheet");
+    assert_eq!(
+        with_them, rows,
+        "the sheet loads and each of its rows counts"
+    );
+    let skipped = |name: &str, place: usize| {
+        format!(
+            "sheet: {name}: encoder {place} states the prepared-input form, which this crate's encode rule does not read: the row is not replayed"
+        )
+    };
+    assert!(
+        matches!(defects.as_slice(), [first, third, later]
+            if *first == skipped(placed, 1)
+                && *third == skipped(fewer, 2)
+                && later.starts_with(&format!("sheet: {bare}: "))
+                && later.contains("carries no item")),
+        "{defects:#?}"
+    );
 }
 
 /// A sheet whose head names no commit it was recorded from is a defect by
