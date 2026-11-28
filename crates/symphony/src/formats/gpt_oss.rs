@@ -466,40 +466,36 @@ mod tests {
         }
     }
 
-    /// The word is this table's own: every registry table whose layout writes text after the
-    /// thought's close still reads a prompt that ends with that close and that text as a closed
-    /// thought, as it did before this table said that its close ends every message.
+    /// The word is this table's own: every other table of the registry whose layout writes text
+    /// after the thought's close still reads a prompt that ends with that close and that text as
+    /// a closed thought. The walk passes this table by its name, so it holds where the registry
+    /// lists the table, and it counts the tables it read, so it does not hold by reading none.
     #[test]
-    fn the_close_and_its_text_still_read_closed_in_every_registry_table() {
+    fn the_close_and_its_text_still_read_closed_in_every_other_registry_table() {
         use crate::formats::registry::Table;
-        let closed: Vec<&str> = Table::ALL
-            .into_iter()
-            .filter(|table| {
-                let format = table.format();
-                let Some(thought) = format.layout().and_then(|layout| layout.thought.as_ref())
-                else {
-                    return false;
-                };
-                let Some(close) = thought.close.as_deref() else {
-                    return false;
-                };
-                !thought.after.is_empty()
-                    && format.thought_closed(&format!("x{close}{}", thought.after))
-            })
-            .map(Table::name)
-            .collect();
-        assert_eq!(
-            closed,
-            [
-                "qwen3",
-                "qwen3_tagged",
-                "seed_oss",
-                "minicpm5",
-                "dots3",
-                "glm4",
-                "longcat",
-                "muse_spark"
-            ]
+        let own = gpt_oss();
+        let mut read = 0;
+        for table in Table::ALL {
+            let format = table.format();
+            let Some(thought) = format.layout().and_then(|layout| layout.thought.as_ref()) else {
+                continue;
+            };
+            let Some(close) = thought.close.as_deref() else {
+                continue;
+            };
+            if thought.after.is_empty() || table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                format.thought_closed(&format!("x{close}{}", thought.after)),
+                "{}",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "no table of the registry writes text after its thought's close"
         );
     }
 
