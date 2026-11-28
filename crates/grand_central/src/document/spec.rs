@@ -487,8 +487,10 @@ pub struct ViewSpec {
     #[schemars(length(max = 256), inner(length(min = 1)))]
     #[schemars(extend("uniqueItems" = true))]
     pub zones: Vec<String>,
-    /// The engine families a stage may tell apart, spelled as a worker's
-    /// registration spells its own. A worker's row names its family by its
+    /// The engine families a stage may tell apart, each named as the host
+    /// names a worker's family. A host that keeps worker objects names a
+    /// family as the worker crate names the worker's runtime, in whatever
+    /// spelling it registered. A worker's row names its family by its
     /// position in this list, from 1; a worker whose family this list does
     /// not name reads 0. At most 64; empty for none, where every row reads
     /// 0.

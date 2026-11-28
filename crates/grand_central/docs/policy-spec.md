@@ -107,6 +107,7 @@ Some fields have rules of their own:
 - **`block_size`.** It applies when a token request gives no block size. Omitted, the prefix stages fall back to 16. A text request states its own window, in bytes. Where the engine hashes the text itself, that window is four bytes for each token of the block size.
 - **`boundaries`.** A `hash` index entry requires at least one. Where a `consistent-hash` scorer sets `prefix_tokens`, that depth and every boundary must hold one whole block at least and `max_block_hashes` whole blocks at most.
 - **`labels`.** A label is `key` or `key=value`, with no empty side.
+- **`engines`.** A family is a runtime, named as the worker crate names it. The standalone controller reads a registered runtime that way. An entry in another spelling names no worker. Unless the list holds that crate's name too, the runtime's workers read position 0, and `smg_grand_central_members_outside_list` counts them.
 
 An applied spec can read fewer block hashes than `max_block_hashes`:
 
@@ -596,6 +597,7 @@ Workers of the standalone service pair by their labels:
 
 - Over the registration RPC, the pairing descriptor accepts only a bootstrap port. The runtime comes from `spec.runtime`.
 - The pair rule and the encode classes read that name as the worker crate does. Two spellings of one runtime are one runtime to both. That crate's word for no runtime states none, like a row that names none. Another name it does not know is compared as written.
+- The controller's count of members outside the `engines` list reads the name the same way. So does its registration's check of a scrape family against the runtime.
 - A worker registered this way, or found by the controller's own discovery, pairs by what its labels report, as a gateway reads them.
 - The labels report its transfer backend or `kv_connector`, its version, its KV layout facts and its operator's `pairing_protocol`.
 - The controller's discovery writes a found worker's pairing protocol and KV connector among that worker's labels.

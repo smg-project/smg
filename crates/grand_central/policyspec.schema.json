@@ -149,7 +149,7 @@
           "uniqueItems": true
         },
         "engines": {
-          "description": "The engine families a stage may tell apart, spelled as a worker's\nregistration spells its own. A worker's row names its family by its\nposition in this list, from 1; a worker whose family this list does\nnot name reads 0. At most 64; empty for none, where every row reads\n0.",
+          "description": "The engine families a stage may tell apart, each named as the host\nnames a worker's family. A host that keeps worker objects names a\nfamily as the worker crate names the worker's runtime, in whatever\nspelling it registered. A worker's row names its family by its\nposition in this list, from 1; a worker whose family this list does\nnot name reads 0. At most 64; empty for none, where every row reads\n0.",
           "type": "array",
           "items": {
             "type": "string",
