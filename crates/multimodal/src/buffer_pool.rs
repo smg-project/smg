@@ -7,10 +7,11 @@
 //! mapping, or pages the allocator had given back), so every request faulted
 //! them in page by page and the kernel zeroed each page right before the
 //! producer overwrote it: about 5,200 minor faults and 20 MB of page zeroing
-//! per 1024x768 request. The producers write every byte they ask for, so
-//! nothing in those buffers has to be zero: this pool keeps them. A producer
-//! takes a buffer of the length it needs and fills it; the buffer comes back
-//! when the request is done with it: the frame dropped
+//! per 1024x768 request. Most producers write every byte they ask for, so
+//! nothing in their buffers has to be zero: this pool keeps them. A producer
+//! takes a buffer of the length it needs and fills it (one that may leave a
+//! byte unwritten takes its buffer cleared, `take_zeroed`); the buffer
+//! comes back when the request is done with it: the frame dropped
 //! ([`ImageFrame`](crate::types::ImageFrame) returns its pixels), the wire
 //! payload sent ([`recycled_bytes`]), the patches written in another dtype
 //! ([`EncoderInput::into_bytes_as`](crate::encoder_inputs::EncoderInput::into_bytes_as)).
@@ -41,9 +42,10 @@
 //! holds. A host that never calls it keeps the idle buffers for the life of
 //! the process.
 //!
-//! In a debug build a buffer is handed out filled with [`SENTINEL`] rather
-//! than a previous request's bytes, so a producer that left a byte unwritten
-//! shows it in every test that compares its output with a reference.
+//! In a debug build a plain take is handed out filled with [`SENTINEL`]
+//! rather than a previous request's bytes, so a producer that left a byte
+//! unwritten shows it in every test that compares its output with a
+//! reference; a cleared take reads zero in every build.
 
 use std::{
     collections::TryReserveError,
@@ -180,6 +182,24 @@ impl BufferPool {
         self.sized(len, zeroed)
     }
 
+    /// A buffer of `len` zero bytes, for a producer that may leave some of
+    /// them unwritten. A kept buffer is cleared here; a fresh one is the
+    /// zeroed allocation the producer had without the pool, of the whole
+    /// class as in [`Self::take`].
+    pub(crate) fn take_zeroed(&self, len: usize) -> Vec<u8> {
+        let Some(capacity) = class_capacity(len) else {
+            return vec![0u8; len];
+        };
+        let Some(mut buf) = self.kept(capacity) else {
+            let mut buf = vec![0u8; capacity];
+            buf.truncate(len);
+            return buf;
+        };
+        buf.clear();
+        buf.resize(len, 0);
+        buf
+    }
+
     /// The buffer of both takes; `fresh` allocates a zeroed one.
     fn sized<E>(
         &self,
@@ -293,6 +313,11 @@ pub(crate) fn take(len: usize) -> Vec<u8> {
 /// [`BufferPool::try_take`] on the process's pool.
 pub(crate) fn try_take(len: usize) -> Result<Vec<u8>, TryReserveError> {
     shared().try_take(len)
+}
+
+/// [`BufferPool::take_zeroed`] on the process's pool.
+pub(crate) fn take_zeroed(len: usize) -> Vec<u8> {
+    shared().take_zeroed(len)
 }
 
 /// [`BufferPool::take_empty`] on the process's pool.
@@ -457,6 +482,25 @@ mod tests {
         let other = pool.take(SMALLEST);
         assert_ne!(other.as_ptr(), address);
         assert_eq!(pool.held(), 2 * SMALLEST);
+    }
+
+    #[test]
+    fn a_zeroed_take_clears_a_kept_buffer() {
+        let pool = BufferPool::new();
+        let mut buf = pool.take(2 * SMALLEST);
+        buf.fill(0x17);
+        let address = buf.as_ptr();
+        pool.recycle(buf);
+        // A shorter length of the same class: the same buffer, zero in
+        // every byte handed out.
+        let again = pool.take_zeroed(SMALLEST + 1);
+        assert_eq!(again.as_ptr(), address);
+        assert_eq!(again.len(), SMALLEST + 1);
+        assert!(again.iter().all(|&byte| byte == 0));
+        // A fresh buffer of a class and one outside the pooled range are
+        // zeroed allocations.
+        assert!(pool.take_zeroed(SMALLEST).iter().all(|&byte| byte == 0));
+        assert!(pool.take_zeroed(SMALLEST - 1).iter().all(|&byte| byte == 0));
     }
 
     #[test]

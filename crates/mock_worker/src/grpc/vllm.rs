@@ -38,6 +38,7 @@ use crate::{
 /// beside a record file ([`script::recorded_info`]).
 const MODEL_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetModelInfo";
 const SERVER_INFO_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetServerInfo";
+const TOKENIZER_CALL: &str = "/vllm.grpc.engine.VllmEngine/GetTokenizer";
 
 /// The model of a record file made on this wire ([`super::recorded_model`]).
 pub(super) fn recorded_model() -> Option<super::RecordedModel> {
@@ -359,7 +360,7 @@ impl VllmEngine for MockScheduler {
         if let Some(recorded) = script::recorded_info(MODEL_INFO_CALL) {
             let mut info = vllm::GetModelInfoResponse::decode(recorded.as_slice())
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
-            if self.cfg.tokenizer_path != self.cfg.model_id {
+            if super::own_tokenizer(&self.cfg) {
                 info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
             }
             return Ok(Response::new(info));
@@ -502,7 +503,12 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        Err(Status::unimplemented("mock-worker"))
+        // A replay hands back the fetch its record holds; the mock has no
+        // tokenizer artifacts of its own to serve.
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+            Some(chunks) => Ok(Response::new(chunks)),
+            None => Err(Status::unimplemented("mock-worker")),
+        }
     }
 
     async fn subscribe_kv_events(

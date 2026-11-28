@@ -26,7 +26,6 @@ use smg_grpc_client::{
 };
 use tokio::task::JoinHandle;
 use tonic::{transport::Server, Request, Response, Status};
-use tracing_test::traced_test;
 
 use super::*;
 use crate::routers::grpc::{backend_client::BasicWorkerBuilder, test_engine::serve_on_loopback};
@@ -465,9 +464,10 @@ async fn the_subscription_asks_for_load_records_before_the_first_batch() {
 /// when no worker of it publishes; the worker carries a gauge from the
 /// answer until it leaves. Its removal finds the task ended and frees the
 /// slot itself, with the index of the model's last events subscription.
-#[traced_test]
 #[test]
 fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
     fn gauge(handle: &PrometheusHandle, worker_url: &str) -> Option<f64> {
@@ -523,7 +523,7 @@ fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
             // reason and says when the model reaches the tree; the
             // subscription's start line names the model too, so the
             // checks are scoped to the refusal's line.
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let line = lines
                     .iter()
                     .find(|line| line.contains("does not implement SubscribeKvEvents"))

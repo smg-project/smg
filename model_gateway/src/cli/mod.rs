@@ -645,9 +645,11 @@ struct RoutingArgs {
     /// transfer protocol. `lenient` refuses only a known difference in
     /// runtime, transport or KV layout (unknown components and engine
     /// versions pair with anything); `strict` also refuses unknown
-    /// components and version differences; `off` compares nothing of it.
-    /// On the gRPC wire two known runtimes never pair, in any mode: its
-    /// requests are in the runtime's own message type.
+    /// components and version differences; `off` compares nothing of it,
+    /// except prepared-input (`sglang_prepared_key`) compatibility so managed
+    /// and unmanaged workers never mix. On the gRPC wire two known runtimes
+    /// never pair, in any mode: its requests are in the runtime's own message
+    /// type.
     #[arg(
         long,
         value_parser = ["off", "lenient", "strict"],
@@ -1345,7 +1347,8 @@ struct ServingArgs {
     /// validation defers to the worker, and the provider profile's request
     /// normalization (which the buffered path applies) is skipped. This also
     /// bounds the transcription audio held for one resend after a pre-response
-    /// connection failure; 0 disables both kinds of buffering.
+    /// connection failure and for the retries that take a failed transcription
+    /// to another worker; 0 disables both kinds of buffering.
     #[arg(long, default_value_t = 1_048_576, help_heading = "Request Handling")]
     max_buffered_request_bytes: u64,
 

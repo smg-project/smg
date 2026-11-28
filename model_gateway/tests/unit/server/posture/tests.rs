@@ -221,20 +221,22 @@ fn a_plaintext_mesh_logs_the_warning_on_a_keyed_start() {
     assert!(logs_contain("mesh listener on 10.0.0.7:39527"));
 }
 
-#[traced_test]
 #[test]
 fn a_keyed_start_logs_nothing() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     log_open_posture(&keyed(), &keyed(), true, Some(&listener()), None, None);
 
-    assert!(!logs_contain("SECURITY POSTURE"));
+    assert!(!logs.contain("SECURITY POSTURE"));
 }
 
 /// The sources record names where each secret came from and how many
 /// entries a tenant source held; a secret that was not given has no
 /// field. The record never sees a value, so it cannot carry one.
-#[traced_test]
 #[test]
 fn the_sources_record_names_sources_alone() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     log_secret_sources(
         &SecretSources {
             api_key: Some(SecretSource::File),
@@ -246,15 +248,13 @@ fn the_sources_record_names_sources_alone() {
         "on (api-key-file, control-plane-api-keys-file)",
     );
 
-    assert!(logs_contain("CREDENTIAL SOURCES"));
-    assert!(logs_contain(
-        "secrets_auto_reload=\"on (api-key-file, control-plane-api-keys-file)\""
-    ));
-    assert!(logs_contain("api_key=\"file\""));
-    assert!(logs_contain("tenant_api_keys=\"env (3 entries)\""));
-    assert!(logs_contain("control_plane_api_keys=\"file (2 entries)\""));
-    assert!(logs_contain("postgres_db_url=\"flag\""));
-    assert!(!logs_contain("redis_url="));
+    assert!(logs.contain("CREDENTIAL SOURCES"));
+    assert!(logs.contain("secrets_auto_reload=\"on (api-key-file, control-plane-api-keys-file)\""));
+    assert!(logs.contain("api_key=\"file\""));
+    assert!(logs.contain("tenant_api_keys=\"env (3 entries)\""));
+    assert!(logs.contain("control_plane_api_keys=\"file (2 entries)\""));
+    assert!(logs.contain("postgres_db_url=\"flag\""));
+    assert!(!logs.contain("redis_url="));
 }
 
 /// The launcher's word in the record, beside the command line's three.
@@ -281,12 +281,13 @@ fn the_gated_routes_record_names_the_routes_in_both_states() {
     assert!(logs_contain("routes=\"GET /config, PUT /rate-limits\""));
 }
 
-#[traced_test]
 #[test]
 fn a_start_without_secrets_logs_no_sources_record() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     assert!(!SecretSources::default().any());
 
     log_secret_sources(&SecretSources::default(), "off");
 
-    assert!(!logs_contain("CREDENTIAL SOURCES"));
+    assert!(!logs.contain("CREDENTIAL SOURCES"));
 }
