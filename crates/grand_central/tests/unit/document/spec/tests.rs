@@ -4,6 +4,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::*;
 use crate::{
+    document::applied::AppliedSpec,
     engine::{
         view::HashKind, Binding, Candidate, Constraints, Engine, Filter, Picker, Plan, PoolFacts,
         RequestFacts, Scorer, Targets, TieBand,

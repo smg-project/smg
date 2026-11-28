@@ -41,7 +41,7 @@ use super::{
     next_applied, InProcess, PoolMembers,
 };
 use crate::{
-    document::spec::AppliedSpec,
+    document::applied::AppliedSpec,
     engine::{
         decision::{Decision, PairSide, ShadowKind},
         explain::{DecisionRecord, Samples},

@@ -13,7 +13,7 @@ use smg_worker::{
 };
 
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
+    document::{applied::AppliedSpec, spec::PolicySpec},
     engine::{
         decision_engine::{Decides, Request, RequestMaker},
         framework::{DecisionScope, Filter},
