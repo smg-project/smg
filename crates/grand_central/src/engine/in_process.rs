@@ -743,13 +743,6 @@ impl InProcess {
         self.document.load().applied
     }
 
-    /// How many values of a list the engine made so far, for a case that
-    /// counts the fills of a cell.
-    #[cfg(test)]
-    pub(super) fn values_made(&self) -> u64 {
-        self.epochs.load(Ordering::Relaxed)
-    }
-
     /// The engine's value of one pool with no records made: `pool` is the
     /// shared list the gateway's registry published for it.
     ///

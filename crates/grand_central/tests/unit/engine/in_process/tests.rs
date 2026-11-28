@@ -9,6 +9,14 @@ use crate::{
     engine::{framework::InTheWay, in_process::lists::PublishedList},
 };
 
+impl InProcess {
+    /// How many values of a list the engine made so far, for a case that
+    /// counts the fills of a cell.
+    pub(super) fn values_made(&self) -> u64 {
+        self.epochs.load(Ordering::Relaxed)
+    }
+}
+
 const MODEL: &str = "model-a";
 
 fn engine_of(document: &PolicySpec) -> InProcess {

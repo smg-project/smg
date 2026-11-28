@@ -5,6 +5,18 @@ mod expiry;
 mod membership;
 mod shards;
 
+impl SessionTable {
+    /// How many workers the table holds as absent, for the cases.
+    pub(crate) fn absent(&self) -> usize {
+        self.absent.lock().len()
+    }
+
+    /// How many ids the table remembers workers had.
+    fn renamed(&self) -> usize {
+        self.renamed.read().len()
+    }
+}
+
 /// A session of the table's own cases, by its value.
 fn s(value: u64) -> Session {
     Session::from_raw(value)

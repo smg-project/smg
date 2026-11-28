@@ -616,18 +616,6 @@ impl Affinity {
         self.left_out.load(Ordering::Relaxed) + records.values().map(left_out).sum::<u64>()
     }
 
-    /// The workers each record holds a place for, by its model, for the
-    /// cases of a host's membership.
-    #[cfg(test)]
-    pub(crate) fn held(&self) -> Vec<(Box<str>, Vec<WorkerId>)> {
-        let records = self.records.lock();
-        let held = |record: &Arc<PrefixRecord>| record.predictor.read().held().collect();
-        records
-            .iter()
-            .map(|(model, record)| (model.clone(), held(record)))
-            .collect()
-    }
-
     /// The record of `model`, made at its first asking with its keys at
     /// `boundaries` ([`PrefixRecord::boundaries`]) and held to the
     /// placements `max_size` tokens make at `size` tokens a block, the size

@@ -1525,12 +1525,6 @@ impl SessionTable {
         }
     }
 
-    /// How many workers the table holds as absent, for the cases.
-    #[cfg(test)]
-    pub(crate) fn absent(&self) -> usize {
-        self.absent.lock().len()
-    }
-
     /// The pins of `old` are `new`'s: a worker that left was registered
     /// again, and a registration makes a new id. One walk of the table on
     /// a rare event. The rule's recovery then rules as for two routable
@@ -1629,12 +1623,6 @@ impl SessionTable {
         let stands = |id: WorkerId| renamed.get(&id).copied().unwrap_or(id);
         entry.follow(stands);
         stands(target)
-    }
-
-    /// How many ids the table remembers workers had.
-    #[cfg(test)]
-    pub(crate) fn renamed(&self) -> usize {
-        self.renamed.read().len()
     }
 
     /// Drops `workers` from every key's pins: the ones that left and did

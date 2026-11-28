@@ -3982,12 +3982,6 @@ impl Binding {
         model_ok && self.covers(phase)
     }
 
-    /// [`Self::matches_as`], of a binding no engine holds.
-    #[cfg(test)]
-    fn matches(&self, model: &str, phase: Phase) -> bool {
-        self.matches_as(&self.pattern().glob(), model, phase)
-    }
-
     /// Whether the binding's phase list covers `phase`: an empty list
     /// covers each.
     fn covers(&self, phase: Phase) -> bool {
