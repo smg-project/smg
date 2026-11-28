@@ -42,9 +42,9 @@ pub(crate) struct MoonVitParams {
     pub in_patch_limit: usize,
     /// Maximum patches along one spatial dimension.
     pub patch_limit_on_one_side: usize,
-    /// Normalization mean (the config's, else CLIP's).
+    /// Normalization mean (the config's, else the processor's compiled-in default).
     pub mean: [f64; 3],
-    /// Normalization std (the config's, else CLIP's).
+    /// Normalization std (the config's, else the processor's compiled-in default).
     pub std: [f64; 3],
 }
 
