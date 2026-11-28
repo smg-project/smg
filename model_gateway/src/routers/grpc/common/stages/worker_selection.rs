@@ -3064,7 +3064,13 @@ fn assign_prepared_encode_workers(
     let max_load = prepared_input::FANOUT_MAX_ENCODER_LOAD;
     let mut candidates: Vec<Arc<dyn Worker>> = encode_workers
         .iter()
-        .filter(|worker| worker.load() < max_load)
+        .filter(|worker| {
+            let load = worker.load();
+            load < max_load
+                && worker
+                    .max_running_requests()
+                    .is_none_or(|limit| load < usize::from(limit))
+        })
         .cloned()
         .collect();
     if candidates.len() == 1 {
@@ -3107,23 +3113,38 @@ fn assign_prepared_encode_workers(
             overload_lifted,
             named: None,
         };
-        let worker_idx =
+        let picked =
             if let Some(ch_policy) = policy.as_any().downcast_ref::<ConsistentHashingPolicy>() {
-                ch_policy.select_worker_bounded(&candidates, &info)?
+                ch_policy.select_worker_bounded(&candidates, &info)
             } else {
-                policy.select_worker(&candidates, &info)?
+                policy.select_worker(&candidates, &info)
             };
+        let Some(worker_idx) = picked else {
+            // A concurrent status change made the remaining fan-out candidates unselectable;
+            // discard provisional assignments and fall back to one encoder from the full pool.
+            return assign_encode_workers(
+                encode_workers,
+                &item_hashes[..1],
+                model_id,
+                policy,
+                hash_ring,
+                overload_lifted,
+                true,
+            );
+        };
         let worker = candidates.remove(worker_idx);
+        assignments.push(EncodeWorkerAssignment {
+            item_index: part_index,
+            worker,
+        });
+    }
+    for _ in &assignments {
         Metrics::record_worker_selection(
             metrics_labels::WORKER_ENCODE,
             metrics_labels::CONNECTION_GRPC,
             model_id,
             policy.name(),
         );
-        assignments.push(EncodeWorkerAssignment {
-            item_index: part_index,
-            worker,
-        });
     }
     Some(assignments)
 }
@@ -6293,6 +6314,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unbounded[0].worker.url(), home_url);
+
+        // An encoder at its advertised max_running_requests capacity (load=1, cap=1 < max_load=2)
+        // is excluded from optional fan-out so the idle encoder handles the whole request.
+        let capped_full: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://enc-cap-full:30000")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .label("max_running_requests", "1")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let capped_idle: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://enc-cap-idle:30000")
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .label("max_running_requests", "4")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let _full_guard = WorkerLoadGuard::with_key(Arc::clone(&capped_full), None);
+        let capped_pool = vec![Arc::clone(&capped_full), Arc::clone(&capped_idle)];
+        let capped_ring = Arc::new(HashRing::new(capped_pool.iter().map(|w| w.url())));
+        let capped_pick = assign_prepared_encode_workers(
+            &capped_pool,
+            &[h0.clone(), h1.clone()],
+            "test-model",
+            &policy,
+            Some(Arc::clone(&capped_ring)),
+            false,
+        )
+        .unwrap();
+        assert_eq!(capped_pick.len(), 1);
+        assert_eq!(capped_pick[0].worker.url(), capped_idle.url());
+
+        // If a later fan-out pick fails (e.g., 2nd encoder becomes NotReady), discard provisional
+        // assignments and fall back to a single healthy encoder from the full pool.
+        let healthy_enc = make("grpc://enc-healthy:30000");
+        let unhealthy_enc = make("grpc://enc-unhealthy:30000");
+        unhealthy_enc.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let mixed_pool = vec![Arc::clone(&healthy_enc), Arc::clone(&unhealthy_enc)];
+        let mixed_ring = Arc::new(HashRing::new(mixed_pool.iter().map(|w| w.url())));
+        let fallback_pick = assign_prepared_encode_workers(
+            &mixed_pool,
+            &[h0.clone(), h1.clone()],
+            "test-model",
+            &policy,
+            Some(mixed_ring),
+            false,
+        )
+        .unwrap();
+        assert_eq!(fallback_pick.len(), 1);
+        assert_eq!(fallback_pick[0].worker.url(), healthy_enc.url());
     }
 
     /// EPD selects a compatible EC consumer even with mixed runtimes and connectors.

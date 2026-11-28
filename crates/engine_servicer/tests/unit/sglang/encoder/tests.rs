@@ -884,7 +884,7 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     let h3 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
-            rt.encode(encode_request("q-3-short"), Duration::from_millis(60))
+            rt.encode(encode_request("q-3"), Duration::from_secs(5))
                 .await
         }
     });
@@ -898,7 +898,7 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     h.wait_for(|| h.runtime.loads() == (1, 3)).await;
     assert_eq!(h.runtime.loads(), (1, 3));
 
-    // 5th request exceeds hard max_active=4 -> ResourceExhausted.
+    // 5th request exceeds hard max_active=4 -> ResourceExhausted while all 4 owners are live.
     let overflow = h
         .runtime
         .encode(encode_request("q-5-full"), Duration::from_secs(5))
@@ -909,21 +909,35 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     assert_eq!(forget_full["operation"], "forget");
     assert_eq!(forget_full["rid"], "q-5-full");
 
-    // Cancel q-2 and let q-3-short expire while queued; both release immediately without running.
+    // Cancel q-2 and q-3 while queued; both release immediately without running.
     h2.abort();
-    let err3 = h3.await.unwrap().unwrap_err();
-    assert_eq!(err3.code(), tonic::Code::DeadlineExceeded);
+    h3.abort();
     h.wait_for(|| h.runtime.loads() == (1, 1)).await;
     assert_eq!(h.runtime.loads(), (1, 1));
-
-    let mut forgets = Vec::new();
+    let mut cancel_forgets = Vec::new();
     for _ in 0..2 {
         let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
         assert_eq!(cmd["operation"], "forget");
-        forgets.push(cmd["rid"].as_str().unwrap().to_owned());
+        cancel_forgets.push(cmd["rid"].as_str().unwrap().to_owned());
     }
-    forgets.sort();
-    assert_eq!(forgets, vec!["q-2", "q-3-short"]);
+    cancel_forgets.sort();
+    assert_eq!(cancel_forgets, vec!["q-2", "q-3"]);
+
+    // Submit a short-deadline queued request after overflow is checked; it expires and frees its slot.
+    let h_short = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move {
+            rt.encode(encode_request("q-3-short"), Duration::from_millis(60))
+                .await
+        }
+    });
+    let err_short = h_short.await.unwrap().unwrap_err();
+    assert_eq!(err_short.code(), tonic::Code::DeadlineExceeded);
+    h.wait_for(|| h.runtime.loads() == (1, 1)).await;
+    assert_eq!(h.runtime.loads(), (1, 1));
+    let forget_short = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(forget_short["operation"], "forget");
+    assert_eq!(forget_short["rid"], "q-3-short");
 
     // Releasing q-1 lets live q-4 proceed directly (never stolen by cancelled/expired waiters).
     h.send_reply(json!({"sequence": exec1["sequence"], "result": {"released": true}}))

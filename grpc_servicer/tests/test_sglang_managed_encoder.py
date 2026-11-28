@@ -1390,7 +1390,7 @@ def test_install_bridge_preserves_sha256_cache_namespace_format():
     bytes.fromhex(digest)
 
 
-def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch):
+def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch, tmp_path):
     """Compact v2 (inline + /dev/shm) matches legacy proto numerically without Python pixel SHA-256."""
     torch = pytest.importorskip("torch")
     monkeypatch.setitem(
@@ -1464,10 +1464,10 @@ def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch
     assert len(sink_inline["inl-1"]) == 1 and len(sink_inline["inl-1"][0]) == 64
 
     # Compact v2 /dev/shm single-item: zero-copy COW writable + auto-unlink at tp_size=1.
+    monkeypatch.setattr(epd_encoder, "_EPD_SHM_DIR", str(tmp_path))
     shm_name = f"smg-epd-pytest-{os.getpid()}-single"
-    shm_path = os.path.join("/dev/shm", shm_name)
-    with open(shm_path, "wb") as f:
-        f.write(bytes_a)
+    shm_path = tmp_path / shm_name
+    shm_path.write_bytes(bytes_a)
     try:
         sink_shm = {}
         bridge_shm = epd_encoder.RustPreprocessorBridge(
@@ -1493,7 +1493,7 @@ def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch
             [{"req_id": "shm-1", "mm_items": [{epd_encoder.ARTIFACT_V2_KEY: shm_art}]}],
             SimpleNamespace(name="IMAGE"),
         )
-        assert not os.path.exists(shm_path), "tp_size=1 must unlink SHM immediately after mmap"
+        assert not shm_path.exists(), "tp_size=1 must unlink SHM immediately after mmap"
         assert torch.equal(res_shm.mm_inputs["pixel_values"], legacy_res.mm_inputs["pixel_values"])
         assert sink_shm["shm-1"] == sink_inline["inl-1"]
         assert res_shm._smg_item_keys == res_inline._smg_item_keys
@@ -1502,8 +1502,8 @@ def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch
         res_shm.mm_inputs["pixel_values"][0, 0] = 99.0
         assert float(res_shm.mm_inputs["pixel_values"][0, 0]) == 99.0
     finally:
-        if os.path.exists(shm_path):
-            os.unlink(shm_path)
+        if shm_path.exists():
+            shm_path.unlink()
 
     # Multi-item batch with different Rust hashes produces distinct keys; same hash matches solo.
     sink_multi = {}
@@ -1784,7 +1784,7 @@ def test_item_cache_budget_env_defaults_disable_and_strict_validation(monkeypatc
     assert epd_encoder._item_cache_budget_bytes() == 0
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "512")
     assert epd_encoder._item_cache_budget_bytes() == 512 * 1024 * 1024
-    for bad in ("-32", "not-a-number"):
+    for bad in ("", "   ", "-32", "not-a-number"):
         monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", bad)
         with pytest.raises(ValueError, match="SMG_SGLANG_ENCODER_ITEM_CACHE_MB"):
             epd_encoder._item_cache_budget_bytes()
@@ -1849,12 +1849,15 @@ def test_explicit_large_context_length_still_fits_within_memory_budget():
     assert fitted <= target and cap >= 8
 
 
-def test_encoder_initialized_uses_derived_context_bytes_without_handoff_envs(monkeypatch):
-    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
+def test_encoder_initialized_uses_derived_context_bytes_without_handoff_envs(monkeypatch, tmp_path):
+    """Resolve TP size from server_args (sglang 0.5.21 MMEncoder has no tp_size attr)."""
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "64")
     monkeypatch.setattr(epd_launcher, "resolve_max_context_bytes", lambda: 96 * 1024**3)
+    native_cache = object()
     encoder = SimpleNamespace(
         rank=0,
-        tp_size=2,
+        server_args=SimpleNamespace(tp_size=2),
+        _item_embedding_cache=native_cache,
         cache_namespace="sha256:" + "b" * 64,
         preprocessor=SimpleNamespace(
             process_batch_mm_items=lambda *a, **k: None,
@@ -1866,7 +1869,49 @@ def test_encoder_initialized_uses_derived_context_bytes_without_handoff_envs(mon
     epd_plugin.encoder_initialized(None, encoder)
     assert isinstance(encoder.preprocessor, epd_encoder.RustPreprocessorBridge)
     assert encoder.preprocessor.max_artifact_bytes == 96 * 1024**3
+    assert encoder._smg_tp_size == 2
     assert encoder.preprocessor.tp_size == 2
+    assert encoder._smg_item_cache_budget_bytes == 0
+    assert getattr(encoder, "_smg_item_cache", None) is None
+    assert encoder._item_embedding_cache is native_cache
+
+    # At TP=2, SHM segments must stay linked so follower ranks can open them before native release.
+    monkeypatch.setattr(epd_encoder, "_EPD_SHM_DIR", str(tmp_path))
+    shm_name = f"smg-epd-tp2-{os.getpid()}"
+    shm_path = tmp_path / shm_name
+    payload = b"0123456789abcdef"
+    shm_path.write_bytes(payload)
+    mm = epd_encoder._open_shm_mmap(
+        shm_name,
+        len(payload),
+        unlink_immediately=(encoder.preprocessor.tp_size == 1),
+    )
+    try:
+        assert bytes(mm) == payload
+        assert shm_path.exists(), "tp_size=2 must not unlink SHM immediately after mmap"
+    finally:
+        mm.close()
+
+    # cached_compute_direct_embedding also resolves TP=2 and bypasses _smg_item_cache.
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
+    called = []
+
+    async def fake_original(enc, ctx, *, keep_on_gpu=False):
+        called.append((enc, ctx, keep_on_gpu))
+        return "native-tp2-result"
+
+    ctx = SimpleNamespace(
+        is_health_check=False,
+        modality=SimpleNamespace(name="IMAGE"),
+        num_items=1,
+        preprocess_result=SimpleNamespace(_smg_item_keys=[b"k" * 32], token_counts=[4]),
+    )
+    result = asyncio.run(
+        epd_encoder.cached_compute_direct_embedding(fake_original, encoder, ctx, keep_on_gpu=True)
+    )
+    assert result == "native-tp2-result"
+    assert len(called) == 1
+    assert getattr(encoder, "_smg_item_cache", None) is None
 
 
 def test_stable_identity_namespace_uses_model_dtype_not_mm_dtype(monkeypatch):
@@ -1941,10 +1986,12 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(socket_root))
     monkeypatch.setenv("SMG_SGLANG_MM_DTYPE", "float32")
     monkeypatch.setenv("SMG_SGLANG_MM_MAX_INFLIGHT", "12")
+    monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
 
     args = SimpleNamespace(model_path="m", served_model_name=None, host="127.0.0.1", port=30000)
     config = dict(
         max_active=256,
+        max_context_bytes=epd_launcher.MAX_CONTEXT_BYTES,
         max_control_bytes=256 * 1024**2,
         max_artifact_bytes=388 * 1024**2,
         max_receivers=8,
@@ -2004,6 +2051,8 @@ def test_run_server_uses_zmq_socket_dir_and_clears_stale_events_for_decode(monke
 
     socket_root = tmp_path / "pd-sockets"
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(socket_root))
+    monkeypatch.delenv(epd_plugin.ROLE_ENV, raising=False)
+    monkeypatch.delenv(epd_plugin.EVENTS_ENV, raising=False)
 
     args = SimpleNamespace(
         encoder_only=False,

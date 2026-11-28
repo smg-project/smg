@@ -603,7 +603,7 @@ def _item_cache_budget_bytes():
     ``_DEFAULT_ITEM_CACHE_MB``).
     """
     raw = os.environ.get(ITEM_CACHE_MB_ENV)
-    if raw is not None and raw.strip() != "":
+    if raw is not None:
         return _parse_non_negative_int_env(ITEM_CACHE_MB_ENV, raw.strip()) * 1024 * 1024
     sglang_raw = os.environ.get(_SGLANG_CACHE_MB_ENV)
     if sglang_raw is not None and sglang_raw.strip() != "":
@@ -743,6 +743,25 @@ def _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens, 
         metrics_collector.set_cache_state(cache.current_bytes, len(cache))
 
 
+def _resolve_encoder_tp_size(encoder) -> int:
+    """Resolve the encoder's tensor-parallel size across SGLang runtime versions.
+
+    SGLang v0.5.21 ``MMEncoder`` stores ``server_args`` (not ``self.tp_size``), so
+    ``getattr(encoder, "tp_size", 1)`` always returns ``1`` even under ``--tp-size >= 2``.
+    Check the cached ``_smg_tp_size`` first, then ``encoder.tp_size``, then
+    ``encoder.server_args.tp_size``, falling back to ``1`` only when none is set.
+    """
+    server_args = getattr(encoder, "server_args", None)
+    for candidate in (
+        getattr(encoder, "_smg_tp_size", None),
+        getattr(encoder, "tp_size", None),
+        getattr(server_args, "tp_size", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate >= 1:
+            return candidate
+    return 1
+
+
 async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu=False):
     """Cache per-item image embeddings across turns and fused multi-request batches."""
     import torch
@@ -756,7 +775,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         (getattr(encoder, "_has_native_item_cache", False) and not has_smg_keys)
         or ctx.is_health_check
         or getattr(ctx.modality, "name", "") != "IMAGE"
-        or getattr(encoder, "tp_size", 1) != 1
+        or _resolve_encoder_tp_size(encoder) != 1
         or ctx.num_items <= 0
     ):
         return await original(encoder, ctx, keep_on_gpu=keep_on_gpu)
@@ -915,7 +934,8 @@ def install_bridge(encoder, processor_contract, max_artifact_bytes):
         raise ValueError("native encoder preprocessor component contract changed")
     if not processor_contract or max_artifact_bytes <= 0:
         raise ValueError("managed Rust processor requires a contract and byte limit")
-    tp_size = getattr(encoder, "tp_size", 1)
+    tp_size = _resolve_encoder_tp_size(encoder)
+    encoder._smg_tp_size = tp_size
     budget_bytes = 0
     if tp_size == 1:
         # Unify per-item embedding cache with Rust pre-decode index so SGLang's native cache
@@ -1338,7 +1358,7 @@ class NativeEncoder:
                 budget_bytes = _encoder_item_cache_budget_bytes(self.backend.encoder)
                 cache = (
                     getattr(self.backend.encoder, "_smg_item_cache", None)
-                    if budget_bytes > 0 and getattr(self.backend.encoder, "tp_size", 1) == 1
+                    if budget_bytes > 0 and _resolve_encoder_tp_size(self.backend.encoder) == 1
                     else None
                 )
                 pinned = []
