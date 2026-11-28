@@ -124,17 +124,22 @@ pub(super) fn external(engine_kind: &str) -> bool {
     engine_kind.parse() == Ok(smg_worker::worker::RuntimeType::External)
 }
 
-/// The runtime the pair rule and the encode rule read of a row that names
-/// `engine_kind`, by the worker crate's own reader of a name. A kind that
-/// reader takes for a runtime is the worker crate's one name of it, so
-/// every spelling the reader knows of a runtime is one name. A kind it
-/// takes for no runtime is no name: the empty string. A kind it does not
-/// know stays as the row states it, and an empty one is no name either.
-/// One thing stays apart there: the two rules hold such a kind, unless it
-/// is empty, for a runtime, and two spellings of it for two, where the
+/// The runtime a row that names `engine_kind` is read as, by the worker
+/// crate's own reader of a name. Four readers take it. The pair rule and
+/// the encode rule take it from the host's two derivations. A controller's
+/// store takes it for its count of the members outside a generation's list
+/// of engine families, and a controller's registration takes it to hold a
+/// scrape's family to the row's runtime.
+///
+/// A kind that reader takes for a runtime is the worker crate's one name
+/// of it, so every spelling the reader knows of a runtime is one name. A
+/// kind it takes for no runtime is no name: the empty string. A kind it
+/// does not know stays as the row states it, and an empty one is no name
+/// either. One thing stays apart there: the four hold such a kind, unless
+/// it is empty, for a runtime, and two spellings of it for two, where the
 /// row's object holds no runtime ([`builder`]).
 #[cfg(feature = "in-process")]
-pub(super) fn runtime(engine_kind: &str) -> &str {
+pub(crate) fn runtime(engine_kind: &str) -> &str {
     match engine_kind.parse::<smg_worker::worker::RuntimeType>() {
         Ok(read) if read.is_specified() => read.as_str(),
         Ok(_) => "",
