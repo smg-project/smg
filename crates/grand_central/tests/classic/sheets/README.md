@@ -293,7 +293,9 @@ pool, which is the pool's order and no rule of the policy.
   wires and each of its three pairing modes the row records the verdict on every prefill and decode (the component
   the pair is refused on, or none), each prefill's partners by index in the decode pool, and the refusal the gateway
   reports when no pair is left. Nothing in a row draws: the recorder builds each row twice and stops if the two
-  builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all.
+  builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all. The
+  replay holds a row's refusal to the row's own keys and verdicts, which replay against the crate: the crate keeps no
+  refusal of its own.
 
 `overload.json` holds a fourth kind, which picks nothing either:
 
