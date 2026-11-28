@@ -1488,7 +1488,10 @@ it cut does.
 A pair whose named worker's number reaches nobody names the side it reaches nobody on, the
 prefills' first. A named pair that cannot be sent to after all names the decode side where a pair
 of the call's last decision lost its decode alone. It names the prefill side otherwise, as that
-selection asks the prefill first (section 8.2).
+selection asks the prefill first (section 8.2). A pair held to its named prefill alone can be shed
+under `target-worker` behind a rule that takes no worker of a list. It then names that list's
+side: the prefill side where the rule refuses the named prefill, whatever it would say of the
+decodes. An encode request the pass is laid for names none there (section 8.2).
 
 A call's shed as saturated that stands behind a route's rule names the side of
 the list that selection judges among the rule's workers. It is the prefill side where none of the
@@ -1501,11 +1504,10 @@ No side is named for:
 - a single decision;
 - a pair refused before either side was read: no binding takes it, or it states what a pair's
   decision does not honour;
-- a call's shed with no endpoint that stands behind a route's rule, whose lists the rule narrowed;
+- a call's shed with no endpoint that stands behind a route's rule, whose lists the rule narrowed,
+  but for a pair held to its named prefill alone;
 - a call's own refusals of no one list: under the route's rule's name, under the budget, and for
   what the call does not place;
-- a pair held to its prefill alone, behind a rule that then takes no worker of a list
-  (section 8.2);
 - an answer that came over a link: the protocol's `Shed` has no field for it.
 
 An encode request's refusal for a hard demand names a side as its pair's alone does. Over lists
@@ -2418,7 +2420,8 @@ So the rule's one worker of a long list is found, one
 over its overload thresholds is answered by the binding's rule for a list wholly over them, and
 one an earlier attempt tried is handed again where no other is left. A request whose rule takes
 no worker of a list is shed with no endpoint under `admits`, but for four cases of a pair and of
-an encode request's pair.
+an encode request's pair. A pair held to its named prefill alone is shed under `target-worker`
+there instead, on that list's side, as said below.
 
 The first of the four stands behind a first decision that shed the request with no endpoint. That
 shed is the answer, under the stage that decision names and with no side, but where the fourth
@@ -2749,13 +2752,22 @@ that is not healthy and eligible then is that policy's miss: the pair is decline
 role, and no decode is picked. Behind the prefill's pick classic reads the pick's partners a second
 time. It refuses for the decode's role where none is open, or where its number reaches none.
 
-One such refusal names no side, for a pair held to its prefill alone. Behind an ask of it that sent
-to nobody, the route's rule is asked of the named prefill's place, and of the decodes where it
-takes that prefill. A pair held on both sides is asked no second time. Where the rule takes no
-worker of a list, the call ends on the rule's refusal there, under `target-worker`. That needs a
-rule that took the worker at the count and refuses it later in the same call. Classic asks such a
-rule at other reads than the engine's, so its answer there can differ: it names a role, or places
-the pair.
+One such refusal follows the route's rule, for a pair held to its prefill alone. Behind the call's
+first ask of it, where that sent to nobody, the route's rule is asked of the named prefill's place,
+and of the decodes where it takes that prefill. It is asked so behind a first decision's shed that
+goes to the rule too. A pair held on both sides is asked no second time. Where the rule takes no
+worker of a list, the call ends on the rule's refusal there, under `target-worker`, and names that
+list's side. That is the prefill side where the rule refuses the named prefill, and the decode side
+where it takes that prefill and no decode. No decode is asked behind a refused prefill, so a rule
+that refuses both names the prefill side. It needs a rule that took the worker at the count and
+refuses it later in the same call. Classic asks such a rule at other reads than the engine's, and
+of every prefill it can pair, so its answer there can differ: it can place the pair, or refuse for
+the other role. Where the rule turns no more it can differ too: the engine's side is the rule's
+alone, and classic's role follows each worker's state and partners. Behind a refused named prefill
+classic judges the prefills that are left. It can place the pair on one of them, by its number or
+by its fallback over a veto. Where one of them is open and none pairs with an open decode, it
+refuses for the decode's role, unless its fallback finds a pair. An encode request the pass is
+laid for names no side there.
 
 Where no decode can be
 sent to, a decode over its thresholds alone counts as a partner, and the decode goes by load, as

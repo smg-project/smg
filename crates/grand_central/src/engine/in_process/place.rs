@@ -1227,7 +1227,7 @@ impl RequestMaker for Made<'_, '_> {
         // them.
         let later = request.asks_decode_again()
             && spec.decode_pick() == DecodePick::AfterPrefill
-            && !self.of_call.is_some_and(|call| call.named_pair)
+            && !self.of_call.is_some_and(|call| call.named == Named::Both)
             && self.named_decode.is_none()
             && !request.encode.is_some_and(|items| {
                 items.holds_decode_to_images(request.media.holds_pixels())
@@ -1491,9 +1491,15 @@ pub enum Unplaced {
         /// shed with no endpoint that stands where the rule takes no
         /// worker of a list, since the rule narrowed the lists that
         /// decision judged. A pair held to its named prefill alone
-        /// answers both under `target-worker`, on no side. One made where
-        /// no prefill of the lists pairs with a decode keeps its side: the
-        /// rule is not asked behind it.
+        /// answers both under `target-worker`, on the side of the list
+        /// the rule took no worker of: the prefill side where the rule
+        /// refuses the named prefill, whatever it would say of the
+        /// decodes, and the decode side where it takes that prefill and
+        /// no decode. An encode request the pass is laid for answers
+        /// the shed under the rule's name on no side. Its first
+        /// decision's shed with no endpoint keeps its side, and so does
+        /// one made where no prefill of the lists pairs with a decode:
+        /// the rule is not asked behind either.
         /// `None` too under the budget, and for what the call does not
         /// place.
         side: Option<PairSide>,
@@ -1823,6 +1829,32 @@ fn hold_to_rule(
 /// ([`hold_to_rule`]).
 const ASKS: usize = 3;
 
+/// The workers of its pair a call is held to, at the places its request's
+/// number reached ([`target::pair`], and an encode request's pair by
+/// [`target::encode`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Named {
+    /// Neither worker: the call of a request that names no worker, of a
+    /// single request, and of a pair that names its decode alone
+    /// ([`Call::named_decode`]).
+    #[default]
+    Neither,
+    /// Its prefill alone: the decode is each decision's pick. The pair is
+    /// held to that worker's place, and its call asks again as any pair's
+    /// does. Where the route's rule then takes no worker of a list, the
+    /// call's shed names that list's side, the named prefill's first, and
+    /// none for a request the encode pass is laid for ([`pair::again`]).
+    Prefill,
+    /// Both workers. Such a pair stands on one pair of places: a decision
+    /// of it books the decode with its prefill under every document, and
+    /// no ask follows one a side of the pair could not be sent to
+    /// ([`pair`]). The workers a request names are that pair's, so no
+    /// later decision moves them. An encode request's call asks again
+    /// behind an encoder alone ([`Call::past_encoder`]), held to the same
+    /// two workers.
+    Both,
+}
+
 /// What one ask of a call hands on to the next.
 #[derive(Default)]
 pub(super) struct Call {
@@ -1886,16 +1918,11 @@ pub(super) struct Call {
     /// names outranks its routing value, so that value keeps no worker
     /// over a veto.
     unkeyed: bool,
-    /// Whether the call's pair is held to the two workers its request
-    /// names ([`target::pair`], and an encode request's pair by
-    /// [`target::encode`]). Such a pair stands on one pair of places: a
-    /// decision of it books the decode with its prefill under every
-    /// document, and no ask follows one a side of the pair could not be
-    /// sent to ([`pair`]). The workers a request names are that pair's, so
-    /// no later decision moves them. An encode request's call asks again
-    /// behind an encoder alone ([`Self::past_encoder`]), held to the same
-    /// two workers.
-    named_pair: bool,
+    /// The workers of its pair the call is held to, at the places its
+    /// request's number reached ([`Named`]): one word of three, written
+    /// once where such a pair's call is made ([`target`]). A decode named
+    /// alone is [`Self::named_decode`]'s to say.
+    named: Named,
     /// Whether the call's last ask was given up for an encoder alone: a
     /// target's two sides could be sent to, and an item's encoder could
     /// not. An encode request's ask says it ([`encode::ask`]), and the call
@@ -2149,7 +2176,9 @@ impl InProcess {
     /// with no endpoint, under `admits`. A pair whose first decision shed
     /// it with no endpoint keeps that shed there but in the last case
     /// below, under the stage that
-    /// decision named and with no side; where no prefill of its lists
+    /// decision named and with no side. A pair held to its named prefill
+    /// alone is shed under `target-worker` in both, on that list's side
+    /// ([`Unplaced::Shed::side`]). Where no prefill of its lists
     /// pairs with a decode, or the pair states a hard demand, that shed
     /// answers with its side and the rule is not asked behind it. Behind
     /// a hard demand a pair's decision is handed the workers that meet

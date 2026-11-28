@@ -951,9 +951,19 @@ pub struct Shed {
     /// side it reaches nobody on, the prefills' first. A pair whose named
     /// workers cannot be sent to after all names the decode side where a
     /// pair of the call's last decision lost its decode alone, and the
-    /// prefill side otherwise: that selection asks the prefill first. It
-    /// names none where the route's rule is asked then and takes no worker
-    /// of a list: the call ends on the rule's refusal. A call's shed as
+    /// prefill side otherwise: that selection asks the prefill first.
+    /// A pair held to its named prefill alone, whose route's rule is
+    /// asked then and takes no worker of a list, names that list's
+    /// side: the call ends on the rule's refusal. It names the prefill
+    /// side where the rule refuses the named prefill, whatever the rule
+    /// would say of the decodes: no decode is asked behind it. That
+    /// selection judges every prefill it can pair. There it can place
+    /// the pair on another prefill, by its fallback over a veto too.
+    /// Where another prefill is open and none left pairs with an open
+    /// decode, it refuses for the decode's role, unless that fallback
+    /// finds a pair.
+    /// An encode request the pass is laid for names none there. A
+    /// call's shed as
     /// saturated that stands behind a route's rule names the side of the
     /// list that selection judges among the rule's workers: the prefill
     /// side where none of the rule's prefills can take the request,
@@ -968,7 +978,8 @@ pub struct Shed {
     /// encoders or an item, for the pairs they serve, for the decodes
     /// that take its images, for a list's places), for a call's shed
     /// with no endpoint that stands
-    /// behind a route's rule, whose lists the rule narrowed, and for a
+    /// behind a route's rule, whose lists the rule narrowed (a pair held
+    /// to its named prefill alone apart, as above), and for a
     /// refusal that came over a link: the protocol's message has no field
     /// for it. A shed made where no prefill of the lists pairs with any
     /// decode keeps its side under a route's rule: the rule is not asked
