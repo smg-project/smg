@@ -775,10 +775,13 @@ fn the_engines_lookup_answers_alike_at_the_two_sides_of_the_count() {
 /// Which documents hold a table is told by their bindings that name an id
 /// alone: more of them than the count ([`WALKED_ID_BINDINGS`]), wherever
 /// they stand and whatever patterns stand beside them. Each number of
-/// such bindings, from none to twice the count and one, stands beside
+/// such bindings, from none to three times the count, stands beside
 /// each number of patterns in that range: a prefix, a suffix and a
-/// catch-all by turns. Each pair stands in three orders: the ids ahead,
-/// the patterns ahead, and a pattern then an id by turns.
+/// catch-all by turns. So do more than a thousand of them. Each pair
+/// stands in four orders: the ids ahead, the ids ahead from the last,
+/// the patterns ahead, and a pattern then an id by turns. Under each
+/// document the engine's own lookup answers every id a binding names,
+/// and one that none names, as the document reads.
 #[test]
 fn a_document_holds_a_table_by_its_bindings_that_name_an_id() {
     let id = |at: usize| bound(&format!("id-{at}"), &[]);
@@ -787,25 +790,43 @@ fn a_document_holds_a_table_by_its_bindings_that_name_an_id() {
         1 => bound(&format!("*-s{at}"), &[]),
         _ => bound("*", &[]),
     };
-    let most = 2 * WALKED_ID_BINDINGS + 1;
+    let most = 3 * WALKED_ID_BINDINGS;
+    // Past that range: more ids than a large document names.
+    let further = [1_025];
     let (mut holding, mut walked) = (0, 0);
-    for named in 0..=most {
+    for named in (0..=most).chain(further) {
         for beside in 0..=most {
-            let ahead = (0..named).map(id).chain((0..beside).map(pattern));
-            let behind = (0..beside).map(pattern).chain((0..named).map(id));
+            let patterns = || (0..beside).map(pattern);
+            let ahead = (0..named).map(id).chain(patterns());
+            let from_last = (0..named).rev().map(id).chain(patterns());
+            let behind = patterns().chain((0..named).map(id));
             let by_turns = (0..named.max(beside)).flat_map(|at| {
                 let first = (at < beside).then(|| pattern(at));
                 first.into_iter().chain((at < named).then(|| id(at)))
             });
-            let orders: [Vec<Binding>; 3] = [ahead.collect(), behind.collect(), by_turns.collect()];
-            for document in orders {
-                assert_eq!(document.len(), named + beside);
-                let holds = under(document).by_model.is_some();
-                assert_eq!(
-                    holds,
-                    named > WALKED_ID_BINDINGS,
-                    "{named} ids, {beside} patterns"
-                );
+            let orders: [(&str, Vec<Binding>); 4] = [
+                ("the ids ahead", ahead.collect()),
+                ("the ids ahead, from the last", from_last.collect()),
+                ("the patterns ahead", behind.collect()),
+                ("by turns", by_turns.collect()),
+            ];
+            for (order, document) in orders {
+                let said = format!("{named} ids, {beside} patterns, {order}");
+                assert_eq!(document.len(), named + beside, "{said}");
+                let texts = document.iter().map(|binding| binding.model.clone());
+                let texts: Vec<String> = texts.collect();
+                let engine = under(document);
+                let holds = engine.by_model.is_some();
+                assert_eq!(holds, named > WALKED_ID_BINDINGS, "{said}");
+                // Each id a binding names, and one that none names: the
+                // first binding whose text covers it, read here apart.
+                for at in 0..=named {
+                    let model = format!("id-{at}");
+                    let first = texts.iter().position(|text| covers(text, &model));
+                    let first = first.map(|at| u32::try_from(at).expect("a place"));
+                    let found = engine.binding_position(&model, Phase::Single);
+                    assert_eq!(found, first, "{model} under {said}");
+                }
                 if holds {
                     holding += 1;
                 } else {
