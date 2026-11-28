@@ -792,8 +792,8 @@ or grammar that only guidance accepts fails that request at the engine's
 grammar compile instead of falling back. Pin `guidance` (or `xgrammar`)
 explicitly when that matters; the engine keeps the backend of its first
 structured request either way, as it does behind vLLM's own frontend. A pinned
-`guidance` serves no tool call the gateway constrains by a structural tag (see
-the refusals below).
+`guidance` serves no tool call the gateway constrains by a structural tag, and
+it refuses more than tool calls (see the refusals below).
 
 A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
@@ -805,7 +805,12 @@ without top-level `structures` and `triggers` where guidance is the backend
 (`guidance` pinned on vLLM, `llguidance` on SGLang), which reads a tag by those
 two keys alone. The gateway writes a tool call's tag under a `format` key, so
 under that backend a tool call it constrains by a tag (`tool_choice` `required`
-or a named function, for one) is refused, not served. A structural tag that
+or a named function, for one) is refused, not served. The refusal takes more
+than tool calls. It takes a JSON answer the gateway wraps in a tag with more
+than the answer's schema: the way into the answer and its close, or a thought
+ahead of it. It takes a caller's own `structural_tag` too, where the servicer
+receives that tag without one of the two top-level keys, unless the tag goes
+to the engine as a schema (the next sentence). A structural tag that
 holds nothing but a JSON answer's schema goes to the engine as that schema
 where the backend is pinned to another name than `xgrammar`, or compiles a
 JSON schema and no structural tag. The vLLM servicer
@@ -817,8 +822,12 @@ message naming the constraint, the keyword and where it stands. Behind the
 servicers a router answers the client a 400 under the code
 `unsupported_constraint` with the servicer's message alone (not
 `start_generation_failed`, nor on a disaggregated pair the side's
-`prefill_worker_failed_to_start`), replays nothing (every worker of the kind
-refuses it alike) and samples no circuit breaker against the worker. On
+`prefill_worker_failed_to_start`), replays nothing and samples no circuit
+breaker against the worker. It replays nothing on the premise that every
+worker of the kind refuses the request alike. That does not hold in a pool
+that mixes backends for one model: the refusal of whichever worker an attempt
+picks is the client's answer, though another worker of the pool could serve
+the request. Pin one backend across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.
@@ -1320,7 +1329,8 @@ schemas and regular expressions only (a tag that holds nothing but a JSON
 answer's schema goes to it as that schema), a structural tag without
 top-level `structures` and `triggers` under `llguidance`, which reads a tag by
 those two keys alone (so it serves no tool call the gateway constrains by a
-tag), and a JSON-schema feature xgrammar drops under `xgrammar`; a backend it
+tag, nor the JSON answers and the caller's own tags the vLLM section above
+names), and a JSON-schema feature xgrammar drops under `xgrammar`; a backend it
 does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
