@@ -1003,3 +1003,70 @@ fn test_expand_tokens_rejects_negative_replacement_token() {
     let error = expand_tokens_for_modalities(&[100], &[expansion]).unwrap_err();
     assert!(error.to_string().contains("Invalid negative token ID"));
 }
+
+/// A long-side cap the request states reaches the part the gateway's own
+/// pipeline fetches under the family that sizes a part by a cap, and under no
+/// other: the frame the tracker hands back is sized by the aligned rule under
+/// the cap there, and keeps its source size elsewhere.
+#[tokio::test]
+async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use llm_multimodal::MediaContentPart;
+
+    use crate::routers::grpc::multimodal::{
+        config::MultimodalConfigRegistry, settings::MultimodalSettings,
+    };
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(448, 224))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let url = Arc::new(format!("data:image/png;base64,{}", STANDARD.encode(png)));
+    let components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+    // (model type, the size of the frame the tracker hands back)
+    for (model_type, sized) in [("minimax_m3_vl", (224, 112)), ("qwen2_vl", (448, 224))] {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": model_type}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let spec = components
+            .model_registry
+            .lookup(&ModelMetadata {
+                model_id: model_type,
+                tokenizer: &NoTokenizer,
+                config: &config.config,
+            })
+            .unwrap_or_else(|| panic!("{model_type}: no spec"));
+        let ctx = PlanContext {
+            components: &components,
+            model_id: model_type,
+            model_type: Some(model_type),
+            spec,
+            tokenizer_id: "tok",
+            model_config: &config,
+            vision_processors: config.vision_processors(spec),
+            image_wire_dtype: None,
+            image_wire_cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+            encoder_budget: None,
+        };
+        let plan = MediaPlan::new([MediaContentPart::ImageUrl {
+            url: url.clone(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+        .with_request_words(|| None, || (Some(224), None));
+
+        let fetched = fetch_media(plan, &ctx).await.unwrap();
+        let size = fetched.images[0].size();
+        assert_eq!((size.width, size.height), sized, "{model_type}");
+    }
+}

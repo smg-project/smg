@@ -45,9 +45,11 @@ const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 2188];
 ///
 /// `None` leaves the parts of a modality sized as without the words: for the
 /// default itself; for a `detail` the processor refuses (both modalities);
-/// and for a cap no part is sized by: an image cap under one patch cell or
-/// over the largest tier, a clip cap outside the range of a part's own once
-/// cut to the patch grid as the processor cuts it.
+/// and for a cap outside the bounds held here: an image cap under one patch
+/// cell or over the largest tier, the one the pixel budget is cut for (a
+/// part's own cap is held to neither: it is refused at zero alone), a clip
+/// cap outside the range of a part's own once cut to the patch grid as the
+/// processor cuts it.
 pub fn request_long_sides(detail: Option<&str>, cap: Option<u32>) -> (Option<u32>, Option<u32>) {
     let tier = match detail {
         None | Some("" | "auto") => 1,

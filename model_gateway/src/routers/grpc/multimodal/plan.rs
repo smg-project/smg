@@ -191,9 +191,12 @@ impl MediaPlan {
     }
 
     /// The plan's parts for the gateway's own pipeline. Where the model
-    /// family sizes a part by a long-side cap (`sized_by_cap`), an image or
-    /// video part that names none takes the cap the request states for its
-    /// modality; a part's own cap wins, and inline image bytes carry none.
+    /// family sizes a part by a long-side cap (`sized_by_cap`), a part that
+    /// holds a cap and names none takes the cap the request states for its
+    /// modality: an image given by a URL or as base64 text the image cap, a
+    /// video given by a URL the clip cap. A part's own cap wins. Every other
+    /// part holds no cap and passes as it is: text, an image or a video
+    /// given as bytes, image embeddings and audio.
     pub(crate) fn into_parts(mut self, sized_by_cap: bool) -> Vec<MediaContentPart> {
         let wide = |cap: Option<NonZeroU16>| cap.map(|cap| u32::from(cap.get()));
         let (image, video) = (
