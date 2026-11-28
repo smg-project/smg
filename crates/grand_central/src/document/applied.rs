@@ -404,9 +404,10 @@ impl AppliedSpec {
     /// where the prefix-affinity stage declares them, and nothing does
     /// where no stage declares any.
     /// The engine's own call then hashes a prompt where that lookup reads
-    /// the list, and not for a request it decides inside a lent token tree.
-    /// A request that call makes of a prompt's token ids with no block
-    /// hashed is sized as the one it makes with its list (`HashDepths`).
+    /// the list, and not for a request it decides inside a lent tree's
+    /// match. A request that call makes of a prompt's token ids, or of its
+    /// text, with no block hashed is sized as the one it makes with its
+    /// list (`HashDepths`).
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
