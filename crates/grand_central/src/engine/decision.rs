@@ -683,9 +683,9 @@ impl Overlap {
     /// index where `indexed` and else from the predictor, with a margin's
     /// word. Whoever states blocks ends here: a prefix stage's own word
     /// ([`Scorer::said`](crate::engine::Scorer::said)) and the engine over
-    /// worker lists ([`Self::held`]), so the two name one source for one
-    /// count. The counts are halved where every statement ends
-    /// ([`Self::halved`]).
+    /// worker lists (`Self::held`, a method of the `in-process` feature),
+    /// so the two name one source for one count. The counts are halved
+    /// where every statement ends ([`Self::halved`]).
     pub(crate) fn of(blocks: u32, indexed: bool, request_blocks: u32, margin_held: bool) -> Self {
         let source = if blocks == 0 {
             OverlapSource::None
@@ -1282,7 +1282,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// it, and at the name it answers
 /// [`SpecError::BadStage`](crate::document::SpecError::BadStage): no
 /// document runs a stage registered under one. The validator holds a
-/// stage to its registered name at every build, so no stage it builds
+/// stage to its registered name at every build, so no stage it takes
 /// answers such a name then. A stage can still bear one in ways the
 /// validator does not see. Two are known: a profile a host builds in
 /// code, and a stage that answers one name where the registry or the
