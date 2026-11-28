@@ -6965,8 +6965,9 @@ mod tests {
     /// whatever the pair. Only a pair whose engine id was not discovered is
     /// warned about: the other pair's id is there.
     #[tokio::test]
-    #[tracing_test::traced_test]
     async fn vllm_pd_mooncake_fanout_warns_only_without_an_engine_id() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         // The discovered pair goes first: a test's log only grows.
         for (engine_id, warned) in [(Some("eng0"), false), (None, true)] {
             let chat = json!({
@@ -6980,7 +6981,7 @@ mod tests {
             assert_eq!(decode.len(), 1, "{engine_id:?}: one decode request");
             assert_eq!(decode[0].1.get("kv_transfer_params"), None, "{engine_id:?}");
             assert_eq!(
-                logs_contain("Mooncake without a discovered kv_engine_id cannot be minted for"),
+                logs.contain("Mooncake without a discovered kv_engine_id cannot be minted for"),
                 warned,
                 "{engine_id:?}: the warning that names a missing engine id"
             );

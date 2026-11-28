@@ -203,6 +203,34 @@ impl EveryLine {
     pub(crate) fn assert(&self, judge: impl Fn(&[&str]) -> Result<(), String>) {
         let text = self.capture.text();
         let lines: Vec<&str> = text.lines().collect();
-        judge(&lines).expect("the judge of the lines");
+        if let Err(why) = judge(&lines) {
+            panic!("the judge of the lines: {why}");
+        }
     }
+}
+
+impl Drop for EveryLine {
+    /// A test that panics prints the lines it read, as the writer of
+    /// `traced_test` prints each line it buffers; a passing test prints
+    /// nothing.
+    #[expect(
+        clippy::print_stdout,
+        reason = "the lines of a failed test are its output"
+    )]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            print!("{}", String::from_utf8_lossy(&self.capture.0.lock()));
+        }
+    }
+}
+
+/// A line of another crate's target, at TRACE, is among the lines.
+#[test]
+fn every_line_holds_a_trace_line_of_another_crates_target() {
+    let logs = every_line();
+    tracing::trace!(target: "another_crate::module", "a line of another crate");
+    logs.assert(|lines: &[&str]| match lines {
+        [line] if line.contains("TRACE another_crate::module: a line of another crate") => Ok(()),
+        _ => Err(format!("the lines read: {lines:?}")),
+    });
 }

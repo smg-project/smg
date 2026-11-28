@@ -777,21 +777,26 @@ mod tests {
         }
     }
 
-    #[traced_test]
     #[test]
     fn a_width_of_its_own_is_a_conflict_only_off_the_room() {
-        only_the_warned_pairs_log("has conflicting dp_size", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has conflicting dp_size", |text| logs.contain(text));
     }
 
-    #[traced_test]
     #[test]
     fn a_method_of_its_own_is_a_conflict_only_off_the_room() {
-        only_the_warned_pairs_log("has conflicting load_balance_method", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has conflicting load_balance_method", |text| {
+            logs.contain(text)
+        });
     }
 
-    #[traced_test]
     #[test]
     fn several_prefill_ranks_are_warned_about_only_off_the_room() {
-        only_the_warned_pairs_log("has dp_size > 1", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has dp_size > 1", |text| logs.contain(text));
     }
 }
