@@ -188,7 +188,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 
 - The engine tells a scorer or a picker a side's issue and its dispatch only where it names them (`Lifecycle::hears`). `InProcess` tells neither where the sessions rule keeps that side's pick from the profile. Each side of a pair answers for itself.
 - The engine reads what a stage names when the engine is built, and a plugin's fallback stage may hear more: [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) has both rules.
-- A plugin bound as a scorer or a picker hears the events its spec lists (`PluginSpec::observes`, `GrpcPluginSpec::observes`), and none by default.
+- A plugin bound as a scorer or a picker hears the events its spec lists (`PluginSpec::observes`, `GrpcPluginSpec::observes`), and none by default. It hears no load report through a stage whose fallback said it keeps load reports.
 - A filter hears no word of a lease.
 - As a rule a stage that keeps state by issue hears the issue of each decode it is told of, before that decode's dispatch.
 - Under a pair asked with `decode_later`, a decode call issues the decode side. That issue is the one the stage hears.

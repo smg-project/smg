@@ -908,6 +908,8 @@ service PolicyPlugin {
   // A client stream answered once: the LifecycleEvent states of the kinds
   // the plugin's row lists (`plugins[].observes`, none by default), opened
   // once one of the plugin's Decide streams settled, for a plugin whose row
-  // lists a kind and for no other.
+  // lists a kind and for no other. A load report told to a plugin's stage
+  // whose fallback keeps load reports, by its answer when the stage was
+  // made, is not sent: it is that fallback's alone.
   rpc Observe(stream ObserveRequest) returns (Ack);
 }

@@ -179,8 +179,10 @@ pub trait Lifecycle: Send + Sync {
     /// same: a stage kept is told by its first answers still.
     ///
     /// A change of membership and a signal are told to every stage,
-    /// whatever it answers: no host reads those two kinds of the answer
-    /// yet.
+    /// whatever it answers here: no host reads those two kinds of the
+    /// answer yet. A load report is a signal apart: the engine over a
+    /// host's worker lists tells it to the stages that keep reports and to
+    /// no other ([`Self::keeps_loads`]).
     ///
     /// A plugin's stage answers its fallback stage's kinds, and the kinds it
     /// forwards to its plugin. Of the stages made through one binder, the
@@ -188,7 +190,11 @@ pub trait Lifecycle: Send + Sync {
     /// the others none. A plugin's stage hands each word it is told on to
     /// its fallback, behind its plugin's call where it makes one, whatever
     /// the fallback names: a fallback may hear a word it does not name, and
-    /// none at which that call panics.
+    /// none at which that call panics. A plugin's stage answers
+    /// [`Self::keeps_loads`] as its fallback answered where the stage was
+    /// made, and no where it has none. Where it answers yes, a load report
+    /// ([`Signal::Load`]) is its fallback's alone: it makes no plugin's
+    /// call for that one word.
     ///
     /// The two answers part for a stage that takes a word only to drop
     /// state early: it decides the same without the call and declares no

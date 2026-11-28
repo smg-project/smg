@@ -343,7 +343,8 @@ stages.scorer_with("least-pending", |build| {
 
 - A stage that keeps a number of each worker's load report says so through `Lifecycle::keeps_loads`. Its host then tells it the reports through `Lifecycle::on_signal`.
 - `InProcess` tells a stage that does not say so no report, and no stock stage says so.
-- A controller tells none yet: under it a spec that holds such a stage reads no load report.
+- A plugin's scorer or picker says so where its fallback stage does. It reads the fallback's answer once, where it is made. A load report told to such a stage goes to the fallback alone: the plugin hears none of it.
+- A controller tells none yet: under it a spec that holds such a stage reads no load report, in any of its profiles.
 - At each load snapshot it takes, `InProcess` tells the reports whose sample instant is new, before it keeps the snapshot for its decisions. It tells them for the workers its task follows in the host's registry.
 - In process the load signal names two more things: the report's sample instant and the named values the report states.
 - `InProcess` states a report's named values under a spec in which a stage that keeps load reports keeps a signal's column.
@@ -453,7 +454,7 @@ A host building a profile in Rust can bind several adapters to one plugin bindin
 - Exposure defaults to hashed tenant and session identities and no headers.
 - A host can withhold identities, expose the clear form it holds, and expose selected allow-listed header positions.
 - Request hashes are passed only when declared in the plugin's needs, up to 8,190.
-- Lifecycle events default to none. Scorer and picker adapters forward the subscribed events, and a filter adapter forwards none.
+- Lifecycle events default to none. Scorer and picker adapters forward the subscribed events, and a filter adapter forwards none. An adapter whose fallback stage said it keeps load reports forwards no load report: the fallback alone is told it.
 - Among the adapters made from one binder's bindings, the first scorer or picker made is the one that forwards. `Plugin::bind` takes a binder of its own.
 - So a catalog factory that keeps one binding has one adapter forward: the first made from that binder, which can be a name check's or an earlier validation's. Where it is one of those, no adapter made from that binder for the spec in force forwards.
 - One that calls `Plugin::bind` for each adapter has each scorer or picker adapter forward, so a plugin named in two profiles can hear one event twice.
