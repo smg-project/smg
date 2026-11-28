@@ -147,8 +147,9 @@ The crate defaults to `wasm`. Use `default-features = false` for the library wit
 - Its worker objects are written through the holder's write calls.
 - The stock controller hands its holder a gRPC connector (`Objects::with_connector`), which makes each object's engine connection. Without one, an object of a gRPC or a host-local worker refuses its connect.
 - The cache feed has two parts. `worker_host::KvAdapter` writes a worker's cache events to the index, and `worker_host::KvHost` gives each event subscription its row.
-- A controller built with the feature fills its index itself. Every replica asks a gRPC engine for its cache events through one row: the engine's row of rank 0, or its one row with no rank. That row must ask for events and name a model.
+- A controller built with the feature fills its index itself. Every replica asks a gRPC engine for its cache events through a row at rank 0: the engine's row of rank 0, or its one row with no rank. That row must ask for events and name a model.
 - The stream is its engine's: a row of a rank above 0 opens no stream of cache events, and its engine's rank 0 stream feeds it.
+- Several rows at rank 0 of one engine address open a stream each. One stream feeds a row above rank 0: the one that took it first. Another takes over, from nothing, once that stream has left, is routed there no longer, or lost its own row to another stream.
 - The stock controller is built with it: its binary requires `controller`, which enables it.
 
 [Cargo features](../Cargo.toml)

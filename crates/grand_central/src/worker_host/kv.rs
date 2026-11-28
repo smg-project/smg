@@ -101,16 +101,29 @@
 //! the batch takes none and is passed over. So, by the holder's answer
 //! at that read, an open feed's own row that stands at rank 0 is taken
 //! by no other stream, and a row an opening released is not taken back
-//! by a route the cut took away. The limits name three things that read
-//! leaves: a holder that moves the row behind it, a route the holder
-//! gives again, and two rows at rank 0 that dial one engine address. A
-//! feed's open asks the holder whether its object still stands for the
-//! row, and whether the row still stands at rank 0, in the hold that
-//! writes the row's entry. An object the holder kept through a move
-//! stands for its row above rank 0 too, so the first answer does not
-//! give the second. A row laid again behind those answers is taken from
-//! the stale feed by the stream the holder then routes to it, and by no
-//! batch of the stale feed from that stream.
+//! by a route the cut took away. The limits name two things that read
+//! leaves: a holder that moves the row behind it, and a route the
+//! holder gives again. A feed's open asks the holder whether its
+//! object still stands for the row, and whether the row still stands
+//! at rank 0, in the hold that writes the row's entry. An object the
+//! holder kept through a move stands for its row above rank 0 too, so
+//! the first answer does not give the second. A row laid again behind
+//! those answers is taken from the stale feed by the stream the holder
+//! then routes to it, and by no batch of the stale feed from that
+//! stream.
+//!
+//! Several rows at rank 0 can dial one engine address. Each feed
+//! opened for one of them is a stream of that engine's events, and the
+//! holder routes every such stream's batch of one rank above 0 to the
+//! same row. A take asks, in the same hold, whether the stream that
+//! writes the row could still write it, by what an admission asks of a
+//! batch's own stream: its feed's record stands, no stream took its
+//! own row, and the holder routes its batch of that rank to the row.
+//! Where it could, the row stays that stream's, and the batch is
+//! passed over. So a row the holder routes a rank to is written by one
+//! stream: the one that took it first. Where it could not, the take
+//! goes on: the batch takes the row, from nothing, unless the row is
+//! leaving a stream and its mark still stands.
 //!
 //! # The block size
 //!
@@ -145,7 +158,9 @@
 //! - A feed's own row laid again in place as rank 0 of another engine is
 //!   written by its old stream until that stream's removal is told. The
 //!   rows of other ranks that stream still writes stand until the new
-//!   engine's feed opens on the row, or until the row's last removal.
+//!   engine's feed opens on the row, until the row's last removal, or
+//!   until another stream of their engine takes one: the holder routes
+//!   the old stream's batch of its rank there no longer.
 //! - A take reads the holder's route once, in its hold. A row the holder
 //!   moves behind that read is taken all the same, and its lane is
 //!   cleared. It is the stream's until the stream the holder then routes
@@ -162,7 +177,8 @@
 //!   shows at its row's next batch.
 //! - A batch the adapter passes over by itself is counted nowhere: one of
 //!   a rank with no row laid, one that would take a row the holder routes
-//!   it to no longer, one on a stream that is ending, one on a stream
+//!   it to no longer, one that would take a row from a stream that could
+//!   still write it, one on a stream that is ending, one on a stream
 //!   with no open feed, or one that holds a released state.
 //! - A batch that finds a row's mark where it would take the row, or
 //!   that gets the mark's state, is passed over, and no replay is asked:
@@ -200,11 +216,23 @@
 //!   from ahead of the release, it is passed over. Where it gets the
 //!   row's state behind the new claim, the row's cursor reads its
 //!   sequence as the stream's: a restart it reads there empties the row.
-//! - Two rows at rank 0 that dial one engine address are outside the
-//!   layout the feed is written for. Both streams route the address's
-//!   rows of other ranks: each takes such a row from the other at its
-//!   batch, with a clear, and a batch that holds the row's state from
-//!   ahead of that take is passed over.
+//! - Where several rows at rank 0 dial one engine address, a row the
+//!   holder routes a rank to is written by one of their streams: the one
+//!   that took it first. That holds for a stream whose feed is an old
+//!   one, of another engine's events, where its row was laid again in
+//!   place at this address. A batch of that rank on another of them is
+//!   passed over, and no replay is asked. A stream that takes the row
+//!   over begins it from nothing, its cursor too: what the engine told
+//!   before the take stays out of the index until it is told again, the
+//!   earlier chunks of a snapshot among it. The row's cursor does not
+//!   read as degraded for that. A stream whose connection is lost, or
+//!   that sends no more, keeps the rows it took with what it stored: its
+//!   record, its own row and its route stand, and an eviction told to
+//!   another stream since does not reach them. A take reads the record
+//!   and the route of the stream that writes the row once each at most,
+//!   in its hold: where one turns behind its read, the batch goes by
+//!   what was read. One rank's reset told on another of them resets the
+//!   row the holder routes that rank to.
 //! - An opening whose task ends with no removal leaves its row counted,
 //!   and the row's later removals take nothing.
 
@@ -253,9 +281,10 @@ pub struct KvAdapter {
     /// What each row's open feeds were opened with, by the feeds' own row:
     /// one record a row, which counts them. Taken alone, under `sizes` by
     /// a learning that asks whether its feed still stands, or under the
-    /// rows' lock by a removal. No road of the adapter waits for another
-    /// lock of the adapter, the tables or the holder while it holds this
-    /// one, and none writes a series under it.
+    /// rows' lock: by a removal, and by a take that asks whether the
+    /// stream that writes its row has a record. No road of the adapter
+    /// waits for another lock of the adapter, the tables or the holder
+    /// while it holds this one, and none writes a series under it.
     feeds: Mutex<HashMap<WorkerId, Arc<Feed>>>,
     /// Where the ranks of an engine stand, where a host handed its holder.
     ranks: Option<Arc<dyn Ranks>>,
@@ -631,9 +660,11 @@ impl KvAdapter {
     /// holder routes the stream's batch of `rank` to it no longer: the
     /// route is read again in the hold, so one the holder took back since
     /// the batch read it takes no row. That read is one, and the module's
-    /// limits name a row the holder moves behind it. Or the row is leaving
-    /// another stream and its mark still stands: a later batch can take
-    /// the row.
+    /// limits name a row the holder moves behind it. Or the stream that
+    /// writes the row could still write it, asked in the same hold
+    /// ([`Self::writes`]): the row stays with the stream that took it
+    /// first. Or the row is leaving another stream and its mark still
+    /// stands: a later batch can take the row.
     ///
     /// A row that is the stream's by this hold hands the state it has, and
     /// nothing is cleared again: the adapter keeps one state of a row. A
@@ -652,11 +683,40 @@ impl KvAdapter {
         if self.routed(stream, rank) != Some(row) {
             return None;
         }
+        // The stream that writes the row keeps it while it could still
+        // write it, asked in the same hold.
+        if before.is_some_and(|before| self.writes(&rows, before.stream, (row, rank))) {
+            return None;
+        }
         let applied = rows.claim(stream, row)?;
         // In the hold that wrote the entry: no stream claims the row, and
         // writes it, ahead of this clear.
         self.tables.removed(row);
         Some(applied)
+    }
+
+    /// Whether `writer`, the stream that writes `row`, could still write
+    /// a batch of `rank` to it, by what an admission asks of a batch's own
+    /// stream ([`KvEventSink::admit`]): its feed's record stands, no
+    /// stream took its own row, and the holder routes its batch of `rank`
+    /// to `row`. A take asks it of the stream it would take the row from,
+    /// in its hold of the rows' lock: `rows` is that hold's. The records'
+    /// lock is taken under it, as a removal takes it, and let go ahead of
+    /// the holder's read.
+    ///
+    /// Each answer is read once at most. A record says that a feed was
+    /// opened for the stream's row and that its last removal is not told:
+    /// it says nothing of the feed's connection. In a layout that stands
+    /// through a take's two reads of the holder, it routes two streams to
+    /// one row only where both streams' own rows stand at rank 0 and dial
+    /// one engine address.
+    fn writes(&self, rows: &Rows, writer: WorkerId, (row, rank): (WorkerId, u16)) -> bool {
+        let stands = self.feeds.lock().contains_key(&writer);
+        let own = rows
+            .written
+            .get(&writer)
+            .is_none_or(|own| own.stream == writer);
+        stands && own && self.routed(writer, rank) == Some(row)
     }
 
     /// Rows leave `stream`, in this order. `named` lists them under the
