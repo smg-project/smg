@@ -311,8 +311,10 @@ pub(crate) fn answer_schema_in_place_of_tag(
 /// as is, and so does one this adapter does not know. The caller sends the
 /// refusal as [`smg_grpc_client::constraint_refused_status`], whose trailer a
 /// router answers as the request's 400. The message names the
-/// constraint's source, the keyword, where it stands and, in a tag, the tags
-/// around it by their `begin` (a call's opens with the tool's name).
+/// constraint's source and why the engine cannot enforce it; for a feature
+/// xgrammar drops it names the keyword, where it stands and, in a tag, the
+/// tags around it by their `begin` (a call's `begin` can carry the tool's
+/// name).
 pub fn refuse_unenforceable_constraint(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,
