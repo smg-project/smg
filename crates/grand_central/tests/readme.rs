@@ -6,9 +6,10 @@
 //! host that embeds the engine, `docs/worker-rows.md` the page of worker
 //! rows and worker jobs, `docs/extending.md` the page of a host's own
 //! stages and plugins, `docs/guarantees.md` the page of what a decision
-//! books and of a spec's update and `docs/metrics.md` the page of sampled
-//! decisions and the metrics, each cut out and held the same way.
-//! `REFERENCE.md` holds the rest of the detail. Thirteen things are read:
+//! books and of a spec's update, `docs/metrics.md` the page of sampled
+//! decisions and the metrics and `docs/presets.md` the page of the presets,
+//! each cut out and held the same way. `REFERENCE.md` holds the rest of
+//! the detail. Fourteen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
@@ -19,10 +20,13 @@
 //! - the three stage tables of the README and of the stages' page, each
 //!   between its `begin` and `end` marks, name the catalog's filters,
 //!   scorers and pickers: every name, no other, in the catalog's order;
-//! - a `yaml` block of the reference under `<!-- preset: <name> -->` is the
-//!   crate's preset of that name but for its `generation` line, which the
-//!   page leaves out, and the reference shows every preset. The README's
+//! - a `yaml` block of the presets' page under `<!-- preset: <name> -->` is
+//!   the crate's preset of that name but for its `generation` line, which
+//!   the page leaves out, and the page shows every preset. The README's
 //!   preset table names every preset too, in the crate's order;
+//! - the presets' page's two tables of stages name the scorers and the
+//!   picker each constructor builds, in a file of its own
+//!   (`readme_cases/presets.rs`);
 //! - the service's page names, each in a row of its tables, every flag of
 //!   the standalone binary and every call of the controller's contract, and
 //!   the metrics page's table of series names, each in a row, every series
@@ -42,7 +46,7 @@
 //! - the guarantees page's table of limits shows the rows its case holds,
 //!   in a file of its own (`readme_cases/limits.rs`), and each row's
 //!   constants stand in the crate's source as written there;
-//! - the README and the eight pages cut out stay inside the bounds a person
+//! - the README and the nine pages cut out stay inside the bounds a person
 //!   reads with ease: no sentence over 30 words, no paragraph over five
 //!   sentences or 100 words, no list item over 50 words, no table cell over
 //!   30 words, no heading over 30 words, and none of the filler words in a
@@ -54,7 +58,7 @@
 //!   them and passes one that stands at a bound, and the reading of a
 //!   page's blocks, headings and links is held to short texts the same
 //!   way;
-//! - every link of the ten pages to a path of the checkout resolves, and
+//! - every link of the eleven pages to a path of the checkout resolves, and
 //!   a link that names a heading names one its page holds;
 //! - each command the README shows names what the checkout holds: this
 //!   package, features and an example of its manifest, a unit test of the
@@ -75,6 +79,9 @@ use smg_grand_central::{
 #[path = "readme_cases/limits.rs"]
 mod limits;
 
+#[path = "readme_cases/presets.rs"]
+mod preset_tables;
+
 /// The mark on the line before a document the validator refuses.
 const REFUSED: &str = "<!-- refused -->";
 
@@ -86,7 +93,7 @@ const PRESET: &str = "<!-- preset: ";
 const README_DOCUMENTS: usize = 2;
 
 /// The documents the reference shows running, counted as the README's are.
-const DOCUMENTS: usize = 12;
+const DOCUMENTS: usize = 2;
 
 /// The documents the policy spec's page shows running, counted the same way.
 const PAGE_DOCUMENTS: usize = 5;
@@ -118,6 +125,9 @@ const GUARANTEES_DOCUMENTS: usize = 0;
 /// The documents the metrics page shows running: none. It fences no block.
 const METRICS_DOCUMENTS: usize = 0;
 
+/// The documents the presets' page shows running: one a preset.
+const PRESETS_DOCUMENTS: usize = 10;
+
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
 
@@ -143,7 +153,7 @@ const SERIES: usize = 22;
 /// least: a walk that finds fewer has lost the shape of the manifest.
 const FEATURES: usize = 9;
 
-/// The most words a sentence of a short page holds: the README and the eight
+/// The most words a sentence of a short page holds: the README and the nine
 /// pages cut out of the reference are the short pages. Nothing but a
 /// sentence's end splits one, so a chain joined by semicolons is one
 /// sentence.
@@ -234,6 +244,12 @@ fn metrics() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/metrics.md")
 }
 
+/// The presets' page: what a preset holds, the presets a host builds in
+/// code and each preset's spec.
+fn presets() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/presets.md")
+}
+
 /// One fenced block of the page.
 struct Block<'a> {
     /// The fence's language: `yaml`, `text`, `rust` or `sh`.
@@ -317,6 +333,7 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         ("extending page", extending(), EXTENDING_DOCUMENTS),
         ("guarantees page", guarantees(), GUARANTEES_DOCUMENTS),
         ("metrics page", metrics(), METRICS_DOCUMENTS),
+        ("presets' page", presets(), PRESETS_DOCUMENTS),
         ("reference", reference(), DOCUMENTS),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -374,6 +391,7 @@ fn a_refused_document_is_refused_in_the_words_the_page_shows() {
         ("extending page", extending()),
         ("guarantees page", guarantees()),
         ("metrics page", metrics()),
+        ("presets' page", presets()),
         ("reference", reference()),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -445,7 +463,7 @@ fn the_stage_tables_name_the_catalogs_stages_and_no_other() {
 
 #[test]
 fn each_preset_document_is_the_crates_preset() {
-    let page = fs::read_to_string(reference()).expect("the reference is readable");
+    let page = fs::read_to_string(presets()).expect("the presets' page is readable");
     let blocks = blocks(&page);
     let shown: Vec<(&str, &Block<'_>)> = blocks
         .iter()
@@ -458,7 +476,7 @@ fn each_preset_document_is_the_crates_preset() {
     let names: Vec<&str> = shown.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names, PRESETS,
-        "the reference shows every preset of the crate once, in the crate's order"
+        "the presets' page shows every preset of the crate once, in the crate's order"
     );
     for (name, block) in shown {
         let preset = PolicySpec::preset(name).expect("a preset of the crate");
@@ -468,12 +486,12 @@ fn each_preset_document_is_the_crates_preset() {
         // leaves it out: the documents are the presets but for that line.
         assert_eq!(
             document.generation, 0,
-            "the reference's `{name}` document writes no generation line"
+            "the presets' page's `{name}` document writes no generation line"
         );
         document.generation = preset.generation;
         assert_eq!(
             document, preset,
-            "the reference's `{name}` document is the crate's preset"
+            "the presets' page's `{name}` document is the crate's preset"
         );
     }
     // The README shows no preset's document: a table names each in a row.
@@ -1388,6 +1406,17 @@ fn the_metrics_pages_prose_stays_inside_the_same_bounds() {
     );
 }
 
+#[test]
+fn the_presets_pages_prose_stays_inside_the_same_bounds() {
+    let page = fs::read_to_string(presets()).expect("the presets' page is readable");
+    let over = over_bounds(&page);
+    assert!(
+        over.is_empty(),
+        "the presets' page is held to the README's bounds, and it is over them:\n{}",
+        over.join("\n")
+    );
+}
+
 /// A sentence of `words` words: a capital first and a full stop last.
 fn sentence(words: usize) -> String {
     let mut sentence = String::from("One");
@@ -1625,6 +1654,7 @@ fn every_link_of_a_page_resolves_heading_and_all() {
         ("extending page", extending()),
         ("guarantees page", guarantees()),
         ("metrics page", metrics()),
+        ("presets' page", presets()),
         ("reference", reference()),
     ] {
         let dead = dead_links(&path);

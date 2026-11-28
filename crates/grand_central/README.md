@@ -155,7 +155,7 @@ A *preset* is a complete policy spec under a name. `PolicySpec::preset("least_lo
 | `cache_aware` | Blends cache warm-up, prefix reuse and least load. |
 | `bucket` | Groups prefill prompts by size. The standalone service refuses it. |
 
-Each preset has one profile, the same three filters and a binding for every model. The reference shows [each preset's spec](REFERENCE.md#presets).
+Each preset has one profile, the same three filters and a binding for every model. [Presets](docs/presets.md) shows each preset's spec.
 
 ## Extend it
 
