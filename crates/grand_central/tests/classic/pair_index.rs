@@ -2,7 +2,9 @@
 //! worker reports of its KV handoff, and what the gateway's pair index made
 //! of the two pools on each of its two wires under each pairing mode: the
 //! rule's verdict on every pair, each prefill's partner list and the refusal
-//! where no pair exists. Nothing is drawn: a row replays whole.
+//! where no pair exists. Nothing is drawn. Each key, verdict and partner
+//! list replays against this crate. The crate keeps no refusal, so a row's
+//! refusal is held to the row's own keys and verdicts ([`stated`]).
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,15 +38,22 @@ struct Refusal {
     mismatches: Vec<String>,
 }
 
-/// What the pair index made of the two pools on one wire under one mode,
-/// and what this crate makes of them in the same shape.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+/// What the pair index made of the two pools on one wire under one mode.
+#[derive(Debug, Deserialize)]
 struct Outcome {
     /// Per prefill, per decode: the component the pair is refused on.
     verdicts: Vec<Vec<Option<String>>>,
     /// Per prefill: its partners, by index in the decode pool.
     partners: Vec<Vec<u32>>,
     refusal: Option<Refusal>,
+}
+
+/// What this crate makes of the two pools on one wire under one mode, in
+/// the shape of an outcome's first two columns.
+#[derive(Debug)]
+struct Replayed {
+    verdicts: Vec<Vec<Option<String>>>,
+    partners: Vec<Vec<u32>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,12 +122,12 @@ fn members<'a>(
 }
 
 /// What this crate makes of the two pools under `mode`: the rule on every
-/// pair, the derived class of each prefill read back as its partner list,
-/// and the refusal of the pools' wire.
-fn outcome(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Outcome {
+/// pair, and the derived class of each prefill read back as its partner
+/// list.
+fn outcome(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Replayed {
     let classes = PairClasses::derive(prefills, decodes, mode);
     let verdict = |prefill, decode| wire_mismatch(prefill, decode, mode).map(|m| m.to_string());
-    Outcome {
+    Replayed {
         verdicts: prefills
             .iter()
             .map(|prefill| {
@@ -133,19 +142,37 @@ fn outcome(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Ou
             .iter()
             .map(|&(_, class)| classes.list(class).to_vec())
             .collect(),
-        refusal: prefills
-            .first()
-            .and_then(|prefill| classes.refusal(prefill.wires))
-            .map(|refusal| Refusal {
-                prefill: refusal.prefill.clone(),
-                decode: refusal.decode.clone(),
-                mismatches: refusal.mismatches.clone(),
-            }),
     }
 }
 
-/// What of one row does not replay: a key, or a wire's outcome under a
-/// mode, each with the two sides.
+/// The refusal a row's own columns state for one recorded outcome: where
+/// each pool holds a worker and every recorded verdict refuses its pair,
+/// each pool's recorded keys and the verdicts' words, each list sorted and
+/// each entry once; none elsewhere. No call of this crate is made: the keys
+/// and the verdicts are the columns that replay against it, and the replay
+/// asks this only where the verdicts replayed.
+fn stated(row: &Row, recorded: &Outcome) -> Option<Refusal> {
+    let verdicts = recorded.verdicts.iter().flatten().cloned();
+    let words: Vec<String> = verdicts.collect::<Option<_>>()?;
+    if row.prefills.is_empty() || row.decodes.is_empty() {
+        return None;
+    }
+    let distinct = |mut list: Vec<String>| {
+        list.sort_unstable();
+        list.dedup();
+        list
+    };
+    let keys = |pool: &[Worker]| distinct(pool.iter().map(|worker| worker.key.clone()).collect());
+    Some(Refusal {
+        prefill: keys(&row.prefills),
+        decode: keys(&row.decodes),
+        mismatches: distinct(words),
+    })
+}
+
+/// What of one row does not replay: a key, or a wire's verdicts and partner
+/// lists under a mode, each with the two sides; and a refusal that is not
+/// the one the row's own keys and verdicts state.
 fn replay(row: &Row) -> Vec<String> {
     let (Some(of_prefills), Some(of_decodes)) =
         (descriptors(&row.prefills), descriptors(&row.decodes))
@@ -174,9 +201,22 @@ fn replay(row: &Row) -> Vec<String> {
         ];
         for (name, mode, recorded) in modes {
             let here = outcome(&prefills, &decodes, mode);
-            if here != *recorded {
+            let replayed = here.verdicts == recorded.verdicts;
+            if !replayed || here.partners != recorded.partners {
                 found.push(format!(
                     "{wire}/{name}: recorded {recorded:?}, replayed {here:?}"
+                ));
+            }
+            // Verdicts that did not replay are the defect above, and nothing
+            // is asked of the refusal they would state.
+            if !replayed {
+                continue;
+            }
+            let own = stated(row, recorded);
+            if recorded.refusal != own {
+                found.push(format!(
+                    "{wire}/{name}: the refusal recorded is {:?}, the row's keys and verdicts state {own:?}",
+                    recorded.refusal
                 ));
             }
         }

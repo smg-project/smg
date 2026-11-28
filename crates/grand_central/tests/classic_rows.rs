@@ -24,7 +24,9 @@
 //! worker the recorded share within the spread of two samples of that size,
 //! and a worker never picked on one side must never be picked on the other.
 //! A pair-index row picks nothing: it holds what the gateway's pair index
-//! made of a prefill pool and a decode pool, and must replay whole.
+//! made of a prefill pool and a decode pool. Its keys, verdicts and partner
+//! lists must replay, and its refusal must be the one its own keys and
+//! verdicts state.
 //! An encode-pair row holds the gateway's answers to requests that carry
 //! encode items. The encode rule's part of each answer replays: the
 //! encoders a prefill is handed items by.
@@ -890,6 +892,126 @@ fn the_classic_pair_index_rows_replay_verdict_for_verdict_and_list_for_list() {
     let (rows, defects) = replay_sheet(classic::pair_index::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
+}
+
+/// A pair row's refusal is held to the row's own keys and verdicts, which
+/// replay against this crate. One defect each, by the row's name, its wire
+/// and its mode: a refusal that names a component no verdict of its outcome
+/// names, one that names a key no worker of its pool has, none where the two
+/// columns state one, and one where they state none. A pool that holds two
+/// workers of one key names the key once, and a refusal that names it twice
+/// is such a defect. Verdicts that do not replay are their outcome's one
+/// defect, and nothing is asked of its refusal. Partner lists that do not
+/// replay are a defect of their own, and the refusal is asked beside it.
+#[test]
+fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
+    let refused = "pair-no-shared-transport-is-refused";
+    let defects_of = |change: &dyn Fn(&mut Value)| {
+        let inline = classic::pair_index::INLINE;
+        let mut sheet: Value = serde_json::from_str(inline).expect("the inline sheet");
+        let rows = sheet.get_mut("rows").and_then(Value::as_array_mut);
+        let row = rows
+            .expect("its rows")
+            .iter_mut()
+            .find(|row| row.get("name").and_then(Value::as_str) == Some(refused));
+        change(row.expect("the row of that name"));
+        let (_, defects) = replay_sheet(&sheet.to_string(), "sheet");
+        defects
+    };
+    // Exactly these defects, in this order, each by the row's name and its
+    // place.
+    let fails = |places: &[&str], defects: Vec<String>| {
+        let named = |found: &String, place: &str| found.contains(refused) && found.contains(place);
+        let mut each = defects.iter().zip(places);
+        assert!(
+            defects.len() == places.len() && each.all(|(found, place)| named(found, place)),
+            "{places:?}: {defects:#?}"
+        );
+    };
+    // A place of the row set to a value; a list of the row with one entry
+    // more; a list of the row with its first entry twice.
+    let set = |row: &mut Value, at: &str, to: Value| {
+        *row.pointer_mut(at).expect("a place of the row") = to;
+    };
+    let push = |row: &mut Value, at: &str, entry: &str| {
+        let list = row.pointer_mut(at).and_then(Value::as_array_mut);
+        list.expect("a list of the row").push(Value::from(entry));
+    };
+    let twice = |row: &mut Value, at: &str| {
+        let list = row.pointer_mut(at).and_then(Value::as_array_mut);
+        let list = list.expect("a list of the row");
+        let first = list.first().cloned().expect("its first entry");
+        list.push(first);
+    };
+    let (strict, off) = ("/outcome/grpc/strict", "/outcome/grpc/off");
+    let strict_replay = "grpc/strict: recorded Outcome";
+    let strict_refusal = "grpc/strict: the refusal recorded is";
+    let off_replay = "grpc/off: recorded Outcome";
+    let off_refusal = "grpc/off: the refusal recorded is";
+    // It says more: a component no verdict of the outcome names.
+    let words = format!("{strict}/refusal/mismatches");
+    let wordier = defects_of(&|row| push(row, &words, "version"));
+    fails(&[strict_refusal], wordier);
+    // It says more: a key no worker of the decode pool has.
+    let keys = format!("{strict}/refusal/decode");
+    let keyed = defects_of(&|row| push(row, &keys, "zeta/tx-c/?"));
+    fails(&[strict_refusal], keyed);
+    // It says nothing where the keys and the verdicts state one.
+    let refusal = format!("{strict}/refusal");
+    let silent = defects_of(&|row| set(row, &refusal, Value::Null));
+    fails(&[strict_refusal], silent);
+    // It says one where they state none: the pair that off makes.
+    let unrefused = format!("{off}/refusal");
+    let spurious = defects_of(&|row| {
+        let stated = row.pointer(&refusal).cloned();
+        set(row, &unrefused, stated.expect("the strict refusal"));
+    });
+    fails(&[off_refusal], spurious);
+    // Verdicts that do not replay are the one defect, whatever they would
+    // state of the refusal: strict's one verdict with another word, then
+    // off's matrix with no row.
+    let verdict = format!("{strict}/verdicts/0/0");
+    let misread = defects_of(&|row| set(row, &verdict, Value::from("version")));
+    fails(&[strict_replay], misread);
+    let matrix = format!("{off}/verdicts");
+    let unread = defects_of(&|row| set(row, &matrix, Value::Array(Vec::new())));
+    fails(&[off_replay], unread);
+    // Partner lists that do not replay are a defect of their own: off's one
+    // list with another decode. The refusal is asked beside it: strict's
+    // list with a decode in it and no refusal are two defects.
+    let partner = format!("{off}/partners/0/0");
+    let relisted = defects_of(&|row| set(row, &partner, Value::from(1)));
+    fails(&[off_replay], relisted);
+    let list = format!("{strict}/partners/0");
+    let mislisted = defects_of(&|row| {
+        set(row, &list, Value::from(vec![0]));
+        set(row, &refusal, Value::Null);
+    });
+    fails(&[strict_replay, strict_refusal], mislisted);
+    // Two prefills of one key: the pool and each outcome's verdicts and
+    // partner lists hold the first's entry twice, and then one thing more.
+    let doubled = |then: &dyn Fn(&mut Value)| {
+        defects_of(&|row| {
+            twice(row, "/prefills");
+            for wire in ["grpc", "http"] {
+                for mode in ["strict", "lenient", "off"] {
+                    twice(row, &format!("/outcome/{wire}/{mode}/verdicts"));
+                    twice(row, &format!("/outcome/{wire}/{mode}/partners"));
+                }
+            }
+            then(row);
+        })
+    };
+    // The refusal names the key once, and one that names it twice is a
+    // defect.
+    assert_eq!(doubled(&|_| ()), Vec::<String>::new());
+    let key = format!("{strict}/refusal/prefill");
+    let renamed = doubled(&|row| twice(row, &key));
+    fails(&[strict_refusal], renamed);
+    // The second prefill's verdict with another word is the one defect.
+    let cell = format!("{strict}/verdicts/1/0");
+    let reworded = doubled(&|row| set(row, &cell, Value::from("version")));
+    fails(&[strict_replay], reworded);
 }
 
 /// Every entry of the owed sheets has its one sheet in the directory, of
