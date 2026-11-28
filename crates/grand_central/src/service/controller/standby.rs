@@ -256,8 +256,8 @@ pub(crate) struct Staged {
     /// The next part's number.
     part: u32,
     rows: Vec<WorkerRow>,
-    /// The leader's standing generation, as the first part that states one
-    /// said it: the last part hands it on with the cut.
+    /// The leader's standing generation, as the snapshot's first part
+    /// stated it: the last part hands it on with the cut.
     generation: Option<proto::GenerationEvent>,
 }
 
@@ -265,10 +265,11 @@ impl Staged {
     /// One batch of the stream inside a snapshot, read at `now`: the
     /// snapshot's next part, staged, and at the last part the snapshot
     /// whole, as [`Follower::restore`] takes it: the cut the store is
-    /// restored from, and the leader's standing generation where a part
-    /// stated one. A part is its snapshot's next where its
+    /// restored from, and the leader's standing generation where the first
+    /// part stated one. A part is its snapshot's next where its
     /// batch carries no event and says the place and the epoch the first
-    /// part said, under the next number. Anything else is refused by its
+    /// part said, under the next number. The first part alone states a
+    /// generation. Anything else is refused by its
     /// path, and the stream is left with nothing restored.
     pub(crate) fn take(
         &mut self,
@@ -302,10 +303,19 @@ impl Staged {
         if part.part != self.part {
             return refused("batch.snapshot.part", "a part out of its snapshot's order");
         }
-        self.part += 1;
-        if self.generation.is_none() {
-            self.generation = part.generation.as_deref().cloned();
+        // Behind the order's test the part's number is its snapshot's own:
+        // the first part alone states the generation.
+        match (part.part, &part.generation) {
+            (0, stated) => self.generation = stated.as_deref().cloned(),
+            (_, None) => {}
+            (_, Some(_)) => {
+                return refused(
+                    "batch.snapshot.generation",
+                    "a generation past its snapshot's first part",
+                );
+            }
         }
+        self.part += 1;
         worker_wire::told_part(part, now, &mut self.rows)?;
         Ok(part.last.then(|| {
             let cut = StoreCheckpoint {

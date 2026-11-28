@@ -336,6 +336,18 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     assert_eq!(refused(carried), ("batch.events", why));
     let why = "a part out of its snapshot's order";
     assert_eq!(refused(parts[0].clone()), ("batch.snapshot.part", why));
+    // A part out of its order that states a generation is refused for its
+    // order: its number is read as a first part's or a later one's only
+    // behind that test.
+    let ahead = proto::ReplicationBatch {
+        snapshot: Some(proto::ReplicationSnapshot {
+            part: part.part + 1,
+            generation: Some(Box::default()),
+            ..part.clone()
+        }),
+        ..next.clone()
+    };
+    assert_eq!(refused(ahead), ("batch.snapshot.part", why));
     let elsewhere = [
         proto::ReplicationBatch {
             first_seq: next.first_seq + 1,
@@ -699,11 +711,46 @@ fn a_snapshot_that_states_no_generation_hands_on_none() {
     assert_eq!(stated, None);
 }
 
-/// Two parts of one snapshot that each state a generation: the last part
-/// hands on the one stated first. A leader of this build states its
-/// generation on the first part alone.
+/// `part` as it states `stated`.
+fn stating(
+    part: &proto::ReplicationBatch,
+    stated: &proto::GenerationEvent,
+) -> proto::ReplicationBatch {
+    let mut part = part.clone();
+    part.snapshot.as_mut().expect("a part").generation = Some(Box::new(stated.clone()));
+    part
+}
+
+/// The refusal of `last` where the parts of `staged` are staged ahead of
+/// it, each in its order: its path and its reason.
+fn refused_behind(
+    staged: &[proto::ReplicationBatch],
+    last: &proto::ReplicationBatch,
+    at: Instant,
+) -> (&'static str, &'static str) {
+    let mut staging = Staged::default();
+    for part in staged {
+        assert!(matches!(staging.take(part, at), Ok(None)));
+    }
+    let refused = staging
+        .take(last, at)
+        .expect_err("a generation past the first part");
+    (refused.path, refused.why)
+}
+
+/// The path and the reason of a part behind the first that states a
+/// generation.
+const PAST_THE_FIRST: (&str, &str) = (
+    "batch.snapshot.generation",
+    "a generation past its snapshot's first part",
+);
+
+/// Two parts of one snapshot that each state a generation: the second is
+/// refused by its path, whether it states another generation or the first
+/// part's own again. A leader of this build states its generation on the
+/// first part alone.
 #[test]
-fn a_later_parts_generation_does_not_replace_the_one_stated_first() {
+fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
 
     let (leader, _, _) = pair();
@@ -715,19 +762,48 @@ fn a_later_parts_generation_does_not_replace_the_one_stated_first() {
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
     let told = leading.standing_sent().expect("a held document");
+    // Another generation, by its status and by its document.
     let mut later = told.clone();
     later.status.as_mut().expect("a status").generation += 1;
-    let mut parts = snapshot(&leader, at);
+    later.document.as_mut().expect("a document").generation += 1;
+    let parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 2, "two parts of rows");
-    parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(told.clone()));
-    parts[1].snapshot.as_mut().expect("a part").generation = Some(Box::new(later));
-    let mut staging = Staged::default();
-    assert!(matches!(staging.take(&parts[0], at), Ok(None)));
-    let (_, stated) = staging
-        .take(&parts[1], at)
-        .expect("the snapshot's next part")
-        .expect("the last part");
-    assert_eq!(stated, Some(told));
+    let staged = [stating(&parts[0], &told)];
+    for again in [&later, &told] {
+        let second = stating(&parts[1], again);
+        assert_eq!(refused_behind(&staged, &second, at), PAST_THE_FIRST);
+    }
+}
+
+/// A snapshot whose first part states no generation and whose second
+/// states one: the second is refused by its path. So is a third part that
+/// states one behind two that state none. A part behind the first states
+/// none, whether the first stated one or not, and whatever its number.
+#[test]
+fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
+    use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
+
+    let (leader, _, _) = pair();
+    let leading = door(&leader);
+    let at = Instant::now();
+    first(&leader.0);
+    a_page_and_one(&leader.0);
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    let told = leading.standing_sent().expect("a held document");
+    let parts = snapshot(&leader, at);
+    assert_eq!(parts.len(), 2, "two parts of rows");
+    let second = stating(&parts[1], &told);
+    assert_eq!(refused_behind(&parts[..1], &second, at), PAST_THE_FIRST);
+    // The second part again as a third in its order, behind a second that
+    // is not the last.
+    let mut between = parts[1].clone();
+    between.snapshot.as_mut().expect("a part").last = false;
+    let mut third = second;
+    third.snapshot.as_mut().expect("a part").part = 2;
+    let two = [parts[0].clone(), between];
+    assert_eq!(refused_behind(&two, &third, at), PAST_THE_FIRST);
 }
 
 /// A restore lands the snapshot's generation behind the cut's rows: the
