@@ -407,6 +407,10 @@ const HEADER_NAME: &str = "^[a-z0-9!#$%&'*+.^_`|~-]+$";
 /// A model glob's forms, as the validator takes them.
 const MODEL_GLOB: &str = r"^(\*[^*]*|[^*]+\*?)$";
 
+/// A label selector's forms, as the validator takes them: a key without
+/// `=`, or that key, an `=` and one or more characters of any kind.
+const LABEL_SELECTOR: &str = r"^[^=]+(=[\s\S]+)?$";
+
 // The rules the validator holds on one key are the schema's too, so an
 // editor refuses on shape what apply would refuse.
 
@@ -454,7 +458,7 @@ fn the_schema_refuses_an_empty_name() {
     // A label selector is `key` or `key=value` with no empty side.
     assert_eq!(
         property(&schema, "ViewSpec", "labels")["items"]["pattern"],
-        r"^[^=]+(=[\s\S]+)?$"
+        LABEL_SELECTOR
     );
     assert_eq!(property(&schema, "Match", "tenant")["minLength"], 1);
 }
@@ -493,7 +497,8 @@ fn the_schema_states_the_forms_of_a_model_glob() {
 // A pattern of the schema and the check validation runs on the same field
 // say one rule. Each test below reads its pattern from the schema and
 // holds it against `PolicySpec::validate` over a small closed set of
-// names, so a change of one side alone fails here.
+// names, so a change of one side alone that moves an answer on that set
+// fails here.
 
 /// A document of one profile with the sections of `rest` beside it.
 fn document_with(rest: Value) -> serde_json::Result<PolicySpec> {
@@ -558,7 +563,7 @@ fn class_bytes(class: &str) -> BTreeSet<u8> {
 }
 
 #[test]
-fn the_header_pattern_and_validation_take_the_same_one_byte_names() {
+fn the_header_pattern_and_validation_take_the_same_names() {
     let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
     let pattern = property(&schema, "ViewSpec", "headers")["items"]["pattern"]
         .as_str()
@@ -569,15 +574,20 @@ fn the_header_pattern_and_validation_take_the_same_one_byte_names() {
         .and_then(|rest| rest.strip_suffix("]+$"))
         .expect("one or more characters of one class");
     let held = class_bytes(class);
-    for byte in 0..=127_u8 {
-        let name = char::from(byte).to_string();
+    // The empty name and one past ASCII beside the 128 one-byte names: the
+    // `+` refuses the first, the class the second.
+    let names = (0..=127_u8)
+        .map(|byte| char::from(byte).to_string())
+        .chain([String::new(), "\u{e9}".to_owned()]);
+    for name in names {
         let document = document_with(serde_json::json!({ "view": { "headers": [name] } }))
             .expect("a policy document");
         let taken = validates(
             &document,
             |error| matches!(error, SpecError::BadField { path, .. } if path == "view.headers[0]"),
         );
-        assert_eq!(taken, held.contains(&byte), "the one-byte name {name:?}");
+        let in_pattern = !name.is_empty() && name.bytes().all(|byte| held.contains(&byte));
+        assert_eq!(taken, in_pattern, "the name {name:?}");
     }
 }
 
@@ -610,10 +620,6 @@ fn the_model_glob_pattern_and_validation_take_the_same_names() {
         assert_eq!(taken, in_a_glob_form(&model), "the model {model:?}");
     }
 }
-
-/// A label selector's pattern: a key without `=`, or that key, an `=` and
-/// one or more characters of any kind.
-const LABEL_SELECTOR: &str = r"^[^=]+(=[\s\S]+)?$";
 
 /// The forms `LABEL_SELECTOR` states.
 fn in_a_selector_form(label: &str) -> bool {
