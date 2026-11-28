@@ -455,4 +455,71 @@ mod tests {
             "9742fb8bb1ba4e768a46becee972a412660931e11b81ad011e4b400db0347e5e",
         );
     }
+
+    /// One clip of two seeded 1280x720 frames (width x height) through the
+    /// processor as it is built without a config. A frame holds 921,600
+    /// pixels, above the frame ceiling of 786,432, so it comes out scaled
+    /// down at 1152x640, about a tenth smaller on each side; the inputs of
+    /// the test above are scaled up, or down by about one percent.
+    ///
+    /// The values are what the reference's `Qwen2VLVideoProcessor`
+    /// (transformers 5.17, torch 2.13, torchvision 0.28) returns as
+    /// `pixel_values_videos` for the same bytes, built with the arguments
+    /// the doc of `images_and_a_clip_match_the_reference_bit_for_bit` names.
+    #[test]
+    fn a_clip_scaled_down_matches_the_reference_bit_for_bit() {
+        let omni = Qwen3OmniVisionProcessor::new();
+
+        let frames: Vec<DynamicImage> = (31..33)
+            .map(|seed| lcg_rgb_image(1280, 720, seed))
+            .collect();
+        assert_reference(
+            &omni
+                .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+                .unwrap(),
+            "video_grid_thw",
+            [2880, 1536],
+            [1, 40, 72],
+            [
+                (0, -0.9137255),
+                (1, -0.69411767),
+                (2_211_917, 0.6156863),
+                (4_423_679, -0.105882354),
+            ],
+            "f2c60333ed69f3eba2c30421f9e3031844834197256c1b3ab7cbd27f39163359",
+        );
+    }
+
+    /// One clip of five seeded 70x100 frames (width x height) through the
+    /// processor as it is built without a config: three temporal patches,
+    /// the second of two different frames (the third and the fourth) and
+    /// the third of the fifth frame repeated. The clip of three frames in
+    /// `images_and_a_clip_match_the_reference_bit_for_bit` holds a later
+    /// patch only as one frame repeated.
+    ///
+    /// The values are what the reference's `Qwen2VLVideoProcessor`
+    /// (transformers 5.17, torch 2.13, torchvision 0.28) returns as
+    /// `pixel_values_videos` for the same bytes, built with the arguments
+    /// the doc of `images_and_a_clip_match_the_reference_bit_for_bit` names.
+    #[test]
+    fn a_clip_of_five_frames_matches_the_reference_bit_for_bit() {
+        let omni = Qwen3OmniVisionProcessor::new();
+
+        let frames: Vec<DynamicImage> = (41..46).map(|seed| lcg_rgb_image(70, 100, seed)).collect();
+        assert_reference(
+            &omni
+                .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+                .unwrap(),
+            "video_grid_thw",
+            [1680, 1536],
+            [3, 28, 20],
+            [
+                (0, 0.54509807),
+                (1, 0.52156866),
+                (1_290_317, 0.20784314),
+                (2_580_479, -0.48235294),
+            ],
+            "7b326af783d7764c38e712448f0bf1d6ced4cfa7affdc30dd0066c93afa03ad6",
+        );
+    }
 }
