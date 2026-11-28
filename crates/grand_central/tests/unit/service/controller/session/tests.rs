@@ -1,11 +1,16 @@
 use std::{
     io,
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
+use axum::body::Bytes;
+use http_body_util::StreamBody;
 use parking_lot::Mutex;
+use prost::Message as _;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -14,15 +19,19 @@ use tokio::{
 };
 use tonic::{
     client::Grpc,
-    codegen::{http::uri::PathAndQuery, tokio_stream::wrappers::ReceiverStream},
+    codec::Codec as _,
+    codegen::{
+        http::uri::PathAndQuery,
+        tokio_stream::{wrappers::ReceiverStream, Stream as _},
+    },
     transport::{server::TcpIncoming, Channel, Error, Server},
     Code, Request, Status, Streaming,
 };
 use tonic_prost::ProstCodec;
 
 use super::{
-    floor, judge, refusal, release, spoken, Answers, GRACE_PERIOD, HELLO_DEADLINE, LEADER_POLL,
-    LISTED_MAX, OUT_QUEUE, PRESENT_MAX, RELEASE_MAX,
+    floor, judge, refusal, release, serve, spoken, Answers, Frames, GRACE_PERIOD, HELLO_DEADLINE,
+    LEADER_POLL, LISTED_MAX, OUT_QUEUE, PRESENT_MAX, RELEASE_MAX,
 };
 use crate::{
     engine::view::WorkerId,
@@ -924,6 +933,139 @@ async fn a_stream_that_says_no_hello_is_ended_at_its_deadline() {
     );
     assert!(!bed.present(Instant::now()));
     assert_eq!(HELLO_DEADLINE, Duration::from_secs(5));
+}
+
+/// One `Session` stream of [`GATEWAY`] with no listener under it. The
+/// case feeds the stream the session reads and polls the session itself,
+/// so the case says at which poll a frame stands.
+struct Driven {
+    frames: mpsc::Sender<Result<http_body::Frame<Bytes>, Status>>,
+    answers: Frames,
+}
+
+impl Driven {
+    fn over(shared: &Arc<Shared>) -> Self {
+        let (frames, sent) = mpsc::channel(1);
+        let inbound = Streaming::new_request(
+            ProstCodec::<proto::ControllerFrame, proto::GatewayFrame>::default().decoder(),
+            StreamBody::new(ReceiverStream::new(sent)),
+            None,
+            None,
+        );
+        Self {
+            frames,
+            answers: serve(Arc::clone(shared), told(GATEWAY), inbound),
+        }
+    }
+
+    /// `frame` stands in the stream from here, as the wire frames it: no
+    /// poll is made.
+    fn hand(&self, frame: &proto::GatewayFrame) {
+        let size = u32::try_from(frame.encoded_len()).expect("a small frame");
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(&size.to_be_bytes());
+        frame.encode(&mut bytes).expect("a vector takes it");
+        self.frames
+            .try_send(Ok(http_body::Frame::data(Bytes::from(bytes))))
+            .expect("the stream takes the frame");
+    }
+
+    /// One poll of the session: what it answers at this instant, with no
+    /// turn of the runtime.
+    fn poll(&mut self) -> Poll<Option<Result<proto::ControllerFrame, Status>>> {
+        Pin::new(&mut self.answers).poll_next(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// The session's wait begins: one poll, at which nothing stands. Its
+    /// deadline is made at this poll.
+    fn begins(&mut self, run: usize) {
+        assert!(self.poll().is_pending(), "run {run}: nothing stands");
+    }
+
+    /// The session's next poll ends its stream by the deadline's word: the
+    /// deadline had ended and no frame stood.
+    fn ends_silent(&mut self, run: usize) {
+        match self.poll() {
+            Poll::Ready(Some(Err(ended))) => assert_eq!(
+                (ended.code(), ended.message()),
+                (
+                    Code::DeadlineExceeded,
+                    "no Hello came within 5s of the stream's open"
+                ),
+                "run {run}"
+            ),
+            other => panic!("run {run}: the deadline's word was not said: {other:?}"),
+        }
+    }
+}
+
+/// How many times a case of a late poll runs its sessions. A wait that
+/// names no order draws the branch it polls first among its three at each
+/// poll.
+const LATE_POLLS: usize = 64;
+
+/// What a case of a late poll moves the paused clock by, between two polls
+/// of a session: past the deadline that session's first poll made.
+const PAST_THE_DEADLINE: Duration = HELLO_DEADLINE.saturating_add(Duration::from_millis(1));
+
+/// A Hello that stands in the stream at the poll that finds the deadline
+/// ended is read, and its gateway is welcomed. The case polls two sessions
+/// itself: once each, so that both waits begin and both deadlines are
+/// made. It hands the Hello to one stream and moves the paused clock past
+/// the deadline with no poll between. The silent session's next poll ends
+/// it by the deadline's word, so the deadline has ended; the other's next
+/// poll finds its Hello beside that end. A wait that names no order takes
+/// either there, so [`LATE_POLLS`] pairs are run and each Hello is read.
+#[tokio::test(start_paused = true)]
+async fn a_hello_that_stands_at_a_late_poll_is_read_ahead_of_its_deadline() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    for run in 0..LATE_POLLS {
+        let (mut silent, mut said) = (Driven::over(&bed.shared), Driven::over(&bed.shared));
+        silent.begins(run);
+        said.begins(run);
+        said.hand(&hello(GATEWAY));
+        tokio::time::advance(PAST_THE_DEADLINE).await;
+        silent.ends_silent(run);
+        match said.poll() {
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Welcome(_)),
+                ..
+            }))) => {}
+            other => panic!("run {run}: a Hello stood and was not read: {other:?}"),
+        }
+    }
+}
+
+/// A deadline that ended closes a silent stream whatever step stands
+/// beside it: the stream is ended by the deadline's word, so steps that
+/// keep coming hold no silent stream open. The lease is given up; each
+/// session is polled once, the election publishes its look, and the paused
+/// clock passes the deadline with no poll between. The case's own receiver
+/// of the steps, marked where the session's is, shows the step unheard,
+/// and the fence reads closed: a wait that hears the step first tells the
+/// stream that its replica does not lead. A wait that names no order says
+/// either word, so [`LATE_POLLS`] sessions are run and each is ended by
+/// the deadline's.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_ended_closes_a_silent_stream_whatever_step_stands() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    assert!(bed.elector.release().expect("the release"));
+    for run in 0..LATE_POLLS {
+        let mut silent = Driven::over(&bed.shared);
+        let mut unheard = bed.shared.steps();
+        unheard.mark_unchanged();
+        silent.begins(run);
+        bed.step("", 1);
+        tokio::time::advance(PAST_THE_DEADLINE).await;
+        assert!(
+            matches!(unheard.has_changed(), Ok(true)),
+            "run {run}: a step stands"
+        );
+        assert_eq!(bed.shared.leading(Instant::now()), None, "run {run}");
+        silent.ends_silent(run);
+    }
 }
 
 /// A stream that said no Hello yet ends at the step that finds the

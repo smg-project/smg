@@ -6,7 +6,11 @@
 //!
 //! A stream says `Hello` within [`HELLO_DEADLINE`] of its open or is ended,
 //! and while it waits it reads the election's steps: a replica that stops
-//! leading ends a stream that said nothing as it ends a `Hello`.
+//! leading ends a stream that said nothing as it ends a `Hello`. The wait
+//! looks for a frame first, then at its deadline, and for a step last: a
+//! `Hello` that stands at the poll that finds the deadline ended is read,
+//! whenever it came, and with no frame there the stream is ended for its
+//! silence, whatever step stands beside the deadline's end.
 //!
 //! The fence judges the `Hello` and every frame after it. One read of the
 //! fence gives the verdict and the term together, and a frame out carries
@@ -273,6 +277,15 @@ async fn session(
         tokio::pin!(deadline);
         loop {
             tokio::select! {
+                // The branches are polled in their order: the frame, the
+                // deadline, the step. A poll that comes late can find the
+                // deadline ended beside a frame or a step. The frame is
+                // read: a stream that said its Hello is not a silent one.
+                // With no frame the deadline's word is said whatever step
+                // stands there, so steps that keep coming hold no silent
+                // stream open. A frame ends the wait, so the branches behind
+                // it wait on no second frame.
+                biased;
                 first = inbound.message() => match first {
                     Ok(Some(first)) => break first,
                     Ok(None) => return None,
