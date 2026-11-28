@@ -1503,3 +1503,36 @@ fn a_count_of_sends_takes_a_sides_dispatch_by_the_sides_own_word() {
         }
     }
 }
+
+/// A picker that picks as [`Best`] and panics at the issue of the side
+/// it names.
+#[derive(Debug)]
+struct StopsAt(Side);
+
+impl Lifecycle for StopsAt {
+    fn on_decision_issued(&self, lease: &Lease, _: &Decision) {
+        assert!(lease.side != self.0, "this stage panics there");
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::of([EventKind::Issued])
+    }
+}
+
+impl Picker for StopsAt {
+    fn name(&self) -> &'static str {
+        "stops-at"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Best.pick(facts, rows, kept, scores, band, out);
+    }
+}
