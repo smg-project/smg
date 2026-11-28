@@ -804,7 +804,7 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
 /// and the two read the same scores.
 #[test]
 fn behind_a_draw_the_stages_search_the_rows_named_and_keep_no_cursor() {
-    use crate::engine::view::LOOKS_BEHIND;
+    use crate::engine::affinity_feed::LOOKS_BEHIND;
     let pool: Vec<Held> = (0..6).map(|row| candidate(row, 2, 0)).collect();
     let pool = rows(&pool);
     // A draw's order. The holders are shallow, so the slice takes the

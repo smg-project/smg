@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::affinity_feed::{Feed, LOOKS_BEHIND};
 
 /// `RequestFacts::in_flight` returns the row's own count.
 #[test]
