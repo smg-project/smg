@@ -816,6 +816,11 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
 
 #[tokio::test]
 async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
+    use crate::service::controller::{
+        generations::{tests::LEAST_LOAD, Format},
+        wire::spec_document,
+    };
+
     let mut bed = Bed::new().await;
     let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
     // The standby follows a leader's first writes.
@@ -824,26 +829,56 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
     let before = held(&own.0);
-    // The leader moves on, and its snapshot is two parts.
+    // The leader moves on and takes a document. Its snapshot is two parts,
+    // and the first states its generation, as a leader's first part does.
     a_page_and_one(&leader.0);
-    let parts = snapshot(&leader, now);
+    let leading = door(&leader);
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    let told = leading.standing_sent().map(Box::new);
+    let mut parts = snapshot(&leader, now);
     assert_eq!(parts.len(), 2);
+    parts[0].snapshot.as_mut().expect("a part").generation = told.clone();
     let elsewhere = proto::ReplicationBatch {
         first_seq: parts[1].first_seq + 1,
         ..parts[1].clone()
     };
     let event = entries(&leader.1, place).remove(0);
+    // The second part again, as it states the generation once more: the
+    // first part alone states one.
+    let mut again = parts[1].clone();
+    again.snapshot.as_mut().expect("a part").generation = told;
     // After the first part: the stream's end, the same part again, a
-    // part at another place, a batch of events.
+    // part at another place, a batch of events, a part that states a
+    // generation. Each with the words the stream's reason holds: a stream
+    // left for its silence says none of them.
     let cut_short = [
-        ("the stream ends", Err(Status::unavailable("gone"))),
-        ("a part out of its order", Ok(parts[0].clone())),
-        ("a part at another place", Ok(elsewhere)),
-        ("a batch of events", Ok(batch(&event))),
+        ("the stream ends", Err(Status::unavailable("gone")), "gone"),
+        (
+            "a part out of its order",
+            Ok(parts[0].clone()),
+            "a part out of its snapshot's order",
+        ),
+        (
+            "a part at another place",
+            Ok(elsewhere),
+            "a part at another place than its snapshot's",
+        ),
+        (
+            "a batch of events",
+            Ok(batch(&event)),
+            "no part of the snapshot the leader announced",
+        ),
+        (
+            "a generation past the first part",
+            Ok(again),
+            "a generation past its snapshot's first part",
+        ),
     ];
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
-    for (what, next) in cut_short {
+    for (what, next, said) in cut_short {
         let applied = AtomicBool::new(false);
         let script = async {
             let opened = bed.opened().await;
@@ -855,12 +890,14 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
         };
         let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
         assert_eq!((ended.next, ended.applied), (Next::Wait, false), "{what}");
+        let why = ended.why.unwrap_or_default();
+        assert!(why.contains(said), "{what}: {why}");
         assert_eq!(standby.follower.place(), place, "{what}");
         assert_eq!(held(&own.0), before, "{what}");
     }
-    // The whole snapshot on the next stream restores it. The word said
-    // again starts the staging over: the parts after it are a
-    // snapshot's from its first.
+    // The whole snapshot on the next stream restores it, its leader's
+    // document with its rows. The word said again starts the staging
+    // over: the parts after it are a snapshot's from its first.
     let applied = AtomicBool::new(false);
     let script = async {
         let opened = bed.opened().await;
@@ -875,6 +912,11 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
     assert_eq!(held(&own.0), held(&leader.0));
+    let following = &standby.shared.generations;
+    assert_eq!(
+        spec_document(following.document(0).expect("held")),
+        spec_document(leading.document(0).expect("held"))
+    );
 }
 
 #[tokio::test]
