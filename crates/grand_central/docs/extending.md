@@ -24,10 +24,24 @@ Implement `Filter`, `Scorer` or `Picker`. Add a factory to `StageRegistry::built
 | `picker_with` | A picker that reads parameters. | The bare name, or `pick: { name: { .. } }`. |
 
 - A factory handed to `scorer`, `filter` or `picker` runs once at a registration that finds its name free: its stage's name is checked there. It runs again where a validation reads an entry that names the stage, a dry run too.
-- Under one of the engine's own refusal names, such as `binding`, such a factory runs at registration alone: validation refuses a spec that names the stage.
+- Under one of [the engine's own refusal names](#the-engines-own-refusal-names), such as `binding`, such a factory runs at registration alone: validation refuses a spec that names the stage.
 - A factory handed to `scorer_with`, `filter_with` or `picker_with` does not run at registration. [A stage with parameters](#a-stage-with-parameters) says when it runs.
 - Keep a factory's effects inside the stage it returns.
 - A stage's `name()` must return the name it is registered under. `scorer`, `filter` and `picker` refuse another name at registration. Validation refuses it at every build, for all six calls.
+
+### The engine's own refusal names
+
+The engine sheds and declines requests under names of its own, which no stock stage bears. The registry takes a host's stage under one of them. Validation then refuses a spec that names that stage. `engine::refuses_under` says whether a name is one, and a later release can keep more.
+
+| Name | Name | Name | Name |
+|---|---|---|---|
+| `wires` | `subset-hint` | `places` | `target-worker` |
+| `binding` | `vision` | `references` | `pipeline` |
+| `context-window` | `decoding` | `affinity-column` | `written-rows` |
+| `none` | `partners` | `partnered` | `prefill-gone` |
+| `encoders` | `encode-vision` | `ec-compatible` | `encode-media` |
+| `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
+| `encode-items` | `admits` | `budget` | `controller` |
 
 ### The example program
 

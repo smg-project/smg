@@ -9,7 +9,7 @@
 //! books and of a spec's update, `docs/metrics.md` the page of sampled
 //! decisions and the metrics and `docs/presets.md` the page of the presets,
 //! each cut out and held the same way. `REFERENCE.md` holds the rest of
-//! the detail. Fourteen things are read:
+//! the detail. Fifteen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
@@ -43,6 +43,9 @@
 //! - the extending page's table of registration calls names each call the
 //!   case reads off the stage table's source, and no row the case reads
 //!   names another;
+//! - the extending page's table of the engine's own refusal names lists
+//!   each name the engine keeps and no other, in a file of its own
+//!   (`readme_cases/kept_names.rs`);
 //! - the guarantees page's table of limits shows the rows its case holds,
 //!   in a file of its own (`readme_cases/limits.rs`), and each row's
 //!   constants stand in the crate's source as written there;
@@ -78,6 +81,9 @@ use smg_grand_central::{
 
 #[path = "readme_cases/limits.rs"]
 mod limits;
+
+#[path = "readme_cases/kept_names.rs"]
+mod kept_names;
 
 #[path = "readme_cases/presets.rs"]
 mod preset_tables;
