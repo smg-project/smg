@@ -25,18 +25,20 @@ use crate::{
 /// model's single requests by it. Its label is the preset's name, the
 /// preset's own string: no name is kept for a model's id, and the labelled
 /// models of one policy bear one label. A supplied document that writes
-/// such a profile is labelled the same way. The label is the profile's:
-/// every request the profile places bears it, another model's too where a
-/// pattern binds the profile.
+/// such a profile is labelled the same way, whether a binding of the
+/// model's id or a pattern places the model by it. The label is the
+/// profile's: every request the profile places bears it, another model's
+/// too where a binding of its own or a pattern names the profile.
 ///
 /// Any other profile is labelled by its name: one allocation a distinct
 /// name, for the life of the process. So is a profile named that way
-/// which the document binds another way, and one whose name begins with
-/// no preset's.
+/// which the document binds another way, one whose name begins with no
+/// preset's, and one whose name ends at its colon.
 ///
 /// A name asks the engine's own lookup of a single request's binding
 /// ([`Engine::profile_for`](crate::engine::Engine::profile_for)) once, and
-/// only where the text ahead of its first colon is a preset's name.
+/// only where a preset's name stands ahead of its first colon and a
+/// model's id behind it.
 pub(super) fn of(spec: &AppliedSpec) -> Box<[&'static str]> {
     let engine = spec.engine();
     let labels = engine.profile_names().enumerate().map(|(at, name)| {

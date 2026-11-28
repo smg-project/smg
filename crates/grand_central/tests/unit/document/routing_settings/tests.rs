@@ -1376,7 +1376,8 @@ fn a_labels_profile_is_named_for_its_policy_and_its_model() {
 /// Read the other way, a labelled model's profile name gives its policy
 /// and its model's id: the first colon parts them, whatever the id holds.
 /// A name without a colon, as the settings' own profiles bear, gives
-/// neither.
+/// neither. Nor does a name with nothing behind its colon: no model's id
+/// is empty.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_labels_profile_name_reads_back_its_policy_and_its_model() {
@@ -1384,6 +1385,7 @@ fn a_labels_profile_name_reads_back_its_policy_and_its_model() {
     let read = RoutingSettings::label_policy(&tagged);
     assert_eq!(read, Some(("least_load", "org/m:v1")));
     assert_eq!(RoutingSettings::label_policy("least_load"), None);
+    assert_eq!(RoutingSettings::label_policy("least_load:"), None);
     for name in PRESETS {
         let own = RoutingSettings::label_profile(name, "m");
         let read = RoutingSettings::label_policy(&own);

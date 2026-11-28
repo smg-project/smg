@@ -116,3 +116,40 @@ fn a_name_that_begins_with_no_preset_bears_its_name() {
     assert_eq!(placing, Some("mine:m-a"));
     assert_eq!(label_of(&spec, "mine:m-a"), "mine:m-a");
 }
+
+/// A profile named for a preset and a model's id bears the preset's name
+/// where a pattern's binding places that model's single requests by it,
+/// as where a binding of the id's own does. The label is the profile's:
+/// another model the pattern takes is placed by the same profile, and so
+/// under the same label.
+#[test]
+fn a_pattern_that_places_the_named_model_gives_its_policy_too() {
+    let named = RoutingSettings::label_profile("least_load", "m-a");
+    let document = document(&[(&named, "m-*")]);
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let at = position_of(&spec, &named);
+    for model in ["m-a", "m-b"] {
+        let placing = spec.engine().profile_for(model, Phase::Single);
+        let placing = placing.map(|(placed, _)| usize::from(placed));
+        assert_eq!(placing, Some(at), "{model}");
+    }
+    assert_eq!(label_of(&spec, &named), "least_load");
+}
+
+/// A name with nothing behind its colon is its profile's label: no
+/// model's id is empty. So it is though a preset's name stands ahead of
+/// the colon and the document's one binding, of every model, takes the
+/// empty id to the profile.
+#[test]
+fn a_name_that_ends_at_its_colon_bears_its_name() {
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let profile = document.profiles.remove("round_robin");
+    let profile = profile.expect("the preset's profile");
+    document.profiles.insert("least_load:".to_owned(), profile);
+    document.bindings.clear();
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let placing = spec.engine().profile_for("", Phase::Single);
+    let placing = placing.map(|(_, profile)| profile.name.as_str());
+    assert_eq!(placing, Some("least_load:"));
+    assert_eq!(label_of(&spec, "least_load:"), "least_load:");
+}
