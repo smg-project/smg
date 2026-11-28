@@ -415,16 +415,22 @@ impl VisionPreProcessor for LlavaProcessor {
 ///
 /// # Token Calculation
 ///
-/// For LLaVA-NeXT, the number of tokens depends on the selected resolution:
+/// For LLaVA-NeXT, the number of tokens depends on the selected resolution
+/// and on the height and width a sample's tensor ends as (its crop where the
+/// center crop is on, else the square target), as the reference takes them
+/// from its tensor; every division is whole:
 /// ```text
-/// base_tokens = (image_size / patch_size)²
-/// grid_shape = (best_width / patch_size, best_height / patch_size)
+/// sample_rows = sample_height / patch_size
+/// sample_columns = sample_width / patch_size
+/// base_tokens = sample_rows * sample_columns
+/// grid_shape = (sample_columns * (best_width / sample_width),
+///               sample_rows * (best_height / sample_height))
 /// unpad_shape = adjusted for aspect ratio
 /// total_tokens = base_tokens + (unpad_w + 1) * unpad_h
 /// ```
 ///
-/// Under a center crop that is not the square target the count goes by the
-/// crop's height and width, as the reference takes it from its tensor.
+/// A sample that leaves the grid no row is counted by the square target and
+/// the model's image size instead.
 #[derive(Debug, Clone)]
 pub struct LlavaNextProcessor {
     /// Base processor for individual patches
@@ -561,7 +567,8 @@ impl LlavaNextProcessor {
     /// Get the grid shape (in crops) for anyres processing.
     ///
     /// Returns (grid_width, grid_height) — the number of 336×336 crops along
-    /// each axis of the best-fit resolution.
+    /// each axis of the best-fit resolution. The token count reads it only
+    /// for a sample that leaves the grid no row.
     pub(crate) fn get_anyres_grid_shape(&self, image_size: (u32, u32)) -> (u32, u32) {
         let (width, height) = self.select_best_resolution(image_size);
         (width / self.base.image_size, height / self.base.image_size)
