@@ -205,6 +205,7 @@ fn a_side_vetoed_whole_reads_open_where_the_gateways_own_selection_still_pairs()
         connection: ConnectionMode::Grpc,
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
+        hints: false,
     };
     let everyone = |_: &dyn Worker| true;
     let ruled = PlacementInputs {
