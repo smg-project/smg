@@ -50,7 +50,7 @@ use crate::{
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
     store::GatewayId,
     tracking::{
-        lease::{EventKind, EventSet, Lease, Outcome, Side, TransportClass},
+        lease::{EventKind, EventSet, Lease, LeaseId, Outcome, Side, TransportClass},
         DecisionGuard,
     },
 };
@@ -302,11 +302,15 @@ fn a_shadow_that_picks_another_worker_is_counted_and_the_live_answer_served() {
     let pick = answer.decision.pick().expect("a pick");
     let live = pick.targets.first().expect("a target").id;
     let lease = answer.lease.expect("a lease").lease;
-    assert_eq!((lease.booked, lease.id.0), (live, 1));
+    assert_eq!((lease.booked, lease.id.0), (live, LeaseId::OWN + 1));
     let heard = [("takes-live", live), ("takes-shadow", live)];
     assert_eq!(*seen.heard.lock(), heard);
     let next = decided(&engine, &Asks::of(request(7), Some(&members)));
-    assert_eq!(next.lease.expect("a lease").lease.id.0, 2, "one id taken");
+    assert_eq!(
+        next.lease.expect("a lease").lease.id.0,
+        LeaseId::OWN + 2,
+        "one id taken"
+    );
 
     let (agreeing, _) = bed(Rule::Place(0), Rule::Place(0));
     assert_eq!(placed(&agreeing, &list, request(7)), answer.decision);
@@ -445,7 +449,7 @@ fn a_shadow_that_panics_leaves_the_live_answer_and_counts_a_fault() {
         // next answer takes a new run of its own counter.
         assert_eq!(answer.decision, placed(&unshadowed, &list, request(7)));
         let lease = answer.lease.expect("the live pick's lease").lease;
-        let id = (faults - 1) * single::ID_RUN + 1;
+        let id = LeaseId::OWN + (faults - 1) * single::ID_RUN + 1;
         assert_eq!(lease.id.0, id, "a run is issued under its own engine");
         assert_eq!(engine.faults(), faults);
         assert_eq!(kinds(&engine), [0; 4]);
@@ -468,7 +472,7 @@ fn a_decision_whose_issue_panics_counts_its_shadow() {
     let pick = answer.decision.pick().expect("a pick");
     let live = pick.targets.first().expect("a target").id;
     let lease = answer.lease.expect("the live pick's lease").lease;
-    assert_eq!((lease.booked, lease.id.0), (live, 1));
+    assert_eq!((lease.booked, lease.id.0), (live, LeaseId::OWN + 1));
     assert_eq!(seen.shadows(), 1, "the shadow profile ran");
     assert_eq!((engine.faults(), engine.unheard()), (0, 1));
     // The shadow's picker takes the row behind the live pick's.
@@ -501,7 +505,11 @@ fn a_decision_without_a_lease_answers_what_its_shadow_said() {
         first: Some(alternate),
     };
     assert_eq!(said, Some(said_of));
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
     assert!(seen.heard.lock().is_empty(), "no lease, no issue");
 
     let (leasing, _) = bed(Rule::Place(0), Rule::Place(1));

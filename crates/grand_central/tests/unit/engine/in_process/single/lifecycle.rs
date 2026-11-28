@@ -57,7 +57,11 @@ fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
     }
     assert_eq!(asks.made.get(), 8, "each request is made once");
     assert!(heard.lock().is_empty(), "no stage heard an issue");
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 
     // The host files the pick's lease and tells the stages under it.
     let decision = last.expect("a decision");
@@ -755,7 +759,11 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     assert!(Arc::ptr_eq(&placement.worker, worker));
     let named = (placement.id(), placement.profile);
     assert_eq!(named, (target.id, "round_robin"));
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 

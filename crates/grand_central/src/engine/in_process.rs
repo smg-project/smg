@@ -119,7 +119,7 @@ use crate::{
     document::spec::AppliedSpec,
     stages::Lifecycle,
     store::GatewayId,
-    tracking::lease::{EventKind, Membership, Said, Side},
+    tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
 };
 
 /// How many documents the engines of this process took so far.
@@ -214,9 +214,12 @@ pub struct InProcess {
     /// of the registry's follow, or a telling of load reports
     /// ([`Self::upkeep_faults`]). The engine's own, for its life.
     held: HeldFaults,
-    /// The last lease id handed out. A pair's lease writes it, and a thread
+    /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
-    /// one atomic step, on cache lines of its own.
+    /// one atomic step, on cache lines of its own. It starts at the bit of
+    /// a gateway's own ids ([`LeaseId::OWN`]), so an id the engine mints
+    /// carries that bit until the word has stepped 2^63 past it: 2^57 runs
+    /// of a thread's 64 ids at the least.
     leases: OwnWord,
     /// The session table, one for the engine's life: the pins of every key
     /// a sessions rule placed. The document's engine reads and writes it
@@ -464,7 +467,7 @@ impl InProcess {
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
-            leases: OwnWord(AtomicU64::new(0)),
+            leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
             loads: task::Loads::default(),

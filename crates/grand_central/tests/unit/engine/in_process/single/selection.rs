@@ -50,7 +50,11 @@ fn round_robin_is_one_turn_of_the_list_answered_as_a_place() {
     }
     assert_eq!(seen, [2; 4], "every worker takes its turn");
     assert_eq!(asks.made.get(), 0, "the pick read no fact of a request");
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 }
 
 /// Passthrough's plain single request is answered as a place: the first
@@ -93,7 +97,11 @@ fn passthrough_is_the_first_admitted_worker_answered_as_a_place() {
             assert_eq!(asks.made.get(), 1, "no worker is admitted: made once");
         }
     }
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 }
 
 /// Under a document a stage of which takes a word on a lease, a plain
@@ -141,7 +149,11 @@ fn a_place_picked_under_a_document_that_takes_a_word_is_noted() {
     assert_eq!(seen, [2; 4], "every worker takes its turn");
     assert_eq!(heard.lock().len(), 8, "one issue a pick");
     let taken = engine.leases.0.load(Ordering::Relaxed);
-    assert_eq!(taken, ID_RUN, "eight ids, one write of the shared word");
+    assert_eq!(
+        taken,
+        LeaseId::OWN + ID_RUN,
+        "eight ids, one write of the shared word"
+    );
     assert_eq!(asks.made.get(), 0, "the pick read no fact of a request");
 }
 
@@ -165,7 +177,11 @@ fn a_place_picked_under_a_table_that_alone_takes_a_word_is_the_whole_answer() {
     let asks = Asks::of(plain, Some(&members));
     placed(&engine, &asks);
     assert_eq!(asks.made.get(), 0, "the pick read no fact of a request");
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 }
 
 /// Under a document whose one stage names a signal alone, the document
@@ -187,7 +203,11 @@ fn a_place_picked_under_a_document_that_names_a_signal_alone_is_the_whole_answer
     let asks = Asks::of(request(), Some(&members));
     placed(&engine, &asks);
     assert_eq!(asks.made.get(), 0, "the pick read no fact of a request");
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
     assert!(heard.lock().is_empty(), "no word told");
 }
 
@@ -209,7 +229,11 @@ fn a_request_the_one_pick_does_not_decide_is_made_once() {
     assert!(whole.decision.pick().is_some());
     assert!(whole.lease.is_none(), "no stage takes a word of it");
     assert_eq!(asks.made.get(), 1);
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 
     // A plain request whose turns land on no eligible worker is made
     // for the whole pass, which answers by the binding's own rule.

@@ -758,9 +758,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     }
     // The leasing form took an id a pair and told each side's issue, and
     // neither for a decline: the decision alone took none and told nobody.
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 5);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 5
+    );
     assert_eq!(leasing.words().len(), 10);
-    assert_eq!(alone.engine.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(alone.engine.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(alone.words().is_empty(), "no stage heard a word");
 }
 
@@ -830,9 +833,12 @@ fn a_pair_without_a_lease_is_decided_as_the_leasing_entry_decides_it() {
     assert_ne!(decode, chosen, "a decode that is ready at the call");
     // The leasing entry took an id a pair and told each side's issue.
     // The other took none and told nobody.
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 7);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 7
+    );
     assert_eq!(leasing.words().len(), 14);
-    assert_eq!(bare.engine.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(bare.engine.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(bare.words().is_empty(), "no stage heard a word");
 }
 

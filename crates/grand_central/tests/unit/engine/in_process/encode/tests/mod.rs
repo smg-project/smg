@@ -39,7 +39,7 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry, Best},
     store::GatewayId,
-    tracking::lease::{EventSet, Lease, Side},
+    tracking::lease::{EventSet, Lease, LeaseId, Side},
 };
 
 mod signals;
@@ -2792,7 +2792,10 @@ fn the_engines_entry_answers_as_the_three_lists_and_issues_the_pairs_lease_alone
         assert_eq!(pair_of(&decided.decision), pair_of(&decision));
         assert_eq!((places(&placed), encoders.len()), (encoders, 2));
     }
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 3
+    );
     assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode].repeat(3));
     // The entry that issues nothing: the fourth decision of each engine,
     // into a list that holds nothing yet.
@@ -2803,7 +2806,10 @@ fn the_engines_entry_answers_as_the_three_lists_and_issues_the_pairs_lease_alone
     let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
     assert_eq!(pair_of(&unleased.expect("a decision")), pair_of(&decision));
     assert_eq!((places(&placed), encoders.len()), (encoders, 2));
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 3
+    );
     assert_eq!((heard.lock().len(), unheard.lock().len()), (6, 0));
 }
 
@@ -2901,7 +2907,7 @@ fn a_request_shed_or_declined_by_its_wires_issues_nothing_and_places_no_key() {
     let (decided, _) = decided.expect("a decision");
     assert_eq!(gap(&decided.decision), Some("encoders"));
     assert!(decided.lease.is_none() && placed.encoders().is_empty());
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(heard.lock().is_empty());
     // In each of the pair's two lists in turn, the first worker is dialed
     // over gRPC. Every other worker of the three lists is dialed over HTTP.
@@ -2941,7 +2947,7 @@ fn a_request_shed_or_declined_by_its_wires_issues_nothing_and_places_no_key() {
         assert_eq!(declined_under(&decided.decision), Some(WIRES));
         assert!(decided.lease.is_none(), "list {list}");
         // The decided requests alone took an id and were told.
-        assert_eq!(entry.leases.0.load(Ordering::Relaxed), 3);
+        assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 3);
         assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode].repeat(3));
     }
 }
@@ -3008,7 +3014,7 @@ fn an_item_is_placed_on_an_encoder_dialed_on_a_wire_its_request_states() {
         assert!(leased.lease.is_none() && placed.encoders().is_empty());
     }
     // The decided requests alone took an id and were told.
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 4);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 4);
     assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode].repeat(4));
 }
 
@@ -3048,7 +3054,7 @@ fn encoders_all_on_other_wires_decline_a_request_with_an_item_under_the_wires_na
     assert!(leased.lease.is_none() && placed.encoders().is_empty());
     let unleased = entry.decide_encode_without_lease(&http, items, &mut placed, now);
     assert_eq!(declined_under(&unleased.expect("a decision")), Some(WIRES));
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(heard.lock().is_empty());
     // With no item the same request is its pair's, and takes no encoder.
     let none = EncodeItems::default();
@@ -3143,7 +3149,7 @@ fn a_decision_that_panics_behind_a_placed_key_leaves_no_key_placed() {
     let decided = (host.engine).decide_encode_at(&asks, items, &mut placed, || now);
     assert_eq!(decided.err(), Some(DecisionRefused::Faulted));
     assert!(placed.encoders().is_empty(), "no key stays placed");
-    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
 }
 
 /// The decode of `first`, a pair's first decision whose decode is sent
@@ -3198,11 +3204,15 @@ fn an_encode_requests_decode_is_asked_again_over_its_three_lists() {
         pair_of(&first.decision).expect("a pair"),
         first.lease.map(|l| l.lease.id),
     );
+    assert_eq!(id, Some(LeaseId(LeaseId::OWN + 1)), "the engine's first");
     let decode = decode_again(&host, &asks, first, now);
     assert_eq!(decode.lease.map(|l| l.lease.id), id, "the pair's lease");
     assert_eq!(pair_of(&decode.decision).map(|pair| pair.0), Some(pair.0));
     assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode]);
-    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        host.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 1
+    );
 }
 
 /// An encode request under a binding that names a decode shadow. Its first
@@ -3374,7 +3384,7 @@ fn a_request_whose_decode_is_held_to_images_and_sent_later_is_declined() {
         assert!(leased.lease.is_none() && placed.encoders().is_empty());
     }
     // Two decisions a hold were issued, and no decline said a word.
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 4);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 4);
     let issued = [Side::Prefill, Side::Decode].repeat(4);
     assert_eq!(*heard.lock(), issued);
     // Under no hold the later decode is stated: a request that asks no
@@ -3487,7 +3497,10 @@ fn a_request_whose_media_is_its_encoders_to_meet_is_declined_where_its_decode_is
         assert!(leased.lease.is_none() && placed.encoders().is_empty());
     }
     // Two decisions a demand were issued, and no decline said a word.
-    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        host.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 4
+    );
     let issued = [Side::Prefill, Side::Decode].repeat(4);
     assert_eq!(*heard.lock(), issued);
     // With no item the request takes no encoder, and its pair is held to
