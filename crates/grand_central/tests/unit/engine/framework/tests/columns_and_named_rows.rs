@@ -242,6 +242,50 @@ fn a_misplaced_row_stops_a_debug_build_at_the_regular_entry() {
     panic!("a misplaced row answered {decision:?}");
 }
 
+/// A scorer asked through a run's buffers is handed scores that its caller
+/// sized to the rows kept: a debug build stops a call whose scores are not
+/// as many, here one row kept beside no score. A release build does not
+/// check, so the case is a debug build's alone.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a score for every row kept")]
+fn a_scorer_asked_over_scores_not_sized_to_the_rows_kept_stops_a_debug_build() {
+    let pool = [candidate(0, 0)];
+    let mut buf = Buffers::default();
+    buf.keep_rows([0]);
+    let band = buf.score_by(&LeastRequests, &RequestFacts::default(), &pool);
+    panic!("a scorer handed no score answered {band:?}");
+}
+
+/// `keep_rows`, `keep_among` and `open` write behind the rows that stand
+/// and empty nothing: a pass empties the list ahead of them. Each is asked
+/// here over a list that holds rows, which no pass hands it: over an empty
+/// list, an operation that emptied it again would answer the same. The
+/// last opening's places name the pool's end, which is no row of it.
+#[test]
+fn the_operations_that_write_kept_rows_write_behind_the_rows_that_stand() {
+    let mut buf = Buffers::default();
+    buf.keep_rows([7]);
+    buf.keep_rows([2]);
+    assert_eq!(buf.kept, [7, 2], "rows behind the row that stood");
+    buf.keep_among(&[5, 6, 9], |row| row != 6);
+    assert_eq!(buf.kept, [7, 2, 5, 9], "the rows kept among three");
+    buf.open(3, &Constraints::default());
+    assert_eq!(buf.kept, [7, 2, 5, 9, 0, 1, 2], "every row of a pool");
+    let held = Constraints {
+        places: Some(&[1, 3]),
+        ..Constraints::default()
+    };
+    buf.open(3, &held);
+    assert_eq!(
+        buf.kept,
+        [7, 2, 5, 9, 0, 1, 2, 1],
+        "the one place under the pool's end"
+    );
+    buf.keep_none();
+    assert!(buf.is_empty(), "the one operation of the four that empties");
+}
+
 /// The pair entry of the cases below: `prefills` and `decodes` beside the
 /// two columns as the call hands them.
 fn decide_pair_beside(

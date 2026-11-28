@@ -47,7 +47,7 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, keep_folded, leads, places, reason_of, run_single, shed,
+    classed, engines::run_owned, filter, leads, places, reason_of, run_single, shed,
     single_emptied, trace_of, Assignment, Binding, Buffers, Engine, Filter, PairSide, PairTable,
     Picker, Plan, Profile, Scratch, SessionRule, Set, PARTNERED,
 };
@@ -460,10 +460,10 @@ pub(super) fn emptied(
 ///
 /// Where a whole pass handed its fold with the set ([`Set::fold`]) and the
 /// set is the plan's whole pool, the pass is one pass of the test
-/// ([`keep_folded`]) where a front row passes it ([`leads`]), and the
-/// stages run only where it keeps no row. The fold is the one the engine
-/// made at its build: no decision makes one. The pass that lifts the
-/// liveness veto is staged.
+/// ([`Buffers::keep_folded`]) where a front row passes it ([`leads`]), and
+/// the stages run only where it keeps no row. The fold is the one the
+/// engine made at its build: no decision makes one. The pass that lifts
+/// the liveness veto is staged.
 #[inline(always)]
 fn overload_pass(
     profile: &Profile,
@@ -480,7 +480,7 @@ fn overload_pass(
                 // whole pass does: no pass of another kind behind it
                 // grows a list.
                 buf.reserve(set.candidates.len());
-                if keep_folded(tests, whole, set.candidates, cx, &mut buf.kept) {
+                if buf.keep_folded(tests, whole, set.candidates, cx) {
                     return None;
                 }
             }
@@ -870,15 +870,14 @@ impl<'a> Half<'a> {
     #[cold]
     #[inline(never)]
     pub(super) fn emptied_limit_aside(&self, buf: &mut Buffers) -> Option<&'static str> {
-        let kept = &mut buf.kept;
-        kept.clear();
-        places::open(kept, self.rows.len(), self.cx);
-        if kept.is_empty() {
+        buf.keep_none();
+        buf.open(self.rows.len(), self.cx);
+        if buf.is_empty() {
             return None;
         }
         for hard in self.limit_aside().hard() {
-            hard.retain(self.facts, self.rows, self.cx, kept);
-            if kept.is_empty() {
+            buf.retain_by(hard, self.facts, self.rows, self.cx);
+            if buf.is_empty() {
                 return Some(hard.name());
             }
         }
@@ -916,10 +915,9 @@ impl<'a> Half<'a> {
             undoubted(self.rows, &mut rows);
         }
         let read = if own { &rows[..] } else { self.rows };
-        buf.kept.clear();
-        places::open(&mut buf.kept, read.len(), self.cx);
-        buf.kept
-            .retain(|&at| self.stands(&read[at as usize], &pass));
+        buf.keep_none();
+        buf.open(read.len(), self.cx);
+        buf.retain(|at| self.stands(&read[at as usize], &pass));
         buf.undoubted = rows;
         buf.lifted = lifted;
     }
@@ -1153,8 +1151,7 @@ pub(super) fn paired_decode<const SHADOW: bool>(
     buf: &mut Buffers,
 ) -> Decision {
     let classes = table.of(&class);
-    buf.kept
-        .retain(|&at| classed(classes, decode.rows[at as usize].pair_class));
+    buf.retain(|at| classed(classes, decode.rows[at as usize].pair_class));
     steered(decode.index, decode.facts, pool, decode.rows, buf)
 }
 
