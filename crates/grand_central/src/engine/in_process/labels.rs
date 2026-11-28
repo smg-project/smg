@@ -20,7 +20,7 @@ use crate::{
 /// document.
 ///
 /// A profile is a labelled model's where two things hold. It is named for
-/// a preset and a model's id, by the rule of
+/// a preset and a model's id, which is not empty, by the rule of
 /// [`RoutingSettings::label_profile`]. And the document places that
 /// model's single requests by it. Its label is the preset's name, the
 /// preset's own string: no name is kept for a model's id, and the labelled
@@ -33,12 +33,12 @@ use crate::{
 /// Any other profile is labelled by its name: one allocation a distinct
 /// name, for the life of the process. So is a profile named that way
 /// which the document binds another way, one whose name begins with no
-/// preset's, and one whose name ends at its colon.
+/// preset's, and one whose name ends at its first colon.
 ///
 /// A name asks the engine's own lookup of a single request's binding
 /// ([`Engine::profile_for`](crate::engine::Engine::profile_for)) once, and
-/// only where a preset's name stands ahead of its first colon and a
-/// model's id behind it.
+/// only where a preset's name stands ahead of its first colon and some
+/// text behind it.
 pub(super) fn of(spec: &AppliedSpec) -> Box<[&'static str]> {
     let engine = spec.engine();
     let labels = engine.profile_names().enumerate().map(|(at, name)| {

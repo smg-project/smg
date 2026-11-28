@@ -293,7 +293,7 @@ A profile's tally of sends holds the host's sends to each row that still count (
 - No tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
 - The session table can still hear that dispatch.
 - A pair's decode asked again behind a new spec tells its issue only to stages the spec in force kept from the pair's own spec. Among them it tells those that hear an issue. It tells none where a sessions rule keeps the side from the profile.
-- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads. The exception is a profile named `<preset>:<model id>` that places that model's single requests: the preset's name labels it.
+- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads. The exception is a profile named `<preset>:<model id>`, the id not empty, that places that model's single requests: the preset's name labels it.
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so. Neither may call `forget`, `joined` or `apply`.
 - `InProcess::spec` counts a reference at each call, and `DecisionEngine::with_spec` borrows the spec for the call.
 

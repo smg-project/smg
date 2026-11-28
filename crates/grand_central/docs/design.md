@@ -397,10 +397,10 @@ counts a single request the engine places, and names that request's traced row, 
 of the profile that picked.
 
 The engine labels a labelled model's profile by its policy. Such a profile is named for a preset
-and a model's id, and the document binds that model's single requests to it. Every other profile
-is labelled by its name. So a label adds no value to the selection metric's `policy` label, and
-the engine keeps no name for a model's id. A supplied document that writes such a profile is
-labelled the same way.
+and a model's id, which is not empty, and the document binds that model's single requests to it.
+Every other profile is labelled by its name. So a label adds no value to the selection metric's
+`policy` label, and the engine keeps no name for a model's id. A supplied document that writes
+such a profile is labelled the same way.
 
 The gateway then puts the new document in force on the running engine, under the next generation
 number. It stores again the two answers it keeps of the document in force: the text questions' and a

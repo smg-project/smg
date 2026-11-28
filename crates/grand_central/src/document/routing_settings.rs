@@ -826,9 +826,11 @@ impl RoutingSettings {
     /// text behind it.
     ///
     /// `None` for a name with no colon, as the settings' own profiles
-    /// bear, and for a name with nothing behind its colon: no model's id
-    /// is empty. The engine labels a labelled model's profile by its
-    /// policy (`engine::in_process::labels`), so no host reads the rule.
+    /// bear, and for a name with nothing behind its first colon: the
+    /// settings build no labelled model's profile for an empty id, so
+    /// such a name is a supplied document's own. The engine labels a
+    /// labelled model's profile by its policy
+    /// (`engine::in_process::labels`), so no host reads the rule.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) fn label_policy(profile: &str) -> Option<(&str, &str)> {

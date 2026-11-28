@@ -136,10 +136,11 @@ fn a_pattern_that_places_the_named_model_gives_its_policy_too() {
     assert_eq!(label_of(&spec, &named), "least_load");
 }
 
-/// A name with nothing behind its colon is its profile's label: no
-/// model's id is empty. So it is though a preset's name stands ahead of
-/// the colon and the document's one binding, of every model, takes the
-/// empty id to the profile.
+/// A name with nothing behind its first colon is its profile's label:
+/// the settings build no labelled model's profile for an empty id. So it
+/// is though a preset's name stands ahead of the colon and the
+/// document's one binding, of every model, takes the empty id to the
+/// profile.
 #[test]
 fn a_name_that_ends_at_its_colon_bears_its_name() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
