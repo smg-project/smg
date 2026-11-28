@@ -185,7 +185,7 @@ impl Readiness {
     /// sync lapses with no further frame, and where the fence's window
     /// opens or ends with no further write of the election. A waiter
     /// sleeps to that instant ([`Readiness::moved_by`]), so no such turn
-    /// falls between two reads.
+    /// falls between two reads but one in the clock's last millisecond.
     pub(crate) fn read(&self) -> (State, Option<Instant>) {
         let (sample, turn) = self.sample_at(Instant::now());
         (sample.state, turn)
@@ -263,7 +263,9 @@ impl Readiness {
     /// election step, when a frame turns a standby's sync, when that sync
     /// lapses, and where the fence's window opens or ends: a fence that
     /// closes between two steps, or opens there one renew deadline after a
-    /// take, is seen at that instant.
+    /// take, is seen at that instant. One turn of the clock is not waited
+    /// for: an instant in the clock's last millisecond, which is handed to
+    /// no timer.
     pub async fn wait_for(&mut self, wanted: State) -> Option<State> {
         loop {
             let (state, turn) = self.read();
@@ -279,7 +281,8 @@ impl Readiness {
     /// its caller read with the state ([`Readiness::read`]): a follower of
     /// the role reads the state again then. An instant already past
     /// resolves at once, so a state the clock turned since that read is
-    /// read again. `None` when the controller is gone.
+    /// read again. An instant in the clock's last millisecond is slept to
+    /// as none is ([`reached`]). `None` when the controller is gone.
     pub(crate) async fn moved_by(&mut self, turn: Option<Instant>) -> Option<()> {
         tokio::select! {
             Ok(()) = self.turns.changed() => Some(()),
@@ -296,10 +299,22 @@ impl Readiness {
     }
 }
 
+/// The room on the clock a turn needs to be handed to a timer. A timer
+/// rounds its deadline up to its next millisecond: it adds less than one,
+/// by a sum that does not check the clock.
+const ROUNDS_UP: Duration = Duration::from_millis(1);
+
+/// The turn handed to a timer: `turn` where the clock holds an instant a
+/// millisecond past it, and none where it does not.
+fn timed(turn: Option<Instant>) -> Option<Instant> {
+    turn.filter(|turn| turn.checked_add(ROUNDS_UP).is_some())
+}
+
 /// Resolves at `turn`, at once where it is past; never where there is
-/// none.
+/// none. Never either where it is handed to no timer ([`timed`]): a sleep
+/// to the clock's last millisecond is a sleep to no turn.
 pub(super) async fn reached(turn: Option<Instant>) {
-    match turn {
+    match timed(turn) {
         Some(turn) => tokio::time::sleep_until(turn.into()).await,
         None => std::future::pending().await,
     }
