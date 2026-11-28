@@ -491,29 +491,26 @@ impl LlavaNextProcessor {
     /// best resolution: `((sample rows, sample columns), (grid rows, grid
     /// columns))`.
     ///
-    /// The reference's `_get_number_of_features` reads them off the tensor it
-    /// made: a sample's height and width over the patch size, times how often
-    /// each goes into the best resolution. A sample that ends as the square
-    /// target is counted by the target and the model's image size, as before;
-    /// so is a crop that leaves the grid no row (it is higher than the best
-    /// resolution, or lower than one patch): the reference divides by zero
-    /// there and gives no count.
+    /// The reference's prompt road reads a sample's height and width off the
+    /// tensor it made and hands them to `_get_number_of_features`: each over
+    /// the patch size, times how often it goes into the best resolution. A
+    /// sample that leaves the grid no row (it is higher than the best
+    /// resolution, or lower than one patch) is counted by the target and the
+    /// model's image size: the reference divides by zero there and gives no
+    /// count.
     fn feature_grid(&self, original_size: (u32, u32)) -> ((u32, u32), (u32, u32)) {
         let patch_size = self.base.patch_size;
-        let target = self.base.target_side();
         let (sample_h, sample_w) = self.sample_size();
-        if (sample_h, sample_w) != (target, target) {
-            let (best_w, best_h) = self.select_best_resolution(original_size);
-            let (rows, columns) = (sample_h / patch_size, sample_w / patch_size);
-            let grid_rows = rows * best_h.checked_div(sample_h).unwrap_or(0);
-            if grid_rows != 0 {
-                let grid_columns = columns * best_w.checked_div(sample_w).unwrap_or(0);
-                return ((rows, columns), (grid_rows, grid_columns));
-            }
+        let (best_w, best_h) = self.select_best_resolution(original_size);
+        let (rows, columns) = (sample_h / patch_size, sample_w / patch_size);
+        let grid_rows = rows * best_h.checked_div(sample_h).unwrap_or(0);
+        if grid_rows != 0 {
+            let grid_columns = columns * best_w.checked_div(sample_w).unwrap_or(0);
+            return ((rows, columns), (grid_rows, grid_columns));
         }
         // 24 patches a side for 336/14; the grid shape in crops (e.g. 1x2 for
         // a 336x672 best resolution).
-        let npatches = target / patch_size;
+        let npatches = self.base.target_side() / patch_size;
         let (grid_w, grid_h) = self.get_anyres_grid_shape(original_size);
         ((npatches, npatches), (npatches * grid_h, npatches * grid_w))
     }
@@ -1422,13 +1419,13 @@ mod tests {
     }
 
     /// Under a crop larger than the size the reference counts by the tensor
-    /// it made, the crop's height and width (`_get_number_of_features`); the
-    /// count went by the size, and described 336 columns under a tensor of
-    /// 449. Where a crop is higher than the best resolution of an image the
-    /// reference divides by zero and gives no count: the count by the size
-    /// stays there. A crop wider than the best resolution leaves the grid no
-    /// column: the base sample's patches, and one more under an odd count of
-    /// rows.
+    /// it made: its prompt road hands the crop's height and width to
+    /// `_get_number_of_features`. The count went by the size, and described
+    /// 336 columns under a tensor of 449. Where a crop is higher than the
+    /// best resolution of an image the reference divides by zero and gives
+    /// no count: the count by the size stays there. A crop wider than the
+    /// best resolution leaves the grid no column: the base sample's patches,
+    /// and one more under an odd count of rows.
     #[test]
     fn the_anyres_count_follows_a_crop_larger_than_the_size_as_the_reference() {
         // The stock config, crop and size one square: as before.
@@ -1482,6 +1479,27 @@ mod tests {
         config.do_center_crop = Some(false);
         let processor = LlavaNextProcessor::new().with_preprocessor_config(&config);
         assert_eq!(token_counts(&processor), [984, 1850, 2340, 1262]);
+    }
+
+    /// Under a size that is not the model's image size (224 under 336) a
+    /// sample's tensor is 224 by 224 and the best resolution is cut in tiles
+    /// of 224; the reference counts by that tensor, as it does under a crop
+    /// of 224 by 224. The count took a sample's patches from the size and the
+    /// grid from the model's image size: 850 for the 1366x768 image, 2 by 2
+    /// tiles where the tensor holds 3 by 3.
+    #[test]
+    fn the_anyres_count_follows_a_size_other_than_the_models_image_size_as_the_reference() {
+        let mut config = crop_config(224, 224);
+        config.size = Some([("shortest_edge".to_string(), 224)].into_iter().collect());
+        let processor = LlavaNextProcessor::new().with_preprocessor_config(&config);
+        assert_eq!(processor.base.image_size, 336);
+        assert_eq!(token_counts(&processor), [464, 1530, 2020, 942]);
+
+        // The tensor the count describes: the base sample and 3 by 3 tiles.
+        let image = DynamicImage::ImageRgb8(gradient(1366, 768, 3));
+        let result = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[1, 10, 3, 224, 224]);
+        assert_eq!(result.feature_token_counts[0], 1530);
     }
 
     /// A solid image goes through no resize and no crop, so every element is
