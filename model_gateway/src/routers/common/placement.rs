@@ -2670,6 +2670,13 @@ fn pairs_over_vetoes(
             && !(shedding && w.is_overloaded())
             && admitted(w)
     };
+    // A partner is a decode of the pool, so where no decode stands no pair
+    // does. The pool is read once here: prefills of equal descriptors share
+    // one partner list, and a pool shed whole for overload would else be
+    // read again for each prefill that stands.
+    if !pairs.decode_pool.iter().any(&stands) {
+        return false;
+    }
     pairs
         .prefill
         .iter()

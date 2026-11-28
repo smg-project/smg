@@ -277,26 +277,27 @@ fn a_pair_over_the_vetoes_is_any_prefill_with_any_partner_of_its_own() {
 
 /// Whom a refused pair asks the route's rule of, among two prefills that
 /// share one decode. The rule takes every worker and notes whom it is
-/// asked of, and the refusal names the decode side, so the verdict asks
-/// no prefill. Where the request may use an available worker of each side,
-/// the sides' own reads ask as they did and the pairs are not walked: a
-/// doubted prefill and the open one behind it are asked once each. Where
-/// no prefill is available, the walk behind those reads asks a worker
-/// whose state stands, and no other. A prefill that is down is asked
-/// once, by its side's read, and so is one over its thresholds under a
-/// gateway that sheds. The doubted one behind it is asked twice.
+/// asked of, and the refusal names the decode side, so a verdict for that
+/// side asks no prefill. Where the request may use an available worker of
+/// each side, the sides' own reads ask as they did and the pairs are not
+/// walked: a doubted prefill and the open one behind it are asked once
+/// each. Where no prefill is available, the walk behind those reads asks a
+/// worker whose state stands, and no other. A prefill that is down is
+/// asked once, by its side's read, and so is one over its thresholds under
+/// a gateway that sheds. The doubted one behind it is asked twice.
+///
+/// Where the decode is down no pair stands. The walk reads that of the
+/// decode pool, once, and asks the rule of no prefill. The answer is then
+/// for the prefills' role, and two doubted prefills are asked twice each:
+/// by their side's read and by the verdict for their role.
 #[test]
 fn the_pairs_are_walked_behind_the_sides_own_reads_and_ask_a_standing_worker_alone() {
     use Stands::{Doubted, Down, Open, Over};
     let (first, second) = ("grpc://p:1", "grpc://p:2");
-    // Whether the gateway sheds, how the two prefills are left, and the
-    // prefills the rule is asked of.
-    let fleets = [
-        (false, [Doubted, Open], vec![first, second]),
-        (false, [Down, Doubted], vec![first, second, second]),
-        (true, [Over, Doubted], vec![first, second, second]),
-    ];
-    for (shedding, left, expected) in fleets {
+    // The answer and the prefills the rule is asked of, under a gateway
+    // that sheds where `shedding`, with the two prefills and the decode
+    // left as told.
+    let asked_of = |shedding: bool, left: [Stands; 2], decode: Stands| {
         let registry = pd_registry(&[
             (first, WorkerType::Prefill, Some("NixlConnector")),
             (second, WorkerType::Prefill, Some("NixlConnector")),
@@ -305,6 +306,7 @@ fn the_pairs_are_walked_behind_the_sides_own_reads_and_ask_a_standing_worker_alo
         registry.set_overload_shed(shedding);
         leave(&registry, first, left[0]);
         leave(&registry, second, left[1]);
+        leave(&registry, "grpc://d:1", decode);
         let asked = Mutex::new(Vec::new());
         let notes = |worker: &dyn Worker| {
             asked.lock().push(worker.url().to_string());
@@ -315,11 +317,27 @@ fn the_pairs_are_walked_behind_the_sides_own_reads_and_ask_a_standing_worker_alo
             ..Default::default()
         };
         let read = answered(&registry, None, inputs, Some(PairSide::Decode));
-        assert_eq!(read, (WorkerRole::Decode, "unavailable"), "{left:?}");
         let mut prefills = asked.into_inner();
         prefills.retain(|url| url != "grpc://d:1");
+        (read, prefills)
+    };
+    // Whether the gateway sheds, how the two prefills are left beside an
+    // open decode, and the prefills the rule is asked of.
+    let fleets = [
+        (false, [Doubted, Open], vec![first, second]),
+        (false, [Down, Doubted], vec![first, second, second]),
+        (true, [Over, Doubted], vec![first, second, second]),
+    ];
+    for (shedding, left, expected) in fleets {
+        let (read, prefills) = asked_of(shedding, left, Open);
+        assert_eq!(read, (WorkerRole::Decode, "unavailable"), "{left:?}");
         assert_eq!(prefills, expected, "{left:?}");
     }
+    // The decode down: the walk asks the rule of no prefill, and the
+    // verdict for the prefills' role asks it of the two again.
+    let (read, prefills) = asked_of(false, [Doubted, Doubted], Down);
+    assert_eq!(read, (WorkerRole::Prefill, "unavailable"));
+    assert_eq!(prefills, [first, second, first, second]);
 }
 
 /// The default pairs a vetoed worker with a partner of its own that the
@@ -408,11 +426,12 @@ fn prefill_with(url: &str, circuit: CircuitBreakerConfig) -> Arc<dyn Worker> {
 /// decode, under a gateway that sheds. The gateway's own selection pairs
 /// nobody and answers for the decode's role, unavailable. So does the
 /// refused pair, whatever side the engine's refusal names: the kept
-/// object opens no side.
+/// object stands in no pair of the walk.
 #[test]
 fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
     let (replaced, second) = ("grpc://p:1", "grpc://p:2");
-    // The first object's circuit stays open for the whole case.
+    // The first object's circuit stays open for an hour: longer than the
+    // case runs.
     let slow = CircuitBreakerConfig {
         timeout_duration: Duration::from_secs(3600),
         ..Default::default()
