@@ -10869,7 +10869,8 @@ pub(crate) mod tests {
     /// mean, whose two profiles are named for their sides: each row is
     /// under the name the settings give its side's policy, as classic's.
     /// Under profiles with names of their own, each row is under its
-    /// profile's name. In a gateway that was supplied its document, the
+    /// profile's label, which is its name unless the profile is a labelled
+    /// model's. In a gateway that was supplied its document, the
     /// same profiles named for their sides stand under their own labels:
     /// the settings name nothing that runs. Under a supplied document that
     /// picks the decode behind its prefill the record holds the prefill's

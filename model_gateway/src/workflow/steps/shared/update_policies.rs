@@ -216,7 +216,9 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
         // of a model another label decided, a name that is no policy's, a
         // label the spec refused, a label beside a supplied spec that gives
         // the model another profile, and a label of a model whose single
-        // requests no profile places. The label's value is free text and is
+        // requests no profile places. One refused label writes no line
+        // here: the settings' own policy's, whose model the main profile
+        // places under that policy. The label's value is free text and is
         // not written.
         if let Some(hint) = policy_hint {
             let policies = &app_context.policy_registry;

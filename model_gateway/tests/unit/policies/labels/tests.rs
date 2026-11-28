@@ -658,7 +658,7 @@ async fn a_labelled_models_request_is_counted_and_traced_under_its_labels_policy
                 let inputs = PlacementInputs::default();
                 let nothing = Stated::nothing;
                 let placed = select_single(&workers, &policies, model, pool, None, inputs, nothing);
-                assert!(placed.is_some(), "{model}: a worker");
+                assert!(placed.is_ok(), "{model}: a worker");
             }
         });
         (rendered, cache_trace::captured_selections())

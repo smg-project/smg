@@ -118,7 +118,8 @@ fn labelled(models: usize, generation: u64) -> PolicySpec {
 
 /// One apply on an engine whose document, made by `sized`, grew to `size`
 /// by one a generation: under the row `id` of the group. The engine is
-/// built inside the row. The apply keeps every profile, each made under a
+/// built inside the row. The apply keeps every profile: the first
+/// document's were made under one generation, each later one under a
 /// generation of its own.
 #[cfg(feature = "in-process")]
 fn apply_row(

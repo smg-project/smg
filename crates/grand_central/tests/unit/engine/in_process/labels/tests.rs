@@ -28,11 +28,16 @@ fn document(bound: &[(&str, &str)]) -> PolicySpec {
     document
 }
 
-/// The label of the profile `name` under `spec`.
-fn label_of(spec: &AppliedSpec, name: &str) -> &'static str {
+/// The position of the profile `name` in `spec`'s document.
+fn position_of(spec: &AppliedSpec, name: &str) -> usize {
     let profiles = spec.engine().profiles();
     let at = profiles.iter().position(|profile| profile.name == name);
-    of(spec)[at.expect("the document holds the profile")]
+    at.expect("the document holds the profile")
+}
+
+/// The label of the profile `name` under `spec`.
+fn label_of(spec: &AppliedSpec, name: &str) -> &'static str {
+    of(spec)[position_of(spec, name)]
 }
 
 /// A profile's label is read by its position in the document, the
@@ -61,23 +66,29 @@ fn a_profiles_label_is_read_by_its_position_in_the_document() {
     assert_eq!(none, ("", ""));
 }
 
-/// A labelled model's profile bears its policy's name. The profile is
-/// named for a preset and the model's id, and the document places the
-/// model's single requests by it. Two labelled models of one policy bear
-/// one label. It is the preset's own string and no kept name: of the
-/// three profiles the keeper is asked for the one that bears its name.
+/// A labelled model's profile bears its policy's name, whichever preset
+/// the policy is. The profile is named for the preset and the model's
+/// id, and the document places the model's single requests by it. Two
+/// labelled models of one policy bear one label. It is the preset's own
+/// string and no kept name: of the three profiles the keeper is asked
+/// for the one that bears its name.
 #[test]
 fn a_labelled_models_profile_bears_its_policy() {
-    let own = |model: &str| RoutingSettings::label_profile("least_load", model);
-    let (first, second) = (own("m-a"), own("m-b"));
-    let document = document(&[(&first, "m-a"), (&second, "m-b")]);
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
-    let asked = ASKED.with(Cell::get);
-    let labels = of(&spec);
-    assert_eq!(ASKED.with(Cell::get) - asked, 1, "one name is asked for");
-    assert_eq!(*labels, ["least_load", "least_load", "round_robin"]);
-    assert!(ptr::eq(labels[0], labels[1]), "one label a policy");
-    assert!(!ptr::eq(labels[0], intern("least_load")), "no kept name");
+    for preset in PRESETS {
+        let own = |model: &str| RoutingSettings::label_profile(preset, model);
+        let (first, second) = (own("m-a"), own("m-b"));
+        let document = document(&[(&first, "m-a"), (&second, "m-b")]);
+        let spec = AppliedSpec::validate(&document).expect("the document validates");
+        let asked = ASKED.with(Cell::get);
+        let labels = of(&spec);
+        assert_eq!(ASKED.with(Cell::get) - asked, 1, "{preset}: one name");
+        let label = |name: &str| labels[position_of(&spec, name)];
+        let (one, other) = (label(&first), label(&second));
+        assert_eq!((one, other), (preset, preset));
+        assert_eq!(label("round_robin"), "round_robin", "{preset}");
+        assert!(ptr::eq(one, other), "{preset}: one label a policy");
+        assert!(!ptr::eq(one, intern(preset)), "{preset}: no kept name");
+    }
 }
 
 /// A profile named as a labelled model's bears its name where the

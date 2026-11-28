@@ -1368,7 +1368,6 @@ fn a_labels_profile_is_named_for_its_policy_and_its_model() {
     assert_eq!(RoutingSettings::label_profile("random", "m"), "random:m");
     let tagged = RoutingSettings::label_profile("least_load", "org/m:v1");
     assert_eq!(tagged, "least_load:org/m:v1");
-    assert_eq!(tagged.split_once(':'), Some(("least_load", "org/m:v1")));
     for name in PRESETS {
         assert!(!name.contains(':'), "{name}");
     }
@@ -1400,8 +1399,9 @@ fn a_labels_profile_name_reads_back_its_policy_and_its_model() {
 /// that model alone, right ahead of it. Nothing else of the document
 /// moves.
 ///
-/// That label never fails where the settings' own document builds.
-/// Where that document binds no single request, it adds nothing.
+/// Short of the document's bounds that label never fails where the
+/// settings' own document builds. Where that document binds no single
+/// request, it adds nothing.
 #[test]
 fn a_label_of_the_main_policy_gets_the_main_profiles_text_under_its_own_name() {
     let mut labelled = 0;
@@ -1827,7 +1827,8 @@ fn a_label_past_a_bound_of_the_document_is_refused_by_name() {
 /// for the whole spec and for no model by name. Each labelled model is
 /// one profile. So beside the settings' one profile 65,534 labels
 /// build. One more is refused by its model and its policy, in that
-/// check's words: the last one in the ids' order.
+/// check's words: the last one in the ids' order. A label of the
+/// settings' own policy is one profile too, and is refused the same way.
 #[test]
 fn a_label_past_the_bound_of_profiles_is_refused_by_name() {
     let settings = config(at_flag_defaults("round_robin"));
@@ -1851,6 +1852,12 @@ fn a_label_past_the_bound_of_profiles_is_refused_by_name() {
     assert_eq!(
         settings.policy_document_with_labels(&named(most)),
         Err(label_error("m65534", "random", &too_many.to_string())),
+    );
+    let mut own = named(most - 1);
+    own.insert(models[most - 1].clone(), "round_robin".to_owned());
+    assert_eq!(
+        settings.policy_document_with_labels(&own),
+        Err(label_error("m65534", "round_robin", &too_many.to_string())),
     );
 }
 
