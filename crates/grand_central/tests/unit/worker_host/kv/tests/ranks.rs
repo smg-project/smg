@@ -6,6 +6,8 @@
 use super::*;
 
 const UPPER: &str = "http://a:8000#1";
+/// A second key at rank 0 of the first engine's address.
+const BESIDE: &str = "http://a:8000#0";
 
 const OTHER: &str = "http://b:8000";
 const THIRD: &str = "http://a:8000#2";
@@ -83,17 +85,29 @@ impl Ranked {
     /// The rank 0 row of another engine at `key`, laid, with its feed
     /// opened by the host.
     fn other(&self, key: &str) -> WorkerId {
-        let row = self.write(rank_facts(key, key, 0));
+        self.lowest(key, key)
+    }
+
+    /// A second row at rank 0 that dials the engine's own address, laid,
+    /// with its feed opened by the host.
+    fn beside(&self) -> WorkerId {
+        self.lowest(BESIDE, URL)
+    }
+
+    /// A row at rank 0 that dials `engine`, laid under `key`, with its
+    /// feed opened by the host.
+    fn lowest(&self, key: &str, engine: &str) -> WorkerId {
+        let row = self.write(rank_facts(key, engine, 0));
         let worker = self
             .host
             .objects
             .registry()
             .get_by_url(key)
-            .expect("the other engine's object");
+            .expect("the row's object");
         let (_, opened) = self
             .host
             .open(self.host.enroll(&worker, MODEL), &worker, MODEL)
-            .expect("the other engine's feed");
+            .expect("the row's feed");
         assert_eq!(opened, row);
         row
     }
@@ -136,6 +150,14 @@ impl Ranked {
     fn feed(&self) -> Arc<Feed> {
         let feed = self.sink.feeds.lock().get(&self.lower).cloned();
         feed.expect("the stream's feed")
+    }
+
+    /// The stream the adapter keeps as `row`'s, named by its own row, and
+    /// how many rows of other ranks it lists for that stream.
+    fn stream_of(&self, row: WorkerId) -> Option<(WorkerId, usize)> {
+        let rows = self.sink.rows.lock();
+        let stream = rows.written.get(&row)?.stream;
+        Some((stream, rows.fed.get(&stream).map_or(0, Vec::len)))
     }
 }
 
@@ -402,6 +424,178 @@ fn a_feeds_row_that_becomes_another_engines_rank_leaves_its_own_stream() {
     assert_eq!(thirds(), 1);
     f.sink.removed(f.lower);
     assert_eq!(thirds(), 0);
+}
+
+/// Two rows at rank 0 that dial one engine address each have a stream
+/// of that engine's events, and the holder routes both a batch of one
+/// rank above 0 to the same row. Each such row stays with the stream
+/// that took it first: the other stream's batches of that rank are
+/// passed over, and the row keeps every block and its cursor. Behind
+/// the first stream's last removal the other takes rank 1's row at its
+/// next batch, from nothing.
+#[test]
+fn a_ranks_row_stays_with_the_stream_that_took_it_first() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let third = f.write(rank_facts(THIRD, URL, 2));
+    let beside = f.beside();
+    for (rank, row) in [(1, upper), (2, third)] {
+        assert_eq!(f.sink.routed(f.lower, rank), Some(row));
+        assert_eq!(f.sink.routed(beside, rank), Some(row));
+    }
+    let first = |sequence, hash| f.sink.admit(f.lower, 1, facts(sequence), &wide(hash, 16));
+    let other = |sequence, hash| f.sink.admit(beside, 1, facts(sequence), &wide(hash, 16));
+    let blocks = || f.tables.indexed_blocks(upper, 1);
+
+    assert_eq!(first(10, 1), BatchOutcome::Applied);
+    assert_eq!(other(10, 2), BatchOutcome::Skipped);
+    assert_eq!(blocks(), 1);
+    assert_eq!(first(11, 3), BatchOutcome::Applied);
+    assert_eq!(other(11, 4), BatchOutcome::Skipped);
+    assert_eq!((blocks(), f.stream_of(upper)), (2, Some((f.lower, 1))));
+    // The row's cursor stands through the other stream's batches: a
+    // duplicate below it is passed over, and clears nothing.
+    assert_eq!(first(10, 5), BatchOutcome::Skipped);
+    let applied = f.sink.cursor(f.lower, 1).map(|cursor| cursor.applied);
+    assert_eq!((blocks(), applied), (2, Some(11)));
+    // Rank 2's row is the other stream's, which took it first.
+    let second = |stream, hash| f.sink.admit(stream, 2, facts(1), &wide(hash, 16));
+    assert_eq!(second(beside, 6), BatchOutcome::Applied);
+    assert_eq!(second(f.lower, 7), BatchOutcome::Skipped);
+    assert_eq!(f.stream_of(third), Some((beside, 1)));
+
+    f.sink.removed(f.lower);
+    assert_eq!((blocks(), f.stream_of(upper)), (0, None));
+    // From nothing, its cursor too: the batch follows no sequence the
+    // row held.
+    assert_eq!(other(20, 8), BatchOutcome::Applied);
+    assert_eq!(other(21, 9), BatchOutcome::Applied);
+    assert_eq!((blocks(), f.stream_of(upper)), (2, Some((beside, 2))));
+    assert_eq!(f.tables.indexed_blocks(third, 2), 1);
+}
+
+/// A take's test keeps a rank's row with the stream that took it only
+/// while the holder routes that rank to the row for that stream. That
+/// stream's own row is laid again above rank 0, and its removal is not
+/// told yet: the other stream at the address takes rank 1's row at its
+/// next batch, from nothing, and the first stream's late batch of that
+/// rank finds no route.
+#[test]
+fn a_ranks_row_leaves_a_stream_whose_own_row_stands_above_rank_0() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let beside = f.beside();
+    let first = |sequence, hash| f.sink.admit(f.lower, 1, facts(sequence), &wide(hash, 16));
+    let other = |sequence, hash| f.sink.admit(beside, 1, facts(sequence), &wide(hash, 16));
+    let blocks = || f.tables.indexed_blocks(upper, 1);
+    assert_eq!(first(10, 1), BatchOutcome::Applied);
+    assert_eq!(first(11, 2), BatchOutcome::Applied);
+    assert_eq!(blocks(), 2);
+
+    // The same registration states rank 2 of its address now: the
+    // holder routes its stream no rank.
+    assert_eq!(f.write(rank_facts(URL, URL, 2)), f.lower);
+    assert_eq!(f.sink.routed(f.lower, 1), None);
+    // From nothing, its cursor too: the batch follows no sequence the
+    // row held, and the row's cursor reads as one that began there.
+    assert_eq!(other(20, 3), BatchOutcome::Applied);
+    assert_eq!((blocks(), f.stream_of(upper)), (1, Some((beside, 1))));
+    let cursor = f.sink.cursor(beside, 1).expect("the row's cursor");
+    let read = (cursor.applied, cursor.replay_pending, cursor.degraded);
+    assert_eq!(read, (20, false, false));
+    assert_eq!(first(12, 4), BatchOutcome::Skipped);
+    assert_eq!(blocks(), 1);
+}
+
+/// A take's test keeps a rank's row with the stream that took it only
+/// while the holder routes that rank to that very row for the stream: a
+/// route to another row keeps nothing. That stream's own row is laid
+/// again in place as rank 0 of another engine, whose rank 1 is another
+/// row, and its removal is not told yet. The other stream at the first
+/// address takes rank 1's row at its next batch, from nothing.
+#[test]
+fn a_ranks_row_leaves_a_stream_the_holder_routes_to_another_row() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let beside = f.beside();
+    let first = f.sink.admit(f.lower, 1, facts(10), &wide(1, 16));
+    assert_eq!(first, BatchOutcome::Applied);
+
+    // The same registration dials another engine now: the holder routes
+    // its stream's batch of rank 1 to that engine's row.
+    let fourth = f.write(rank_facts(FOURTH, OTHER, 1));
+    assert_eq!(f.write(rank_facts(URL, OTHER, 0)), f.lower);
+    assert_eq!(f.sink.routed(f.lower, 1), Some(fourth));
+    assert_eq!(f.sink.routed(beside, 1), Some(upper));
+
+    let other = f.sink.admit(beside, 1, facts(20), &wide(2, 16));
+    assert_eq!(other, BatchOutcome::Applied);
+    let blocks = f.tables.indexed_blocks(upper, 1);
+    assert_eq!((blocks, f.stream_of(upper)), (1, Some((beside, 1))));
+}
+
+/// A take's test keeps a rank's row with the stream that took it only
+/// while that stream writes at all. That stream's own row is laid as
+/// rank 2 for a time, where the other stream at the address takes it,
+/// and is laid back at rank 0 with no feed opened anew. The holder
+/// routes rank 1 to the row for the first stream again, and that stream
+/// writes no row of any rank: the other takes rank 1's row at its next
+/// batch, from nothing.
+#[test]
+fn a_ranks_row_leaves_a_stream_whose_own_row_another_stream_took() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let beside = f.beside();
+    let first = |sequence, hash| f.sink.admit(f.lower, 1, facts(sequence), &wide(hash, 16));
+    let other = |rank, hash| f.sink.admit(beside, rank, facts(20), &wide(hash, 16));
+    assert_eq!(first(10, 1), BatchOutcome::Applied);
+
+    assert_eq!(f.write(rank_facts(URL, URL, 2)), f.lower);
+    assert_eq!(other(2, 2), BatchOutcome::Applied);
+    assert_eq!(f.write(rank_facts(URL, URL, 0)), f.lower);
+    assert_eq!(f.sink.routed(f.lower, 1), Some(upper));
+    assert_eq!(f.stream_of(f.lower), Some((beside, 1)));
+
+    assert_eq!(first(11, 3), BatchOutcome::Skipped);
+    assert_eq!(other(1, 4), BatchOutcome::Applied);
+    // The other stream's one block: the first stream's left at the take.
+    let blocks = f.tables.indexed_blocks(upper, 1);
+    assert_eq!((blocks, f.stream_of(upper)), (1, Some((beside, 2))));
+}
+
+/// A take's test keeps a rank's row with the stream that took it only
+/// while that stream's feed's record stands. Through that stream's last
+/// removal the row's mark keeps the row from every stream, and the
+/// removal clears rank 1's row. A batch that read that record ahead of
+/// the removal goes on behind the removal's end and takes the row anew,
+/// since the holder still routes that rank to the row for its stream.
+/// No feed of that stream stands open, and no mark stands on the row:
+/// the other stream at the address takes the row at its next batch,
+/// from nothing.
+#[test]
+fn a_ranks_row_taken_anew_behind_a_last_removal_leaves_that_stream() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let beside = f.beside();
+    let (feed, place) = (f.feed(), (upper, 1));
+    let blocks = || f.tables.indexed_blocks(upper, 1);
+    let first = f.sink.admit(f.lower, 1, facts(10), &wide(1, 16));
+    assert_eq!(first, BatchOutcome::Applied);
+    f.sink.removed(f.lower);
+    assert_eq!((blocks(), f.stream_of(upper)), (0, None));
+    // Neither batch from here follows the sequence before it: each
+    // begins the row from nothing, its cursor too.
+    let late = f.sink.applied(f.lower, place).expect("the row, anew");
+    let outcome = f
+        .sink
+        .admit_under(f.lower, place, &feed, late, facts(20), &wide(2, 16));
+    assert_eq!(outcome, BatchOutcome::Applied);
+    assert_eq!((blocks(), f.stream_of(upper)), (1, Some((f.lower, 1))));
+    assert_eq!(f.sink.routed(f.lower, 1), Some(upper));
+
+    let other = f.sink.admit(beside, 1, facts(30), &wide(3, 16));
+    assert_eq!(other, BatchOutcome::Applied);
+    assert_eq!((blocks(), f.stream_of(upper)), (1, Some((beside, 1))));
 }
 
 /// A ticket from before the row's object was laid again opens nothing
@@ -1208,6 +1402,8 @@ struct Asked {
 impl Ranks for Asked {
     fn row_of(&self, _: WorkerId, _: u16) -> Option<WorkerId> {
         let sink = self.sink.lock().upgrade().expect("the adapter");
+        // No road of the adapter asks the holder under the records' lock.
+        assert!(sink.feeds.try_lock().is_some(), "the records' lock");
         let held = sink.rows.try_lock().is_none();
         let count = if held { &self.held } else { &self.free };
         count.fetch_add(1, Ordering::Relaxed);
@@ -1222,7 +1418,9 @@ impl Ranks for Asked {
 /// A take asks the holder for its route in the hold that writes the
 /// row's entry: the rows are locked while that answer is read. A batch
 /// reads its route first ahead of that lock, and a batch on a row its
-/// stream writes asks that once and no more.
+/// stream writes asks that once and no more. A batch of another stream
+/// the holder routes to the row asks twice in the take's hold: for its
+/// own route, and for the route of the stream that writes the row.
 #[test]
 fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     let store = Arc::new(MemoryStore::new());
@@ -1256,4 +1454,12 @@ fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     let outcome = sink.admit(lower, 1, facts(2), &stored(2));
     assert_eq!(outcome, BatchOutcome::Applied);
     assert_eq!(asks(), (2, 1), "its route alone");
+    // A second stream's batch is passed over behind both reads. The
+    // record of the stream that writes the row counts two feeds by then.
+    sink.opened(lower, MODEL, URL);
+    let beside = store.upsert(rank_facts(BESIDE, URL, 0)).id();
+    sink.opened(beside, MODEL, BESIDE);
+    let outcome = sink.admit(beside, 1, facts(1), &stored(3));
+    assert_eq!(outcome, BatchOutcome::Skipped);
+    assert_eq!(asks(), (3, 3), "its route, then the take's two reads");
 }
