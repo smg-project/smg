@@ -98,7 +98,9 @@ pub struct MemoryStore {
     /// here, and no other write does: a world names every member its
     /// build read, in a pool or in none. A membership build empties the
     /// table behind its publication, and no other publication touches
-    /// it. A leaf lock: nothing is taken under it.
+    /// it. A gateway's veto on a member the table holds pays that build
+    /// first ([`MemoryStore::pay_veto`]). A leaf lock: nothing is taken
+    /// under it.
     joined: Mutex<Vec<(WorkerId, WorkerSlot)>>,
     /// The store's counts of the leases on file, for the write that gives
     /// a joining member its slot.
@@ -170,8 +172,10 @@ impl MemoryStore {
     /// A store whose owed builds wait at most `window` for their
     /// publication, where [`MemoryStore::new`] takes [`PUBLISH_WINDOW`]:
     /// for a test of the window itself. A window the clock cannot add to an
-    /// instant never ends: a build is then paid by the ask
-    /// alone ([`MemoryStore::publish_now`]).
+    /// instant never ends: once it is open, no instant pays a build. An ask
+    /// pays one ([`MemoryStore::publish_now`]), and so does a write that
+    /// pays as the ask does: a leave, and a gateway's veto on a member no
+    /// world lists yet.
     pub fn with_publish_window(window: Duration) -> Self {
         let now = Instant::now();
         // An hour before the store was made, where the host's clock reaches
@@ -431,9 +435,9 @@ impl MemoryStore {
     ///
     /// The pools follow as at the leader's own write: a join, a refresh and
     /// a patch leave their build owed, which the replica's loop pays at the
-    /// window's end, and a leave pays its own before it is told: a removal,
-    /// a replaced incarnation, a registration that takes its worker off a
-    /// model.
+    /// window's end where nothing paid it before, and a leave pays its own
+    /// before it is told: a removal, a replaced incarnation, a registration
+    /// that takes its worker off a model.
     ///
     /// The change is applied only where it fits the tables: the epoch is
     /// the next one, a new row's id is free and a registration's key too,
@@ -720,7 +724,8 @@ impl MemoryStore {
         // The build each write leaves, as the leader's own: a join, a
         // refresh and a patch owe it, and a leave pays its own before it is
         // told, a registration that takes its worker off a model among
-        // them. What is owed, the replica's loop pays at the window's end.
+        // them. What is owed, the replica's loop pays at the window's end
+        // where nothing paid it before.
         match change {
             MembershipChange::Registered { .. } => {
                 self.owe(now);
@@ -1097,7 +1102,8 @@ impl MemoryStore {
     /// the store's window ends and takes in every write since the last: a
     /// storm of registrations builds once a window, never once a write. A
     /// lease asks for none: it books the slot the member's write gave it
-    /// ([`Self::join`]).
+    /// ([`Self::join`]). A gateway's veto on a member no world lists yet
+    /// pays it first ([`Self::pay_veto`]).
     fn owe(&self, at: Instant) {
         let first = self.loads.lock().writer.owe(at);
         self.wake_host(first);
@@ -1151,6 +1157,35 @@ impl MemoryStore {
     fn pay_leave(&self, workers: &Workers, at: Instant) {
         self.loads.lock().writer.owe(at);
         self.pay(workers, None);
+    }
+
+    /// A gateway's veto on a member no world lists pays the owed build.
+    /// Such a member stands inside its registration window: its join's
+    /// write filed it ([`Self::join`]) and left its build owed. A veto
+    /// reaches a pool's run by its worker's places, and a membership build
+    /// alone writes those. So the build is paid ahead of the veto's
+    /// publication ([`Self::show_veto`]), as the ask pays it, with every
+    /// write the window held. It lists every member that waited and empties
+    /// the table: one build serves every veto on them. A veto on any other
+    /// worker pays none: it scans the table, which holds the members that
+    /// joined since the last membership build.
+    ///
+    /// A row a world lists, written again under its id with one more model,
+    /// is no such member. As a rule a registration starts the key's next
+    /// life where the models differ ([`WorkerFacts::compare_to_standing`]),
+    /// and that write pays its own build. A write that keeps the id there
+    /// leaves its build owed, and the new pool takes the worker, and a veto
+    /// that still stands on it, at that build.
+    ///
+    /// Called under the workers lock and the health lock. The build takes
+    /// the load lock under both, as the veto's publication does, and the
+    /// table's lock is let go ahead of it. An asked build prunes no veto
+    /// past its end: a build that a window's end pays does.
+    fn pay_veto(&self, workers: &Workers, id: WorkerId) {
+        let waits = self.joined.lock().iter().any(|&(member, _)| member == id);
+        if waits {
+            self.pay(workers, None);
+        }
     }
 
     /// Build what the membership writes left owed, now, whatever the
@@ -2064,6 +2099,9 @@ impl HealthSink for MemoryStore {
                 }
                 let mut health = self.health.lock();
                 health.vetoes.insert((gateway, id), until);
+                // For a worker no world lists yet, the build that lists
+                // it is paid ahead of the veto's publication.
+                self.pay_veto(&workers, id);
                 // No kind is told through this door, so the veto holds to
                 // its end: no rule lifts a veto it cannot name.
                 self.show_veto(gateway, id, Some(until), Some(until));
@@ -2105,6 +2143,8 @@ impl HealthSink for MemoryStore {
                     return VetoWrite::NoRow;
                 }
                 health.vetoes.insert((gateway, id), until);
+                // The owed build first, as the plain door pays it.
+                self.pay_veto(&workers, id);
                 self.show_veto(gateway, id, Some(until), hold);
             }
             None => {

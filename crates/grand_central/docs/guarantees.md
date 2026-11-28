@@ -13,7 +13,10 @@ This page says what a decision books and what the service refuses. It also cover
 - In a host's own process a single pick may come with no lease: [Embed the engine](embedding.md#decide-in-your-own-process) has the rule. No pass ends a lease there: it ends at the host's word or at its guard's drop.
 - A repeat marked `again` ends an earlier lease still waiting for dispatch. A decode call's repeat follows a rule of its own: [When a gateway loses its stream](#when-a-gateway-loses-its-stream) has it.
 - The service checks the leadership term and budget as it makes the decision. At send it checks the term again, and that the lease's dispatch span is not spent.
-- A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes.
+- A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes. That list can name a worker ahead of the world. A veto on such a worker first publishes the world that lists it.
+- A defect stands there, its cure owed. A host's direct write of a row (`Objects::upsert`, `MemoryStore::follow`) can give a listed worker one more model under its id. Until that write's build, a gateway's veto on the worker stands in no pool of that model.
+- Inside that window the gateway's request for the model can be answered the worker. What a gateway's own breaker holds back at a send is the gateway's to read.
+- The window ends at the build the write owes, due within the store's publication window, 20 ms by default. The host's loop pays a due build at its next pass, and a host with no loop when it asks, unless another write paid it sooner.
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.

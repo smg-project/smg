@@ -22,7 +22,9 @@
 //! A removal and a replaced incarnation pay the build before they answer:
 //! the worker that left is in no pool from there on, and a storm of
 //! removals builds once a removal. So does a registration that takes its
-//! worker off a model, for the pools it leaves.
+//! worker off a model, for the pools it leaves. A gateway's veto on a
+//! worker no world lists yet pays it ahead of the veto's own publication,
+//! which then carries the veto in each pool that build listed the worker in.
 //!
 //! What a membership build derives (the pool of each model and role, each
 //! member's slot) is built once and shared by every world until the next
@@ -36,15 +38,17 @@
 //! **The store publishes at its own rate, never at its writers'.** Every
 //! deciding thread fetches every publication, so the build the membership
 //! writes left owed is published once per [`PUBLISH_WINDOW`], and a veto or
-//! a leave at once, through the same door. A status change publishes no
-//! world: none holds a status. The store names the instant the build is due
+//! a leave at once, through the same door. A veto on a worker no world
+//! lists yet takes the owed build with it, once a join at the most. A
+//! status change publishes no world: none holds a status. The store names
+//! the instant the build is due
 //! ([`MemoryStore::publish_due`](crate::store::MemoryStore::publish_due)).
 //!
 //! **A veto is published in its gateway's run.** The writer keeps
 //! each gateway's list and publishes each pool's standing vetoes as one run
-//! a gateway, by worker id. A veto's write builds its own gateway's run
-//! again in the pools its worker is a member of and shares every other run
-//! with the publication before. A membership build, which moves the pools,
+//! a gateway, by worker id. A veto's publication builds its own gateway's
+//! run again in the pools its worker is a member of and shares every other
+//! run with the publication before. A membership build, which moves the pools,
 //! builds every run again, and one paid at a window's end drops the vetoes
 //! past their end first. A veto leaves with its worker in the membership
 //! build's own step, so no publication shows a veto on a worker that left.
@@ -177,7 +181,7 @@ impl GatewayRun {
 /// One pool's standing vetoes: a run for each gateway that holds one in
 /// the pool, sorted by gateway. A reader finds the asking gateway's run
 /// among the runs ([`run_of`]) and reads no other gateway's veto; a veto's
-/// write builds its own gateway's run again and shares every other.
+/// publication builds its own gateway's run again and shares every other.
 type PoolVetoes = Arc<[GatewayRun]>;
 
 /// One gateway's vetoes on the workers of one pool, lent from a
@@ -694,8 +698,8 @@ pub(super) struct Writer {
     counts: Arc<InFlightCounts>,
     vetoes: Arc<Vetoes>,
     /// The vetoes as the world carries them, by pool and by gateway. A
-    /// veto's write builds its own gateway's runs again; a membership build
-    /// builds every run again.
+    /// veto's publication builds its own gateway's runs again; a membership
+    /// build builds every run again.
     pool_vetoes: Arc<[PoolVetoes]>,
     /// The generation every world is published under until the next is
     /// applied: the unbound one at the start.
@@ -1007,7 +1011,7 @@ impl Writer {
 
     /// Every pool's runs built again from the gateways' lists and the
     /// members' places: for a membership build, which moves the pools. A
-    /// veto's own write builds its gateway's runs alone
+    /// veto's own publication builds its gateway's runs alone
     /// ([`Self::write_veto`]). No list at all while no veto stands.
     fn derive_vetoes(&mut self) {
         if self.vetoes.by_gateway.is_empty() {
