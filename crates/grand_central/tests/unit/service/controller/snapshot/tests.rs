@@ -145,15 +145,15 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     // Two of them, in the contract's order whatever the request's.
     let two = asked(naming(&[Slice::Loads, Slice::Spec, Slice::Health])).expect_err("refused");
     assert_eq!(
-            two.message(),
-            "slices: this build does not serve SLICE_HEALTH, SLICE_LOADS: it serves SLICE_WORKERS, SLICE_SPEC"
-        );
+        two.message(),
+        "slices: this build does not serve SLICE_HEALTH, SLICE_LOADS: it serves SLICE_WORKERS, SLICE_SPEC"
+    );
     let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
     assert_eq!(every.code(), Code::Unimplemented);
     assert_eq!(
-            every.message(),
-            "slices: none named is every slice, and this build does not serve SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_PLUGINS, SLICE_KV_INDEX, SLICE_GATEWAYS: it serves SLICE_WORKERS, SLICE_SPEC"
-        );
+        every.message(),
+        "slices: none named is every slice, and this build does not serve SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_PLUGINS, SLICE_KV_INDEX, SLICE_GATEWAYS: it serves SLICE_WORKERS, SLICE_SPEC"
+    );
 }
 
 /// A number that names no slice is the caller's error, by the field:
@@ -212,12 +212,12 @@ fn identifiers_in_clear_are_refused_by_name() {
     };
     let refused = asked(request).expect_err("refused");
     assert_eq!(
-            (refused.code(), refused.message()),
-            (
-                Code::Unimplemented,
-                "plain_identifiers: identifiers in clear are an admin's to ask, and this build holds no role"
-            )
-        );
+        (refused.code(), refused.message()),
+        (
+            Code::Unimplemented,
+            "plain_identifiers: identifiers in clear are an admin's to ask, and this build holds no role"
+        )
+    );
 }
 
 /// The models of a snapshot hold a watch's bounds: the count, then each

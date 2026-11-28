@@ -595,9 +595,9 @@ async fn another_makers_row_fails_a_registration_with_the_stores_sentence() {
     let write = f.write();
     let error = write.execute(&mut cx).await.expect_err("another maker");
     assert_eq!(
-            error.to_string(),
-            "Step failed: write_workers_at_door - the row was made by a control call: its maker alone changes it"
-        );
+        error.to_string(),
+        "Step failed: write_workers_at_door - the row was made by a control call: its maker alone changes it"
+    );
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     assert_eq!(f.store.by_key(&occupied), before);
     assert!(f.store.by_key(&available).is_none());
@@ -615,7 +615,7 @@ async fn a_fact_past_its_bound_fails_a_registration_by_its_name() {
         .expect_err("model id is too long");
     assert!(
         matches!(&error, WorkflowError::StepFailed { step_id, message }
-            if step_id == &StepId::new("write_workers_at_door") && message.starts_with("models"))
+        if step_id == &StepId::new("write_workers_at_door") && message.starts_with("models"))
     );
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     assert_eq!(f.store.epoch(), 0);
@@ -718,7 +718,7 @@ async fn a_registration_retries_only_when_the_door_or_row_moved() {
         };
         let error = write.execute(&mut cx).await.expect_err("refused");
         assert!(matches!(&error, WorkflowError::StepFailed { step_id, .. }
-                if step_id == &StepId::new("write_workers_at_door")));
+            if step_id == &StepId::new("write_workers_at_door")));
         assert_eq!(
             StepExecutor::<Registration>::is_retryable(&write, &error),
             retryable
@@ -1443,7 +1443,7 @@ async fn a_registration_needs_created_workers_and_an_asker_that_registers() {
         .await
         .expect_err("health cannot register");
     assert!(matches!(&error, WorkflowError::StepFailed { step_id, .. }
-            if step_id == &StepId::new("write_workers_at_door")));
+        if step_id == &StepId::new("write_workers_at_door")));
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     cx.data.actual_workers = None;
     let error = write
@@ -1809,7 +1809,7 @@ fn the_lines_at_the_door_order_their_steps() {
         assert_eq!(detection.timeout, Some(Duration::from_secs(67)));
         assert!(
             matches!(&detection.retry_policy, Some(policy) if policy.max_attempts == 9
-                && matches!(policy.backoff, BackoffStrategy::Fixed(value) if value == Duration::from_secs(7)))
+            && matches!(policy.backoff, BackoffStrategy::Fixed(value) if value == Duration::from_secs(7)))
         );
         let write = workflow.steps.last().expect("the write step");
         assert_eq!(write.id, StepId::new("write_workers_at_door"));
@@ -1828,7 +1828,7 @@ fn the_lines_at_the_door_order_their_steps() {
         assert_eq!(retry.max_attempts, 3);
         assert!(
             matches!(retry.backoff, BackoffStrategy::Exponential { base, max }
-                if base == Duration::from_secs(1) && max == Duration::from_secs(30))
+            if base == Duration::from_secs(1) && max == Duration::from_secs(30))
         );
     }
 

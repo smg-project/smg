@@ -574,9 +574,9 @@ fn a_scorer_in_code_takes_its_weight_alone() {
     );
     // Two keys in one entry is the parser's refusal, as for a built-in.
     let two = serde_json::from_str::<PolicySpec>(
-            r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"high-id":{},"low-id":{}}],"pick":"best"}}}"#,
-        )
-        .expect_err("two keys");
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"high-id":{},"low-id":{}}],"pick":"best"}}}"#,
+    )
+    .expect_err("two keys");
     assert!(two.to_string().contains("single key"), "{two}");
     // A key written twice is the parser's refusal too, in both document
     // forms and in a built-in's words: the map read would keep the last.
@@ -590,8 +590,8 @@ fn a_scorer_in_code_takes_its_weight_alone() {
             "{twice}"
         );
         let yaml = format!(
-                "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    score:\n      - {name}: {{weight: 0, weight: 2}}\n    pick: best\n"
-            );
+            "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    score:\n      - {name}: {{weight: 0, weight: 2}}\n    pick: best\n"
+        );
         let twice = serde_yaml::from_str::<PolicySpec>(&yaml).expect_err("a key twice");
         assert!(
             twice.to_string().contains("duplicate field `weight`"),

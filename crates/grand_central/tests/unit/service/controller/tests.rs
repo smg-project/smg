@@ -791,9 +791,9 @@ async fn a_serve_under_a_grace_period_the_clock_cannot_hold_leaves_with_its_leas
         }
         let record = lease.read().expect("a read").expect("a record");
         assert!(
-                record.holder.is_empty(),
-                "the lease is released when the serve has returned (by an error: {by_error}): {record:?}"
-            );
+            record.holder.is_empty(),
+            "the lease is released when the serve has returned (by an error: {by_error}): {record:?}"
+        );
     }
 }
 

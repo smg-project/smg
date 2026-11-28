@@ -254,10 +254,10 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
                 )
             } else if layer == Layer::AsTold && stated && *method == "Session" {
                 (
-                        Code::FailedPrecondition,
-                        "no session stands on this stream: Hello is the first frame, a frame of no kind came first"
-                            .to_owned(),
-                    )
+                    Code::FailedPrecondition,
+                    "no session stands on this stream: Hello is the first frame, a frame of no kind came first"
+                        .to_owned(),
+                )
             } else if layer == Layer::AsTold
                 && stated
                 && matches!(

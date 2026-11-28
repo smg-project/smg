@@ -346,38 +346,38 @@ impl Scripted {
 }
 
 macro_rules! scripted {
-        ($($call:ident($asked:ty) -> $answer:ty;)*) => {
-            #[tonic::async_trait]
-            impl GrandCentral for Scripted {
-                type SessionStream = Unscripted<proto::ControllerFrame>;
-                type DecideStream = Unscripted<proto::DecideAnswer>;
-                type WatchWorkersStream = Unscripted<proto::WorkerEvent>;
-                type WatchRegimeStream = Unscripted<proto::Regime>;
-                type ReplicateStream = Unscripted<proto::ReplicationBatch>;
+    ($($call:ident($asked:ty) -> $answer:ty;)*) => {
+        #[tonic::async_trait]
+        impl GrandCentral for Scripted {
+            type SessionStream = Unscripted<proto::ControllerFrame>;
+            type DecideStream = Unscripted<proto::DecideAnswer>;
+            type WatchWorkersStream = Unscripted<proto::WorkerEvent>;
+            type WatchRegimeStream = Unscripted<proto::Regime>;
+            type ReplicateStream = Unscripted<proto::ReplicationBatch>;
 
-                $(async fn $call(
-                    &self,
-                    _: Request<$asked>,
-                ) -> Result<Response<$answer>, Status> {
-                    Err(Status::unimplemented("not scripted"))
-                })*
+            $(async fn $call(
+                &self,
+                _: Request<$asked>,
+            ) -> Result<Response<$answer>, Status> {
+                Err(Status::unimplemented("not scripted"))
+            })*
 
-                async fn replicate(
-                    &self,
-                    request: Request<Streaming<proto::ReplicaFrame>>,
-                ) -> Result<Response<Self::ReplicateStream>, Status> {
-                    self.named(&request);
-                    if self.mute.load(Ordering::Relaxed) {
-                        pending::<()>().await;
-                    }
-                    let (batches, sent) = mpsc::channel(16);
-                    let frames = request.into_inner();
-                    let _ = self.streams.send(Opened { frames, batches });
-                    Ok(Response::new(ReceiverStream::new(sent)))
+            async fn replicate(
+                &self,
+                request: Request<Streaming<proto::ReplicaFrame>>,
+            ) -> Result<Response<Self::ReplicateStream>, Status> {
+                self.named(&request);
+                if self.mute.load(Ordering::Relaxed) {
+                    pending::<()>().await;
                 }
+                let (batches, sent) = mpsc::channel(16);
+                let frames = request.into_inner();
+                let _ = self.streams.send(Opened { frames, batches });
+                Ok(Response::new(ReceiverStream::new(sent)))
             }
-        };
-    }
+        }
+    };
+}
 
 scripted! {
     session(Streaming<proto::GatewayFrame>) -> Unscripted<proto::ControllerFrame>;

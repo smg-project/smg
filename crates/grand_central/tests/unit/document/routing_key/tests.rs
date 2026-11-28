@@ -5,9 +5,9 @@ use crate::document::spec::PolicySpec;
 /// block, under a view that lists `x-smg-routing-key` alone.
 fn sources(block: &str) -> KeySources {
     let document: PolicySpec = serde_json::from_str(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p","routing_key":{block}}}]}}"#
-        ))
-        .expect("a well-formed document");
+        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p","routing_key":{block}}}]}}"#
+    ))
+    .expect("a well-formed document");
     document.validate().expect("the document validates");
     let binding = document.bindings.first().expect("the binding");
     KeySources::of_binding(binding, &document.view).expect("the binding's sources")
