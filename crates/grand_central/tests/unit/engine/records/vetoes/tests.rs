@@ -17,9 +17,9 @@ use crate::{
     engine::{
         decision::{Decision, ShadowKind, ShedReason},
         decision_engine::{Decides, Request, RequestMaker},
+        explain::shadow::Shadow,
         framework::{DecisionScope, Filter},
         in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
-        shadow::Shadow,
         view::{Candidate, Constraints, Phase, PoolFacts, RequestFacts},
     },
     stages::{registry::StageRegistry, Lifecycle},

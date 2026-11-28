@@ -105,13 +105,13 @@ use super::{
         AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
         Request, RequestMaker,
     },
+    explain::shadow::Shadowed,
     framework::{
         release, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    shadow::Shadowed,
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{FixedFacts, Phase, WireModes, WorkerId},
 };

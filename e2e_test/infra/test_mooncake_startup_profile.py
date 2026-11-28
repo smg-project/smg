@@ -12,6 +12,7 @@ import pytest
 import yaml
 from infra import constants, worker
 from infra.constants import ConnectionMode, WorkerType
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 
 backend = import_module("fixtures.setup_backend")
 ROOT = Path(__file__).resolve().parents[2]

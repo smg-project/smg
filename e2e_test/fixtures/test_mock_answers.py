@@ -13,6 +13,7 @@ from fixtures.mock_answers import (
     set_class_workers,
 )
 from infra.constants import WorkerType
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
 from tokenizers import Tokenizer, decoders, pre_tokenizers
 from tokenizers.models import WordLevel

@@ -6,7 +6,7 @@ use std::{
 
 use tokio::sync::watch;
 
-use super::{channel, Phase, Readiness, Sample, State};
+use super::{channel, timed, Phase, Readiness, Sample, State};
 use crate::{
     engine::view::WorkerId,
     service::{
@@ -59,6 +59,25 @@ fn over(
 /// The bound the cases' standby reads synced under: no case waits it
 /// out.
 const BOUND: Duration = Duration::from_secs(60);
+
+/// How long a case under a paused clock waits for a waiter that sleeps
+/// on.
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The last instant the clock holds, by a step that halves where the
+/// clock does not add it: it adds no nanosecond more.
+fn last_instant() -> Instant {
+    let mut last = Instant::now();
+    let mut step = Duration::MAX;
+    while !step.is_zero() {
+        match last.checked_add(step) {
+            Some(next) => last = next,
+            None => step /= 2,
+        }
+    }
+    assert_eq!(last.checked_add(Duration::from_nanos(1)), None);
+    last
+}
 
 #[test]
 fn a_leader_and_a_follower_are_ready_and_every_state_has_a_name() {
@@ -274,8 +293,8 @@ async fn a_waiter_is_woken_where_the_fences_window_ends_with_no_step() {
 
 /// One release of the lease while the writer of the phase holds its
 /// lock, under two readers started there: a sample and the teller's read.
-/// A reader that read its fence ahead of the release stops at its read of
-/// the phase until the lease is let go. Each reader's word must be one
+/// A reader that read its fence ahead of the release does not pass its
+/// read of the phase until the lease is let go. Each reader's word must be one
 /// word of the fence: the lead with its window's end, or no lead and no
 /// turn. A lead with no turn is no word of the fence, and its reader has
 /// no instant to sleep to. Returns whether a reader's word names the
@@ -294,9 +313,9 @@ fn a_release_under_two_readers() -> bool {
     assert!(ends.is_some(), "an open fence names its window's end");
     let (ran, runs) = mpsc::channel();
     let mut readers = None;
-    // The writer of the phase holds its lock: a reader stops at its read
-    // of the phase, behind its read of the fence, until the lease is let
-    // go.
+    // The writer of the phase holds its lock: no reader passes its read of
+    // the phase, which stands behind its read of the fence, until the lease
+    // is let go.
     phase.send_modify(|_| {
         let sample = thread::spawn({
             let (ran, reader) = (ran.clone(), readiness.clone());
@@ -330,9 +349,9 @@ fn a_release_under_two_readers() -> bool {
     sampled.0 == State::Leader || led.0.is_some()
 }
 
-/// A reader stopped inside its sample while the lease is released reads
-/// its fence once. A release that neither reader was ahead of stops no
-/// sample, so releases are run until a reader's word names the lead,
+/// A reader inside its sample while the lease is released reads its fence
+/// once. A release that neither reader was ahead of finds no reader inside
+/// its sample, so releases are run until a reader's word names the lead,
 /// twenty at the most. Code that reads the fence once fails the case only
 /// where twenty releases in a row find both readers late.
 #[test]
@@ -340,7 +359,10 @@ fn a_reader_held_while_the_lease_is_released_reads_its_fence_once() {
     /// How many releases are run for one that finds a reader.
     const RUNS: usize = 20;
     let found = (0..RUNS).any(|_| a_release_under_two_readers());
-    assert!(found, "no release of {RUNS} found a reader in its sample");
+    assert!(
+        found,
+        "no release of {RUNS} found a reader in its sample: a reader must read its fence ahead of its phase"
+    );
 }
 
 #[test]
@@ -498,7 +520,6 @@ async fn a_waiter_looks_again_when_a_frame_ends_a_silence_and_when_the_sync_laps
 
 #[tokio::test(start_paused = true)]
 async fn a_waiter_wakes_at_the_lapse_it_read_and_no_later() {
-    const HOUR: Duration = Duration::from_secs(3600);
     // A timer is a millisecond coarse.
     const COARSE: Duration = Duration::from_millis(2);
     let (_elector, _phase, _steps, mut reader) = fenced();
@@ -522,6 +543,36 @@ async fn a_waiter_wakes_at_the_lapse_it_read_and_no_later() {
     // With no lapse the waiter sleeps on.
     let woke = tokio::time::timeout(HOUR, reader.moved_by(None)).await;
     assert!(woke.is_err(), "{woke:?}");
+}
+
+#[test]
+fn a_timer_holds_a_turn_only_where_the_clock_holds_a_millisecond_past_it() {
+    let last = last_instant();
+    // A millisecond under the clock's last instant stands the last turn
+    // a timer holds: a nanosecond nearer the end it holds none.
+    let held = last - Duration::from_millis(1);
+    assert_eq!(timed(Some(held)), Some(held));
+    assert_eq!(timed(Some(held + Duration::from_nanos(1))), None);
+    assert_eq!(timed(Some(last)), None);
+    // A turn of the present is held, and no turn is none.
+    let now = Instant::now();
+    assert_eq!(timed(Some(now)), Some(now));
+    assert_eq!(timed(None), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiter_sleeps_on_where_the_clock_holds_no_millisecond_past_its_turn() {
+    let (_elector, _phase, _steps, mut reader) = fenced();
+    let last = last_instant();
+    // A timer rounds its deadline up to the next millisecond, and the
+    // clock holds none past a turn in its last one: the waiter sleeps on,
+    // as with no turn. The last turn a timer holds is slept to, and is
+    // not reached either.
+    for under in [0, 1, 999_998, 1_000_000].map(Duration::from_nanos) {
+        let turn = last - under;
+        let woke = tokio::time::timeout(HOUR, reader.moved_by(Some(turn))).await;
+        assert!(woke.is_err(), "{under:?}: {woke:?}");
+    }
 }
 
 #[test]

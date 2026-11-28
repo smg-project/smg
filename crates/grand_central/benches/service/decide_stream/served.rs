@@ -6,6 +6,7 @@
 use std::{
     env,
     net::{Ipv4Addr, SocketAddr},
+    panic::{self, AssertUnwindSafe},
     sync::{mpsc as std_mpsc, Arc},
     thread,
     time::Duration,
@@ -79,8 +80,11 @@ fn listener(name: &str, scopes: &[Scope]) -> Listener {
     Listener::of(name.to_owned(), loopback(), scopes.to_vec(), None)
 }
 
-/// The binary's default shape on ephemeral loopback ports.
-fn config(deciders: usize) -> Config {
+/// The binary's default shape on ephemeral loopback ports. A counted row
+/// asks its members' loads once an hour: at the default interval a poll of
+/// the whole fleet can fall inside a counted window, and its allocator
+/// calls would be read as the decisions'.
+fn config(shape: Shape) -> Config {
     let mut config = Config::of(
         "bench-controller".to_owned(),
         vec![
@@ -92,7 +96,10 @@ fn config(deciders: usize) -> Config {
     );
     config.shutdown_settle = Duration::from_millis(10);
     config.shutdown_grace = Duration::from_secs(5);
-    config.decide_shards = deciders;
+    config.decide_shards = shape.deciders;
+    if shape.counted {
+        config.load_poll_interval = Duration::from_secs(3_600);
+    }
     config
 }
 
@@ -140,6 +147,19 @@ fn bands(members: u32) -> Vec<u32> {
 /// their own are the same count a model, over members that serve it
 /// alone. A pair plan's row holds that many members a side, under the pair
 /// cell's plan.
+///
+/// The fill pays each member's HTTP client too. A worker object builds its
+/// client at its first use. Left to the load monitor's first poll, on the
+/// controller's runtime, the builds run beside a row's decisions and are
+/// read as theirs, and a pair's two sides hold both runtime threads of a
+/// count cell for as long as their builds take. A session that opens
+/// meanwhile is read late, and a controller may end a session whose
+/// `Hello` it reads later than its own bound on the wall clock: under an
+/// instruction counter the builds outlast that bound many times over.
+///
+/// A build panics on a host with no root certificate. The fill takes the
+/// first such panic and leaves the builds to the monitor's task, where the
+/// same panic falls with no fill ahead of it: the row runs on.
 fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let fleets: Vec<(String, Vec<String>)> = match shape.fleet {
@@ -150,7 +170,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             .map(|(fleet, model)| (format!("{fleet}-"), vec![model]))
             .collect(),
     };
-    let sides: &[(Role, &str)] = if shape.pair {
+    let sides: &[(Role, &str)] = if shape.road.pair() {
         &[(Role::Prefill, "prefill"), (Role::Decode, "decode")]
     } else {
         &[(Role::Single, "worker")]
@@ -183,7 +203,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
             objects.connect_row(store, id, revision);
         }
     }
-    let mut document = if shape.pair {
+    let mut document = if shape.road.pair() {
         serde_json::from_str::<PolicySpec>(PAIR_PLAN).expect("a well-formed document")
     } else {
         PolicySpec::preset(PRESET).expect("a preset of this build")
@@ -192,7 +212,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     if let Ok(sample) = env::var("DECIDE_STREAM_EXPLAIN_SAMPLE") {
         document.explain.sample = sample.parse().expect("an unsigned sampling rate");
     }
-    if let (false, Ok(shadow)) = (shape.pair, env::var("DECIDE_STREAM_SHADOW")) {
+    if let (false, Ok(shadow)) = (shape.road.pair(), env::var("DECIDE_STREAM_SHADOW")) {
         let twin = document.profiles[PRESET].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let named = Some(ShadowSpec::Profile("twin".to_owned()));
@@ -216,6 +236,15 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
         assert_eq!(ids.len(), shape.members as usize, "the {role:?} members");
         filled::filled(store, &ids, &first);
     }
+    // Asked for the build alone: the monitor's first poll finds the client.
+    for member in objects.registry().get_all() {
+        let built = panic::catch_unwind(AssertUnwindSafe(|| {
+            member.http_client();
+        }));
+        if built.is_err() {
+            break;
+        }
+    }
 }
 
 /// Serves a controller over the shape's fleet; returns once it leads.
@@ -231,7 +260,7 @@ pub(super) fn serve(shape: Shape) -> Served {
                 .build()
                 .expect("the controller's runtime");
             runtime.block_on(async move {
-                let mut controller = Controller::bind(config(shape.deciders))
+                let mut controller = Controller::bind(config(shape))
                     .await
                     .expect("the listeners bind");
                 controller
