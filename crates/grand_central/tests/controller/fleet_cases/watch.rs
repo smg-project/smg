@@ -61,6 +61,36 @@ fn status_of(watcher: &Watcher<Members>, id: WorkerId) -> Option<ObjectStatus> {
     Some(object.status())
 }
 
+/// The store's word for the status a worker object states.
+fn row_status(status: ObjectStatus) -> WorkerStatus {
+    match status {
+        ObjectStatus::Pending => WorkerStatus::Pending,
+        ObjectStatus::Ready => WorkerStatus::Ready,
+        ObjectStatus::NotReady => WorkerStatus::NotReady,
+        ObjectStatus::Failed => WorkerStatus::Failed,
+        ObjectStatus::Draining => WorkerStatus::Draining,
+    }
+}
+
+/// Holds a watcher to `rows`: the holder keeps a worker object's id for each
+/// of them and for no other row. Under each id the registry holds an
+/// object, and that object states the status the store holds of the row.
+/// No row is held to one status, and none may read draining: no case of
+/// this file drains an engine.
+#[track_caller]
+fn holds_rows(watcher: &Watcher<Members>, rows: &[WorkerId]) {
+    let told = watched(watcher);
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|id| id.0);
+    let held: Vec<WorkerId> = told.iter().map(|(id, ..)| *id).collect();
+    assert_eq!(held, rows, "the watcher holds the fleet's rows");
+    for (id, _, status, _) in told {
+        let stated = status_of(watcher, id).map(row_status);
+        assert_eq!(stated, Some(status), "each object states the status told");
+        assert_ne!(status, WorkerStatus::Draining, "no engine drains");
+    }
+}
+
 /// Follows the stream until `stands` holds of its watcher, each event
 /// inside the room of a wait.
 async fn follows(
@@ -81,10 +111,9 @@ async fn follows(
 
 /// Follows whichever of two streams stands behind until both watchers stand
 /// at one place, each event inside the room of a wait. A watcher that holds
-/// no place stands behind every place. The one behind passes the other's
+/// no place ends the helper with an error. The one behind passes the other's
 /// place where the watch tells it no event there, and then the other
-/// follows. A wait that is told nothing inside its room ends the helper
-/// with that error.
+/// follows. A wait that ends with an error ends the helper with that error.
 async fn abreast(
     one: &mut WatchStream<'_, Members>,
     other: &mut WatchStream<'_, Members>,
@@ -92,10 +121,11 @@ async fn abreast(
     let place = |watcher: &Watcher<Members>| watcher.at().map(|at| (at.term, at.seq));
     loop {
         let (here, there) = (place(one.watcher()), place(other.watcher()));
+        if here.is_none() || there.is_none() {
+            return Err("a watcher holds no place".to_owned());
+        }
         match here.cmp(&there) {
-            Ordering::Equal if here.is_some() => return Ok(()),
-            // Neither holds a place: the first is followed until it holds one.
-            Ordering::Equal => follows(one, |held| place(held).is_some()).await?,
+            Ordering::Equal => return Ok(()),
             Ordering::Less => follows(one, |held| place(held) >= there).await?,
             Ordering::Greater => follows(other, |held| place(held) >= here).await?,
         }
@@ -125,27 +155,26 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
             .iter()
             .map(|engine| harness.worker(*engine).expect("the engine's row"))
             .collect();
-        let dead = |watcher: &Watcher<Members>, id: WorkerId| {
+        let unready = |watcher: &Watcher<Members>, id: WorkerId| {
             status_of(watcher, id).is_some_and(|status| status != ObjectStatus::Ready)
         };
 
-        // The snapshot tells the fleet as it registered: the controller's
-        // prober may have readied a row already.
+        // The snapshot tells the fleet as it registered, each row in the
+        // status the controller's store holds at the cut. That is no one
+        // status: the controller's prober asks an engine from its
+        // registration on, and one probe a ready row's engine does not
+        // answer inside its bound turns the row not ready.
         let mut watcher = watcher_of(Arc::new(MemoryStore::new()));
         let opened = watcher.open(harness.client()).await;
         let mut stream = opened.expect("the watch opens");
         let told = follows(&mut stream, |held| held.at().is_some()).await;
         told.expect("a snapshot is told");
-        for id in &ids {
-            let status = status_of(stream.watcher(), *id);
-            assert!(
-                status == Some(ObjectStatus::Pending) || status == Some(ObjectStatus::Ready),
-                "a row of the snapshot reads {status:?}"
-            );
-        }
+        holds_rows(stream.watcher(), &ids);
 
-        // The prober starts: the tail tells each engine it heard.
-        harness.feed();
+        // Under the harness's thresholds one healthy answer to the
+        // controller's prober readies a row that is pending or not ready.
+        // The wait passes where the watcher holds the three ready at once,
+        // by the snapshot or by statuses the tail tells.
         let ready = |watcher: &Watcher<Members>| {
             ids.iter()
                 .all(|id| status_of(watcher, *id) == Some(ObjectStatus::Ready))
@@ -164,8 +193,8 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
 
         // A dead engine: the prober's word reaches the watcher.
         harness.kill(engines[0]).await.expect("an engine dies");
-        let told = follows(&mut stream, |held| dead(held, ids[0])).await;
-        told.expect("the death is told");
+        let told = follows(&mut stream, |held| unready(held, ids[0])).await;
+        told.expect("the first engine is told not ready");
 
         // A stream opened after the last place taken: the tail alone.
         drop(stream);
@@ -175,8 +204,8 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
             .kill(engines[1])
             .await
             .expect("a second engine dies");
-        let told = follows(&mut stream, |held| dead(held, ids[1])).await;
-        told.expect("the second death is told");
+        let told = follows(&mut stream, |held| unready(held, ids[1])).await;
+        told.expect("the second engine is told not ready");
         assert_eq!(
             stream.watcher().snapshots(),
             1,
@@ -218,10 +247,10 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
         told.expect("a snapshot is told");
         assert_eq!(leases.live(gateway), 1);
         harness.kill(engines[2]).await.expect("a third engine dies");
-        let told = follows(&mut stream, |held| dead(held, ids[2])).await;
-        told.expect("the third death is told on the tail");
-        let told = follows(&mut snapshot, |held| dead(held, ids[2])).await;
-        told.expect("the third death is told behind the snapshot");
+        let told = follows(&mut stream, |held| unready(held, ids[2])).await;
+        told.expect("the third engine is told not ready on the tail");
+        let told = follows(&mut snapshot, |held| unready(held, ids[2])).await;
+        told.expect("the third engine is told not ready behind the snapshot");
         // Each wait ends where its watcher first holds the engine not
         // ready. The prober may tell that before the kill, at a probe the
         // engine did not answer inside its bound, so the two can stand
@@ -257,11 +286,18 @@ async fn a_link_answers_beside_its_watch_and_the_watch_outlives_it() {
         follows(&mut stream, |held| held.at().is_some())
             .await
             .expect("the watch takes a snapshot");
-        assert_eq!(watched(stream.watcher()).len(), 1);
-        assert_eq!(
-            status_of(stream.watcher(), first),
-            Some(ObjectStatus::Ready)
-        );
+        holds_rows(stream.watcher(), &[first]);
+        // The fleet was ready before the watch opened, so its row reads
+        // pending no more. A probe its engine did not answer since may have
+        // turned it not ready: the watch is followed until the watcher
+        // holds the row ready.
+        let pending = status_of(stream.watcher(), first) == Some(ObjectStatus::Pending);
+        assert!(!pending, "a row that was ready reads pending again");
+        follows(&mut stream, |held| {
+            status_of(held, first) == Some(ObjectStatus::Ready)
+        })
+        .await
+        .expect("the watch holds the first worker ready");
 
         let tail = follows(&mut stream, |held| watched(held).len() == 2);
         let ask_and_register = async {
