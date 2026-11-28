@@ -106,9 +106,10 @@ fn assert_counted_once(scrape: &str) {
     assert!(outputs.ends_with(" 1"), "{outputs}");
 }
 
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn a_reader_panic_ends_the_chat_stream_with_an_error_event_and_done() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     arm_test_trap(MARKER);
     let (stream, server) =
         scripted_stream(vec![chunk(0, &output()), complete(0, "stop")], "0").await;
@@ -149,20 +150,19 @@ async fn a_reader_panic_ends_the_chat_stream_with_an_error_event_and_done() {
         "{error}"
     );
     assert_counted_once(&scrape);
-    assert!(logs_contain(
-        "The response's reader panicked; the request ends with an error"
-    ));
-    assert!(logs_contain("request_id=\"chatcmpl-eof\""));
-    assert!(logs_contain("table=\"qwen3\""));
-    assert!(logs_contain("panic.message="));
+    assert!(logs.contain("The response's reader panicked; the request ends with an error"));
+    assert!(logs.contain("request_id=\"chatcmpl-eof\""));
+    assert!(logs.contain("table=\"qwen3\""));
+    assert!(logs.contain("panic.message="));
     // The marker is quoted in the trap's own message, and quoted spans are
     // elided from the line.
-    assert!(!logs_contain(MARKER));
+    assert!(!logs.contain(MARKER));
 }
 
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn a_reader_panic_answers_the_whole_chat_with_a_500_under_its_code() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     arm_test_trap(MARKER);
     let (stream, server) = scripted_stream(vec![whole(&output())], "0").await;
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
@@ -187,16 +187,15 @@ async fn a_reader_panic_answers_the_whole_chat_with_a_500_under_its_code() {
     };
     reader_panicked_body(response).await;
     assert_counted_once(&scrape);
-    assert!(logs_contain(
-        "The response's reader panicked; the request ends with an error"
-    ));
-    assert!(logs_contain("request_id=\"chatcmpl-eof\""));
-    assert!(!logs_contain(MARKER));
+    assert!(logs.contain("The response's reader panicked; the request ends with an error"));
+    assert!(logs.contain("request_id=\"chatcmpl-eof\""));
+    assert!(!logs.contain(MARKER));
 }
 
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn a_reader_panic_ends_the_messages_stream_with_its_error_event() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     arm_test_trap(MARKER);
     let (stream, server) =
         scripted_stream(vec![chunk(0, &output()), complete(0, "stop")], "0").await;
@@ -234,8 +233,8 @@ async fn a_reader_panic_ends_the_messages_stream_with_its_error_event() {
         "{last}"
     );
     assert_counted_once(&scrape);
-    assert!(logs_contain("panic.message="));
-    assert!(!logs_contain(MARKER));
+    assert!(logs.contain("panic.message="));
+    assert!(!logs.contain(MARKER));
 }
 
 #[tokio::test]

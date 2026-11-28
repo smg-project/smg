@@ -34,11 +34,12 @@ use crate::{
 /// beside a record file ([`script::recorded_info`]).
 const MODEL_INFO_CALL: &str = "/sglang.grpc.scheduler.SglangScheduler/GetModelInfo";
 const SERVER_INFO_CALL: &str = "/sglang.grpc.scheduler.SglangScheduler/GetServerInfo";
+const TOKENIZER_CALL: &str = "/sglang.grpc.scheduler.SglangScheduler/GetTokenizer";
 
 /// The model of a record file made on this wire ([`super::recorded_model`]).
 pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     let recorded = script::recorded_info(MODEL_INFO_CALL)?;
-    let info = sg::GetModelInfoResponse::decode(recorded.as_slice()).ok()?;
+    let info = sg::GetModelInfoResponse::decode(recorded).ok()?;
     Some(super::RecordedModel {
         max_context_length: info.max_context_length,
         max_req_input_len: info.max_req_input_len,
@@ -410,9 +411,9 @@ impl SglangScheduler for MockScheduler {
         // recorded engine did; a tokenizer stated on the command line is the
         // one of this host, so its path goes in place of the engine's own.
         if let Some(recorded) = script::recorded_info(MODEL_INFO_CALL) {
-            let mut info = sg::GetModelInfoResponse::decode(recorded.as_slice())
+            let mut info = sg::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
-            if self.cfg.tokenizer_path != self.cfg.model_id {
+            if super::own_tokenizer(&self.cfg) {
                 info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
             }
             return Ok(Response::new(info));
@@ -459,9 +460,12 @@ impl SglangScheduler for MockScheduler {
     ) -> Result<Response<sg::GetServerInfoResponse>, Status> {
         self.overrides.server_info().refusal("server info")?;
         if let Some(recorded) = script::recorded_info(SERVER_INFO_CALL) {
-            return sg::GetServerInfoResponse::decode(recorded.as_slice())
-                .map(Response::new)
-                .map_err(|e| Status::internal(format!("the recorded server info: {e}")));
+            let mut info = sg::GetServerInfoResponse::decode(recorded)
+                .map_err(|e| Status::internal(format!("the recorded server info: {e}")))?;
+            // A gateway reads this entry over the tokenizer path of the
+            // model info.
+            super::state_tokenizer(&self.cfg, info.server_args.as_mut(), "tokenizer_path");
+            return Ok(Response::new(info));
         }
         Ok(Response::new(sg::GetServerInfoResponse {
             server_args: self.server_args(),
@@ -542,7 +546,12 @@ impl SglangScheduler for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        Err(Status::unimplemented("mock-worker"))
+        // A replay hands back the fetch its record holds; the mock has no
+        // tokenizer artifacts of its own to serve.
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+            Some(chunks) => Ok(Response::new(chunks)),
+            None => Err(Status::unimplemented("mock-worker")),
+        }
     }
 
     async fn subscribe_kv_events(

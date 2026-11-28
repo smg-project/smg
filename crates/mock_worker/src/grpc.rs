@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
@@ -74,6 +75,36 @@ fn recorded_model() -> Option<RecordedModel> {
     vllm::recorded_model()
         .or_else(tokenspeed::recorded_model)
         .or_else(sglang::recorded_model)
+}
+
+/// Whether a replay was started with a tokenizer of its own, which it then
+/// states in place of the recorded one: a path that is stated (a config
+/// built in process may state none) and is not the model id (what the
+/// command line lays where the flag is absent).
+fn own_tokenizer(cfg: &Config) -> bool {
+    !cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id
+}
+
+/// Lay the tokenizer path a replay was started with over the entry `key` of
+/// its recorded server arguments. An engine names its tokenizer there as
+/// well as in the model info and a gateway reads both, so the path of the
+/// command line goes in both places. Arguments without the entry stay as
+/// recorded, and so does a replay with no tokenizer of its own
+/// ([`own_tokenizer`]).
+fn state_tokenizer(cfg: &Config, args: Option<&mut prost_types::Struct>, key: &str) {
+    use prost_types::value::Kind;
+
+    if !own_tokenizer(cfg) {
+        return;
+    }
+    let Some(entry) = args.and_then(|args| args.fields.get_mut(key)) else {
+        return;
+    };
+    if let Some(Kind::StringValue(path)) = &mut entry.kind {
+        path.clone_from(&cfg.tokenizer_path);
+    } else {
+        entry.kind = Some(Kind::StringValue(cfg.tokenizer_path.clone()));
+    }
 }
 
 /// Serve the mock gRPC service of the configured wire on `port` until the
@@ -758,6 +789,44 @@ pub(crate) enum Frame {
 pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame, Status>> + Send>>;
 pub(crate) type TokenizerStream =
     Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
+
+/// The tokenizer fetch a replay hands back: the chunks its record holds for
+/// `call`, as the engine sent them. `None` where the record holds no fetch,
+/// and where the replay was started with a tokenizer path of its own: it
+/// states that path in its model info, and the recorded bundle is the one
+/// of another path.
+fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
+    if !cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id {
+        return Ok(None);
+    }
+    // A record that does not decode ends the call here, before its first
+    // chunk: the store read the chunks once, as the record was loaded.
+    script::recorded_fetch(call)
+        .map(|fetch| fetch.map(tokenizer_chunks))
+        .transpose()
+}
+
+/// The chunks of a recorded tokenizer fetch, each decoded as the stream is
+/// polled for it, off the bytes the store shares: a fetch holds one chunk
+/// beside them and no copy of the bundle.
+fn tokenizer_chunks(mut recorded: impl Buf + Send + 'static) -> TokenizerStream {
+    use prost::Message as _;
+
+    let chunks = std::iter::from_fn(move || {
+        if !recorded.has_remaining() {
+            return None;
+        }
+        let chunk = common::GetTokenizerChunk::decode_length_delimited(&mut recorded)
+            .map_err(|e| Status::internal(format!("the recorded tokenizer: {e}")));
+        // The store read every chunk, so none fails here; were one to, its
+        // status ends the fetch.
+        if chunk.is_err() {
+            recorded.advance(recorded.remaining());
+        }
+        Some(chunk)
+    });
+    Box::pin(stream::iter(chunks))
+}
 
 /// The KV transport a disaggregated mock worker advertises on every wire (as
 /// a transfer backend, or as the connector that carries it): the mock moves
@@ -2599,6 +2668,85 @@ mod tests {
             .expect("watch item")
             .expect("a stream item")
             .status()
+    }
+
+    /// A recorded fetch that counts the bytes read off it.
+    struct Watched {
+        record: bytes::Bytes,
+        read: Arc<AtomicUsize>,
+    }
+
+    impl Buf for Watched {
+        fn remaining(&self) -> usize {
+            self.record.remaining()
+        }
+
+        fn chunk(&self) -> &[u8] {
+            self.record.chunk()
+        }
+
+        fn advance(&mut self, cnt: usize) {
+            self.read.fetch_add(cnt, Ordering::Relaxed);
+            self.record.advance(cnt);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_tokenizer_fetch_reads_one_chunk_of_its_record_a_poll() {
+        use prost::Message as _;
+
+        // Two chunks as a recorder keeps them, each behind its length, the
+        // fingerprint on the last; `ends` is where each ends in the record.
+        let chunks = [("the first chunk, ", ""), ("the last", "f00d")].map(|(data, sha256)| {
+            common::GetTokenizerChunk {
+                data: data.as_bytes().to_vec(),
+                sha256: sha256.to_string(),
+            }
+        });
+        let (mut record, mut ends) = (Vec::new(), Vec::new());
+        for chunk in &chunks {
+            chunk
+                .encode_length_delimited(&mut record)
+                .expect("a chunk behind its length");
+            ends.push(record.len());
+        }
+        let read = Arc::new(AtomicUsize::new(0));
+        let mut fetch = tokenizer_chunks(Watched {
+            record: record.into(),
+            read: Arc::clone(&read),
+        });
+        // The stream is made of a record nobody read: no chunk is decoded,
+        // and none of the record is copied, before the first poll.
+        assert_eq!(read.load(Ordering::Relaxed), 0);
+        for (chunk, end) in chunks.iter().zip(ends) {
+            let handed = fetch.next().await.expect("a chunk").expect("it decodes");
+            assert_eq!(&handed, chunk);
+            assert_eq!(read.load(Ordering::Relaxed), end, "one chunk a poll");
+        }
+        assert!(fetch.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_tokenizer_fetch_ends_at_a_chunk_that_does_not_decode() {
+        // One whole chunk (two bytes of data behind its length), then one
+        // whose length promises more than the record holds: what the store
+        // refuses as it loads a record, handed to the stream all the same.
+        let record: &[u8] = &[0x04, 0x0a, 0x02, 0x61, 0x62, 0x10, 0x0a];
+        let mut fetch = tokenizer_chunks(record);
+        let whole = fetch.next().await.expect("a chunk").expect("it decodes");
+        assert_eq!(whole.data, b"ab");
+        let status = fetch
+            .next()
+            .await
+            .expect("a status")
+            .expect_err("cut short");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(
+            status.message().starts_with("the recorded tokenizer: "),
+            "{}",
+            status.message()
+        );
+        assert!(fetch.next().await.is_none());
     }
 
     /// A watch has no end of its own, so the worker's stop ends it: the

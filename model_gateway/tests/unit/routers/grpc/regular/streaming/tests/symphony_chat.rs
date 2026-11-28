@@ -648,7 +648,9 @@ async fn a_whole_call_the_token_limit_cut_keeps_its_bytes_in_the_call_and_finish
 /// call to a function the request does not declare, which that choice keeps. Under a choice that
 /// drops a call with its bytes (none, and a required list, which drops a call to a function the
 /// request does not declare) the start stays where it was: the bytes of a call that never began
-/// are still the answer's content, whichever function it named.
+/// are still the answer's content, whichever function it named. Where one call only is taken
+/// the start stays where it was as well: a call the output cut behind its name is no call, the
+/// first as a later one, and its bytes are the answer's content, as a whole answer gives them.
 #[tokio::test]
 async fn a_streamed_json_call_starts_at_its_name_before_its_arguments_come() {
     let required = json!("required");
@@ -661,6 +663,8 @@ async fn a_streamed_json_call_starts_at_its_name_before_its_arguments_come() {
     };
     let mut forbidden = marked();
     forbidden.symphony.as_mut().expect("assigned").forbids_calls = Forbids::Every;
+    let mut one_call = marked();
+    one_call.first_tool_call_only = true;
     let lookup = vec![("lookup".to_string(), String::new())];
     for (spec, output, finish, calls, content, finished) in [
         (
@@ -711,6 +715,22 @@ async fn a_streamed_json_call_starts_at_its_name_before_its_arguments_come() {
             "\n{\"name\": \"lookup\", \"argu",
             "length",
         ),
+        (
+            one_call.clone(),
+            "<tool_call>\n{\"name\": \"lookup\", \"argu",
+            "length",
+            Vec::new(),
+            "\n{\"name\": \"lookup\", \"argu",
+            "length",
+        ),
+        (
+            one_call,
+            "<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"q\": \"x\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"second\", \"argu",
+            "length",
+            vec![("lookup".to_string(), "{\"q\": \"x\"}".to_string())],
+            "\n{\"name\": \"second\", \"argu",
+            "length",
+        ),
     ] {
         let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
         frames.push(complete(0, finish));
@@ -751,6 +771,40 @@ async fn a_streamed_message_starts_a_json_call_at_its_name() {
         "model_context_window_exceeded",
         "{events:?}"
     );
+}
+
+/// Where one call only is taken the Messages stream goes through the same gate: a call cut behind
+/// its name is no call, the first as a later one, and its bytes are the message's text, behind
+/// the first call's block where that call came whole.
+#[tokio::test]
+async fn a_one_call_message_stream_keeps_the_bytes_of_a_call_cut_behind_its_name() {
+    let text = |bytes: &str| ("text".to_string(), String::new(), json!(bytes));
+    let lookup = (
+        "tool_use".to_string(),
+        "lookup".to_string(),
+        json!({"q": "x"}),
+    );
+    for (output, blocks) in [
+        (
+            "<tool_call>\n{\"name\": \"lookup\", \"argu",
+            vec![text("\n{\"name\": \"lookup\", \"argu")],
+        ),
+        (
+            concat!(
+                "<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"q\": \"x\"}}\n",
+                "</tool_call>\n<tool_call>\n{\"name\": \"second\", \"argu"
+            ),
+            vec![lookup, text("\n{\"name\": \"second\", \"argu")],
+        ),
+    ] {
+        let mut spec = assigned_message(qwen3(CallSyntax::Json), "<|im_start|>assistant\n", false);
+        spec.first_tool_call_only = true;
+        let mut responses: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
+        responses.push(complete(0, "length"));
+        let (result, events) = message_events(responses, spec, None).await;
+        assert!(result.is_ok(), "{output}: {result:?}");
+        assert_eq!(message_blocks(&events), blocks, "{output}: {events:?}");
+    }
 }
 
 /// The same outputs read whole: the unary road starts a call where it did, so an output that ends
@@ -1643,9 +1697,10 @@ async fn a_messages_call_whose_arguments_are_not_json_carries_the_prefixes_value
     );
 }
 
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn scraped_takes_its_lines_from_series_of_its_own() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // Forty malformed outputs read under one scrape drain the table's bucket; the output read
     // under the next scrape still writes its line, and counts none of the flow's suppressed
     // lines: the series are the scrape's own. The flow's written count is read after it, so the
@@ -1664,7 +1719,7 @@ async fn scraped_takes_its_lines_from_series_of_its_own() {
     })
     .await;
     let after_the_flow = std::cell::Cell::new(0);
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let count = written(lines);
         after_the_flow.set(count);
         if count < flow {
@@ -1676,7 +1731,7 @@ async fn scraped_takes_its_lines_from_series_of_its_own() {
         }
     });
     scraped(fold("Hello <tool_call>\nnot a call\n</tool_call>")).await;
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let count = written(lines);
         let last = lines
             .iter()
@@ -1698,9 +1753,10 @@ async fn scraped_takes_its_lines_from_series_of_its_own() {
     });
 }
 
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn a_clean_whole_output_is_counted_and_writes_nothing() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let ((choice, _), scrape) = scraped(fold("Hello there")).await;
     assert_eq!(choice.message.content.as_deref(), Some("Hello there"));
     let outputs = series_line(
@@ -1711,7 +1767,7 @@ async fn a_clean_whole_output_is_counted_and_writes_nothing() {
     .expect("the outputs counter");
     assert!(outputs.ends_with(" 1"), "{outputs}");
     assert!(!scrape.contains("smg_symphony_malformed"), "{scrape}");
-    assert!(!logs_contain("Symphony did not read the whole output"));
+    assert!(!logs.contain("Symphony did not read the whole output"));
 }
 
 #[tracing_test::traced_test]
@@ -1752,9 +1808,10 @@ async fn a_malformed_region_in_a_stream_is_counted_and_written_once() {
 /// unconstrained tail wrote reaches the client as content like any marker out of place, the
 /// output is counted clean, no malformed run is counted, and the line such a marker writes in
 /// any other output stays unwritten; one line says so at debug.
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn a_marker_in_a_stream_run_past_the_models_end_is_content_and_counts_as_nothing() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let mut spec = assigned(
         chat_spec(true),
         qwen3(CallSyntax::Json),
@@ -1790,12 +1847,12 @@ async fn a_marker_in_a_stream_run_past_the_models_end_is_content_and_counts_as_n
         "{scrape}"
     );
     assert!(!scrape.contains("smg_symphony_malformed"), "{scrape}");
-    assert!(!logs_contain("Symphony did not read the whole output"));
-    assert!(logs_contain(
+    assert!(!logs.contain("Symphony did not read the whole output"));
+    assert!(logs.contain(
         "Symphony kept markers of the table as text in an output the request ran past the model's own end"
     ));
-    assert!(logs_contain("markers=1"));
-    assert!(logs_contain("finish=\"length\""));
+    assert!(logs.contain("markers=1"));
+    assert!(logs.contain("finish=\"length\""));
 }
 
 /// A streamed call to a function the request did not declare: the deltas carry the name as the

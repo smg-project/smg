@@ -38,10 +38,13 @@ fn the_sync_holds_under_the_bound_and_turns_by_the_clock_of_the_write() {
     assert_eq!(turned(), 1);
     let under = bound - Duration::from_micros(1);
     assert!(lag.synced(frame + under));
-    assert_eq!(lag.read(frame + under), Some((under, Some(frame + bound))));
+    assert_eq!(
+        lag.read(frame + under),
+        Some((under, Lapse::At(frame + bound)))
+    );
     // At the bound it is gone, and there is nothing left to lapse.
     assert!(!lag.synced(frame + bound));
-    assert_eq!(lag.read(frame + bound), Some((bound, None)));
+    assert_eq!(lag.read(frame + bound), Some((bound, Lapse::Lapsed)));
 
     // A frame written inside the bound keeps the sync and tells no
     // turn.
@@ -58,6 +61,81 @@ fn the_sync_holds_under_the_bound_and_turns_by_the_clock_of_the_write() {
     assert!(!lag.follows());
     lag.follow();
     assert!(lag.follows());
+}
+
+#[test]
+fn a_bound_the_clock_cannot_add_to_a_frame_never_lapses() {
+    // The longest bound there is: no clock holds a frame's instant plus
+    // it.
+    let lag = Lag::new(Duration::MAX);
+    let turns = lag.turns();
+    let at = Instant::now();
+    lag.applied(at);
+    // The read says the frame's age, and that the sync does not lapse.
+    let (age, lapse) = lag.read(at).expect("a frame applied");
+    assert_eq!(lapse, Lapse::Never);
+    // The lag holds the frame's instant at a whole microsecond.
+    let frame = at - age;
+    // A day on with no further frame it says the same, and reads synced.
+    let day = Duration::from_secs(86_400);
+    assert_eq!(lag.read(frame + day), Some((day, Lapse::Never)));
+    assert!(lag.synced(frame + day));
+    // No reader read such a sync gone: the next frame tells no turn.
+    lag.turn(lag.store(frame + day), frame + day);
+    assert_eq!(*turns.borrow(), 1);
+}
+
+#[test]
+fn a_bound_the_clock_adds_to_the_lags_origin_and_not_to_its_frame_never_lapses() {
+    // The most whole seconds the clock adds to a lag's own origin. It adds
+    // one and not every count of them: halving finds the last it adds, and
+    // a second more is past what it holds.
+    let made = Lag::new(Duration::ZERO);
+    let origin = made.origin;
+    let adds = |secs| origin.checked_add(Duration::from_secs(secs)).is_some();
+    let (mut most, mut over) = (1, u64::MAX);
+    assert!(adds(most) && !adds(over));
+    while over - most > 1 {
+        let half = most + (over - most) / 2;
+        if adds(half) {
+            most = half;
+        } else {
+            over = half;
+        }
+    }
+    // The same lag under that bound, and a frame one second past its
+    // origin. The clock adds the bound to the origin and not to the
+    // frame's instant: the sum the read checks is the frame's.
+    let lag = Lag {
+        within: Duration::from_secs(most),
+        ..made
+    };
+    let at = origin + Duration::from_secs(1);
+    lag.applied(at);
+    assert_eq!(lag.read(at), Some((Duration::ZERO, Lapse::Never)));
+}
+
+#[test]
+fn a_frame_at_or_past_the_most_microseconds_the_lag_counts_is_kept_at_them() {
+    let bound = Duration::from_secs(1);
+    // A frame at the most microseconds the lag counts, one a microsecond
+    // on, whose count is the most 64 bits hold, and one a millisecond on,
+    // whose count they do not hold: each on a lag that holds no frame.
+    for past in [0, 1, 1_000].map(Duration::from_micros) {
+        let lag = Lag::new(bound);
+        // The frame's word is its count of microseconds past the origin,
+        // plus one: the most the lag counts is one under the most the word
+        // holds.
+        let kept = lag.origin + Duration::from_micros(u64::MAX - 1);
+        let at = kept + past;
+        lag.applied(at);
+        // The lag keeps the frame at that count, and its age is the rest.
+        assert_eq!(
+            lag.read(at),
+            Some((past, Lapse::At(kept + bound))),
+            "{past:?}"
+        );
+    }
 }
 
 #[test]
@@ -383,6 +461,21 @@ fn standing_by(
     bed: &Bed,
     quiet: Duration,
 ) -> (Elector, watch::Sender<ElectionObservation>, Standby) {
+    let (elector, standing, standby, _) = standing_by_over(bed, quiet);
+    (elector, standing, standby)
+}
+
+/// The same, with the store and the log the replica's own journal made:
+/// the two its shared state is built over.
+fn standing_by_over(
+    bed: &Bed,
+    quiet: Duration,
+) -> (
+    Elector,
+    watch::Sender<ElectionObservation>,
+    Standby,
+    Replica,
+) {
     let elector = Elector::alone(OWN, ElectionSettings::default())
         .expect("the default settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
@@ -390,6 +483,7 @@ fn standing_by(
     // lease is one another replica can take.
     let place = LeasePlace::File("shared".into());
     let journal = journaled(&place, 1);
+    let own = (Arc::clone(&journal.0), Arc::clone(&journal.1.log));
     let (id, address) = ("standby-0".to_owned(), "127.0.0.1:1".to_owned());
     let catalog = Arc::new(crate::stages::StageRegistry::builtin());
     let journal = followed(journal);
@@ -401,7 +495,7 @@ fn standing_by(
     // so one late beat is not a silent leader.
     assert_eq!(standby.quiet, 3 * BEAT);
     standby.quiet = quiet;
-    (elector, standing, standby)
+    (elector, standing, standby, own)
 }
 
 fn resync() -> proto::ReplicationBatch {
@@ -591,7 +685,7 @@ async fn a_restored_standby_reads_synced_once_it_applied_what_was_written_during
 #[tokio::test]
 async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_write() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
     let leader = led();
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
@@ -620,13 +714,13 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
     assert_eq!(standby.follower.place(), leader.1.head());
-    assert_eq!(start(&standby.shared.feed.log), start(&leader.1));
+    assert_eq!(start(&own.1), start(&leader.1));
 }
 
 #[tokio::test]
 async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
     a_page_and_one(&leader.0);
@@ -658,7 +752,9 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
     assert_eq!(standby.follower.place(), leader.1.head());
-    assert_eq!(held(&standby.shared.store), held(&leader.0));
+    assert_eq!(held(&own.0), held(&leader.0));
+    // The holder the replica decides over counts an object a row.
+    assert_eq!(standby.shared.objects.len(), own.0.all_rows().1.len());
     let lag = standby.shared.lag.age(Instant::now());
     assert!(lag.is_some(), "a restore is a frame applied");
     // One stream and no other call: the snapshot rode it. The leader's
@@ -678,7 +774,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     };
 
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
     let leader = led();
     let leading = door(&leader);
     leading
@@ -703,7 +799,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-    assert_eq!(held(&standby.shared.store), held(&leader.0));
+    assert_eq!(held(&own.0), held(&leader.0));
     let following = &standby.shared.generations;
     assert_eq!(
         spec_document(following.document(0).expect("held")),
@@ -714,13 +810,13 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
 #[tokio::test]
 async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
     // The standby follows a leader's first writes.
     let leader = led();
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&standby.shared.store);
+    let before = held(&own.0);
     // The leader moves on, and its snapshot is two parts.
     a_page_and_one(&leader.0);
     let parts = snapshot(&leader, now);
@@ -753,7 +849,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
         let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
         assert_eq!((ended.next, ended.applied), (Next::Wait, false), "{what}");
         assert_eq!(standby.follower.place(), place, "{what}");
-        assert_eq!(held(&standby.shared.store), before, "{what}");
+        assert_eq!(held(&own.0), before, "{what}");
     }
     // The whole snapshot on the next stream restores it. The word said
     // again starts the staging over: the parts after it are a
@@ -771,7 +867,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-    assert_eq!(held(&standby.shared.store), held(&leader.0));
+    assert_eq!(held(&own.0), held(&leader.0));
 }
 
 #[tokio::test]
@@ -1059,14 +1155,14 @@ async fn a_restore_ends_the_ask_and_the_next_hello_names_the_place_restored() {
 #[tokio::test]
 async fn a_snapshot_the_log_does_not_follow_is_left_and_the_lease_read_again() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
     // The standby followed a leader into term 9.
     let leader = led();
     leader.0.set_term(9);
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&standby.shared.store);
+    let before = held(&own.0);
     // A replica that still believes it leads term 1 restores it.
     let parts = snapshot(&led(), now);
     standing.send_replace(bed.holds("leader-1", 9));
@@ -1088,7 +1184,7 @@ async fn a_snapshot_the_log_does_not_follow_is_left_and_the_lease_read_again() {
         "{why}"
     );
     assert_eq!(standby.follower.place(), place);
-    assert_eq!(held(&standby.shared.store), before);
+    assert_eq!(held(&own.0), before);
 }
 
 #[tokio::test]
@@ -1414,11 +1510,14 @@ async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_o
     // line is on or off by the thread that reaches it first.
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(subscriber);
+    // The message between the mark that ends the line's head and the name
+    // of its first field: a word more behind its last is no match.
+    let line = ": this standby does not follow its leader; it reads synced only \
+                while its lag is under its bound controller_id=";
     let said = || {
         let kept = lines.0.lock();
         let text = String::from_utf8_lossy(&kept);
-        text.matches("this standby does not follow its leader")
-            .count()
+        text.matches(line).count()
     };
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);

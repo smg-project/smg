@@ -7,7 +7,6 @@ use smg_worker::{
     test_support::{labels_of, RefusedAddress},
     workflow::{build_model_card, CreateLocalWorkerStep},
 };
-use tracing_test::traced_test;
 use wfaas::WorkflowInstanceId;
 
 use super::*;
@@ -58,9 +57,10 @@ async fn the_check_uses_the_created_workers_handshake_address() {
         .is_none());
 }
 
-#[traced_test]
 #[test]
 fn the_media_warning_reads_each_new_workers_labels() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use smg_worker::labels::SUPPORTS_VISION_LABEL;
 
     let registry = WorkerRegistry::new();
@@ -79,24 +79,21 @@ fn the_media_warning_reads_each_new_workers_labels() {
         ("mm_processor", "inprocess"),
     ])];
     warn_about_media_processing(&with_processor, &registry);
-    assert!(!logs_contain(
-        "worker reports a vision encoder but no worker-side media processor"
-    ));
+    assert!(!logs.contain("worker reports a vision encoder but no worker-side media processor"));
 
     let without_processor = [worker(&[(SUPPORTS_VISION_LABEL, "true")])];
     warn_about_media_processing(&without_processor, &registry);
-    assert!(logs_contain(
-        "worker reports a vision encoder but no worker-side media processor"
-    ));
+    assert!(logs.contain("worker reports a vision encoder but no worker-side media processor"));
 }
 
 /// The parser-override warning skips the worker itself when it is replaced
 /// at an address registered with a trailing slash: the registry's key keeps
 /// the slash, the join base does not. Another address with the other
 /// override is still warned about.
-#[traced_test]
 #[test]
 fn the_parser_override_warning_skips_the_worker_replaced_at_a_slashed_address() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let mut registered = ModelCard::new("m");
     registered.tool_parser = Some("one".into());
     let registry = WorkerRegistry::new();
@@ -111,10 +108,10 @@ fn the_parser_override_warning_skips_the_worker_replaced_at_a_slashed_address() 
     replacement.tool_parser = Some("two".into());
 
     warn_on_conflicting_parser_overrides(&replacement, "http://h:8000/", &registry);
-    assert!(!logs_contain("conflicting parser"));
+    assert!(!logs.contain("conflicting parser"));
 
     warn_on_conflicting_parser_overrides(&replacement, "http://other:8000", &registry);
-    assert!(logs_contain("conflicting parser"));
+    assert!(logs.contain("conflicting parser"));
 }
 
 /// Under `--parser symphony`, a gRPC worker's registration resolves the table whose failure

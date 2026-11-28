@@ -9,7 +9,7 @@ use crate::{
     engine::{
         decision::{self, Pair},
         sticky_sessions::{DecodeVerdict, SessionExpiry, SessionSides},
-        view::{self, Health, Identity, MediaCounts, Role, Session, WorkerId},
+        view::{self, AffinityFacts, Health, Identity, MediaCounts, Role, Session, WorkerId},
     },
     policies::{
         manual::Manual,
@@ -23,6 +23,7 @@ use crate::{
         pickers::{self, Best, CountFirst},
         scorers::{self, LeastRequests},
     },
+    tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
 mod class_tables;
@@ -31,7 +32,6 @@ mod decode_again;
 mod draws;
 mod epd_plan;
 mod folded_filters;
-mod lease_words;
 mod pair_sessions;
 mod pairs;
 mod profile_run;

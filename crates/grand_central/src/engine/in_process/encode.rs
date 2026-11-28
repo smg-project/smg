@@ -18,36 +18,38 @@
 //!
 //! **Who holds the prompt.** Each side of the pair is handed its own
 //! list's column and writes its pick behind the decision, as a pair's
-//! first decision does ([`side_columns`], [`record_sides`]).
+//! first decision does ([`overlap::decide_by_columns`]).
 //!
 //! **The entries.** A host asks through
 //! [`InProcess::decide_encode_at`]: the three lists' decision, with the
 //! pair's lease a pick is issued. No lease is issued for an encoder.
 
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
-
-use std::{cell::OnceCell, sync::Arc, time::Instant};
+use std::{
+    cell::{OnceCell, RefCell},
+    sync::Arc,
+    time::Instant,
+};
 
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
+    overlap,
     pair::{
-        issued, not_decided, record_sides, said_apart, side_columns, stamp, tried_engines, Buffers,
-        PairLists, BUFFERS,
+        issued, listed, not_decided, said_apart, stamp, tried_engines, Buffers, PairLists, BUFFERS,
     },
-    signals, single, InProcess, Loaded, PoolMembers,
+    signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
+// The maker's trait is named only by doc links of this module.
+#[cfg(doc)]
+use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
     decision::{shed, Decision, PairSide, ShedReason, Target, DECODE_LATER, WIRES},
-    decision_engine::{DecideOutcome, DecisionRefused, Request, RequestMaker, WorkerLists},
+    decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
-    list_cell::LentList,
+    in_process::lists::LentList,
     records::{HeldCells, Live, PoolRecords},
-    view::{Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
+    view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
 };
 
 #[cfg(test)]
@@ -76,6 +78,7 @@ pub(super) fn splits(items: &EncodeItems<'_>, demands: Demands) -> bool {
 /// applies no rule of a runtime's own: a host that holds only some of its
 /// decodes to a label says of the others that they take images.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct EncodeLists<'a> {
     /// The pair's two lists, with their pair classes and the host's reads
     /// of its admission.
@@ -108,6 +111,34 @@ pub struct EncodeLists<'a> {
     /// place in the prefill list
     /// ([`EncodeClasses::prefill_class`](crate::engine::EncodeClasses::prefill_class)).
     pub prefill_classes: &'a [u32],
+}
+
+impl<'a> EncodeLists<'a> {
+    /// An encode request's pair, its encoders, what the encode side reads of
+    /// each encoder and the class each prefill names, with every place of the
+    /// encoder list open and none masked. It takes the two tables: one entry a
+    /// worker has no neutral value. A host that holds the request to some
+    /// encoders or masks one assigns it. It checks nothing. Code outside this
+    /// crate starts here: the record gains fields, so no literal of it builds
+    /// there.
+    #[inline]
+    #[must_use]
+    pub const fn of(
+        pair: PairLists<'a>,
+        encoders: LentList<'a>,
+        facts: &'a [EncoderFacts],
+        prefill_classes: &'a [u32],
+    ) -> Self {
+        Self {
+            pair,
+            encoders,
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts,
+            prefill_classes,
+        }
+    }
 }
 
 impl EncodeLists<'_> {
@@ -145,7 +176,7 @@ impl EncodeLists<'_> {
     /// [`Demands::held_by`]). A request with no item takes no encoder: its
     /// pair's sides are held as a pair's own, and no encoder is judged.
     ///
-    /// Each side of the pair is judged ahead of the engine's pass, as a
+    /// Each side of the pair is held ahead of the engine's pass, as a
     /// pair's own request is a side at a time: it is held to the places
     /// whose worker meets its part of the demand, among the places its
     /// host states for it, and a side left nobody sheds the request with
@@ -263,9 +294,9 @@ impl EncodeLists<'_> {
     /// under the hard demand it states: the prefills', the decodes', the
     /// encoders'. Each side of the pair is held to the places whose worker
     /// meets what the side is held to, among the places its host states
-    /// ([`PairLists::sides_meeting`]): `kept` takes the places, the
-    /// prefills' first. The two sides state no demand: theirs is judged
-    /// here.
+    /// ([`PairLists::sides_meeting`]): `kept` takes the places of each side
+    /// that is judged, the prefills' first. The two sides state no demand:
+    /// theirs is judged here.
     ///
     /// `items` says the request carries items. An encoder then takes its
     /// media: the encoders are held to the runtime and the media's demands
@@ -327,10 +358,11 @@ impl EncodeLists<'_> {
     /// cell it does not read. `sends_to` says whether the request's caller
     /// sends it to a target of the pick: each side's record of sent
     /// prefixes is written for the first target it takes, as a pair's is
-    /// ([`record_sides`]). `sends_to_encoder` says the same of an encoder
-    /// the decision placed, by its place in the encoders' list: the record
-    /// is written for no target where the caller sends to one of them no
-    /// more, since it then sends the request to no target of the pick.
+    /// ([`overlap::decide_by_columns`]). `sends_to_encoder` says the same
+    /// of an encoder the decision placed, by its place in the encoders'
+    /// list: the record is written for no target where the caller sends to
+    /// one of them no more, since it then sends the request to no target
+    /// of the pick.
     ///
     /// `counted` says where a worker's object counts the requests of the
     /// request's session key ([`RequestMaker::session_counted_under`]). It
@@ -360,9 +392,9 @@ impl EncodeLists<'_> {
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         let pair = &self.pair;
-        // A hard demand is judged below for the pair's two sides, and
-        // kept by the pass for the encoders. What these lists do not
-        // decide beside it is the pair's to answer: a subset hint, and
+        // A hard demand is judged below for each side of the pair that it
+        // holds, and kept by the pass for the encoders. What these lists do
+        // not decide beside it is the pair's to answer: a subset hint, and
         // places or a mask of the request's own.
         let demanded = !request.constraints.demands.is_none();
         if not_decided(&request.constraints).is_some() {
@@ -454,10 +486,10 @@ impl EncodeLists<'_> {
             let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
-            // A hard demand the request states is judged here for the
-            // pair's two sides, and the engine's pass is handed the places
-            // that meet it. The encoders' part is the pass's to keep. A
-            // request that states none pays one test.
+            // A hard demand the request states is judged here for each side
+            // of the pair that it holds, and the engine's pass is handed the
+            // places that meet it. The encoders' part is the pass's to keep.
+            // A request that states none pays one test.
             let met;
             let mut unmet = None;
             let [prefill_cx, decode_cx, encode_cx] = if demanded {
@@ -501,39 +533,44 @@ impl EncodeLists<'_> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 3],
             };
-            // Each side of the pair is handed its own list's column of who
-            // holds the prompt, as a pair's first decision is. The engine
-            // keeps a column's entries beside the rows it admits.
-            let sides = (Some((prefill, prefill_records)), (decode, decode_records));
-            let read = side_columns(engine, facts, sides.0, sides.1, &mut buffers.columns);
-            let [prefill_column, decode_column] = &buffers.columns;
-            let pools = PairPools {
-                prefills,
-                decodes,
-                prefill_signal_cells,
-                decode_signal_cells,
-                prefill_affinity: prefill_column.as_slice(),
-                decode_affinity: decode_column.as_slice(),
-                table: pair.classes.table(),
-                first: pair.classes.first(),
-                // A demand left each side the workers that meet it.
-                part: demanded,
+            // The pass writes the encoders it placed, and the caller's
+            // word of an encoder reads them behind the pick: one at a time,
+            // so the two hold the list by a cell.
+            let placed = RefCell::new(&mut *placed);
+            let scratch = &mut buffers.scratch;
+            // The decision over the two columns of who holds the prompt.
+            // The engine keeps a column's entries beside the rows it admits.
+            let over_columns = |prefill_column: &[AffinityFacts],
+                                decode_column: &[AffinityFacts]| {
+                let pools = PairPools {
+                    prefills,
+                    decodes,
+                    prefill_signal_cells,
+                    decode_signal_cells,
+                    prefill_affinity: prefill_column,
+                    decode_affinity: decode_column,
+                    table: pair.classes.table(),
+                    first: pair.classes.first(),
+                    // A demand left each side the workers that meet it.
+                    part: demanded,
+                };
+                let encode = EncodePool {
+                    encoders: rows,
+                    signal_cells,
+                    facts: self.facts,
+                    prefill_classes: self.prefill_classes,
+                    // What each encoder states for a demand, as its list
+                    // keeps it: read where the encode side states one.
+                    demands: records.demand_facts(),
+                    ..EncodePool::default()
+                };
+                let mut placed = placed.borrow_mut();
+                let (engine, placed) = (spec.engine(), &mut **placed);
+                engine.decide_encode_pair_judged(
+                    facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
+                    scratch, placed,
+                )
             };
-            let encode = EncodePool {
-                encoders: rows,
-                signal_cells,
-                facts: self.facts,
-                prefill_classes: self.prefill_classes,
-                // What each encoder states for a demand, as its list keeps
-                // it: read where the encode side states one.
-                demands: records.demand_facts(),
-                ..EncodePool::default()
-            };
-            let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
-            let decision = engine.decide_encode_pair_judged(
-                facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
-                scratch, placed,
-            );
             // Behind the pick, each side's record keeps where the prompt
             // went, as behind a pair's: nowhere, where the request's caller
             // cannot send to an encoder the decision placed. The encoders
@@ -541,6 +578,7 @@ impl EncodeLists<'_> {
             let every_encoder = OnceCell::new();
             let sends = |target: &Target| {
                 let asked = || {
+                    let placed = placed.borrow();
                     let encoders = placed.encoders();
                     encoders.iter().enumerate().all(|(at, encoder)| {
                         let place = encoder.position;
@@ -550,15 +588,20 @@ impl EncodeLists<'_> {
                 };
                 *every_encoder.get_or_init(asked) && sends_to(target)
             };
-            record_sides(
-                &decision,
+            // Each side of the pair is handed its own list's column of who
+            // holds the prompt, as a pair's first decision is.
+            overlap::decide_by_columns(
+                &engine.affinity,
+                spec,
                 facts,
-                (prefill, decode),
-                read,
-                &buffers.columns,
+                Some(|| listed(prefill, prefill_records)),
+                || listed(decode, decode_records),
+                &mut buffers.columns,
                 sends,
-            );
-            decision
+                over_columns,
+                // An encode request turns nothing in its pick here.
+                |_, _| {},
+            )
         };
         let decision = BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => decide(&mut buffers),
@@ -623,7 +666,7 @@ impl InProcess {
     /// panicked. `placed` is left empty where no decision is made.
     pub fn decide_encode_at(
         &self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
@@ -659,7 +702,7 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_encode_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         now: Instant,
@@ -679,7 +722,7 @@ impl Loaded<'_, '_> {
     /// decision, as the call that places a request does.
     pub(super) fn decide_encode_at(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
@@ -712,7 +755,7 @@ impl Loaded<'_, '_> {
     /// its own. `placed` is left empty where no decision is made.
     fn over_three<R>(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,

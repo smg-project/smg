@@ -36,14 +36,14 @@ use crate::{
 /// and only where the name begins with a preset's.
 pub(super) fn of(spec: &AppliedSpec) -> Box<[&'static str]> {
     let engine = spec.engine();
-    let labels = engine.profiles().iter().enumerate().map(|(at, profile)| {
-        let named = RoutingSettings::label_policy(&profile.name);
+    let labels = engine.profile_names().enumerate().map(|(at, name)| {
+        let named = RoutingSettings::label_policy(name);
         let policy = named.and_then(|(policy, model)| {
             let preset = PRESETS.into_iter().find(|preset| *preset == policy)?;
             let (placed, _) = engine.profile_for(model, Phase::Single)?;
             (usize::from(placed) == at).then_some(preset)
         });
-        policy.unwrap_or_else(|| intern(&profile.name))
+        policy.unwrap_or_else(|| intern(name))
     });
     labels.collect()
 }
@@ -67,8 +67,7 @@ impl Loaded<'_, '_> {
     /// decision made ahead of every profile.
     #[must_use]
     pub(crate) fn label_at(self, position: u16) -> &'static str {
-        let label = self.document.labels.get(usize::from(position));
-        label.copied().unwrap_or("")
+        self.document.label_at(position)
     }
 }
 

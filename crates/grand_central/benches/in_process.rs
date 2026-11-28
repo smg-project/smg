@@ -45,8 +45,15 @@
 //! models ahead of the cell's own, each bound to a copy of the cell's
 //! profile under a name of its own: the document then holds `N` more
 //! profiles, as one that gives each model a profile does. No request
-//! names one of them. A single request's cell alone takes the switch,
-//! and a run under it says `N` on its row.
+//! names one of them: the cell's own binding, of every model, stands
+//! behind them. Each one's id is as long as the cell's own, up to
+//! 100,000 of them: a lookup that compares two ids reads their letters.
+//! A cell the engine picks alone for finds its binding once a list: a
+//! timed decision that keeps that pick looks no binding up. A call that
+//! decides again looks one up, as under `--entry place_held` where the
+//! rule refuses the first pick.
+//! A single request's cell alone takes the switch, and a run under an
+//! `N` over 0 says `N` on its row.
 //! `--runtimes N` has the host state a
 //! fact of each worker beside its object: the number of one of `N` runtimes
 //! by the worker's place, as a gateway that dials several runtimes states
@@ -137,7 +144,7 @@ use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
-        Constraints, Decided, FixedFacts, Identity, InProcess, Phase, Plain, PromptEntry,
+        Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
         PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
     },
     policies::{
@@ -375,6 +382,15 @@ const CELLS: &[Cell] = &[
         name: "encode_signal_cost",
         document: signals::encode_document,
         request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    // An encode request with items that demands vision: its encoders alone
+    // are held to the demand, and neither side of its pair is.
+    Cell {
+        name: "encode_vision_round_robin",
+        document: || encode::of("round_robin"),
+        request: encode::seeing,
         words: encode::words,
         ..Cell::PLAIN
     },
@@ -628,11 +644,7 @@ fn plain(seed: u64) -> Request<'static> {
     facts.phase = Phase::Single;
     facts.prompt_tokens = 1_024;
     facts.seed = seed;
-    Request {
-        id: b"bench",
-        facts,
-        constraints: Constraints::default(),
-    }
+    Request::of(b"bench", facts)
 }
 
 /// A request held to a runtime, as a request pinned to a wire states it:
@@ -913,12 +925,14 @@ impl RequestMaker for Stated<'_> {
         self.host.plain
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        WorkerLists::Single(self.host.list.lent())
-    }
-
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.prompt?.token_key(page)
+    }
+}
+
+impl LendsLists for Stated<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Single(self.host.list.lent())
     }
 }
 
@@ -1128,7 +1142,9 @@ fn main() {
         let live = own.profile.as_ref().expect("a binding of one profile");
         let profile = document.profiles[live].clone();
         let others = (0..run.other_models).map(|at| {
-            let name = format!("other-model-{at:05}");
+            // An id as long as the cell's own, up to 100,000 of them: a
+            // lookup that compares the two ids reads their letters.
+            let name = format!("other-{at:05}");
             document.profiles.insert(name.clone(), profile.clone());
             let mut other = own.clone();
             name.clone_into(&mut other.matcher.model);

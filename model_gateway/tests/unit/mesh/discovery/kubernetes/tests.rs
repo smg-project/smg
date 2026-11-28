@@ -49,18 +49,17 @@ fn test_apply_router_event_apply_then_delete() {
 /// pod no longer ready, a pod ready again at its address, a deleted pod,
 /// a replacement pod at another address after a delete. A ready pod seen
 /// again at its address changes nothing and writes no second line.
-#[traced_test]
 #[test]
 fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let (config, mut pod) = router_config_and_pod();
     let cluster_state: ClusterState = Arc::default();
 
     apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs_contain(
-        "Member r1 is Alive at version 1 (a ready pod at 10.1.0.1:7100)"
-    ));
+    assert!(logs.contain("Member r1 is Alive at version 1 (a ready pod at 10.1.0.1:7100)"));
     apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Member r1 is Alive"))
@@ -75,7 +74,7 @@ fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
         status.pod_ip = Some("10.1.0.2".to_string());
     }
     apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs_contain(
+    assert!(logs.contain(
         "Member r1 is Alive at version 3 (a ready pod at 10.1.0.2:7100; was Alive at 10.1.0.1:7100)"
     ));
 
@@ -91,9 +90,7 @@ fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
         }]);
     }
     apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs_contain(
-        "Member r1 is Suspected at version 4 (a pod not ready; was Alive)"
-    ));
+    assert!(logs.contain("Member r1 is Suspected at version 4 (a pod not ready; was Alive)"));
 
     if let Some(status) = pod.status.as_mut() {
         status.conditions = Some(vec![PodCondition {
@@ -107,20 +104,17 @@ fn a_pod_event_that_changes_the_membership_writes_the_transition_line() {
         }]);
     }
     apply_router_event(&Event::Apply(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs_contain(
-        "Member r1 is Alive at version 5 (a ready pod at 10.1.0.2:7100; was Suspected)"
-    ));
+    assert!(logs
+        .contain("Member r1 is Alive at version 5 (a ready pod at 10.1.0.2:7100; was Suspected)"));
 
     apply_router_event(&Event::Delete(pod.clone()), &config, &cluster_state, 7000);
-    assert!(logs_contain(
-        "Member r1 is Down at version 6 (a deleted pod; was Alive)"
-    ));
+    assert!(logs.contain("Member r1 is Down at version 6 (a deleted pod; was Alive)"));
 
     if let Some(status) = pod.status.as_mut() {
         status.pod_ip = Some("10.1.0.3".to_string());
     }
     apply_router_event(&Event::Apply(pod), &config, &cluster_state, 7000);
-    assert!(logs_contain(
+    assert!(logs.contain(
         "Member r1 is Alive at version 7 (a ready pod at 10.1.0.3:7100; was Down at 10.1.0.2:7100)"
     ));
 }

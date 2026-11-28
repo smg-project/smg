@@ -403,7 +403,10 @@ impl ProtoGenerateRequest {
         self.token_ids().len()
     }
 
-    /// Attach media references for worker-side multimodal processing.
+    /// Attach media references for worker-side multimodal processing. The
+    /// vLLM wire carries a reference whole, its per-item hints included; the
+    /// SGLang wire carries its URL alone, so a hinted reference is refused
+    /// there instead of sent with the hints dropped.
     pub fn set_media_refs(&mut self, refs: vllm::MediaRefs) -> Result<(), String> {
         match self {
             Self::Vllm(req) => {
@@ -413,6 +416,11 @@ impl ProtoGenerateRequest {
             Self::Sglang(req) => {
                 let mut mm = sglang::MultimodalInputs::default();
                 for item in refs.items {
+                    if item.has_item_hints() {
+                        return Err("SGLang media references carry no per-item hints \
+                                    (max_long_side_pixel, fps)"
+                            .into());
+                    }
                     match smg_grpc_client::common_proto::Modality::try_from(item.modality) {
                         Ok(smg_grpc_client::common_proto::Modality::Image) => {
                             mm.image_urls.push(item.url);
@@ -435,6 +443,24 @@ impl ProtoGenerateRequest {
     /// Whether this vLLM request carries media references.
     pub fn has_vllm_media_refs(&self) -> bool {
         matches!(self, Self::Vllm(req) if req.media_refs.is_some())
+    }
+
+    /// Strip this vLLM request in place to the media content hashes it
+    /// carries: no references, and each batch cut to its hashes and modality
+    /// (no pixels, grids or placeholders), the side a language-model-only
+    /// decode worker takes. The same cut as [`Self::clone_without_mm`]'s, on
+    /// the request itself. Another engine's request carries no media
+    /// identity and is left as it is.
+    pub fn strip_mm_to_hashes(&mut self) {
+        if let Self::Vllm(req) = self {
+            req.media_refs = None;
+            req.mm_inputs = req.mm_inputs.as_ref().and_then(vllm_mm_hash_identity);
+            req.extra_mm_inputs = req
+                .extra_mm_inputs
+                .iter()
+                .filter_map(vllm_mm_hash_identity)
+                .collect();
+        }
     }
 
     /// Replace this vLLM request's media references with the identity the
@@ -876,7 +902,8 @@ impl ProtoGenerateRequest {
                 .encode_bootstrap_info
                 .as_ref()
                 .is_some_and(|info| !info.items.is_empty()),
-            Self::Sglang(_) | Self::Vllm(_) | Self::Trtllm(_) | Self::Mlx(_) => false,
+            Self::Sglang(req) => !req.prepared_control.is_empty(),
+            Self::Vllm(_) | Self::Trtllm(_) | Self::Mlx(_) => false,
         }
     }
 

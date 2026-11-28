@@ -422,6 +422,9 @@ impl VisionPreProcessor for LlavaProcessor {
 /// unpad_shape = adjusted for aspect ratio
 /// total_tokens = base_tokens + (unpad_w + 1) * unpad_h
 /// ```
+///
+/// Under a center crop that is not the square target the count goes by the
+/// crop's height and width, as the reference takes it from its tensor.
 #[derive(Debug, Clone)]
 pub struct LlavaNextProcessor {
     /// Base processor for individual patches
@@ -466,11 +469,53 @@ impl LlavaNextProcessor {
         )))
     }
 
-    /// The crop a sample ends as, `(height, width)`: `crop_size`, else the
-    /// square target.
+    /// A sample's crop, `(height, width)`: `crop_size`, else the square
+    /// target.
     fn sample_crop(&self) -> (u32, u32) {
         let target = self.base.target_side();
         self.base.transforms.crop_size.unwrap_or((target, target))
+    }
+
+    /// The height and width a sample's tensor ends as: its crop where the
+    /// center crop is on, else the square target.
+    fn sample_size(&self) -> (u32, u32) {
+        if self.base.transforms.do_center_crop {
+            self.sample_crop()
+        } else {
+            let target = self.base.target_side();
+            (target, target)
+        }
+    }
+
+    /// The patch rows and columns of one sample, and of the whole grid of the
+    /// best resolution: `((sample rows, sample columns), (grid rows, grid
+    /// columns))`.
+    ///
+    /// The reference's `_get_number_of_features` reads them off the tensor it
+    /// made: a sample's height and width over the patch size, times how often
+    /// each goes into the best resolution. A sample that ends as the square
+    /// target is counted by the target and the model's image size, as before;
+    /// so is a crop that leaves the grid no row (it is higher than the best
+    /// resolution, or lower than one patch): the reference divides by zero
+    /// there and gives no count.
+    fn feature_grid(&self, original_size: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+        let patch_size = self.base.patch_size;
+        let target = self.base.target_side();
+        let (sample_h, sample_w) = self.sample_size();
+        if (sample_h, sample_w) != (target, target) {
+            let (best_w, best_h) = self.select_best_resolution(original_size);
+            let (rows, columns) = (sample_h / patch_size, sample_w / patch_size);
+            let grid_rows = rows * best_h.checked_div(sample_h).unwrap_or(0);
+            if grid_rows != 0 {
+                let grid_columns = columns * best_w.checked_div(sample_w).unwrap_or(0);
+                return ((rows, columns), (grid_rows, grid_columns));
+            }
+        }
+        // 24 patches a side for 336/14; the grid shape in crops (e.g. 1x2 for
+        // a 336x672 best resolution).
+        let npatches = target / patch_size;
+        let (grid_w, grid_h) = self.get_anyres_grid_shape(original_size);
+        ((npatches, npatches), (npatches * grid_h, npatches * grid_w))
     }
 
     /// Create a new LLaVA-NeXT processor with default settings.
@@ -554,15 +599,11 @@ impl LlavaNextProcessor {
             Cow::Borrowed(image)
         };
 
-        // Center crop if configured (skip if image already fits)
+        // Center crop if configured: a side longer than the crop is cut and
+        // a side shorter than the crop is filled, as the reference does.
         if transforms.do_center_crop {
             if let Some((crop_h, crop_w)) = transforms.crop_size {
-                let (rw, rh) = resized.dimensions();
-                if crop_w >= rw && crop_h >= rh {
-                    resized
-                } else {
-                    Cow::Owned(center_crop(&resized, crop_w, crop_h))
-                }
+                crop_or_fill(resized, crop_w, crop_h)
             } else {
                 resized
             }
@@ -638,31 +679,26 @@ impl VisionPreProcessor for LlavaNextProcessor {
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        let original_size = (width, height);
-
-        // Use effective geometry from config, falling back to base defaults.
-        let image_size = self.base.target_side();
-        let patch_size = self.base.patch_size;
+        // The patch rows and columns of one sample and of the whole grid, by
+        // the size a sample's tensor ends as.
+        let ((sample_rows, sample_columns), (grid_rows, grid_columns)) =
+            self.feature_grid((width, height));
 
         // Base feature tokens (from original resized image through ViT).
-        // CLIP ViT produces (image_size/patch_size)^2 + 1 tokens (patches + CLS).
+        // CLIP ViT produces a token for every patch of a sample plus CLS.
         // With vision_feature_select_strategy="default" CLS is removed,
-        // leaving (image_size/patch_size)^2 = 576 features.
-        let npatches = image_size / patch_size; // 24 for 336/14
-        let base_features = (npatches * npatches) as usize; // 576
-
-        // Grid shape in crops (e.g. 1x2 for 336x672 best resolution)
-        let (grid_w, grid_h) = self.get_anyres_grid_shape(original_size);
+        // leaving (image_size/patch_size)^2 = 576 features of a 336 sample.
+        let base_features = sample_rows as usize * sample_columns as usize;
 
         // The unpadded feature dimensions as the reference's
-        // `_get_unpadded_features` computes them: feature space
-        // (npatches * grid_dim) per axis, the ratios in double precision, the
+        // `_get_unpadded_features` computes them: feature space (the grid's
+        // rows and columns), the ratios in double precision, the
         // unpadded side rounded to seven decimals and truncated. Rounding it
         // moved the padding by one row on some sizes (1366x768: 1948 tokens
         // against the reference's 1850), and the engine refuses a request
         // whose placeholders do not match its own count.
-        let current_w = f64::from(npatches * grid_w);
-        let current_h = f64::from(npatches * grid_h);
+        let current_w = f64::from(grid_columns);
+        let current_h = f64::from(grid_rows);
         let aspect_ratio = f64::from(width) / f64::from(height);
         let current_aspect = current_w / current_h;
 
@@ -859,6 +895,40 @@ fn divide_to_samples(image: &DynamicImage, side: u32) -> Vec<DynamicImage> {
         }
     }
     samples
+}
+
+/// The center crop of the reference's default backend, of a sample to
+/// `crop_w` x `crop_h`: a side longer than the crop is cut around its middle,
+/// and a side shorter than the crop is filled with zero bytes, the lower
+/// half of the gap before the sample. The reference fills before it rescales
+/// and normalizes, so a filled pixel reads as a black one. A sample of the
+/// crop's size stays as it is.
+fn crop_or_fill(image: Cow<'_, DynamicImage>, crop_w: u32, crop_h: u32) -> Cow<'_, DynamicImage> {
+    let (width, height) = image.dimensions();
+    if (width, height) == (crop_w, crop_h) {
+        return image;
+    }
+    let cut = if width > crop_w || height > crop_h {
+        Cow::Owned(center_crop(&image, crop_w, crop_h))
+    } else {
+        image
+    };
+    let (width, height) = cut.dimensions();
+    if (width, height) == (crop_w, crop_h) {
+        return cut;
+    }
+    let rgb = match &*cut {
+        DynamicImage::ImageRgb8(rgb) => Cow::Borrowed(rgb),
+        other => Cow::Owned(other.to_rgb8()),
+    };
+    Cow::Owned(DynamicImage::ImageRgb8(paste_rgb(
+        &rgb,
+        crop_w,
+        crop_h,
+        (crop_w - width) / 2,
+        (crop_h - height) / 2,
+        [0, 0, 0],
+    )))
 }
 
 /// The batch tensor `[num_images, max_patches, 3, h, w]`, `max_patches` the
@@ -1246,6 +1316,28 @@ mod tests {
         .unwrap()
     }
 
+    /// The reference's config with a crop of another height and width.
+    fn crop_config(height: u32, width: u32) -> PreProcessorConfig {
+        let mut config = reference_config();
+        config.crop_size = Some(
+            [("height".to_string(), height), ("width".to_string(), width)]
+                .into_iter()
+                .collect(),
+        );
+        config
+    }
+
+    fn anyres_with_crop(height: u32, width: u32) -> LlavaNextProcessor {
+        LlavaNextProcessor::new().with_preprocessor_config(&crop_config(height, width))
+    }
+
+    /// The token counts of a 70x100, a 1366x768, a 640x480 and a 100x31
+    /// image.
+    fn token_counts(processor: &LlavaNextProcessor) -> [usize; 4] {
+        [(70, 100), (1366, 768), (640, 480), (100, 31)]
+            .map(|(width, height)| processor.calculate_num_tokens(width, height).unwrap_or(0))
+    }
+
     fn f32_at(bytes: &[u8], index: usize) -> f32 {
         f32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
     }
@@ -1329,6 +1421,69 @@ mod tests {
         }
     }
 
+    /// Under a crop larger than the size the reference counts by the tensor
+    /// it made, the crop's height and width (`_get_number_of_features`); the
+    /// count went by the size, and described 336 columns under a tensor of
+    /// 449. Where a crop is higher than the best resolution of an image the
+    /// reference divides by zero and gives no count: the count by the size
+    /// stays there. A crop wider than the best resolution leaves the grid no
+    /// column: the base sample's patches, and one more under an odd count of
+    /// rows.
+    #[test]
+    fn the_anyres_count_follows_a_crop_larger_than_the_size_as_the_reference() {
+        // The stock config, crop and size one square: as before.
+        let stock = [984, 1850, 2340, 1262];
+        assert_eq!(token_counts(&anyres_with_crop(336, 336)), stock);
+        // 336 high and 449 wide.
+        assert_eq!(
+            token_counts(&anyres_with_crop(336, 449)),
+            [1176, 1362, 1560, 1098]
+        );
+        // Higher than the size: the best resolution of the first and of the
+        // last image is 336 high, and the reference gives no count there.
+        assert_eq!(
+            token_counts(&anyres_with_crop(449, 336)),
+            [stock[0], 2042, 2144, stock[3]]
+        );
+        assert_eq!(
+            token_counts(&anyres_with_crop(448, 448)),
+            [stock[0], 1618, 1816, stock[3]]
+        );
+        // Wider than the best resolution of each of the four images (672):
+        // 24 rows of 50 patches, then 23.
+        assert_eq!(token_counts(&anyres_with_crop(336, 700)), [1200; 4]);
+        assert_eq!(
+            token_counts(&anyres_with_crop(322, 700)),
+            [1151, 1150, 1150, 1151]
+        );
+    }
+
+    /// Under a crop smaller than the size the tensor is cut to the crop and
+    /// the reference counts by it; the count went by the size (984 for the
+    /// 70x100 image under each of these crops). A crop the config names with
+    /// the center crop off is not applied, and the count stays by the size.
+    #[test]
+    fn the_anyres_count_follows_a_crop_smaller_than_the_size_as_the_reference() {
+        assert_eq!(
+            token_counts(&anyres_with_crop(224, 224)),
+            [464, 1530, 2020, 942]
+        );
+        // 336 high and 224 wide, then 224 high and 336 wide.
+        assert_eq!(
+            token_counts(&anyres_with_crop(336, 224)),
+            [792, 1658, 2148, 1070]
+        );
+        assert_eq!(
+            token_counts(&anyres_with_crop(224, 336)),
+            [592, 1658, 2148, 1070]
+        );
+
+        let mut config = crop_config(224, 224);
+        config.do_center_crop = Some(false);
+        let processor = LlavaNextProcessor::new().with_preprocessor_config(&config);
+        assert_eq!(token_counts(&processor), [984, 1850, 2340, 1262]);
+    }
+
     /// A solid image goes through no resize and no crop, so every element is
     /// the table's entry for its byte: the reference's
     /// `(byte - mean * 255) / (std * 255)` in `f32`. The previous
@@ -1409,7 +1564,8 @@ mod tests {
 
     /// Two seeded images through the anyres pipeline (the base image plus the
     /// two crops of a 336x672 or 672x336 best fit, zero padding between)
-    /// against the reference processor's output on the same bytes.
+    /// against the reference processor's output on the same bytes, and a
+    /// third under a crop of height 336 and width 224.
     #[test]
     fn anyres_patches_match_the_reference_bit_for_bit() {
         let cases = [
@@ -1445,5 +1601,98 @@ mod tests {
             assert_eq!(result.encoder_input.shape(), &[1, 3, 3, 336, 336]);
             assert_pinned(&result.encoder_input.write_as(EncoderDtype::Float32), case);
         }
+
+        // The same pipeline under a crop that is not square: the cut stays a
+        // square of the crop height and every sample is center-cropped to
+        // the crop. No earlier code is pinned here: both columns of a
+        // witness hold the reference's value. The last two witnesses lie in
+        // the image of one cut sample each, not in its padding.
+        let narrow = Pinned {
+            width: 70,
+            height: 100,
+            seed: 31,
+            digest: "74409fd7d651d3fa92e934aea2555e6b7450880157db3013701913880b34c2c4",
+            witnesses: &[
+                (0, -0.9309554, -0.9309554),
+                (1, -1.2667192, -1.2667192),
+                (351_208, 0.5891146, 0.5891146),
+                (677_182, 0.7096704, 0.7096704),
+            ],
+        };
+        let mut config = reference_config();
+        config.crop_size = Some(
+            [("height".to_string(), 336), ("width".to_string(), 224)]
+                .into_iter()
+                .collect(),
+        );
+        let processor = LlavaNextProcessor::new().with_preprocessor_config(&config);
+        let image = lcg_rgb_image(narrow.width, narrow.height, narrow.seed);
+        let result = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[1, 3, 3, 336, 224]);
+        assert_pinned(
+            &result.encoder_input.write_as(EncoderDtype::Float32),
+            &narrow,
+        );
+    }
+
+    /// A crop wider than a sample: the reference's default backend fills
+    /// every sample to the crop with zeros before it rescales and
+    /// normalizes, the lower half of an odd gap before the sample (56
+    /// columns before it, 57 behind). Four elements are held to the
+    /// reference's values by themselves: the first two lie in the fill, the
+    /// last two in the image of one cut sample each.
+    #[test]
+    fn a_crop_wider_than_a_sample_is_filled_as_the_reference() {
+        let filled = Pinned {
+            width: 70,
+            height: 100,
+            seed: 31,
+            digest: "04aa1320be4f31082ac6692517ce19a9faf418d231c01049f810d8df87c7659a",
+            witnesses: &[],
+        };
+        let processor = anyres_with_crop(336, 449);
+        let image = lcg_rgb_image(filled.width, filled.height, filled.seed);
+        let result = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[1, 3, 3, 336, 449]);
+        let bytes = result.encoder_input.write_as(EncoderDtype::Float32);
+        for (index, reference) in [
+            (0, -1.7922626_f32),
+            (648_804, -1.752097),
+            (703_895, 0.5891146),
+            (1_357_469, 0.7096704),
+        ] {
+            let value = f32_at(&bytes, index);
+            assert!(
+                value.to_bits() == reference.to_bits(),
+                "element {index}: {value} (the reference {reference})"
+            );
+        }
+        assert_pinned(&bytes, &filled);
+    }
+
+    /// The center crop of the reference's default backend alone on a 3 x 2
+    /// image of the bytes 1 to 18: one call cuts the longer side and fills
+    /// the shorter one, and the lower half of an odd gap lies before the
+    /// image in the height as in the width. Both results are the reference's
+    /// bytes.
+    #[test]
+    fn a_sample_is_cut_on_one_side_and_filled_on_the_other_as_the_reference() {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_raw(3, 2, (1..=18).collect()).unwrap());
+
+        // 1 wide, 5 high: the middle column, one zero row before it and two behind.
+        let tall = crop_or_fill(Cow::Borrowed(&image), 1, 5);
+        assert_eq!(tall.dimensions(), (1, 5));
+        assert_eq!(
+            tall.to_rgb8().into_raw(),
+            [0, 0, 0, 4, 5, 6, 13, 14, 15, 0, 0, 0, 0, 0, 0]
+        );
+
+        // 6 wide, 1 high: the first row, one zero column before it and two behind.
+        let wide = crop_or_fill(Cow::Borrowed(&image), 6, 1);
+        assert_eq!(wide.dimensions(), (6, 1));
+        assert_eq!(
+            wide.to_rgb8().into_raw(),
+            [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0]
+        );
     }
 }
