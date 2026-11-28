@@ -37,7 +37,7 @@ use crate::{
     policies::{power_of_two::PowerOfTwoMetric, random::Random},
     service::{
         controller::{
-            election::ElectionObservation,
+            election::{ElectionObservation, Leadership, LeasePlace},
             frame_loads::{self, FrameLoads},
             frame_request::FrameRequest,
             gateways::{
@@ -45,6 +45,7 @@ use crate::{
                 Gateways, Vetoed,
             },
             lifecycle,
+            replication::journaled_at,
             standby::{self, Lag},
             watch_workers::Feed,
             wire::{self, Checked},
@@ -337,7 +338,9 @@ fn bed(
     (deciders, depth): (usize, usize),
     steps: impl IntoIterator<Item = Step>,
 ) -> Bed {
-    let store = Arc::new(MemoryStore::new().with_decision_slots(deciders));
+    // The bed's store journals to a log of its own, as a replica's does:
+    // the reader of who leads stands over that log.
+    let (store, feed) = journaled_at(&LeasePlace::Process, 0, deciders);
     let objects = holder(&store);
     let (workers, _sides) = fleet(&store, &objects);
     if let Some(spec) = spec {
@@ -371,8 +374,13 @@ fn bed(
         store: Arc::clone(&store),
         objects,
         loads: published,
-        fence: elector.fence(),
-        standing: stood,
+        lead: Leadership::new(
+            "controller-0".to_owned(),
+            "10.0.0.7:30100".to_owned(),
+            &elector,
+            stood,
+            Arc::clone(&feed.log),
+        ),
         clock,
         counts: Arc::default(),
     };
