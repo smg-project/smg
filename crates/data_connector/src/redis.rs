@@ -473,6 +473,15 @@ impl RedisConversationItemStorage {
     }
 }
 
+/// How many ids a read of a conversation's index asks: the caller's count, and behind a
+/// cursor 32 more, for the cursor itself and the links that share its score. A sum past
+/// the largest signed value is asked as that value, which no index holds; added and cast
+/// unchecked it overflows or wraps.
+fn index_count(limit: usize, behind_cursor: bool) -> isize {
+    let slack = if behind_cursor { 32 } else { 0 };
+    isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
+}
+
 /// The sorted-set score of a conversation link: `added_at` in milliseconds, with the
 /// microseconds as the fraction. Links a microsecond apart keep their order (on whole
 /// milliseconds they tied, and Redis orders a tie by the member, the random item id); a
@@ -674,11 +683,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
             }
         }
 
-        let fetch_limit = if cursor_score.is_some() {
-            (params.limit + 32) as isize
-        } else {
-            params.limit as isize
-        };
+        let fetch_limit = index_count(params.limit, cursor_score.is_some());
 
         let item_ids: Vec<String> = match params.order {
             SortOrder::Asc => conn

@@ -140,3 +140,26 @@ fn the_retention_in_seconds_is_the_configured_days() {
     assert_eq!(store(Some(2)).retention_seconds(), Some(172_800));
     assert_eq!(store(None).retention_seconds(), None);
 }
+
+#[test]
+fn a_read_of_the_index_asks_no_count_it_cannot_hold() {
+    let largest = isize::MAX.unsigned_abs();
+    for (limit, behind_cursor, asked) in [
+        (0, false, 0),
+        (100, false, 100),
+        (100, true, 132),
+        (largest, false, isize::MAX),
+        (largest - 32, true, isize::MAX),
+        (largest - 31, true, isize::MAX),
+        (largest + 1, false, isize::MAX),
+        (usize::MAX - 31, true, isize::MAX),
+        (usize::MAX, true, isize::MAX),
+        (usize::MAX, false, isize::MAX),
+    ] {
+        assert_eq!(
+            index_count(limit, behind_cursor),
+            asked,
+            "limit {limit}, behind a cursor: {behind_cursor}"
+        );
+    }
+}
