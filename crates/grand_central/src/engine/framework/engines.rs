@@ -12,8 +12,8 @@
 //! [`Picker::unit`]: super::Picker::unit
 
 use super::{
-    combine, keep_folded, places, run_single, score_survivors, trace_ordered, Buffers, Engine,
-    Profile, Set, DRAW_BOUND,
+    keep_folded, places, run_single, score_survivors, trace_ordered, Buffers, Engine, Profile, Set,
+    DRAW_BOUND,
 };
 use crate::{
     engine::{
@@ -270,11 +270,10 @@ fn by_engines(
         Some(((a_engine, a), (b_engine, b))) => {
             buf.kept.clear();
             buf.kept.extend([a, b]);
-            let (kept, scores) = (&buf.kept, &mut buf.scores);
-            let band = combine(profile, &after, candidates, kept, scores, &mut buf.stage);
+            let band = buf.combine(profile, &after, candidates);
             let mut two = Targets::new();
             let picker = &profile.picker;
-            picker.order_drawn(&after, candidates, kept, scores, band, &mut two);
+            picker.order_drawn(&after, candidates, &buf.kept, buf.scores(), band, &mut two);
             match two.first() {
                 Some(better) if better.position == b => (b_engine, Some(b), Some(a)),
                 Some(_) => (a_engine, Some(a), Some(b)),
@@ -291,8 +290,8 @@ fn by_engines(
     if buf.kept.is_empty() {
         return Err(false);
     }
-    let (kept, scores) = (&buf.kept, &mut buf.scores);
-    let band = combine(profile, &after, candidates, kept, scores, &mut buf.stage);
+    let band = buf.combine(profile, &after, candidates);
+    let kept = &buf.kept;
     // The slots the answer carries, and no more: the taken engine's least
     // row, and its next where no other engine's row was drawn. The trace
     // names the taken engine's rows as they are handed out; the other
@@ -300,7 +299,7 @@ fn by_engines(
     let other = other.and_then(|row| candidates.get(row as usize));
     let mut best = [0; ENGINE_TARGETS];
     let slots = ENGINE_TARGETS - usize::from(other.is_some());
-    let filled = draw_best(ties, scores, band, &mut best[..slots]);
+    let filled = draw_best(ties, buf.scores(), band, &mut best[..slots]);
     let best = &best[..filled];
     let mut targets = Targets::new();
     for &at in best {
@@ -311,7 +310,7 @@ fn by_engines(
     }
     let handed = best
         .iter()
-        .map(|&at| (candidates[kept[at] as usize].id, scores[at]));
+        .map(|&at| (candidates[kept[at] as usize].id, buf.scores()[at]));
     let trace = trace_ordered(index, facts, pool, handed);
     Ok(Decision::Pick(Pick {
         targets,

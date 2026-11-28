@@ -1366,10 +1366,7 @@ impl SessionsFound {
 /// The buffers of one profile run: the survivors, the combined scores of the
 /// set the picker compares, one scorer's stage and the survivors a soft
 /// filter restores when it would leave nothing. A decision by rank lends
-/// two of them more ([`combine_ranked`]): the stage's buffer holds the sums
-/// of the rows in front behind a stage's scores of them, and the soft
-/// filter's backup holds their list, which keeps its length from one
-/// decision to the next. A pair decision keeps the
+/// two of them more ([`Buffers::combine_ranked`]). A pair decision keeps the
 /// prefill's apart from the decode side's, so the prefill's survivors stay
 /// for the next prefill target.
 #[derive(Debug, Default)]
@@ -1460,6 +1457,13 @@ impl Buffers {
         }
     }
 
+    /// The scores as the last scoring left them, a score a row in the
+    /// order of the rows it scored.
+    #[inline(always)]
+    fn scores(&self) -> &[f32] {
+        &self.scores
+    }
+
     /// Takes the word of whether nobody reads the best rows of a trace
     /// made with these buffers, as the scratch states it
     /// ([`Scratch::unread`]). [`Buffers::traced`] reads it.
@@ -1467,6 +1471,146 @@ impl Buffers {
     #[inline(always)]
     fn set_unread(&mut self, unread: bool) {
         self.unread = unread;
+    }
+
+    /// The combined scores of the rows kept, a pass's survivors or the rows
+    /// a draw kept: a score a row in their order ([`combine`], lent the
+    /// scores and the stage's buffer). The profile's tie band comes back.
+    #[inline(always)]
+    fn combine(
+        &mut self,
+        profile: &Profile,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+    ) -> TieBand {
+        combine(
+            profile,
+            facts,
+            candidates,
+            &self.kept,
+            &mut self.scores,
+            &mut self.stage,
+        )
+    }
+
+    /// [`Self::combine`] over the leading `compared` survivors alone: the
+    /// set the profile's picker compares, which is every survivor unless
+    /// the picker narrowed them ([`Picker::narrow`]). The scores are that
+    /// set's, and a survivor behind it has none. Its caller bounds
+    /// `compared` by the survivors' count.
+    #[inline(always)]
+    fn combine_compared(
+        &mut self,
+        profile: &Profile,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        compared: usize,
+    ) -> TieBand {
+        combine(
+            profile,
+            facts,
+            candidates,
+            &self.kept[..compared],
+            &mut self.scores,
+            &mut self.stage,
+        )
+    }
+
+    /// [`Self::combine`] over the rows a turn drew ([`Engine::pool_turn`]):
+    /// they stand in the soft filter's backup, and the survivors stay as
+    /// the pass left them. The scores are the drawn rows', a score a row.
+    #[inline(always)]
+    fn combine_drawn(
+        &mut self,
+        profile: &Profile,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+    ) -> TieBand {
+        combine(
+            profile,
+            facts,
+            candidates,
+            &self.before_soft,
+            &mut self.scores,
+            &mut self.stage,
+        )
+    }
+
+    /// The scores of the leading `compared` survivors where the profile's
+    /// leading stages are ranks ([`combine_ranked`], which says what each
+    /// row's score holds); its caller bounds `compared` by the survivors'
+    /// count. It returns what that returns: the tie band, and how many
+    /// rows stand in front. [`Self::front`] hands those rows out with
+    /// their sums. A decision by rank lends two of the buffers more: the
+    /// soft filter's backup holds the list of the rows in front, which
+    /// this scoring grows and never clears, and the stage's buffer holds
+    /// their sums behind a stage's scores of them while they are asked.
+    #[inline(always)]
+    fn combine_ranked(
+        &mut self,
+        profile: &Profile,
+        order: Order,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        compared: usize,
+    ) -> (TieBand, usize) {
+        combine_ranked(
+            profile,
+            order,
+            facts,
+            candidates,
+            &self.kept[..compared],
+            &mut self.scores,
+            &mut self.stage,
+            &mut self.before_soft,
+        )
+    }
+
+    /// The `few` rows a decision by rank left in front, and their sums in
+    /// the same order: what the picker compares where rows stand in front
+    /// ([`Self::combine_ranked`], which says how many). The list in the
+    /// soft filter's backup names the rows, then each one's place among the
+    /// rows compared. The sums are read from the scores at those places
+    /// into the stage's buffer.
+    #[inline(always)]
+    fn front(&mut self, few: usize) -> (&[u32], &[f32]) {
+        let (asked, places) = self.before_soft.split_at(few);
+        self.stage.clear();
+        self.stage
+            .extend(places.iter().take(few).map(|&at| self.scores[at as usize]));
+        (asked, &self.stage)
+    }
+
+    /// A score of zero for every row kept: the scores of a pick under no
+    /// scorer, and the ground one scorer writes over ([`Self::score_by`]).
+    #[inline(always)]
+    fn score_alike(&mut self) {
+        self.scores.clear();
+        self.scores.resize(self.kept.len(), 0.0);
+    }
+
+    /// A score for every row kept, sized and not cleared: each stands as an
+    /// earlier scoring left it, or at zero where the list grew. For a
+    /// scorer that writes every score it is handed ([`Self::score_by`]), so
+    /// that no decision reads a score as this left it.
+    #[inline(always)]
+    fn size_scores(&mut self) {
+        self.scores.resize(self.kept.len(), 0.0);
+    }
+
+    /// One scorer's scores of the rows kept, written over the scores as
+    /// they stand; the scorer's tie band comes back. Its caller sized the
+    /// scores to those rows first: by [`Self::score_alike`], or by
+    /// [`Self::size_scores`] where the scorer writes every score it is
+    /// handed.
+    #[inline(always)]
+    fn score_by<S: Scorer + ?Sized>(
+        &mut self,
+        scorer: &S,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+    ) -> TieBand {
+        scorer.score(facts, candidates, &self.kept, &mut self.scores)
     }
 
     /// Room in every buffer for the whole pass over a pool of `rows`. A
@@ -1619,8 +1763,10 @@ impl ClassBits {
 /// profile's tie band comes back. A profile's one stage, where its share
 /// is the whole sum, writes into `scores` itself, and its values and band
 /// are brought to the sum's own terms where they stand. Inlined into its
-/// two callers, as it was into its one before a draw's rows were scored
-/// too.
+/// callers: three operations of the buffers, which lend it their lists
+/// ([`Buffers::combine`], [`Buffers::combine_compared`] and
+/// [`Buffers::combine_drawn`]) and are inlined into the functions that
+/// call them, and the cases that hand it lists of their own.
 #[inline(always)]
 fn combine(
     profile: &Profile,
@@ -1684,8 +1830,8 @@ fn combine(
 /// survivors it passed over follow as alternates while targets are left.
 /// Alternates follow a pick and never stand in for one: a picker that pushes
 /// no target has declined, and no survivor it passed over is appended. On
-/// return the compared set leads `buf.kept` and `buf.scores` holds its
-/// scores.
+/// return the compared set leads `buf.kept` and the buffers hold its scores
+/// ([`Buffers::scores`]).
 fn score_and_pick(
     profile: &Profile,
     facts: &RequestFacts<'_>,
@@ -1724,16 +1870,9 @@ fn score_and(
     let narrowed = profile.picker.narrow(facts, candidates, &mut buf.kept);
     let compared = narrowed.compared.min(buf.kept.len());
     let alternates = narrowed.alternates.min(buf.kept.len() - compared);
-    let band = combine(
-        profile,
-        facts,
-        candidates,
-        &buf.kept[..compared],
-        &mut buf.scores,
-        &mut buf.stage,
-    );
+    let band = buf.combine_compared(profile, facts, candidates, compared);
     let before = targets.len();
-    pick(&buf.kept[..compared], &buf.scores, band, targets);
+    pick(&buf.kept[..compared], buf.scores(), band, targets);
     if targets.len() == before {
         return;
     }
@@ -2119,16 +2258,7 @@ fn run_ranked(
     let narrowed = profile.picker.narrow(facts, candidates, &mut buf.kept);
     let compared = narrowed.compared.min(buf.kept.len());
     let alternates = narrowed.alternates.min(buf.kept.len() - compared);
-    let (band, few) = combine_ranked(
-        profile,
-        order,
-        facts,
-        candidates,
-        &buf.kept[..compared],
-        &mut buf.scores,
-        &mut buf.stage,
-        &mut buf.before_soft,
-    );
+    let (band, few) = buf.combine_ranked(profile, order, facts, candidates, compared);
 
     let mut targets = Targets::new();
     if few == 0 {
@@ -2136,20 +2266,17 @@ fn run_ranked(
             facts,
             candidates,
             &buf.kept[..compared],
-            &buf.scores,
+            buf.scores(),
             band,
             &mut targets,
         );
     } else {
         // The rows in front fill the targets: the picker compares them
         // alone, by the sums every stage gave them.
-        let (asked, places) = buf.before_soft.split_at(few);
-        buf.stage.clear();
-        buf.stage
-            .extend(places.iter().take(few).map(|&at| buf.scores[at as usize]));
+        let (asked, sums) = buf.front(few);
         profile
             .picker
-            .pick(facts, candidates, asked, &buf.stage, band, &mut targets);
+            .pick(facts, candidates, asked, sums, band, &mut targets);
     }
     let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
     if targets.is_empty() {
@@ -2668,14 +2795,7 @@ fn score_survivors(
     } else if !profile.scorers.is_empty() {
         // A kept decode spares the picker's turn alone: the scorers read
         // the survivors as ahead of a pick, and the trace holds their scores.
-        combine(
-            profile,
-            facts,
-            candidates,
-            &buf.kept,
-            &mut buf.scores,
-            &mut buf.stage,
-        );
+        buf.combine(profile, facts, candidates);
     }
     // The trace counts every survivor of the filters; its top rows are of
     // the compared set, which leads the survivors and alone holds scores.
@@ -2888,8 +3008,7 @@ fn keep_first(
     for &row in from.iter().chain(before).take(MAX_TARGETS) {
         targets.push(target_of(&candidates[row as usize]));
     }
-    buf.scores.clear();
-    buf.scores.resize(buf.kept.len(), 0.0);
+    buf.score_alike();
     true
 }
 
@@ -3111,17 +3230,10 @@ fn order_joined(
         }),
         ..*after
     };
-    let band = combine(
-        profile,
-        &joined,
-        candidates,
-        &buf.kept,
-        &mut buf.scores,
-        &mut buf.stage,
-    );
+    let band = buf.combine(profile, &joined, candidates);
     profile
         .picker
-        .order_drawn(&joined, candidates, &buf.kept, &buf.scores, band, out);
+        .order_drawn(&joined, candidates, &buf.kept, buf.scores(), band, out);
 }
 
 /// A single-plan decision by a picker that draws first
@@ -3230,19 +3342,12 @@ fn run_drawn(
                 );
             }
             _ => {
-                let band = combine(
-                    profile,
-                    after,
-                    candidates,
-                    &buf.kept,
-                    &mut buf.scores,
-                    &mut buf.stage,
-                );
+                let band = buf.combine(profile, after, candidates);
                 profile.picker.order_drawn(
                     after,
                     candidates,
                     &buf.kept,
-                    &buf.scores,
+                    buf.scores(),
                     band,
                     &mut targets,
                 );
@@ -3565,17 +3670,15 @@ fn run_drawn_written(
                 order_joined(profile, after, named, rows, &mut keep, buf, &mut targets);
             }
             _ => {
-                let band = combine(
-                    profile,
+                let band = buf.combine(profile, after, rows);
+                profile.picker.order_drawn(
                     after,
                     rows,
                     &buf.kept,
-                    &mut buf.scores,
-                    &mut buf.stage,
+                    buf.scores(),
+                    band,
+                    &mut targets,
                 );
-                profile
-                    .picker
-                    .order_drawn(after, rows, &buf.kept, &buf.scores, band, &mut targets);
             }
         }
         if !targets.is_empty() {
@@ -3679,18 +3782,11 @@ fn run_side_drawn_written(
     if !drew || refused {
         return None;
     }
-    let band = combine(
-        profile,
-        facts,
-        rows,
-        &buf.kept,
-        &mut buf.scores,
-        &mut buf.stage,
-    );
+    let band = buf.combine(profile, facts, rows);
     let mut targets = Targets::new();
     profile
         .picker
-        .order_drawn(facts, rows, &buf.kept, &buf.scores, band, &mut targets);
+        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, &mut targets);
     if targets.is_empty() {
         return None;
     }
@@ -8165,8 +8261,6 @@ impl Engine {
         let (profile, tests) = (&self.profiles[at], self.row_tests[at]);
         let Buffers {
             kept,
-            scores,
-            stage,
             before_soft: drawn,
             ..
         } = buf;
@@ -8205,8 +8299,15 @@ impl Engine {
             return None;
         }
         let mut targets = Targets::new();
-        let band = combine(profile, facts, candidates, drawn, scores, stage);
-        picker.order_drawn(facts, candidates, drawn, scores, band, &mut targets);
+        let band = buf.combine_drawn(profile, facts, candidates);
+        picker.order_drawn(
+            facts,
+            candidates,
+            &buf.before_soft,
+            buf.scores(),
+            band,
+            &mut targets,
+        );
         if targets.is_empty() {
             return None;
         }
@@ -8264,34 +8365,32 @@ impl Engine {
                 profile.picker.as_ref()
             }
             Assignment::Random => {
-                buf.scores.clear();
-                buf.scores.resize(buf.kept.len(), 0.0);
+                buf.score_alike();
                 let picker: &dyn Picker = &self.assignment.random;
                 picker.pick(
                     facts,
                     candidates,
                     &buf.kept,
-                    &buf.scores,
+                    buf.scores(),
                     TieBand::NORMALIZED,
                     &mut targets,
                 );
                 picker
             }
             Assignment::MinLoad | Assignment::MinGroup => {
-                buf.scores.clear();
-                buf.scores.resize(buf.kept.len(), 0.0);
+                buf.score_alike();
                 let scorer: &dyn Scorer = if assignment == Assignment::MinLoad {
                     &self.assignment.least_requests
                 } else {
                     &self.assignment.fewest_sessions
                 };
-                let band = scorer.score(facts, candidates, &buf.kept, &mut buf.scores);
+                let band = buf.score_by(scorer, facts, candidates);
                 let picker: &dyn Picker = &self.assignment.best;
                 picker.pick(
                     facts,
                     candidates,
                     &buf.kept,
-                    &buf.scores,
+                    buf.scores(),
                     band,
                     &mut targets,
                 );
