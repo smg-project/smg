@@ -260,6 +260,10 @@ pub struct WorkerRuntime {
     /// blocks the index held for the worker then (see [`Self::warmup_growth`]).
     warmup_base_admitted_ms: AtomicU64,
     warmup_base_blocks: AtomicUsize,
+    /// Whether the warm-up slice ever read the index holding a block for the
+    /// worker: until then the worker awaits its first cache (see
+    /// [`Self::awaits_first_cache`]). A new admission keeps it.
+    warmup_held: AtomicBool,
     /// Clock before which this thin worker, with requests in flight, takes
     /// no further diverted hit.
     divert_until_ms: AtomicU64,
@@ -744,6 +748,7 @@ impl WorkerRuntime {
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
             warmup_base_admitted_ms: AtomicU64::new(u64::MAX),
             warmup_base_blocks: AtomicUsize::new(0),
+            warmup_held: AtomicBool::new(false),
             divert_until_ms: AtomicU64::new(0),
             busy_since_ms: AtomicU64::new(0),
             tracked_in_flight: AtomicUsize::new(0),
@@ -759,6 +764,15 @@ impl WorkerRuntime {
 
     pub fn admitted_age(&self) -> Duration {
         Self::age_of(self.admitted_at_ms.load(Ordering::Relaxed))
+    }
+
+    /// Whether the worker still awaits its first cache: no read of
+    /// [`Self::warmup_growth`] has seen its index holding a block. While
+    /// such a worker holds nothing it is thin for the warm-up window of its
+    /// admission alone; a worker whose index was emptied underneath held a
+    /// cache once and stays thin until it regrows.
+    pub(crate) fn awaits_first_cache(&self) -> bool {
+        !self.warmup_held.load(Ordering::Relaxed)
     }
 
     pub fn divert_until_ms(&self) -> u64 {
@@ -778,7 +792,14 @@ impl WorkerRuntime {
     /// drops to zero when the index was cleared underneath (the count went
     /// down). Two racing callers may both take the same baseline; nothing
     /// worse.
+    ///
+    /// The first read that sees the index holding a block ends the wait for
+    /// the worker's first cache (`awaits_first_cache`) for good: an
+    /// index emptied underneath later does not start it again.
     pub fn warmup_growth(&self, indexed: usize) -> usize {
+        if indexed > 0 && !self.warmup_held.load(Ordering::Relaxed) {
+            self.warmup_held.store(true, Ordering::Relaxed);
+        }
         let admitted = self.admitted_at_ms.load(Ordering::Relaxed);
         if self.warmup_base_admitted_ms.load(Ordering::Relaxed) != admitted {
             self.warmup_base_admitted_ms
@@ -2239,5 +2260,24 @@ mod tests {
         runtime.note_admitted();
         assert_eq!(runtime.warmup_growth(900), 0);
         assert_eq!(runtime.warmup_growth(1300), 400);
+    }
+
+    #[test]
+    fn a_worker_awaits_its_first_cache_until_a_read_sees_a_block() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        assert!(runtime.awaits_first_cache());
+        // A read of none is no first cache.
+        assert_eq!(runtime.warmup_growth(0), 0);
+        assert!(runtime.awaits_first_cache());
+        // Read holding blocks the wait is over, and an index emptied
+        // underneath does not start it again.
+        assert_eq!(runtime.warmup_growth(500), 500);
+        assert!(!runtime.awaits_first_cache());
+        assert_eq!(runtime.warmup_growth(0), 0);
+        assert!(!runtime.awaits_first_cache());
+        // Nor does a new admission.
+        runtime.note_admitted();
+        assert_eq!(runtime.warmup_growth(0), 0);
+        assert!(!runtime.awaits_first_cache());
     }
 }

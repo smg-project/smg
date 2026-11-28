@@ -5,7 +5,11 @@
 //! ruling ([`WarmUpRule::list_warming_rows`]), so the two never differ
 //! where the host asks it. The in-process engine does not ask it for a
 //! single request while the model's index of cache events holds no block:
-//! it names no warming row there.
+//! it names no warming row there. Where it does ask, it rules one case the
+//! stage's column cannot say: a row that never held a block and holds
+//! nothing is thin for the window of its admission alone
+//! (`Worker::awaits_first_cache`), where the stage keeps it thin whatever
+//! its age.
 
 /// How a host reads the rows a ruling named ([`WarmUpRule::list_warming_rows`])
 /// at an instant of the ruling's clock.
@@ -112,6 +116,33 @@ impl WarmUpRule {
         scratch: &mut Vec<u32>,
         out: &mut Vec<(u32, u64)>,
     ) -> WarmUpState {
+        self.list_warming_rows_awaiting(sizes, growth, admitted, &[], now, scratch, out)
+    }
+
+    /// [`Self::list_warming_rows_grown`] for the engine's own table, which
+    /// also knows the rows that await their first cache: `awaiting` says of
+    /// each row whether no read of its index ever saw a block (a row beyond
+    /// the slice does not await). Such a row, while it holds nothing, is
+    /// thin for the window of its admission alone and its naming ends with
+    /// that window; every other thin row is named with no end. Where no row
+    /// awaits, this is the public ruling. One ruling ends: where the rows
+    /// are thin and each ends, a ruling made once the last of them ended
+    /// names the young rows this one left out for the thin, so the table
+    /// rules again at that instant.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the public ruling's inputs and the rows that await their first cache"
+    )]
+    pub(crate) fn list_warming_rows_awaiting(
+        &self,
+        sizes: &[u32],
+        growth: &[u32],
+        admitted: &[u64],
+        awaiting: &[bool],
+        now: u64,
+        scratch: &mut Vec<u32>,
+        out: &mut Vec<(u32, u64)>,
+    ) -> WarmUpState {
         out.clear();
         let young = |grown: u32, admitted: u64| self.is_young(now.saturating_sub(admitted), grown);
         let any_indexed = sizes.iter().any(|&size| size > 0);
@@ -130,11 +161,22 @@ impl WarmUpRule {
         } else {
             0
         };
+        let window = self.window_micros;
+        // A thin row is named with no end, but one that awaits its first
+        // cache and holds nothing until the window of its admission is over.
         out.extend(
             (0u32..)
                 .zip(sizes)
                 .filter(|&(_, &size)| self.is_thin(size, level))
-                .map(|(row, _)| (row, u64::MAX)),
+                .filter_map(|(row, &size)| {
+                    let at = row as usize;
+                    if size > 0 || !awaiting.get(at).is_some_and(|&awaits| awaits) {
+                        return Some((row, u64::MAX));
+                    }
+                    let admitted = *admitted.get(at)?;
+                    (now.saturating_sub(admitted) < window)
+                        .then(|| (row, admitted.saturating_add(window)))
+                }),
         );
         if !out.is_empty() {
             return WarmUpState {
@@ -142,7 +184,6 @@ impl WarmUpRule {
                 from: 0,
             };
         }
-        let window = self.window_micros;
         out.extend(
             (0u32..)
                 .zip(growth.iter().zip(admitted))

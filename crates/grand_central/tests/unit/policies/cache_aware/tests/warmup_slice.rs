@@ -455,3 +455,88 @@ fn a_host_that_names_warming_rows_enters_the_stages_own_ruling() {
     let narrow = narrow.warm_up_rule().expect("the stage rules who warms");
     assert_eq!(named_by(&narrow, &fleet, NOW).0, Vec::<u32>::new());
 }
+
+/// A row that never held a block and holds nothing is thin for the window
+/// of its admission alone, where the engine's table says which rows await
+/// their first cache: a fleet half warm where no worker joined names
+/// nobody, and a row admitted inside the window is named until the window
+/// is over. A row that held a block once (its index was emptied underneath)
+/// or holds one now is named with no end. The public ruling and the stage's
+/// own ruling of a column cannot say which rows await, and keep a row that
+/// holds nothing thin whatever its age.
+#[test]
+fn a_row_that_awaits_its_first_cache_is_thin_for_its_window_alone() {
+    const NOW: u64 = 600_000_000;
+    const WINDOW: u64 = 60_000_000;
+    let stage = warmup(0.25, 8);
+    let rule = stage.warm_up_rule().expect("the stage rules who warms");
+    // A row: its index size, how many seconds ago it was admitted, and
+    // whether it awaits its first cache.
+    let named = |fleet: &[(u32, u64, bool)]| {
+        let sizes: Vec<u32> = fleet.iter().map(|row| row.0).collect();
+        let admitted: Vec<u64> = fleet.iter().map(|row| NOW - row.1 * 1_000_000).collect();
+        let awaiting: Vec<bool> = fleet.iter().map(|row| row.2).collect();
+        let (mut scratch, mut rows) = (Vec::new(), Vec::new());
+        let warming = rule.list_warming_rows_awaiting(
+            &sizes,
+            &sizes,
+            &admitted,
+            &awaiting,
+            NOW,
+            &mut scratch,
+            &mut rows,
+        );
+        (rows, warming.thin)
+    };
+    let full = (40, 500, false);
+    // Half the fleet warm, nobody new, two rows that never held a block:
+    // nobody warms.
+    assert_eq!(
+        named(&[full, full, (0, 500, true), (0, 500, true)]),
+        (vec![], false)
+    );
+    // Admitted ten seconds ago, such a row is thin until its window is over;
+    // the old one beside it is not.
+    assert_eq!(
+        named(&[full, full, (0, 10, true), (0, 500, true)]),
+        (vec![(2, NOW - 10_000_000 + WINDOW)], true)
+    );
+    // A row that held a block once is thin with no end while it holds
+    // nothing, whatever its age; so is a row from its first block.
+    assert_eq!(
+        named(&[full, full, (0, 500, false), (0, 500, true)]),
+        (vec![(2, u64::MAX)], true)
+    );
+    assert_eq!(
+        named(&[full, full, (1, 500, true), (0, 500, true)]),
+        (vec![(2, u64::MAX)], true)
+    );
+    // The public ruling says of no row that it awaits, and the stage's own
+    // ruling of a column neither: there the rows that hold nothing stay thin
+    // whatever their age.
+    let half_warm = [(40u32, 500u64), (40, 500), (0, 500), (0, 500)];
+    let sizes: Vec<u32> = half_warm.iter().map(|row| row.0).collect();
+    let admitted: Vec<u64> = half_warm
+        .iter()
+        .map(|row| NOW - row.1 * 1_000_000)
+        .collect();
+    let (mut scratch, mut rows) = (Vec::new(), Vec::new());
+    let public = rule.list_warming_rows(&sizes, &admitted, NOW, &mut scratch, &mut rows);
+    assert_eq!(
+        (rows, public.thin),
+        (vec![(2, u64::MAX), (3, u64::MAX)], true)
+    );
+    let column: Vec<AffinityFacts> = half_warm
+        .iter()
+        .map(|&(size, age)| AffinityFacts {
+            admitted_age_ms: (age * 1_000) as u32,
+            indexed_growth: size,
+            indexed_blocks: size,
+            ..AffinityFacts::default()
+        })
+        .collect();
+    let warm = stage.ruled(&column).expect("a thin row is ruled");
+    let mut warming = stage.warming::<false>(warm, Feed::Column(&column));
+    let rows: Vec<u32> = (0..4).filter(|&row| warming(row)).collect();
+    assert_eq!((rows, warm.thin()), (vec![2, 3], true));
+}

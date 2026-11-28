@@ -555,9 +555,14 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// routable, until its index has gained `blocks` blocks since (a new worker's
 /// first cache), or, whatever its age, while its index is thin: holding less
 /// than `thin_ratio` of the fleet's level (the median over healthy workers) or
-/// nothing at all. A resync after a publisher restart, an `OUT_OF_RANGE` or
-/// `DATA_LOSS`, or an engine that came back empty leaves a worker whose every
-/// prompt has an overlap elsewhere, so no miss would ever reach it otherwise;
+/// nothing at all. A worker that holds nothing and never held a block (it
+/// awaits its first cache, `Worker::awaits_first_cache`) warms for `secs`
+/// alone, counted from when it became routable
+/// ([`Warmup::first_window_over`]): a settled fleet sends nothing to a worker
+/// only because it never held a cache. A resync after a publisher restart, an
+/// `OUT_OF_RANGE` or `DATA_LOSS`, or an engine that came back empty leaves a
+/// worker whose every prompt has an overlap elsewhere, so no miss would ever
+/// reach it otherwise;
 /// it stays warming until it crosses the ratio, however many blocks it regains
 /// on the way (the `blocks` cap bounds the age rule only: on the churn run a
 /// worker that regrew to 1,765 of a 32,767 level was dropped at the cap after
@@ -581,7 +586,9 @@ impl Warmup {
     /// fleet level of `fleet_level`, whose index has gained `growth` blocks
     /// since its admission (`None` when the index has never seen it; the
     /// baseline restarts when the count drops), is warming up: thin against
-    /// the fleet, or young and short of its first `blocks`.
+    /// the fleet, or young and short of its first `blocks`. A worker past
+    /// [`Self::first_window_over`] is not warming up whatever this answers:
+    /// its caller asks that too.
     pub fn applies(
         &self,
         age: Duration,
@@ -603,6 +610,24 @@ impl Warmup {
         self.thin_ratio > 0.0
             && fleet_level >= self.blocks
             && (indexed == 0 || (indexed as f64) < fleet_level as f64 * f64::from(self.thin_ratio))
+    }
+
+    /// Whether a worker that holds nothing is past the one window in which
+    /// holding nothing makes it warm: `awaits_first_cache` says no read of
+    /// its index ever saw a block (`Worker::awaits_first_cache`), `indexed`
+    /// is what the index holds for it now and `age` the time since its
+    /// admission. Past it the worker is neither warming up nor thin,
+    /// whatever [`Self::applies`] and [`Self::is_thin`] answer of an empty
+    /// index. A worker that held a block once (its index was emptied
+    /// underneath) or holds one now is never past it; under `secs == 0` a
+    /// worker that awaits its first cache and holds nothing always is.
+    pub fn first_window_over(
+        &self,
+        awaits_first_cache: bool,
+        indexed: usize,
+        age: Duration,
+    ) -> bool {
+        awaits_first_cache && indexed == 0 && age >= self.secs
     }
 
     /// Every how many misses one goes to a warming worker.
@@ -2503,6 +2528,27 @@ mod tests {
             !age_only.applies(old, Some(0), 0, 30_000),
             "thin_ratio 0 keeps the age rule alone"
         );
+    }
+
+    #[test]
+    fn a_worker_awaiting_its_first_cache_is_past_its_window_only_while_it_holds_nothing() {
+        let warmup = DEFAULT_WARMUP;
+        let (young, old) = (Duration::from_secs(10), Duration::from_secs(600));
+        // Never read holding a block, and holding nothing: its window alone.
+        assert!(!warmup.first_window_over(true, 0, young));
+        assert!(warmup.first_window_over(true, 0, old));
+        // From its first block, and once it held one, no window bounds it:
+        // an index emptied underneath is thin until it regrows.
+        assert!(!warmup.first_window_over(true, 1, old));
+        assert!(!warmup.first_window_over(false, 0, old));
+        assert!(warmup.applies(old, Some(0), 0, 30_000) && warmup.is_thin(0, 30_000));
+        // A window of none is over from the start.
+        let none = Warmup {
+            secs: Duration::ZERO,
+            ..warmup
+        };
+        assert!(none.first_window_over(true, 0, Duration::ZERO));
+        assert!(!none.first_window_over(false, 0, Duration::ZERO));
     }
 
     #[test]
