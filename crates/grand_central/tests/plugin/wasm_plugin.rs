@@ -151,15 +151,20 @@ fn loaded_by(mut load: impl FnMut() -> Result<Arc<Plugin>, LoadError>) -> Arc<Pl
     loop {
         let made = load();
         loads += 1;
-        let ended = matches!(
-            &made,
-            Err(LoadError::Trap { reason, .. }) if reason.ends_with("wasm trap: interrupt")
-        );
-        if !ended || loads == LOADS {
+        if !the_frame_ended_the_init(&made) || loads == LOADS {
             return made.expect("the guest loads");
         }
         made_again("a load", "the host ended its init at the frame's deadline");
     }
+}
+
+/// Whether a load or a warm-up returned the host's end of its `init` at the
+/// frame's deadline: the trap of an interrupted guest.
+fn the_frame_ended_the_init<T>(made: &Result<T, LoadError>) -> bool {
+    matches!(
+        made,
+        Err(LoadError::Trap { reason, .. }) if reason.ends_with("wasm trap: interrupt")
+    )
 }
 
 thread_local! {
@@ -178,11 +183,7 @@ fn warmed(plugin: &Plugin) {
     loop {
         let made = plugin.warm();
         warms += 1;
-        let ended = matches!(
-            &made,
-            Err(LoadError::Trap { reason, .. }) if reason.ends_with("wasm trap: interrupt")
-        );
-        if !ended || warms == LOADS {
+        if !the_frame_ended_the_init(&made) || warms == LOADS {
             return made.expect("it warms");
         }
         WARMED_AGAIN.set(WARMED_AGAIN.get() + 1);
@@ -626,6 +627,49 @@ fn held_counts_are_made_again(
         "a decision's thread was off the CPU a quarter of a burn, which moves a charge at the slow calibration",
     );
     true
+}
+
+/// Whether a try, or a pair of a search, in which a lazy `init` made no
+/// instance is made again. It counted fewer instances than instantiations
+/// begun (`paid`, `begun`). It took the init frame or more on the wall
+/// clock, the clock of an `init`'s bound: `took` is the time of the
+/// decision that made none, the shortest of them where a try has several,
+/// or the longest of the try's clocked decisions where the try does not
+/// tell them apart. And it is not the `last`. It says so in one line.
+///
+/// That is what an `init` the host ended at its frame's deadline leaves.
+/// The host says nothing of a lazy `init` it ends, so the counts and the
+/// clock are all there is: an `init` that failed another way and took as
+/// long reads the same, and the last try asserts.
+fn a_slow_try_an_instance_short_is_made_again(
+    case: &str,
+    (begun, paid): (u64, u64),
+    took: std::time::Duration,
+    last: bool,
+) -> bool {
+    if paid >= begun || took < INIT_FRAME || last {
+        return false;
+    }
+    made_again(
+        case,
+        &format!(
+            "instantiations begun {begun}, instances made {paid}, and {took:?} on the wall clock, the frame of an init or more"
+        ),
+    );
+    true
+}
+
+/// The calling thread's CPU time outside the kernel and inside it, by
+/// `/proc`, in the clock ticks it counts both in. `None` where the host does
+/// not say.
+fn thread_ticks_outside_and_inside_the_kernel() -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
+    // The words behind the thread's name, which can hold a space: the
+    // twelfth and the thirteenth of them are the two times.
+    let mut words = stat.rsplit(") ").next()?.split_whitespace().skip(11);
+    let outside = words.next()?.parse().ok()?;
+    let inside = words.next()?.parse().ok()?;
+    Some((outside, inside))
 }
 
 /// Makes a case its tries: `once` is one try, told its number, and says
