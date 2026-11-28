@@ -71,12 +71,6 @@ impl PrepareError {
     }
 }
 
-/// Tonic URIs use HTTP schemes; SMG registration uses a plain `grpc://` hint.
-pub(crate) fn worker_registration_url(url: &str) -> String {
-    url.strip_prefix("http://")
-        .map_or_else(|| url.to_owned(), |address| format!("grpc://{address}"))
-}
-
 /// Read capabilities obtained by the ordinary worker registration workflow.
 pub(crate) fn capability(worker: &dyn Worker) -> Option<proto::Capabilities> {
     serde_json::from_str(worker.metadata().spec.labels.get(CAPABILITY)?).ok()
@@ -195,6 +189,12 @@ pub(crate) fn prepare(ctx: &RequestContext) -> Result<Option<PreparedInput>, Pre
     }
     check_forwarded_references(&plan).map_err(PrepareError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PrepareError::MediaRefs)?;
+    // The prepared-input wire carries a reference's URL and detail alone:
+    // an item's per-item hints have no field there, so a hinted request is
+    // refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_item_hints) {
+        return Err(PrepareError::MediaRefs(MmRefsError::HintUnsupported));
+    }
     let mut total_bytes: usize = 0;
     for item in &refs.items {
         total_bytes = total_bytes.saturating_add(item.url.len());
@@ -632,6 +632,7 @@ mod tests {
                 items: vec![vllm::MediaRef {
                     modality: common::Modality::Image as i32,
                     url: "data:image/png;base64,AAAA".into(),
+                    ..Default::default()
                 }],
             },
             details: vec![None],

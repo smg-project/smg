@@ -298,7 +298,7 @@ experiments against it transfer to engines:
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
 | `--output-prefix-ids` | none | the token ids every output starts with, before the synthetic ids: a stream shaped for a gateway that parses the engine's tokens (a channel header, say); the canned gRPC and ZMQ workers and the realistic engine shape their output with it (the canned HTTP worker does not read it) |
-| `--loads-like` | mock | `vllm`: report only what the vLLM servicer reports (running, waiting, `token_usage`, maxima), so the gateway's expected-wait routes as it does on a vLLM fleet |
+| `--loads-like` | mock | kept for starts that name it: `mock` and `vllm` report the same figures, since the vLLM servicer fills every figure the simulator knows (the queued token-work, the used-token count, the generation throughput and the cache hit rate beside running, waiting, `token_usage` and the maxima) |
 | `--supports-vision` | unset | what the gRPC workers' model info says of vision input from their start: the `supports_vision` entry of the info the admin API patches (`/admin/info/{port}`), seeded; unset, an encode worker on the vLLM wire says `true` and every other worker `false` |
 | `--admin-port` | off | process-wide admin API (below) |
 | `--drain-timeout-secs` | 5 | on SIGTERM or SIGINT: stop accepting, let the requests in flight finish for this long, then exit 0 either way |
@@ -819,8 +819,9 @@ what the engine says; the file replays later with no engine behind it.
   answers `GetTokenizer` with the recorded chunks where the info file holds
   a fetch of its wire, unless it was started with a `--tokenizer` path
   other than the `--model` path: then, and with no fetch recorded, the call
-  is `unimplemented` as on any mock. Each fetch a replay answers holds a
-  copy of the recorded bundle until it is sent.
+  is `unimplemented` as on any mock. The fetches a replay answers share the
+  one copy of the recorded bundle it keeps; each holds one chunk beside it
+  at a time.
 - One recording of text requests serves all three wires: the fields the
   wires state differently for one client request are brought to one form
   before the fold (a temperature left unstated reads 1.0, a `top_k` that is

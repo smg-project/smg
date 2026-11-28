@@ -47,7 +47,7 @@ use crate::{
             },
             lifecycle,
             replication::journaled_at,
-            standby::{self, Lag},
+            standby::{self, Lag, LagWriter},
             watch_workers::Feed,
             wire::{self, Checked},
             worker_objects::WorkerObjects,
@@ -186,24 +186,33 @@ pub(crate) fn followed(
     (store, feed, objects, frame_loads::tests::silent())
 }
 
+/// The four of a run loop's side, as the service's shared state takes
+/// them.
+pub(crate) type RunSide = (
+    watch::Receiver<ElectionObservation>,
+    watch::Receiver<bool>,
+    watch::Receiver<Option<u64>>,
+    Arc<Lag>,
+);
+
 /// `standing` with the rest of a run loop's side where no serve runs,
 /// as the service's shared state takes the four: the listeners' close
 /// nobody says, the role's word nobody tells, and a lag under the bound
 /// of no load poll interval. The two words' senders stand to the
 /// process's end, so a stream over the state reads no word and no end
-/// of its telling.
-pub(crate) fn unserved(
-    standing: watch::Receiver<ElectionObservation>,
-) -> (
-    watch::Receiver<ElectionObservation>,
-    watch::Receiver<bool>,
-    watch::Receiver<Option<u64>>,
-    Arc<Lag>,
-) {
+/// of its telling. The lag's writer is dropped here: a case that writes
+/// the lag takes [`written`].
+pub(crate) fn unserved(standing: watch::Receiver<ElectionObservation>) -> RunSide {
+    written(standing).0
+}
+
+/// [`unserved`]'s four, and the one writer of their lag: for a case that
+/// writes the lag as a standby does, or builds a standby.
+pub(crate) fn written(standing: watch::Receiver<ElectionObservation>) -> (RunSide, LagWriter) {
     static UNTOLD: OnceLock<(watch::Sender<bool>, watch::Sender<Option<u64>>)> = OnceLock::new();
     let (stop, role) = UNTOLD.get_or_init(|| (watch::Sender::new(false), watch::Sender::new(None)));
-    let lag = Arc::new(Lag::new(standby::synced_within(Duration::ZERO)));
-    (standing, stop.subscribe(), role.subscribe(), lag)
+    let (writer, lag) = Lag::new(standby::synced_within(Duration::ZERO));
+    ((standing, stop.subscribe(), role.subscribe(), lag), writer)
 }
 
 /// A store, a candidate of its election and the deciders over both.

@@ -47,7 +47,7 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -56,8 +56,10 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use llm_tokenizer::traits::Tokenizer;
 use serde_json::{json, Value};
+use smg_grpc_client::common_proto::GetTokenizerChunk;
 
 use crate::config::{Config, SchedulerWire};
 
@@ -986,6 +988,59 @@ fn info_beside(path: &Path) -> Result<Option<InfoAnswers>, String> {
     Ok(Some(answers))
 }
 
+/// An info answer a recorder kept, as the store holds it.
+struct Info {
+    /// The bytes of the answer, which every reader shares ([`recorded_info`]).
+    bytes: Bytes,
+    /// Why the answer does not decode, where it is a tokenizer fetch that
+    /// does not ([`unread_fetch`]).
+    unread: Option<String>,
+}
+
+impl Info {
+    /// The answer `answer` of the call `call` as the store keeps it. A
+    /// tokenizer fetch is read here, once, so that no fetch of a replay reads
+    /// its chunks a second time to learn whether they decode.
+    fn kept(call: &str, answer: Vec<u8>) -> Self {
+        let unread = unread_fetch(call, &answer);
+        Self {
+            bytes: answer.into(),
+            unread,
+        }
+    }
+
+    /// The answer as a tokenizer fetch takes it ([`recorded_fetch`]): its
+    /// bytes, or the status of chunks that do not decode.
+    fn fetch(&self) -> Result<Bytes, tonic::Status> {
+        match &self.unread {
+            Some(why) => Err(tonic::Status::internal(why.clone())),
+            None => Ok(self.bytes.clone()),
+        }
+    }
+}
+
+/// Why the recorded answer of the call `call` does not decode, where it is a
+/// tokenizer fetch (the method `GetTokenizer` of its wire, as the recorder
+/// tells it) and does not: its chunks, each behind its length, are read into
+/// one chunk that nobody keeps. `None` for a fetch that decodes and for the
+/// answer of any other call, which its wire decodes as it answers.
+fn unread_fetch(call: &str, answer: &[u8]) -> Option<String> {
+    use prost::Message as _;
+
+    if call.rsplit('/').next() != Some("GetTokenizer") {
+        return None;
+    }
+    let mut chunk = GetTokenizerChunk::default();
+    let mut rest = answer;
+    while !rest.is_empty() {
+        chunk.clear();
+        if let Err(e) = chunk.merge_length_delimited(&mut rest) {
+            return Some(format!("the recorded tokenizer: {e}"));
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct Store {
     /// Answers by key, from `--script` lines and keyed enqueues, with how
@@ -1010,8 +1065,8 @@ struct Store {
     /// The script files loaded so far, each once, with their answer counts.
     loaded: HashMap<PathBuf, usize>,
     /// The info answers a recorder kept beside a record file, by the path of
-    /// their call: the bytes of the first answer of each ([`info_beside`]).
-    info: HashMap<String, Vec<u8>>,
+    /// their call: the first answer of each ([`info_beside`]).
+    info: HashMap<String, Info>,
     /// The workers that started in this process, by name: what the admin
     /// routes accept besides [`ALL`].
     workers: HashSet<String>,
@@ -1050,7 +1105,10 @@ impl Store {
         if answers.is_empty() || answers.iter().any(|(key, _)| names_an_ask(key)) {
             if let Some(info) = info_beside(path)? {
                 for (call, answer) in info {
-                    self.info.entry(call).or_insert(answer);
+                    if let Entry::Vacant(first) = self.info.entry(call) {
+                        let answer = Info::kept(first.key(), answer);
+                        first.insert(answer);
+                    }
                 }
                 // A file with no line beside that info file is a recording
                 // that holds nothing: every request misses it.
@@ -1309,14 +1367,27 @@ pub(crate) fn recorded() -> bool {
 /// path), where a record file with an info file beside it is loaded: a wire
 /// answers that call with them, so that a gateway reads of a replay what it
 /// read of the engine (the sampling defaults, the context length and the
-/// rest that shape the requests it sends on).
-pub(crate) fn recorded_info(call: &str) -> Option<Vec<u8>> {
+/// rest that shape the requests it sends on). The bytes are the ones the
+/// store keeps: a reader shares them and copies none.
+pub(crate) fn recorded_info(call: &str) -> Option<Bytes> {
     // Whatever the record file holds beside them: a session of info calls
     // alone leaves no recorded line.
     if !active() {
         return None;
     }
-    store().info.get(call).cloned()
+    store().info.get(call).map(|info| info.bytes.clone())
+}
+
+/// The tokenizer fetch a recorded engine answered the call `call` with, as
+/// [`recorded_info`] hands an answer: the bytes the store keeps of its chunks,
+/// each behind its length. Where they do not decode, the status that ends
+/// every fetch of them in their place: the store read them once, as the
+/// record was loaded, and a fetch decodes none to learn it.
+pub(crate) fn recorded_fetch(call: &str) -> Option<Result<Bytes, tonic::Status>> {
+    if !active() {
+        return None;
+    }
+    store().info.get(call).map(Info::fetch)
 }
 
 /// Why a request with `prompt_ids` that asks `ask` beyond them and found
@@ -2450,6 +2521,83 @@ mod tests {
     }
 
     #[test]
+    fn the_readers_of_an_info_answer_hold_the_bytes_the_store_keeps() {
+        // The store of the process, as a wire reads it, with an answer and a
+        // tokenizer fetch (one chunk of two bytes behind its length) under
+        // calls of this test alone.
+        let (answer, fetch) = ("/the.Readers/GetModelInfo", "/the.Readers/GetTokenizer");
+        {
+            let mut store = store();
+            store.activate();
+            for call in [answer, fetch] {
+                let kept = Info::kept(call, vec![0x04, 0x0a, 0x02, 0x61, 0x62]);
+                store.info.insert(call.to_string(), kept);
+            }
+        }
+        let read = || recorded_info(answer).expect("the answer is kept");
+        let (one, other) = (read(), read());
+        assert_eq!(one, other);
+        assert_eq!(
+            one.as_ptr(),
+            other.as_ptr(),
+            "each reader holds a copy of its own of the answer"
+        );
+        let read = || {
+            let chunks = recorded_fetch(fetch).expect("the fetch is kept");
+            chunks.expect("it decodes")
+        };
+        let (one, other) = (read(), read());
+        assert_eq!(one, other);
+        assert_eq!(
+            one.as_ptr(),
+            other.as_ptr(),
+            "each fetch holds a copy of its own of the chunks"
+        );
+    }
+
+    #[test]
+    fn a_tokenizer_fetch_that_does_not_decode_is_found_as_its_record_is_loaded() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let record = dir.path().join("record.jsonl");
+        std::fs::write(&record, "").expect("write");
+        // One whole chunk (two bytes of data behind its length), and the
+        // same before a second chunk whose length promises more than the
+        // record holds.
+        let (whole, cut) = ("040a026162", "040a026162100a");
+        let info = [
+            ("/a.Service/GetTokenizer", whole),
+            ("/b.Service/GetTokenizer", cut),
+            ("/b.Service/GetModelInfo", cut),
+        ]
+        .map(|(call, hex)| format!("{{\"path\": \"{call}\", \"answer_hex\": \"{hex}\"}}\n"))
+        .concat();
+        std::fs::write(dir.path().join("record.info.jsonl"), info).expect("write");
+        let mut store = Store::default();
+        // The record loads all the same: a start with it runs as before.
+        assert_eq!(store.load(&record).expect("loads"), 0);
+        let fetch = |call: &str| store.info.get(call).expect("the answer is kept").fetch();
+        assert_eq!(
+            fetch("/a.Service/GetTokenizer")
+                .expect("it decodes")
+                .as_ref(),
+            [0x04, 0x0a, 0x02, 0x61, 0x62]
+        );
+        // The fetch that does not decode ends as it did when every fetch
+        // read its chunks to learn it.
+        let status = fetch("/b.Service/GetTokenizer").expect_err("a record cut short");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(
+            status.message().starts_with("the recorded tokenizer: "),
+            "{}",
+            status.message()
+        );
+        // Under any other call the same bytes stand unread: its wire decodes
+        // an answer of its own as it answers.
+        let other = store.info.get("/b.Service/GetModelInfo");
+        assert_eq!(other.expect("the answer is kept").unread, None);
+    }
+
+    #[test]
     fn a_file_with_no_line_is_a_recording_beside_the_info_file_of_a_recorder() {
         let dir = tempfile::tempdir().expect("temp dir");
         // What a recorder leaves of a session with no call: both files, no
@@ -2516,8 +2664,11 @@ mod tests {
         assert_eq!(store.load(&path).expect("loads"), 5);
         assert!(store.recorded);
         assert_eq!(
-            store.info.get("/a.Service/GetModelInfo"),
-            Some(&vec![0x0a, 0x01, 0xff])
+            store
+                .info
+                .get("/a.Service/GetModelInfo")
+                .map(|info| &info.bytes),
+            Some(&Bytes::from_static(&[0x0a, 0x01, 0xff]))
         );
 
         let worker = "grpc:9000";

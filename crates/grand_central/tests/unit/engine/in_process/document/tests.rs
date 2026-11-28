@@ -23,6 +23,7 @@ use crate::{
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
+        explain::shadow::{ShadowCounts, Shadowed},
         framework::{EncodeItems, EncodePlaced, Issuing, Picker, Scorer, TieBand},
         in_process::{
             lists::PublishedList,
@@ -34,7 +35,6 @@ use crate::{
             InProcess, LendsLists, WorkerLists,
         },
         prompt_hashes::HashSeeds,
-        shadow::{ShadowCounts, Shadowed},
         view::{Candidate, RequestFacts, WorkerId},
     },
     policies::random::Random,

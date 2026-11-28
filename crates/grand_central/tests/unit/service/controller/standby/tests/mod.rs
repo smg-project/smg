@@ -13,7 +13,7 @@ use crate::{
     engine::view::{Role, WireModes, WorkerId},
     service::{
         controller::{
-            decision_slots::tests::{followed, frame_for, holder, lent_pick, preset, unserved},
+            decision_slots::tests::{followed, frame_for, holder, lent_pick, preset, written},
             election::LeasePlace,
             replication::{
                 journaled,
@@ -50,6 +50,15 @@ impl Lag {
     /// The bound [`Lag::synced`] reads under.
     pub(in crate::service::controller) fn within(&self) -> Duration {
         self.within
+    }
+}
+
+impl LagWriter {
+    /// The lag this writer writes. The cases of a standby read the count of
+    /// its asks and its turns through the standby's own writer, and their
+    /// set-up reads there the word its build said.
+    fn lag(&self) -> &Arc<Lag> {
+        &self.lag
     }
 }
 

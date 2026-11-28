@@ -1345,8 +1345,8 @@ pub fn usage() -> String {
                                 window group's stores name the window tail and a Mamba group's the
                                 state block at the prompt's replay boundary, as vLLM 0.31.0 retains
                                 them by default (one group on the SGLang wire)\n\
-       --loads-like <mock|vllm>  load report: everything the simulator knows, or only what the\n\
-                                vLLM servicer reports (running, waiting, token_usage, maxima)\n\
+       --loads-like <mock|vllm>  kept for starts that name it: both values report the same\n\
+                                figures (the vLLM servicer fills all the simulator knows)\n\
        --step-reports <bool>    the load record says the wire reports every scheduler step (as\n\
                                 vLLM's stats-only step batches do) instead of token batches only\n\
                                 (default false): decides which bound the gateway judges the\n\

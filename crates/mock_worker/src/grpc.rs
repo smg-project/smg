@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
@@ -795,23 +796,36 @@ pub(crate) type TokenizerStream =
 /// states that path in its model info, and the recorded bundle is the one
 /// of another path.
 fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
+    if own_tokenizer(cfg) {
+        return Ok(None);
+    }
+    // A record that does not decode ends the call here, before its first
+    // chunk: the store read the chunks once, as the record was loaded.
+    script::recorded_fetch(call)
+        .map(|fetch| fetch.map(tokenizer_chunks))
+        .transpose()
+}
+
+/// The chunks of a recorded tokenizer fetch, each decoded as the stream is
+/// polled for it, off the bytes the store shares: a fetch holds one chunk
+/// beside them and no copy of the bundle.
+fn tokenizer_chunks(mut recorded: impl Buf + Send + 'static) -> TokenizerStream {
     use prost::Message as _;
 
-    if !cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id {
-        return Ok(None);
-    }
-    let Some(recorded) = script::recorded_info(call) else {
-        return Ok(None);
-    };
-    let mut rest = recorded.as_slice();
-    let mut chunks = Vec::new();
-    while !rest.is_empty() {
-        let chunk = common::GetTokenizerChunk::decode_length_delimited(&mut rest)
-            .map_err(|e| Status::internal(format!("the recorded tokenizer: {e}")))?;
-        chunks.push(Ok(chunk));
-    }
-    let chunks: TokenizerStream = Box::pin(stream::iter(chunks));
-    Ok(Some(chunks))
+    let chunks = std::iter::from_fn(move || {
+        if !recorded.has_remaining() {
+            return None;
+        }
+        let chunk = common::GetTokenizerChunk::decode_length_delimited(&mut recorded)
+            .map_err(|e| Status::internal(format!("the recorded tokenizer: {e}")));
+        // The store read every chunk, so none fails here; were one to, its
+        // status ends the fetch.
+        if chunk.is_err() {
+            recorded.advance(recorded.remaining());
+        }
+        Some(chunk)
+    });
+    Box::pin(stream::iter(chunks))
 }
 
 /// The KV transport a disaggregated mock worker advertises on every wire (as
@@ -2174,19 +2188,14 @@ fn scripted_stream(
     }))
 }
 
-/// The load record the engine's `GetLoads` figures make, as reported for
-/// `loads_like` (the vLLM shape has no queued token-work).
-fn load_record(
-    snapshot: &engine::LoadSnapshot,
-    like: LoadsLike,
-    sample: u64,
-) -> common::EngineLoad {
+/// The load record the engine's `GetLoads` figures make: the queued
+/// token-work on every load shape, as each servicer's pushed record has it.
+fn load_record(snapshot: &engine::LoadSnapshot, sample: u64) -> common::EngineLoad {
     let unsigned = |value: i32| u32::try_from(value).unwrap_or(0);
     common::EngineLoad {
         running_requests: unsigned(snapshot.num_running_reqs),
         waiting_requests: unsigned(snapshot.num_waiting_reqs),
-        waiting_uncached_tokens: matches!(like, LoadsLike::Mock)
-            .then(|| unsigned(snapshot.num_waiting_uncached_tokens)),
+        waiting_uncached_tokens: Some(unsigned(snapshot.num_waiting_uncached_tokens)),
         token_usage: snapshot.token_usage,
         gen_throughput: snapshot.gen_throughput,
         prefill_throughput: snapshot.prefill_throughput,
@@ -2279,7 +2288,7 @@ impl RankLoadSource {
     /// answer does, and the rank's named values as its polled row does.
     fn record(&self, like: LoadsLike, step_reports: bool, sample: u64) -> common::EngineLoad {
         let snapshot = self.engine.load().as_reported_by(like);
-        let mut record = load_record(&snapshot, like, sample);
+        let mut record = load_record(&snapshot, sample);
         record.num_resident_tokens = snapshot
             .num_resident_tokens
             .filter(|_| self.counts_resident)
@@ -2654,6 +2663,85 @@ mod tests {
             .expect("watch item")
             .expect("a stream item")
             .status()
+    }
+
+    /// A recorded fetch that counts the bytes read off it.
+    struct Watched {
+        record: bytes::Bytes,
+        read: Arc<AtomicUsize>,
+    }
+
+    impl Buf for Watched {
+        fn remaining(&self) -> usize {
+            self.record.remaining()
+        }
+
+        fn chunk(&self) -> &[u8] {
+            self.record.chunk()
+        }
+
+        fn advance(&mut self, cnt: usize) {
+            self.read.fetch_add(cnt, Ordering::Relaxed);
+            self.record.advance(cnt);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_tokenizer_fetch_reads_one_chunk_of_its_record_a_poll() {
+        use prost::Message as _;
+
+        // Two chunks as a recorder keeps them, each behind its length, the
+        // fingerprint on the last; `ends` is where each ends in the record.
+        let chunks = [("the first chunk, ", ""), ("the last", "f00d")].map(|(data, sha256)| {
+            common::GetTokenizerChunk {
+                data: data.as_bytes().to_vec(),
+                sha256: sha256.to_string(),
+            }
+        });
+        let (mut record, mut ends) = (Vec::new(), Vec::new());
+        for chunk in &chunks {
+            chunk
+                .encode_length_delimited(&mut record)
+                .expect("a chunk behind its length");
+            ends.push(record.len());
+        }
+        let read = Arc::new(AtomicUsize::new(0));
+        let mut fetch = tokenizer_chunks(Watched {
+            record: record.into(),
+            read: Arc::clone(&read),
+        });
+        // The stream is made of a record nobody read: no chunk is decoded,
+        // and none of the record is copied, before the first poll.
+        assert_eq!(read.load(Ordering::Relaxed), 0);
+        for (chunk, end) in chunks.iter().zip(ends) {
+            let handed = fetch.next().await.expect("a chunk").expect("it decodes");
+            assert_eq!(&handed, chunk);
+            assert_eq!(read.load(Ordering::Relaxed), end, "one chunk a poll");
+        }
+        assert!(fetch.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_tokenizer_fetch_ends_at_a_chunk_that_does_not_decode() {
+        // One whole chunk (two bytes of data behind its length), then one
+        // whose length promises more than the record holds: what the store
+        // refuses as it loads a record, handed to the stream all the same.
+        let record: &[u8] = &[0x04, 0x0a, 0x02, 0x61, 0x62, 0x10, 0x0a];
+        let mut fetch = tokenizer_chunks(record);
+        let whole = fetch.next().await.expect("a chunk").expect("it decodes");
+        assert_eq!(whole.data, b"ab");
+        let status = fetch
+            .next()
+            .await
+            .expect("a status")
+            .expect_err("cut short");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(
+            status.message().starts_with("the recorded tokenizer: "),
+            "{}",
+            status.message()
+        );
+        assert!(fetch.next().await.is_none());
     }
 
     /// A watch has no end of its own, so the worker's stop ends it: the
@@ -3765,6 +3853,23 @@ mod tests {
             };
             let record = source.record(LoadsLike::Mock, false, 0);
             assert_eq!(record.num_resident_tokens, wanted);
+        }
+    }
+
+    /// A rank's pushed record carries the queued token-work on both load
+    /// shapes, as the vLLM servicer's record does: zero for an idle rank,
+    /// never unset.
+    #[tokio::test]
+    async fn a_load_record_carries_the_queued_token_work_on_both_shapes() {
+        let source = RankLoadSource {
+            engine: Engine::spawn(engine::EngineParams::default()),
+            prefill_pending: Arc::new(AtomicU64::new(0)),
+            counts_resident: false,
+            values: Vec::new(),
+        };
+        for like in [LoadsLike::Mock, LoadsLike::Vllm] {
+            let record = source.record(like, false, 0);
+            assert_eq!(record.waiting_uncached_tokens, Some(0), "{like:?}");
         }
     }
 

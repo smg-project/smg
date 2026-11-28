@@ -3335,18 +3335,20 @@ impl SchedulerState {
     }
 }
 
-/// Which backend's load report the transports imitate. The vLLM servicer
-/// fills only `num_running_reqs`, `num_waiting_reqs`, `token_usage` and the
-/// maxima; the gateway's expected-wait then uses its default throughput and
-/// `waiting_reqs × mean prefill` instead of the queued token-work and live
-/// throughput the mock knows. Matching that makes routing on the mock agree
-/// with routing on a vLLM fleet.
+/// The load shape a start names. It is kept so that a start that names one
+/// still runs: both values report the same figures. The vLLM servicer
+/// reports the engine's `num_running_reqs`, `num_waiting_reqs`,
+/// `token_usage`, used-token count and maxima and adds, from its own
+/// bookkeeping, the queued token-work, the generation throughput and the
+/// cache hit rate. Both shapes therefore report every figure the simulator
+/// knows, and the gateway's expected-wait reads the queued token-work and
+/// the live throughput on either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoadsLike {
     /// Everything the simulator knows (SGLang-style report).
     #[default]
     Mock,
-    /// Only what the vLLM servicer reports.
+    /// What the vLLM servicer reports: the same figures.
     Vllm,
 }
 
@@ -3363,17 +3365,11 @@ impl std::str::FromStr for LoadsLike {
 }
 
 impl LoadSnapshot {
-    /// The snapshot as a backend of kind `like` would report it.
+    /// The snapshot as a backend of kind `like` would report it: whole on
+    /// both shapes.
     pub(crate) fn as_reported_by(&self, like: LoadsLike) -> Self {
         match like {
-            LoadsLike::Mock => self.clone(),
-            LoadsLike::Vllm => Self {
-                num_waiting_uncached_tokens: 0,
-                num_used_tokens: 0,
-                gen_throughput: 0.0,
-                cache_hit_rate: 0.0,
-                ..self.clone()
-            },
+            LoadsLike::Mock | LoadsLike::Vllm => self.clone(),
         }
     }
 
@@ -5043,7 +5039,7 @@ mod tests {
     }
 
     #[test]
-    fn vllm_like_loads_drop_what_the_vllm_servicer_does_not_report() {
+    fn vllm_like_loads_report_what_the_vllm_servicer_reports() {
         let full = LoadSnapshot {
             num_running_reqs: 30,
             num_waiting_reqs: 2,
@@ -5070,10 +5066,10 @@ mod tests {
         assert_eq!(v.token_usage, 0.59);
         assert_eq!(
             (v.num_waiting_uncached_tokens, v.num_used_tokens),
-            (0, 0),
-            "no queued token-work or used-token count"
+            (20_000, 400_000),
+            "the queued token-work and the used-token count"
         );
-        assert_eq!((v.gen_throughput, v.cache_hit_rate), (0.0, 0.0));
+        assert_eq!((v.gen_throughput, v.cache_hit_rate), (3_000.0, 0.4));
         assert_eq!(
             v.prefill_throughput,
             Some(20_000.0),

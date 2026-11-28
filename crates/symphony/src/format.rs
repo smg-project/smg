@@ -381,6 +381,8 @@ pub struct Format {
     /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
+    /// The turn is a run of addressed messages ([`Format::addressed_messages`]).
+    addressed_messages: bool,
     /// Whether the thought's close ends every message of the conversation alike, so that a
     /// prompt's end says nothing of the thought.
     close_ends_every_message: bool,
@@ -496,6 +498,7 @@ impl Format {
             stop_tokens: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
+            addressed_messages: false,
             close_ends_every_message: false,
             marker_tokens: Vec::new(),
             layout: None,
@@ -667,6 +670,18 @@ impl Format {
     pub fn framing(mut self, state: &str) -> Self {
         let state = self.state_named(state);
         self.states[state].framing = true;
+        self
+    }
+
+    /// The turn is a run of addressed messages: the framing state it starts in is the text
+    /// between two messages, and every marker with a row into or out of that state that is not a
+    /// call's is the header or the end of a message, the thought's as much as the answer's
+    /// ([`Self::without_reasoning`] keeps that frame dropped). A table that starts in a framing
+    /// state for another reason (a response template whose every field has an open) does not say
+    /// it, and its thought keeps the tags the model wrote.
+    #[must_use]
+    pub(crate) fn addressed_messages(mut self) -> Self {
+        self.addressed_messages = true;
         self
     }
 
@@ -936,6 +951,16 @@ impl Format {
     /// answer (the response tags, the message close) frame the answer, not the thought, and stay
     /// dropped on every row they move: the think tags the model wrote stay and the answer comes
     /// back bare, and a thought that the response tag itself ends runs straight into the answer.
+    /// Where the table says its turn is a run of addressed messages
+    /// (`Self::addressed_messages`: Muse Spark's, which starts in the text between two
+    /// messages), every marker with a row into or out of that first state that is not a call's
+    /// is the frame of a message, the thought's as much as the answer's, and stays dropped: the
+    /// thought, an update and the answer come back as their bodies in the order the model wrote
+    /// them, and a plain answer comes back bare. A call's marker reads as a call, or stays shown
+    /// where [`Self::without_calls`] showed it: a call written with no tools declared comes back
+    /// behind those bodies as the invoke the model wrote. A table that starts in a framing state
+    /// without that word (one compiled from a response template whose every field has an open)
+    /// shows the tags of its thought as every other table does.
     /// A marker whose every row stays in a content state (Command's response tags) frames the
     /// answer inside that state and is not shown here: it stays dropped, or stays shown where
     /// [`Self::without_calls`] showed it (a call's marker on a row inside its own region). A
@@ -955,6 +980,8 @@ impl Format {
             .states
             .first()
             .is_some_and(|state| state.emits == Emits::Wrapper);
+        let framed =
+            self.addressed_messages && self.states.first().is_some_and(|state| state.framing);
         let answers: Vec<usize> = self
             .transitions
             .iter()
@@ -968,6 +995,7 @@ impl Format {
                 };
                 (wrapped
                     && ((row.from == 0 && answer(row.to)) || (row.to == 0 && answer(row.from))))
+                    || (framed && (row.from == 0 || row.to == 0))
                     || stays(row.on)
             })
             .map(|row| row.on)
@@ -2578,6 +2606,59 @@ mod tests {
         assert_eq!(reasoning, "");
         assert_eq!(calls, 1);
         assert_eq!(content, "check sourcesHere is the answer.");
+    }
+
+    #[test]
+    fn without_reasoning_drops_the_message_frame_of_addressed_messages() {
+        // Muse Spark's turn is a run of addressed messages and starts in the text between two of
+        // them, which the template drops: a header and a message end frame the thought, an
+        // update and the answer alike, with the calls read or, as a request that declares no
+        // tools asks, without them.
+        let format = crate::formats::muse_spark().without_reasoning();
+        let no_tools = crate::formats::muse_spark()
+            .without_calls()
+            .without_reasoning();
+        assert!(format.validate().is_ok() && no_tools.validate().is_ok());
+        let prompt = "<|start|>user<|message|>Hi<|eot|><|start|>assistant";
+        for (output, bare, read, written) in [
+            (" to=user<|message|>Checking.", "Checking.", 0, ""),
+            (
+                " to=self<|message|>Hm.<|eom|><|start|>assistant to=user<|message|>Checking.",
+                "Hm.Checking.",
+                0,
+                "",
+            ),
+            (
+                " to=commentary<|message|>One moment.<|eom|><|start|>assistant \
+                 to=user<|message|>Checking.<|eot|>",
+                "One moment.Checking.",
+                0,
+                "",
+            ),
+            (
+                " to=self<|message|>Hm.<|eom|><|start|>assistant to=search<|message|>\
+                 <atem:function_calls>\n<atem:invoke name=\"search\">\n\
+                 <atem:parameter name=\"q\">rust</atem:parameter>\n</atem:invoke>\n\
+                 </atem:function_calls><|eot|>",
+                "Hm.",
+                1,
+                "<atem:invoke name=\"search\">\n<atem:parameter name=\"q\">rust</atem:parameter>\n\
+                 </atem:invoke>",
+            ),
+        ] {
+            let (content, reasoning, calls) = said(&events(format.clone(), prompt, output));
+            assert_eq!(
+                (content.as_str(), reasoning.as_str(), calls),
+                (bare, "", read)
+            );
+            // With no tools declared a written call is no call: its invoke stays in the content
+            // as the model wrote it, behind the bodies.
+            let (content, reasoning, calls) = said(&events(no_tools.clone(), prompt, output));
+            assert_eq!(
+                (content, reasoning.as_str(), calls),
+                (format!("{bare}{written}"), "", 0)
+            );
+        }
     }
 
     #[test]

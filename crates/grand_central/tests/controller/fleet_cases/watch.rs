@@ -2,6 +2,7 @@
 //! tells them, beside a link and past the link's end.
 
 use std::{
+    cmp::Ordering,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -76,6 +77,29 @@ async fn follows(
         }
     }
     Ok(())
+}
+
+/// Follows whichever of two streams stands behind until both watchers stand
+/// at one place, each event inside the room of a wait. A watcher that holds
+/// no place stands behind every place. The one behind passes the other's
+/// place where the watch tells it no event there, and then the other
+/// follows. A wait that is told nothing inside its room ends the helper
+/// with that error.
+async fn abreast(
+    one: &mut WatchStream<'_, Members>,
+    other: &mut WatchStream<'_, Members>,
+) -> Result<(), String> {
+    let place = |watcher: &Watcher<Members>| watcher.at().map(|at| (at.term, at.seq));
+    loop {
+        let (here, there) = (place(one.watcher()), place(other.watcher()));
+        match here.cmp(&there) {
+            Ordering::Equal if here.is_some() => return Ok(()),
+            // Neither holds a place: the first is followed until it holds one.
+            Ordering::Equal => follows(one, |held| place(held).is_some()).await?,
+            Ordering::Less => follows(one, |held| place(held) >= there).await?,
+            Ordering::Greater => follows(other, |held| place(held) >= here).await?,
+        }
+    }
 }
 
 /// A gateway that watches holds the controller's rows. A snapshot tells the
@@ -159,8 +183,9 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
             "no snapshot behind a place"
         );
 
-        // A watcher that starts now takes a snapshot. Both are then told
-        // one more death, and at its place the first holds what the second
+        // A watcher that starts now takes a snapshot. A third engine is
+        // then killed, and each watcher is followed until it holds that
+        // engine not ready. At one place the first holds what the second
         // holds.
         let store = Arc::new(MemoryStore::new());
         let leases: &dyn LeasesStore = &*store;
@@ -197,8 +222,13 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
         told.expect("the third death is told on the tail");
         let told = follows(&mut snapshot, |held| dead(held, ids[2])).await;
         told.expect("the third death is told behind the snapshot");
+        // Each wait ends where its watcher first holds the engine not
+        // ready. The prober may tell that before the kill, at a probe the
+        // engine did not answer inside its bound, so the two can stand
+        // apart here. They are brought to one place before the compare.
+        let told = abreast(&mut stream, &mut snapshot).await;
+        told.expect("both come to one place");
         let (first, second) = (stream.watcher(), snapshot.watcher());
-        assert_eq!(first.at(), second.at(), "both stand at the death's place");
         assert_eq!(watched(first), watched(second));
         assert_eq!(watched(first).len(), 4, "four engines of one rank");
         assert_eq!((first.snapshots(), second.snapshots()), (1, 1));

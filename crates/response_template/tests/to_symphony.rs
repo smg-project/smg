@@ -77,6 +77,33 @@ fn the_fixture_templates_compile_or_are_refused_as_pinned() {
 }
 
 #[test]
+fn a_compiled_table_keeps_the_tags_of_a_thought_the_request_does_not_separate() {
+    // Every field of this template has an open, so its table starts in a framing state, as a
+    // registry table of addressed messages does: a compiled table does not say it is one, and
+    // the thought stays in the content with the tags the model wrote.
+    let row = rows(&fixtures_dir())
+        .into_iter()
+        .find(|row| row.id == "hf-tests/qwen3_template");
+    let Some(Some(Ok(table))) = row.as_ref().map(compiled) else {
+        panic!("the template compiles");
+    };
+    let kept = table.format.without_reasoning();
+    let events = run(
+        &kept,
+        &Declared::default(),
+        "",
+        "<think>Hm.</think>",
+        &[],
+        &EngineFinish::Stop,
+    );
+    let said = Said::of(&events);
+    assert_eq!(
+        (said.content.as_str(), said.reasoning.concat().as_str()),
+        ("<think>Hm.</think>", "")
+    );
+}
+
+#[test]
 fn a_refusal_is_displayed_as_the_first_and_lists_every_construct() {
     let template = read_response_template(&json!({
         "start_anchor_pattern": "<a>\\s*",
