@@ -1,6 +1,7 @@
 //! The cases of the worker objects behind a call: a decision behind an
-//! acknowledged call reads the fleet the call left, and a call builds a
-//! row's object at its write, its status behind it.
+//! acknowledged call reads the fleet the call left, a call builds a row's
+//! object at its write, its status behind it, and the holder pairs two
+//! registered rows by the worker crate's reading of their runtime names.
 
 use super::*;
 
@@ -45,7 +46,7 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
         .collect();
     assert_eq!(named(), ids.iter().copied().collect());
     let leave = |id: WorkerId, drain: bool| {
-        let row = WorkersStore::get(&*store, id).expect("the row stands");
+        let row = store.get(id).expect("the row stands");
         let request = proto::DeregisterWorkerRequest {
             worker_id: id.0,
             revision: row.revision,
@@ -64,7 +65,7 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
     // The last worker is drained through the replica's own writer,
     // over the same door: no decision behind its answer names a worker.
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
-    let last = WorkersStore::get(&*store, ids[2]).expect("the row stands");
+    let last = store.get(ids[2]).expect("the row stands");
     let by = Remover::Registrant(&last.maker);
     assert_eq!(
         hosted.drained(by, "grpc://w2:8000", standing(&last)),
@@ -133,4 +134,49 @@ fn a_call_builds_a_rows_object_at_its_write_and_its_status_follows() {
         "{wrote:?}"
     );
     assert_eq!(told(), ["registered", "status"]);
+}
+
+/// A registration states its runtime's name as its host writes it, and
+/// the row keeps that spelling. The replica's holder hands the pair rule
+/// the worker crate's reading of the name, so a prefill and a decode whose
+/// registrations spell one runtime two ways pair.
+#[test]
+fn two_registrations_that_spell_one_runtime_two_ways_pair() {
+    use smg_worker::worker::RuntimeType;
+
+    use crate::document::spec::Pairing;
+
+    let name = RuntimeType::Generic.as_str();
+    let (store, door) = door();
+    let sides = [
+        (
+            "grpc://10.0.3.1:8000",
+            proto::Role::Prefill,
+            name.to_uppercase(),
+        ),
+        ("grpc://10.0.3.2:8000", proto::Role::Decode, name.to_owned()),
+    ];
+    for (url, role, runtime) in &sides {
+        let stated = proto::WorkerSpec {
+            role: *role as i32,
+            runtime: runtime.clone(),
+            ..unchecked(url)
+        };
+        door.register(&operator(), under(TERM), &ask(stated, Mode::Add))
+            .expect("one row");
+        let row = store.by_key(url).expect("the registered row");
+        assert_eq!(&row.facts.engine_kind, runtime, "{url}");
+    }
+    let registry = door.objects.registry();
+    let generation = registry
+        .model_generation("model-a")
+        .expect("the model's generation");
+    for mode in [Pairing::Off, Pairing::Lenient] {
+        let classes = door.objects.pair_classes(&generation, mode);
+        assert_eq!(
+            (classes.prefills(), classes.decodes()),
+            (&[1][..], &[1][..]),
+            "{mode:?}"
+        );
+    }
 }

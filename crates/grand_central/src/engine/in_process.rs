@@ -111,14 +111,14 @@ use super::{
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
     shadow::Shadowed,
-    sticky_sessions::{shards_for_this_host, SessionTable},
+    sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
     document::spec::AppliedSpec,
     stages::Lifecycle,
     store::GatewayId,
-    tracking::lease::{EventKind, EventSet, Membership, Said, Side},
+    tracking::lease::{EventKind, Membership, Said, Side},
 };
 
 /// How many documents the engines of this process took so far.
@@ -872,8 +872,7 @@ impl<'d> Loaded<'_, 'd> {
     /// The picker of `profile`.
     #[inline]
     fn picker_of(self, profile: AloneProfile) -> Option<&'d dyn Picker> {
-        let profiles = self.document.spec.engine().profiles();
-        Some(profiles.get(usize::from(profile.0))?.picker.as_ref())
+        self.document.spec.engine().alone_picker(profile)
     }
 
     /// The request `maker` makes, as this engine decides it. A request that
@@ -1265,7 +1264,7 @@ impl Loaded<'_, '_> {
                     // A document that keeps a sample and takes no word: the
                     // place is the whole answer all the same, counted
                     // toward the thread's next sample behind the pick.
-                    if !document.hears.intersects(EventSet::LEASE) {
+                    if !document.hears_leases() {
                         sample::place(self, maker, pick, members, clock);
                         return Ok(Some(pick));
                     }
@@ -1275,7 +1274,7 @@ impl Loaded<'_, '_> {
                     // reads ready a second time, as a noted pick's target
                     // is read at its walk. A worker that turned not ready
                     // behind the pick is noted.
-                    if !document.hears_beside_table.intersects(EventSet::LEASE)
+                    if !document.hears_leases_of(SessionVerdict::None)
                         && single::still_ready(pick, members)
                     {
                         if document.samples {
@@ -1444,8 +1443,11 @@ impl DecisionEngine for InProcess {
 
     fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
         // A single's word no stage takes is told to nobody. A pair's
-        // dispatch may carry its decode's issue: every word of one goes to
-        // the rule of a lease's words, which says what its stages hear.
+        // dispatch may carry its decode's issue: where the document hears
+        // any word of a lease, every word of a pair goes to the rule of a
+        // lease's words, which says what its stages hear. Where it hears
+        // none of them, a pair's word is told to nobody either. Both rules
+        // are of a lease the document in force issued.
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -1459,7 +1461,10 @@ impl DecisionEngine for InProcess {
         let document = self.in_force();
         if held.lease.generation != document.spec.generation() {
             self.told_older(&document, held, said);
-        } else if held.lease.side != Side::Single || document.hears.contains(kind) {
+        } else if match held.lease.side {
+            Side::Single => document.takes(kind),
+            _ => document.hears_leases(),
+        } {
             let sends = document.spec.engine();
             self.told_of(sends, sends, held, said);
         }

@@ -17,7 +17,7 @@ use crate::routers::{
     common::snapshot::RoutingPool,
     error,
     grpc::{
-        context::RequestContext,
+        context::{EncodeOutputs, RequestContext},
         multimodal::{self, MediaContext, MediaPlan, MultimodalIntermediate},
         utils,
     },
@@ -78,6 +78,17 @@ pub(crate) async fn prepare_rendered_prompt(
         })?;
     }
 
+    if matches!(
+        ctx.state.encode_outputs,
+        Some(EncodeOutputs::PreparedInput(_))
+    ) {
+        return Ok(RenderedPrompt {
+            token_ids,
+            multimodal_intermediate: None,
+            multimodal_refs: media.map(|media| media.plan),
+        });
+    }
+
     // Step 4: Full multimodal processing (fetch + preprocess + expand tokens + hash),
     // or keep the media references for a worker that processes them itself.
     let mut multimodal_intermediate = None;
@@ -114,6 +125,12 @@ pub(crate) async fn prepare_rendered_prompt(
                     .get(Modality::Image)
                     .and_then(|anchor| tokenizer.token_to_id(anchor));
             }
+            // Whether the language model reads the grid tensors decides if a
+            // language-model-only decode worker can take the stripped side;
+            // the spec answered in placeholder preparation, and worker
+            // selection reads it off the plan.
+            let mut media_plan = media_plan;
+            media_plan.set_language_model_reads_grids(placeholders.language_model_reads_grids());
             multimodal_refs = Some(media_plan);
         } else {
             // Preparation asked the matrix with a worker that processes

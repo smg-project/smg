@@ -134,20 +134,31 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
 
 /// The pair of each of 256 seeds over `host`'s two lists, decided by its
 /// draws and decided whole, the two answers of a seed held together: the
-/// places every seed's pair names.
+/// places every seed's pair names. The records a seed's first decision
+/// writes say that its draws decided it.
 fn both_ways(host: &Host, prefills: usize, decodes: usize) -> Vec<(usize, usize)> {
+    use crate::engine::records::RECORDS_WRITTEN;
+
     let every_prefill: Vec<u32> = (0..prefills as u32).collect();
     let mut picks = Vec::new();
     for seed in 0..256 {
         // The draw: every place is asked once ahead of it, and the rows
         // it writes ask no place again.
         let counted = Counted::default();
+        RECORDS_WRITTEN.with(|written| written.set(0));
         let drawn = host.decide_vetoed(
             &counted,
             (seed, None),
             Constraints::default(),
             [None, None],
             UNMASKED,
+        );
+        // Two records a side, whatever the lists hold: a pair that fell
+        // to the whole pass writes every row of both lists.
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            4,
+            "seed {seed}: the pair is decided by its draws"
         );
         assert_eq!(
             counted.asked(),
@@ -200,6 +211,100 @@ fn a_pick_of_two_pair_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
             level, loaded,
             "the loads move a pick over {prefills} and {decodes}"
         );
+    }
+}
+
+/// [`drawing`]'s host with each side's picker named: the count-first pick
+/// of two is a form of the preset's profile, not a preset of its own.
+fn drawing_by(picks: [&'static str; 2], prefills: usize, decodes: usize) -> Host {
+    let mut document =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("the pair presets");
+    document.generation = 3;
+    for (side, pick) in ["prefill", "decode"].into_iter().zip(picks) {
+        let profile = document.profiles.get_mut(side).expect("the side's profile");
+        profile.pick = pick.into();
+    }
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    // The binding's byte: a pair of these two pickers is asked by its draws.
+    let (unsaid, plain) = (pool(&[]), Constraints::default());
+    let draws = spec
+        .engine()
+        .pair_drawn_for(&facts(), &unsaid, [prefills, decodes], &plain)
+        .is_some();
+    assert!(draws, "{picks:?} over {prefills} and {decodes}");
+    Host::under((spec, Arc::default()), prefills, decodes)
+}
+
+/// The count-first pick of two draws its two rows as the plain one does
+/// and compares their requests in flight ahead of their scores. A pair
+/// with it on both sides, or on one side beside the plain pick, is decided
+/// by its draws as the whole pass decides it.
+#[test]
+fn a_count_first_side_of_a_pair_is_decided_by_its_draw_as_the_whole_pass_decides_it() {
+    const PLAIN: &str = "power-of-two";
+    const COUNT_FIRST: &str = "power-of-two-count-first";
+    for picks in [
+        [COUNT_FIRST, COUNT_FIRST],
+        [COUNT_FIRST, PLAIN],
+        [PLAIN, COUNT_FIRST],
+    ] {
+        for (prefills, decodes) in [(8_usize, 8_usize), (16, 9), (64, 64)] {
+            // Every count equal: the two rows a side draws tie, and the
+            // request's seed orders them.
+            let level = both_ways(&drawing_by(picks, prefills, decodes), prefills, decodes);
+            // Counts that differ: the row with fewer requests in flight
+            // leads, and two rows of one count still tie.
+            let host = drawing_by(picks, prefills, decodes);
+            for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
+                for _ in 0..at % 3 {
+                    worker.increment_load();
+                }
+            }
+            let loaded = both_ways(&host, prefills, decodes);
+            assert_ne!(
+                level, loaded,
+                "the counts move a pick of {picks:?} over {prefills} and {decodes}"
+            );
+        }
+    }
+}
+
+/// A snapshot of one report a worker of `host`, every queue empty.
+fn reported(host: &Host) -> Arc<LoadSnapshot> {
+    let report = |side: &str, at| {
+        let url = format!("grpc://{side}-{at}:9000");
+        (url, one_rank_load(0, 0.1, 1_000.0))
+    };
+    let prefills = (0..host.prefills.len()).map(|at| report("prefill", at));
+    let decodes = (0..host.decodes.len()).map(|at| report("decode", at));
+    LoadSnapshot::from_loads_for_test(prefills.chain(decodes).collect())
+}
+
+/// Each side of a drawn pair pays the records it wrote without its
+/// list's rows toward its own list's conversion: two a decision. So a
+/// list converts at the decision that brings its paid records to its
+/// length, one of eight at the fourth and one of sixteen at the eighth,
+/// whichever side holds which, and the decisions behind copy the rows.
+#[test]
+fn each_side_of_a_drawn_pair_pays_toward_its_own_lists_conversion() {
+    for lengths in [[8_u32, 16], [16, 8]] {
+        let host = drawing(lengths[0] as usize, lengths[1] as usize);
+        let (loads, classes) = (reported(&host), every(lengths[0] as usize, lengths[1]));
+        let converted = || {
+            host.lists
+                .each_ref()
+                .map(|list| host.engine.conversions(list.lent()))
+        };
+        for decision in 1..=40_u64 {
+            let asks = host.asks_by(&classes, (decision, false), Some(Arc::clone(&loads)));
+            let _ = host.first(&asks);
+            let want = lengths.map(|length| u64::from(2 * decision >= u64::from(length)));
+            assert_eq!(
+                converted(),
+                want,
+                "lists of {lengths:?}, decision {decision}"
+            );
+        }
     }
 }
 
@@ -431,4 +536,38 @@ fn a_pair_with_a_worker_that_is_not_available_asks_its_places_behind_its_rows() 
             "seed {seed}: the prefill loaded as its gates were read lost its pick"
         );
     }
+}
+
+#[test]
+fn a_pair_decided_by_its_draws_writes_two_records_a_side() {
+    // The draw writes the two rows a side its seed's stream names; the
+    // whole pass writes every row of both lists. Both name the same pick
+    // behind the same questions, so the count of the records a decision
+    // writes is what tells them apart.
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let host = drawing(8, 8);
+    let written = |admission: &Counted, seed| {
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let _decision = host.decide_vetoed(
+            admission,
+            (seed, None),
+            Constraints::default(),
+            [None, None],
+            UNMASKED,
+        );
+        RECORDS_WRITTEN.with(Cell::get)
+    };
+    let full = Counted {
+        full: Some(7),
+        ..Counted::default()
+    };
+    let mut drawn = BTreeSet::new();
+    let mut whole = BTreeSet::new();
+    for seed in 0..256 {
+        drawn.insert(written(&Counted::default(), seed));
+        whole.insert(written(&full, seed));
+    }
+    assert_eq!(drawn, BTreeSet::from([4]), "a drawn pair's records");
+    assert_eq!(whole, BTreeSet::from([16]), "a refused pair's records");
 }

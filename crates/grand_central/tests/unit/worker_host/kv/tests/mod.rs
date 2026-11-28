@@ -12,7 +12,7 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkersStore},
+    store::{MemoryStore, Registrant, Signals, WorkerFacts},
     worker_host::{objects::tests::lay_standing, Members},
 };
 
@@ -144,7 +144,7 @@ fn begun(sink: &KvAdapter, row: WorkerId) -> bool {
         let own = written.filter(|written| written.stream == row && !written.leaving);
         own.map(|written| Arc::clone(&written.applied))
     };
-    // The state by itself, outside the rows' lock, as the adapter locks it.
+    // The state by itself, outside the rows' lock, as the gauge locks it.
     own.is_some_and(|applied| applied.lock().emptied.is_none())
 }
 

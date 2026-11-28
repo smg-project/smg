@@ -5,7 +5,6 @@
 use std::{sync::Arc, thread};
 
 use smg_grand_central::document::PolicySpec;
-use tracing_test::traced_test;
 
 use crate::{
     app_context::AppContextBuilder,
@@ -124,16 +123,17 @@ async fn a_registration_decides_with_no_label_and_with_one_that_builds_nothing()
 /// reason, and the registration goes on. The model stays decided, so its
 /// next registration changes nothing. Another model's label builds beside
 /// it, and its leave builds again without it.
-#[traced_test]
 #[tokio::test]
 async fn a_refused_label_fails_alone_and_leaves_the_spec_in_force() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let policies = started(&round_robin());
     let start = generation(&policies);
 
     // The lines that name a refusal of the model's label, whatever policy
     // the label names.
     let refusals = |wanted: usize| {
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let refused = "of model llama* is not applied";
             let told = lines.iter().filter(|line| line.contains(refused));
             match told.filter(|line| line.contains("WARN")).count() {
@@ -145,7 +145,7 @@ async fn a_refused_label_fails_alone_and_leaves_the_spec_in_force() {
     policies.on_worker_added("llama*", Some("cache_aware"));
     assert_eq!(generation(&policies), start);
     refusals(1);
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let refused = "Worker label policy = cache_aware of model llama* is not applied";
         match lines.iter().filter(|line| line.contains(refused)).count() {
             1 => Ok(()),
@@ -345,8 +345,8 @@ async fn a_spec_a_label_puts_in_force_publishes_the_worker_lists_again() {
             let nothing = Stated::nothing;
             select_single(&workers, &policies, model, pool, None, inputs, nothing)
         };
-        assert!(asked(STAYS).is_some(), "a worker");
-        assert!(asked(UNSERVED).is_none(), "no worker");
+        assert!(asked(STAYS).is_ok(), "a worker");
+        assert!(asked(UNSERVED).is_err(), "no worker");
     };
     // What the engine keeps in the cell beside a model's list, as the cell
     // prints it: the count of its values, then each one's spec.

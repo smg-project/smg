@@ -547,9 +547,10 @@ mod tests {
     /// refresh's line names the worker masked and does not repeat the query.
     /// The HTTP client's text of a failed body read ends with the request
     /// URL too.
-    #[tracing_test::traced_test]
     #[tokio::test]
     async fn an_unparsed_model_refresh_goes_without_the_clients_url_in_its_line() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         #[expect(
@@ -570,9 +571,9 @@ mod tests {
         server.abort();
 
         assert!(!refreshed);
-        assert!(logs_contain(&format!(
+        assert!(logs.contain(&format!(
             "Failed to parse models response from http://127.0.0.1:{port}: "
         )));
-        assert!(!logs_contain("s3cret"));
+        assert!(!logs.contain("s3cret"));
     }
 }

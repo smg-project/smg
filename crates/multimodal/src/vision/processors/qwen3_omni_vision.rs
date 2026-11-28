@@ -218,7 +218,10 @@ mod tests {
     use image::{DynamicImage, RgbImage};
 
     use super::*;
-    use crate::vision::{processor::ModelSpecificValue, processors::Qwen3VLProcessor};
+    use crate::{
+        test_support::{hex, lcg_rgb_image},
+        vision::{processor::ModelSpecificValue, processors::Qwen3VLProcessor},
+    };
 
     #[test]
     fn omni_multiframe_resize_differs_from_qwen3_volume_budget() {
@@ -343,6 +346,180 @@ mod tests {
         assert_eq!(
             omni.image_input_elements(4096, 3136),
             omni.inner.image_input_elements(4096, 3136)
+        );
+    }
+
+    /// `output` against one run of the reference on the same bytes: the
+    /// shape and the grid of its tensor, four of its f32 values by index and
+    /// the SHA-256 of them all.
+    fn assert_reference(
+        output: &PreprocessedEncoderInputs,
+        grid_key: &str,
+        shape: [usize; 2],
+        grid: [i64; 3],
+        witnesses: [(usize, f32); 4],
+        digest: &str,
+    ) {
+        use sha2::{Digest, Sha256};
+
+        assert_eq!(output.encoder_input.shape(), &shape, "{grid_key}");
+        let actual = output.model_specific.get(grid_key);
+        assert!(
+            matches!(
+                actual,
+                Some(ModelSpecificValue::IntTensor { data, shape })
+                    if data[..] == grid && shape[..] == [1, 3]
+            ),
+            "{grid_key}: {actual:?}, not {grid:?}"
+        );
+        let bytes = output.encoder_input.write_as(EncoderDtype::Float32);
+        let bytes: &[u8] = &bytes;
+        for (index, reference) in witnesses {
+            let value = f32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+            assert!(
+                value.to_bits() == reference.to_bits(),
+                "{grid_key} {grid:?} element {index}: {value} (the reference {reference})"
+            );
+        }
+        assert_eq!(hex(&Sha256::digest(bytes)), digest, "{grid_key} {grid:?}");
+    }
+
+    /// Two seeded images and one clip of three seeded frames through the
+    /// processor as it is built without a config, against the reference
+    /// image and video processors of the family on the same bytes under the
+    /// family's own bounds: an image 3,136 to 12,845,056 pixels, a clip
+    /// frame 128 to 768 merged patches, sized frame by frame. Each input
+    /// comes out at another size than under the bounds of
+    /// `Qwen3VLProcessor`, whose fixtures pin the shared base (width x
+    /// height throughout): 37x23, under the image floor, at 96x64; 259x194,
+    /// above it, at 256x192; a 70x100 frame, under the frame floor, at
+    /// 320x448, the third frame repeated to fill the second temporal patch.
+    ///
+    /// The values are what the reference's `Qwen2VLImageProcessor` and
+    /// `Qwen2VLVideoProcessor` (transformers 5.17, torch 2.13, torchvision
+    /// 0.28) return for the same bytes. To make them again: build both with
+    /// `patch_size=16`, `merge_size=2`, `temporal_patch_size=2`, bicubic
+    /// resampling and a mean and std of 0.5; the image class with
+    /// `min_pixels=3136` and `max_pixels=12845056`; the video class with
+    /// `do_sample_frames=False` and
+    /// `size={"shortest_edge": 131072, "longest_edge": 786432}`; then read
+    /// `pixel_values` and `pixel_values_videos` as little-endian `f32`.
+    #[test]
+    fn images_and_a_clip_match_the_reference_bit_for_bit() {
+        let omni = Qwen3OmniVisionProcessor::new();
+
+        let image = lcg_rgb_image(37, 23, 7);
+        assert_reference(
+            &omni.preprocess(&[&image]).unwrap(),
+            "image_grid_thw",
+            [24, 1536],
+            [1, 4, 6],
+            [
+                (0, -0.2627451),
+                (1, -0.19215687),
+                (18_509, 0.62352943),
+                (36_863, 0.56078434),
+            ],
+            "6e6980c78b7555ec04d617ddadc4065c392edc8f21c768efa8da2b2c13d9806f",
+        );
+
+        let image = lcg_rgb_image(259, 194, 11);
+        assert_reference(
+            &omni.preprocess(&[&image]).unwrap(),
+            "image_grid_thw",
+            [192, 1536],
+            [1, 12, 16],
+            [
+                (0, 0.043137256),
+                (1, 0.34901962),
+                (147_533, 0.44313726),
+                (294_911, -0.96862745),
+            ],
+            "2e54dfc29ab8569c631a2305df465c2d10e5c35e07b47a89fc6f12eee146539b",
+        );
+
+        let frames: Vec<DynamicImage> = (21..24).map(|seed| lcg_rgb_image(70, 100, seed)).collect();
+        assert_reference(
+            &omni
+                .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+                .unwrap(),
+            "video_grid_thw",
+            [1120, 1536],
+            [2, 28, 20],
+            [
+                (0, -0.6313726),
+                (1, -0.56078434),
+                (860_237, -0.25490198),
+                (1_720_319, -0.654902),
+            ],
+            "9742fb8bb1ba4e768a46becee972a412660931e11b81ad011e4b400db0347e5e",
+        );
+    }
+
+    /// One clip of two seeded 1280x720 frames (width x height) through the
+    /// processor as it is built without a config. A frame holds 921,600
+    /// pixels, above the frame ceiling of 786,432, so it comes out scaled
+    /// down at 1152x640, about a tenth smaller on each side; the inputs of
+    /// the test above are scaled up, or down by about one percent.
+    ///
+    /// The values are what the reference's `Qwen2VLVideoProcessor`
+    /// (transformers 5.17, torch 2.13, torchvision 0.28) returns as
+    /// `pixel_values_videos` for the same bytes, built with the arguments
+    /// the doc of `images_and_a_clip_match_the_reference_bit_for_bit` names.
+    #[test]
+    fn a_clip_scaled_down_matches_the_reference_bit_for_bit() {
+        let omni = Qwen3OmniVisionProcessor::new();
+
+        let frames: Vec<DynamicImage> = (31..33)
+            .map(|seed| lcg_rgb_image(1280, 720, seed))
+            .collect();
+        assert_reference(
+            &omni
+                .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+                .unwrap(),
+            "video_grid_thw",
+            [2880, 1536],
+            [1, 40, 72],
+            [
+                (0, -0.9137255),
+                (1, -0.69411767),
+                (2_211_917, 0.6156863),
+                (4_423_679, -0.105882354),
+            ],
+            "f2c60333ed69f3eba2c30421f9e3031844834197256c1b3ab7cbd27f39163359",
+        );
+    }
+
+    /// One clip of five seeded 70x100 frames (width x height) through the
+    /// processor as it is built without a config: three temporal patches,
+    /// the second of two different frames (the third and the fourth) and
+    /// the third of the fifth frame repeated. The clip of three frames in
+    /// `images_and_a_clip_match_the_reference_bit_for_bit` holds a later
+    /// patch only as one frame repeated.
+    ///
+    /// The values are what the reference's `Qwen2VLVideoProcessor`
+    /// (transformers 5.17, torch 2.13, torchvision 0.28) returns as
+    /// `pixel_values_videos` for the same bytes, built with the arguments
+    /// the doc of `images_and_a_clip_match_the_reference_bit_for_bit` names.
+    #[test]
+    fn a_clip_of_five_frames_matches_the_reference_bit_for_bit() {
+        let omni = Qwen3OmniVisionProcessor::new();
+
+        let frames: Vec<DynamicImage> = (41..46).map(|seed| lcg_rgb_image(70, 100, seed)).collect();
+        assert_reference(
+            &omni
+                .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+                .unwrap(),
+            "video_grid_thw",
+            [1680, 1536],
+            [3, 28, 20],
+            [
+                (0, 0.54509807),
+                (1, 0.52156866),
+                (1_290_317, 0.20784314),
+                (2_580_479, -0.48235294),
+            ],
+            "7b326af783d7764c38e712448f0bf1d6ced4cfa7affdc30dd0066c93afa03ad6",
         );
     }
 }
