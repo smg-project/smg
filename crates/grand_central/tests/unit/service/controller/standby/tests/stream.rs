@@ -512,6 +512,14 @@ fn resync() -> proto::ReplicationBatch {
     }
 }
 
+/// `part` in a batch that says the word too: no leader's code makes one.
+fn worded(part: &proto::ReplicationBatch) -> proto::ReplicationBatch {
+    proto::ReplicationBatch {
+        resync_required: true,
+        ..part.clone()
+    }
+}
+
 #[tokio::test]
 async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowledged_there() {
     let mut bed = Bed::new().await;
@@ -849,10 +857,13 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     // first part alone states one.
     let mut again = parts[1].clone();
     again.snapshot.as_mut().expect("a part").generation = told;
+    // That part once more, in a batch that says the word a second time.
+    let again_beside = worded(&again);
     // After the first part: the stream's end, the same part again, a
     // part at another place, a batch of events, a part that states a
-    // generation. Each with the words the stream's reason holds: a stream
-    // left for its silence says none of them.
+    // generation, and that part beside a second word. Each with the words
+    // the stream's reason holds: a stream left for its silence says none
+    // of them.
     let cut_short = [
         ("the stream ends", Err(Status::unavailable("gone")), "gone"),
         (
@@ -875,9 +886,15 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
             Ok(again),
             "a generation past its snapshot's first part",
         ),
+        (
+            "a generation past the first part, beside the word",
+            Ok(again_beside),
+            "a part in a batch that says resync_required",
+        ),
     ];
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
+    let following = &standby.shared.generations;
     for (what, next, said) in cut_short {
         let applied = AtomicBool::new(false);
         let script = async {
@@ -894,6 +911,8 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
         assert!(why.contains(said), "{what}: {why}");
         assert_eq!(standby.follower.place(), place, "{what}");
         assert_eq!(held(&own.0), before, "{what}");
+        // The first part stated a generation: none of it is held.
+        assert_eq!(following.standing_sent(), None, "{what}");
     }
     // The whole snapshot on the next stream restores it, its leader's
     // document with its rows. The word said again starts the staging
@@ -912,11 +931,69 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
     assert_eq!(held(&own.0), held(&leader.0));
-    let following = &standby.shared.generations;
     assert_eq!(
         spec_document(following.document(0).expect("held")),
         spec_document(leading.document(0).expect("held"))
     );
+}
+
+/// A part in a batch that says the word is refused by its path, wherever
+/// the batch comes: as a stream's first, behind an applied frame, and
+/// inside a snapshot. The leader's snapshot follows its word, a part a
+/// batch. Of a batch that says the word a standby read the word alone: the
+/// part beside it was staged by nothing and refused by nothing.
+#[tokio::test]
+async fn a_part_in_a_batch_that_says_the_word_is_refused_by_its_path() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    // The standby follows a leader's first writes, and the leader moves
+    // on: its snapshot is two parts.
+    let leader = led();
+    let now = Instant::now();
+    follow(&standby.follower, &leader.1, now);
+    let place = standby.follower.place();
+    let before = held(&own.0);
+    a_page_and_one(&leader.0);
+    let parts = snapshot(&leader, now);
+    assert_eq!(parts.len(), 2);
+    // What the leader says ahead of the batch, the batch, and whether a
+    // frame of the stream was applied by then: a heartbeat is one.
+    let streams = [
+        ("a stream's first batch", vec![], worded(&parts[0]), false),
+        (
+            "behind a heartbeat",
+            vec![proto::ReplicationBatch::default()],
+            worded(&parts[0]),
+            true,
+        ),
+        (
+            "behind the word and the first part",
+            vec![resync(), parts[0].clone()],
+            worded(&parts[1]),
+            false,
+        ),
+    ];
+    standing.send_replace(bed.holds("leader-1", 1));
+    let named = standby.shared.leader_elsewhere();
+    for (what, ahead, beside, landed) in streams {
+        let applied = AtomicBool::new(false);
+        let script = async {
+            let opened = bed.opened().await;
+            for said in ahead {
+                opened.says(said).await;
+            }
+            opened.says(beside).await;
+            opened
+        };
+        let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
+        assert_eq!((ended.next, ended.applied), (Next::Wait, landed), "{what}");
+        // The path and the reason, as the stream's reason says them.
+        let said = "batch.snapshot is a part in a batch that says resync_required";
+        let why = ended.why.unwrap_or_default();
+        assert!(why.contains(said), "{what}: {why}");
+        assert_eq!(standby.follower.place(), place, "{what}");
+        assert_eq!(held(&own.0), before, "{what}");
+    }
 }
 
 #[tokio::test]

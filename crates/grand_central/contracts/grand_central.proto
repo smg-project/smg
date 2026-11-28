@@ -1597,7 +1597,8 @@ message ReplicationBatch {
   // that re-syncs ends its open WatchWorkers tails with SnapshotRequired:
   // their positions came from the log it dropped.
   bool resync_required = 4;
-  // One part of the leader's snapshot; the batch carries no event.
+  // One part of the leader's snapshot; the batch carries no event and does
+  // not say `resync_required`: a standby refuses a part beside either.
   // `first_seq` is then the position after the snapshot's place and `term`
   // the place's, the same on every part: a standby restored from the
   // snapshot stands at `first_seq - 1`, and the next batch of events starts
