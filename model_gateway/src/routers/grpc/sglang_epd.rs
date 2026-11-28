@@ -632,6 +632,7 @@ mod tests {
                 items: vec![vllm::MediaRef {
                     modality: common::Modality::Image as i32,
                     url: "data:image/png;base64,AAAA".into(),
+                    ..Default::default()
                 }],
             },
             details: vec![None],
