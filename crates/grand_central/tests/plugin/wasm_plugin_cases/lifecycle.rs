@@ -21,9 +21,8 @@ use smg_grand_central::{
 };
 
 use crate::{
-    bound_clock, bound_profile, counter_value, decide, facts, four, load, loaded, made_again,
-    off_cpu_since, pair_decide, pair_engine, pick_ids, plugin_engine, plugin_profile, pool,
-    profile_that, runtime, spec,
+    bound_profile, counter_value, decide, facts, four, load, loaded, made_again, pair_decide,
+    pair_engine, pick_ids, plugin_engine, plugin_profile, pool, profile_that, runtime, spec,
     support::wasm_guest::{self as guest, counter, mode},
     tried, warmed, Inside, FRAME_MICROS, INIT_FRAME, TRIES,
 };
@@ -269,11 +268,13 @@ fn an_observe_fault_leaves_no_mark_for_a_decision_that_never_touched_the_slot() 
 /// very worker the plugin names there, and the instance the decider's next
 /// decision makes hears the changes told so far as one snapshot: one call
 /// fewer, on one instance more. A destructor's time costs an instance the
-/// same way, and the close rebuilds it. So a try that counts another
-/// instance than the two the case makes, where a decision's thread was off
-/// the CPU half the init frame, says so and is made again ([`tried`]). Each
-/// try reads its picks and its counts before it asserts any, and a try no
-/// hold reached asserts what it read.
+/// same way, and the close rebuilds it. The thread's own clock can count
+/// the time of such a hold the thread's ([`loaded`] says where), so the
+/// witness is read on the clock of the bound: a try that counts more
+/// instantiations than the two the case makes, where a decision took half
+/// the init frame or more on the wall clock, says so and is made again
+/// ([`tried`]). Each try reads its picks and its counts before it asserts
+/// any. Every other read is asserted, and so is the last try's.
 #[test]
 fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
     use smg_grand_central::tracking::Membership;
@@ -284,23 +285,24 @@ fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
         let engine = plugin_engine(&plugin);
         // The guest's pick names the row at the count of members its
         // instance heard: on a thread of its own, acting as the decider of
-        // that number. The longest any such thread was off the CPU is kept.
+        // that number. The longest any such decision took on the wall clock
+        // is kept.
         let worst = std::cell::Cell::new(std::time::Duration::ZERO);
         let acting = |number: u8| {
-            let (pick, held) = std::thread::scope(|scope| {
+            let (pick, took) = std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
-                        let (wall, cpu) = (std::time::Instant::now(), bound_clock());
+                        let began = std::time::Instant::now();
                         let pick = {
                             let _turn = DecisionSlot::new(number).enter();
                             pick_ids(&decide(&engine, &pool(4), 1)).first().copied()
                         };
-                        (pick, off_cpu_since(wall, cpu))
+                        (pick, began.elapsed())
                     })
                     .join()
                     .expect("the acting thread")
             });
-            worst.set(worst.get().max(held));
+            worst.set(worst.get().max(took));
             pick
         };
         // Told on a thread that names no decider and never decides.
@@ -326,15 +328,15 @@ fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
         let removed = (acting(0), acting(1));
         let stats = plugin.stats();
         // The witness: the load's instance and the second decider's are the
-        // two a try makes. Another one, made or only begun, in a try where
-        // a decision's thread was off the CPU half the init frame, is the
-        // host's answer to that hold. With no such hold it is the host's
-        // own, and the try asserts.
-        let another = (stats.instantiations, stats.lazy_instantiations) != (2, 1);
+        // two a try makes. One more, made or only begun, in a try where a
+        // decision took half the init frame or more on the wall clock, can
+        // be the host's answer to a slow `init` or a slow destructor: the
+        // try says so and is made again. Every other read is asserted.
+        let another = stats.instantiations > 2;
         if another && worst.get() >= INIT_FRAME / 2 && made < TRIES {
             made_again(
                 CASE,
-                "a decision's thread was off the CPU half the init frame, the bound of a lazy init and of a close's rebuild",
+                "its plugin counted more instantiations than two, and a decision took half of the init frame or more on the wall clock: the frame bounds a lazy init and a close's rebuild",
             );
             return false;
         }

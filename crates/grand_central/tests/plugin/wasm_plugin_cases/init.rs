@@ -25,17 +25,30 @@ use crate::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::{decide, excused, hold};
 
+/// How long a decision on a cold slot took, from the engine's call to its
+/// answer, by one reading of each.
+struct Took {
+    /// On the wall clock: the clock that bounds a cold slot's `init`, and a
+    /// term of its charge.
+    on_the_wall: std::time::Duration,
+    /// The same time less what the thread's own clock counted
+    /// ([`bound_clock`]). Where the host has a thread clock that is the
+    /// time the thread was off the CPU: the steered clock's naps, and what
+    /// a runner held it.
+    off_the_cpu: std::time::Duration,
+}
+
 /// One decision under `budget_micros` on a cold slot of `cold` while the
 /// clock is at `steer`: the plugin's three stages with a neighbour's score
-/// behind them, no fallback named. Says how long the decision's thread was
-/// off the CPU in it: the steered clock's naps, and what a runner held it.
+/// behind them, no fallback named. Says how long the decision took
+/// ([`Took`]).
 fn decide_on_a_cold_slot(
     clock: &AtomicU8,
     steer: u8,
     cold: &Arc<Plugin>,
     neighbour: &Arc<Plugin>,
     budget_micros: u32,
-) -> std::time::Duration {
+) -> Took {
     let bound = cold.bind();
     let filters: Vec<Box<dyn smg_grand_central::engine::Filter>> =
         vec![Box::new(WasmFilter::new(bound.clone(), None))];
@@ -48,24 +61,32 @@ fn decide_on_a_cold_slot(
     profile.scorers = scorers;
     let engine = single_engine(profile);
     cold.forget_instance();
-    clock.store(steer, Ordering::Relaxed);
-    let (wall, cpu) = (std::time::Instant::now(), bound_clock());
     let mut request_facts = facts(1);
     request_facts.budget_micros = budget_micros;
+    let (pool_facts, candidates) = (four(), pool(4));
+    let (constraints, mut scratch) = (Constraints::default(), Scratch::new());
+    clock.store(steer, Ordering::Relaxed);
+    let (wall, cpu) = (std::time::Instant::now(), bound_clock());
     let decision = engine.decide(
         &request_facts,
-        &four(),
-        &pool(4),
-        &Constraints::default(),
-        &mut Scratch::new(),
+        &pool_facts,
+        &candidates,
+        &constraints,
+        &mut scratch,
     );
-    let off_the_cpu = off_cpu_since(wall, cpu);
+    // One reading of the wall clock's end serves both terms.
+    let on_the_wall = wall.elapsed();
+    let on_the_cpu = bound_clock().saturating_sub(cpu);
+    let took = Took {
+        on_the_wall,
+        off_the_cpu: on_the_wall.saturating_sub(on_the_cpu),
+    };
     clock.store(0, Ordering::Relaxed);
     assert!(
         matches!(decision, Decision::Pick(_)),
         "the fallbacks decide"
     );
-    off_the_cpu
+    took
 }
 
 /// An `init` its fuel does not end is ended at its bound on the wall clock.
@@ -221,7 +242,7 @@ fn a_lazy_init_that_burns_its_frame_out_is_charged_its_fuel_at_the_calibration()
             mode::LEAST_IN_FLIGHT,
         );
         let before = cold.stats().fuel_used;
-        let held = decide_on_a_cold_slot(&clock, 3, &cold, &neighbour, 100_000);
+        let held = decide_on_a_cold_slot(&clock, 3, &cold, &neighbour, 100_000).off_the_cpu;
         let s = cold.stats();
         // The init spins its frame out in a moment of wall time unless the
         // runner keeps its thread off the CPU: then its deadline on the wall
@@ -327,7 +348,8 @@ fn a_kept_lazy_init_is_charged_the_larger_of_its_terms_not_their_sum() {
             guest::record_guest(),
             mode::LEAST_IN_FLIGHT,
         );
-        let off_the_cpu = decide_on_a_cold_slot(&clock, 1, &cold, &neighbour, init_micros + 10_000);
+        let off_the_cpu =
+            decide_on_a_cold_slot(&clock, 1, &cold, &neighbour, init_micros + 10_000).off_the_cpu;
         // The init's time on the wall clock is its other term, and a runner that
         // holds the thread adds to it. What the thread was off the CPU past the
         // clock's naps is that hold: half of what the fuel term has over the
@@ -1084,14 +1106,21 @@ fn runtime_steered_for(steer: &Arc<AtomicU8>, asks: &Arc<AtomicU8>) -> Arc<Runti
 /// drawn, and the neighbour opened behind it is asked on what the decision
 /// has left. No budget is spent and the close rebuilds nothing, so a trap
 /// the rebuild would not meet again is counted all the same. The slack is
-/// the 90 ms decision: an instantiation held off its core that long reads
-/// as the clamp's.
+/// the 90 ms decision: an instantiation that takes that long on the wall
+/// clock reads as the clamp's, whether a runner held its thread off its
+/// core or slowed it there. The thread's own clock can count that time the
+/// thread's ([`loaded`] says where), so the witness is read on the wall
+/// clock, a term of the `init`'s charge. A try where a plugin of the
+/// decision counted its budget spent, in a decision that took half its
+/// budget or more on that clock, says so and is made again ([`tried`]).
+/// Every other read is asserted, and so is the last try's.
 #[test]
 fn a_cold_init_that_traps_short_of_its_clamp_is_its_own_failure() {
     const CASE: &str = "a cold init that traps short of its clamp";
-    const HELD: &str = "the decision's thread was off the CPU half its budget, the init's clamp";
+    const HELD: &str = "a plugin counted the decision's budget spent, and the decision took half its budget or more on the wall clock";
     const BUDGET_MICROS: u32 = 90_000;
-    // An instantiation held half the decision is near its clamp.
+    // Charges by time spend a budget of 90 ms no sooner than 90 ms have
+    // passed on the wall clock: the witness asks for half of them.
     let half = std::time::Duration::from_micros(u64::from(BUDGET_MICROS) / 2);
     tried(|made| {
         let clock = Arc::new(AtomicU8::new(0));
@@ -1113,7 +1142,8 @@ fn a_cold_init_that_traps_short_of_its_clamp_is_its_own_failure() {
         // makes that `init` trap; an `init` after it would go on. Ninety
         // milliseconds are below the init frame, so the remainder clamps it.
         asks.store(2, Ordering::Relaxed);
-        let mut held = decide_on_a_cold_slot(&clock, 4, &cold, &neighbour, BUDGET_MICROS) >= half;
+        let mut held =
+            decide_on_a_cold_slot(&clock, 4, &cold, &neighbour, BUDGET_MICROS).on_the_wall >= half;
         let (s, n) = (cold.stats(), neighbour.stats());
         let first = (
             (
@@ -1125,14 +1155,16 @@ fn a_cold_init_that_traps_short_of_its_clamp_is_its_own_failure() {
             cold.is_warm(),
             (n.answered, n.budget_spent),
         );
-        if first != ((0, 1, 0, 0), false, (2, 0)) && held && made < TRIES {
+        // The mark of a decision whose time spent its budget: a plugin of
+        // it counted the budget spent, which no made count does.
+        if (s.budget_spent != 0 || n.budget_spent != 0) && held && made < TRIES {
             made_again(CASE, HELD);
             return false;
         }
         assert_eq!(
             first.0,
             (0, 1, 0, 0),
-            "the trap is the init's own: no budget spent, no rebuild at the close (try {made}, a hold read: {held}): {s:?}"
+            "the trap is the init's own: no budget spent, no rebuild at the close (try {made}, half the budget on the wall clock: {held}): {s:?}"
         );
         assert!(!first.1, "the next decision's open tries the init");
         assert_eq!(
@@ -1142,17 +1174,18 @@ fn a_cold_init_that_traps_short_of_its_clamp_is_its_own_failure() {
         );
         // One failure a decision: the second crosses the threshold of two.
         asks.store(2, Ordering::Relaxed);
-        held = decide_on_a_cold_slot(&clock, 4, &cold, &neighbour, BUDGET_MICROS) >= half;
+        held =
+            decide_on_a_cold_slot(&clock, 4, &cold, &neighbour, BUDGET_MICROS).on_the_wall >= half;
         let s = cold.stats();
         let second = (s.budget_spent, s.instantiations - loaded, s.breaker_opens);
-        if second != (0, 2, 1) && held && made < TRIES {
+        if s.budget_spent != 0 && held && made < TRIES {
             made_again(CASE, HELD);
             return false;
         }
         assert_eq!(
             second,
             (0, 2, 1),
-            "the second decision's trap is the second failure (try {made}, a hold read: {held}): {s:?}"
+            "the second decision's trap is the second failure (try {made}, half the budget on the wall clock: {held}): {s:?}"
         );
         true
     });
