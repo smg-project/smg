@@ -2015,7 +2015,10 @@ fn combine_ranked(
             .scorer
             .score_front(facts, candidates, kept, kept, stage);
         if said == ScoreFront::Whole {
-            // It was handed every row: its plain answer is its word.
+            // It was handed every row: its plain answer is its word. A row
+            // that answer leaves unwritten reads nothing, as in the zeroed
+            // buffer the whole pass hands: not a score the front ask wrote.
+            stage.fill(0.0);
             stage_band = weighted.scorer.score(facts, candidates, kept, stage);
             said = ScoreFront::Unsaid;
         }
@@ -2103,8 +2106,10 @@ fn combine_ranked(
 /// puts fewer in front where they still fill the targets ([`fewer`]) and no
 /// stage has parted them since they stood in front. The profile's tie band
 /// comes back, and how many rows stand in front at the
-/// end: their sums are written among the rows' then, and a row a later rank
-/// left behind keeps what the ranks asked of every row gave it. Until then
+/// end: their sums are written among the rows' then. A row a later rank
+/// left behind keeps the sum it first stood in front with: what the leading
+/// stages gave it through the rank that parted the rows, the share of a
+/// stage that orders nothing among them, unasked. Until then
 /// each row in front holds its sum in the stage's buffer, behind the scores
 /// a stage writes of those rows: room the rank's own ask took. A stage
 /// asked here is shown `kept` beside the rows in front, the rows the ranks
