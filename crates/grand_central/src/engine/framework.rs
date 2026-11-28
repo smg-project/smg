@@ -2716,7 +2716,8 @@ impl<'a> Set<'a> {
     /// Whether the set holds the single plan's whole pool: no class
     /// narrows it and no rule of the `epd` plan reads its rows, so the
     /// profile's filters alone decide which rows stand. A whole pass asks
-    /// the profile's fold about such a set alone ([`run_whole`]).
+    /// the profile's fold about such a set alone ([`run_whole`]), and so
+    /// does the pass of a request an assignment places ([`Engine::assign`]).
     const fn plain(&self) -> bool {
         self.class.is_none() && self.partnered.is_none() && !self.encode
     }
@@ -3132,10 +3133,12 @@ fn leads(
         .any(|c| tests.keeps(facts, c, cx))
 }
 
-/// The filter half of a plain request's whole pass by the profile's one
-/// test of a row, where the build folded its filters into one
-/// ([`RowTests::of`]): the rows every filter keeps, in the pool's order, are
-/// left in `kept`. Says whether a row stands.
+/// The filter half of a pass over the single plan's whole pool by the
+/// profile's one test of a row, where the build folded its filters into one
+/// ([`RowTests::of`]): a plain request's whole pass ([`run_whole`]), and the
+/// pass of a request its binding's assignment places ([`Engine::assign`]).
+/// The rows every filter keeps, in the pool's order, are left in `kept`.
+/// Says whether a row stands.
 ///
 /// Where one does, these are the rows the staged pass leaves ([`filter`]).
 /// A row every filter keeps outlives every stage, so no stage empties the
@@ -7535,12 +7538,14 @@ impl Engine {
             }
             let opened = profile.open(facts, candidates, pool);
             if placed() {
-                return self.assign(profile, index, *placing, facts, pool, set, cx, scratch);
+                return self
+                    .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
             }
             Some(opened)
         } else if marks.by_assignment() {
             if placed() {
-                return self.assign(profile, index, *placing, facts, pool, set, cx, scratch);
+                return self
+                    .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
             }
             None
         } else {
@@ -7738,7 +7743,9 @@ impl Engine {
         let keyed = !facts.session_key.is_none();
         let rule = binding.sessions.as_ref().filter(|_| keyed);
         if marks.by_assignment() && rule.is_none() {
-            return Some(self.assign(profile, index, placing, facts, pool, set, cx, scratch));
+            return Some(
+                self.assign::<true>(profile, index, placing, facts, pool, set, cx, scratch),
+            );
         }
         if marks.keyed()
             && vetoed::keeps_its_key(binding, placing, entry.vetoed, facts)
@@ -8174,12 +8181,24 @@ impl Engine {
     /// places the request, as it places a keyed request with no routable
     /// pin. Nothing is pinned. Out of line, so a profile with a picker of
     /// its own keeps the engine's decision path as it was.
+    ///
+    /// `WHOLE` says the set is the single plan's whole pool
+    /// ([`Set::plain`]), as the plan's own entries hand it. The filter half
+    /// is then the whole pass's ([`run_whole`]): where the build folded the
+    /// profile's filters into one test of a row, it is one pass of that
+    /// test ([`keep_folded`]), asked where one of the pool's first rows
+    /// passes it ([`leads`]). The stages run one by one where that pass
+    /// keeps no row and where the profile holds a filter the engine does
+    /// not fold ([`single_survivors`]). The rows left for the assignment's
+    /// stage are the same either way, in the pool's order. Without `WHOLE`
+    /// the set is a side's of a pair ([`Self::placed_side`]): its own rules
+    /// stand ahead of the profile's, and the stages run as they did.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
     )]
-    fn assign(
+    fn assign<const WHOLE: bool>(
         &self,
         profile: &Profile,
         index: u16,
@@ -8190,9 +8209,23 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
+        debug_assert!(!WHOLE || set.plain(), "a side's set is not the whole pool");
         let buf = &mut scratch.single;
-        if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
-            return answer;
+        let candidates = set.candidates;
+        let folded = WHOLE
+            && self.row_tests[usize::from(index)].is_some_and(|tests| {
+                let tests = tests.asked(facts, cx);
+                leads(tests, facts, candidates, cx) && {
+                    // The fold's pass asks for the buffers' room first, as
+                    // the whole pass's does.
+                    buf.reserve(candidates.len());
+                    keep_folded(tests, facts, candidates, cx, &mut buf.kept)
+                }
+            });
+        if !folded {
+            if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
+                return answer;
+            }
         }
         self.place(profile, index, assignment, facts, pool, set, cx, buf)
     }
@@ -8634,7 +8667,7 @@ impl Engine {
                 .decide_with_session::<false, true, DECODE, false>(
                     profile, index, rule, placing, facts, pool, set, cx, scratch,
                 ),
-            _ => self.assign(profile, index, placing, facts, pool, set, cx, scratch),
+            _ => self.assign::<false>(profile, index, placing, facts, pool, set, cx, scratch),
         };
         if DECODE {
             std::mem::swap(&mut scratch.single, &mut scratch.decode);
