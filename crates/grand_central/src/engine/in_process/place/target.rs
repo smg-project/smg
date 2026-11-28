@@ -100,8 +100,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, ADMITS, PLACES, TARGET_WORKER},
         framework::{EncodeItems, ShedOver},
-        in_process::{pair::shed_over, Loaded},
-        list_cell::LentList,
+        in_process::{lists::LentList, pair::shed_over, Loaded},
         view::Role,
         Demands, EncodeLists, PairLists, WorkerLists,
     },
