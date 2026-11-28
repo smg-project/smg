@@ -42,9 +42,9 @@ pub(crate) struct MoonVitParams {
     pub in_patch_limit: usize,
     /// Maximum patches along one spatial dimension.
     pub patch_limit_on_one_side: usize,
-    /// Normalization mean (the config's, else CLIP's).
+    /// Normalization mean (the config's, else the processor's compiled-in default).
     pub mean: [f64; 3],
-    /// Normalization std (the config's, else CLIP's).
+    /// Normalization std (the config's, else the processor's compiled-in default).
     pub std: [f64; 3],
 }
 
@@ -73,8 +73,17 @@ impl MoonVitParams {
                 .get_extra::<usize>("patch_limit_on_one_side")
                 .unwrap_or(self.patch_limit_on_one_side)
                 .max(1),
-            mean: config.get_image_mean(),
-            std: config.get_image_std(),
+            // A config that names no mean or no std keeps the family's own.
+            mean: if config.image_mean.is_some() {
+                config.get_image_mean()
+            } else {
+                self.mean
+            },
+            std: if config.image_std.is_some() {
+                config.get_image_std()
+            } else {
+                self.std
+            },
         }
     }
 
