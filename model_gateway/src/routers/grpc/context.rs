@@ -800,19 +800,24 @@ impl ExecutionPlan {
         }
     }
 
-    /// Serialized wire size of the built request(s), for the release metric.
-    pub(crate) fn wire_len(&self) -> usize {
+    /// Serialized wire size of the built request(s), for the release metric:
+    /// each request's encoded length to the byte, at a count of its prompt
+    /// ids in place of prost's walk of them, which takes the ids out of the
+    /// request and puts them back.
+    pub(crate) fn wire_len(&mut self) -> usize {
         match self {
-            Self::Single(request) => request.wire_len(),
+            Self::Single(request) => request.counted_wire_len(),
             Self::PrefillDecode(request) | Self::EncodePrefillDecode { request } => {
-                request.wire_len()
+                request.counted_wire_len()
             }
-            Self::Batch { requests, .. } => {
-                requests.iter().map(ProtoGenerateRequest::wire_len).sum()
-            }
-            Self::EmbedBatch { requests, .. } => {
-                requests.iter().map(ProtoEmbedRequest::wire_len).sum()
-            }
+            Self::Batch { requests, .. } => requests
+                .iter_mut()
+                .map(ProtoGenerateRequest::counted_wire_len)
+                .sum(),
+            Self::EmbedBatch { requests, .. } => requests
+                .iter_mut()
+                .map(ProtoEmbedRequest::counted_wire_len)
+                .sum(),
         }
     }
 

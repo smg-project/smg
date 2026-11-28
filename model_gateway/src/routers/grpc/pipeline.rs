@@ -760,7 +760,11 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
-            let BuildOutput { plan, spec, stamp } = build;
+            let BuildOutput {
+                mut plan,
+                spec,
+                stamp,
+            } = build;
 
             // Build boundary: the parsed request drops inside into_dispatch —
             // the dispatch phase has no field that could carry it. The built
