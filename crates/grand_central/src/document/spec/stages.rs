@@ -93,10 +93,13 @@ pub enum AffinitySource {
     /// The record of the prefixes sent alone.
     Predictor,
     /// Each worker by what it has: its cache events where it publishes
-    /// them, and the prefixes sent to it where it does not. A request
-    /// hashed by its text reads the prefixes sent to every worker: cache
-    /// events are token blocks. A single request of token ids under a
-    /// model whose index holds a block is read from the index alone.
+    /// them, and the prefixes sent to it where it does not. That is for a
+    /// request no placement map names: under a hash index a single request
+    /// whose host lends its map is named by that map alone. Of the others,
+    /// a request hashed by its text reads the prefixes sent to every
+    /// worker, since cache events are token blocks, and a single request
+    /// of token ids under a model whose index holds a block is read from
+    /// the index alone.
     #[default]
     Merged,
 }
