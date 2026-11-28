@@ -384,9 +384,10 @@ mod tests {
     /// whose label names another policy says so once, and so does one whose
     /// label names no policy. The classic step, which follows the engine's
     /// here, writes none of these lines.
-    #[traced_test]
     #[tokio::test]
     async fn under_the_engine_a_worker_of_any_role_gets_no_classic_policy() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         use crate::{app_context::AppContextBuilder, routers::common::snapshot::WorkerMonitor};
 
         let roles = [
@@ -401,7 +402,7 @@ mod tests {
         ];
         let wanted = format!("Worker label policy of model {MODEL} is not what places");
         let written = |count: usize| {
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let named = lines.iter().filter(|line| line.contains(&wanted));
                 match named.filter(|line| line.contains("WARN")).count() {
                     found if found == count => Ok(()),
@@ -683,9 +684,10 @@ mod tests {
         assert!(logs_contain("ipc:///tmp/smg-zmq/a.ipc"));
     }
 
-    #[traced_test]
     #[test]
     fn kv_event_capable_and_non_cache_aware_workers_stay_quiet() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         // gRPC has the KV-event stream, so cache_aware is served in full...
         UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
             "glm-5.2",
@@ -699,7 +701,7 @@ mod tests {
             false,
         );
 
-        assert!(!logs_contain("has no KV-event stream"));
+        assert!(!logs.contain("has no KV-event stream"));
     }
 
     /// One value per side of a pair: the prefill side's, then the decode

@@ -6682,9 +6682,10 @@ pub(crate) mod tests {
     /// connector's pick, which takes any engine, rather than pinned where the
     /// connector may refuse it, and each such request is logged at debug; a
     /// key whose rank the connection places keeps it.
-    #[tracing_test::traced_test]
     #[test]
     fn a_key_whose_rank_the_connection_cannot_place_is_left_to_the_connector() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let workers = grouped_worker("ipc:///tmp/partial.ipc", 4);
         let hash = |ranks: usize, key: &str| {
             attempt_on(GroupedDpSticky::Hash, &workers, Some(ranks), Some(key))
@@ -6702,7 +6703,7 @@ pub(crate) mod tests {
         assert!((1..32).contains(&left), "keys on either side: {left} left");
         // One debug line per request left to the connector, naming the
         // worker, its size and the ranks its connection places.
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let logged: Vec<&&str> = lines
                 .iter()
                 .filter(|line| line.contains("keeps the connector's pick"))

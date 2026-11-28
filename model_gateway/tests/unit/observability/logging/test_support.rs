@@ -140,3 +140,69 @@ impl<S: tracing::Subscriber> Layer<S> for RefusalLineCounter {
         }
     }
 }
+
+/// The bytes a test's log layer wrote.
+#[derive(Clone, Default)]
+pub(crate) struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl Capture {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().clone()).expect("utf-8 lines")
+    }
+}
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Capture {
+        self.clone()
+    }
+}
+
+/// Every line this thread writes until the value drops, of every crate and
+/// at every level, in the plain line format with its fields: what a test
+/// reads to prove that a line, or a secret, is NOT written. The buffer of
+/// `traced_test` holds only the targets that begin with this crate's name,
+/// so an absence read there says nothing of what any other crate writes.
+#[must_use = "dropping the value uninstalls the subscriber"]
+pub(crate) struct EveryLine {
+    capture: Capture,
+    _subscriber: TestSubscriber,
+}
+
+/// This thread's lines from here on, of every crate and level.
+pub(crate) fn every_line() -> EveryLine {
+    let capture = Capture::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(capture.clone())
+        .with_ansi(false);
+    EveryLine {
+        capture,
+        _subscriber: test_subscriber(layer),
+    }
+}
+
+impl EveryLine {
+    /// Whether a line written so far holds `text`.
+    pub(crate) fn contain(&self, text: &str) -> bool {
+        self.capture.text().lines().any(|line| line.contains(text))
+    }
+
+    /// `judge` over the lines written so far; its error fails the test.
+    pub(crate) fn assert(&self, judge: impl Fn(&[&str]) -> Result<(), String>) {
+        let text = self.capture.text();
+        let lines: Vec<&str> = text.lines().collect();
+        judge(&lines).expect("the judge of the lines");
+    }
+}

@@ -6138,9 +6138,10 @@ mod tests {
     /// masked (the URL's userinfo whole), and the request-sent event line
     /// the same; a worker registered without them keeps its header byte for
     /// byte (the tests beside this one read it so).
-    #[tracing_test::traced_test]
     #[tokio::test]
     async fn the_routed_worker_header_and_the_event_mask_a_workers_credentials() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let (url, _cap) = spawn_capture_stub("application/json", "{}").await;
         let with_secret = url.replacen("http://", "http://user:secret@", 1);
         let router = streaming_router(
@@ -6153,8 +6154,8 @@ mod tests {
 
         assert_eq!(header, url.replacen("http://", "http://***@", 1));
         assert!(!header.contains("secret"), "{header}");
-        assert!(!logs_contain("secret"));
-        assert!(logs_contain(&url.replacen("http://", "http://***@", 1)));
+        assert!(!logs.contain("secret"));
+        assert!(logs.contain(&url.replacen("http://", "http://***@", 1)));
     }
 
     #[tokio::test]

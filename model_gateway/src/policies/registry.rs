@@ -3150,8 +3150,9 @@ mod tests {
     /// The sticky decision line and the two removal lines name a worker
     /// registered with a password and a query token by its masked address.
     #[test]
-    #[traced_test]
     fn the_debug_lines_name_a_worker_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         // What tells each line among the test's lines.
         const LINES: [(&str, &str); 3] = [
             ("the sticky decision", "Sticky routing decision"),
@@ -3188,7 +3189,7 @@ mod tests {
         registry.set_prefill_policy(cache_aware_policy());
         registry.remove_worker_from_pd_cache_aware(&address("w4"));
 
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let written = |told_by: &str| -> Vec<&str> {
                 lines
                     .iter()
@@ -3376,8 +3377,9 @@ mod tests {
     }
 
     #[test]
-    #[traced_test]
     fn busy_worker_does_not_respill_idle_key() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let info = SelectWorkerInfo {
             rid_key: Some("convD"),
@@ -3394,8 +3396,8 @@ mod tests {
             WorkerLoadGuard::with_key(workers[pinned].clone(), None),
         ];
         assert_eq!(reg.select_worker(&policy, &workers, &info), Some(pinned));
-        assert!(logs_contain("occupied_hit"));
-        assert!(!logs_contain("cap_respill"));
+        assert!(logs.contain("occupied_hit"));
+        assert!(!logs.contain("cap_respill"));
     }
 
     #[test]
@@ -4293,9 +4295,10 @@ mod tests {
     /// The PD bucket init reaches a bucket prefill policy by its type: the
     /// partition exists after it, so the largest size is placed in the last
     /// range and not by the no-partition fallback.
-    #[traced_test]
     #[test]
     fn init_pd_bucket_policies_reaches_the_bucket_policy() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(Arc::new(BucketPolicy::with_config(BucketConfig {
             balance_abs_threshold: usize::MAX,
@@ -4310,9 +4313,7 @@ mod tests {
 
         registry.init_pd_bucket_policies(&prefill);
 
-        assert!(logs_contain(
-            "Initializing prefill bucket policy with 3 workers"
-        ));
+        assert!(logs.contain("Initializing prefill bucket policy with 3 workers"));
         let text = "a".repeat(10_000);
         let info = SelectWorkerInfo {
             request_text: Some(&text),
@@ -4327,7 +4328,7 @@ mod tests {
             "http://prefill-3:8000",
             "the largest size falls in the last range of the even split"
         );
-        assert!(!logs_contain("No bucket found for model"));
+        assert!(!logs.contain("No bucket found for model"));
     }
 
     /// Every kind the factory builds by name, set on both sides of a pair:
@@ -4335,9 +4336,10 @@ mod tests {
     /// two init calls hand their workers, so a registration lists a side's
     /// workers for every kind that reads them. A kind the factory learns is
     /// added to the list here.
-    #[traced_test]
     #[test]
     fn pd_lists_read_names_the_sides_the_init_calls_hand_their_workers() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         const KINDS: [&str; 10] = [
             "random",
             "round_robin",
@@ -4375,7 +4377,7 @@ mod tests {
             registry.init_pd_bucket_policies(&prefill);
 
             let read = registry.pd_lists_read();
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let handed = |role: &str| {
                     let start = format!("Initializing {role} ");
                     let end = format!("policy with {count} workers");

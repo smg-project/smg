@@ -447,9 +447,10 @@ fn a_marker_out_of_place_has_a_label_of_its_own_and_counts_the_output_as_malform
     );
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn a_marker_in_an_output_run_past_the_models_end_is_no_run_and_writes_a_debug_line() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // The request ran the output past the model's own end: the two closes the tail wrote
     // are kept as text like any marker out of place, counted apart from the runs, and the
     // output is clean. One line says so, at debug.
@@ -489,8 +490,8 @@ fn a_marker_in_an_output_run_past_the_models_end_is_no_run_and_writes_a_debug_li
     );
     assert!(!scrape.contains(MALFORMED), "{scrape}");
     assert!(!scrape.contains(MALFORMED_BYTES), "{scrape}");
-    assert!(!logs_contain("did not read the whole output"));
-    logs_assert(|lines: &[&str]| {
+    assert!(!logs.contain("did not read the whole output"));
+    logs.assert(|lines: &[&str]| {
         let line = lines
             .iter()
             .find(|line| line.contains("req-past-the-end"))
@@ -797,9 +798,10 @@ fn a_span_without_the_fields_and_no_span_take_nothing() {
     mark_failed(&Span::none(), &AtomicBool::new(false), "qwen3", 1);
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn malformed_lines_take_from_a_bucket_per_reason() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // Forty outputs whose first run is an unterminated region drain that reason's bucket on
     // the table; an output whose first run is of another reason still writes its line, and
     // counts none of the forty's suppressed lines as its own.
@@ -836,7 +838,7 @@ fn malformed_lines_take_from_a_bucket_per_reason() {
             },
         );
     });
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let flow = lines
             .iter()
             .filter(|line| line.contains("req-unterminated-flow"))
@@ -1117,9 +1119,10 @@ fn a_refused_message_is_counted_by_its_reason_and_not_as_an_output() {
     assert!(!scrape.contains(OUTPUTS), "{scrape}");
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn a_malformed_output_writes_one_line_with_the_first_run() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let _scrape = rendered(|| {
         let mut tally = Tally::default();
         tally.see(&Event::Content(Text::uncounted("Hello ")), false);
@@ -1137,22 +1140,21 @@ fn a_malformed_output_writes_one_line_with_the_first_run() {
             },
         );
     });
-    assert!(logs_contain(
-        "Symphony did not read the whole output as content, reasoning and calls"
-    ));
-    assert!(logs_contain("request_id=\"req-line\""));
-    assert!(logs_contain("table=\"plain\""));
-    assert!(logs_contain("reason=\"invalid_arguments\""));
-    assert!(logs_contain("at=6"));
-    assert!(logs_contain("choice=1"));
+    assert!(logs.contain("Symphony did not read the whole output as content, reasoning and calls"));
+    assert!(logs.contain("request_id=\"req-line\""));
+    assert!(logs.contain("table=\"plain\""));
+    assert!(logs.contain("reason=\"invalid_arguments\""));
+    assert!(logs.contain("at=6"));
+    assert!(logs.contain("choice=1"));
     // The run's text is model output: no line at any level carries it.
-    assert!(!logs_contain("not a call"));
-    assert!(!logs_contain("excerpt"));
+    assert!(!logs.contain("not a call"));
+    assert!(!logs.contain("excerpt"));
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn a_clean_output_writes_no_line() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let _scrape = rendered(|| {
         let mut tally = Tally::default();
         tally.see(&Event::Content(Text::uncounted("Hello")), false);
@@ -1166,12 +1168,13 @@ fn a_clean_output_writes_no_line() {
             },
         );
     });
-    assert!(!logs_contain("req-quiet"));
+    assert!(!logs.contain("req-quiet"));
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn suppressed_calls_write_no_line() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let _scrape = rendered(|| {
         let mut tally = Tally::default();
         tally.see(&call_start(0, "<tool_call>"), true);
@@ -1186,7 +1189,7 @@ fn suppressed_calls_write_no_line() {
             },
         );
     });
-    assert!(!logs_contain("req-dropped"));
+    assert!(!logs.contain("req-dropped"));
 }
 
 fn dropped(text: &str, tokens: u32, why: DropReason) -> Event<'static> {
@@ -1266,9 +1269,10 @@ fn an_output_of_no_bytes_is_empty_with_the_engines_finish() {
 
 /// The empty lines have a bucket of their own: a flow of empty outputs past the burst
 /// suppresses no malformed line, whose `suppressed_lines` keeps counting malformed lines alone.
-#[tracing_test::traced_test]
 #[test]
 fn empty_lines_take_from_a_bucket_of_their_own() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let empties: u32 = 40;
     rendered(|| {
         for choice in 0..empties {
@@ -1298,7 +1302,7 @@ fn empty_lines_take_from_a_bucket_of_their_own() {
             },
         );
     });
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let empty_lines = lines
             .iter()
             .filter(|line| line.contains("req-empty-flow"))
@@ -1321,9 +1325,10 @@ fn empty_lines_take_from_a_bucket_of_their_own() {
     });
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn whitespace_before_text_or_a_call_is_not_an_empty_output() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let scrape = rendered(|| {
         let mut text = Tally::default();
         text.see(&dropped("\n", 1, DropReason::Whitespace), false);
@@ -1357,8 +1362,8 @@ fn whitespace_before_text_or_a_call_is_not_an_empty_output() {
         line_with(&scrape, OUTPUTS, &["table=\"qwen3\"", "outcome=\"empty\""])
             .is_none_or(|line| line.ends_with(" 0"))
     );
-    assert!(!logs_contain("req-text"));
-    assert!(!logs_contain("req-call"));
+    assert!(!logs.contain("req-text"));
+    assert!(!logs.contain("req-call"));
 }
 
 #[test]
@@ -1416,9 +1421,10 @@ fn undeclared_call(index: u32, name: &str) -> [Event<'static>; 2] {
     ]
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn a_call_to_an_undeclared_function_is_an_outcome_of_its_own_and_the_line_names_it() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     assert_eq!(REASONS[UNKNOWN_TOOL_REASON], "unknown_tool");
     assert_eq!(
         reason_index(MalformedReason::UnknownTool),
@@ -1468,23 +1474,24 @@ fn a_call_to_an_undeclared_function_is_an_outcome_of_its_own_and_the_line_names_
         !scrape.contains(MALFORMED_BYTES),
         "no refused bytes to observe: {scrape}"
     );
-    assert!(logs_contain(
+    assert!(logs.contain(
         "Symphony read a call to a function the request did not declare; the call went out as the model named it"
     ));
-    assert!(logs_contain("outcome=\"unknown_tool\""));
-    assert!(logs_contain("table=\"qwen3\""));
-    assert!(logs_contain("tool=\"math_pow\""));
-    assert!(logs_contain("tool_bytes=8"));
-    assert!(logs_contain("undeclared_calls=1"));
-    assert!(logs_contain("at=5"));
-    assert!(logs_contain("tool_calls=1"));
-    assert!(logs_contain("request_id=\"req-undeclared\""));
-    assert!(!logs_contain("did not read the whole output"));
+    assert!(logs.contain("outcome=\"unknown_tool\""));
+    assert!(logs.contain("table=\"qwen3\""));
+    assert!(logs.contain("tool=\"math_pow\""));
+    assert!(logs.contain("tool_bytes=8"));
+    assert!(logs.contain("undeclared_calls=1"));
+    assert!(logs.contain("at=5"));
+    assert!(logs.contain("tool_calls=1"));
+    assert!(logs.contain("request_id=\"req-undeclared\""));
+    assert!(!logs.contain("did not read the whole output"));
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn every_undeclared_call_is_a_run_and_the_output_counts_once_under_the_first_name() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let scrape = rendered(|| {
         let mut tally = Tally::default();
         for event in undeclared_call(0, "lookup_v2") {
@@ -1518,16 +1525,17 @@ fn every_undeclared_call_is_a_run_and_the_output_counts_once_under_the_first_nam
     )
     .expect("the reason counter");
     assert!(runs.ends_with(" 2"), "{runs}");
-    assert!(logs_contain("undeclared_calls=2"));
-    assert!(logs_contain("tool=\"lookup_v2\""));
-    assert!(!logs_contain("tool=\"look_up\""));
-    assert!(logs_contain("tool_calls=3"));
-    assert!(logs_contain("at=0"));
+    assert!(logs.contain("undeclared_calls=2"));
+    assert!(logs.contain("tool=\"lookup_v2\""));
+    assert!(!logs.contain("tool=\"look_up\""));
+    assert!(logs.contain("tool_calls=3"));
+    assert!(logs.contain("at=0"));
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn an_undeclared_call_beside_a_refused_run_leaves_the_output_malformed() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let scrape = rendered(|| {
         let mut tally = Tally::default();
         for event in undeclared_call(0, "lookup_v2") {
@@ -1575,18 +1583,14 @@ fn an_undeclared_call_beside_a_refused_run_leaves_the_output_malformed() {
     let count = line_with(&scrape, &format!("{MALFORMED_BYTES}_count"), &[])
         .expect("the refused bytes observed");
     assert!(count.ends_with(" 1"), "{count}");
-    assert!(logs_contain(
-        "Symphony did not read the whole output as content, reasoning and calls"
-    ));
+    assert!(logs.contain("Symphony did not read the whole output as content, reasoning and calls"));
     // The line's first run is the refused one, after the undeclared call's 20 bytes; the
     // event of no bytes before that call is not a run the line locates.
-    assert!(logs_contain("reason=\"unterminated_region\""));
-    assert!(logs_contain("at=20 bytes=12"));
-    assert!(!logs_contain("reason=\"unknown_tool\""));
-    assert!(logs_contain("reasons=unterminated_region,unknown_tool"));
-    assert!(!logs_contain(
-        "Symphony read a call to a function the request did not declare"
-    ));
+    assert!(logs.contain("reason=\"unterminated_region\""));
+    assert!(logs.contain("at=20 bytes=12"));
+    assert!(!logs.contain("reason=\"unknown_tool\""));
+    assert!(logs.contain("reasons=unterminated_region,unknown_tool"));
+    assert!(!logs.contain("Symphony read a call to a function the request did not declare"));
 }
 
 #[tracing_test::traced_test]
@@ -1613,9 +1617,10 @@ fn a_long_undeclared_name_is_cut_on_the_line_with_its_whole_length_beside_it() {
     assert!(logs_contain("tool_bytes=80"));
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn unknown_tool_lines_take_from_a_bucket_of_their_own() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let flow: u32 = 40;
     rendered(|| {
         for choice in 0..flow {
@@ -1648,7 +1653,7 @@ fn unknown_tool_lines_take_from_a_bucket_of_their_own() {
             },
         );
     });
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let written = lines
             .iter()
             .filter(|line| line.contains("req-undeclared-flow"))
@@ -1671,9 +1676,10 @@ fn unknown_tool_lines_take_from_a_bucket_of_their_own() {
     });
 }
 
-#[tracing_test::traced_test]
 #[test]
 fn a_scrape_takes_its_lines_from_series_of_its_own() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // One scrape drains a table's bucket for a reason; the next scrape's first line of that
     // reason, on the same table, is written and counts no suppressed line: the series are
     // the scrape's own, not the binary's, so a flow in one test starves no other.
@@ -1712,7 +1718,7 @@ fn a_scrape_takes_its_lines_from_series_of_its_own() {
             },
         );
     });
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let written = lines
             .iter()
             .filter(|line| line.contains("req-flow-of-another-scrape"))

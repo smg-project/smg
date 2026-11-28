@@ -2206,9 +2206,10 @@ mod tests {
 
     /// The start says that the option moves nothing, once. The option's
     /// other readers say nothing.
-    #[traced_test]
     #[tokio::test]
     async fn the_start_alone_says_once_that_the_option_moves_nothing() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         use crate::config::validation::ConfigValidator;
 
         const LINE: &str = "Grand Central on and placing no request: mode = openai";
@@ -2216,12 +2217,12 @@ mod tests {
         assert!(PolicyRegistry::of_config(&config).keeps_classic_policies());
         assert_eq!(config.pd_pairing_in_force(), config.pd_pairing_mode);
         ConfigValidator::validate_policy_document(&config).expect("no document to refuse");
-        assert!(!logs_contain(LINE), "a reader other than the start said it");
+        assert!(!logs.contain(LINE), "a reader other than the start said it");
 
         AppContext::from_config(config, 30, None, None)
             .await
             .expect("the gateway starts");
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             match lines.iter().filter(|line| line.contains(LINE)).count() {
                 1 => Ok(()),
                 said => Err(format!("the start said the line {said} times")),
@@ -2235,9 +2236,10 @@ mod tests {
     /// engine and says no line of the index: not at its step with Grand
     /// Central off, under the tree kind or over a supplied document, not
     /// where the check refuses the start, and not where the gateway starts.
-    #[traced_test]
     #[tokio::test]
     async fn the_start_under_the_hash_index_runs_its_engine_and_says_nothing_of_it() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         use crate::config::{validation::ConfigValidator, CacheIndexKind, PolicyConfig};
 
         const LINE: &str = "cache_index = hash";
@@ -2280,7 +2282,7 @@ mod tests {
             ..hashed.clone()
         };
         assert!(matches!(step(&supplied), Ok(Some(_))));
-        assert!(!logs_contain(LINE), "a step of the start said it");
+        assert!(!logs.contain(LINE), "a step of the start said it");
         // A setting the check refuses: the settings translate, and the start
         // ends by the refusal alone.
         let mut refused = hashed.clone();
@@ -2299,14 +2301,14 @@ mod tests {
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
             "the check refuses a selection temperature"
         );
-        assert!(!logs_contain(LINE), "a refused start said it");
+        assert!(!logs.contain(LINE), "a refused start said it");
 
         let context = AppContext::from_config(hashed, 30, None, None)
             .await
             .expect("the gateway starts");
         let registry = &context.policy_registry;
         assert!(registry.engine().is_some(), "the engine runs");
-        assert!(!logs_contain(LINE), "the start said it");
+        assert!(!logs.contain(LINE), "the start said it");
     }
 
     /// A request carries `view.max_block_hashes` block hashes at most, which
@@ -2315,9 +2317,10 @@ mod tests {
     /// engine and says so once, by the setting's name and the boundaries
     /// past. Its step says nothing with Grand Central off, under the tree
     /// kind, or over a supplied document, which states its own view.
-    #[traced_test]
     #[tokio::test]
     async fn the_start_says_once_which_boundaries_of_a_hash_index_key_no_request() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         use crate::config::{CacheIndexKind, PolicyConfig};
 
         const LINE: &str = "cache_index = hash";
@@ -2358,14 +2361,14 @@ mod tests {
             ..hashed.clone()
         };
         assert!(matches!(step(&supplied), Ok(Some(_))));
-        assert!(!logs_contain(LINE), "a step of the start said it");
+        assert!(!logs.contain(LINE), "a step of the start said it");
 
         let context = AppContext::from_config(hashed, 30, None, None)
             .await
             .expect("the gateway starts");
         let registry = &context.policy_registry;
         assert!(registry.engine().is_some(), "the engine runs");
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let said: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
             match said.as_slice() {
                 [line] if line.contains("WARN") && line.contains(SAID) => Ok(()),

@@ -4,7 +4,6 @@ use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_mesh::{gossip::NodeState, MergeStrategy, MeshKV};
 use smg_worker::identity::basic::WorkerType;
 use tokio::{sync::mpsc::error::TryRecvError, time::sleep};
-use tracing_test::traced_test;
 
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -473,8 +472,9 @@ async fn reconcile_recovers_missed_put_and_missed_tombstone() {
 }
 
 #[tokio::test]
-#[traced_test]
 async fn the_reconcile_pass_leaves_a_local_zmq_worker_alone_which_it_never_published() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // A host-local ZMQ worker has no key by design (it is never
     // published); its absent key is not a missed remote tombstone, so a
     // pass neither asks the registry to remove it nor warns of a refused
@@ -507,7 +507,7 @@ async fn the_reconcile_pass_leaves_a_local_zmq_worker_alone_which_it_never_publi
         "the pass re-asserts the published worker whose key is missing"
     );
     assert!(
-        !logs_contain("Refusing remote tombstone"),
+        !logs.contain("Refusing remote tombstone"),
         "a pass must not take the absent key of a worker this node never publishes \
              for a remote tombstone"
     );

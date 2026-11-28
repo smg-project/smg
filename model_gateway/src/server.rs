@@ -4565,14 +4565,15 @@ mod tests {
     /// listeners took until the deadline and no time is left, and by the
     /// shutdown task alone when its own drain ran to the deadline.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn work_given_up_on_at_the_deadline_is_said_once() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         // The drain lines so far that count one request in flight.
         let said_so_far = || {
             let said = std::cell::Cell::new(0);
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 said.set(
                     lines
                         .iter()
@@ -4626,8 +4627,9 @@ mod tests {
     /// exit ends with the listeners, takes no drain wait and writes no drain
     /// line.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn a_mutation_that_answers_inside_the_settle_window_holds_nothing() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         let tracker = InFlightRequestTracker::new();
@@ -4641,15 +4643,16 @@ mod tests {
         let signal = exit(&tracker, budget, WayOut::Signal, secs(2));
         let (times, ()) = tokio::join!(signal, answered);
         assert_eq!(times, (secs(7), secs(7)));
-        assert!(!logs_contain("Drain timed out"));
+        assert!(!logs.contain("Drain timed out"));
     }
 
     /// Work admitted after the shutdown task's drain ended that answers
     /// before the deadline is waited for, and nothing is said of it: the
     /// exit ends at its answer.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn work_that_ends_before_the_deadline_is_waited_for_and_not_said() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         let tracker = InFlightRequestTracker::new();
@@ -4665,7 +4668,7 @@ mod tests {
         let signal = exit(&tracker, budget, WayOut::Signal, secs(2));
         let (times, ()) = tokio::join!(signal, admitted);
         assert_eq!(times, (secs(7), secs(12)));
-        assert!(!logs_contain("Drain timed out"));
+        assert!(!logs.contain("Drain timed out"));
     }
 
     /// A listener's failure is said at its own instant, once, at error
@@ -4675,15 +4678,16 @@ mod tests {
     /// listener's failure is noted at its instant like the data listener's:
     /// the exit ends one drain after it.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn a_listeners_failure_is_said_at_its_own_instant() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         // The error lines so far that name the data listener, and the admin
         // listener, as the one that failed.
         let said_so_far = || {
             let said = std::cell::Cell::new((0, 0));
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let naming = |listener: &str| {
                     let field = format!("listener=\"{listener}\"");
                     lines

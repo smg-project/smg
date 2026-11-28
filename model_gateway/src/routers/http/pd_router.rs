@@ -5225,8 +5225,9 @@ mod tests {
     /// written another way. (The line about a prefill body drained in the
     /// background is written from a detached task, outside this capture.)
     #[tokio::test]
-    #[tracing_test::traced_test]
     async fn a_failed_calls_line_names_the_worker_masked_without_the_clients_url() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         use PdSide::{Decode, Prefill};
 
         // What a row's failing server does: nothing listens at its address;
@@ -5449,7 +5450,7 @@ mod tests {
             lines_wanted.push((what, url));
         }
 
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let mut wrong = wrong.clone();
             for (what, masked) in &lines_wanted {
                 let named: Vec<_> = lines
@@ -7748,8 +7749,9 @@ mod tests {
     /// A pair refused for running two transfer modes is named in the warning
     /// by masked addresses.
     #[test]
-    #[tracing_test::traced_test]
     fn a_pair_refused_for_its_transfer_modes_is_named_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let worker = |url: &str, worker_type, mode: &str| {
             BasicWorkerBuilder::new(url)
                 .worker_type(worker_type)
@@ -7769,10 +7771,10 @@ mod tests {
             "write",
         );
         assert!(PDRouter::moriio_pair(&prefill, &decode).is_err());
-        assert!(logs_contain(
+        assert!(logs.contain(
             "prefill http://***@10.0.0.1:8100 runs Read but decode http://***@10.0.0.2:8200 runs Write"
         ));
-        assert!(!logs_contain("s3cret"));
+        assert!(!logs.contain("s3cret"));
     }
 
     #[test]
