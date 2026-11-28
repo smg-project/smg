@@ -71,12 +71,6 @@ impl PrepareError {
     }
 }
 
-/// Tonic URIs use HTTP schemes; SMG registration uses a plain `grpc://` hint.
-pub(crate) fn worker_registration_url(url: &str) -> String {
-    url.strip_prefix("http://")
-        .map_or_else(|| url.to_owned(), |address| format!("grpc://{address}"))
-}
-
 /// Read capabilities obtained by the ordinary worker registration workflow.
 pub(crate) fn capability(worker: &dyn Worker) -> Option<proto::Capabilities> {
     serde_json::from_str(worker.metadata().spec.labels.get(CAPABILITY)?).ok()
