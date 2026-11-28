@@ -197,6 +197,38 @@ fn each_side_of_a_pair_follows_its_keys_pin_by_its_own_session() {
     assert_eq!(claims, (claimed, DecodeVerdict::CLAIMED));
 }
 
+/// A side of a pair whose key a full session table gave no room is placed
+/// as a new key's side is and says no verdict: the pick for the prefill
+/// side, the first target's pair for the decode side. Each side asks the
+/// table by its own session, so a pair can find room for one side alone.
+/// A side that says no verdict is written no pin by its dispatch.
+#[test]
+fn a_side_of_a_pair_a_full_table_gave_no_room_says_no_verdict() {
+    let engine = pair_session_engine(vec![least_requests_profile()], Assignment::Delegate);
+    let mut scratch = Scratch::new();
+    // The least loaded prefill is the second, the least loaded decode
+    // the third.
+    let sides = two_sides(&[5, 0, 5], &[5, 5, 0]);
+    let pinned = |facts: &RequestFacts<'_>| {
+        side_sessions(facts).map(|session| engine.sessions.pins(session).map(|pins| pins[0]))
+    };
+    // One room is left. The first pair's prefill side takes it and is
+    // claimed, and its decode side finds the table full.
+    engine.sessions().one_room_left();
+    let first = pair_request(Some(7));
+    let (places, verdicts) = pair_placed(&engine, &first, &sides, &mut scratch);
+    assert_eq!(places, (1, 2));
+    let claimed = SessionVerdict::Claimed(sides[0][1].id);
+    assert_eq!(verdicts, (claimed, DecodeVerdict::NONE));
+    assert_eq!(pinned(&first), [Some(sides[0][1].id), None]);
+    // The next key's pair finds it full on both sides.
+    let next = pair_request(Some(8));
+    let (places, verdicts) = pair_placed(&engine, &next, &sides, &mut scratch);
+    assert_eq!(places, (1, 2));
+    assert_eq!(verdicts, (SessionVerdict::None, DecodeVerdict::NONE));
+    assert_eq!(pinned(&next), [None, None]);
+}
+
 /// A side whose picker leaves the placement to the rule is placed by
 /// the rule's assignment, a request with a key and one with none
 /// alike: under `min_load` each side takes its fewest in flight. The
@@ -1853,11 +1885,15 @@ fn a_decode_side_left_out_under_a_picker_that_waits_for_the_rule_stops_a_debug_b
 /// pair follows both pins past the loads. A request with no key follows
 /// the loads and pins nothing.
 ///
-/// The workspace's test profile holds debug assertions, so it does not
-/// build this case. It is built under
+/// A debug build stops at the first engine this case builds, as the two
+/// cases above do. No hosted job builds the cases with debug assertions
+/// off: that side runs by hand, under
 /// `--config profile.dev.package.smg-grand-central.debug-assertions=false`.
-#[cfg(not(debug_assertions))]
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "on a side the rule's sides leave out")
+)]
 fn a_side_left_out_under_a_picker_that_waits_for_the_rule_is_the_rules_with_no_debug_stop() {
     for assignment in [Assignment::Delegate, Assignment::MinLoad] {
         for (sides, _) in ONE_SIDE {

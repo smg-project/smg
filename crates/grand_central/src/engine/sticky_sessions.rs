@@ -120,9 +120,9 @@ impl SessionRule {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionVerdict {
-    /// No sessions rule governed the decision, or its rule placed a request
-    /// of a key at its cap on another worker at the cap: its commit pins
-    /// nothing.
+    /// No sessions rule governed the decision, its rule placed a request of
+    /// a key at its cap on another worker at the cap, or a full table gave
+    /// its key no room: its commit pins nothing.
     #[default]
     None,
     /// The pin was taken, or the key was placed by the rule: the commit
@@ -287,8 +287,8 @@ struct Entry {
     /// The instant the key's pins expire on the decision clock: its rule's
     /// first sweep at or after the end of its idle time, or an end another
     /// interval wrote less than one interval past that ([`Entry::touch`]).
-    /// `u64::MAX` under a rule without a TTL, and `0` until a decision
-    /// reads the key.
+    /// `u64::MAX` under a rule without a TTL, and `0` until a read that
+    /// writes the key begins a life ([`SessionTable::lookup`]).
     expires_at_micros: u64,
     /// The newest decision instant that set the expiry and recovery rule.
     touched_at_micros: u64,
@@ -619,9 +619,13 @@ impl Entry {
                 let dated = self.dated_at(at);
                 if claimed_here {
                     // The lease went to the call's worker: its first
-                    // claim is withdrawn. Another lease's dispatch
-                    // here confirms the call's claim once this
-                    // returns, and the first claim stays a pin.
+                    // claim is withdrawn. A dispatch here reads as the
+                    // lease's own where it states no instant, or where
+                    // its instant and the claim's date are one in the
+                    // low 32 bits the claim keeps. Any other dispatch
+                    // here is another request's: it confirms the
+                    // call's claim once this returns, and the first
+                    // claim stays a pin.
                     if at == 0 || dated {
                         self.over = Over::None;
                         let held = self.pins.iter().position(|pin| *pin == target);
@@ -845,12 +849,13 @@ pub(crate) const RENAMED_WORKERS: usize = 4_096;
 /// The session table: the pins of the keys it holds, swept on the decision
 /// clock.
 ///
-/// A decision of a key takes one lock, the mutex of its key's shard. The
-/// read of the pins is a write: it renews the key's idle time, and starts a
-/// key over that is past its end, so a shard is behind a mutex and not a
-/// lock readers share. The claim of a key no pin takes is under the same
-/// mutex, and so is a dispatch. Two decisions meet on a mutex only where
-/// their keys fall in one shard.
+/// A decision of a key takes one lock, the mutex of its key's shard. A
+/// read of the pins can be a write: it renews the key's idle time or
+/// dates the key's oldest reader, and the read that begins a key's life
+/// starts a key over that is past its end. So a shard is behind a mutex
+/// and not a lock readers share. The claim of a key no pin takes is
+/// under the same mutex, and so is a dispatch. Two decisions meet on a
+/// mutex only where their keys fall in one shard.
 #[derive(Debug)]
 pub struct SessionTable {
     /// The shards, a power of two of them: a key's shard is named by the
