@@ -731,6 +731,14 @@ pub(crate) fn init_metrics() {
         "smg_router_tokens_total",
         "Total tokens processed by router_type, backend_type, model, endpoint, token_type (gRPC only); token_type is input, output, or cached (the prompt tokens the engine reports it served from its cache, a share of input counted again, so cached / input is the cache hit share the router's overlap prediction is judged by)"
     );
+    describe_counter!(
+        "smg_tenant_tokens_total",
+        "Worker-reported tokens by authenticated tenant, model, endpoint, and token_type on HTTP workers (opt-in via --tenant-token-metrics-enabled); token_type is input, output, cached, or cache_write, where cached and cache_write are subsets of input"
+    );
+    describe_counter!(
+        "smg_tenant_token_usage_outcomes_total",
+        "Selected HTTP responses eligible for per-tenant token metrics by authenticated tenant, model, endpoint, and outcome (reported, unreported, or interrupted)"
+    );
     describe_histogram!(
         "smg_router_generation_duration_seconds",
         "Total generation time by router_type, backend_type, model, endpoint (gRPC only): from the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes) to the answer's end, so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
@@ -2537,6 +2545,61 @@ impl Metrics {
     /// Set active MCP servers count
     pub fn set_mcp_servers_active(count: usize) {
         gauge!("smg_mcp_servers_active").set(count as f64);
+    }
+
+    /// Record the token-usage reporting outcome for a selected HTTP response
+    /// served to a configured `tenant_api_keys` tenant.
+    pub fn record_tenant_usage_outcome(
+        tenant_id: &str,
+        model_id: &str,
+        endpoint: &'static str,
+        outcome: &'static str,
+    ) {
+        let tenant = intern_string(tenant_id);
+        let model = intern_model_label(model_id);
+        counter!(
+            "smg_tenant_token_usage_outcomes_total",
+            "tenant" => tenant,
+            "model" => model,
+            "endpoint" => endpoint,
+            "outcome" => outcome
+        )
+        .increment(1);
+    }
+
+    /// Record worker-reported token counts for a selected HTTP response served
+    /// to a configured `tenant_api_keys` tenant. `cached_tokens` and
+    /// `cache_write_tokens` are subsets of `input_tokens`; omitted when the
+    /// protocol/response did not report them so absent stays distinct from zero.
+    pub fn record_tenant_tokens(
+        tenant_id: &str,
+        model_id: &str,
+        endpoint: &'static str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+    ) {
+        let tenant = intern_string(tenant_id);
+        let model = intern_model_label(model_id);
+        let record_type = |token_type: &'static str, value: u64| {
+            counter!(
+                "smg_tenant_tokens_total",
+                "tenant" => tenant.clone(),
+                "model" => model.clone(),
+                "endpoint" => endpoint,
+                "token_type" => token_type
+            )
+            .increment(value);
+        };
+        record_type(metrics_labels::TOKEN_INPUT, input_tokens);
+        record_type(metrics_labels::TOKEN_OUTPUT, output_tokens);
+        if let Some(cached) = cached_tokens {
+            record_type(metrics_labels::TOKEN_CACHED, cached);
+        }
+        if let Some(cache_write) = cache_write_tokens {
+            record_type(metrics_labels::TOKEN_CACHE_WRITE, cache_write);
+        }
     }
 }
 

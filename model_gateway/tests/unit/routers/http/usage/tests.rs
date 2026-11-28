@@ -1,0 +1,266 @@
+use super::*;
+use crate::observability::metrics::test_support::render_with_recorder;
+
+#[test]
+fn buffered_usage_extracts_chat_responses_and_messages_with_cache_fields() {
+    let chat = br#"{
+        "id": "chatcmpl-1",
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": 90}
+        }
+    }"#;
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, chat),
+        Some(ReportedUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+            cached_tokens: Some(90),
+            cache_write_tokens: None,
+        })
+    );
+
+    let responses = br#"{
+        "id": "resp-1",
+        "usage": {
+            "input_tokens": 200,
+            "output_tokens": 45,
+            "total_tokens": 245,
+            "input_tokens_details": {"cached_tokens": 150}
+        }
+    }"#;
+    assert_eq!(
+        extract_buffered_usage(RESPONSES_ROUTE, responses),
+        Some(ReportedUsage {
+            input_tokens: 200,
+            output_tokens: 45,
+            cached_tokens: Some(150),
+            cache_write_tokens: None,
+        })
+    );
+
+    let messages = br#"{
+        "id": "msg-1",
+        "usage": {
+            "input_tokens": 50,
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 25,
+            "output_tokens": 17
+        }
+    }"#;
+    assert_eq!(
+        extract_buffered_usage(MESSAGES_ROUTE, messages),
+        Some(ReportedUsage {
+            input_tokens: 975,
+            output_tokens: 17,
+            cached_tokens: Some(900),
+            cache_write_tokens: Some(25),
+        })
+    );
+}
+
+#[test]
+fn buffered_usage_distinguishes_explicit_zero_from_absent_and_rejects_malformed() {
+    let explicit_zero = br#"{"usage":{"prompt_tokens":0,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}}"#;
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, explicit_zero),
+        Some(ReportedUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: Some(0),
+            cache_write_tokens: None,
+        })
+    );
+
+    let absent_cache =
+        br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":null}}"#;
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, absent_cache),
+        Some(ReportedUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+
+    let clamped = br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":99}}}"#;
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, clamped),
+        Some(ReportedUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_tokens: Some(10),
+            cache_write_tokens: None,
+        })
+    );
+
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, br#"{"id":"no-usage"}"#),
+        None
+    );
+    assert_eq!(
+        extract_buffered_usage(
+            CHAT_COMPLETIONS_ROUTE,
+            br#"{"usage":{"prompt_tokens":"bad","completion_tokens":1}}"#,
+        ),
+        None
+    );
+    assert_eq!(
+        extract_buffered_usage(
+            "/generate",
+            br#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+        ),
+        None
+    );
+}
+
+#[test]
+fn sse_chat_tracker_handles_arbitrary_splits_continuous_usage_and_unreported() {
+    let stream = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\r\n\r\n",
+        "data:{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":6}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut tracker = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    for chunk in stream.as_bytes().chunks(3) {
+        tracker.feed(chunk);
+    }
+    assert_eq!(
+        tracker.finish_clean(),
+        UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 10,
+            output_tokens: 4,
+            cached_tokens: Some(6),
+            cache_write_tokens: None,
+        })
+    );
+
+    let mut no_usage = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    no_usage.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n");
+    assert_eq!(no_usage.finish_clean(), UsageOutcome::Unreported);
+}
+
+#[test]
+fn sse_responses_tracker_reads_completed_and_incomplete_events() {
+    for event_type in ["response.completed", "response.incomplete"] {
+        let payload = format!(
+            "event: {event_type}\ndata: {{\"type\":\"{event_type}\",\"response\":{{\"id\":\"r1\",\"usage\":{{\"input_tokens\":40,\"output_tokens\":9,\"input_tokens_details\":{{\"cached_tokens\":32}}}}}}}}\n\n"
+        );
+        let mut tracker = SseUsageTracker::new(RESPONSES_ROUTE);
+        for chunk in payload.as_bytes().chunks(7) {
+            tracker.feed(chunk);
+        }
+        assert_eq!(
+            tracker.finish_clean(),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 40,
+                output_tokens: 9,
+                cached_tokens: Some(32),
+                cache_write_tokens: None,
+            }),
+            "{event_type}"
+        );
+    }
+}
+
+#[test]
+fn sse_messages_tracker_combines_start_and_delta_and_marks_interrupted() {
+    let stream = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":null,\"output_tokens\":14}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut tracker = SseUsageTracker::new(MESSAGES_ROUTE);
+    for chunk in stream.as_bytes().chunks(11) {
+        tracker.feed(chunk);
+    }
+    assert_eq!(
+        tracker.finish_clean(),
+        UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 130,
+            output_tokens: 14,
+            cached_tokens: Some(100),
+            cache_write_tokens: Some(10),
+        })
+    );
+
+    let mut incomplete = SseUsageTracker::new(MESSAGES_ROUTE);
+    incomplete.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n");
+    assert_eq!(incomplete.finish_clean(), UsageOutcome::Unreported);
+}
+
+#[test]
+fn sse_tracker_skips_oversized_event_and_parses_later_usage() {
+    let huge = format!(
+        "data: {{\"text\":\"{}\"}}\n\n",
+        "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64)
+    );
+    let tail =
+        "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+    let mut tracker = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    tracker.feed(huge.as_bytes());
+    tracker.feed(tail.as_bytes());
+    assert_eq!(
+        tracker.finish_clean(),
+        UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+}
+
+#[test]
+fn tenant_usage_target_renders_prometheus_series_cleanly() {
+    let rendered = render_with_recorder(|| {
+        let reported_target =
+            TenantUsageTarget::new(Arc::from("team-a"), "qwen-32b", MESSAGES_ROUTE, "messages");
+        reported_target.record(UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 100,
+            output_tokens: 25,
+            cached_tokens: Some(60),
+            cache_write_tokens: Some(10),
+        }));
+
+        let unreported_target = TenantUsageTarget::new(
+            Arc::from("team-b"),
+            "qwen-32b",
+            CHAT_COMPLETIONS_ROUTE,
+            "chat",
+        );
+        unreported_target.record(UsageOutcome::Unreported);
+
+        let interrupted_target = TenantUsageTarget::new(
+            Arc::from("team-c"),
+            "qwen-32b",
+            RESPONSES_ROUTE,
+            "responses",
+        );
+        interrupted_target.record(UsageOutcome::Interrupted);
+    });
+
+    for expected in [
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"qwen-32b\",endpoint=\"messages\",token_type=\"input\"} 100",
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"qwen-32b\",endpoint=\"messages\",token_type=\"output\"} 25",
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"qwen-32b\",endpoint=\"messages\",token_type=\"cached\"} 60",
+        "smg_tenant_tokens_total{tenant=\"team-a\",model=\"qwen-32b\",endpoint=\"messages\",token_type=\"cache_write\"} 10",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-a\",model=\"qwen-32b\",endpoint=\"messages\",outcome=\"reported\"} 1",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-b\",model=\"qwen-32b\",endpoint=\"chat\",outcome=\"unreported\"} 1",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-c\",model=\"qwen-32b\",endpoint=\"responses\",outcome=\"interrupted\"} 1",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("tenant=\"team-b\",model=\"qwen-32b\",endpoint=\"chat\",token_type="),
+        "unreported response must not mint smg_tenant_tokens_total:\n{rendered}"
+    );
+}

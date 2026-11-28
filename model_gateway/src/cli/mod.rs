@@ -1242,6 +1242,13 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
 
+    /// Report worker-reported token usage by authenticated tenant on HTTP
+    /// workers (`smg_tenant_tokens_total` and
+    /// `smg_tenant_token_usage_outcomes_total`). Only configured
+    /// `tenant_api_keys` tenants are labelled.
+    #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
+    tenant_token_metrics_enabled: bool,
+
     // ==================== Profiling ====================
     /// Directory where `POST /heap_profile` (an admin route) writes a jemalloc
     /// heap profile of this gateway. Needs a build with the `jemalloc-profiling`
@@ -4892,6 +4899,17 @@ mod tests {
             text.contains("peer") && text.contains("forwarded_for"),
             "the refusal names the unknown field and the known ones: {text}"
         );
+    }
+
+    #[test]
+    fn tenant_token_metrics_enabled_defaults_false_and_flows_to_router_config() {
+        let default_cfg = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!default_cfg.tenant_token_metrics_enabled);
+
+        let enabled_cfg = cli_args_from(&["--tenant-token-metrics-enabled"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert!(enabled_cfg.tenant_token_metrics_enabled);
     }
 
     #[test]

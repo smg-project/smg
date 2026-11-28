@@ -62,7 +62,7 @@ use crate::{
         },
         scheduler::PreemptionGuard,
         sse_keepalive::names_event_stream,
-        TenantRequestMeta,
+        AuthenticatedTenantId, TenantRequestMeta,
     },
     observability::{
         events::{self, Event},
@@ -119,6 +119,7 @@ use crate::{
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantReservation},
+            usage::{self, StreamUsageObserver, TenantUsageTarget, UsageOutcome},
         },
         BodyPolicy, RouterTrait,
     },
@@ -137,11 +138,13 @@ const STREAMED_BODY_ABORTED: &str = "request_body_aborted";
 
 /// How a worker response body is relayed to the client. Re-chunking exists
 /// on this regular HTTP relay only; the PD and gRPC relays do not apply it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StreamRelayMode {
     is_stream: bool,
     /// The numbers the stream is re-sliced by, when its wire asks for it.
     rechunk: Option<RechunkPolicy>,
+    /// Optional per-tenant usage observer target for selected SSE responses.
+    usage: Option<TenantUsageTarget>,
 }
 
 /// One dispatch attempt of a typed request: the inputs every stage of
@@ -166,6 +169,9 @@ struct TypedAttempt<'a, T> {
     /// The engines a failed attempt of this request dispatched to; a retry
     /// re-selects away from them while another available worker is left.
     tried: &'a parking_lot::Mutex<Vec<String>>,
+    /// Per-tenant usage metric target when `--tenant-token-metrics-enabled`
+    /// is set for an authenticated tenant on a covered route.
+    usage_target: Option<&'a TenantUsageTarget>,
 }
 
 /// One transcription across its attempts: the inputs every attempt of
@@ -213,6 +219,9 @@ pub struct Router {
     /// take a tenant reservation reserve through it in
     /// [`Router::route_typed_request`].
     rate_limit_manager: Option<Arc<RateLimitManager>>,
+    /// Report worker-reported token usage by authenticated tenant on HTTP
+    /// workers (`smg_tenant_tokens_total` / `smg_tenant_token_usage_outcomes_total`).
+    tenant_token_metrics_enabled: bool,
 }
 
 trait RealtimeRestRequest: serde::Serialize + Clone {
@@ -281,6 +290,7 @@ impl Router {
             webrtc_bind_addr: ctx.webrtc_bind_addr,
             webrtc_stun_server: ctx.webrtc_stun_server.clone(),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
+            tenant_token_metrics_enabled: ctx.router_config.tenant_token_metrics_enabled,
         })
     }
 
@@ -552,6 +562,20 @@ impl Router {
                 .as_ref()
                 .unwrap_or(&self.retry_config);
             let outcome = self.begin_route(route, model_id, is_stream);
+            let usage_target = (self.tenant_token_metrics_enabled && usage::is_usage_route(route))
+                .then(|| {
+                    tenant_meta
+                        .and_then(|meta| meta.extension::<AuthenticatedTenantId>())
+                        .map(|tenant_id| {
+                            TenantUsageTarget::new(
+                                Arc::clone(tenant_id.arc()),
+                                outcome.model_label.as_ref(),
+                                route,
+                                outcome.endpoint,
+                            )
+                        })
+                })
+                .flatten();
             let (reservation, denial) = tenant_rate_limit::reserve(estimate, model_id).await;
             // The state the attempts share; `TypedAttempt` names each piece.
             let tried = parking_lot::Mutex::new(Vec::new());
@@ -565,6 +589,7 @@ impl Router {
                 is_stream,
                 ledger: &ledger,
                 tried: &tried,
+                usage_target: usage_target.as_ref(),
             };
 
             let response = if let Some(denied) = denial {
@@ -577,6 +602,9 @@ impl Router {
             };
             let response = self
                 .resolve_tenant_reservation(reservation.as_ref(), route, is_stream, response)
+                .await;
+            let response = self
+                .record_buffered_tenant_usage(usage_target.as_ref(), is_stream, response)
                 .await;
             outcome.answered_typed(&response, start);
             response
@@ -739,6 +767,37 @@ impl Router {
             self.max_payload_size,
         )
         .await
+    }
+
+    async fn record_buffered_tenant_usage(
+        &self,
+        usage_target: Option<&TenantUsageTarget>,
+        is_stream: bool,
+        response: Response,
+    ) -> Response {
+        let Some(target) = usage_target else {
+            return response;
+        };
+        if is_stream || !response.status().is_success() || !is_upstream_answer(&response) {
+            return response;
+        }
+        let (parts, body) = response.into_parts();
+        let bytes = match to_bytes(body, self.max_payload_size).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                target.record(UsageOutcome::Interrupted);
+                return error::internal_error(
+                    "read_response_body_failed",
+                    format!("Failed to get response body: {e}"),
+                );
+            }
+        };
+        let outcome = match usage::extract_buffered_usage(target.route(), &bytes) {
+            Some(reported) => UsageOutcome::Reported(reported),
+            None => UsageOutcome::Unreported,
+        };
+        target.record(outcome);
+        Response::from_parts(parts, Body::from(bytes))
     }
 
     /// One attempt of a typed request as a sequence of named stages: the
@@ -977,7 +1036,11 @@ impl Router {
                 })
             })
             .flatten();
-        StreamRelayMode { is_stream, rechunk }
+        StreamRelayMode {
+            is_stream,
+            rechunk,
+            usage: attempt.usage_target.cloned(),
+        }
     }
 
     /// The upstream body of one attempt: the adapter's request when the
@@ -1713,7 +1776,11 @@ impl Router {
         source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response {
-        let StreamRelayMode { is_stream, rechunk } = mode;
+        let StreamRelayMode {
+            is_stream,
+            rechunk,
+            usage,
+        } = mode;
         let status = res.status();
 
         if is_stream {
@@ -1756,6 +1823,10 @@ impl Router {
                     mode: rechunker.map_or(ChunkMode::Plain, |rechunker| {
                         ChunkMode::Rechunk(Box::new(rechunker))
                     }),
+                    usage: status
+                        .is_success()
+                        .then(|| usage.map(StreamUsageObserver::new))
+                        .flatten(),
                 },
             );
             mark_upstream_answer(&mut response);
@@ -1887,6 +1958,7 @@ impl Router {
             StreamRelayMode {
                 is_stream,
                 rechunk: None,
+                usage: None,
             },
             source,
             load_guard,
@@ -3370,6 +3442,7 @@ mod tests {
         tenant::TenantKey,
     };
 
+    mod tenant_token_metrics;
     mod transcription;
 
     /// Accepts `kill_first` connections and closes them before any response
@@ -3865,6 +3938,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -4475,6 +4549,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -4602,6 +4677,7 @@ mod tests {
             is_stream: false,
             ledger: &ledger,
             tried: &tried,
+            usage_target: None,
         };
         let select = || {
             let worker = router
@@ -5273,6 +5349,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -7309,6 +7386,7 @@ mod tests {
                 StreamRelayMode {
                     is_stream: true,
                     rechunk: None,
+                    usage: None,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),
@@ -9122,6 +9200,7 @@ mod tests {
                 guard,
                 headers: HeaderMap::new(),
                 mode: ChunkMode::Hook(hook),
+                usage: None,
             },
         );
         drop(placed);

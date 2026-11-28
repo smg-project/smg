@@ -543,6 +543,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn tenant_token_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.config.tenant_token_metrics_enabled = enabled;
+        self
+    }
+
     // ==================== Security & CORS ====================
 
     pub fn api_key<S: Into<String>>(mut self, key: S) -> Self {

@@ -567,6 +567,10 @@ pub struct RouterConfig {
     /// `tenant_rate_limit_enabled` is true.
     #[serde(default)]
     pub tenant_rate_limit_config: Option<String>,
+    /// Report worker-reported token usage by authenticated tenant on the HTTP
+    /// worker path (Prometheus metrics, default: false).
+    #[serde(default)]
+    pub tenant_token_metrics_enabled: bool,
     pub cors_allowed_origins: Vec<String>,
     pub retry: RetryConfig,
     pub circuit_breaker: CircuitBreakerConfig,
@@ -2077,6 +2081,7 @@ impl Default for RouterConfig {
             ),
             tenant_rate_limit_enabled: false,
             tenant_rate_limit_config: None,
+            tenant_token_metrics_enabled: false,
             cors_allowed_origins: vec![],
             retry: RetryConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
