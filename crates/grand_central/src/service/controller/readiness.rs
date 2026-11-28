@@ -204,18 +204,26 @@ impl Readiness {
     /// that leaves says so before its fence closes.
     pub(crate) fn led(&self) -> (Option<u64>, Option<Instant>) {
         let now = Instant::now();
-        let term = self.fence.leader_term(now);
-        let (sample, turn) = self.sample_under(term, now);
+        let (term, fence_turn) = self.fence.term_and_turn(now);
+        let (sample, turn) = self.sample_under(term, fence_turn, now);
         let leads = matches!(sample.state, State::Starting | State::Leader);
         (term.filter(|_| leads), turn)
     }
 
     fn sample_at(&self, now: Instant) -> (Sample, Option<Instant>) {
-        self.sample_under(self.fence.leader_term(now), now)
+        let (term, fence_turn) = self.fence.term_and_turn(now);
+        self.sample_under(term, fence_turn, now)
     }
 
-    /// The sample at `now` under `term`, the fence's word at that instant.
-    fn sample_under(&self, term: Option<u64>, now: Instant) -> (Sample, Option<Instant>) {
+    /// The sample at `now` under `term` and `fence_turn`: the fence's word
+    /// at that instant and its next turn, the two of one read of it
+    /// ([`Fence::term_and_turn`]).
+    fn sample_under(
+        &self,
+        term: Option<u64>,
+        fence_turn: Option<Instant>,
+        now: Instant,
+    ) -> (Sample, Option<Instant>) {
         let leads = term.is_some();
         // A leader follows nobody: it has no lag and no sync to lapse.
         let (lag, lapse) = match self.lag.read(now) {
@@ -230,13 +238,14 @@ impl Readiness {
             Phase::Serving if self.lag.follows() && !synced => State::Syncing,
             Phase::Serving => State::Follower,
         };
-        // The clock alone turns the state at the sync's lapse and at the
-        // fence's next turn: the earlier of the two. A sync that does not
-        // lapse on this clock has no instant of its own.
+        // By the clock alone the state and the sync turn at no instant but
+        // the sync's lapse and the fence's next turn: the earlier of the
+        // two is handed on. A sync that does not lapse on this clock has no
+        // instant of its own.
         let lapse = lapse.and_then(Lapse::instant);
-        let turn = match (lapse, self.fence.turns_at(now)) {
-            (Some(lapse), Some(fence)) => Some(lapse.min(fence)),
-            (lapse, fence) => lapse.or(fence),
+        let turn = match (lapse, fence_turn) {
+            (Some(lapse), Some(fence_turn)) => Some(lapse.min(fence_turn)),
+            (lapse, fence_turn) => lapse.or(fence_turn),
         };
         let restores = self.lag.asks();
         let sample = Sample {

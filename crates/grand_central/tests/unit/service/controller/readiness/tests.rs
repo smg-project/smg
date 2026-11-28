@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -270,6 +270,77 @@ async fn a_waiter_is_woken_where_the_fences_window_ends_with_no_step() {
         within(&mut reader, State::Syncing).await,
         Some(State::Syncing)
     );
+}
+
+/// One release of the lease while the writer of the phase holds its
+/// lock, under two readers started there: a sample and the teller's read.
+/// A reader that read its fence ahead of the release stops at its read of
+/// the phase until the lease is let go. Each reader's word must be one
+/// word of the fence: the lead with its window's end, or no lead and no
+/// turn. A lead with no turn is no word of the fence, and its reader has
+/// no instant to sleep to. Returns whether a reader's word names the
+/// lead: that reader read its fence ahead of the release.
+fn a_release_under_two_readers() -> bool {
+    /// How long the two readers are given to read their fence.
+    const HELD: Duration = Duration::from_millis(50);
+    let (mut elector, phase, _steps, readiness) = fenced();
+    phase.send_replace(Phase::Serving);
+    let taken = Instant::now();
+    assert_eq!(
+        elector.tick(taken).expect("the take"),
+        TickOutcome::Acquired { term: 1 }
+    );
+    let ends = elector.fence().turns_at(taken);
+    assert!(ends.is_some(), "an open fence names its window's end");
+    let (ran, runs) = mpsc::channel();
+    let mut readers = None;
+    // The writer of the phase holds its lock: a reader stops at its read
+    // of the phase, behind its read of the fence, until the lease is let
+    // go.
+    phase.send_modify(|_| {
+        let sample = thread::spawn({
+            let (ran, reader) = (ran.clone(), readiness.clone());
+            move || {
+                ran.send(()).expect("the case waits for the word");
+                reader.sample_at(taken)
+            }
+        });
+        let led = thread::spawn({
+            let reader = readiness.clone();
+            move || {
+                ran.send(()).expect("the case waits for the word");
+                reader.led()
+            }
+        });
+        for _ in 0..2 {
+            runs.recv().expect("a reader runs");
+        }
+        thread::sleep(HELD);
+        assert!(elector.release().expect("the release"));
+        readers = Some((sample, led));
+    });
+    let (sample, led) = readers.expect("two readers");
+    let sampled = sample.join().expect("the sample is read");
+    let led = led.join().expect("the lead is read");
+    let sampled = (sampled.0.state, sampled.1);
+    let whole = [(State::Leader, ends), (State::Follower, None)];
+    assert!(whole.contains(&sampled), "{sampled:?}");
+    assert!([(Some(1), ends), (None, None)].contains(&led), "{led:?}");
+    // A reader that names the lead read its fence ahead of the release.
+    sampled.0 == State::Leader || led.0.is_some()
+}
+
+/// A reader stopped inside its sample while the lease is released reads
+/// its fence once. A release that neither reader was ahead of stops no
+/// sample, so releases are run until a reader's word names the lead,
+/// twenty at the most. Code that reads the fence once fails the case only
+/// where twenty releases in a row find both readers late.
+#[test]
+fn a_reader_held_while_the_lease_is_released_reads_its_fence_once() {
+    /// How many releases are run for one that finds a reader.
+    const RUNS: usize = 20;
+    let found = (0..RUNS).any(|_| a_release_under_two_readers());
+    assert!(found, "no release of {RUNS} found a reader in its sample");
 }
 
 #[test]
