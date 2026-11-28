@@ -389,6 +389,14 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         ctx.components.video_start_fps,
         plan.request_video_fps(),
     );
+    // The family whose processor sizes a part by the aligned rule under a
+    // long-side cap: the request's own size words bind its parts there.
+    let aligned_sizes = ctx.spec.resizes_source_images()
+        && !ctx
+            .model_config
+            .preprocessor_config
+            .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
+            .unwrap_or(false);
     let mut tracker = AsyncMultiModalTracker::new(ctx.components.media_connector.clone())
         .with_drain_on_error(ctx.components.drain_fetches_on_error)
         .with_fetch_observer(
@@ -406,16 +414,9 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
                     .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
                     .unwrap_or(false),
         )
-        .with_minimax_image_resize(
-            ctx.spec.resizes_source_images()
-                && !ctx
-                    .model_config
-                    .preprocessor_config
-                    .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
-                    .unwrap_or(false),
-        );
+        .with_minimax_image_resize(aligned_sizes);
 
-    for part in plan.into_parts() {
+    for part in plan.into_parts(aligned_sizes) {
         tracker
             .push_part(part)
             .context("Failed to push content part")?;
