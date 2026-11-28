@@ -198,7 +198,9 @@ Media the request got wrong as it sent it (a data URL that is malformed or not
 base64, a payload that is not the media it claims to be, a URL that does not
 parse or names a host the policy refuses, an `fps` or `max_long_side_pixel`
 out of range) is a 400 `invalid_multimodal_request`, the media stage's own
-code, on the Router's pipeline and the vLLM Rust worker's alike. A fetch that
+code, on the Router's pipeline and the vLLM Rust worker's alike (the hints
+reach that worker under `--mm-processor smg` only, which bounds them as the
+Router's pipeline does). A fetch that
 was attempted and failed is answered under `media_fetch_failed` by whose fault
 it is: a host that cannot be resolved, refuses the connection or answers 4xx
 is a 400; a host that does not deliver within the budget, answers 5xx or
@@ -738,8 +740,9 @@ Worker-side media processing uses the same `--mm-processor` /
   family: `VLLM_VIDEO_LOADER_BACKEND` never reaches that loader, while an
   explicit kwarg, `opencv` included, swaps it), the `--media-io-kwargs` rules
   alone; and none for the families with a sampler of their own, which never
-  followed the loader and start as before. An engine that normalizes pixels on
-  device
+  followed the loader and start as before, but for the interval walk, which
+  takes a `video.fps` kwarg from 0.2 to 5 as its rate. An engine that
+  normalizes pixels on device
   (vLLM's `mm_device_do_normalize`, on by default for the Qwen-VL family)
   takes raw `uint8` pixels, and the pipeline writes those for it; a model
   whose processor cannot emit raw pixels is refused at startup under that
@@ -752,6 +755,19 @@ An audio reference (a family whose audio the engine's own processor takes)
 reaches `inprocess` and `redis` on the Rust servicer as it does on the Python
 servicer; the `smg` pipeline takes image and video references and refuses an
 audio one before any work, naming the modes that take it.
+
+A reference may carry its item's per-item hints (`max_long_side_pixel`, an
+image's or each video frame's long-side cap, and a video's `fps`). The `smg`
+pipeline applies them as the router's own pipeline does and says so in
+`GetServerInfo`: `mm_item_hints` is true, and the worker label of the same
+name reads `"true"`. `inprocess`, `redis` and the Python servicer apply none,
+report `mm_item_hints` false, and refuse a hinted reference with
+`INVALID_ARGUMENT` naming the reason. Every vLLM worker carries the label: it
+reads `"false"` for those processors and for a servicer older than the hints,
+which drops them as unknown fields. The router forwards no hints yet: under
+`--mm-processing worker` it preprocesses a hinted request itself
+(`hint_fallback`), or refuses one it cannot preprocess with
+`multimodal_hint_unsupported_in_worker_mode`.
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's
@@ -766,14 +782,21 @@ the grammar xgrammar compiles), but it cannot run xgrammar's parser, so a regex
 or grammar that only guidance accepts fails that request at the engine's
 grammar compile instead of falling back. Pin `guidance` (or `xgrammar`)
 explicitly when that matters; the engine keeps the backend of its first
-structured request either way, as it does behind vLLM's own frontend.
+structured request either way, as it does behind vLLM's own frontend. A pinned
+`guidance` serves no tool call the gateway constrains by a structural tag (see
+the refusals below).
 
 A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
 a forced tool call's structural tag; every kind of constraint on an engine with
-no grammar backend; a kind the backend does not compile. A structural tag that
+no grammar backend; a kind the backend does not compile; a structural tag
+without top-level `structures` and `triggers` where guidance is the backend
+(`guidance` pinned on vLLM, `llguidance` on SGLang), which reads a tag by those
+two keys alone. The gateway writes a tool call's tag under a `format` key, so
+under that backend a tool call it constrains by a tag (`tool_choice` `required`
+or a named function, for one) is refused, not served. A structural tag that
 holds nothing but a JSON answer's schema goes to the engine as that schema
 where the backend is pinned to another name than `xgrammar`, or compiles a
 JSON schema and no structural tag. The vLLM servicer
@@ -1285,9 +1308,11 @@ enforce before the scheduler, as the vLLM servicer does: every kind under
 `none` (the scheduler itself would admit the request and abort it with a 400),
 an EBNF grammar or a structural tag under `outlines`, which compiles JSON
 schemas and regular expressions only (a tag that holds nothing but a JSON
-answer's schema goes to it as that schema), and a JSON-schema feature xgrammar
-drops under `xgrammar`; a backend it does not know (a plugin of the
-scheduler's) is left to the engine.
+answer's schema goes to it as that schema), a structural tag without
+top-level `structures` and `triggers` under `llguidance`, which reads a tag by
+those two keys alone (so it serves no tool call the gateway constrains by a
+tag), and a JSON-schema feature xgrammar drops under `xgrammar`; a backend it
+does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the

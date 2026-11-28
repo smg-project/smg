@@ -77,13 +77,14 @@
 //! longer list on the heap.
 //!
 //! **Who holds the prompt.** A side whose phase reads affinity is handed
-//! its own list's column for the decision ([`overlap::column`]): what
-//! each worker of the side holds of the request, by the host's index of
-//! cache events and by the record of sent prefixes, read at the side's
-//! phase. The record is read by the side's own profile's word of it: for
-//! every worker where that profile reads sent prefixes alone.
-//! Behind a pick its profile is told of, each side's record keeps where
-//! the prompt went ([`overlap::record_by_column`]). A pair's first pick
+//! its own list's column for the decision: what each worker of the side
+//! holds of the request, by the host's index of cache events and by the
+//! record of sent prefixes, read at the side's phase. The record is read
+//! by the side's own profile's word of it: for every worker where that
+//! profile reads sent prefixes alone. Behind a pick its profile is told
+//! of, each side's record keeps where the prompt went. One function reads
+//! the two columns and writes the two records around the decision
+//! ([`overlap::decide_by_columns`]). A pair's first pick
 //! states what its prefill holds of the request, by the prefills' column
 //! ([`overlap::state`]): a host observes its cache series from it. Nothing
 //! is stated of the decode. The decode asked again
@@ -104,7 +105,7 @@
 //! ([`side_shadows`]), inside the calling thread's buffers and behind the
 //! live decision, which it changes nothing of. The decode decided again
 //! through that entry decides its decode side once more
-//! ([`later_shadow`]). What each said is counted by its side, a decode
+//! ([`later_shadow`](side_shadows)). What each said is counted by its side, a decode
 //! decided again apart, ahead of the issue
 //! ([`InProcess::shadow_counts`]). A document that names no shadow pays
 //! the test of that word at the entry, the hand-on of what the request
@@ -113,13 +114,8 @@
 //! the decision alone ([`decide`]), nor an encode request's first
 //! decision. An encode request's decode decided again comes through this
 //! entry: its decode side is asked as a pair's is and counted under
-//! [`ShadowSide::DecodeAgain`], with no count of its first decision
-//! beside it.
-
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
+//! [`ShadowSide::DecodeAgain`](crate::engine::shadow::ShadowSide::DecodeAgain),
+//! with no count of its first decision beside it.
 
 use std::{
     cell::{Cell, RefCell},
@@ -130,20 +126,18 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
-use super::{overlap, signals, single, with_shadow, InProcess, Loaded, PoolMembers};
+use self::side_shadows::{count_sides, decide_decode_shadowed, decide_shadowed, Room, SidesSaid};
+use super::{overlap, signals, single, InProcess, Loaded, PoolMembers};
 use crate::{
     engine::{
-        decision::{
-            shed, Decision, PairSide, Pick, ShadowKind, ShedReason, Target, SUBSET_HINT, WIRES,
-        },
+        decision::{shed, Decision, PairSide, ShedReason, Target, SUBSET_HINT, WIRES},
         decision_engine::{DecideOutcome, HeldDecision, Leased, Request},
         demands::{Demands, UnmetDemand},
-        framework::{Engine, Issuing, PairPools, Scratch, ShadowRows, ShedOver},
+        framework::{Engine, Issuing, PairPools, Scratch, ShedOver},
         lease_events,
         list_cell::LentList,
         pair_classes::PartnerClasses,
-        records::{decide_pair_drawn, vetoes, with_shadow::Lends, HeldCells, Live, PoolRecords},
-        shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
+        records::{vetoes, with_shadow::Lends, HeldCells, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Feed, Phase, PoolFacts, RequestFacts, Role,
@@ -153,6 +147,8 @@ use crate::{
     stages::Lifecycle,
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
 };
+
+mod side_shadows;
 
 /// The filter a pair's shed names where the admission limit alone holds
 /// back a prefill with an open partner, or the one prefill the pair's
@@ -256,6 +252,7 @@ impl GatesRead {
 /// A side whose profile shows its rows to a plugin reads them in the rows
 /// written for the decision.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct PairLists<'a> {
     /// The prefills.
     pub prefill: LentList<'a>,
@@ -296,6 +293,36 @@ pub struct PairLists<'a> {
     pub decode_held: &'a [u32],
 }
 
+impl<'a> PairLists<'a> {
+    /// A pair's two lists, their pair classes and the host's reads of its
+    /// admission, with every place of each list open and none masked: the
+    /// places are `None`, the stalled and the held are empty. A host that
+    /// holds a side to a part of its list or masks a place assigns it. It
+    /// checks nothing. Code outside this crate starts here: the record gains
+    /// fields, so no literal of it builds there.
+    #[inline]
+    #[must_use]
+    pub const fn of(
+        prefill: LentList<'a>,
+        decode: LentList<'a>,
+        classes: &'a PartnerClasses,
+        admission: &'a dyn PairAdmission,
+    ) -> Self {
+        Self {
+            prefill,
+            decode,
+            classes,
+            admission,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        }
+    }
+}
+
 /// What a host states of one side's list beside the list: the places the
 /// request may take, and the places its standing vetoes mask and hold.
 /// Where the request states a hard demand, the places are those of them
@@ -321,10 +348,16 @@ impl<'a> Beside<'a> {
     /// rule ([`single::held_in`]): they are written into `kept`, a list
     /// the calling thread keeps for the side. Where every worker the side
     /// may take meets the demands it stands as it was stated, and where
-    /// none does it names the demand that took the last one. Out of line:
+    /// none does it names the demand that took the last one. `demands` is
+    /// the side's own part ([`Demands::held_by`]): where it states nothing
+    /// no record is judged, as under a single request's rule. The side
+    /// then stands as it was stated, and `kept` as it was. Out of line:
     /// its code stays off the path of a pair that states no demand.
     #[inline(never)]
     fn meeting(self, records: &PoolRecords, demands: Demands, kept: &'a mut Vec<u32>) -> Self {
+        if demands.is_none() {
+            return self;
+        }
         let stated = Constraints {
             demands,
             places: self.places,
@@ -402,11 +435,12 @@ impl<'a> PairLists<'a> {
     /// [`Self::sides_of`] for a request that states a hard demand: each
     /// side held to the places of its list whose worker meets `demands` as
     /// that side's role is held to it, among the places its host states
-    /// ([`Beside::meeting`]). `kept` takes the places, the prefills' first.
-    /// `Err` names the demand that left a side nobody, the prefills'
-    /// first, and that side. An encode request's decision judges its
-    /// pair's two lists here, so a side is held one way under a pair's
-    /// decision and under its.
+    /// ([`Beside::meeting`]). `kept` takes the places of each side that is
+    /// judged, the prefills' first: a side whose part of the demand is
+    /// empty leaves its list as it was. `Err` names the demand that left a
+    /// side nobody, the prefills' first, and that side. An encode request's
+    /// decision holds its pair's two lists here, so a side is held one way
+    /// under a pair's decision and under its.
     pub(super) fn sides_meeting<'s>(
         &self,
         cx: &Constraints<'s>,
@@ -468,9 +502,12 @@ impl<'a> PairLists<'a> {
     /// prefills' first. A request that states places of its own beside a
     /// demand is declined under the places' name.
     ///
-    /// Prefills with an open partner that are all at their admission limit
-    /// shed a first decision, which reads as a request that waits
-    /// ([`prefills_full`]).
+    /// Where the prefill side's filters leave its run nobody and a prefill
+    /// with an open partner stands but for its admission limit, a first
+    /// decision is shed under that limit's name, which reads as a request
+    /// that waits ([`prefills_full`]). So is one whose pair's default takes
+    /// a prefill at that limit, under a profile that lists it as a hard
+    /// filter.
     ///
     /// The call writes the widest budget into the facts of a request that
     /// states none: a decision in process is unbounded
@@ -558,8 +595,9 @@ impl<'a> PairLists<'a> {
         said: Option<Room<'_, '_>>,
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
-        // The engine as the fill of a side's column takes it: the name
-        // stands for the document's engine inside the decision below.
+        // The engine as a shadowed decision takes it, and what it keeps
+        // beside its lists for the two columns: the name stands for the
+        // document's engine inside the decision below.
         let loaded = engine;
         // The name each side's records read the count of the key's
         // requests under, on a worker's object: the one its side's session
@@ -688,31 +726,27 @@ impl<'a> PairLists<'a> {
                     row.pair_class = classes.decodes().get(at).copied().unwrap_or(0);
                     row.has_room = true;
                 };
-                let drawn = decide_pair_drawn(
+                let drawn = PoolRecords::decide_pair_drawn(
                     spec.engine(),
                     facts,
                     cx,
                     [
-                        (prefill_records, workers, &live, &prefill_stamp),
-                        (decode_records, decode_workers, &decode_live, &decode_stamp),
+                        (prefill_records, (workers, &live, &prefill_stamp)),
+                        (
+                            decode_records,
+                            (decode_workers, &decode_live, &decode_stamp),
+                        ),
                     ],
                     (&mut admits, &pairs),
                     [&mut *prefills, &mut *decodes],
                     &mut buffers.scratch,
                 );
                 if let Some(decision) = drawn {
-                    let first = Some((prefill, prefill_records));
-                    let columns = &mut buffers.columns;
-                    let read =
-                        side_columns(loaded, facts, first, (decode, decode_records), columns);
-                    record_sides(
-                        &decision,
-                        facts,
-                        (prefill, decode),
-                        read,
-                        &buffers.columns,
-                        &sends_to,
-                    );
+                    // Neither side's phase reads who holds the prompt here,
+                    // by the test above: no column is read and no record
+                    // of sent prefixes is written. Each column is left
+                    // empty, as a side that reads none leaves it.
+                    buffers.columns.iter_mut().for_each(Vec::clear);
                     return decision;
                 }
                 if asked {
@@ -797,77 +831,91 @@ impl<'a> PairLists<'a> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 2],
             };
+            // The decision over the two columns of who holds the prompt.
+            let over_columns = |prefill_column: &[AffinityFacts],
+                                decode_column: &[AffinityFacts]| {
+                let pools = PairPools {
+                    prefills,
+                    decodes,
+                    prefill_affinity: prefill_column,
+                    decode_affinity: decode_column,
+                    prefill_signal_cells,
+                    decode_signal_cells,
+                    table: self.classes.table(),
+                    first: self.classes.first(),
+                    // A demand left each side the workers that meet it.
+                    part: demanded,
+                };
+                match (held, said) {
+                    (None, None) => {
+                        let sides = (cx, [prefill_side, decode_side]);
+                        decide_records(engine, facts, sides, &prefill_facts, pools, scratch)
+                    }
+                    // An entry that lends room for them is left what each
+                    // side's shadow said beside the pair.
+                    (None, Some(said)) => {
+                        let (sides, pool) = ((cx, [prefill_side, decode_side]), &prefill_facts);
+                        decide_shadowed(loaded, facts, sides, pool, pools, scratch, said)
+                    }
+                    (Some(held), None) => {
+                        let (side, pool) = ((cx, decode_side), &decode_facts);
+                        decide_decode_records(engine, facts, side, pool, pools, held, scratch)
+                    }
+                    // The decode's shadow alone: the prefill ran already.
+                    (Some(held), Some(said)) => {
+                        let (side, pool) = ((cx, decode_side), &decode_facts);
+                        decide_decode_shadowed(
+                            loaded, facts, side, pool, pools, held, scratch, said,
+                        )
+                    }
+                }
+            };
+            // What a pair turns in its pick where the pick stands, ahead of
+            // the records' writes. Handed beside the decision: turned inside
+            // the closure that makes it, the decision was copied once more
+            // on its way out, for every pair the whole pass decides.
+            let turned = |decision: &mut Decision, prefill_column: &[AffinityFacts]| {
+                // A pair states what its prefill holds of the request: its
+                // first target is that prefill, and the prefills' column is
+                // the one this decision was given. Stated at a first
+                // decision alone, where the request's own profile reads who
+                // holds the prompt at the prefill phase: the decode asked
+                // again has no prefill to state of, and a shadow's rows say
+                // nothing of the live pick.
+                if held.is_none()
+                    && engine.needs_for_phase(Phase::Prefill).affinity
+                    && engine.profile_reads_affinity(facts.model, Phase::Prefill)
+                {
+                    let column = Feed::Column(prefill_column);
+                    overlap::state(decision, column, facts, spec.block_size());
+                }
+                // The decode the pair holds, named again: the decision that
+                // put the request there stands, and its word of the side
+                // with it, ahead of the record's write.
+                if let (Decision::Pick(pick), Some(held)) =
+                    (decision, held.and_then(|held| held.pair))
+                {
+                    pick.targets.decode_placed_as(&held);
+                }
+            };
             // A side whose phase reads who holds the prompt is handed its
-            // own list's column. The decode asked again reads the decodes'
+            // own list's column, and its record keeps where the prompt went
+            // behind the pick. The decode asked again reads the decodes'
             // alone: its prefill ran already.
-            let first = held.is_none().then_some((prefill, prefill_records));
-            let columns = &mut buffers.columns;
-            let read = side_columns(loaded, facts, first, (decode, decode_records), columns);
-            let [prefill_column, decode_column] = &buffers.columns;
-            let pools = PairPools {
-                prefills,
-                decodes,
-                prefill_affinity: prefill_column.as_slice(),
-                decode_affinity: decode_column.as_slice(),
-                prefill_signal_cells,
-                decode_signal_cells,
-                table: self.classes.table(),
-                first: self.classes.first(),
-                // A demand left each side the workers that meet it.
-                part: demanded,
-            };
-            let mut decision = match (held, said) {
-                (None, None) => {
-                    let sides = (cx, [prefill_side, decode_side]);
-                    decide_records(engine, facts, sides, &prefill_facts, pools, scratch)
-                }
-                // An entry that lends room for them is left what each
-                // side's shadow said beside the pair.
-                (None, Some(said)) => {
-                    let (sides, pool) = ((cx, [prefill_side, decode_side]), &prefill_facts);
-                    decide_shadowed(loaded, facts, sides, pool, pools, scratch, said)
-                }
-                (Some(held), None) => {
-                    let side = (cx, decode_side);
-                    decide_decode_records(engine, facts, side, &decode_facts, pools, held, scratch)
-                }
-                // The decode's shadow alone: the prefill ran already.
-                (Some(held), Some(said)) => {
-                    let (side, pool) = ((cx, decode_side), &decode_facts);
-                    decide_decode_shadowed(loaded, facts, side, pool, pools, held, scratch, said)
-                }
-            };
-            // A pair states what its prefill holds of the request: its first
-            // target is that prefill, and the prefills' column is the one
-            // this decision was given. Stated at a first decision alone,
-            // where the request's own profile reads who holds the prompt at
-            // the prefill phase: the decode asked again has no prefill to
-            // state of, and a shadow's rows say nothing of the live pick.
-            if held.is_none()
-                && engine.needs_for_phase(Phase::Prefill).affinity
-                && engine.profile_reads_affinity(facts.model, Phase::Prefill)
-            {
-                let column = Feed::Column(prefill_column);
-                overlap::state(&mut decision, column, facts, spec.block_size());
-            }
-            // The decode the pair holds, named again: the decision that
-            // put the request there stands, and its word of the side with
-            // it, ahead of the record's write. The pick is turned where it
-            // stands: built beside it, it was copied once more.
-            if let (Decision::Pick(pick), Some(held)) =
-                (&mut decision, held.and_then(|held| held.pair))
-            {
-                pick.targets.decode_placed_as(&held);
-            }
-            record_sides(
-                &decision,
+            let first = held
+                .is_none()
+                .then_some(|| listed(prefill, prefill_records));
+            overlap::decide_by_columns(
+                &loaded.affinity,
+                spec,
                 facts,
-                (prefill, decode),
-                read,
-                &buffers.columns,
+                first,
+                || listed(decode, decode_records),
+                &mut buffers.columns,
                 &sends_to,
-            );
-            decision
+                over_columns,
+                turned,
+            )
         };
         let decision = BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => decide(&mut buffers),
@@ -889,94 +937,16 @@ impl<'a> PairLists<'a> {
     }
 }
 
-/// A pair's two columns of who holds the prompt, the prefills' first, and
-/// what each fill read of the record of sent prefixes. A side whose phase
-/// reads affinity is handed its own list's column, read at the side's
-/// phase and by the side's own profile's word of the record
-/// ([`overlap::column`]), which the list's table read. A side whose phase
-/// reads none pays one test and keeps an empty column. `prefill` is `None`
-/// for the decode asked again, which fills no column of the prefills.
-///
-/// A pair's decision and an encode request's fill their columns here, so
-/// the two read one way.
-// In line at its two callers: as a call it costs a pair's decision whose
-// sides read no affinity 25 instructions, counted with Callgrind.
-#[inline(always)]
-pub(super) fn side_columns(
-    engine: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    prefill: Option<(&PoolMembers, &PoolRecords)>,
-    decode: (&PoolMembers, &PoolRecords),
-    columns: &mut [Vec<AffinityFacts>; 2],
-) -> [Option<overlap::PrefixRead>; 2] {
-    // The host's indexes of cache events and the records of sent
-    // prefixes, which a side's column is read from.
-    let (kept, spec) = (&engine.affinity, &engine.document.spec);
-    let fill = |(side, records): (&PoolMembers, &PoolRecords), phase, column: &mut Vec<_>| {
-        column.clear();
-        if !spec.engine().needs_for_phase(phase).affinity {
-            return None;
-        }
-        let (workers, ids) = (side.workers(), records.ids());
-        overlap::column(
-            kept,
-            side.affinity(),
-            spec,
-            workers,
-            ids,
-            phase,
-            facts,
-            column,
-        )
-    };
-    let [prefill_column, decode_column] = columns;
-    let prefill_read = match prefill {
-        Some(side) => fill(side, Phase::Prefill, prefill_column),
-        None => {
-            prefill_column.clear();
-            None
-        }
-    };
-    [prefill_read, fill(decode, Phase::Decode, decode_column)]
-}
-
-/// Behind a pick, each side's record of sent prefixes keeps where the
-/// prompt went ([`overlap::record_by_column`]), where that side's profile
-/// is told of the side ([`lease_events::stages_hear`]): the first target
-/// the request's caller sends to (`sends_to`, [`overlap::sent_to`]), and
-/// nobody where it sends to none. Each side asks its own word: a sessions
-/// rule that keeps what it places from the profile may have placed one
-/// side alone and left the other to its stages, and the side it placed
-/// writes nothing. The prefill's worker is written at the prefill phase
-/// and the decode's at the decode phase, each where its side's fill read
-/// the record (`read`, as [`side_columns`] returned it, and `columns` as
-/// it filled them). A pair neither side of which read its record asks
-/// nothing of the pick.
-#[inline(always)]
-pub(super) fn record_sides(
-    decision: &Decision,
-    facts: &RequestFacts<'_>,
-    (prefill, decode): (&PoolMembers, &PoolMembers),
-    [prefill_read, decode_read]: [Option<overlap::PrefixRead>; 2],
-    [prefill_column, decode_column]: &[Vec<AffinityFacts>; 2],
-    sends_to: impl Fn(&Target) -> bool,
-) {
-    let told = |side| lease_events::stages_hear(decision, side);
-    let prefill_read = prefill_read.filter(|_| told(Side::Prefill));
-    let decode_read = decode_read.filter(|_| told(Side::Decode));
-    if prefill_read.is_none() && decode_read.is_none() {
-        return;
-    }
-    let Some(sent) = overlap::sent_to(decision, sends_to) else {
-        return;
-    };
-    if let Some(read) = prefill_read {
-        let (pool, column) = (prefill.affinity(), prefill_column.as_slice());
-        overlap::record_by_column(pool, Phase::Prefill, facts, read, column, sent.id);
-    }
-    if let (Some(read), Some(pair)) = (decode_read, sent.pair) {
-        let (pool, column) = (decode.affinity(), decode_column.as_slice());
-        overlap::record_by_column(pool, Phase::Decode, facts, read, column, pair.decode_id);
+/// One list of a pair as its side's column is read from it
+/// ([`overlap::decide_by_columns`]): what is kept beside the list, its
+/// workers and their ids. A pair's decision over its columns and an
+/// encode request's name their lists here, so the two read one way.
+#[inline]
+pub(super) fn listed<'a>(side: &'a PoolMembers, records: &'a PoolRecords) -> overlap::SideList<'a> {
+    overlap::SideList {
+        pool: side.affinity(),
+        workers: side.workers(),
+        ids: records.ids(),
     }
 }
 
@@ -1036,9 +1006,11 @@ fn held_prefill<'a, 'f>(
 /// prefills' first, and the engine's scratch. An encode request's decision
 /// keeps its encoders' records here too ([`super::encode`]): a pair's
 /// leaves them as they were. A request that states a hard demand keeps
-/// each side's places that meet it here, the prefills' first, a pair's and
-/// an encode request's alike: such a request allocates nothing once each
-/// list has grown to its side.
+/// here the places that meet it of each side it judges, the prefills'
+/// first, a pair's and an encode request's alike: such a request allocates
+/// nothing once each list has grown to its side. A side the demand does
+/// not hold leaves its list as an earlier request wrote it, and nothing
+/// reads a list that its own request did not write.
 /// A side whose phase reads who holds the prompt keeps its list's column
 /// here, the prefills' first. A pair asked by its draws keeps what its
 /// host's admission answered of every place here for that decision.
@@ -1063,7 +1035,7 @@ thread_local! {
 }
 
 /// Keeps the word of a decision made on buffers of its own, with `scratch`:
-/// the list it shed its request over as saturated, where it says one
+/// the list it shed its request over, where it says one
 /// ([`Scratch::shed_over`]). A stage asked for that decision from inside
 /// another of this thread, which holds the thread's buffers, and the
 /// scratch goes with the decision: its call reads the word here
@@ -1076,12 +1048,12 @@ pub(super) fn said_apart(scratch: &Scratch) {
 }
 
 /// The list the calling thread's last pair's decision or encode decision
-/// shed its request over as saturated, by that decision's own word
+/// shed its request over, by that decision's own word
 /// ([`Scratch::shed_over`]). The call that asked for the decision reads it
-/// behind that decision's shed as saturated and behind nothing else, ahead
-/// of anything else it asks on this thread ([`place`](super::place)): a
-/// request answered ahead of its decision leaves the word of the decision
-/// before.
+/// behind that decision's shed as saturated, behind an encode decision's
+/// shed under the places' name, and behind nothing else, ahead of anything
+/// else it asks on this thread ([`place`](super::place)): a request
+/// answered ahead of its decision leaves the word of the decision before.
 pub(super) fn shed_over() -> Option<ShedOver> {
     BUFFERS.with(|buffers| match buffers.try_borrow() {
         Ok(buffers) => buffers.scratch.shed_over(),
@@ -1254,269 +1226,6 @@ fn decide_records(
     engine.decide_pair(facts, pool, pools, &prefill_cx, &decode_cx, scratch)
 }
 
-/// What each side's shadow said beside a pair's first decision, the
-/// prefill's then the decode's ([`side_shadows`]): `None` for a side that
-/// was due none, and for one whose shadow panicked. Beside a decode
-/// decided again the decode's place holds its shadow's word
-/// ([`later_shadow`]) and the prefill's holds none. The room an entry
-/// lends its decision for those words: an entry that counts no side's
-/// shadow lends none, and its decision asks none.
-type SidesSaid = [Option<Shadowed>; 2];
-
-/// The room an entry lends its decision for its sides' shadows
-/// ([`SidesSaid`]), with what the request lends a side's shadow profile
-/// alone ([`RequestMaker::shadow_ring`](crate::engine::RequestMaker::shadow_ring)).
-/// A side's shadow asks it inside its run, under its catch, so a lender
-/// that panics is the shadow's fault, and behind the run's filters, so a
-/// shadow whose set they emptied asks nothing ([`Engine::shadow_side`]).
-/// A shadow profile one of whose filters declares the ring need asks
-/// ahead of them.
-type Room<'s, 'l> = (&'s mut SidesSaid, Lends<'l>);
-
-/// A pair's first decision by `own` over the records of its two lists
-/// ([`decide_records`]), with what each side's shadow said beside it left
-/// in `said` ([`side_shadows`]): the shadows run on the scratch as that
-/// decision left it, ahead of anything else that writes it.
-///
-/// Out of line: the path of a decision lent no room holds no part of it.
-/// The shadows read the live decision by reference, and a decision lent
-/// so inside that path is copied once more on its way out, for every
-/// pair.
-#[inline(never)]
-fn decide_shadowed(
-    own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    sides: (&Constraints<'_>, [Beside<'_>; 2]),
-    pool: &PoolFacts<'_>,
-    pools: PairPools<'_>,
-    scratch: &mut Scratch,
-    (said, lends): Room<'_, '_>,
-) -> Decision {
-    let engine = own.document.spec.engine();
-    let decision = decide_records(engine, facts, sides, pool, pools, scratch);
-    *said = side_shadows(own, (facts, lends), sides, pool, pools, &decision, scratch);
-    decision
-}
-
-/// What each side's shadow said beside `live`, a pair's first decision
-/// over the records of its two lists ([`decide_records`]), which read the
-/// request's constraints with each side's places and mask (`sides`).
-///
-/// A side's shadow is due where the pair's binding names one for it that
-/// is free to run ([`Engine::shadows_side`]) and a profile made the live
-/// decision. A request refused ahead of the pair's profiles has no shadow,
-/// as a single's has none: no profile decided it
-/// ([`Trace::made_under`](crate::engine::decision::Trace::made_under)).
-///
-/// A side that is due is decided once more by its shadow profile
-/// ([`Engine::shadow_side`]): over the records the live decision read and
-/// the scratch it left, under that side's own places and mask. A shadow
-/// profile that reads a ring where neither live side does is stated its
-/// own place on the ring the request lends, asked of `lends` inside the
-/// run, behind its filters or, where one of them declares the ring need,
-/// ahead of them. The run writes the scratch and the shadow
-/// profile's stages. It writes no record of sent prefixes, issues nothing
-/// and tells no stage.
-///
-/// A side that is due and not asked is said as skipped
-/// ([`ShadowKind::Skipped`]): beside a pair that was shed, under less than
-/// [`SHADOW_FLOOR`] of the request's stated budget, and where the engine's
-/// run says none. That run says none where the side's shadow profile would
-/// be handed another column than the side's pool carries
-/// ([`Engine::side_apart`]), and beside a side its binding's sessions rule
-/// or its picker's assignment placed.
-///
-/// A prefill's shadow that would ask the pair's default says none too,
-/// under a live decode profile with a hard filter that holds a scope or
-/// reads more than a row ([`Engine::shadow_side`]).
-///
-/// Beside a pair whose decode side the binding's all-vetoed rule steered,
-/// the decode's shadow is put to that rule and compared. Beside a pair the
-/// pair's default made, each side's shadow follows the default as its live
-/// side does. Beside a pair a weighing prefill profile's lift alone placed,
-/// each runs as beside any pair of the profiles. Both are compared.
-/// So the kinds a side counts add up to the decisions its pair's profiles
-/// made.
-///
-/// Each side's run stands under the engine's catch
-/// ([`InProcess::caught`]): a shadow that panics costs its request
-/// nothing, is counted with the engine's faults and says nothing, and the
-/// other side is asked all the same.
-fn side_shadows(
-    own: Loaded<'_, '_>,
-    (facts, lends): (&RequestFacts<'_>, Lends<'_>),
-    (cx, sides): (&Constraints<'_>, [Beside<'_>; 2]),
-    pool: &PoolFacts<'_>,
-    pools: PairPools<'_>,
-    live: &Decision,
-    scratch: &mut Scratch,
-) -> SidesSaid {
-    let engine = own.document.spec.engine();
-    let made = live.trace().made_under();
-    let word = made.and_then(|_| engine.shadow_for(facts.model, Phase::Prefill));
-    let Some((at, ShadowRows::Sides)) = word else {
-        return [None; 2];
-    };
-    let [prefills, decodes] = sides;
-    let (prefill_cx, decode_cx) = (prefills.of(cx), decodes.of(cx));
-    let left = budget_left(facts);
-    PairSide::BOTH.map(|side| {
-        if !engine.shadows_side(at, side) {
-            return None;
-        }
-        let said = |kind, first| {
-            Some(Shadowed {
-                binding: at,
-                kind,
-                first,
-            })
-        };
-        // A live pick and a budget over the floor: else the side is due
-        // and not asked.
-        let Some(pick) = live.pick().filter(|_| left >= SHADOW_FLOOR) else {
-            return said(ShadowKind::Skipped, None);
-        };
-        let ran = own.caught(|| {
-            let (cx, decode_cx) = (&prefill_cx, &decode_cx);
-            Ok(engine.shadow_side(
-                at, side, facts, pool, pools, cx, decode_cx, pick, scratch, lends,
-            ))
-        });
-        match ran {
-            Ok(Some(shadow)) => {
-                let (kind, first) = beside(side, pick, &shadow);
-                said(kind, first)
-            }
-            // The engine's run says none for a profile of another column,
-            // beside a side its rule or its picker's assignment placed,
-            // and for a prefill's shadow that may not ask the default.
-            Ok(None) => said(ShadowKind::Skipped, None),
-            // The shadow panicked: counted where it was caught.
-            Err(_) => None,
-        }
-    })
-}
-
-/// How `shadow`, the decision of a side's shadow, stands beside the live
-/// `pick` of its pair, and the worker the shadow took. A pair's first
-/// target names its prefill, with the decode beside it, at a first
-/// decision and at a decode decided again: a side is compared by its own
-/// row of that target.
-fn beside(side: PairSide, pick: &Pick, shadow: &Decision) -> (ShadowKind, Option<WorkerId>) {
-    let first = shadow.pick().and_then(|pick| pick.targets.first());
-    let taken = pick.targets.first().and_then(|target| match side {
-        PairSide::Prefill => Some(target.position),
-        PairSide::Decode => target.pair.map(|pair| pair.decode_position),
-    });
-    let kind = match first {
-        Some(first) if Some(first.position) == taken => ShadowKind::Agreed,
-        Some(_) => ShadowKind::OtherTarget,
-        None => ShadowKind::OtherOutcome,
-    };
-    (kind, first.map(|first| first.id))
-}
-
-/// The decode decided again by `own` over the records of the two lists
-/// ([`decide_decode_records`]), with what the decode side's shadow said
-/// beside it left in the decode's place of `said` ([`later_shadow`]).
-///
-/// Out of line, as a first decision that is lent room is
-/// ([`decide_shadowed`]): the path of a call lent no room holds no part
-/// of it.
-#[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the decode call's inputs, beside the room its shadow's word is left in"
-)]
-fn decide_decode_shadowed(
-    own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    side: (&Constraints<'_>, Beside<'_>),
-    pool: &PoolFacts<'_>,
-    pools: PairPools<'_>,
-    held: &Target,
-    scratch: &mut Scratch,
-    (said, lends): Room<'_, '_>,
-) -> Decision {
-    let engine = own.document.spec.engine();
-    let decision = decide_decode_records(engine, facts, side, pool, pools, held, scratch);
-    let (again, facts) = ((held, &decision), (facts, lends));
-    said[PairSide::Decode.index()] = later_shadow(own, facts, side, pool, pools, again, scratch);
-    decision
-}
-
-/// What the decode side's shadow said beside the decode decided again,
-/// `again`: the target the pair holds and the live decision behind its
-/// prefill ([`decide_decode_records`]), which read the request's
-/// constraints with the decode list's places and mask (`side`).
-///
-/// The shadow is due where the pair's binding names one for its decode
-/// side that is free to run ([`Engine::shadows_side`]) and the call was
-/// decided under the decode profile's name
-/// ([`Trace::made_under`](crate::engine::decision::Trace::made_under)): a
-/// call refused ahead of it has no shadow.
-///
-/// A shadow that is due is asked once ([`Engine::shadow_decode_later`]):
-/// over the partners of the held prefill the live call read, under the
-/// decode list's places and mask, on the call's own draw sequence. It is
-/// handed the decode the pair's first decision named, as the live call is
-/// ([`first_decode`]): a shadow whose picker takes turns keeps that decode
-/// and takes no turn, as its live side takes none. One that reads a ring
-/// where neither live side does is stated its own place on the ring the
-/// request lends, as beside a first decision ([`side_shadows`]). It is
-/// said as skipped ([`ShadowKind::Skipped`]) beside a call that picked no
-/// decode, under less than [`SHADOW_FLOOR`] of the request's stated
-/// budget, and where the engine's run says none, as a side's is beside a
-/// pair's first decision ([`side_shadows`]). The run stands under the
-/// engine's catch ([`InProcess::caught`]): a shadow that panics costs
-/// its call nothing and is counted with the engine's faults.
-fn later_shadow(
-    own: Loaded<'_, '_>,
-    (facts, lends): (&RequestFacts<'_>, Lends<'_>),
-    (cx, side): (&Constraints<'_>, Beside<'_>),
-    pool: &PoolFacts<'_>,
-    pools: PairPools<'_>,
-    (held, live): (&Target, &Decision),
-    scratch: &mut Scratch,
-) -> Option<Shadowed> {
-    let engine = own.document.spec.engine();
-    let made = live.trace().made_under();
-    let word = made.and_then(|_| engine.shadow_for(facts.model, Phase::Prefill));
-    let Some((at, ShadowRows::Sides)) = word else {
-        return None;
-    };
-    if !engine.shadows_side(at, PairSide::Decode) {
-        return None;
-    }
-    let said = |kind, first| {
-        Some(Shadowed {
-            binding: at,
-            kind,
-            first,
-        })
-    };
-    let Some(pick) = live.pick().filter(|_| budget_left(facts) >= SHADOW_FLOOR) else {
-        return said(ShadowKind::Skipped, None);
-    };
-    // The constraints of the live call. The run states the decode phase
-    // itself, where it takes the decodes' side of the pools.
-    let decode_cx = side.of(cx);
-    let first = first_decode(held);
-    let ran = own.caught(|| {
-        let cx = &decode_cx;
-        Ok(engine.shadow_decode_later(at, facts, pool, pools, held.id, first, cx, scratch, lends))
-    });
-    match ran {
-        Ok(Some(shadow)) => {
-            let (kind, first) = beside(PairSide::Decode, pick, &shadow);
-            said(kind, first)
-        }
-        Ok(None) => said(ShadowKind::Skipped, None),
-        // The shadow panicked: counted where it was caught.
-        Err(_) => None,
-    }
-}
-
 /// What a pair's first pick ([`PairLists::decide`]) issues, for a first
 /// decision of `own`: the prefill side's lease under `id`, which is the
 /// answer's lease, and the request's session under the decode phase, which
@@ -1684,7 +1393,7 @@ fn decide_decode_records(
 /// The decode the pair's first decision named, of `held`, the target the
 /// pair holds: its worker and its rank, as the decode decided again is
 /// handed them ([`decide_decode_records`]) and its shadow beside it
-/// ([`later_shadow`]).
+/// ([`later_shadow`](side_shadows)).
 fn first_decode(held: &Target) -> Option<(WorkerId, u16)> {
     held.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank))
 }
@@ -1931,7 +1640,7 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// Under a document that names a shadow, a pair's decision is lent room
 /// for what its shadows say: a first decision's two sides
 /// ([`side_shadows`]), and the decode asked again its decode side's
-/// ([`later_shadow`]). Each word is counted in its own table
+/// ([`later_shadow`](side_shadows)). Each word is counted in its own table
 /// ([`count_sides`]). The count stands ahead of the issue: an outcome
 /// held across the count is copied once more for every pair, and a stage
 /// that panics at that issue is held ([`issue_caught`],
@@ -1965,27 +1674,6 @@ pub(super) fn decided(
         count_sides(own, said, held.is_some());
     }
     issued(own, request, decision, held, now)
-}
-
-/// What each shadow said beside a pair's decision by `own` ([`decided`]),
-/// counted in its own table ([`with_shadow::count`]): a first decision's
-/// under its side, and the decode decided `again` apart from the decode
-/// its pair named first ([`ShadowSide::DecodeAgain`]).
-///
-/// Out of line: the path of a document that names no shadow holds no part
-/// of it.
-#[inline(never)]
-fn count_sides(own: Loaded<'_, '_>, said: SidesSaid, again: bool) {
-    for (side, said) in PairSide::BOTH.into_iter().zip(said) {
-        if let Some(said) = said {
-            let asked = if again {
-                ShadowSide::DecodeAgain
-            } else {
-                ShadowSide::of_pair(side)
-            };
-            with_shadow::count(own, said, asked);
-        }
-    }
 }
 
 /// A pair's `decision` as its host takes it, with the lease its pick is

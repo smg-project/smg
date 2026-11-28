@@ -7,8 +7,9 @@
 //!
 //! The document has an `apiVersion` and no `kind`: its forms are a file and
 //! the API. An unknown field is refused by name, never ignored. The one
-//! exception is the parameters of a scorer or filter a host registers, which
-//! its factory's own type reads ([`crate::stages::StageBuild::params`]). A field this
+//! exception is the parameters of a scorer, a filter or a picker a host
+//! registers, which its factory's own type reads
+//! ([`crate::stages::StageBuild::params`]). A field this
 //! build cannot honour yet (a stage, a plan, a matcher or a binding rule of a
 //! later step) is checked in shape like every other field and then refused
 //! by name as not in this build, so a document written against the published
@@ -17,10 +18,10 @@
 
 use std::{
     borrow::Cow,
-    collections::{btree_map, BTreeMap, BTreeSet},
+    collections::{btree_map, BTreeMap},
     fmt,
     marker::PhantomData,
-    sync::{Arc, LazyLock},
+    sync::LazyLock,
 };
 
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
@@ -33,40 +34,18 @@ use serde::{
 // The crate's own paths through this module still name the type here.
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
-    engine::{
-        framework::{Binding, Engine, Filter, Picker, Plan, Profile, Scorer, WeightedScorer},
-        sticky_sessions::SessionRule,
-        view::{Phase, MAX_LOAD_REPORT_AGE_MS},
-    },
-    load::{
-        load_report_reader::LoadReportReader,
-        signals::{column_named, SignalColumn},
-    },
-    policies::{
-        bucket::Bucket,
-        cache_aware::{Gates, KvPressure, PrefixAffinity, WarmupSlice},
-        consistent_hashing::ConsistentHash,
-        least_load::LeastLoad,
-    },
+    engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
     stages::{
-        cost_terms::{signal_named, CostTerm, SIGNAL_FAMILY},
-        filters::{has_room_rule, HasRoomRule, HasRoomSignals},
-        pickers::SampledBest,
-        registry::{
-            profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
-            StageRegistry,
-        },
-        scorers::{
-            with_load_report_age_limit, FewestSessions, LeastCost, LeastCostSignals,
-            LeastCostWithDispatches, LeastRequests, ResidentWork, SessionAffinity,
-            DEFAULT_KV_PRESSURE_WEIGHT, DEFAULT_MEAN_PREFILL_TOKENS, DEFAULT_THROUGHPUT,
-        },
+        cost_terms::{CostTerm, SIGNAL_FAMILY},
+        filters::HasRoomRule,
+        registry::StageRegistry,
+        scorers::LeastCost,
     },
-    tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
 mod digest;
 mod presets;
+mod validate;
 mod view_lists;
 
 pub use self::{
@@ -462,7 +441,8 @@ pub struct ViewSpec {
     /// `x-goog-api-key`, the host's tenant header) is refused. Every header a
     /// binding's `sessions`, `canary` or `match.header` names must be listed
     /// here. At most 256: a view names a header by its position in one byte.
-    #[schemars(length(max = 256))]
+    #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
+    #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
     /// The token block size the host hashes prefixes by when no engine has
     /// published one; absent, the host's own default. The block size of
@@ -470,8 +450,10 @@ pub struct ViewSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub block_size: Option<u32>,
-    /// Ascending token positions the hash index and the prefix-hash ring
-    /// key on; empty for none. A hash index needs at least one.
+    /// Ascending token positions, each above zero, that the hash index and
+    /// the prefix-hash ring key on; empty for none. A hash index needs at
+    /// least one.
+    #[schemars(inner(range(min = 1)))]
     pub boundaries: Vec<u32>,
     /// How many prefix block hashes a request carries into the view, 8,190
     /// at most: one frame of the Decide call carries no more.
@@ -494,14 +476,16 @@ pub struct ViewSpec {
     /// first `=`. A worker's row holds one bit for each selector it meets,
     /// in this order. At most 64; empty for none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 64))]
+    #[schemars(length(max = 64), inner(regex(pattern = LABEL_SELECTOR_PATTERN)))]
+    #[schemars(extend("uniqueItems" = true))]
     pub labels: Vec<String>,
     /// The zones a stage may tell apart. A worker's row names its zone by
     /// its position in this list, from 1; a worker with no zone reads 0,
     /// and so does one whose zone this list does not name. At most 256;
     /// empty for none, where every row reads 0.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 256))]
+    #[schemars(length(max = 256), inner(length(min = 1)))]
+    #[schemars(extend("uniqueItems" = true))]
     pub zones: Vec<String>,
     /// The engine families a stage may tell apart, spelled as a worker's
     /// registration spells its own. A worker's row names its family by its
@@ -509,7 +493,8 @@ pub struct ViewSpec {
     /// not name reads 0. At most 64; empty for none, where every row reads
     /// 0.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(length(max = 64))]
+    #[schemars(length(max = 64), inner(length(min = 1)))]
+    #[schemars(extend("uniqueItems" = true))]
     pub engines: Vec<String>,
 }
 
@@ -566,18 +551,21 @@ pub enum IndexKind {
     Tree,
     /// The record of sent prefixes keyed by the request's head at
     /// `view.boundaries` alone, as the classic hash index keys it. The
-    /// crate's engine reads and writes the record at the last whole block
-    /// under each boundary, where the request holds that many blocks: one
-    /// with fewer whole blocks than the first boundary's, or one hashed by
-    /// its text, reads and writes nothing. A
-    /// boundary past the first `view.max_block_hashes` blocks of a request
-    /// keys nothing either. A holder's depth is its boundary's, so a
+    /// crate's engine keys the record at the last whole block under each
+    /// boundary that holds one, where the request carries a block hash
+    /// for each block under the boundary. A request that carries
+    /// fewer block hashes than the first such boundary has whole
+    /// blocks, or one hashed by its text, has no key: the record
+    /// names no worker for it and takes no placement for it. A
+    /// boundary of more whole blocks than `view.max_block_hashes`
+    /// keys nothing either, for a request that carries no more
+    /// hashes than that. A holder's depth is its boundary's, so a
     /// `prefix-affinity` stage counts it only where that share of the
     /// request clears the stage's `threshold`. The settings of the classic
     /// hash index translate to a threshold of zero, which counts a holder
     /// at any boundary; a document written by hand writes `threshold: 0`
-    /// for the same. The engine keeps no clock an entry: a placement stays
-    /// until the record's size bound takes it.
+    /// for the same. No placement of the engine's record expires: the
+    /// index's `max_size` bounds the record instead.
     Hash,
 }
 
@@ -591,8 +579,8 @@ pub enum IndexKind {
 pub struct IndexSpec {
     pub kind: IndexKind,
     /// How long a placement of the classic hash index stays routable, in
-    /// seconds. The crate's engine keeps no clock an entry and does not
-    /// read it: a placement of its record stays until `max_size` takes it.
+    /// seconds. The crate's engine does not read it: no placement of its
+    /// record expires.
     #[schemars(range(min = 1))]
     pub ttl_s: u32,
     /// The size bound of a tree index, summed over the workers: on a text
@@ -2217,6 +2205,7 @@ pub struct Bounds<T> {
 #[non_exhaustive]
 pub struct HeaderMatch {
     /// The header's name, lowercase, listed in `view.headers`.
+    #[schemars(extend("pattern" = HEADER_NAME_PATTERN))]
     pub name: String,
     /// The values that match; empty matches the header's presence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2230,12 +2219,14 @@ pub struct HeaderMatch {
 pub struct Match {
     /// The model id after aliasing: an exact id, `prefix*`, `*suffix` or
     /// `*`.
+    #[schemars(extend("pattern" = MODEL_GLOB_PATTERN))]
     pub model: String,
     /// The phases the binding covers; empty covers every phase. A plan with
     /// several sides names every side's phase or none.
     pub phase: Vec<Phase>,
     /// The tenant the request resolved to.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
     pub tenant: Option<String>,
     /// The priority band the request carries, as a closed range.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2248,6 +2239,7 @@ pub struct Match {
     pub prompt_tokens: Option<Bounds<u32>>,
     /// Registration labels the binding is restricted to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
     pub labels: Vec<String>,
 }
 
@@ -2451,11 +2443,14 @@ pub struct SessionsSpec {
     /// Left out where the binding names its key's sources under
     /// `routing_key`: a binding names them once.
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schemars(extend("pattern" = STICKY_HEADER_PATTERN))]
     pub sticky_header: String,
     /// The headers looked up in order for the key, the sticky header among
     /// them; empty means the sticky header alone. Each listed in
     /// `view.headers`. Left out under `routing_key` too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(inner(regex(pattern = HEADER_NAME_PATTERN)))]
+    #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
     /// How long an idle key stays pinned, in seconds, before the rule's
     /// next sweep forgets it; above zero (default 14400), `4294967295` for
@@ -2503,6 +2498,23 @@ pub struct SessionsSpec {
     /// side: a controller takes `told` alone under the `pd-pair` plan.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rule_placed: RulePlaced,
+    /// The sides of a pair the rule covers: `prefill` or `decode`, or both,
+    /// each named once. Left out, the rule covers both sides. Stated under
+    /// the `pd-pair` plan alone.
+    ///
+    /// A side the rule does not name is its profile's alone. The rule reads,
+    /// claims and writes no pin of that side's session. A side whose picker
+    /// leaves the placement to the rule is not left out. A gateway leaves a
+    /// role out of its sticky override where the role's policy keeps a
+    /// routing key's handling to itself, as its `manual` and its
+    /// `consistent_hashing` do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        length(min = 1, max = 2),
+        extend("uniqueItems" = true),
+        extend("items" = { "type": "string", "enum": ["prefill", "decode"] })
+    )]
+    pub sides: Option<Vec<String>>,
 }
 
 fn default_ttl_s() -> u32 {
@@ -2529,6 +2541,7 @@ pub struct RoutingKeySpec {
     /// The sources, read in order: one to eight, each named once, with up
     /// to four client sources and one target source beside them.
     #[schemars(length(min = 1, max = 13))]
+    #[schemars(extend("uniqueItems" = true))]
     pub sources: Vec<KeySourceSpec>,
     /// Take the turn and retry suffixes off a key, so every turn of a
     /// conversation shares one (`conv_t2_r1` keys as `conv`); default
@@ -2563,6 +2576,7 @@ pub struct KeySourceSpec {
     /// `view.headers`; `cookie` is not. A key from a header `view.headers`
     /// does not list leaves as its fingerprint alone.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("pattern" = HEADER_NAME_PATTERN))]
     pub header: Option<String>,
     /// The request's own id, the `rid` of its body: `true` names it. Under
     /// a ring's prefix form (`prefix_tokens`) its key names the session
@@ -2598,8 +2612,9 @@ pub struct KeySourceSpec {
     /// that worker and to no other. Where the value is no number, or
     /// fewer workers can take the request, it is shed under
     /// `target-worker`. Where no worker at all can take it, it is placed
-    /// as a request that names none and carries no key. A header that is
-    /// absent, empty or not text names no worker. One entry a block,
+    /// as a request that names none: a single request then carries no
+    /// key, and a pair keeps its own. A header that is absent, empty or
+    /// not text names no worker. One entry a block,
     /// beside the eight and never without one of them: a header alone,
     /// so `rid`, `max_bytes` and `client` are refused beside it. It is
     /// read for a request a program places in process: a single request,
@@ -2608,7 +2623,11 @@ pub struct KeySourceSpec {
     /// prefill is counted among the prefills that have a decode to pair
     /// with. Its decode is counted among the partners of its prefill: the
     /// one the request names, or the one the prefill's own profile picks.
-    /// A request under the `epd` plan is not read for it. Default false.
+    /// A request under the `epd` plan names the workers of its pair so,
+    /// on each side that scores so, and no encoder. Where its decode's
+    /// side alone scores so, such a request is shed under `target-worker`
+    /// where it carries an item or needs a decode that takes images.
+    /// Default false.
     #[serde(skip_serializing_if = "is_default")]
     pub target: bool,
 }
@@ -2628,6 +2647,7 @@ pub struct CanarySpec {
     pub percent: Option<u8>,
     /// The tenants whose requests the canary decides.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
     pub tenants: Vec<String>,
     /// A request header that selects the canary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2668,7 +2688,10 @@ pub enum PlanName {
     /// The pair, then the encode profile over the encoders of the chosen
     /// prefill's class, once per encode item or once for the items taken
     /// as one; all three sides named. A request with items that no encoder
-    /// is open to is refused ahead of the pair.
+    /// is open to is refused ahead of the pair. The pair of a request with
+    /// items is picked among the prefills whose class holds an open encoder
+    /// that takes its media. A decode without the vision a request asks of
+    /// it is no candidate of the pair either.
     Epd,
 }
 
@@ -2805,8 +2828,9 @@ pub struct ExplainSpec {
     /// Each decider of a controller, and each calling thread in a host's
     /// own process, keeps every Nth pick or shed it counts. The count
     /// starts over under a new generation, and in a controller under a new
-    /// lead. Zero keeps none. In a host's own process a request is counted
-    /// only where an id names it.
+    /// lead. In a host's own process it also starts over under another
+    /// engine, by the document's number. Zero keeps none. In a host's own
+    /// process a request is counted only where an id names it.
     #[serde(default)]
     pub sample: u32,
 }
@@ -2861,7 +2885,7 @@ pub const MAX_SIGNALS: usize = 64;
 /// The most bytes a signal's name takes.
 const MAX_SIGNAL_NAME: usize = 63;
 
-/// A signal's name as the schema states it: what [`check_signals`] takes.
+/// A signal's name as the schema states it: what `validate::check_signals` takes.
 const SIGNAL_NAME_PATTERN: &str = "^[a-z][a-z0-9_]{0,62}$";
 
 /// The most bytes a signal's unit takes.
@@ -2870,27 +2894,34 @@ const MAX_SIGNAL_UNIT: usize = 31;
 /// A unit's characters as the schema states them: visible ASCII, so no
 /// space. One at either end of a unit would not be seen in a document and
 /// would match no report. A unit's bytes are then its characters, so the
-/// schema's length is the one [`check_signals`] takes.
+/// schema's length is the one `validate::check_signals` takes.
 const SIGNAL_UNIT_PATTERN: &str = "^[!-~]*$";
 
 /// The policy specification, version `smg.policy/v1`: what the host builds
 /// into the view, the per-model index settings, the signals its stages
 /// read, the profiles with their stages, the plans' rules and the ordered
-/// bindings. An unknown field at any level is refused by name.
+/// bindings. An unknown field at any level is refused by name. The JSON
+/// schema generated from these types does not hold every rule of
+/// validation: a binding can pass the schema while it names a profile the
+/// document never declares, so a document the schema admits can still be
+/// refused.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySpec {
     /// `smg.policy/v1`.
     #[serde(rename = "apiVersion")]
+    #[schemars(extend("const" = API_VERSION))]
     pub api_version: String,
     /// The document's generation: written by the operator, or by the apply
     /// that persisted it.
     #[serde(default)]
     pub generation: u64,
     /// A `kind` line is read only to refuse it by name: the document has
-    /// no kind (its forms are a file and the API). Never in the schema, and
-    /// private so that no code writes one: a document is built by parsing,
-    /// by a preset or by [`PolicySpec::new`].
+    /// no kind (its forms are a file and the API). A `kind` with no value
+    /// reads as left out and is not refused. Never in the schema, whose
+    /// closed top refuses the key with or without a value, and private so
+    /// that no code writes one: a document is built by parsing, by a
+    /// preset or by [`PolicySpec::new`].
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     kind: Option<String>,
@@ -2906,6 +2937,7 @@ pub struct PolicySpec {
         deserialize_with = "keyed_once",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
+    #[schemars(extend("propertyNames" = { "pattern": MODEL_GLOB_PATTERN }))]
     pub index: BTreeMap<String, IndexSpec>,
     /// The signals the document's stages read, by name: a lower-case
     /// letter, then lower-case letters, digits and underscores, at most 63
@@ -3097,187 +3129,22 @@ impl SpecError {
     }
 }
 
-/// A field path under construction, for the messages.
-struct At(String);
+/// A model glob as the schema states it: the forms `validate::glob_ok` takes.
+const MODEL_GLOB_PATTERN: &str = r"^(\*[^*]*|[^*]+\*?)$";
 
-impl At {
-    fn new(path: impl Into<String>) -> Self {
-        Self(path.into())
-    }
+/// A header name as the schema states it: one or more of the characters
+/// `validate::check_header_outside` takes. The deny-lists have no form in a
+/// pattern: a name on one passes the schema and validation refuses it.
+const HEADER_NAME_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]+$";
 
-    fn field(&self, name: &str) -> String {
-        format!("{}.{name}", self.0)
-    }
+/// The sticky header as the schema states it: a header name
+/// ([`HEADER_NAME_PATTERN`]), or nothing where the binding names its key's
+/// sources under `routing_key`.
+const STICKY_HEADER_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]*$";
 
-    fn sub(&self, name: &str) -> Self {
-        Self(self.field(name))
-    }
-
-    fn bad(&self, name: &str, value: impl fmt::Display, reason: &'static str) -> SpecError {
-        SpecError::BadField {
-            path: self.field(name),
-            value: value.to_string(),
-            reason,
-        }
-    }
-
-    /// A written number passes `ok`, or is refused for `reason`.
-    fn number<T: Copy + fmt::Display>(
-        &self,
-        name: &str,
-        value: Option<T>,
-        ok: fn(T) -> bool,
-        reason: &'static str,
-    ) -> Result<(), SpecError> {
-        match value {
-            Some(v) if !ok(v) => Err(self.bad(name, v, reason)),
-            _ => Ok(()),
-        }
-    }
-
-    /// A written count is above zero.
-    fn nonzero<T>(&self, name: &str, value: Option<T>) -> Result<(), SpecError>
-    where
-        T: Copy + Default + PartialEq + fmt::Display,
-    {
-        match value {
-            Some(v) if v == T::default() => Err(self.bad(name, v, "above zero")),
-            _ => Ok(()),
-        }
-    }
-}
-
-fn above_zero(v: f32) -> bool {
-    v.is_finite() && v > 0.0
-}
-
-fn at_or_above_zero(v: f32) -> bool {
-    v.is_finite() && v >= 0.0
-}
-
-fn unit_interval(v: f32) -> bool {
-    v.is_finite() && (0.0..=1.0).contains(&v)
-}
-
-fn at_least_one<T: Into<f64>>(v: T) -> bool {
-    let v: f64 = v.into();
-    v.is_finite() && v >= 1.0
-}
-
-/// The matcher understands an id, `prefix*`, `*suffix` and `*`; any other
-/// star would match only its literal self.
-fn glob_ok(model: &str) -> bool {
-    let stars = model.matches('*').count();
-    !model.is_empty()
-        && (stars == 0 || (stars == 1 && (model.starts_with('*') || model.ends_with('*'))))
-}
-
-/// A lowercase header name outside the deny-lists.
-fn check_header_name(name: &str, path: String, denied: &[&str]) -> Result<(), SpecError> {
-    check_header_outside(name, path, &DENIED_HEADERS, denied)
-}
-
-/// A lowercase header name outside `stock` and the host's own `denied`.
-fn check_header_outside(
-    name: &str,
-    path: String,
-    stock: &[&str],
-    denied: &[&str],
-) -> Result<(), SpecError> {
-    let token =
-        |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if name.is_empty() || !name.bytes().all(token) {
-        return Err(SpecError::BadField {
-            path,
-            value: name.to_string(),
-            reason: "a lowercase header name",
-        });
-    }
-    if stock.contains(&name) || denied.iter().any(|d| d.eq_ignore_ascii_case(name)) {
-        return Err(SpecError::DeniedHeader {
-            path,
-            name: name.to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Each name once.
-fn check_unique<'a>(
-    names: impl IntoIterator<Item = &'a String>,
-    path: &str,
-) -> Result<(), SpecError> {
-    let mut seen = BTreeSet::new();
-    for name in names {
-        if !seen.insert(name.as_str()) {
-            return Err(SpecError::Duplicate {
-                path: path.to_string(),
-                name: name.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
-    let at = At::new("view");
-    if view.headers.len() > MAX_HEADERS {
-        return Err(SpecError::TooManyHeaders {
-            count: view.headers.len(),
-            max: MAX_HEADERS,
-        });
-    }
-    for (i, header) in view.headers.iter().enumerate() {
-        check_header_name(header, format!("view.headers[{i}]"), denied)?;
-    }
-    check_unique(&view.headers, "view.headers")?;
-    at.nonzero("block_size", view.block_size)?;
-    at.number(
-        "max_report_age_ms",
-        view.max_report_age_ms,
-        |ms| (1..=u64::from(MAX_LOAD_REPORT_AGE_MS)).contains(&ms),
-        "a whole number from 1 to 3599999",
-    )?;
-    if view.boundaries.first() == Some(&0) {
-        return Err(SpecError::BadField {
-            path: "view.boundaries[0]".to_string(),
-            value: "0".to_string(),
-            reason: "above zero",
-        });
-    }
-    for (i, pair) in view.boundaries.windows(2).enumerate() {
-        if let [low, high] = pair {
-            if low >= high {
-                return Err(SpecError::BadField {
-                    path: format!("view.boundaries[{}]", i + 1),
-                    value: high.to_string(),
-                    reason: "above the boundary before it",
-                });
-            }
-        }
-    }
-    at.nonzero("max_block_hashes", Some(view.max_block_hashes))?;
-    if view.max_block_hashes > MAX_BLOCK_HASHES {
-        return Err(at.bad(
-            "max_block_hashes",
-            view.max_block_hashes,
-            "at most 8190, the hashes one Decide frame carries",
-        ));
-    }
-    check_list(&view.labels, "view.labels", MAX_LABELS)?;
-    for (i, label) in view.labels.iter().enumerate() {
-        let (key, value) = selector(label);
-        if key.is_empty() || value == Some("") {
-            return Err(SpecError::BadField {
-                path: format!("view.labels[{i}]"),
-                value: format!("{label:?}"),
-                reason: "a label key or `key=value` with no empty side",
-            });
-        }
-    }
-    check_list(&view.zones, "view.zones", MAX_ZONES)?;
-    check_list(&view.engines, "view.engines", MAX_ENGINES)
-}
+/// A label selector as the schema states it: `key`, or `key=value` split
+/// at the first `=`, with no empty side, as `validate::check_view` takes it.
+const LABEL_SELECTOR_PATTERN: &str = r"^[^=]+(=[\s\S]+)?$";
 
 /// A label selector's two sides: the key, and the value after the first
 /// `=` when it names one.
@@ -3285,187 +3152,6 @@ fn selector(label: &str) -> (&str, Option<&str>) {
     label
         .split_once('=')
         .map_or((label, None), |(key, value)| (key, Some(value)))
-}
-
-/// A list the view declares: at most `max` entries, none empty, each once.
-fn check_list(list: &[String], path: &'static str, max: usize) -> Result<(), SpecError> {
-    if list.len() > max {
-        return Err(SpecError::TooManyListed {
-            path,
-            count: list.len(),
-            max,
-        });
-    }
-    if let Some(i) = list.iter().position(String::is_empty) {
-        return Err(SpecError::BadField {
-            path: format!("{path}[{i}]"),
-            value: "\"\"".to_string(),
-            reason: "a name",
-        });
-    }
-    check_unique(list, path)
-}
-
-fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(), SpecError> {
-    for (model, spec) in index {
-        // The key's path is built at a refusal alone: a key that passes
-        // formats nothing.
-        let at = || At::new(format!("index.{model}"));
-        if !glob_ok(model) {
-            return Err(SpecError::BadField {
-                path: at().0,
-                value: model.clone(),
-                reason: "an id, `prefix*`, `*suffix` or `*`",
-            });
-        }
-        let counts = [
-            ("ttl_s", u64::from(spec.ttl_s)),
-            ("max_size", spec.max_size),
-            ("sweep_s", u64::from(spec.sweep_s)),
-        ];
-        if let Some((name, zero)) = counts.into_iter().find(|(_, count)| *count == 0) {
-            return Err(at().bad(name, zero, "above zero"));
-        }
-        if spec.kind == IndexKind::Hash && view.boundaries.is_empty() {
-            return Err(SpecError::HashIndexNeedsBoundaries {
-                model: model.clone(),
-            });
-        }
-    }
-    match overlap(index.keys()) {
-        Some((first, second)) => Err(SpecError::IndexOverlap {
-            first: first.clone(),
-            second: second.clone(),
-        }),
-        None => Ok(()),
-    }
-}
-
-/// The `signals` section's checks, each refused by its path: at most
-/// [`MAX_SIGNALS`] names, each a lower-case identifier of at most 63
-/// bytes, a unit of 1 to 31 ASCII characters with no space, and a maximum
-/// age of 1 to 3,599,999 where one is written. A signal no stage reads is allowed: a host's own
-/// stage may read it.
-fn check_signals(signals: &BTreeMap<String, SignalSpec>) -> Result<(), SpecError> {
-    if signals.len() > MAX_SIGNALS {
-        return Err(SpecError::TooManyListed {
-            path: "signals",
-            count: signals.len(),
-            max: MAX_SIGNALS,
-        });
-    }
-    for (name, spec) in signals {
-        let mut bytes = name.bytes();
-        let named = name.len() <= MAX_SIGNAL_NAME
-            && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if !named {
-            return Err(SpecError::BadField {
-                path: "signals".to_owned(),
-                value: name.clone(),
-                reason: "a lower-case name of letters, digits and underscores, at most 63 bytes",
-            });
-        }
-        // The key's path is built at a refusal alone.
-        let at = || At::new(format!("signals.{name}"));
-        let visible = spec.unit.bytes().all(|b| b.is_ascii_graphic());
-        if spec.unit.is_empty() || spec.unit.len() > MAX_SIGNAL_UNIT || !visible {
-            return Err(at().bad(
-                "unit",
-                format!("{:?}", spec.unit),
-                "a unit of 1 to 31 ASCII characters with no space",
-            ));
-        }
-        match spec.max_age_ms {
-            Some(0) => return Err(at().bad("max_age_ms", 0, "above zero")),
-            Some(ms) if ms > MAX_LOAD_REPORT_AGE_MS => {
-                return Err(at().bad("max_age_ms", ms, "a whole number from 1 to 3599999"));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// The document's signals, resolved once: one column a name, in name
-/// order, so a name's place in the list is its column's number.
-fn resolve_signals(signals: &BTreeMap<String, SignalSpec>) -> Arc<[SignalColumn]> {
-    signals
-        .iter()
-        .zip(0u16..)
-        .map(|((name, spec), column)| {
-            SignalColumn::new(name, &spec.unit, column, spec.max_age_ms).across(spec.across_ranks)
-        })
-        .collect()
-}
-
-/// What a term's written name reads: a field of this build, or a signal
-/// the document declares.
-enum Named {
-    Field(CostTerm),
-    Signal(SignalColumn),
-}
-
-/// The term `name` in the map `terms` of the stage at `at`. A name of the
-/// signal family (`signal.<name>`) reads a signal the document declares,
-/// and any other name a field of this build. A name that reads neither is
-/// refused at the map, by the name as written.
-fn named_term(
-    signals: &[SignalColumn],
-    at: &At,
-    terms: &str,
-    name: &str,
-) -> Result<Named, SpecError> {
-    match signal_named(name) {
-        Some(signal) => column_named(signals, signal)
-            .map(|column| Named::Signal(column.clone()))
-            .ok_or_else(|| at.bad(terms, name, "a signal the document declares")),
-        None => CostTerm::named(name)
-            .map(Named::Field)
-            .ok_or_else(|| at.bad(terms, name, "a field this build reads")),
-    }
-}
-
-/// The first two keys that overlap, in the keys' order: the first key with
-/// a partner after it, and the first such partner. A `prefix*` and a
-/// `*suffix` of one literal length overlap: they match a common model and
-/// neither is the more specific, so the pair is refused.
-///
-/// Each key is read once, whatever their number. Only the first `prefix*`
-/// and the first `*suffix` of a literal length can be that pair, so those
-/// are what the pass keeps.
-fn overlap<K: AsRef<str>>(keys: impl IntoIterator<Item = K>) -> Option<(K, K)> {
-    // By literal length: the first key of each side, with its place.
-    let mut firsts: BTreeMap<usize, [Option<(usize, K)>; 2]> = BTreeMap::new();
-    for (place, key) in keys.into_iter().enumerate() {
-        let Some((which, literal)) = side(key.as_ref()) else {
-            continue;
-        };
-        let first = &mut firsts.entry(literal).or_insert([None, None])[which];
-        if first.is_none() {
-            *first = Some((place, key));
-        }
-    }
-    firsts
-        .into_values()
-        .filter_map(|sides| match sides {
-            [Some(prefix), Some(suffix)] if prefix.0 < suffix.0 => Some((prefix, suffix)),
-            [Some(prefix), Some(suffix)] => Some((suffix, prefix)),
-            _ => None,
-        })
-        .min_by_key(|(first, _)| first.0)
-        .map(|((_, first), (_, second))| (first, second))
-}
-
-/// The side of a model a glob holds, 0 for `prefix*` and 1 for `*suffix`,
-/// with its literal length. An id and `*` hold none.
-fn side(glob: &str) -> Option<(usize, usize)> {
-    match (glob.strip_suffix('*'), glob.strip_prefix('*')) {
-        _ if glob == "*" => None,
-        (Some(prefix), _) => Some((0, prefix.len())),
-        (_, Some(suffix)) => Some((1, suffix.len())),
-        _ => None,
-    }
 }
 
 /// Whether a model glob (`*`, `prefix*`, `*suffix` or an id) matches a model.
@@ -3488,881 +3174,6 @@ fn specificity(pattern: &str) -> (u8, usize) {
     } else {
         (2, pattern.len())
     }
-}
-
-/// A stage's parameters, refused by name: the weight is finite and above
-/// zero; each parameter is in its range whether or not this build carries
-/// the stage, so a document is well-formed before it is current.
-fn check_stage(stage: &ScoreStage, at: &At) -> Result<(), SpecError> {
-    if !above_zero(stage.weight()) {
-        return Err(at.bad("weight", stage.weight(), "a finite number above zero"));
-    }
-    match stage {
-        ScoreStage::LeastLoad(p) => {
-            at.number(
-                "kv_pressure_weight",
-                p.kv_pressure_weight,
-                at_or_above_zero,
-                "a finite number at or above zero",
-            )?;
-            at.nonzero("mean_prefill_tokens", p.mean_prefill_tokens)?;
-            at.number(
-                "default_throughput",
-                p.default_throughput,
-                above_zero,
-                "a finite number above zero",
-            )
-        }
-        // The resident-work price has no bound: zero compares the tokens
-        // alone.
-        ScoreStage::LeastRequests(_)
-        | ScoreStage::FewestSessions(_)
-        | ScoreStage::SessionAffinity(_)
-        | ScoreStage::ResidentWork(_) => Ok(()),
-        ScoreStage::LeastCost(_) => Ok(()),
-        ScoreStage::PrefixAffinity(p) => {
-            at.number("threshold", p.threshold, unit_interval, "between 0 and 1")?;
-            at.number(
-                "decay",
-                p.decay,
-                at_or_above_zero,
-                "a finite number at or above zero",
-            )?;
-            match &p.spill {
-                Some(spill) => at.sub("spill").number(
-                    "rel",
-                    spill.rel,
-                    at_least_one,
-                    "a finite number at least 1",
-                ),
-                None => Ok(()),
-            }
-        }
-        ScoreStage::KvPressure(p) => {
-            at.number("spread", p.spread, above_zero, "a finite number above zero")?;
-            at.number(
-                "ceiling",
-                p.ceiling,
-                above_zero,
-                "a finite number above zero",
-            )
-        }
-        ScoreStage::WarmupSlice(p) => {
-            at.number("share", p.share, unit_interval, "between 0 and 1")?;
-            at.number("thin_ratio", p.thin_ratio, unit_interval, "between 0 and 1")?;
-            at.number("miss_share", p.miss_share, unit_interval, "between 0 and 1")
-        }
-        ScoreStage::Bucket(p) => {
-            at.number(
-                "rel_threshold",
-                p.rel_threshold,
-                at_least_one,
-                "a finite number at least 1",
-            )?;
-            at.nonzero("adjust_interval_s", p.adjust_interval_s)
-        }
-        ScoreStage::ConsistentHash(p) => {
-            at.nonzero("prefix_tokens", p.prefix_tokens)?;
-            match &p.bounded_load {
-                Some(bounded) => at.sub("bounded_load").number(
-                    "factor",
-                    bounded.factor,
-                    at_least_one,
-                    "a finite number at least 1",
-                ),
-                None => Ok(()),
-            }
-        }
-    }
-}
-
-/// Check the cost parameters while resolving the field names into readers
-/// and the signals' names into their columns.
-fn least_cost_of(
-    p: &LeastCostParams,
-    signals: &[SignalColumn],
-    sent: impl FnOnce() -> Arc<DispatchCredit>,
-    max_age_ms: Option<u64>,
-    at: &At,
-) -> Result<Box<dyn Scorer>, SpecError> {
-    const COST_RANGE: &str = "a finite number from 0 to 1e15";
-    if f64::from(p.weight) > COST_PARAMETER_LIMIT {
-        return Err(at.bad(
-            "weight",
-            p.weight,
-            "a finite number above zero and at most 1e15",
-        ));
-    }
-    if p.terms.is_empty() {
-        return Err(at.bad("terms", "{}", "at least one field with its coefficient"));
-    }
-    let mut terms = Vec::new();
-    let mut signal_terms = Vec::new();
-    for (name, &coefficient) in &p.terms {
-        let term = named_term(signals, at, "terms", name)?;
-        if coefficient == 0.0
-            || !(-COST_PARAMETER_LIMIT..=COST_PARAMETER_LIMIT).contains(&coefficient)
-        {
-            return Err(at.sub("terms").bad(
-                name,
-                coefficient,
-                "a finite number other than zero, of magnitude at most 1e15",
-            ));
-        }
-        match term {
-            Named::Field(term) => terms.push((term, coefficient)),
-            Named::Signal(signal) => signal_terms.push((signal, coefficient)),
-        }
-    }
-    if !(0.0..=COST_PARAMETER_LIMIT).contains(&p.margin.absolute) {
-        return Err(at
-            .sub("margin")
-            .bad("absolute", p.margin.absolute, COST_RANGE));
-    }
-    if !(0.0..=RELATIVE_MARGIN_LIMIT).contains(&p.margin.relative) {
-        return Err(at.sub("margin").bad(
-            "relative",
-            p.margin.relative,
-            "a finite number from 0 to 1e6",
-        ));
-    }
-    if let Some(Unreported::OverLeast { request_cost }) = p.unreported {
-        if !(0.0..=COST_PARAMETER_LIMIT).contains(&request_cost) {
-            return Err(at.sub("unreported.over-least").bad(
-                "request_cost",
-                request_cost,
-                COST_RANGE,
-            ));
-        }
-    }
-    let reads_sent = terms.iter().any(|&(term, _)| term.reads_sent());
-    let scorer = LeastCost::new(terms.into_boxed_slice(), p.margin, p.unreported);
-    // A row with no fresh value for a named signal is unreported for the
-    // scorer, as a row with no report is: the document says what such a
-    // row costs.
-    if (scorer.needs().loads || !signal_terms.is_empty()) && p.unreported.is_none() {
-        return Err(at.bad(
-            "unreported", "null",
-            "what a row with no report, or with no fresh value of a signal, costs, which a term that reads a report or a signal needs: over-least or missing-as-zero",
-        ));
-    }
-    // Only a term that reads sends makes the profile's count, and only a
-    // term that reads a signal the scorer that adds one.
-    Ok(if !signal_terms.is_empty() {
-        let scorer = LeastCostSignals::new(
-            scorer,
-            reads_sent.then(sent),
-            signal_terms.into_boxed_slice(),
-        );
-        with_load_report_age_limit(scorer, max_age_ms)
-    } else if reads_sent {
-        with_load_report_age_limit(LeastCostWithDispatches::new(scorer, sent()), max_age_ms)
-    } else {
-        with_load_report_age_limit(scorer, max_age_ms)
-    })
-}
-
-/// A stage of this build, or the name of what the build lacks.
-enum Resolved<T> {
-    Built(T),
-    NotInBuild(&'static str),
-}
-
-/// The first thing this build lacks on the validator's walk (profiles in
-/// name order, then bindings in their order), kept until the whole
-/// document's shape has been read: a shape error outranks it.
-#[derive(Default)]
-struct Deferred(Option<SpecError>);
-
-impl Deferred {
-    fn note(&mut self, path: String, what: &'static str) {
-        if self.0.is_none() {
-            self.0 = Some(SpecError::NotInBuild { path, what });
-        }
-    }
-}
-
-/// What a prefix depth breaks against the view that carries a request's
-/// block hashes: `under` when it holds no whole block of the view's block
-/// size, `over` when a request carries no block that deep.
-fn depth_edge(
-    depth: u32,
-    gates: Gates,
-    view: &ViewSpec,
-    under: &'static str,
-    over: &'static str,
-) -> Option<&'static str> {
-    match depth / gates.block_size {
-        0 => Some(under),
-        blocks if blocks > view.max_block_hashes => Some(over),
-        _ => None,
-    }
-}
-
-/// A consistent-hash stage's prefix depths against the view. A key ends
-/// with the last whole block at or under its depth, so `prefix_tokens` and
-/// each of the view's boundaries hold at least one block and no more blocks
-/// than a request carries.
-fn check_prefix_depth(
-    stage: &ScoreStage,
-    gates: Gates,
-    view: &ViewSpec,
-    at: &At,
-) -> Result<(), SpecError> {
-    let ScoreStage::ConsistentHash(ConsistentHashParams {
-        prefix_tokens: Some(tokens),
-        ..
-    }) = stage
-    else {
-        return Ok(());
-    };
-    if let Some(reason) = depth_edge(
-        *tokens,
-        gates,
-        view,
-        "at least one block of view.block_size",
-        "at most view.max_block_hashes blocks of view.block_size",
-    ) {
-        return Err(at.bad("prefix_tokens", tokens, reason));
-    }
-    for (i, &boundary) in view.boundaries.iter().enumerate() {
-        if let Some(reason) = depth_edge(
-            boundary,
-            gates,
-            view,
-            "at least one block of view.block_size under a consistent-hash prefix key",
-            "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key",
-        ) {
-            return Err(SpecError::BadField {
-                path: format!("view.boundaries[{i}]"),
-                value: boundary.to_string(),
-                reason,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn built_scorer(scorer: impl Scorer + 'static) -> Resolved<Box<dyn Scorer>> {
-    Resolved::Built(Box::new(scorer))
-}
-
-/// The gates a profile's affinity stages share: the spill gate of its
-/// `prefix-affinity` entry, the fleet gate of its `kv-pressure` entry and
-/// the view's block size. Of two entries of a kind that write parameters
-/// the last one's stand here, and the defaults where none does; a
-/// `prefix-affinity` scorer spills by its own entry's gate. A
-/// `warmup-slice` follows this spill gate by its `rel` and `abs`, so beside
-/// one `check_profile` refuses `prefix-affinity` entries that write two.
-fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
-    let mut affinity = None;
-    let mut kv = None;
-    for entry in &p.score {
-        match entry {
-            ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) => affinity = Some(params),
-            ScoreSpec::Params(ScoreStage::KvPressure(params)) => kv = Some(params),
-            _ => {}
-        }
-    }
-    Gates::of(affinity, kv, view.block_size)
-}
-
-/// The stage's scorer, with its profile's gates and the view's settings.
-/// `sent` hands out the profile's count of sends.
-fn scorer_of(
-    stage: &ScoreStage,
-    gates: Gates,
-    view: &ViewSpec,
-    signals: &[SignalColumn],
-    sent: impl FnOnce() -> Arc<DispatchCredit>,
-    at: &At,
-) -> Result<Resolved<Box<dyn Scorer>>, SpecError> {
-    let max_age = view.max_report_age_ms;
-    Ok(match stage {
-        ScoreStage::LeastLoad(p) => Resolved::Built(with_load_report_age_limit(
-            LeastLoad::of_profile(
-                p.kv_pressure_weight.unwrap_or(DEFAULT_KV_PRESSURE_WEIGHT),
-                p.mean_prefill_tokens.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS),
-                p.default_throughput.unwrap_or(DEFAULT_THROUGHPUT),
-                sent(),
-            ),
-            max_age,
-        )),
-        ScoreStage::LeastRequests(_) => built_scorer(LeastRequests),
-        ScoreStage::FewestSessions(_) => built_scorer(FewestSessions),
-        ScoreStage::SessionAffinity(_) => built_scorer(SessionAffinity),
-        ScoreStage::PrefixAffinity(p) if p.decay.is_some_and(|decay| decay > 0.0) => {
-            Resolved::NotInBuild("the prefix-affinity decay")
-        }
-        ScoreStage::PrefixAffinity(p) if p.accounting_ttl_ms.is_some_and(|ttl| ttl > 0) => {
-            Resolved::NotInBuild("the prefix-affinity accounting")
-        }
-        ScoreStage::PrefixAffinity(p)
-            if p.spill
-                .as_ref()
-                .is_some_and(|spill| spill.uncached_credit == Some(true)) =>
-        {
-            Resolved::NotInBuild("the prefix-affinity uncached credit")
-        }
-        ScoreStage::PrefixAffinity(p) => {
-            // The entry spills by the gate it writes itself. The KV gate
-            // and the block size stay the profile's.
-            let own = Gates::of(Some(p), None, None);
-            let gates = Gates {
-                rel: own.rel,
-                abs: own.abs,
-                prefix_margin_tokens: own.prefix_margin_tokens,
-                ..gates
-            };
-            Resolved::Built(with_load_report_age_limit(
-                PrefixAffinity::new(p, gates),
-                max_age,
-            ))
-        }
-        ScoreStage::KvPressure(_) => built_scorer(KvPressure),
-        ScoreStage::WarmupSlice(p) => Resolved::Built(with_load_report_age_limit(
-            WarmupSlice::new(p, gates),
-            max_age,
-        )),
-        ScoreStage::Bucket(p) => built_scorer(Bucket::new(p)),
-        ScoreStage::ConsistentHash(p) => {
-            let ring = ConsistentHash::new(p.bounded_load.as_ref());
-            built_scorer(match p.prefix_tokens {
-                Some(tokens) => ring.keyed_by_prefix(tokens, gates, &view.boundaries),
-                None => ring,
-            })
-        }
-        ScoreStage::ResidentWork(p) => Resolved::Built(with_load_report_age_limit(
-            ResidentWork::new(p.request_tokens),
-            max_age,
-        )),
-        ScoreStage::LeastCost(p) => Resolved::Built(least_cost_of(p, signals, sent, max_age, at)?),
-    })
-}
-
-/// The profile's picker. The catalog is asked for a name first, as it is
-/// for a filter: a picker it builds from the document's map is handed what
-/// stands under the name, a picker registered with no parameter is written
-/// by its name alone, and a name it does not hold is refused as unknown
-/// whatever is written under it. `sent` hands a factory that asks for it
-/// the profile's count of sends.
-fn picker_of(
-    pick: &PickSpec,
-    profile: &str,
-    at: &At,
-    from: StageInputs<'_>,
-    settings: SentSettings,
-    sent: &mut SentSlot,
-) -> Result<Resolved<Box<dyn Picker>>, SpecError> {
-    let named = pick.name();
-    let path = || format!("{}.pick.{named}", at.0);
-    // The catalog's factory builds its picker from the document's map. A
-    // picker has no weight: the map is the factory's whole.
-    let made = |build: &PickerFactory,
-                mut params: serde_json::Map<String, serde_json::Value>,
-                sent: &mut SentSlot| {
-        in_key_order(&mut params);
-        let picker = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Picker::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
-        let answers = picker.name();
-        if answers != named {
-            return Err(SpecError::BadStage {
-                path: path(),
-                reason: format!("picker registered as {named:?} answers the name {answers:?}"),
-            });
-        }
-        Ok(Resolved::Built(picker))
-    };
-    let unknown = || SpecError::UnknownPicker {
-        profile: profile.to_string(),
-        name: named.to_string(),
-    };
-    match pick {
-        PickSpec::Name(name) => match from.catalog.find_picker(name) {
-            Some(Found::Kept) => Err(kept_name(path(), StageKind::Picker, name)),
-            Some(Found::Built(picker)) => {
-                // A picker the catalog built with no context.
-                no_cells_without_a_context(
-                    picker.needs(),
-                    "register it by picker_with to resolve one, or leave the need unset",
-                    path,
-                )?;
-                Ok(Resolved::Built(picker))
-            }
-            Some(Found::With(build)) => made(build, serde_json::Map::new(), sent),
-            // The one picker with parameters, named without them.
-            Some(Found::Typed) => Err(at.bad(
-                "pick",
-                name,
-                "a picker with its temperature: { best-with-temperature: { temperature } }",
-            )),
-            None => Err(unknown()),
-        },
-        PickSpec::Params(PickStage::Best(p)) => {
-            if !(1..=MAX_SAMPLE).contains(&p.sample) {
-                return Err(at.sub("pick").sub("best").bad(
-                    "sample",
-                    p.sample,
-                    "a whole number from 1 to 64",
-                ));
-            }
-            Ok(Resolved::Built(Box::new(SampledBest::new(p.sample))))
-        }
-        PickSpec::Params(PickStage::BestWithTemperature(p)) => {
-            if !at_or_above_zero(p.temperature) {
-                return Err(at.sub("pick").sub("best-with-temperature").bad(
-                    "temperature",
-                    p.temperature,
-                    "a finite number at or above zero",
-                ));
-            }
-            Ok(Resolved::NotInBuild("the best-with-temperature picker"))
-        }
-        PickSpec::Added { name, written } => match from.catalog.find_picker(name) {
-            // Only a document built in code: the reader reads a typed
-            // built-in's key into its parameter struct.
-            _ if TYPED_PICKERS.contains(&name.as_str()) => Err(SpecError::BadField {
-                path: path(),
-                value: name.clone(),
-                reason: "a picker added in code: a built-in's parameters are typed",
-            }),
-            Some(Found::Kept) => Err(kept_name(path(), StageKind::Picker, name)),
-            Some(Found::With(build)) => {
-                let params = written.as_object().ok_or_else(|| SpecError::BadField {
-                    path: path(),
-                    value: written.to_string(),
-                    reason: "a map of the picker's parameters",
-                })?;
-                made(build, params.clone(), sent)
-            }
-            // A picker registered with no parameter is written by its name
-            // alone: whatever stands under it is refused.
-            Some(Found::Built(_)) => Err(SpecError::BadField {
-                path: path(),
-                value: written.to_string(),
-                reason: "left out: this picker takes no parameter, write its bare name",
-            }),
-            // The catalog holds no picker by its type alone under a name the
-            // reader kept as read.
-            None | Some(Found::Typed) => Err(unknown()),
-        },
-    }
-}
-
-/// The refusal of a document that names a host's stage under one of the
-/// names the engine refuses under
-/// ([`KEPT`](crate::engine::decision::KEPT)): a shed under such a name
-/// reads as the engine's word, so no document runs a stage registered
-/// under one. The registry takes such a stage, and the catalog's lookup
-/// says so where a document names it ([`Found::Kept`]), ahead of any
-/// build. `path` is the stage's own, and names the profile.
-fn kept_name(path: String, kind: StageKind, name: &str) -> SpecError {
-    SpecError::BadStage {
-        path,
-        reason: format!(
-            "{kind} {name:?} bears a name the engine refuses requests under: register the stage under another name"
-        ),
-    }
-}
-
-/// Holds a stage the catalog built with no context to the signal cells,
-/// as [`StageBuild::built`] holds one a factory built under a context. It
-/// resolved no signal, so its needs declare no cells: a host would hand
-/// cells nothing reads. `remedy` is what the stage's author can do, and
-/// `path` is the stage's own, made where a refusal names it.
-fn no_cells_without_a_context(
-    needs: Needs,
-    remedy: &'static str,
-    path: impl FnOnce() -> String,
-) -> Result<(), SpecError> {
-    StageBuild::held_to_cells(false, needs, remedy).map_err(|error| error.at(&path()))
-}
-
-/// What a document's stages are built from: the catalog that makes them,
-/// the view's reading of a report, which a factory's build context hands
-/// out, and the document's signals, resolved, which it answers from.
-#[derive(Clone, Copy)]
-struct StageInputs<'a> {
-    catalog: &'a StageRegistry,
-    reports: LoadReportReader,
-    signals: &'a [SignalColumn],
-}
-
-/// What a filter entry stands for.
-enum Filtered<'a> {
-    /// A built-in, by the parameters the document wrote.
-    Typed(&'a FilterStage),
-    /// A filter the catalog built.
-    Built(Box<dyn Filter>),
-}
-
-/// What the entry at `index` of a profile's list stands for. The catalog
-/// is asked for the name first: a name it does not hold is refused as
-/// unknown whatever is written under it. `at` is the profile's path: the
-/// entry's own is written where a refusal names it, so an entry that
-/// validates builds none.
-fn filtered<'a>(
-    entry: &'a FilterSpec,
-    profile: &str,
-    at: &At,
-    index: usize,
-    from: StageInputs<'_>,
-    settings: SentSettings,
-    sent: &mut SentSlot,
-) -> Result<Filtered<'a>, SpecError> {
-    let name = entry.name();
-    let path = || format!("{}.filter[{index}].{name}", at.0);
-    // The catalog's factory builds its filter from the document's map.
-    // A filter has no weight: the map is the factory's whole.
-    let made = |build: &FilterFactory,
-                mut params: serde_json::Map<String, serde_json::Value>,
-                sent: &mut SentSlot| {
-        in_key_order(&mut params);
-        let filter = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Filter::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
-        let answers = filter.name();
-        if answers != name {
-            return Err(SpecError::BadStage {
-                path: path(),
-                reason: format!("filter registered as {name:?} answers the name {answers:?}"),
-            });
-        }
-        Ok(Filtered::Built(filter))
-    };
-    match (from.catalog.find_filter(name), entry) {
-        // A host's filter under a name the engine keeps, whatever is
-        // written under it.
-        (Some(Found::Kept), _) => Err(kept_name(path(), StageKind::Filter, name)),
-        // Only a document built in code: the parser reads the built-in's
-        // key into its parameter struct. The catalog holds the name for
-        // its bare form, and that arm's refusal would name the bare form.
-        (_, FilterSpec::Added { .. }) if name == HasRoomRule::NAME => Err(SpecError::BadField {
-            path: format!("{}.filter[{index}]", at.0),
-            value: name.to_string(),
-            reason: "a filter added in code: a built-in's parameters are typed",
-        }),
-        // A built-in's parameters are the validator's to check, under a
-        // name the catalog holds.
-        (Some(Found::Built(_) | Found::With(_)), FilterSpec::Params(stage)) => {
-            Ok(Filtered::Typed(stage))
-        }
-        (Some(Found::Built(filter)), FilterSpec::Name(_)) => {
-            no_cells_without_a_context(
-                filter.needs(),
-                "register it by filter_with to resolve one, or leave the need unset",
-                path,
-            )?;
-            Ok(Filtered::Built(filter))
-        }
-        // A filter registered with no parameter is written by its name
-        // alone: whatever stands under it is refused.
-        (Some(Found::Built(_)), FilterSpec::Added { written, .. }) => Err(SpecError::BadField {
-            path: path(),
-            value: written.to_string(),
-            reason: "left out: this filter takes no parameter, write its bare name",
-        }),
-        (Some(Found::With(build)), FilterSpec::Name(_)) => {
-            made(build, serde_json::Map::new(), sent)
-        }
-        (Some(Found::With(build)), FilterSpec::Added { written, .. }) => {
-            let params = written.as_object().ok_or_else(|| SpecError::BadField {
-                path: path(),
-                value: written.to_string(),
-                reason: "a map of the filter's parameters",
-            })?;
-            made(build, params.clone(), sent)
-        }
-        // The catalog holds no filter by its type alone.
-        (None | Some(Found::Typed), _) => Err(SpecError::UnknownFilter {
-            profile: profile.to_string(),
-            name: name.to_string(),
-        }),
-    }
-}
-
-/// The stage's filter, with the view's settings. `sent` hands out the
-/// profile's count of sends.
-fn filter_of(
-    stage: &FilterStage,
-    view: &ViewSpec,
-    signals: &[SignalColumn],
-    sent: impl FnOnce() -> Arc<DispatchCredit>,
-    at: &At,
-) -> Result<Box<dyn Filter>, SpecError> {
-    match stage {
-        FilterStage::HasRoom(p) => has_room_of(p, signals, sent, view.max_report_age_ms, at),
-    }
-}
-
-/// Check the rule's parameters while resolving the field names into
-/// readers and the signals' names into their columns. Only a term that
-/// reads sends makes the profile's count.
-fn has_room_of(
-    p: &HasRoomParams,
-    signals: &[SignalColumn],
-    sent: impl FnOnce() -> Arc<DispatchCredit>,
-    max_age_ms: Option<u64>,
-    at: &At,
-) -> Result<Box<dyn Filter>, SpecError> {
-    // The first name, in name order, which is the map's own: a rule that
-    // comes to read nothing of a worker is refused by it.
-    let Some(first) = p.used.keys().next().map(String::as_str) else {
-        return Err(at.bad("used", "{}", "at least one field with its coefficient"));
-    };
-    let mut terms = Vec::new();
-    let mut signal_terms = Vec::new();
-    let mut request_tokens = 0.0;
-    let mut output_tokens = 0.0;
-    for (name, &coefficient) in &p.used {
-        // The request's own values are read off the request: no term of a
-        // worker stands for one.
-        let term = if name == HasRoomRule::REQUEST_TOKENS || name == HasRoomRule::OUTPUT_TOKENS {
-            None
-        } else {
-            Some(named_term(signals, at, "used", name)?)
-        };
-        if coefficient == 0.0
-            || !(-COST_PARAMETER_LIMIT..=COST_PARAMETER_LIMIT).contains(&coefficient)
-        {
-            return Err(at.sub("used").bad(
-                name,
-                coefficient,
-                "a finite number other than zero, of magnitude at most 1e15",
-            ));
-        }
-        match term {
-            Some(Named::Field(term)) => terms.push((term, coefficient)),
-            Some(Named::Signal(signal)) => signal_terms.push((signal, coefficient)),
-            None if name == HasRoomRule::OUTPUT_TOKENS => output_tokens = coefficient,
-            None => request_tokens = coefficient,
-        }
-    }
-    // Under a signal's capacity the rule's own bound is that of a capacity
-    // of one: a row's value scales it.
-    let (capacity, capacity_signal) = match &p.capacity {
-        Capacity::Fixed(capacity) if capacity.is_finite() && *capacity > 0.0 => (*capacity, None),
-        Capacity::Fixed(capacity) => {
-            return Err(at.bad("capacity", capacity, "a finite number above zero"));
-        }
-        // A name is a declared signal's: no field of this build holds a
-        // capacity.
-        Capacity::Field(name) => match signal_named(name) {
-            Some(signal) => {
-                let column = column_named(signals, signal)
-                    .ok_or_else(|| at.bad("capacity", name, "a signal the document declares"))?;
-                (1.0, Some(column.clone()))
-            }
-            None => {
-                return Err(at.bad("capacity", name, "a declared signal, written signal.<name>"))
-            }
-        },
-    };
-    // Under a capacity that is a number, the request's own values alone are
-    // one answer for every row: such a rule reads nothing of a worker, and
-    // it keeps every row or steps aside. A signal in the sum reads a worker,
-    // and so does a capacity read of each worker, so both are settled
-    // first. Every name of such a rule is the request's, since any other
-    // became a term or was refused: the refusal names the first of them.
-    if terms.is_empty() && signal_terms.is_empty() && capacity_signal.is_none() {
-        return Err(at.bad(
-            "used",
-            first,
-            "at least one field or signal of the worker beside the request's own values",
-        ));
-    }
-    if !(0.0..1.0).contains(&p.headroom) {
-        return Err(at.bad("headroom", p.headroom, "a number from 0 to under 1"));
-    }
-    let reads_sent = terms.iter().any(|&(term, _)| term.reads_sent());
-    let rule = HasRoomRule::new(
-        &terms,
-        request_tokens,
-        output_tokens,
-        capacity,
-        p.headroom,
-        reads_sent.then(sent),
-    );
-    // The signal form is a type of its own: a rule that names no signal
-    // is built as it is with no signal declared.
-    Ok(if signal_terms.is_empty() && capacity_signal.is_none() {
-        has_room_rule(rule, max_age_ms)
-    } else {
-        Box::new(HasRoomSignals::new(
-            rule,
-            signal_terms.into_boxed_slice(),
-            capacity_signal,
-            max_age_ms,
-        ))
-    })
-}
-
-/// What a score entry stands for.
-enum Scored {
-    /// A built-in, by its parameters: the written ones, or a bare name's
-    /// defaults.
-    Typed(ScoreStage),
-    /// A scorer the catalog built, with its weight.
-    Built(WeightedScorer),
-}
-
-/// The stage a score entry stands for. The catalog is asked for the name
-/// first: a name it does not hold is refused as unknown whatever is written
-/// under it, so a misspelt built-in reads its name and not a key it carries.
-fn scored(
-    entry: &ScoreSpec,
-    profile: &str,
-    at: &At,
-    from: StageInputs<'_>,
-    settings: SentSettings,
-    sent: &mut SentSlot,
-) -> Result<Scored, SpecError> {
-    let name = entry.name();
-    let Some(found) = from.catalog.find_scorer(name) else {
-        return Err(SpecError::UnknownScorer {
-            profile: profile.to_string(),
-            name: name.to_string(),
-        });
-    };
-    // A scorer the catalog built with no context, bare or under a weight.
-    if let Found::Built(scorer) = &found {
-        no_cells_without_a_context(
-            scorer.needs(),
-            "register it by scorer_with to resolve one, or leave the need unset",
-            || at.field(name),
-        )?;
-    }
-    match (entry, found) {
-        // A host's scorer under a name the engine keeps, whatever is
-        // written under it.
-        (_, Found::Kept) => Err(kept_name(at.sub(name).0, StageKind::Scorer, name)),
-        (ScoreSpec::Params(stage), _) => Ok(Scored::Typed(stage.clone())),
-        (ScoreSpec::Name(_), Found::Typed) => match ScoreStage::by_name(name) {
-            Some(stage) => Ok(Scored::Typed(stage)),
-            None => Err(SpecError::BadField {
-                path: at.0.clone(),
-                value: name.to_string(),
-                reason: match name {
-                    "resident-work" => {
-                        "a scorer with its request_tokens: { resident-work: { request_tokens } }"
-                    }
-                    LeastCost::NAME => "a scorer with its terms: { least-cost: { terms } }",
-                    _ => "a scorer with its required parameters",
-                },
-            }),
-        },
-        (ScoreSpec::Name(_), Found::Built(scorer)) => Ok(Scored::Built(WeightedScorer {
-            scorer,
-            weight: 1.0,
-        })),
-        (ScoreSpec::Added { written, .. }, Found::Built(scorer)) => {
-            Ok(Scored::Built(WeightedScorer {
-                scorer,
-                weight: added_weight(written, &at.sub(name))?,
-            }))
-        }
-        (entry, Found::With(build)) => {
-            let at = at.sub(name);
-            let mut params = if let ScoreSpec::Added { written, .. } = entry {
-                added_parameters(written, &at)?.clone()
-            } else {
-                serde_json::Map::new()
-            };
-            let weight = match params.shift_remove("weight") {
-                Some(value) => check_added_weight(&value, &at)?,
-                None => 1.0,
-            };
-            in_key_order(&mut params);
-            let scorer = StageBuild::built(
-                &params,
-                settings,
-                sent,
-                from.reports,
-                from.signals,
-                build,
-                Scorer::needs,
-            )
-            .map_err(|error| error.at(&at.0))?;
-            let answers = scorer.name();
-            if answers != name {
-                return Err(SpecError::BadStage {
-                    path: at.0,
-                    reason: format!("scorer registered as {name:?} answers the name {answers:?}"),
-                });
-            }
-            Ok(Scored::Built(WeightedScorer { scorer, weight }))
-        }
-        // Only a document built in code: the parser reads a built-in's key
-        // into its parameter struct.
-        (ScoreSpec::Added { .. }, Found::Typed) => Err(SpecError::BadField {
-            path: at.0.clone(),
-            value: name.to_string(),
-            reason: "a scorer added in code: a built-in's parameters are typed",
-        }),
-    }
-}
-
-/// One order of a stage's parameters for its factory, the canonical bytes
-/// and the digest: the keys of every map in order, whatever order the
-/// document wrote them in.
-fn in_key_order(params: &mut serde_json::Map<String, serde_json::Value>) {
-    params.sort_keys();
-    params
-        .values_mut()
-        .for_each(serde_json::Value::sort_all_objects);
-}
-
-fn added_parameters<'a>(
-    written: &'a serde_json::Value,
-    at: &At,
-) -> Result<&'a serde_json::Map<String, serde_json::Value>, SpecError> {
-    written.as_object().ok_or_else(|| SpecError::BadField {
-        path: at.0.clone(),
-        value: written.to_string(),
-        reason: "a map of the scorer's weight: { weight }",
-    })
-}
-
-/// The weight of a scorer whose factory takes no parameters. Any other key
-/// is refused by name. An empty map weighs one.
-fn added_weight(written: &serde_json::Value, at: &At) -> Result<f32, SpecError> {
-    let keys = added_parameters(written, at)?;
-    let mut weight = 1.0;
-    for (key, value) in keys {
-        if key != "weight" {
-            return Err(at.bad(
-                key,
-                value,
-                "a parameter of a scorer added in code, which takes its weight alone",
-            ));
-        }
-        weight = check_added_weight(value, at)?;
-    }
-    Ok(weight)
-}
-
-fn check_added_weight(value: &serde_json::Value, at: &At) -> Result<f32, SpecError> {
-    // A number past an `f32` narrows to infinity and is refused below.
-    let weight = value.as_f64().map_or(f32::NAN, |number| number as f32);
-    if !above_zero(weight) {
-        return Err(at.bad("weight", value, "a finite number above zero"));
-    }
-    Ok(weight)
 }
 
 /// How deep the stages of one generation read a request's block hashes, in
@@ -4412,11 +3223,6 @@ impl HashDepth {
     }
 }
 
-/// A profile as [`check_profile`] built it: the profile, whether it keeps a
-/// session key on its worker, and the count of sends its stages read, where
-/// one of them asked for it.
-type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
-
 /// The two depths of one generation: how deep its stages read a request's
 /// block hashes, and how deep a stage reads them itself. The
 /// prefix-affinity stage declares the hashes and reads none of them: the
@@ -4449,1084 +3255,7 @@ impl HashDepths {
     }
 }
 
-/// One profile's stages, built when this build carries every one of them,
-/// and whether the profile keeps a session key on its worker over the
-/// overload veto: the plain ring alone decides its pick. `depth` is
-/// deepened to what the built stages read of a request's block hashes.
-///
-/// The build reads four values of `view` and no header: the block size, the
-/// boundaries, the bound of block hashes and the age limit of load reports.
-/// The keep of a profile across a new header list rests on that
-/// (`AppliedSpec::keep_from`). `shared` answers the count of sends that an
-/// earlier profile's stages asked for under the same two send settings.
-fn check_profile(
-    name: &str,
-    p: &ProfileSpec,
-    view: &ViewSpec,
-    from: StageInputs<'_>,
-    deferred: &mut Deferred,
-    depth: &mut HashDepths,
-    shared: impl FnOnce(SentSettings) -> Option<Arc<DispatchCredit>>,
-) -> Result<Option<BuiltProfile>, SpecError> {
-    // The empty label is the engine's word for no profile.
-    if name.is_empty() {
-        return Err(SpecError::BadField {
-            path: "profiles".to_owned(),
-            value: format!("{name:?}"),
-            reason: "a profile name of at least one character",
-        });
-    }
-    let catalog = from.catalog;
-    let gates = gates_of(p, view);
-    let at = At::new(format!("profiles.{name}"));
-    at.nonzero("sent_ttl_ms", p.sent_ttl_ms)?;
-    at.nonzero("sent_report_delay_ms", p.sent_report_delay_ms)?;
-    let settings = SentSettings {
-        ttl_ms: p.sent_ttl_ms,
-        report_delay_ms: p.sent_report_delay_ms,
-    };
-    // The profile's count of sends, made where a stage's factory first
-    // asks for it: a filter's may, ahead of any scorer's. An earlier
-    // profile's count under the same two settings is the one handed.
-    let mut sent = SentSlot {
-        asked: None,
-        shared: shared(settings),
-    };
-    let mut filters = Vec::with_capacity(p.filter.len());
-    for (index, entry) in p.filter.iter().enumerate() {
-        let filter = match filtered(entry, name, &at, index, from, settings, &mut sent)? {
-            Filtered::Built(filter) => filter,
-            Filtered::Typed(stage) => {
-                let stage_at = At::new(format!("{}.filter[{index}].{}", at.0, stage.name()));
-                let count = || profile_sent(&mut sent, settings);
-                filter_of(stage, view, from.signals, count, &stage_at)?
-            }
-        };
-        filters.push(filter);
-    }
-    let mut scorers = Vec::with_capacity(p.score.len());
-    let mut complete = true;
-    let mut plain_ring = false;
-    let mut kv_gate = None;
-    let mut spill_gate = None;
-    let mut other_spill = None;
-    let mut sliced = false;
-    for (i, entry) in p.score.iter().enumerate() {
-        let entry_at = At::new(format!("{}.score[{i}]", at.0));
-        let stage = match scored(entry, name, &entry_at, from, settings, &mut sent)? {
-            Scored::Typed(stage) => stage,
-            Scored::Built(weighted) => {
-                depth.deepen(HashDepth::of(weighted.scorer.needs()), true);
-                scorers.push(weighted);
-                continue;
-            }
-        };
-        let stage_at = entry_at.sub(stage.name());
-        check_stage(&stage, &stage_at)?;
-        // A profile has one KV gate, and `gates_of` builds it from one
-        // entry: an entry that writes other limits would load and do
-        // nothing. At 1 and above a limit is off.
-        if let ScoreStage::KvPressure(params) = &stage {
-            let own = Gates::of(None, Some(params), None);
-            let first = *kv_gate.get_or_insert(own);
-            for (limit, own, first) in [
-                ("spread", own.kv_spread, first.kv_spread),
-                ("ceiling", own.kv_ceiling, first.kv_ceiling),
-            ] {
-                if own.min(1.0) != first.min(1.0) {
-                    return Err(stage_at.bad(
-                        limit,
-                        own,
-                        "the limit the profile's first kv-pressure entry writes: a profile has one KV gate, so its entries write the same limits",
-                    ));
-                }
-            }
-        }
-        // A `prefix-affinity` scorer spills by its own gate; a warm-up slice
-        // asks the shared one with no held tokens: its `rel` and `abs` alone.
-        match &stage {
-            ScoreStage::PrefixAffinity(params) if other_spill.is_none() => {
-                let own = Gates::of(Some(params), None, None);
-                let first = *spill_gate.get_or_insert(own);
-                if own.rel != first.rel || own.abs != first.abs {
-                    other_spill = Some((i, own, first));
-                }
-            }
-            ScoreStage::WarmupSlice(_) => sliced = true,
-            _ => {}
-        }
-        if let Some((entry, own, first)) = other_spill.take_if(|_| sliced) {
-            let spill_at = At::new(format!("{}.score[{entry}].prefix-affinity.spill", at.0));
-            let reason = "the limit the profile's first prefix-affinity entry writes: a warmup-slice follows one spill gate, so beside one the entries write the same rel and abs";
-            return Err(if own.rel == first.rel {
-                spill_at.bad("abs", own.abs, reason)
-            } else {
-                spill_at.bad("rel", own.rel, reason)
-            });
-        }
-        check_prefix_depth(&stage, gates, view, &stage_at)?;
-        let count = || profile_sent(&mut sent, settings);
-        match scorer_of(&stage, gates, view, from.signals, count, &stage_at)? {
-            Resolved::Built(scorer) => {
-                let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
-                depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
-                plain_ring |= matches!(
-                    &stage,
-                    ScoreStage::ConsistentHash(ring)
-                        if ring.prefix_tokens.is_none() && ring.bounded_load.is_none()
-                );
-                scorers.push(WeightedScorer {
-                    scorer,
-                    weight: stage.weight(),
-                });
-            }
-            Resolved::NotInBuild(what) => {
-                complete = false;
-                deferred.note(stage_at.0, what);
-            }
-        }
-    }
-    let picker = match picker_of(&p.pick, name, &at, from, settings, &mut sent)? {
-        Resolved::Built(picker) => Some(picker),
-        Resolved::NotInBuild(what) => {
-            deferred.note(at.field("pick"), what);
-            None
-        }
-    };
-    if let Some(ms) = p.sent_ttl_ms.filter(|_| sent.asked.is_none()) {
-        return Err(at.bad("sent_ttl_ms", ms, "a limit any stage of this profile reads"));
-    }
-    if let Some(ms) = p.sent_report_delay_ms.filter(|_| sent.asked.is_none()) {
-        return Err(at.bad(
-            "sent_report_delay_ms",
-            ms,
-            "a delay any stage of this profile reads",
-        ));
-    }
-    // The scores combine by each weight's share of the weights' sum: a sum
-    // that is not finite, or whose reciprocal is not, gives shares that
-    // lose the order of every row. A stage this build does not carry adds
-    // no weight, so a deferred profile's sum is over part of its list. An
-    // infinite part is an infinite whole, every weight being above zero,
-    // and a part's reciprocal says nothing of the whole's.
-    let total: f32 = scorers.iter().map(|weighted| weighted.weight).sum();
-    let no_shares = !total.is_finite() || (complete && !total.recip().is_finite());
-    if !scorers.is_empty() && no_shares {
-        return Err(at.bad(
-            "score",
-            total,
-            "weights whose sum, and one over that sum, are finite numbers",
-        ));
-    }
-    // The key's mark: the plain ring alone decides the profile's pick. It
-    // is the only scorer, with no bound, under `best` named bare, so the
-    // key's owner holds the best score and the picker takes it. The engine
-    // lifts the overload veto for the whole run of a marked profile, and
-    // only in this shape does that run keep the key on its owner. A bound
-    // passes an owner over and ranks no row, another scorer can outweigh
-    // the owner, and a picker that draws, turns or samples does not follow
-    // the ring: each keeps the veto for a keyed request. The prefix form
-    // takes no mark either, though a request's key leads its prefix there:
-    // the gateway's prefix hash moves a key off a worker over its
-    // thresholds.
-    let by_key = plain_ring
-        && p.score.len() == 1
-        && matches!(&p.pick, PickSpec::Name(picker) if picker == "best");
-    // A host that makes some lifecycle calls only holds no stage that needs
-    // them: it would decide on state nothing keeps. Every entry of a
-    // complete profile is built, so a scorer stands at its entry's place.
-    if complete && !catalog.makes_lifecycle_calls() {
-        let mut entries = p.score.iter().zip(&scorers).enumerate();
-        let scorer = entries.find_map(|(i, (entry, built))| {
-            let needs = built.scorer.needs_lifecycle();
-            needs.then(|| format!("{}.score[{i}].{}", at.0, entry.name()))
-        });
-        let needs = picker
-            .as_ref()
-            .is_some_and(|picker| picker.needs_lifecycle());
-        if let Some(path) = scorer.or_else(|| needs.then(|| at.field("pick"))) {
-            complete = false;
-            deferred.note(path, "the lifecycle this stage needs");
-        }
-    }
-    if p.score.is_empty() && SAMPLING_PICKERS.contains(&p.pick.name()) {
-        return Err(SpecError::PickerNeedsScorer {
-            profile: name.to_string(),
-            picker: p.pick.name().to_string(),
-        });
-    }
-    // A picker that leaves the placement to the binding's rule: the engine
-    // never runs such a profile's scorers, so a document that names one
-    // names a stage that never runs.
-    if !p.score.is_empty() && picker.as_ref().is_some_and(|picker| picker.by_assignment()) {
-        return Err(SpecError::PickerRunsNoScorer {
-            profile: name.to_string(),
-            picker: p.pick.name().to_string(),
-        });
-    }
-    Ok(match picker {
-        Some(picker) if complete => {
-            // A filter and a picker name no depth of their own.
-            let unkeyed = filters.iter().map(|filter| filter.needs());
-            depth.deepen(HashDepth::of(unkeyed.fold(picker.needs(), Needs::or)), true);
-            Some((
-                Profile {
-                    name: name.to_string(),
-                    filters,
-                    scorers,
-                    picker,
-                },
-                by_key,
-                sent.asked,
-            ))
-        }
-        _ => None,
-    })
-}
-
-/// What a binding's checks read beside the binding.
-struct BindingContext<'a> {
-    index: usize,
-    view: &'a ViewSpec,
-    denied: &'a [&'a str],
-    /// Profile name to its position in the document's map.
-    profiles: &'a BTreeMap<&'a str, u16>,
-    live_profiles: &'a BTreeSet<&'a str>,
-    scoped_stages: &'a BTreeMap<&'a str, &'static str>,
-    /// The profiles whose built picker leaves the placement to a sessions
-    /// rule ([`Picker::by_assignment`]), by name.
-    by_assignment: &'a [&'a str],
-    /// Whether the host makes the lifecycle's calls
-    /// ([`StageRegistry::makes_lifecycle_calls`]). One that makes some
-    /// only tells a lease's words off a file of leases.
-    lifecycle: bool,
-}
-
-fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
-where
-    T: Copy + PartialOrd + fmt::Display,
-{
-    match (bounds.min, bounds.max) {
-        (None, None) => Err(SpecError::BadField {
-            path: at.0.clone(),
-            value: "{}".to_string(),
-            reason: "a range with min, max or both",
-        }),
-        (Some(min), Some(max)) if min > max => Err(at.bad("min", min, "at or below max")),
-        _ => Ok(()),
-    }
-}
-
-/// A header match names an allow-listed header.
-fn check_header_match(
-    header: &HeaderMatch,
-    cx: &BindingContext<'_>,
-    at: &At,
-) -> Result<(), SpecError> {
-    check_header_name(&header.name, at.field("name"), cx.denied)?;
-    if !cx.view.headers.contains(&header.name) {
-        return Err(SpecError::HeaderNotAllowed {
-            path: at.field("name"),
-            name: header.name.clone(),
-        });
-    }
-    Ok(())
-}
-
-fn check_matcher(
-    m: &Match,
-    cx: &BindingContext<'_>,
-    at: &At,
-    deferred: &mut Deferred,
-) -> Result<(), SpecError> {
-    if !glob_ok(&m.model) {
-        return Err(SpecError::BadModelGlob {
-            index: cx.index,
-            model: m.model.clone(),
-        });
-    }
-    let at = at.sub("match");
-    if let Some(tenant) = &m.tenant {
-        if tenant.is_empty() {
-            return Err(at.bad("tenant", "\"\"", "a tenant id"));
-        }
-        deferred.note(at.field("tenant"), "the tenant matcher");
-    }
-    if let Some(priority) = &m.priority {
-        check_bounds(priority, &at.sub("priority"))?;
-        deferred.note(at.field("priority"), "the priority matcher");
-    }
-    if let Some(header) = &m.header {
-        check_header_match(header, cx, &at.sub("header"))?;
-        deferred.note(at.field("header"), "the header matcher");
-    }
-    if let Some(prompt_tokens) = &m.prompt_tokens {
-        check_bounds(prompt_tokens, &at.sub("prompt_tokens"))?;
-        deferred.note(at.field("prompt_tokens"), "the prompt-tokens matcher");
-    }
-    if !m.labels.is_empty() {
-        check_unique(&m.labels, &at.field("labels"))?;
-        deferred.note(at.field("labels"), "the label matcher");
-    }
-    Ok(())
-}
-
-/// A binding's overload block names no number, with its switch on or off:
-/// a block that names one is refused by the number's path. One set of
-/// thresholds stands for each worker, its registration's own over its
-/// program's default, and a worker is judged by that set alone.
-fn check_overload(overload: &OverloadSpec, at: &At) -> Result<(), SpecError> {
-    const STATED: &str =
-        "left out: a worker's registration states this threshold, or its program's default does";
-    if let Some(waiting) = overload.waiting_requests {
-        return Err(at.bad("waiting_requests", waiting, STATED));
-    }
-    match overload.token_usage {
-        Some(usage) => Err(at.bad("token_usage", usage, STATED)),
-        None => Ok(()),
-    }
-}
-
-fn check_sessions(
-    sessions: &SessionsSpec,
-    by_routing_key: bool,
-    cx: &BindingContext<'_>,
-    at: &At,
-) -> Result<(), SpecError> {
-    if by_routing_key {
-        // A binding names its key's sources once: under `routing_key` the
-        // rule's own spelling is refused by name.
-        for (name, written) in [
-            ("sticky_header", !sessions.sticky_header.is_empty()),
-            ("headers", !sessions.headers.is_empty()),
-        ] {
-            if written {
-                return Err(SpecError::BadSessions {
-                    index: cx.index,
-                    name,
-                    reason: "left out while the binding names routing_key",
-                });
-            }
-        }
-    } else if sessions.sticky_header.is_empty() {
-        return Err(SpecError::BadSessions {
-            index: cx.index,
-            name: "sticky_header",
-            reason: "named while the binding names no routing_key",
-        });
-    } else {
-        check_session_headers(sessions, cx, at)?;
-    }
-    at.nonzero("ttl_s", Some(sessions.ttl_s))?;
-    at.nonzero("sweep_s", Some(sessions.sweep_s))?;
-    at.nonzero("inflight_cap", Some(sessions.inflight_cap))
-}
-
-/// The headers a sessions rule names itself: each a header name on the
-/// view's allow-list, the sticky header among the listed ones.
-fn check_session_headers(
-    sessions: &SessionsSpec,
-    cx: &BindingContext<'_>,
-    at: &At,
-) -> Result<(), SpecError> {
-    check_header_name(
-        &sessions.sticky_header,
-        at.field("sticky_header"),
-        cx.denied,
-    )?;
-    for (i, header) in sessions.headers.iter().enumerate() {
-        check_header_name(header, format!("{}.headers[{i}]", at.0), cx.denied)?;
-    }
-    check_unique(&sessions.headers, &at.field("headers"))?;
-    if !sessions.headers.is_empty() && !sessions.headers.contains(&sessions.sticky_header) {
-        return Err(at.bad(
-            "sticky_header",
-            &sessions.sticky_header,
-            "one of sessions.headers",
-        ));
-    }
-    if !cx.view.headers.contains(&sessions.sticky_header) {
-        return Err(SpecError::HeaderNotAllowed {
-            path: at.field("sticky_header"),
-            name: sessions.sticky_header.clone(),
-        });
-    }
-    for header in &sessions.headers {
-        if !cx.view.headers.contains(header) {
-            return Err(SpecError::HeaderNotAllowed {
-                path: at.field("headers"),
-                name: header.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// A binding's routing key sources: one to eight entries, with up to four
-/// client entries and one target entry beside them, never those with none
-/// of the eight, each a header outside the credential names or the
-/// request's own id, each named once as a session's source, once as a
-/// client's and once as the target's, with a byte cap inside the schema's.
-fn check_routing_key(
-    block: &RoutingKeySpec,
-    cx: &BindingContext<'_>,
-    at: &At,
-) -> Result<(), SpecError> {
-    let targets = block.sources.iter().filter(|source| source.target).count();
-    let clients = block
-        .sources
-        .iter()
-        .filter(|source| source.client && !source.target);
-    let clients = clients.count();
-    let listed = block.sources.len() - clients - targets;
-    if block.sources.is_empty() || listed > MAX_KEY_SOURCES {
-        return Err(at.bad(
-            "sources",
-            format_args!("{listed} entries"),
-            "a list of one to eight sources",
-        ));
-    }
-    if clients > MAX_CLIENT_SOURCES {
-        return Err(at.bad(
-            "sources",
-            format_args!("{clients} client entries"),
-            "a list of four client sources at most",
-        ));
-    }
-    if targets > 1 {
-        return Err(at.bad(
-            "sources",
-            format_args!("{targets} target entries"),
-            "a list of one target source at most",
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    for (i, source) in block.sources.iter().enumerate() {
-        let at = At::new(format!("{}.sources[{i}]", at.0));
-        let name = match (&source.header, source.rid) {
-            (Some(name), false) => {
-                check_header_outside(name, at.field("header"), &DENIED_KEY_HEADERS, cx.denied)?;
-                name.as_str()
-            }
-            (None, true) => "rid",
-            (written, _) => {
-                return Err(SpecError::BadField {
-                    path: at.0,
-                    value: written.as_ref().map_or("neither", |_| "both").to_string(),
-                    reason: "one of header and rid",
-                });
-            }
-        };
-        if source.client && (source.rid || source.max_bytes.is_some()) {
-            return Err(SpecError::BadField {
-                path: at.field("client"),
-                value: "true".to_string(),
-                reason: "a header read whole, with no rid and no max_bytes beside it",
-            });
-        }
-        if source.target && (source.rid || source.max_bytes.is_some() || source.client) {
-            return Err(SpecError::BadField {
-                path: at.field("target"),
-                value: "true".to_string(),
-                reason: "a header alone, with no rid, no max_bytes and no client beside it",
-            });
-        }
-        if !seen.insert((source.rid, source.client, source.target, name)) {
-            return Err(SpecError::Duplicate {
-                path: at.0,
-                name: name.to_string(),
-            });
-        }
-        at.number(
-            "max_bytes",
-            source.max_bytes,
-            |bytes| (1..=MAX_KEY_BYTES).contains(&bytes),
-            "between 1 and 8192",
-        )?;
-    }
-    if listed == 0 {
-        // Neither hands a session's key: a sessions rule beside the block
-        // would have no source of one.
-        let alone = match targets {
-            0 => "client entries alone",
-            _ => "a target entry and no source of a key",
-        };
-        return Err(at.bad("sources", alone, "a list of one to eight sources"));
-    }
-    Ok(())
-}
-
-fn check_canary(canary: &CanarySpec, cx: &BindingContext<'_>, at: &At) -> Result<(), SpecError> {
-    if !cx.profiles.contains_key(canary.profile.as_str()) {
-        return Err(SpecError::UnknownProfileAt {
-            path: at.field("profile"),
-            name: canary.profile.clone(),
-        });
-    }
-    let forms = usize::from(canary.percent.is_some())
-        + usize::from(!canary.tenants.is_empty())
-        + usize::from(canary.header.is_some());
-    if forms != 1 {
-        return Err(SpecError::CanaryForm {
-            path: at.0.clone(),
-            count: forms,
-        });
-    }
-    if let Some(percent) = canary.percent.filter(|p| *p == 0 || *p > 100) {
-        return Err(at.bad("percent", percent, "between 1 and 100"));
-    }
-    check_unique(&canary.tenants, &at.field("tenants"))?;
-    match &canary.header {
-        Some(header) => check_header_match(header, cx, &at.sub("header")),
-        None => Ok(()),
-    }
-}
-
-/// The first stage that needs to open a decision scope, in stage order.
-fn scoped_stage(profile: &Profile) -> Option<&'static str> {
-    profile
-        .filters
-        .iter()
-        .find_map(|stage| stage.scope().map(|_| stage.name()))
-        .or_else(|| {
-            profile
-                .scorers
-                .iter()
-                .find_map(|stage| stage.scorer.scope().map(|_| stage.scorer.name()))
-        })
-        .or_else(|| profile.picker.scope().map(|_| profile.picker.name()))
-}
-
-fn resolve_shadow_profile(
-    name: &str,
-    at: At,
-    cx: &BindingContext<'_>,
-    deferred: &mut Deferred,
-) -> Result<u16, SpecError> {
-    let Some(&position) = cx.profiles.get(name) else {
-        return Err(SpecError::UnknownProfileAt {
-            path: at.0,
-            name: name.to_owned(),
-        });
-    };
-    // Stages may change their state when asked to decide. A live profile
-    // must have its own stages.
-    if cx.live_profiles.contains(name) {
-        return Err(SpecError::BadField {
-            path: at.0,
-            value: name.to_owned(),
-            reason: "a profile unused by live decisions",
-        });
-    }
-    if let Some(&stage) = cx.scoped_stages.get(name) {
-        deferred.note(at.0, stage);
-    }
-    Ok(position)
-}
-
-/// The binding's shadow profiles by position: a single's, or the prefill
-/// side's of a pair, then the decode side's of a pair. A pair names its
-/// shadows by side, and a side the map leaves out is not shadowed. The
-/// encode side takes none.
-fn check_shadow(
-    shadow: &ShadowSpec,
-    plan: PlanName,
-    cx: &BindingContext<'_>,
-    at: &At,
-    deferred: &mut Deferred,
-) -> Result<[Option<u16>; 2], SpecError> {
-    let shadow_at = at.sub("shadow");
-    match shadow {
-        ShadowSpec::Profile(name) if plan == PlanName::Single => {
-            let single = resolve_shadow_profile(name, shadow_at, cx, deferred)?;
-            Ok([Some(single), None])
-        }
-        ShadowSpec::Profile(name) => {
-            Err(at.bad("shadow", name, "a map of shadow profiles by side"))
-        }
-        // A binding of one profile names its shadow by a profile's
-        // name, and a map that names no side names no shadow: either
-        // loads as a document that shadows nothing, where its writer
-        // meant one.
-        ShadowSpec::Sides(_) if plan == PlanName::Single => {
-            Err(at.bad("shadow", "a map", "one shadow profile's name"))
-        }
-        ShadowSpec::Sides(sides) if sides.is_empty() => {
-            let sides = "a profile on the prefill or the decode side of a pair";
-            Err(at.bad("shadow", "{}", sides))
-        }
-        ShadowSpec::Sides(sides) => {
-            let mut by_side = [None; 2];
-            for (side, name) in sides {
-                let place = match side.as_str() {
-                    "prefill" => 0,
-                    "decode" => 1,
-                    _ => {
-                        let sides = "a profile on the prefill or the decode side of a pair";
-                        return Err(shadow_at.bad(side, name, sides));
-                    }
-                };
-                let profile = resolve_shadow_profile(name, shadow_at.sub(side), cx, deferred)?;
-                by_side[place] = Some(profile);
-            }
-            Ok(by_side)
-        }
-    }
-}
-
-/// The binding's rules around the decision, in shape; the ones this build
-/// does not evaluate are noted as deferred. Returns the shadows' positions
-/// ([`check_shadow`]).
-fn check_binding_rules(
-    b: &BindingSpec,
-    cx: &BindingContext<'_>,
-    at: &At,
-    deferred: &mut Deferred,
-) -> Result<[Option<u16>; 2], SpecError> {
-    if let Some(overload) = &b.overload {
-        check_overload(overload, &at.sub("overload"))?;
-    }
-    if let Some(block) = &b.routing_key {
-        check_routing_key(block, cx, &at.sub("routing_key"))?;
-    }
-    if let Some(sessions) = &b.sessions {
-        let at = at.sub("sessions");
-        check_sessions(sessions, b.routing_key.is_some(), cx, &at)?;
-        if sessions.issue_session_id {
-            deferred.note(at.field("issue_session_id"), "issuing a session id");
-        }
-    }
-    let shadow = match &b.shadow {
-        Some(shadow) => check_shadow(shadow, b.plan.unwrap_or_default(), cx, at, deferred)?,
-        None => [None; 2],
-    };
-    if let Some(canary) = &b.canary {
-        check_canary(canary, cx, &at.sub("canary"))?;
-        deferred.note(at.field("canary"), "the canary binding");
-    }
-    if b.profile_override == Override::Allowed {
-        deferred.note(at.field("override"), "the profile override header");
-    }
-    if b.admission.as_ref().is_some_and(|a| a.enabled) {
-        return Err(SpecError::Reserved {
-            path: at.sub("admission").field("enabled"),
-            reason: "admission is reserved in v1 and stays off",
-        });
-    }
-    Ok(shadow)
-}
-
-/// The binding's plan and sides, resolved to profile positions.
-fn resolve_plan(
-    b: &BindingSpec,
-    cx: &BindingContext<'_>,
-    [shadow, decode_shadow]: [Option<u16>; 2],
-) -> Result<Option<Binding>, SpecError> {
-    let index = cx.index;
-    let plan = b.plan.unwrap_or_default();
-    for key in b.profiles.keys() {
-        if !SIDES.contains(&key.as_str()) {
-            return Err(SpecError::UnknownSide {
-                index,
-                side: key.clone(),
-            });
-        }
-        if !plan.sides().contains(&key.as_str()) {
-            return Err(SpecError::SideNotInPlan {
-                index,
-                plan: plan.name(),
-                side: key.clone(),
-            });
-        }
-    }
-    let resolve = |name: &str| {
-        cx.profiles
-            .get(name)
-            .copied()
-            .ok_or_else(|| SpecError::UnknownProfile {
-                index,
-                name: name.to_string(),
-            })
-    };
-    let side = |name: &str| b.profiles.get(name).map(String::as_str);
-    let binding = |plan: Plan, profile: u16, decode_profile: Option<u16>| Binding {
-        model: b.matcher.model.clone(),
-        phases: b.matcher.phase.clone(),
-        plan,
-        profile,
-        decode_profile,
-        shadow,
-        decode_shadow,
-        sessions: None,
-    };
-    if plan == PlanName::Single {
-        if b.profile.is_some() && !b.profiles.is_empty() {
-            return Err(SpecError::ProfileTwice { index });
-        }
-        let name = b
-            .profile
-            .as_deref()
-            .or_else(|| side("single"))
-            .ok_or(SpecError::NoProfile { index })?;
-        return Ok(Some(binding(Plan::Single, resolve(name)?, None)));
-    }
-    if b.profile.is_some() {
-        return Err(SpecError::ProfileUnderPlan {
-            index,
-            plan: plan.name(),
-        });
-    }
-    let mut resolved = Vec::with_capacity(plan.sides().len());
-    for name in plan.sides() {
-        let profile = side(name).ok_or_else(|| SpecError::SideUnnamed {
-            index,
-            plan: plan.name(),
-            side: name,
-        })?;
-        resolved.push(resolve(profile)?);
-    }
-    // A plan resolves from one side's lookup and serves every side, so its
-    // phase list names them all or none.
-    if !b.matcher.phase.is_empty() {
-        for (phase, name) in plan.phases() {
-            if !b.matcher.phase.contains(phase) {
-                return Err(SpecError::PlanPhases {
-                    index,
-                    plan: plan.name(),
-                    side: name,
-                });
-            }
-        }
-    }
-    Ok(match (plan, resolved.as_slice()) {
-        (PlanName::PdPair, &[prefill, decode]) => {
-            Some(binding(Plan::PdPair, prefill, Some(decode)))
-        }
-        (PlanName::Epd, &[encode, prefill, decode]) => {
-            Some(binding(Plan::Epd { encode }, prefill, Some(decode)))
-        }
-        _ => None,
-    })
-}
-
-fn check_binding(
-    b: &BindingSpec,
-    cx: &BindingContext<'_>,
-    needs: &mut Needs,
-    deferred: &mut Deferred,
-) -> Result<Option<Binding>, SpecError> {
-    let at = At::new(format!("bindings[{}]", cx.index));
-    check_matcher(&b.matcher, cx, &at, deferred)?;
-    let shadow = check_binding_rules(b, cx, &at, deferred)?;
-    let mut built = resolve_plan(b, cx, shadow)?;
-    // A picker that leaves the placement to a sessions rule places a side
-    // of a pair, under `pd-pair` and on the pair's two sides of `epd`: by
-    // the rule, or by its assignment where the binding names none. No rule
-    // places an item, so on the encode side nothing would place its
-    // requests. The built picker answers, as it answers the engine.
-    if b.plan.unwrap_or_default() == PlanName::Epd {
-        let by_rule = |name: &String| cx.by_assignment.contains(&name.as_str());
-        if b.profiles.get("encode").is_some_and(by_rule) {
-            deferred.note(
-                at.sub("profiles").field("encode"),
-                "a picker that places by the sessions rule on the encode side",
-            );
-        }
-    }
-    if let (Some(binding), Some(sessions)) = (built.as_mut(), &b.sessions) {
-        let rule = session_rule(sessions, cx.index, binding.plan, cx.lifecycle)?;
-        needs.active_sessions |= rule.assignment == Assignment::MinGroup;
-        needs.session_in_flight |= rule.inflight_cap > 0;
-        binding.sessions = Some(rule);
-    }
-    Ok(built)
-}
-
-/// [`UNTOLD_ON_FILE`] under the `epd` plan, whose pair's two sides the same
-/// file keeps no word of: the refusal names the plan its rule stands under.
-const UNTOLD_ON_FILE_EPD: &str =
-    "`told` under the epd plan in this build: a file of leases keeps no side's word";
-
-/// Why a sessions rule that keeps what it places from the profile is refused
-/// under the `pd-pair` plan in the build of a host that makes some of the
-/// lifecycle's calls only ([`session_rule`]), as the refusal prints it
-/// behind "is not".
-const UNTOLD_ON_FILE: &str =
-    "`told` under the pd-pair plan in this build: a file of leases keeps no side's word";
-
-/// The sessions rule as the engine runs it: the schema's largest cap is no
-/// cap, its largest idle time or sweep is for ever (a sweep for ever under a
-/// finite idle time is refused, as nothing would forget the keys; an idle
-/// time for ever sweeps nothing). The rule runs under the `single` plan, and
-/// on the two sides of a `pd-pair` plan: each side of a pair's pick states
-/// its own word for whether its stages hear of it. A rule that keeps what
-/// it places from the profile is in the build of a host that makes the
-/// lifecycle's calls (`lifecycle`), which tells each side by the pick in
-/// its hand. It is refused by the field's name in the build of a host that
-/// makes some only: that host tells a lease's words off a file, and its
-/// file keeps no word of a pair's side.
-/// Under a cap each side's records carry the count of its key's requests
-/// in flight, as a single's do.
-///
-/// Under the `epd` plan the rule runs on the pair's two sides, each by its
-/// own session, and places no item. An item goes by its side's policy.
-/// The rule is in both builds where it tells its stages, and under a cap
-/// each side's records carry the count as a pair's do. A rule that keeps
-/// what it places from the profile is refused as under `pd-pair`: by the
-/// field's name, in the build of a host that makes some calls only. Its
-/// reason names the plan it stands under.
-fn session_rule(
-    sessions: &SessionsSpec,
-    index: usize,
-    plan: Plan,
-    lifecycle: bool,
-) -> Result<SessionRule, SpecError> {
-    // The word a file of leases keeps for no side of a pair, in the build
-    // of the host that tells a lease's words off that file.
-    let untold = sessions.rule_placed != RulePlaced::Told && !lifecycle;
-    let refused = match plan {
-        Plan::PdPair if untold => Some(UNTOLD_ON_FILE),
-        Plan::Epd { .. } if untold => Some(UNTOLD_ON_FILE_EPD),
-        Plan::Single | Plan::PdPair | Plan::Epd { .. } => None,
-    };
-    if let Some(reason) = refused {
-        return Err(SpecError::BadSessions {
-            index,
-            name: "rule_placed",
-            reason,
-        });
-    }
-    let forever = |secs: u32| secs == u32::MAX;
-    if forever(sessions.sweep_s) && !forever(sessions.ttl_s) {
-        return Err(SpecError::BadSessions {
-            index,
-            name: "sweep_s",
-            reason: "finite while ttl_s is",
-        });
-    }
-    Ok(SessionRule {
-        assignment: sessions.assignment,
-        inflight_cap: if sessions.inflight_cap == u16::MAX {
-            0
-        } else {
-            sessions.inflight_cap
-        },
-        ttl_micros: (!forever(sessions.ttl_s)).then(|| u64::from(sessions.ttl_s) * 1_000_000),
-        sweep_micros: if forever(sessions.ttl_s) {
-            0
-        } else {
-            u64::from(sessions.sweep_s) * 1_000_000
-        },
-        recovery: sessions.recovery,
-        rule_placed: sessions.rule_placed,
-    })
-}
-
 impl PolicySpec {
-    /// Validate the document and build the engine; the needs summary comes
-    /// with it. The built-in header deny-list applies; a host with a tenant
-    /// header of its own uses [`PolicySpec::validate_with`].
-    pub fn validate(&self) -> Result<Engine, SpecError> {
-        self.validate_with(&[])
-    }
-
-    /// [`PolicySpec::validate`] with the host's own denied header names
-    /// (the configured tenant header) added to the built-in deny-list.
-    pub fn validate_with(&self, denied_headers: &[&str]) -> Result<Engine, SpecError> {
-        self.validate_in(&STOCK, denied_headers)
-    }
-
-    /// [`PolicySpec::validate_with`] over the stages `catalog` holds: the
-    /// stock build's and the ones a host added in code, each named in the
-    /// document as a built-in is. Every stage name is resolved here, once;
-    /// a factory builds its stage for this engine alone.
-    ///
-    /// Every field is checked in shape first; a field this build cannot
-    /// honour (a stage, a plan, a matcher or a binding rule of a later step)
-    /// is then refused by name as [`SpecError::NotInBuild`], and so is a
-    /// stage that needs the lifecycle's calls
-    /// ([`crate::stages::Lifecycle::needs_lifecycle`]) under the standalone
-    /// controller, which makes the membership call alone.
-    pub fn validate_in(
-        &self,
-        catalog: &StageRegistry,
-        denied_headers: &[&str],
-    ) -> Result<Engine, SpecError> {
-        let (engine, _, _) = self.built(catalog, denied_headers)?;
-        Ok(engine)
-    }
-
-    /// [`PolicySpec::validate_in`], and beside the engine how deep its
-    /// stages read a request's block hashes and the document's signals,
-    /// resolved.
-    pub(super) fn built(
-        &self,
-        catalog: &StageRegistry,
-        denied_headers: &[&str],
-    ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
-        if let Some(kind) = &self.kind {
-            return Err(SpecError::Kind(kind.clone()));
-        }
-        if self.api_version != API_VERSION {
-            return Err(SpecError::ApiVersion(self.api_version.clone()));
-        }
-        if self.profiles.is_empty() {
-            return Err(SpecError::Empty);
-        }
-        if self.profiles.len() > usize::from(u16::MAX) {
-            return Err(SpecError::TooManyProfiles {
-                count: self.profiles.len(),
-                max: u16::MAX,
-            });
-        }
-        if self.bindings.is_empty() && self.profiles.len() > 1 {
-            return Err(SpecError::NoBindings {
-                profiles: self.profiles.len(),
-            });
-        }
-        check_view(&self.view, denied_headers)?;
-        check_index(&self.index, &self.view)?;
-        check_signals(&self.signals)?;
-        let signal_columns = resolve_signals(&self.signals);
-        let mut deferred = Deferred::default();
-        let mut depth = HashDepths::default();
-        // What no stage declares: the sessions rules' counts and the view's
-        // headers. The engine folds every profile's stages in.
-        let mut needs = Needs::default();
-        // The build's age limit of load reports and its stage table's
-        // number, stated once: the engine takes both where it is made.
-        let mut build = Engine::builder(self.view.max_report_age_ms, catalog.own);
-        let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
-        let mut scoped_stages = BTreeMap::new();
-        // Noted by name: the built vector lines up with the document's
-        // positions only once nothing is deferred.
-        let mut by_assignment = Vec::new();
-        // The built profiles the plain ring alone places by a request's
-        // session key, by their place among the built ones.
-        let mut keyed = Vec::new();
-        // A registered stage reads a report through the view's reading:
-        // the limit the built-in scorers are wrapped with, and the one
-        // the build's engine checks a report's age by. It resolves a
-        // signal's column from the document's, resolved once.
-        let from = StageInputs {
-            catalog,
-            reports: LoadReportReader::new(build.max_report_age_ms()),
-            signals: &signal_columns,
-        };
-        for (name, profile) in &self.profiles {
-            let built = check_profile(
-                name,
-                profile,
-                &self.view,
-                from,
-                &mut deferred,
-                &mut depth,
-                |settings| build.sent_under(settings),
-            )?;
-            if let Some((built, by_key, asked)) = built {
-                if has_shadows {
-                    if let Some(stage) = scoped_stage(&built) {
-                        scoped_stages.insert(name.as_str(), stage);
-                    }
-                }
-                if built.picker.by_assignment() {
-                    by_assignment.push(name.as_str());
-                }
-                if by_key {
-                    keyed.push(build.len());
-                }
-                build.push(built, asked);
-            }
-        }
-        // A binding addresses its profile by position in the built vector,
-        // which holds every document profile once the deferred check below
-        // has passed; the bound above keeps the position in a u16.
-        let mut positions: BTreeMap<&str, u16> = BTreeMap::new();
-        for (i, name) in self.profiles.keys().enumerate() {
-            let position = u16::try_from(i).map_err(|_| SpecError::TooManyProfiles {
-                count: self.profiles.len(),
-                max: u16::MAX,
-            })?;
-            positions.insert(name.as_str(), position);
-        }
-        let mut bindings = Vec::with_capacity(self.bindings.len());
-        let mut live_profiles = BTreeSet::new();
-        if has_shadows {
-            live_profiles.extend(self.bindings.iter().flat_map(|binding| {
-                binding
-                    .profile
-                    .iter()
-                    .chain(binding.profiles.values())
-                    .chain(binding.canary.iter().map(|canary| &canary.profile))
-                    .map(String::as_str)
-            }));
-        }
-        // The built bindings whose document sheds a pool the overload veto
-        // empties, by their place in `bindings`.
-        let mut sheds = Vec::new();
-        for (index, binding) in self.bindings.iter().enumerate() {
-            let cx = BindingContext {
-                index,
-                view: &self.view,
-                denied: denied_headers,
-                profiles: &positions,
-                live_profiles: &live_profiles,
-                scoped_stages: &scoped_stages,
-                by_assignment: &by_assignment,
-                lifecycle: catalog.makes_lifecycle_calls(),
-            };
-            if let Some(built) = check_binding(binding, &cx, &mut needs, &mut deferred)? {
-                if binding
-                    .overload
-                    .as_ref()
-                    .is_some_and(|overload| overload.shed_when_all_vetoed)
-                {
-                    sheds.push(bindings.len());
-                }
-                bindings.push(built);
-            }
-        }
-        if let Some(missing) = deferred.0 {
-            return Err(missing);
-        }
-        debug_assert_eq!(
-            build.len(),
-            self.profiles.len(),
-            "every profile is built once the deferred check has passed"
-        );
-        // A binding's routing key sources are kept by its place in the
-        // document and found by its place in the engine
-        // ([`AppliedSpec::key_sources_for`]): the two are one place.
-        debug_assert_eq!(
-            bindings.len(),
-            self.bindings.len(),
-            "every binding is built once the deferred check has passed"
-        );
-        if self.bindings.is_empty() {
-            // One profile, refused above when there are more.
-            bindings.push(Binding {
-                model: "*".into(),
-                phases: vec![],
-                plan: Plan::Single,
-                profile: 0,
-                decode_profile: None,
-                shadow: None,
-                decode_shadow: None,
-                sessions: None,
-            });
-        }
-        needs.headers |= !self.view.headers.is_empty();
-        let mut engine = Engine::built(build, bindings, self.generation, needs);
-        engine.set_explain_sample(self.explain.sample);
-        for at in sheds {
-            engine.shed_when_all_vetoed(at);
-        }
-        for at in keyed {
-            engine.places_by_key(at);
-        }
-        Ok((engine, depth, signal_columns))
-    }
-
     /// A document of this version with the given profiles and nothing else
     /// written: one profile binds to everything, more need bindings.
     #[must_use]
