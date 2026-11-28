@@ -30,6 +30,7 @@ from infra.external_workers import (
     parse_external_worker_url,
 )
 from infra.gateway import Gateway
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.process_utils import _reserved_ports, reserve_port
 from infra.worker import Worker, stop_workers
 
