@@ -819,8 +819,9 @@ what the engine says; the file replays later with no engine behind it.
   answers `GetTokenizer` with the recorded chunks where the info file holds
   a fetch of its wire, unless it was started with a `--tokenizer` path
   other than the `--model` path: then, and with no fetch recorded, the call
-  is `unimplemented` as on any mock. Each fetch a replay answers holds a
-  copy of the recorded bundle until it is sent.
+  is `unimplemented` as on any mock. The fetches a replay answers share the
+  one copy of the recorded bundle it keeps; each holds one chunk beside it
+  at a time.
 - One recording of text requests serves all three wires: the fields the
   wires state differently for one client request are brought to one form
   before the fold (a temperature left unstated reads 1.0, a `top_k` that is
