@@ -305,17 +305,19 @@ fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
     Gates::of(affinity, kv, view.block_size)
 }
 
-/// The stage's scorer, with its profile's gates and the view's settings.
-/// `sent` hands out the profile's count of sends.
+/// The stage's scorer, with its profile's gates and the view's boundaries.
+/// A scorer that reads a load report is made under the build's age limit,
+/// the one `from.reports` holds: the function is handed no view to read
+/// another from. `sent` hands out the profile's count of sends.
 fn scorer_of(
     stage: &ScoreStage,
     gates: Gates,
-    view: &ViewSpec,
-    signals: &[SignalColumn],
+    boundaries: &[u32],
+    from: StageInputs<'_>,
     sent: impl FnOnce() -> Arc<DispatchCredit>,
     at: &At,
 ) -> Result<Resolved<Box<dyn Scorer>>, SpecError> {
-    let max_age = view.max_report_age_ms;
+    let max_age = from.reports.max_age_ms();
     Ok(match stage {
         ScoreStage::LeastLoad(p) => Resolved::Built(with_load_report_age_limit(
             LeastLoad::of_profile(
@@ -366,7 +368,7 @@ fn scorer_of(
         ScoreStage::ConsistentHash(p) => {
             let ring = ConsistentHash::new(p.bounded_load.as_ref());
             built_scorer(match p.prefix_tokens {
-                Some(tokens) => ring.keyed_by_prefix(tokens, gates, &view.boundaries),
+                Some(tokens) => ring.keyed_by_prefix(tokens, gates, boundaries),
                 None => ring,
             })
         }
@@ -374,7 +376,9 @@ fn scorer_of(
             ResidentWork::new(p.request_tokens),
             max_age,
         )),
-        ScoreStage::LeastCost(p) => Resolved::Built(least_cost_of(p, signals, sent, max_age, at)?),
+        ScoreStage::LeastCost(p) => {
+            Resolved::Built(least_cost_of(p, from.signals, sent, max_age, at)?)
+        }
     })
 }
 
@@ -642,17 +646,19 @@ fn filtered<'a>(
     }
 }
 
-/// The stage's filter, with the view's settings. `sent` hands out the
-/// profile's count of sends.
+/// The stage's filter, made under the build's age limit of load reports,
+/// the one `from.reports` holds. `sent` hands out the profile's count of
+/// sends.
 fn filter_of(
     stage: &FilterStage,
-    view: &ViewSpec,
-    signals: &[SignalColumn],
+    from: StageInputs<'_>,
     sent: impl FnOnce() -> Arc<DispatchCredit>,
     at: &At,
 ) -> Result<Box<dyn Filter>, SpecError> {
     match stage {
-        FilterStage::HasRoom(p) => has_room_of(p, signals, sent, view.max_report_age_ms, at),
+        FilterStage::HasRoom(p) => {
+            has_room_of(p, from.signals, sent, from.reports.max_age_ms(), at)
+        }
     }
 }
 
@@ -923,11 +929,13 @@ type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 /// overload veto: the plain ring alone decides its pick. `depth` is
 /// deepened to what the built stages read of a request's block hashes.
 ///
-/// The build reads four values of `view` and no header: the block size, the
-/// boundaries, the bound of block hashes and the age limit of load reports.
-/// The keep of a profile across a new header list rests on that
-/// (`AppliedSpec::keep_from`). `shared` answers the count of sends that an
-/// earlier profile's stages asked for under the same two send settings.
+/// The build reads four values of the view and no header: the block size,
+/// the boundaries and the bound of block hashes off `view`, and the age
+/// limit of load reports through `from`, whose reading the document's
+/// build makes of the view's field. The keep of a profile across a new
+/// header list rests on that (`AppliedSpec::keep_from`). `shared` answers
+/// the count of sends that an earlier profile's stages asked for under the
+/// same two send settings.
 pub(super) fn check_profile(
     name: &str,
     p: &ProfileSpec,
@@ -968,7 +976,7 @@ pub(super) fn check_profile(
             Filtered::Typed(stage) => {
                 let stage_at = At::new(format!("{}.filter[{index}].{}", at.0, stage.name()));
                 let count = || profile_sent(&mut sent, settings);
-                filter_of(stage, view, from.signals, count, &stage_at)?
+                filter_of(stage, from, count, &stage_at)?
             }
         };
         filters.push(filter);
@@ -1035,7 +1043,7 @@ pub(super) fn check_profile(
         }
         check_prefix_depth(&stage, gates, view, &stage_at)?;
         let count = || profile_sent(&mut sent, settings);
-        match scorer_of(&stage, gates, view, from.signals, count, &stage_at)? {
+        match scorer_of(&stage, gates, &view.boundaries, from, count, &stage_at)? {
             Resolved::Built(scorer) => {
                 let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
                 depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));

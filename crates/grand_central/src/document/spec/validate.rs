@@ -1216,9 +1216,10 @@ impl PolicySpec {
         // The built profiles the plain ring alone places by a request's
         // session key, by their place among the built ones.
         let mut keyed = Vec::new();
-        // A registered stage reads a report through the view's reading:
-        // the limit the built-in scorers are wrapped with, and the one
-        // the build's engine checks a report's age by. It resolves a
+        // A registered stage reads a report through this reading, made of
+        // the build's limit. A built-in stage that reads a report is made
+        // under the limit it holds, and the build's engine checks a
+        // report's age by the same one. A registered stage resolves a
         // signal's column from the document's, resolved once.
         let from = StageInputs {
             catalog,
