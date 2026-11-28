@@ -691,6 +691,14 @@ def transport_failure(error: BaseException) -> bool:
     already sent to the engine was cancelled or drained. Do not infer this
     distinction from an exception's words, or turn every warm-up error into
     an engine failure. This helper deliberately needs no grpc import.
+
+    Some backends also use ``UNAVAILABLE`` for a clean refusal before engine
+    admission, such as an admission, readiness or media guard. Reachability
+    depends on the backend and warm-up builder. That status alone cannot
+    distinguish a clean refusal from a lost reply to admitted work, and the
+    wire has no per-request cancel/drain acknowledgement. It is therefore
+    counted conservatively as unconfirmed, so even a clean refusal can fail
+    startup and require an engine restart.
     """
     if isinstance(error, UnservedRequest):
         return False
