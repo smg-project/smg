@@ -118,7 +118,8 @@ fn a_call_issues_the_chosen_side_afresh_and_books_it_once() {
     assert_eq!(booked(&store, &[p, d0, d1]), [1, 0, 1]);
     assert!(leases.released(gateway, id, None, ReleaseReason::ClientGone));
 
-    // A lease of an older term in block one names the second file.
+    // An id of an older term in block one names the second file: the id
+    // states term 0, and the store leads term 1.
     let id = LeaseId(1 << 20 | 2);
     assert_eq!(store.file_of(id), 1);
     issue_pair(leases, chosen_pair(id.0, p, &[d0], now)).expect("the key is free");
@@ -1047,6 +1048,57 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
     // target the prefill's dispatch took.
     assert!(store.take_back_decode(gateway, LeaseId(2), ReleaseReason::Abandoned));
     assert_eq!(held(gateway, 2), Ok((p, Some((d2, 5)), 2_000)));
+}
+
+/// The test a decode call's issuer runs again where its pick is no member
+/// of the store is an issue's own, with nothing issued: refused under the
+/// name an issue is refused under, and `None` where the lease takes a
+/// decode. Its call takes the turn of the lease's file and applies what
+/// waits there first: a release handed ahead of the call, while the thread
+/// works at the file, has ended the lease by the read.
+#[cfg(feature = "controller")]
+#[test]
+fn a_decodes_refusal_is_read_behind_what_was_handed_at_its_leases_file() {
+    use DecodeRefused::{NoLease, PrefillNotHeld};
+
+    let store = Arc::new(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
+    LeasesStore::set_term(&*store, 1);
+    issue_pair(&*store, chosen_pair(id.0, p, &[d], now)).expect("the key is free");
+    assert_eq!(store.decode_refused(gateway, id), Some(PrefillNotHeld));
+    assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));
+    assert_eq!(store.decode_refused(gateway, id), None);
+    let decode = sides(&store, 1).map(|(_, decode)| decode);
+    assert_eq!(decode, Some(LeaseState::Chosen), "the read issued nothing");
+    // A release of the whole lease, handed while this thread works at the
+    // file: it waits in the ring, and the prefill's booking stands.
+    let hand = Hand::new(gateway);
+    let at_work = store.at_work();
+    store.hand(&hand, id, GONE);
+    assert_eq!(booked(&store, &[p, d]), [1, 0], "the release waits");
+    assert_eq!(store.decode_refused(gateway, id), Some(NoLease));
+    assert_eq!(booked(&store, &[p, d]), [0, 0], "the read applied it");
+    drop(at_work);
+}
+
+/// That test is read at the file the lease's id names, whichever file the
+/// calling thread acts at: a pair on the second file of two takes a decode
+/// there, where the first file holds no lease under its id.
+#[cfg(feature = "controller")]
+#[test]
+fn a_decodes_refusal_is_read_at_the_file_its_leases_id_names() {
+    let store = MemoryStore::new().with_decision_slots(2);
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (gateway, now) = (GatewayId(1), Instant::now());
+    store.set_term(1);
+    // An id of an older term in block one names the second file: the id
+    // states term 0, and the store leads term 1.
+    let id = LeaseId(1 << 20 | 2);
+    assert_eq!(store.file_of(id), 1);
+    issue_pair(&store, chosen_pair(id.0, p, &[d], now)).expect("the key is free");
+    assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));
+    assert_eq!(store.decode_refused(gateway, id), None);
 }
 
 /// An undo takes back its own issue of a decode side and no other. Where a

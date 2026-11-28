@@ -568,11 +568,8 @@ impl MemoryStore {
     /// objects read back from the object, on a leader and on a standby.
     /// The status the table held is laid over it here: the status the log
     /// last told of a row is the log's own word, which the table holds for
-    /// it. It stays on the handed row where the journal refuses the write.
-    /// A removal's holder lays its object again from that row, in the
-    /// status the log last told: a status a health driver moved on the
-    /// old object ahead of its telling leaves with that object. A key's
-    /// next life drops the row it handed, and its old object stands as it
+    /// it. It stays on the handed row where the journal refuses the write:
+    /// its holder reads that row no more, and the objects stand as they
     /// stood.
     /// A row changed in place is laid no status here: a standby's told
     /// row comes in its leader's status, and a leader's holder lays the
@@ -657,10 +654,9 @@ impl MemoryStore {
         let held = held.map(|held| &held.row);
         let goes_on = match (left, held) {
             (Some(left), Some(held)) => {
-                // The handed row keeps the table's status, behind a
-                // refusal too: a removal's holder lays its object again
-                // from it, and an object stands in the status the log
-                // last told. A key's next life drops the row it handed.
+                // The handed row takes the table's status: the log is
+                // told from it, in the status it last told of the row.
+                // Behind a refusal its holder drops the row it handed.
                 left.status = held.status;
                 // While the table stands, a debug build holds a handed row
                 // to the one the table held, where an entry is told: the
@@ -1060,7 +1056,8 @@ impl MemoryStore {
     /// writes in their order, and an apply, which takes the workers lock, moves no
     /// generation in between. A leave is told after the build that takes its
     /// worker out of its pools: the worker is in no pool when its write
-    /// returns, whoever wrote. A join is told when the store takes it, and
+    /// returns, whoever wrote. A list a holder of worker objects lent can
+    /// hold it still ([`Self::pay_leave`]). A join is told when the store takes it, and
     /// the world that lists its worker follows at its window's build. A
     /// write in place that names a new model is told after the build that
     /// lists its worker in that model's pool. A decision takes neither
@@ -1185,7 +1182,9 @@ impl MemoryStore {
     /// pays it, with every write the window held. Called under the workers
     /// lock, before the leave is told: the worker is in no pool it left
     /// when its write returns, under every profile and stage and whoever
-    /// wrote, a served call or a followed change. A storm of removals so
+    /// wrote, a served call or a followed change. A holder of worker
+    /// objects writes its registry behind this write, and a list it lent
+    /// ahead of that holds the worker still. A storm of removals so
     /// builds once a removal. The window stands as it was, and the host is
     /// not woken: nothing is left owed.
     ///
@@ -1868,7 +1867,7 @@ impl MemoryStore {
     ///
     /// The told status is the log's own word, kept beside the epoch:
     /// no copy of what a decision reads. A decision reads a
-    /// worker's status on its object. The told status has eight readers:
+    /// worker's status on its object. The told status has seven readers:
     ///
     /// - the next status event, which says the status its row moved from
     ///   ([`Self::status_told`]);
@@ -1883,8 +1882,6 @@ impl MemoryStore {
     ///   back (`Objects::table_status`);
     /// - a holder that follows its leader's log, which lays on an object
     ///   the status the log told of its row (`Objects::copy_status`);
-    /// - a removal the store refused for its term, whose holder lays the
-    ///   row's object again in it (`Objects::take_decided`);
     /// - a status event the store follows, which is written only where
     ///   its row stands in the status the event left
     ///   (`Writing::follow_status`).
@@ -1933,6 +1930,14 @@ impl MemoryStore {
         (held.row.revision == revision).then_some(held.row.status)
     }
 
+    /// Whether a row stands under `id`. One hold of the membership lock,
+    /// and no row copied. A holder of worker objects asks it where a step
+    /// of a removal unwound: the removal's second step is owed where the
+    /// row left (`Objects::remove`).
+    pub(crate) fn holds(&self, id: WorkerId) -> bool {
+        self.workers.lock().rows.contains_key(&id)
+    }
+
     /// One membership write this replica's worker objects decided, applied
     /// as their holder tells it: a leader's side of [`Self::follow`], over
     /// the one body ([`Self::decided`]). The holder decided the change over
@@ -1953,8 +1958,7 @@ impl MemoryStore {
     /// for any other change. The journal is told it: of the rows such a
     /// write tells, the table gives a status alone. That status stays on
     /// `left` behind the call, where the store took the write and where it
-    /// refused the write's term: a removal's holder lays its object again
-    /// from that row.
+    /// refused the write's term. No holder reads `left` behind a refusal.
     ///
     /// A worker object's status leads its row's. The holder read `row`'s
     /// off the object, and the rule every writer decides by handed it on
@@ -3519,6 +3523,26 @@ impl MemoryStore {
             })
     }
 
+    /// Why `gateway`'s lease `lease` takes no decode side now, and `None`
+    /// where it takes one: the test of an issue
+    /// ([`Self::issue_decided_decode`]), run under the turn of the lease's
+    /// file with nothing issued. For a decode call's issuer whose pick is
+    /// no member of the store: it issues nothing, and still owes the
+    /// lease's word first. Out of line and cold, and a door of its own:
+    /// the call's first test ([`Self::held_pair`]) keeps its one caller
+    /// in the product.
+    #[cfg(feature = "controller")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decode_refused(
+        &self,
+        gateway: GatewayId,
+        lease: LeaseId,
+    ) -> Option<DecodeRefused> {
+        let mut leases = self.turn_of(self.file_of(lease));
+        leases.chosen_decode(&(gateway, lease)).err()
+    }
+
     /// The one issue behind the doors: a single's lease with no `pair`,
     /// which then reads no decode part and takes no branch of one, and
     /// with `keyed` a lease that books its key's requests in flight.
@@ -3801,10 +3825,26 @@ impl MemoryStore {
     /// where its registration filed one ([`Slots::filed`]). A decision
     /// over worker objects can pick a member inside its registration
     /// window: the objects follow a registration as its write lands, a
-    /// build ahead of the world that lists it.
+    /// build ahead of the world that lists it. It can pick a worker whose
+    /// row a removal took too, until the object ends: the slot is found
+    /// here until the removal's build publishes, and that of a worker no
+    /// build had listed until that build empties the table. From there
+    /// neither the table nor the standing world names the worker: `None`,
+    /// and a decision whose own world does not name it either files no
+    /// lease for a side it issues on the pick.
     #[cfg(feature = "controller")]
     pub(crate) fn filed_slot(&self, target: WorkerId) -> Option<WorkerSlot> {
         self.slots().filed(target)
+    }
+
+    /// The term the calling decider's own file stands under
+    /// ([`Self::acting`]), read under that file's turn with nothing
+    /// applied: the term an issue of that decider is judged by. For an
+    /// issuer that files nothing for its pick and still owes the store's
+    /// word on the term. It takes no other file's turn.
+    #[cfg(feature = "controller")]
+    pub(crate) fn acting_term(&self) -> u64 {
+        self.files[self.acting()].take().term
     }
 
     /// Gives the member a membership write files its slot in the counts,

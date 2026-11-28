@@ -80,6 +80,7 @@ mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod leaving;
 mod named;
 mod pair;
 mod sessions;
@@ -122,7 +123,8 @@ fn served_booked(
     let own = Part::default();
     // The load monitor published nothing: the request reads no report.
     let loads = Arc::new(LoadSnapshot::default());
-    let decided = store.deciding(|world| decide(world, objects, &taken, &mut frames, &loads, &own));
+    let decided =
+        store.deciding(|world| decide(store, world, objects, &taken, &mut frames, &loads, &own));
     decided.expect("the engine decides")
 }
 
@@ -459,8 +461,8 @@ fn served_pair_reading(
     let taken = taken_at(&request, gateway, (now, now), None);
     let mut frames = FrameBuffers::default();
     let own = Part::default();
-    let decided =
-        store.deciding(|world| decide_pair(world, objects, &taken, &mut frames, loads, &own));
+    let decided = store
+        .deciding(|world| decide_pair(store, world, objects, &taken, &mut frames, loads, &own));
     decided.expect("the engine decides").0
 }
 
@@ -478,7 +480,7 @@ fn leased_pair(
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
     store.deciding(|world| {
-        let decided = decide_pair(world, objects, &taken, &mut frames, &loads, &own);
+        let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let filed = issue_pair(store, world, &taken, 1, &decision, booked);
         let (prefill, decode) = filed.expect("the store's own term").expect("a pick");
@@ -554,8 +556,8 @@ fn served_alone(
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
-    let decided =
-        store.deciding(|world| decide_alone(world, objects, &taken, &mut frames, &loads, &own));
+    let decided = store
+        .deciding(|world| decide_alone(store, world, objects, &taken, &mut frames, &loads, &own));
     decided.expect("the engine decides").0
 }
 
@@ -615,8 +617,18 @@ fn served_call(
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let held = (held.0, held.1, Default::default(), 0);
-    let decided = store
-        .deciding(|world| decide_decode(world, objects, &taken, held, &mut frames, loads, &own));
+    let decided = store.deciding(|world| {
+        decide_decode(
+            store,
+            world,
+            objects,
+            &taken,
+            held,
+            &mut frames,
+            loads,
+            &own,
+        )
+    });
     decided.expect("the engine decides").0
 }
 
@@ -639,7 +651,16 @@ fn leased_call(
     let held = store.held_pair(GATEWAY, lease);
     let held = held.expect("the lease takes a decode side");
     store.deciding(|world| {
-        let decided = decide_decode(world, objects, &taken, held, &mut frames, &loads, &own);
+        let decided = decide_decode(
+            store,
+            world,
+            objects,
+            &taken,
+            held,
+            &mut frames,
+            &loads,
+            &own,
+        );
         let (decision, booked) = decided.expect("the engine decides");
         let issued = issue_decode(store, world, &taken, lease, &decision, booked);
         (decision, issued.expect("the side stands chosen"))

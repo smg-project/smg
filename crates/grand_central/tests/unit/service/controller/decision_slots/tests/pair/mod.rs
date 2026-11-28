@@ -173,6 +173,92 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     );
 }
 
+/// The bed of a pair plan with the row of its one worker of `role` taken
+/// out around the holder ([`row_taken_out`]): that side of every pair's
+/// pick is no member of the store.
+fn pair_bed_less_the_row_of(role: Role) -> Bed {
+    let spec = pair_plan(&StageRegistry::builtin(), "random");
+    let bed = bed(Some(spec), true, (2, 8), []);
+    row_taken_out(&bed, side_of(&bed, role));
+    bed
+}
+
+/// A pair whose prefill is no member of the store gets no lease, for
+/// either side: the prefill's side is issued with every pair, with its
+/// decode beside it or with the decode asked for later. The request
+/// leaves as `Busy` with no reason, counted, and nothing goes on file.
+/// Under a store that stands under a later term than the fence showed it
+/// leaves as "not leader", as a pair of members does, and is not counted.
+#[tokio::test]
+async fn a_pair_whose_prefill_is_no_member_of_the_store_gets_no_lease() {
+    let mut bed = pair_bed_less_the_row_of(Role::Prefill);
+    for (request, later) in [(1, false), (2, true)] {
+        let answer = bed.ask(pair_frame(request, later)).await;
+        assert_eq!(busy(&answer), Reason::Unspecified, "later: {later}");
+        assert_eq!(
+            bed.counts.no_member.load(Ordering::Relaxed),
+            u64::from(request)
+        );
+    }
+    bed.store.set_term(2);
+    let answer = bed.ask(pair_frame(3, false)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 2);
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
+}
+
+/// A pair whose decode is no member of the store gets no lease where the
+/// decode's side is issued with the prefill's: `Busy` with no reason,
+/// counted, and nothing on file for either side. Where its frame asks
+/// for the decode later, the side is filed chosen and books nothing: the
+/// pair is filed as before, and the answer carries the prefill's lease
+/// alone. Under a store that stands under a later term than the fence
+/// showed, the pair whose decode is issued leaves as "not leader", as a
+/// pair of members does, and is not counted.
+#[tokio::test]
+async fn a_pair_whose_decode_is_no_member_of_the_store_gets_no_lease_where_the_side_is_issued() {
+    let mut bed = pair_bed_less_the_row_of(Role::Decode);
+    let answer = bed.ask(pair_frame(1, false)).await;
+    assert_eq!(busy(&answer), Reason::Unspecified);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
+    let answer = bed.ask(pair_frame(2, true)).await;
+    let [(lease, proto::Side::Prefill, 0)] = leases_of(&answer)[..] else {
+        panic!("the prefill's lease alone: {answer:?}");
+    };
+    assert_eq!(decode_on_file(&bed, lease).0, LeaseState::Chosen);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+    assert_eq!(bed.store.live(GATEWAY), 1, "the pair's one record");
+    bed.store.set_term(2);
+    let answer = bed.ask(pair_frame(3, false)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+}
+
+/// A frame that stands alone and picks no member of the store gets no
+/// lease, as a single request's pick: its issue is the single's. A prefill
+/// frame and a decode frame that names no lease each leave as `Busy` with
+/// no reason, counted, and nothing goes on file.
+#[tokio::test]
+async fn a_frame_that_stands_alone_and_picks_no_member_of_the_store_gets_no_lease() {
+    let mut bed = leading([]);
+    let sides = [
+        (proto::Phase::Prefill, Role::Prefill),
+        (proto::Phase::Decode, Role::Decode),
+    ];
+    for (n, (phase, role)) in (1..).zip(sides) {
+        row_taken_out(&bed, side_of(&bed, role));
+        let answer = bed.ask(phased(frame(n, 1), phase)).await;
+        assert_eq!(busy(&answer), Reason::Unspecified, "{phase:?}");
+        assert_eq!(
+            bed.counts.no_member.load(Ordering::Relaxed),
+            u64::from(n),
+            "{phase:?}"
+        );
+    }
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
+}
+
 /// A pair's frame is counted as a single's: the workers its gateway's
 /// wires take, on both sides, and a frame with more block hashes than
 /// its document reads. The fleet's two sides state no wire, so a

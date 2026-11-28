@@ -14,8 +14,12 @@ use std::sync::atomic::AtomicU64;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU32,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         Arc,
     },
 };
@@ -55,7 +59,7 @@ use crate::{
     },
 };
 use crate::{
-    engine::view::WorkerId,
+    engine::{framework::contained, view::WorkerId},
     store::{MemoryStore, Reachability, WorkerFacts, WorkerRow, WorkersStore},
 };
 
@@ -180,9 +184,10 @@ impl Held {
 ///
 /// A status change builds no object: an object's status leads its row's.
 ///
-/// A row that leaves ends its object. A row registered again under the
-/// same key and incarnation is another life under the same id, and starts
-/// at the same revision: its object is built anew.
+/// A row that leaves ends its object behind the store's write of the
+/// leave: the object stands in the registry until then. A row registered
+/// again under the same key and incarnation is another life under the
+/// same id, and starts at the same revision: its object is built anew.
 ///
 /// A store that took another store's rows whole holds another history: a
 /// row may stand there under the id and the revision an object was built
@@ -334,6 +339,10 @@ pub struct Objects<G> {
     /// held over a write of the registry.
     turn: Mutex<()>,
     held: RwLock<Held>,
+    /// How many writes of the holder stand between the store's word that
+    /// takes a row out and the end of that row's object ([`Self::leaving`]).
+    /// Stepped under the holder's turn.
+    leaving: AtomicU32,
     /// How many members of a generation the holder held no row's object
     /// for when it cut the generation's lists ([`Self::unstated`]).
     #[cfg(feature = "in-process")]
@@ -409,9 +418,34 @@ impl<G: Generation> Objects<G> {
             keeping: Mutex::new(()),
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
+            leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
         }
+    }
+
+    /// Whether a write of the holder stands between the store's word that
+    /// took a row out and the end of that row's object. Such a write is a
+    /// removal, a key's next life, or a cut laid whole. Inside it the
+    /// row's worker is no member of the store, and a list lent still holds
+    /// it as its object states it.
+    ///
+    /// The holder counts such a write ahead of the store's write. It
+    /// counts it out behind the object's end, and where the store refused
+    /// the write. A write whose second step did not return stays counted:
+    /// the answer is yes from then on.
+    ///
+    /// A yes read behind a load of the store's world says nothing of that
+    /// world. A no read there says, of every row a write of the holder
+    /// had taken out of that world, that its object's end has returned:
+    /// the count is let go behind that end, and this read takes it with
+    /// it.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's deciding thread asks it")
+    )]
+    pub(crate) fn leaving(&self) -> bool {
+        self.leaving.load(Acquire) != 0
     }
 
     /// Hand every object built from here on `connector`, which makes its
@@ -705,7 +739,7 @@ impl<G: Generation> Objects<G> {
 
     /// The row the object under `object` stands for, with the revision it
     /// was built from; `None` for an id the holder laid no object under, or
-    /// one whose row went.
+    /// one whose object ended.
     pub fn standing(&self, object: &ObjectId) -> Option<RowRevision> {
         let held = self.held.read();
         held.rows.get(object).map(|laid| laid.remainder.standing)
@@ -1113,6 +1147,56 @@ impl<G: Generation> Objects<G> {
         self.registry
             .set_worker_overloaded(standing, !standing.is_overloaded());
         self.registry.set_worker_overloaded(laid, false);
+    }
+}
+
+/// A removal of the row `id` in its two steps: `told`, the store's write
+/// of it, then `behind`, what the removal does behind the store's yes.
+/// Answers what `told` answers. Where `told` answers yes, `behind` runs.
+/// Where a step unwinds, the store is asked for the row. Where it holds
+/// the row no more, `behind` runs, a second time where it had begun. A
+/// fault of that read or that run stops there ([`contained`]): its payload
+/// is released in the holder's turn, and what the run had not done stays
+/// undone. Once that release returns, the caught unwinding is resumed.
+///
+/// The read takes the store's membership lock and lets it go. `behind`
+/// runs there as it runs behind a yes: in the holder's turn, and under no
+/// lock of the two steps, whose frames have unwound.
+///
+/// The removal is counted in `leaving` ahead of `told`
+/// ([`Objects::leaving`]). It is counted out where `behind` returned, and
+/// where the row stands: `told` answered no, or the store holds the row
+/// behind an unwinding. A removal whose `behind` did not return stays
+/// counted.
+fn leave_whole(
+    store: &MemoryStore,
+    leaving: &AtomicU32,
+    id: WorkerId,
+    told: impl FnOnce() -> bool,
+    behind: impl Fn(),
+) -> bool {
+    leaving.fetch_add(1, Release);
+    let steps = || {
+        let taken = told();
+        if taken {
+            behind();
+        }
+        taken
+    };
+    match catch_unwind(AssertUnwindSafe(steps)) {
+        Ok(taken) => {
+            leaving.fetch_sub(1, Release);
+            taken
+        }
+        Err(unwinding) => {
+            contained(|| {
+                if !store.holds(id) {
+                    behind();
+                }
+                leaving.fetch_sub(1, Release);
+            });
+            resume_unwind(unwinding)
+        }
     }
 }
 

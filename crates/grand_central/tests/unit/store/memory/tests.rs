@@ -58,6 +58,12 @@ impl MemoryStore {
         leases.minted = self.blocks.spend(leases.term, left, 0);
     }
 
+    /// The count at `slot`, as the store's counts read it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn booked_at(&self, slot: WorkerSlot) -> u32 {
+        self.counts.of(&[slot]).sum()
+    }
+
     /// The terms whose tables the blocks keep, the newest first: no door
     /// tells them.
     pub(in crate::store) fn kept_terms(&self) -> Vec<u64> {
@@ -361,6 +367,25 @@ fn the_sweep_takes_no_turn_of_a_file_whose_decider_works() {
     assert_eq!(store.files[0].takes(), 0, "no turn of a thread at work");
     drop(place);
     assert_eq!(LeasesStore::expire(&*store, due).len(), 1);
+}
+
+/// A decider's read of the term takes the turn of its own file and of no
+/// other: the term an issue of that decider is judged by.
+#[cfg(feature = "controller")]
+#[test]
+fn a_deciders_read_of_the_term_takes_the_turn_of_its_own_file_alone() {
+    let store = MemoryStore::new().with_decision_slots(2);
+    LeasesStore::set_term(&store, 3);
+    for at in 0..2 {
+        store.files[at].clear_takes();
+    }
+    let read = {
+        let _acting = DecisionSlot::new(1).enter();
+        store.acting_term()
+    };
+    assert_eq!(read, 3);
+    let takes = [0, 1].map(|at| store.files[at].takes());
+    assert_eq!(takes, [0, 1], "its own file's turn once, and no other's");
 }
 
 /// Waits until `file`'s turn was taken `count` times since the case

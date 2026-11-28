@@ -58,7 +58,7 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
         DecodeIssue, DecodeMark, GatewayId, HealthSink, LeaseState, LeasesStore, MembershipChange,
-        MemoryStore, Registrant, WorkerFacts, WorkerStatus,
+        MemoryStore, Registrant, WorkerFacts, WorkerPatch, WorkerStatus,
     },
     tracking::lease::{
         Dispatch, EventKind, EventSet, Lease, LeaseId, ReleaseReason, Said, Side, DISPATCH_TTL,
@@ -1380,6 +1380,21 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
         !readers.is_empty() && readers.iter().all(|reader| *reader == theirs),
         "{readers:?}"
     );
+}
+
+/// Takes the row of `worker` out of the bed's store around its holder,
+/// which is told nothing. The worker's object stands as it stood, and
+/// neither the standing world nor the store's table names a slot of its
+/// count: what the removal of a worker a world listed leaves between its
+/// store's write and its object's end.
+fn row_taken_out(bed: &Bed, worker: WorkerId) {
+    let row = bed.store.get(worker).expect("the row");
+    bed.store.remove(worker, row.revision).expect("removed");
+    let named = bed.store.snapshot().booked_of(worker);
+    assert_eq!(named, None, "the world names its slot");
+    assert_eq!(bed.store.filed_slot(worker), None, "the table names it");
+    let stands = bed.reads.objects.object(worker);
+    assert!(stands.is_some(), "the worker's object left");
 }
 
 /// The bed's one worker of `role`: its fleet holds one a side.

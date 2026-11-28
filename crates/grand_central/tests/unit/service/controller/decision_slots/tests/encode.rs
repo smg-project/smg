@@ -4,7 +4,8 @@
 use std::sync::atomic::Ordering;
 
 use super::{
-    bed, booked, busy, frame_for, leading, outcome, pair_of, phased, written_ready, GATEWAY, MODEL,
+    bed, booked, busy, frame_for, leading, outcome, pair_of, phased, row_taken_out, written_ready,
+    GATEWAY, MODEL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -218,6 +219,27 @@ async fn a_served_encode_request_is_answered_its_pairs_leases_and_each_items_enc
     assert_eq!(answer.encode, None);
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 1);
     assert_eq!(bed.store.live(GATEWAY), 2);
+}
+
+/// An encode request whose pair's decode is no member of the store gets no
+/// lease, as a pair's frame gets none: its pair is filed by the pair's
+/// issue. The request leaves as `Busy` with no reason, counted, and
+/// nothing goes on file.
+#[tokio::test]
+async fn a_served_encode_request_whose_decode_is_no_member_of_the_store_gets_no_lease() {
+    let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
+    let member =
+        |name: &str, role| member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+    member("ep0", Role::Prefill);
+    let decode = member("ed0", Role::Decode);
+    member("ee0", Role::Encode);
+    row_taken_out(&bed, decode);
+    let answer = bed
+        .ask(frame_of(ENCODED, 1, 2, WireModes::NONE, None))
+        .await;
+    assert_eq!(busy(&answer), Reason::Unspecified);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
 /// A frame with items never stands alone. Under a plan that pairs no side
