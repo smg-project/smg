@@ -22,7 +22,7 @@ use crate::{
     bound_clock, decide, facts, four, load, loaded, made_again, off_cpu_since, plugin_engine, pool,
     runtime, spec,
     support::wasm_guest::{self as guest, mode},
-    the_close_rebuilt, tried, TRIES,
+    the_close_rebuilt, thread_ticks_outside_and_inside_the_kernel, tried, TRIES,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::{
@@ -1129,6 +1129,65 @@ fn least_ticker_wait_since(
         .min()
 }
 
+/// The most a thread can have had outside the kernel of `had`, its CPU
+/// time over a span in which `/proc` counted `outside` ticks outside the
+/// kernel and `inside` ticks inside it. The two counts are whole ticks: the
+/// time outside is under one tick more than its count, and the time inside
+/// over one tick less. So it is `had` in the proportion of one tick more
+/// outside to the two counts' sum, which needs no tick's length, and all of
+/// `had` where no tick was counted inside the kernel.
+fn outside_the_kernel_at_most(
+    had: std::time::Duration,
+    (outside, inside): (u32, u32),
+) -> std::time::Duration {
+    match outside.checked_add(inside) {
+        Some(all) if inside != 0 => (had * outside.saturating_add(1) / all).min(had),
+        _ => had,
+    }
+}
+
+/// [`outside_the_kernel_at_most`] for the calling thread, over the span
+/// since `before` was read ([`thread_ticks_outside_and_inside_the_kernel`]).
+/// All of `had` where the host does not say.
+fn had_outside_the_kernel_at_most(
+    before: Option<(u64, u64)>,
+    had: std::time::Duration,
+) -> std::time::Duration {
+    let (Some((outside, inside)), Some((outside_now, inside_now))) =
+        (before, thread_ticks_outside_and_inside_the_kernel())
+    else {
+        return had;
+    };
+    let counted =
+        |since: u64, now: u64| u32::try_from(now.saturating_sub(since)).unwrap_or(u32::MAX);
+    outside_the_kernel_at_most(
+        had,
+        (counted(outside, outside_now), counted(inside, inside_now)),
+    )
+}
+
+/// The bound of a thread's time outside the kernel, apart from `/proc`: one
+/// tick inside the kernel can be a tick's edge, and more of them bound the
+/// time outside.
+#[test]
+fn a_threads_time_outside_the_kernel_is_bounded_by_its_whole_ticks() {
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(outside_the_kernel_at_most(ms(36), (0, 0)), ms(36));
+    assert_eq!(outside_the_kernel_at_most(ms(36), (3, 0)), ms(36));
+    assert_eq!(
+        outside_the_kernel_at_most(ms(36), (3, 1)),
+        ms(36),
+        "three ticks counted outside can be near four, and one inside near none"
+    );
+    assert_eq!(outside_the_kernel_at_most(ms(30), (0, 3)), ms(10));
+    assert_eq!(outside_the_kernel_at_most(ms(40), (1, 3)), ms(20));
+    assert_eq!(
+        outside_the_kernel_at_most(ms(40), (u32::MAX, 1)),
+        ms(40),
+        "counts past the sum's width bound nothing"
+    );
+}
+
 /// A run its host put in another lawful world says so: the one line of a
 /// run that asserted that world's counts in place of the made one's, with
 /// what the case's witness read (under `--nocapture`), so a row of runs can
@@ -1154,11 +1213,28 @@ fn other_world(case: &str, what: &str) {
 /// kernel counts what a thread waits on a runqueue: a decision whose ticker
 /// waited half of what the destructor had says so and is made again,
 /// [`TRIES`] at most. A ticker its host parked, never woke or left asleep
-/// waited on none, and that run is red at once. The last try is red
-/// whatever its ticker waited: a ticker that shares its destructor's core
-/// waits there and ticks all the same.
+/// waited on none: by that witness the run is red at once. The last try is
+/// red whatever its ticker waited: a ticker that shares its destructor's
+/// core waits there and ticks all the same.
+///
+/// The clock the case reads runs over the whole decision, and the close's
+/// rebuild is in it: an `init`, bounded by the init frame on the wall
+/// clock. A rebuild the host says it ended at that frame's deadline had the
+/// frame, and its try is made again ([`the_close_rebuilt`]). A rebuild that
+/// succeeds leaves no word of the host, however slow it was on its core,
+/// and the thread's clock does not tell its time from the fill's. The case
+/// reads one thing more: the fill is the guest's own work, outside the
+/// kernel. A decision past the limit whose thread can have had less than
+/// the limit outside the kernel, by `/proc`'s whole ticks, had the rest
+/// elsewhere than in the fill: it says so and is made again as well. A
+/// rebuild slow outside the kernel reads as the fill, and that try is red.
+/// The last try is red whatever the kernel had.
 #[test]
 fn a_destructors_bound_is_its_own_not_the_decisions_frame() {
+    const CASE: &str = "a destructor's bound";
+    // What a decision may have on the clock the bound counts: a bound of a
+    // few milliseconds fits it, and the 100 ms frame does not.
+    const LIMIT: std::time::Duration = std::time::Duration::from_millis(30);
     tried(|made| {
         let (runtime, born) = runtime_and_the_threads_born_with_it();
         let mut filler = spec("fill-dtor", guest::record_guest(), mode::FILL_IN_DESTRUCTOR);
@@ -1173,6 +1249,7 @@ fn a_destructors_bound_is_its_own_not_the_decisions_frame() {
         // read with the tickers at rest.
         tickers_at_rest(&born);
         let waits = ticker_waits(&born);
+        let ticks = thread_ticks_outside_and_inside_the_kernel();
         let (wall, started) = (std::time::Instant::now(), bound_clock());
         let mut request_facts = facts(1);
         request_facts.budget_micros = 100_000;
@@ -1185,27 +1262,33 @@ fn a_destructors_bound_is_its_own_not_the_decisions_frame() {
         );
         let had = bound_clock().saturating_sub(started);
         let held = off_cpu_since(wall, started);
+        let outside = had_outside_the_kernel_at_most(ticks, had);
         assert!(matches!(decision, Decision::Pick(_)), "the decision stands");
-        // No tick comes while the runner keeps the ticker from the CPU, and
-        // the destructor runs on until one does. A ticker that waited on no
-        // runqueue for half of that was free to tick: the time is the
-        // host's. So is the time of the last try.
-        if had >= std::time::Duration::from_millis(30) {
-            let waited = least_ticker_wait_since(&waits, &born);
-            assert!(
-                waited.is_some_and(|waited| waited >= had / 2) && made < TRIES,
-                "the destructor's bound is its own, not the 100 ms frame: {had:?} on the clock it counts in try {made}, and its ticker waited {waited:?} on a runqueue"
-            );
-            made_again(
-                "a destructor's bound",
-                &format!(
-                    "its ticker waited {:?} on a runqueue of the {had:?} the destructor had",
-                    waited.unwrap_or_default()
-                ),
-            );
+        // The clock ran over the close's rebuild too. One the host ended at
+        // the init frame's deadline had that frame, on its core or off it:
+        // the host's word comes before the clock's.
+        if !the_close_rebuilt(CASE, &plugin, held, made) {
             return false;
         }
-        if !the_close_rebuilt("a destructor's bound", &plugin, held, made) {
+        // No tick comes while the runner keeps the ticker from the CPU, and
+        // the destructor runs on until one does. A ticker that waited on no
+        // runqueue for half of that was free to tick. The fill runs outside
+        // the kernel: a thread that can have had less than the limit there
+        // had the rest elsewhere than in the fill. Else the time is the
+        // host's, and so is the time of the last try.
+        if had >= LIMIT {
+            let waited = least_ticker_wait_since(&waits, &born);
+            let the_ticker_waited = waited.is_some_and(|waited| waited >= had / 2);
+            assert!(
+                (the_ticker_waited || outside < LIMIT) && made < TRIES,
+                "the destructor's bound is its own, not the 100 ms frame: {had:?} on the clock it counts in try {made}, {outside:?} of it at most outside the kernel, and its ticker waited {waited:?} on a runqueue"
+            );
+            made_again(
+                CASE,
+                &format!(
+                    "its ticker waited {waited:?} on a runqueue, and its thread had {outside:?} at most outside the kernel, of the {had:?} the decision had"
+                ),
+            );
             return false;
         }
         let s = plugin.stats();

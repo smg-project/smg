@@ -7,6 +7,7 @@ use smg_grand_central::engine::{Constraints, PoolFacts, Scratch};
 use crate::{
     facts, load, plugin_engine, pool, runtime,
     support::wasm_guest::{self as guest, mode},
+    thread_ticks_outside_and_inside_the_kernel,
 };
 
 /// Reads `VmRSS` of this process, in KiB.
@@ -23,16 +24,7 @@ fn rss_kib() -> u64 {
 
 /// This thread's user and system CPU time, in clock ticks.
 fn cpu_ticks() -> u64 {
-    std::fs::read_to_string("/proc/thread-self/stat")
-        .ok()
-        .and_then(|s| {
-            let after = s.rsplit(") ").next()?;
-            let fields: Vec<&str> = after.split_whitespace().collect();
-            let utime: u64 = fields.get(11)?.parse().ok()?;
-            let stime: u64 = fields.get(12)?.parse().ok()?;
-            Some(utime + stime)
-        })
-        .unwrap_or(0)
+    thread_ticks_outside_and_inside_the_kernel().map_or(0, |(outside, inside)| outside + inside)
 }
 
 /// A measurement for the Numbers table, not a check: run in release with

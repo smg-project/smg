@@ -21,12 +21,12 @@ use smg_grand_central::{
 };
 
 use crate::{
-    bound_clock, decide, facts, four, load, loaded, made_again, off_cpu_since, pair_decide,
-    pair_engine, pick_ids, plugin_engine, plugin_profile, pool, profile_that, runtime, said,
-    single_engine, spec,
+    a_slow_try_an_instance_short_is_made_again, bound_clock, decide, facts, four, load, loaded,
+    made_again, off_cpu_since, pair_decide, pair_engine, pick_ids, plugin_engine, plugin_profile,
+    pool, profile_that, runtime, said, single_engine, spec,
     support::wasm_guest::{self as guest, mode},
-    the_close_rebuilt, tried, warmed, warnings, Inside, HELD_NAME, INIT_FRAME, PANICS, TRIES,
-    TRY_BEGAN, WARMED_AGAIN,
+    the_close_rebuilt, the_frame_ended_the_init, tried, warmed, warnings, Inside, HELD_NAME,
+    INIT_FRAME, LOADS, PANICS, TRIES, TRY_BEGAN, WARMED_AGAIN,
 };
 
 #[test]
@@ -184,15 +184,20 @@ impl Longest {
     /// Runs `span` and keeps its time where it is the longest so far: at
     /// the span's end, and also where the span unwinds.
     fn clocked<T>(&self, span: impl FnOnce() -> T) -> T {
-        struct Kept<'a>(std::time::Instant, &'a AtomicU64);
+        struct Kept<'a>(std::time::Instant, &'a Longest);
         impl Drop for Kept<'_> {
             fn drop(&mut self) {
-                let micros = u64::try_from(self.0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                self.1.fetch_max(micros, Ordering::Relaxed);
+                self.1.keep(self.0.elapsed());
             }
         }
-        let _kept = Kept(std::time::Instant::now(), &self.0);
+        let _kept = Kept(std::time::Instant::now(), self);
         span()
+    }
+
+    /// Keeps `took` where it is the longest so far, in whole microseconds.
+    fn keep(&self, took: std::time::Duration) {
+        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.0.fetch_max(micros, Ordering::Relaxed);
     }
 
     /// The longest span so far, in whole microseconds.
@@ -203,27 +208,56 @@ impl Longest {
 
 /// The clock of a pair's decisions keeps the longest span, a span that
 /// unwinds among them: the witness of a slow turn reads it ([`LeftLent`]).
+/// Each claim is read on a clock that kept nothing before it, so a nap the
+/// runner stretched stands in for no other span.
 #[test]
 fn the_longest_span_is_kept_also_where_a_span_unwinds() {
-    let longest = Longest::default();
     let nap = std::time::Duration::from_millis(5);
-    longest.clocked(|| std::thread::sleep(nap));
-    longest.clocked(std::thread::yield_now);
-    let kept = longest.read();
+    // A span that ends is kept at its own time: its nap or more, and no
+    // more than the case's own clock read around it.
+    let ends = Longest::default();
+    let began = std::time::Instant::now();
+    ends.clocked(|| std::thread::sleep(nap));
+    let (kept, around) = (ends.read(), began.elapsed());
     assert!(
-        kept >= nap,
-        "the longer span stays behind a shorter: {kept:?}"
+        nap <= kept && kept <= around,
+        "a span that ends is kept at its time: {kept:?}, and {around:?} around it"
     );
-    let longer = nap * 4;
+    // A span that unwinds is kept as well.
+    let unwinds = Longest::default();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        longest.clocked(|| {
-            std::thread::sleep(longer);
+        unwinds.clocked(|| {
+            std::thread::sleep(nap);
             std::panic::resume_unwind(Box::new("a span that unwinds"));
         })
     }));
     assert!(unwound.is_err(), "the span unwound");
-    let kept = longest.read();
-    assert!(kept >= longer, "a span that unwinds is kept: {kept:?}");
+    let kept = unwinds.read();
+    assert!(kept >= nap, "a span that unwinds is kept: {kept:?}");
+    // The longest stays behind a shorter one, and gives way to a longer.
+    let longest = Longest::default();
+    let long = nap * 4;
+    longest.keep(long);
+    longest.keep(nap);
+    assert_eq!(
+        longest.read(),
+        long,
+        "the longer span stays behind a shorter"
+    );
+    longest.keep(long * 2);
+    assert_eq!(longest.read(), long * 2, "a longer span takes its place");
+    // And so behind a shorter span that is clocked. The case's own clock
+    // around the empty span says that it was the shorter; one a runner
+    // stretched past what was kept is clocked again, [`LOADS`] at most.
+    let clocked = Longest::default();
+    clocked.clocked(|| std::thread::sleep(nap));
+    let stayed = (0..LOADS).any(|_| {
+        let kept = clocked.read();
+        let began = std::time::Instant::now();
+        clocked.clocked(|| ());
+        began.elapsed() < kept && clocked.read() == kept
+    });
+    assert!(stayed, "a clocked span stays behind a shorter clocked one");
 }
 
 /// A plugin one of whose working places a thread left lent to decider 1 at
@@ -245,10 +279,11 @@ struct LeftLent {
     engine: Engine,
     candidates: Vec<Candidate>,
     place: thread_local::ThreadLocal<std::cell::Cell<bool>>,
-    /// The longest any decision of the pair took on the wall clock: the
-    /// first thread's, and decider 1's turns ([`Self::heard_as_decider_1`]).
-    /// An `init` the host ended at its frame's deadline took the frame on
-    /// that clock, and the decision that paid it took no less.
+    /// The longest of the decisions it clocked, on the wall clock: the first
+    /// thread's, and each turn of [`Self::heard_as_decider_1`]. A decision a
+    /// case makes on the plugin another way is not in it. An `init` the host
+    /// ended at its frame's deadline took the frame on that clock, and the
+    /// decision that paid it took no less.
     longest: Longest,
 }
 
@@ -328,6 +363,21 @@ impl LeftLent {
         self.engine.on_membership(&Membership::Added(WorkerId(103)));
         self.engine.on_membership(&Membership::Added(WorkerId(104)));
         [anew, listed]
+    }
+
+    /// What the witness of an `init` that made no instance reads of the
+    /// pair ([`a_slow_try_an_instance_short_is_made_again`]): the
+    /// instantiations begun past the load's with the instances they made,
+    /// and the longest of the clocked decisions.
+    fn begun_and_made(&self) -> ((u64, u64), std::time::Duration) {
+        let stats = self.plugin.stats();
+        (
+            (
+                stats.instantiations.saturating_sub(1),
+                stats.lazy_instantiations,
+            ),
+            self.longest.read(),
+        )
     }
 }
 
@@ -411,10 +461,11 @@ fn a_state_given_back_late_does_not_replace_the_one_at_rest() {
 /// host ended at its frame's deadline took the frame on that clock, and the
 /// turn with it; a later turn then makes an instance more. The thread's own
 /// clock can count that time the thread's ([`loaded`] says where), so the
-/// witness is read on the clock of the bound. A try whose pair counted more
-/// instantiations than its two, where one of its decisions took the init
-/// frame or more, says so and is made again ([`tried`]): each try searches
-/// anew. Every other read is asserted, and so is the last try's.
+/// witness is read on the clock of the bound. A try whose pair began an
+/// instantiation that made no instance, where one of its clocked decisions
+/// took the init frame or more, says so and is made again ([`tried`]): each
+/// try searches anew. Every other read is asserted, and so is the last
+/// try's.
 #[test]
 fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
     const CASE: &str = "a turn under the same name in a place left lent";
@@ -422,7 +473,7 @@ fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
         // One pair: whether the second thread stood in the first's place, the
         // `observe` calls of decider 1's decisions (two on this thread, the
         // second thread's, one more on this thread), the instantiations, and
-        // the longest any of its decisions took on the wall clock.
+        // what the witness of an `init` that made no instance reads.
         let pair = || {
             let left = LeftLent::by_a_thread_that_exited("same-name");
             let before = left.two_turns_then_two_members();
@@ -436,25 +487,20 @@ fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
                 turn,
                 left.heard_as_decider_1(),
                 left.plugin.stats().instantiations,
-                left.longest.read(),
+                left.begun_and_made(),
             )
         };
         let shared = (0..PLACES).map(|_| pair()).find(|(shared, ..)| *shared);
-        let longest = shared.map_or(std::time::Duration::ZERO, |(.., longest)| longest);
+        let (counts, longest) =
+            shared.map_or(((0, 0), std::time::Duration::ZERO), |(.., witness)| witness);
         let read = shared.map(|(shared, before, turn, after, instantiations, _)| {
             (shared, before, turn, after, instantiations)
         });
         let made_ones = Some((true, [0, 1], (2, false), 0, 2));
-        // The mark of an `init` the host ended: an instantiation more than
-        // the pair's two.
-        let more = read.is_some_and(|(.., instantiations)| instantiations > 2);
-        if more && longest >= INIT_FRAME && made < TRIES {
-            made_again(
-                CASE,
-                &format!(
-                    "its pair counted more instantiations than two, and one of its decisions took {longest:?} on the wall clock, the frame of an init or more"
-                ),
-            );
+        // What an `init` the host ended leaves: an instantiation begun past
+        // the load's that made no instance. The counts do not say that the
+        // host ended it: the wall clock beside them says how long one took.
+        if a_slow_try_an_instance_short_is_made_again(CASE, counts, longest, made >= TRIES) {
             return false;
         }
         assert_eq!(
@@ -478,9 +524,19 @@ fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
 /// behind the decision, so decider 1's next decision on the case's thread
 /// hears nothing. On the instance the first thread left, the close would
 /// come late, and that next decision would hear the list again.
+///
+/// Two instances of a pair are made by an `init` on the wall clock: decider
+/// 1's, by its first turn on the case's thread, and the warm-up's own. One
+/// the host ended at its frame's deadline shows in what the pair reads: the
+/// turn began an instantiation that made no instance and took the init
+/// frame or more on that clock, or the warm-up returns the end itself. Such
+/// a pair says so in one line and is made again, as a pair that shared no
+/// place is: [`PLACES`] pairs at most. The last of them is not made again:
+/// it goes on, and a warm-up the host ended fails it there.
 #[test]
 fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker() {
     use smg_grand_central::tracking::Membership;
+    const CASE: &str = "a hold checked by the open that reaches the bring";
     const START: u64 = 1_000_000;
     const COOL_DOWN: u64 = 1_000_000;
     // The host's clock is the case's own: the cool-down ends when the
@@ -489,7 +545,8 @@ fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker()
     // One pair: whether the second thread stood in the first's place, what
     // decider 1's first turn here heard, the warm-up's fault, what the pair
     // decision heard and bypassed, and what decider 1's next turn here heard.
-    let pair = || {
+    // A pair one of whose two `init`s the host ended is none, but the last.
+    let pair = |last: bool| {
         CLOCK.store(START, Ordering::Relaxed);
         let runtime = Arc::new(
             Runtime::with_clock(&OpenDecisions::new(), || CLOCK.load(Ordering::Relaxed))
@@ -502,10 +559,30 @@ fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker()
         row.breaker.window_micros = 60_000_000;
         row.breaker.cooldown_micros = COOL_DOWN;
         let left = LeftLent::of(&runtime, row);
+        // Decider 1's first turn here, by the case's own clock around it.
+        let before = left.plugin.stats();
+        let began = std::time::Instant::now();
         let anew = left.heard_as_decider_1();
+        let took = began.elapsed();
+        let turned = left.plugin.stats();
+        let counts = (
+            turned.instantiations - before.instantiations,
+            turned.lazy_instantiations - before.lazy_instantiations,
+        );
+        if a_slow_try_an_instance_short_is_made_again(CASE, counts, took, last) {
+            return None;
+        }
         let five: Vec<WorkerId> = (100..105).map(WorkerId).collect();
         left.engine.on_membership(&Membership::Snapshot(&five));
-        left.plugin.warm().expect("the warm-up's own work is done");
+        let warm_up = left.plugin.warm();
+        if !last && the_frame_ended_the_init(&warm_up) {
+            made_again(
+                CASE,
+                "the host ended the warm-up's init at the frame's deadline",
+            );
+            return None;
+        }
+        warm_up.expect("the warm-up's own work is done");
         let warmed = left.plugin.stats();
         for id in [104, 103, 102, 101] {
             left.engine
@@ -527,15 +604,17 @@ fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker()
             )
         });
         let next = left.heard_as_decider_1();
-        (
+        Some((
             shared,
             anew,
             (warmed.traps, warmed.breaker_opens),
             paired,
             next,
-        )
+        ))
     };
-    let shared = (0..PLACES).map(|_| pair()).find(|(shared, ..)| *shared);
+    let shared = (1..=PLACES)
+        .filter_map(|nth| pair(nth == PLACES))
+        .find(|(shared, ..)| *shared);
     assert_eq!(
         shared,
         Some((true, 0, (1, 1), (1, 1), 0)),
@@ -551,33 +630,53 @@ fn a_hold_is_checked_by_the_open_that_reaches_the_bring_behind_an_open_breaker()
 /// behind it, so decider 1's next decision hears nothing. On the instance
 /// the first thread left, the event would be heard behind one snapshot and
 /// stay in the place: the next decision would hear the two changes.
+///
+/// The pair's second instance is a lazy `init` of decider 1's first turn,
+/// as in the case of a turn above, and its witness is that case's: a try
+/// whose pair began an instantiation that made no instance, where one of
+/// its clocked decisions took the init frame or more on the wall clock,
+/// says so and is made again ([`tried`]). Every other read is asserted, and
+/// so is the last try's.
 #[test]
 fn an_event_told_under_the_same_name_in_a_place_left_lent_reaches_the_state_at_rest() {
-    // One pair, as above: the second thread's `observe` calls are its told
-    // event's.
-    let pair = || {
-        let left = LeftLent::by_a_thread_that_exited("same-name-told");
-        let before = left.two_turns_then_two_members();
-        let (shared, told) = left.taken(|left| {
-            let before = left.plugin.stats().observed;
-            let _turn = DecisionSlot::new(1).enter();
-            left.engine
-                .on_dispatched(&Lease::default(), &Target::default(), Side::Single, 3);
-            left.plugin.stats().observed - before
+    const CASE: &str = "an event told under the same name in a place left lent";
+    tried(|made| {
+        // One pair, as above: the second thread's `observe` calls are its
+        // told event's.
+        let pair = || {
+            let left = LeftLent::by_a_thread_that_exited("same-name-told");
+            let before = left.two_turns_then_two_members();
+            let (shared, told) = left.taken(|left| {
+                let before = left.plugin.stats().observed;
+                let _turn = DecisionSlot::new(1).enter();
+                left.engine
+                    .on_dispatched(&Lease::default(), &Target::default(), Side::Single, 3);
+                left.plugin.stats().observed - before
+            });
+            (
+                shared,
+                before,
+                [told, left.heard_as_decider_1()],
+                left.plugin.stats().instantiations,
+                left.begun_and_made(),
+            )
+        };
+        let shared = (0..PLACES).map(|_| pair()).find(|(shared, ..)| *shared);
+        let (counts, longest) =
+            shared.map_or(((0, 0), std::time::Duration::ZERO), |(.., witness)| witness);
+        let read = shared.map(|(shared, before, told, instantiations, _)| {
+            (shared, before, told, instantiations)
         });
-        (
-            shared,
-            before,
-            [told, left.heard_as_decider_1()],
-            left.plugin.stats().instantiations,
-        )
-    };
-    let shared = (0..PLACES).map(|_| pair()).find(|(shared, ..)| *shared);
-    assert_eq!(
-        shared,
-        Some((true, [0, 1], [3, 0], 2)),
-        "the second thread's event as decider 1 was heard behind the two changes on the state at rest, and that state rests behind it"
-    );
+        if a_slow_try_an_instance_short_is_made_again(CASE, counts, longest, made >= TRIES) {
+            return false;
+        }
+        assert_eq!(
+            read,
+            Some((true, [0, 1], [3, 0], 2)),
+            "the second thread's event as decider 1 was heard behind the two changes on the state at rest, and that state rests behind it (try {made}, the pair's longest decision {longest:?} on the wall clock)"
+        );
+        true
+    });
 }
 
 /// A warm-up under a name holds the decider's state for its own span: at
@@ -634,64 +733,95 @@ fn a_named_warm_up_leaves_the_state_at_its_deciders_rest() {
 /// names the row at the count the instance heard. A second name has an
 /// instance of its own, which heard nothing. The apply's own instance went
 /// to the first decider that needed one: the instances made are the deciders.
+///
+/// The second name's instance is a lazy `init`, on the wall clock: one the
+/// host ended at its frame's deadline is an instantiation begun and no
+/// instance made, in a decision that took the frame or more on that clock,
+/// and the fallback picks. A try that counts the one and clocks the other
+/// says so and is made again ([`tried`]): that each decision picked is
+/// asserted there too. Every other read is asserted in the try that stands,
+/// the last one too.
 #[test]
 fn a_named_deciders_instance_is_its_names_on_whichever_thread_acts_as_it() {
-    let runtime = runtime();
-    let plugin = load(
-        &runtime,
-        "named",
-        guest::record_guest(),
-        mode::COUNT_DISPATCHES,
-    );
-    let engine = plugin_engine(&plugin);
-    // One thread a call, acting as the decider of that number.
-    let acting = |number: u8, dispatch: bool| {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let _turn = DecisionSlot::new(number).enter();
-                    if dispatch {
-                        engine.on_dispatched(
-                            &Lease::default(),
-                            &Target::default(),
-                            Side::Single,
-                            3,
+    const CASE: &str = "a named decider's instance";
+    tried(|made| {
+        let runtime = runtime();
+        let plugin = load(
+            &runtime,
+            "named",
+            guest::record_guest(),
+            mode::COUNT_DISPATCHES,
+        );
+        let engine = plugin_engine(&plugin);
+        let candidates = pool(4);
+        // One thread a call, acting as the decider of that number: its pick,
+        // and how long its decision took on the wall clock.
+        let acting = |number: u8, dispatch: bool| {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _turn = DecisionSlot::new(number).enter();
+                        if dispatch {
+                            engine.on_dispatched(
+                                &Lease::default(),
+                                &Target::default(),
+                                Side::Single,
+                                3,
+                            );
+                        }
+                        let began = std::time::Instant::now();
+                        let decision = decide(&engine, &candidates, 1);
+                        let took = began.elapsed();
+                        assert!(
+                            matches!(decision, Decision::Pick(_)),
+                            "decider {number} picks, by the plugin or by its fallback"
                         );
-                    }
-                    pick_ids(&decide(&engine, &pool(4), 1)).first().copied()
-                })
-                .join()
-                .expect("the acting thread")
-        })
-    };
-    assert_eq!(acting(0, false), Some(100), "nothing told yet");
-    assert_eq!(
-        acting(0, true),
-        Some(101),
-        "told on a second thread, to the instance the first decided on"
-    );
-    assert_eq!(
-        acting(0, false),
-        Some(101),
-        "and a third thread decides on it"
-    );
-    assert_eq!(
-        acting(1, false),
-        Some(100),
-        "another name's instance heard nothing"
-    );
-    let stats = plugin.stats();
-    assert_eq!(
-        (
-            stats.instantiations,
-            stats.lazy_instantiations,
-            stats.observed,
-            stats.events_dropped
-        ),
-        (2, 1, 1, 0),
-        "two deciders, two instances, the apply's own among them: {stats:?}"
-    );
-    assert!(!plugin.is_warm(), "the loading thread kept none");
+                        (pick_ids(&decision).first().copied(), took)
+                    })
+                    .join()
+                    .expect("the acting thread")
+            })
+        };
+        let picked = |number: u8, dispatch: bool| acting(number, dispatch).0;
+        assert_eq!(picked(0, false), Some(100), "nothing told yet");
+        assert_eq!(
+            picked(0, true),
+            Some(101),
+            "told on a second thread, to the instance the first decided on"
+        );
+        assert_eq!(
+            picked(0, false),
+            Some(101),
+            "and a third thread decides on it"
+        );
+        let before = plugin.stats();
+        let (other, took) = acting(1, false);
+        let stats = plugin.stats();
+        let (begun, paid) = (
+            stats.instantiations - before.instantiations,
+            stats.lazy_instantiations - before.lazy_instantiations,
+        );
+        if a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES) {
+            return false;
+        }
+        assert_eq!(
+            other,
+            Some(100),
+            "another name's instance heard nothing (try {made}, its decision {took:?} on the wall clock)"
+        );
+        assert_eq!(
+            (
+                stats.instantiations,
+                stats.lazy_instantiations,
+                stats.observed,
+                stats.events_dropped
+            ),
+            (2, 1, 1, 0),
+            "two deciders, two instances, the apply's own among them: {stats:?}"
+        );
+        assert!(!plugin.is_warm(), "the loading thread kept none");
+        true
+    });
 }
 
 /// A thread that decides under no name and also acts as a named decider
@@ -873,40 +1003,70 @@ fn a_named_pair_decision_keeps_its_instance_to_the_plugins_last_close() {
 /// A warm-up whose telling faults the instance leaves no mark for a decision:
 /// the next decision on that thread makes an instance at its open and is the
 /// plugin's own, not the fallback's.
+///
+/// That instance is a lazy `init`, on the wall clock: one the host ended at
+/// its frame's deadline is an instantiation begun and no instance made, in
+/// a decision that took the frame or more on that clock, and the fallback
+/// picks. A try that counts the one and clocks the other says so and is
+/// made again ([`tried`]): that its decision picked is asserted there too.
+/// Every other read is asserted in the try that stands, the last one too.
 #[test]
 fn a_warm_up_whose_telling_faults_leaves_the_next_decision_the_plugins_own() {
     use smg_grand_central::tracking::Membership;
-    let runtime = runtime();
-    let plugin = load(
-        &runtime,
-        "cold-warm",
-        guest::record_guest(),
-        mode::TRAP_ON_FIVE_MEMBERS,
-    );
-    let engine = plugin_engine(&plugin);
-    let five: Vec<WorkerId> = (100..105).map(WorkerId).collect();
-    engine.on_membership(&Membership::Snapshot(&five));
-    // The warm-up tells the snapshot of five and this guest traps on it: the
-    // fault is the breaker's, and the slot is cold.
-    plugin.warm().expect("the warm-up's own work is done");
-    let warmed = plugin.stats();
-    assert_eq!((warmed.traps, warmed.observed), (1, 1), "{warmed:?}");
-    assert!(!plugin.is_warm(), "the faulted instance is gone");
-    // Two members go. The decision makes an instance at its open, which
-    // hears the three that stand, and its pick names the row at that count:
-    // not the row the fallback picks for this pool and seed.
-    for id in [104, 103] {
-        engine.on_membership(&Membership::Removed(WorkerId(id)));
-    }
-    let picked = pick_ids(&decide(&engine, &pool(4), 1)).first().copied();
-    let decided = plugin.stats();
-    assert_eq!(picked, Some(103), "the plugin's own pick: {decided:?}");
-    assert_eq!(
-        decided.observed - warmed.observed,
-        1,
-        "the instance made at the open hears one snapshot: {decided:?}"
-    );
-    assert!(decided.answered > warmed.answered, "{decided:?}");
+    const CASE: &str = "a warm-up whose telling faults";
+    tried(|made| {
+        let runtime = runtime();
+        let plugin = load(
+            &runtime,
+            "cold-warm",
+            guest::record_guest(),
+            mode::TRAP_ON_FIVE_MEMBERS,
+        );
+        let engine = plugin_engine(&plugin);
+        let five: Vec<WorkerId> = (100..105).map(WorkerId).collect();
+        engine.on_membership(&Membership::Snapshot(&five));
+        // The warm-up tells the snapshot of five and this guest traps on it:
+        // the fault is the breaker's, and the slot is cold.
+        plugin.warm().expect("the warm-up's own work is done");
+        let warmed = plugin.stats();
+        assert_eq!((warmed.traps, warmed.observed), (1, 1), "{warmed:?}");
+        assert!(!plugin.is_warm(), "the faulted instance is gone");
+        // Two members go. The decision makes an instance at its open, which
+        // hears the three that stand, and its pick names the row at that
+        // count: not the row the fallback picks for this pool and seed.
+        for id in [104, 103] {
+            engine.on_membership(&Membership::Removed(WorkerId(id)));
+        }
+        let candidates = pool(4);
+        let began = std::time::Instant::now();
+        let decision = decide(&engine, &candidates, 1);
+        let took = began.elapsed();
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "the decision picks, by the plugin or by its fallback"
+        );
+        let picked = pick_ids(&decision).first().copied();
+        let decided = plugin.stats();
+        let (begun, paid) = (
+            decided.instantiations - warmed.instantiations,
+            decided.lazy_instantiations - warmed.lazy_instantiations,
+        );
+        if a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES) {
+            return false;
+        }
+        assert_eq!(
+            picked,
+            Some(103),
+            "the plugin's own pick (try {made}, the decision {took:?} on the wall clock): {decided:?}"
+        );
+        assert_eq!(
+            decided.observed - warmed.observed,
+            1,
+            "the instance made at the open hears one snapshot: {decided:?}"
+        );
+        assert!(decided.answered > warmed.answered, "{decided:?}");
+        true
+    });
 }
 
 /// A thread under no name that came by its first instance at a close's
@@ -1222,7 +1382,9 @@ fn the_thread_that_loaded_hears_what_it_tells_after_it_forgot_its_instance() {
 
 /// Under a name the load's instance warms no decider by waiting: it is the
 /// first asker's. A warm-up that asks before it warms makes an instance for
-/// every decider, the first by taking the load's.
+/// every decider, the first by taking the load's. The case claims nothing
+/// of an `init`'s time: a warm-up the host ended at the frame's deadline is
+/// made again ([`warmed`]), an instantiation more each.
 #[test]
 fn a_warm_up_that_asks_first_warms_every_named_decider() {
     let runtime = runtime();
@@ -1233,16 +1395,19 @@ fn a_warm_up_that_asks_first_warms_every_named_decider() {
         mode::LEAST_IN_FLIGHT,
     );
     assert!(plugin.is_warm(), "the thread that loaded, by the load's");
+    // The warm-ups this thread made again before the case's own.
+    let before = WARMED_AGAIN.get();
     for name in 0..3 {
         let _turn = DecisionSlot::new(name).enter();
         assert!(!plugin.is_warm(), "decider {name} holds none yet");
-        plugin.warm().expect("it warms");
+        warmed(&plugin);
         assert!(plugin.is_warm(), "decider {name} holds its own");
     }
     let stats = plugin.stats();
     assert_eq!(
-        stats.instantiations, 3,
-        "one a decider, the load's among them: {stats:?}"
+        stats.instantiations,
+        3 + WARMED_AGAIN.get() - before,
+        "one a decider, the load's among them, and one more a warm-up made again: {stats:?}"
     );
     assert!(!plugin.is_warm(), "the load's instance went to a decider");
 }
