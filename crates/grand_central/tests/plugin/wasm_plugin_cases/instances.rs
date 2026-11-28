@@ -172,9 +172,59 @@ fn a_new_builds_first_decision_on_a_thread_is_not_the_old_builds_last() {
     });
 }
 
-/// How many pairs of threads a case of a taken place makes for one pair to
-/// share a place.
+/// How many pairs of threads one search of a taken place makes for one pair
+/// to share a place.
 const PLACES: u32 = 64;
+
+/// The longest of the spans it clocked, on the wall clock.
+#[derive(Default)]
+struct Longest(AtomicU64);
+
+impl Longest {
+    /// Runs `span` and keeps its time where it is the longest so far: at
+    /// the span's end, and also where the span unwinds.
+    fn clocked<T>(&self, span: impl FnOnce() -> T) -> T {
+        struct Kept<'a>(std::time::Instant, &'a AtomicU64);
+        impl Drop for Kept<'_> {
+            fn drop(&mut self) {
+                let micros = u64::try_from(self.0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.1.fetch_max(micros, Ordering::Relaxed);
+            }
+        }
+        let _kept = Kept(std::time::Instant::now(), &self.0);
+        span()
+    }
+
+    /// The longest span so far, in whole microseconds.
+    fn read(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.0.load(Ordering::Relaxed))
+    }
+}
+
+/// The clock of a pair's decisions keeps the longest span, a span that
+/// unwinds among them: the witness of a slow turn reads it ([`LeftLent`]).
+#[test]
+fn the_longest_span_is_kept_also_where_a_span_unwinds() {
+    let longest = Longest::default();
+    let nap = std::time::Duration::from_millis(5);
+    longest.clocked(|| std::thread::sleep(nap));
+    longest.clocked(std::thread::yield_now);
+    let kept = longest.read();
+    assert!(
+        kept >= nap,
+        "the longer span stays behind a shorter: {kept:?}"
+    );
+    let longer = nap * 4;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        longest.clocked(|| {
+            std::thread::sleep(longer);
+            std::panic::resume_unwind(Box::new("a span that unwinds"));
+        })
+    }));
+    assert!(unwound.is_err(), "the span unwound");
+    let kept = longest.read();
+    assert!(kept >= longer, "a span that unwinds is kept: {kept:?}");
+}
 
 /// A plugin one of whose working places a thread left lent to decider 1 at
 /// its exit, with the engine that decides on it. The thread made a decision
@@ -188,13 +238,18 @@ const PLACES: u32 = 64;
 /// free ids all the while, and that crate keys every map of its kind by the
 /// one id, so an entry of the case's own says whether a later thread stands
 /// in the first's place. A pair that shared none is made again, [`PLACES`]
-/// pairs at most, and a case asserts that one pair did. The calling thread
-/// takes its id ahead of the first thread: its place is its own.
+/// pairs at most a search, and a case asserts that one pair did. The calling
+/// thread takes its id ahead of the first thread: its place is its own.
 struct LeftLent {
     plugin: Arc<Plugin>,
     engine: Engine,
     candidates: Vec<Candidate>,
     place: thread_local::ThreadLocal<std::cell::Cell<bool>>,
+    /// The longest any decision of the pair took on the wall clock: the
+    /// first thread's, and decider 1's turns ([`Self::heard_as_decider_1`]).
+    /// An `init` the host ended at its frame's deadline took the frame on
+    /// that clock, and the decision that paid it took no less.
+    longest: Longest,
 }
 
 impl LeftLent {
@@ -221,6 +276,7 @@ impl LeftLent {
             engine,
             candidates: pool(3),
             place: thread_local::ThreadLocal::new(),
+            longest: Longest::default(),
         };
         left.place.get_or_default().set(false);
         panic_in_a_line_of(&name);
@@ -229,7 +285,8 @@ impl LeftLent {
                 .spawn(|| {
                     left.place.get_or_default().set(true);
                     let _turn = DecisionSlot::new(1).enter();
-                    decide(&left.engine, &left.candidates, 1)
+                    left.longest
+                        .clocked(|| decide(&left.engine, &left.candidates, 1))
                 })
                 .join()
         });
@@ -253,10 +310,10 @@ impl LeftLent {
     fn heard_as_decider_1(&self) -> u64 {
         let before = self.plugin.stats().observed;
         let _turn = DecisionSlot::new(1).enter();
-        assert!(
-            matches!(decide(&self.engine, &self.candidates, 1), Decision::Pick(_)),
-            "decider 1 decides"
-        );
+        let decision = self
+            .longest
+            .clocked(|| decide(&self.engine, &self.candidates, 1));
+        assert!(matches!(decision, Decision::Pick(_)), "decider 1 decides");
         self.plugin.stats().observed - before
     }
 
@@ -348,31 +405,64 @@ fn a_state_given_back_late_does_not_replace_the_one_at_rest() {
 /// thread hears nothing. On the instance the first thread left, the turn
 /// would hear the list as one snapshot and its close would come late: the
 /// next decision would hear the two changes again.
+///
+/// The second of the pair's two instances is made by decider 1's first turn
+/// on the case's thread: a lazy `init`, on the wall clock. An `init` the
+/// host ended at its frame's deadline took the frame on that clock, and the
+/// turn with it; a later turn then makes an instance more. The thread's own
+/// clock can count that time the thread's ([`loaded`] says where), so the
+/// witness is read on the clock of the bound. A try whose pair counted more
+/// instantiations than its two, where one of its decisions took the init
+/// frame or more, says so and is made again ([`tried`]): each try searches
+/// anew. Every other read is asserted, and so is the last try's.
 #[test]
 fn a_turn_under_the_same_name_in_a_place_left_lent_runs_on_the_state_at_rest() {
-    // One pair: whether the second thread stood in the first's place, the
-    // `observe` calls of decider 1's decisions (two on this thread, the
-    // second thread's, one more on this thread), and the instances made.
-    let pair = || {
-        let left = LeftLent::by_a_thread_that_exited("same-name");
-        let before = left.two_turns_then_two_members();
-        // Behind its turn the second thread reads, under no name, whether
-        // an instance is its own: the stale one is dropped, not set aside.
-        let (shared, turn) = left.taken(|left| (left.heard_as_decider_1(), left.plugin.is_warm()));
-        (
-            shared,
-            before,
-            turn,
-            left.heard_as_decider_1(),
-            left.plugin.stats().instantiations,
-        )
-    };
-    let shared = (0..PLACES).map(|_| pair()).find(|(shared, ..)| *shared);
-    assert_eq!(
-        shared,
-        Some((true, [0, 1], (2, false), 0, 2)),
-        "the second thread's turn as decider 1 heard the two changes on the state at rest, kept no instance of the stale hold, and left that state at rest"
-    );
+    const CASE: &str = "a turn under the same name in a place left lent";
+    tried(|made| {
+        // One pair: whether the second thread stood in the first's place, the
+        // `observe` calls of decider 1's decisions (two on this thread, the
+        // second thread's, one more on this thread), the instantiations, and
+        // the longest any of its decisions took on the wall clock.
+        let pair = || {
+            let left = LeftLent::by_a_thread_that_exited("same-name");
+            let before = left.two_turns_then_two_members();
+            // Behind its turn the second thread reads, under no name, whether
+            // an instance is its own: the stale one is dropped, not set aside.
+            let (shared, turn) =
+                left.taken(|left| (left.heard_as_decider_1(), left.plugin.is_warm()));
+            (
+                shared,
+                before,
+                turn,
+                left.heard_as_decider_1(),
+                left.plugin.stats().instantiations,
+                left.longest.read(),
+            )
+        };
+        let shared = (0..PLACES).map(|_| pair()).find(|(shared, ..)| *shared);
+        let longest = shared.map_or(std::time::Duration::ZERO, |(.., longest)| longest);
+        let read = shared.map(|(shared, before, turn, after, instantiations, _)| {
+            (shared, before, turn, after, instantiations)
+        });
+        let made_ones = Some((true, [0, 1], (2, false), 0, 2));
+        // The mark of an `init` the host ended: an instantiation more than
+        // the pair's two.
+        let more = read.is_some_and(|(.., instantiations)| instantiations > 2);
+        if more && longest >= INIT_FRAME && made < TRIES {
+            made_again(
+                CASE,
+                &format!(
+                    "its pair counted more instantiations than two, and one of its decisions took {longest:?} on the wall clock, the frame of an init or more"
+                ),
+            );
+            return false;
+        }
+        assert_eq!(
+            read, made_ones,
+            "the second thread's turn as decider 1 heard the two changes on the state at rest, kept no instance of the stale hold, and left that state at rest (try {made}, the pair's longest decision {longest:?} on the wall clock)"
+        );
+        true
+    });
 }
 
 /// A hold of the same decider is checked by the open that reaches the bring,
