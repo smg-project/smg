@@ -639,8 +639,8 @@ The entry and its refusal names stand in [`encode.rs`](../src/engine/framework/e
 
 ## Where the rest stands
 
-Updates and refusals stand on the guarantees page, and the presets in the reference:
+Updates and refusals stand on the guarantees page, and the presets on a page of their own:
 
 - [Updating a policy spec](guarantees.md#updating-a-spec)
 - [Decisions and refusals](guarantees.md#decisions-and-refusals)
-- [The presets](../REFERENCE.md#presets), each as a whole spec
+- [The presets](presets.md), each as a whole spec
