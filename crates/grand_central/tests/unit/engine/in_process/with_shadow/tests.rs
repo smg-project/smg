@@ -7,7 +7,8 @@
 //! decision takes its list's own turn, the one a pick alone takes.
 //!
 //! The classic router asks the one policy of a request's model
-//! (`placement.rs:502`) and runs no second one beside it. So a shadow's
+//! (`select_pass`, model_gateway/src/routers/common/placement.rs) and
+//! runs no second one beside it. So a shadow's
 //! count is the engine's own answer in every case here, and what the
 //! request is served is not changed by it.
 
@@ -1142,6 +1143,50 @@ fn a_shadow_held_to_another_test_is_skipped_inside_a_lent_placement_map() {
         let read = (counts.iter().sum::<u64>(), counts[3]);
         assert_eq!(read, (ran, 0), "{counts:?}");
     }
+}
+
+/// The skip asks whether a shadow is held as its live profile is of the
+/// binding the request is decided by, not of the document's first. The
+/// binding ahead is another model's, and its shadow holds the live
+/// profile's own filters: that one would run. The request's binding names
+/// a shadow of other filters. Behind a request that reaches a boundary of
+/// the lent map its shadow is counted as skipped, and the binding ahead
+/// counts nothing.
+#[test]
+fn a_shadows_skip_inside_a_lent_map_asks_the_requests_own_binding() {
+    let mut document = hashed_document(None);
+    let live = document.profiles.get_mut("cache_aware");
+    let live = live.expect("the preset's profile");
+    live.pick = "best".into();
+    let alike = live.clone();
+    let mut other = alike.clone();
+    other.filter.pop();
+    document.profiles.insert("alike".into(), alike);
+    document.profiles.insert("other".into(), other);
+    let mut ahead = document.bindings[0].clone();
+    ahead.matcher.model = "another-model".into();
+    ahead.shadow = Some(ShadowSpec::Profile("alike".into()));
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("other".into()));
+    document.bindings.insert(0, ahead);
+    let (engine, _) = lending_under(&document);
+    let word = |model| engine.spec().engine().shadow_for(model, Phase::Single);
+    assert_eq!(word("another-model"), Some((0, ShadowRows::Same)));
+    assert_eq!(word(MODEL), Some((1, ShadowRows::Same)));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..256).collect();
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let mut asked = request(7);
+    hashes.write_to(&mut asked.facts);
+    let asks = Asks {
+        key: Some(&tokens),
+        ..Asks::of(asked, Some(&members))
+    };
+    let answered = engine.decide_under(GatewayId::LOCAL, &asks, Instant::now());
+    let whole = answered.expect("an answer").whole();
+    assert!(whole.is_some(), "a whole decision");
+    assert_eq!(kinds_at(&engine, 1), [0, 0, 0, 1], "skipped by its own");
+    assert_eq!(kinds_at(&engine, 0), [0; 4], "the binding ahead: none");
 }
 
 /// A lent token tree's match came by no test of the live profile: the

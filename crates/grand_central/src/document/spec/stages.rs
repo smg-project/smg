@@ -99,7 +99,8 @@ pub enum AffinitySource {
     /// a request hashed by its text reads the prefixes sent to every
     /// worker, since cache events are token blocks, and a single request
     /// of token ids under a model whose index holds a block is read from
-    /// the index alone.
+    /// the index alone. A request whose host names its holders itself is
+    /// read by that naming alone, and by no map.
     #[default]
     Merged,
 }

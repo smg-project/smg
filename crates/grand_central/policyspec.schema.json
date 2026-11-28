@@ -750,7 +750,7 @@
           "const": "predictor"
         },
         {
-          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map is named by that map alone. Of the others,\na request hashed by its text reads the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block is read from\nthe index alone.",
+          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map is named by that map alone. Of the others,\na request hashed by its text reads the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block is read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.",
           "type": "string",
           "const": "merged"
         }

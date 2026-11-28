@@ -1617,6 +1617,38 @@ fn a_head_whose_holders_are_not_ready_is_passed_for_the_next() {
     }
 }
 
+/// The test a head's holders are asked is the one of the request's own
+/// binding ([`Engine::keeps_for`] by the request's model). The document
+/// binds the request's model by its name and no other, so no other name
+/// has a test. The worker that holds a conversation's deepest head is not
+/// ready: that head is passed, and the turn goes to the holder of its
+/// first head at every seed, though that worker has two requests in
+/// flight and the others none.
+///
+/// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+#[test]
+fn a_heads_holders_are_asked_the_test_of_the_requests_own_binding() {
+    let mut document = hashed_document(None);
+    document.bindings[0].matcher.model = MODEL.to_owned();
+    for seed in 0..16 {
+        let (engine, _) = lending_under(&document);
+        let list = pool(8);
+        let members = PublishedList::new(Arc::clone(&list));
+        // Every send is decided at one instant: a holder's lifetime is
+        // counted from it, whatever the pace of the test's run.
+        let now = Instant::now();
+        let said: Vec<u32> = (0..256).collect();
+        let deep = sent_by_map_at(&engine, &members, &said, 0, None, now);
+        list[deep as usize].set_status(WorkerStatus::NotReady);
+        let other = sharing_the_first_head();
+        let shallow = sent_by_map_at(&engine, &members, &other, 1, None, now);
+        assert_ne!(shallow, deep, "seed {seed}");
+        (0..2).for_each(|_| list[shallow as usize].increment_load());
+        let went = sent_by_map_at(&engine, &members, &said, seed, None, now);
+        assert_eq!(went, shallow, "seed {seed}: the holder of the first head");
+    }
+}
+
 /// A head whose holders a soft filter alone refuses is passed while
 /// another worker passes every filter, and stands where none does: the
 /// pass then lets the filter step aside ([`Engine::keeps_for`]). The
