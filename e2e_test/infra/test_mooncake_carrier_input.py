@@ -13,6 +13,19 @@ ROOT = Path(__file__).resolve().parents[2]
 STOCK_DIGEST = "749f6f3f944f12af49966ac523c1f8573e4b229594b541954bd5f879b4496b1f"
 
 
+def test_stock_digest_tracks_all_four_amd_stock_callers():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pr-test-rust.yml").read_text())
+    for job in (
+        "e2e-1gpu-chat-amd",
+        "e2e-1gpu-completions-vllm-amd",
+        "e2e-1gpu-embeddings-vllm-amd",
+        "e2e-1gpu-gateway-vllm-amd",
+    ):
+        image = workflow["jobs"][job]["with"]["container_image"]
+        _, separator, digest = image.rpartition("@sha256:")
+        assert separator and digest == STOCK_DIGEST, job
+
+
 def guard_code():
     workflow = yaml.safe_load((ROOT / ".github/workflows/e2e-gpu-job.yml").read_text())
     step = next(

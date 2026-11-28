@@ -142,8 +142,8 @@ Agents are welcome and useful. Three ground rules:
 
 ## Running CI on your own runners
 
-Every self-hosted `runs-on` label in `.github/workflows/` reads from a repository
-variable with the upstream label as its fallback, e.g.
+Self-hosted `runs-on` labels in `.github/workflows/` normally read from a repository
+variable with the upstream label as their fallback, e.g.
 
 ```yaml
 runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
@@ -161,6 +161,7 @@ edits, so upstream syncs stay conflict-free.
 | `SMG_RUNNER_GPU` | `k8s-runner-gpu` | GPU jobs with no fixed GPU count |
 | `SMG_RUNNER_GPU_1` | `1-gpu-h100` | 1-GPU e2e jobs |
 | `SMG_RUNNER_AMD_GPU_1` | `1-gpu-mi300x` | AMD 1-GPU chat and vLLM completions, embeddings, and gateway e2e jobs (off unless `SMG_RUN_AMD_LEGS` is `true`; API suites also require their opt-in switches) |
+| `SMG_RUNNER_AMD_GPU_2` | none (unset keeps the job off) | Explicit runner label for the opt-in AMD 2-GPU vLLM Mooncake PD2 router job |
 | `SMG_RUNNER_GPU_2` | `2-gpu-h100` | 2-GPU e2e jobs |
 | `SMG_RUNNER_GPU_4` | `4-gpu-h100` | 4-GPU e2e and benchmark jobs |
 | `SMG_RUNNER_AMD_GPU_4` | `4-gpu-mi300x` | AMD weekly and opt-in PR benchmarks (require `SMG_RUN_AMD_LEGS=true`) |
@@ -168,6 +169,8 @@ edits, so upstream syncs stay conflict-free.
 | `SMG_RUN_AMD_VLLM_COMPLETIONS` | `false` | AMD vLLM completions suite; also requires `SMG_RUN_AMD_LEGS=true` and, for PRs, `SMG_RUN_AMD_ON_PRS=true` |
 | `SMG_RUN_AMD_VLLM_EMBEDDINGS` | `false` | AMD vLLM embeddings suite; also requires `SMG_RUN_AMD_LEGS=true` and, for PRs, `SMG_RUN_AMD_ON_PRS=true` |
 | `SMG_RUN_AMD_VLLM_GATEWAY` | `false` | AMD vLLM gateway suite; also requires `SMG_RUN_AMD_LEGS=true` and, for PRs, `SMG_RUN_AMD_ON_PRS=true` |
+| `SMG_RUN_AMD_VLLM_PD2_MOONCAKE` | `false` | AMD vLLM Mooncake PD2 router suite; requires `SMG_RUN_AMD_LEGS=true`, a successful AMD gateway job (`SMG_RUN_AMD_VLLM_GATEWAY=true`), `SMG_RUNNER_AMD_GPU_2`, `SMG_AMD_MOONCAKE_IMAGE` and, for PRs, `SMG_RUN_AMD_ON_PRS=true` |
+| `SMG_AMD_MOONCAKE_IMAGE` | none | Qualified ROCm vLLM image pinned by `@sha256:` for Mooncake PD2; the regular AMD stock image is rejected. The digest/import checks do not establish provider, SO/ABI or HIP qualification |
 | `SMG_RUN_AMD_BFCL` | `false` | Required for every AMD BFCL selection, including explicit dispatch; keep off until shared-host admission and owned teardown are qualified |
 | `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD PR performance measurements; also requires `SMG_RUN_AMD_LEGS=true` and `SMG_RUN_AMD_ON_PRS=true`. Keep off until the native environment, performance budget and shared-host admission are qualified |
 
