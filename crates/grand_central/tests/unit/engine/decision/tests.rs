@@ -833,7 +833,7 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             ": the constant TURNS_ITS_SET spells \"round-robin\"",
         ),
         (
-            "src/engine/in_process/pair.rs:",
+            "src/engine/in_process/pair/mod.rs:",
             ": the constant HAS_CAPACITY spells \"has-capacity\"",
         ),
         (

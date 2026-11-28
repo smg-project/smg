@@ -1230,7 +1230,7 @@ pub struct Candidate {
 }
 ```
 
-The identity half is filled once for a list and cached (`PoolRecords`, `engine/records.rs`). The
+The identity half is filled once for a list and cached (`PoolRecords`, `engine/records/mod.rs`). The
 live half is read from the worker object once for each decision. A thread keeps the rows its
 decision of a single request wrote whole for a list. Where its next such decision would copy from
 the same rows, and reads the same session counts, it writes the live half over them and copies
