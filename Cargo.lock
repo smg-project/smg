@@ -5186,6 +5186,8 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
+ "flate2",
+ "futures-core",
  "indexmap 2.14.2",
  "rand 0.10.2",
  "schemars 1.2.2",

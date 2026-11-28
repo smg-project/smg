@@ -39,7 +39,9 @@ smg-grand-central = { version = "0.1.0", path = "crates/grand_central", default-
 # Shared dependencies
 anyhow = "1.0"
 async-trait = "0.1"
+flate2 = "1"
 futures = "0.3"
+futures-core = "0.3"
 prost = "0.14.4"
 prost-types = "0.14.4"
 tonic = { version = "0.14.6", features = ["gzip", "transport"] }

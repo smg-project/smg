@@ -19,7 +19,7 @@ use axum::{
 };
 use openai_protocol::{
     validated::{
-        content_encoding_message, undecodable_content_encoding, with_accept_encoding_identity,
+        broken_gzip_message, content_encoding_message, gunzipped, with_accept_encoding_identity,
     },
     worker::WorkerErrorResponse,
 };
@@ -36,9 +36,7 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(encoding) = undecodable_content_encoding(&req) {
-            return Err(unsupported_encoding(&encoding));
-        }
+        let req = gunzipped(req).map_err(|encoding| unsupported_encoding(&encoding))?;
         match <Json<T> as FromRequest<S>>::from_request(req, state).await {
             Ok(Json(body)) => Ok(Self(body)),
             Err(rejection) => Err(refuse(rejection)),
@@ -58,9 +56,7 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        if let Some(encoding) = undecodable_content_encoding(&req) {
-            return Err(unsupported_encoding(&encoding));
-        }
+        let req = gunzipped(req).map_err(|encoding| unsupported_encoding(&encoding))?;
         match <Json<T> as OptionalFromRequest<S>>::from_request(req, state).await {
             Ok(Some(Json(body))) => Ok(Some(Self(body))),
             Ok(None) => Ok(None),
@@ -70,7 +66,8 @@ where
 }
 
 /// The control plane's 415 for a body under a `Content-Encoding` the
-/// gateway does not decode, answered before the body is read, with
+/// gateway does not decode (any but `gzip` alone, which [`gunzipped`]
+/// decodes as the body is read), answered before the body is read, with
 /// `Accept-Encoding: identity`.
 fn unsupported_encoding(encoding: &str) -> Response {
     with_accept_encoding_identity(refusal(
@@ -84,6 +81,9 @@ fn unsupported_encoding(encoding: &str) -> Response {
 /// has on the data plane (413 past the payload limit, 400 for everything the
 /// client can fix) and the control plane's codes.
 fn refuse(rejection: JsonRejection) -> Response {
+    if let Some(message) = broken_gzip_message(&rejection) {
+        return refusal(StatusCode::BAD_REQUEST, "BAD_REQUEST", message);
+    }
     let (status, code, error) = match rejection {
         JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
             FailedToBufferBody::LengthLimitError(_),

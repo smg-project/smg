@@ -61,12 +61,13 @@ fn envelope(body: &str, text: &str) -> WorkerErrorResponse {
         .unwrap_or_else(|e| panic!("{body}: not the control plane's envelope ({e}): {text}"))
 }
 
-/// The status, the `Accept-Encoding` header and the body of an empty
-/// JSON object posted under the `Content-Encoding` fields `encodings`.
+/// The status, the `Accept-Encoding` header and the body of `body` posted
+/// under the `Content-Encoding` fields `encodings`.
 async fn send_encoded(
     path: &'static str,
     encodings: &[&'static str],
     content_type: Option<&'static str>,
+    body: &'static [u8],
 ) -> (StatusCode, Option<String>, String) {
     let mut request = Request::builder().method("POST").uri(path);
     for encoding in encodings {
@@ -76,7 +77,7 @@ async fn send_encoded(
         request = request.header(CONTENT_TYPE, content_type);
     }
     let response = app()
-        .oneshot(request.body(Body::from("{}")).expect("request"))
+        .oneshot(request.body(Body::from(body)).expect("request"))
         .await
         .expect("response");
     let status = response.status();
@@ -90,19 +91,21 @@ async fn send_encoded(
     (status, accept, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// A body under a `Content-Encoding` the gateway does not decode is a
-/// 415 in the control plane's envelope with `Accept-Encoding: identity`,
-/// on the plain and the optional form alike and in whichever field of a
-/// repeated header the encoding stands, before the body is read;
-/// `identity` is no encoding.
+/// A body under a `Content-Encoding` the gateway does not decode (any
+/// coding but `gzip`, or more than one) is a 415 in the control plane's
+/// envelope with `Accept-Encoding: identity`, on the plain and the optional
+/// form alike and in whichever field of a repeated header the encoding
+/// stands, before the body is read; `identity` is no encoding.
 #[tokio::test]
 async fn a_content_encoding_the_gateway_does_not_decode_is_a_415_on_both_forms() {
-    for (path, encodings) in [
-        ("/workers", &["gzip"][..]),
-        ("/optional", &["gzip"][..]),
-        ("/workers", &["identity", "gzip"][..]),
+    for (path, encodings, named) in [
+        ("/workers", &["br"][..], "br"),
+        ("/optional", &["br"][..], "br"),
+        ("/workers", &["identity", "br"][..], "br"),
+        ("/workers", &["gzip", "br"][..], "gzip"),
     ] {
-        let (status, accept, text) = send_encoded(path, encodings, Some("application/json")).await;
+        let (status, accept, text) =
+            send_encoded(path, encodings, Some("application/json"), b"{}").await;
         assert_eq!(
             status,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -111,13 +114,53 @@ async fn a_content_encoding_the_gateway_does_not_decode_is_a_415_on_both_forms()
         assert_eq!(accept.as_deref(), Some("identity"), "{path} {encodings:?}");
         let refusal = envelope(path, &text);
         assert_eq!(refusal.code, "UNSUPPORTED_MEDIA_TYPE", "{path}");
-        assert!(refusal.error.contains("gzip"), "{path}: {}", refusal.error);
+        assert!(refusal.error.contains(named), "{path}: {}", refusal.error);
     }
-    let (status, accept, text) = send_encoded("/optional", &["identity"], None).await;
+    let (status, accept, text) = send_encoded("/optional", &["identity"], None, b"{}").await;
     assert_eq!(
         (status, accept, text.as_str()),
         (StatusCode::OK, None, "none")
     );
+}
+
+/// `{"url":"grpc://w:1"}` as a gzip stream (`gzip -9n`).
+const WORKER_GZIP: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0x2a, 0x2d, 0xca, 0x51,
+    0xb2, 0x52, 0x4a, 0x2f, 0x2a, 0x48, 0xb6, 0xd2, 0xd7, 0x2f, 0xb7, 0x32, 0x54, 0xaa, 0x05, 0x00,
+    0x91, 0x36, 0x46, 0xe3, 0x14, 0x00, 0x00, 0x00,
+];
+
+/// A body under `gzip` alone is decoded and read on both forms as the
+/// plain body is (the optional form reads no body without a `Content-Type`,
+/// as it does for a plain one); a body that is not a gzip stream is a 400
+/// in the control plane's envelope that says so.
+#[tokio::test]
+async fn a_gzip_body_is_read_on_both_forms_and_a_broken_one_is_a_400_in_the_envelope() {
+    for (path, content_type, read) in [
+        ("/workers", Some("application/json"), "ok"),
+        ("/optional", Some("application/json"), "some"),
+        ("/optional", None, "none"),
+    ] {
+        let (status, accept, text) = send_encoded(path, &["gzip"], content_type, WORKER_GZIP).await;
+        assert_eq!(
+            (status, accept, text.as_str()),
+            (StatusCode::OK, None, read),
+            "{path} {content_type:?}"
+        );
+    }
+    for path in ["/workers", "/optional"] {
+        let (status, accept, text) =
+            send_encoded(path, &["gzip"], Some("application/json"), b"{}").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
+        assert_eq!(accept, None, "{path}");
+        let refusal = envelope(path, &text);
+        assert_eq!(refusal.code, "BAD_REQUEST", "{path}");
+        assert!(
+            refusal.error.contains("not a valid gzip stream"),
+            "{path}: {}",
+            refusal.error
+        );
+    }
 }
 
 /// The optional form: no `Content-Type` is no body and the handler runs
