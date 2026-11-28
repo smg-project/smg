@@ -3226,8 +3226,11 @@ impl HashDepth {
 /// the count the prompt's size gives. The list the engine's own call makes
 /// of a prompt's token ids is never longer than that count: one hash for
 /// each whole block, as deep as the document reads at most, one for a
-/// shorter prompt, none for an empty one. So the engine sizes such a
-/// request the same with its list and with none. Facts a host states
+/// shorter prompt, none for an empty one. The list it makes of a prompt's
+/// text is no longer either: one hash for each whole window of its bytes,
+/// and a window is a whole number of the bytes a token counts. So the
+/// engine sizes such a request the same with its list and with none. Facts
+/// a host states
 /// itself can hold more hashes than their size gives: those are sized by
 /// the list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

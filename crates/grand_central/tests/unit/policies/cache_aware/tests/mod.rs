@@ -122,7 +122,8 @@ fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
         let prompt: Vec<u32> = (0..tokens).collect();
         let listed =
             PromptHashes::under_document(&spec, Some(16), Some(&prompt), None, HashSeeds::PLAIN);
-        let unhashed = PromptHashes::unhashed(&spec, Some(16), &prompt, HashSeeds::PLAIN);
+        let unhashed =
+            PromptHashes::unhashed(&spec, Some(16), Some(&prompt), None, HashSeeds::PLAIN);
         let mut with_list = RequestFacts::default();
         listed.write_to(&mut with_list);
         let mut without = RequestFacts::default();
@@ -135,6 +136,72 @@ fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
         let (full, bare) = (gates.whole(&with_list), gates.whole(&without));
         assert_eq!((full.block, full.size), size, "{tokens}");
         assert_eq!((bare.block, bare.size), size, "{tokens}");
+    }
+}
+
+/// A request the engine makes of a prompt's text with no window hashed
+/// is sized as the one it makes with its list, and states the same
+/// lengths. The list the engine makes of a text is never longer than
+/// the count its bytes give: one hash for each whole window, as deep as
+/// the document reads at most, one for a shorter text, none for an
+/// empty one. A window is sixty-four bytes here, four a token. So an
+/// empty text, one under one window, one that ends on a window's edge,
+/// one that ends inside a window, one of two bytes a character and one
+/// longer than the document reads each state one size both ways. The
+/// whole list, hashed where a lookup reads it, is the one the making
+/// with its list holds.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_text_made_with_no_window_hashed_is_sized_as_the_one_hashed() {
+    use crate::{
+        document::spec::AppliedSpec,
+        engine::prompt_hashes::{HashSeeds, PromptHashes},
+    };
+    let document = PolicySpec::preset("cache_aware").expect("a preset");
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    let gates = Gates::of(None, None, Some(16));
+    // A text, the hashes of its list and its size in windows.
+    let texts = [
+        (String::new(), 0, 1),
+        ("a".repeat(7), 1, 1),
+        ("a".repeat(63), 1, 1),
+        ("a".repeat(64), 1, 1),
+        ("a".repeat(65), 1, 1),
+        ("a".repeat(216), 3, 3),
+        ("é".repeat(100), 3, 3),
+        ("a".repeat(6_400), 100, 100),
+        ("a".repeat(400_000), 256, 6_250),
+    ];
+    for (text, hashes, blocks) in texts {
+        let bytes = u32::try_from(text.len()).expect("a short text");
+        let chars = u32::try_from(text.chars().count()).expect("a short text");
+        let listed =
+            PromptHashes::under_document(&spec, Some(16), None, Some(&text), HashSeeds::PLAIN);
+        let unhashed = PromptHashes::unhashed(&spec, Some(16), None, Some(&text), HashSeeds::PLAIN);
+        let mut with_list = RequestFacts::default();
+        listed.write_to(&mut with_list);
+        let mut without = RequestFacts::default();
+        unhashed.write_to(&mut without);
+        assert_eq!(with_list.block_hashes.len(), hashes, "{bytes}");
+        assert!(without.block_hashes.is_empty(), "{bytes}");
+        for facts in [&with_list, &without] {
+            assert_eq!(facts.hash_kind, HashKind::Text, "{bytes}");
+            assert_eq!(facts.block_size, 64, "{bytes}");
+            assert_eq!((facts.prompt_bytes, facts.prompt_chars), (bytes, chars));
+        }
+        let counted = (with_list.blocks(16), without.blocks(16));
+        assert_eq!(counted, (blocks, blocks), "{bytes}");
+        let size = (64, (bytes / 4 * 4).max(64));
+        let (full, bare) = (gates.whole(&with_list), gates.whole(&without));
+        assert_eq!((full.block, full.size), size, "{bytes}");
+        assert_eq!((bare.block, bare.size), size, "{bytes}");
+        // The list a lookup asks for behind such a making is the same.
+        let whole = unhashed.whole(&spec, None, Some(&text), HashSeeds::PLAIN);
+        let whole = whole.expect("the preset reads a text's windows");
+        let asked = whole.over(&without);
+        assert_eq!(asked.block_hashes, with_list.block_hashes, "{bytes}");
+        assert_eq!((asked.prompt_bytes, asked.prompt_chars), (bytes, chars));
+        assert_eq!((asked.hash_kind, asked.block_size), (HashKind::Text, 64));
     }
 }
 

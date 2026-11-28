@@ -709,21 +709,27 @@ impl<'r, 'a> Made<'r, 'a> {
 
     /// Whether the request's making leaves the prompt's block hashes to the
     /// lookup that names the request's holders ([`Self::hashed_whole`]): a
-    /// call's request of token ids that names its entry in a token tree,
-    /// over one list, under a document none of whose stages reads the
-    /// hashes itself ([`AppliedSpec::hashes_named_alone`]). That lookup
-    /// reads the list by an index of cache events and by the record of sent
+    /// call's request that names its entry in a tree its host lends, by
+    /// its token ids in a token tree or by its text in a string tree, over
+    /// one list, under a document none of whose stages reads the hashes
+    /// itself ([`AppliedSpec::hashes_named_alone`]). That lookup reads the
+    /// list by an index of cache events and by the record of sent
     /// prefixes, and reads none of it for a request it decides inside a
     /// lent tree's match. Every other request is hashed at its making: a
     /// pair's sides read the list in their columns, and a prompt of more
-    /// token ids than a request's size counts is sized by its list. The
-    /// asks of a call answer alike: its decisions are one document's.
+    /// token ids, or of more bytes of text, than a request's size counts
+    /// is sized by its list. The asks of a call answer alike: its
+    /// decisions are one document's.
     fn leaves_hashes(&self, spec: &AppliedSpec) -> bool {
         let prompt = self.request.prompt;
+        // Token ids win, as they do where the prompt is hashed.
+        let counted = match (prompt.tokens, prompt.text) {
+            (Some(tokens), _) => u32::try_from(tokens.len()).is_ok(),
+            (None, Some(text)) => u32::try_from(text.len()).is_ok(),
+            (None, None) => false,
+        };
         self.of_call.is_some()
-            && prompt
-                .tokens
-                .is_some_and(|tokens| u32::try_from(tokens.len()).is_ok())
+            && counted
             && prompt.entry.is_some()
             && matches!(self.request.lists, WorkerLists::Single(_))
             && spec.hashes_named_alone()
@@ -737,9 +743,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// too under a document that reads no block: there is no list.
     pub(super) fn hashed_whole(&self, spec: &AppliedSpec) -> Option<&PromptHashes> {
         let call = self.of_call.filter(|_| self.leaves_hashes(spec))?;
-        let (tokens, made) = (self.request.prompt.tokens?, call.hashes.get()?);
-        let seeds = self.request.prompt.seeds;
-        let whole = call.whole.get_or_init(|| made.whole(spec, tokens, seeds));
+        let (prompt, made) = (self.request.prompt, call.hashes.get()?);
+        let whole = call
+            .whole
+            .get_or_init(|| made.whole(spec, prompt.tokens, prompt.text, prompt.seeds));
         whole.as_ref()
     }
 
@@ -1194,9 +1201,10 @@ impl RequestMaker for Made<'_, '_> {
                 let size = self.engine.affinity.block_size(model);
                 let seeds = request.prompt.seeds;
                 // A list the lookup alone reads is hashed where it is read.
-                match tokens.filter(|_| self.leaves_hashes(spec)) {
-                    Some(tokens) => PromptHashes::unhashed(spec, size, tokens, seeds),
-                    None => PromptHashes::under_document(spec, size, tokens, text, seeds),
+                if self.leaves_hashes(spec) {
+                    PromptHashes::unhashed(spec, size, tokens, text, seeds)
+                } else {
+                    PromptHashes::under_document(spec, size, tokens, text, seeds)
                 }
             });
             hashes.write_to(&mut facts);
