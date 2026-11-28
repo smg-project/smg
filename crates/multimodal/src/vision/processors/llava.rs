@@ -554,15 +554,11 @@ impl LlavaNextProcessor {
             Cow::Borrowed(image)
         };
 
-        // Center crop if configured (skip if image already fits)
+        // Center crop if configured: a side longer than the crop is cut and
+        // a side shorter than the crop is filled, as the reference does.
         if transforms.do_center_crop {
             if let Some((crop_h, crop_w)) = transforms.crop_size {
-                let (rw, rh) = resized.dimensions();
-                if crop_w >= rw && crop_h >= rh {
-                    resized
-                } else {
-                    Cow::Owned(center_crop(&resized, crop_w, crop_h))
-                }
+                crop_or_fill(resized, crop_w, crop_h)
             } else {
                 resized
             }
@@ -859,6 +855,40 @@ fn divide_to_samples(image: &DynamicImage, side: u32) -> Vec<DynamicImage> {
         }
     }
     samples
+}
+
+/// The reference's center crop of a sample to `crop_w` x `crop_h`: a side
+/// longer than the crop is cut around its middle, and a side shorter than
+/// the crop is filled with zero bytes, the lower half of the gap before the
+/// sample. The reference fills before it rescales and normalizes, so a
+/// filled pixel reads as a black one. A sample of the crop's size stays as
+/// it is.
+fn crop_or_fill(image: Cow<'_, DynamicImage>, crop_w: u32, crop_h: u32) -> Cow<'_, DynamicImage> {
+    let (width, height) = image.dimensions();
+    if (width, height) == (crop_w, crop_h) {
+        return image;
+    }
+    let cut = if width > crop_w || height > crop_h {
+        Cow::Owned(center_crop(&image, crop_w, crop_h))
+    } else {
+        image
+    };
+    let (width, height) = cut.dimensions();
+    if (width, height) == (crop_w, crop_h) {
+        return cut;
+    }
+    let rgb = match &*cut {
+        DynamicImage::ImageRgb8(rgb) => Cow::Borrowed(rgb),
+        other => Cow::Owned(other.to_rgb8()),
+    };
+    Cow::Owned(DynamicImage::ImageRgb8(paste_rgb(
+        &rgb,
+        crop_w,
+        crop_h,
+        (crop_w - width) / 2,
+        (crop_h - height) / 2,
+        [0, 0, 0],
+    )))
 }
 
 /// The batch tensor `[num_images, max_patches, 3, h, w]`, `max_patches` the
@@ -1477,6 +1507,67 @@ mod tests {
         assert_pinned(
             &result.encoder_input.write_as(EncoderDtype::Float32),
             &narrow,
+        );
+    }
+
+    /// A crop wider than a sample: the reference fills every sample to the
+    /// crop with zeros before it rescales and normalizes, the lower half of
+    /// an odd gap before the sample (56 columns before it, 57 behind). The
+    /// first two witnesses lie in the fill, the last two in the image of one
+    /// cut sample each; both columns of a witness hold the reference's
+    /// value.
+    #[test]
+    fn a_crop_wider_than_a_sample_is_filled_as_the_reference() {
+        let filled = Pinned {
+            width: 70,
+            height: 100,
+            seed: 31,
+            digest: "04aa1320be4f31082ac6692517ce19a9faf418d231c01049f810d8df87c7659a",
+            witnesses: &[
+                (0, -1.7922626, -1.7922626),
+                (648_804, -1.752097, -1.752097),
+                (703_895, 0.5891146, 0.5891146),
+                (1_357_469, 0.7096704, 0.7096704),
+            ],
+        };
+        let mut config = reference_config();
+        config.crop_size = Some(
+            [("height".to_string(), 336), ("width".to_string(), 449)]
+                .into_iter()
+                .collect(),
+        );
+        let processor = LlavaNextProcessor::new().with_preprocessor_config(&config);
+        let image = lcg_rgb_image(filled.width, filled.height, filled.seed);
+        let result = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[1, 3, 3, 336, 449]);
+        assert_pinned(
+            &result.encoder_input.write_as(EncoderDtype::Float32),
+            &filled,
+        );
+    }
+
+    /// The reference's center crop alone on a 3 x 2 image of the bytes 1 to
+    /// 18: one call cuts the longer side and fills the shorter one, and the
+    /// lower half of an odd gap lies before the image in the height as in
+    /// the width. Both results are the reference's bytes.
+    #[test]
+    fn a_sample_is_cut_on_one_side_and_filled_on_the_other_as_the_reference() {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_raw(3, 2, (1..=18).collect()).unwrap());
+
+        // 1 wide, 5 high: the middle column, one zero row before it and two behind.
+        let tall = crop_or_fill(Cow::Borrowed(&image), 1, 5);
+        assert_eq!(tall.dimensions(), (1, 5));
+        assert_eq!(
+            tall.to_rgb8().into_raw(),
+            [0, 0, 0, 4, 5, 6, 13, 14, 15, 0, 0, 0, 0, 0, 0]
+        );
+
+        // 6 wide, 1 high: the first row, one zero column before it and two behind.
+        let wide = crop_or_fill(Cow::Borrowed(&image), 6, 1);
+        assert_eq!(wide.dimensions(), (6, 1));
+        assert_eq!(
+            wide.to_rgb8().into_raw(),
+            [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0]
         );
     }
 }
