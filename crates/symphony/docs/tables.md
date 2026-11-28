@@ -1180,10 +1180,16 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   pipeline reads them; every thought of a turn is kept, in order.
 - **The stop closes the last call.** `<|call|>` and `<|return|>` are stop tokens the stop decoder
   hides; a `<|start|>` inside a call's body ends the call where it stands.
+- **The tags write what the gateway's Harmony pipeline holds a turn to** (`Format::with_layout`):
+  a forced call is the commentary message to the tool,
+  `<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>` and the arguments as one
+  JSON value, closed by the turn's stop; a thought before it closes with `<|end|>` and the next
+  message's `<|start|>assistant` follows. The thought is the model's to write: the tags do not
+  require it.
 
-What it leaves open: the registry does not list the table, since it has no layout yet and so
-writes no structural tag for a forced call or a JSON answer; the gateway's Harmony pipeline serves
-the family until both are there.
+What it leaves open: a JSON answer has no layout of its own; and the registry does not list the
+table yet, so no name and no model id selects it: the gateway's Harmony pipeline serves the family
+until it does.
 
 ## Kimi K2 (`kimi_k2`)
 
