@@ -1,6 +1,6 @@
-/// Every family this file describes is recorded in it: its name stands
-/// once in a description and once in a recorder. The gateway's metric
-/// catalogue holds the gateway's own families to the same promise.
+/// Every family `src/series.rs` describes is recorded in it: its name
+/// stands once in a description and once in a recorder. The gateway's
+/// metric catalogue holds the gateway's own families to the same promise.
 #[test]
 fn every_described_family_is_recorded() {
     let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/series.rs"));
