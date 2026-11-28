@@ -3,12 +3,12 @@
 //! entry.
 //!
 //! It is asked for a cell whose request is plain and carries no key, and
-//! for a cell that hands lists of its own, a pair's or an encode request's
-//! ([`asked_with_lists`]). For a plain cell the caller states the model,
-//! its list and a prompt of the size the plain request states, and says
-//! the dispatch and the end of the placement it is answered. It lends no
-//! load snapshot: the engine reads its own. The result line names the
-//! entry asked (`entry=`).
+//! for a cell that hands lists of its own ([`asked_with_lists`]): a
+//! pair's, or an encode request's whose request states no hard demand.
+//! For a plain cell the caller states the model, its list and a prompt of
+//! the size the plain request states, and says the dispatch and the end
+//! of the placement it is answered. It lends no load snapshot: the engine
+//! reads its own. The result line names the entry asked (`entry=`).
 //!
 //! Every request of a plain cell states its prompt's entry in a token tree
 //! ([`Prompt::entry`]), as a host that lends one states it for each
@@ -17,6 +17,7 @@
 //! conversations states each turn's own ([`turn`]).
 //!
 //! [`InProcess::place`]: smg_grand_central::engine::InProcess::place
+//! [`Prompt::entry`]: smg_grand_central::engine::Prompt::entry
 
 use std::{
     borrow::Cow,
@@ -24,7 +25,7 @@ use std::{
 };
 
 use smg_grand_central::{
-    engine::{Identity, PlaceRequest, Prompt, PromptEntry, TokenKey, WorkerLists},
+    engine::{Identity, PlaceRequest, PromptEntry, TokenKey, WorkerLists},
     policies::consistent_hashing::LentRing,
     tracking::{Outcome, Placement, Side, TransportClass},
 };
@@ -91,15 +92,17 @@ pub(super) fn lent(host: &Host) -> Option<&'static dyn LentRing> {
 /// the place this says is the first. With `rule` the request states a
 /// route's rule ([`ruled::admits`]), and it lends `ring` ([`lent`]).
 pub(super) fn one(host: &Host, rule: bool, ring: Option<&'static dyn LentRing>) -> Option<u32> {
-    let request = PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&PROMPT),
-            entry: Some(&Whole),
-            ..Prompt::NONE
-        },
-        admits: ruled::admits(rule),
-        ring,
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()))
+    // The route's rule is read before the request starts. The request then
+    // starts in a block of its own, with nothing between its start and its
+    // assignments, so that it can be written once.
+    let admits = ruled::admits(rule);
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        request.admits = admits;
+        request.ring = ring;
+        request
     };
     let mut answer = host.engine.place(&request);
     let placement = answer.as_mut().ok()?;
@@ -125,14 +128,13 @@ pub(super) fn asks() -> Option<bool> {
 /// the turn states a route's rule ([`ruled::admits`]), which a decision
 /// made inside the tree asks ahead of the tree's write.
 pub(super) fn turn(host: &Host, prompt: &conversations::Turn<'_>, rule: bool) -> Option<u32> {
-    let request = PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(prompt.tokens),
-            entry: Some(prompt),
-            ..Prompt::NONE
-        },
-        admits: ruled::admits(rule),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()))
+    let admits = ruled::admits(rule);
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(prompt.tokens);
+        request.prompt.entry = Some(prompt);
+        request.admits = admits;
+        request
     };
     let mut answer = host.engine.place(&request);
     let placement = answer.as_mut().ok()?;
@@ -168,11 +170,12 @@ pub(super) fn word() -> &'static str {
 }
 
 /// Whether `run` asks the one call of a cell that hands lists of its own,
-/// which its own file runs: a pair's, or an encode request's. Either takes
-/// a route's rule, which its file then states ([`ruled::stated`]). A pair's
-/// cell names a worker too (`names`): an encode request's names none, and
-/// the run stops on that entry. The result line's word says the entry
-/// asked.
+/// which its own file runs: a pair's, or an encode request's whose request
+/// states no hard demand (its file stops the run on one that states one).
+/// Either takes a route's rule, which its file then states
+/// ([`ruled::stated`]). A pair's cell names a worker too (`names`): an
+/// encode request's names none, and the run stops on that entry. The
+/// result line's word says the entry asked.
 pub(super) fn asked_with_lists(run: &Run, names: bool) -> bool {
     let named = run.entry == pair::NAMED;
     assert!(names || !named, "such a cell names no worker");

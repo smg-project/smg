@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -272,6 +272,77 @@ async fn a_waiter_is_woken_where_the_fences_window_ends_with_no_step() {
     );
 }
 
+/// One release of the lease while the writer of the phase holds its
+/// lock, under two readers started there: a sample and the teller's read.
+/// A reader that read its fence ahead of the release stops at its read of
+/// the phase until the lease is let go. Each reader's word must be one
+/// word of the fence: the lead with its window's end, or no lead and no
+/// turn. A lead with no turn is no word of the fence, and its reader has
+/// no instant to sleep to. Returns whether a reader's word names the
+/// lead: that reader read its fence ahead of the release.
+fn a_release_under_two_readers() -> bool {
+    /// How long the two readers are given to read their fence.
+    const HELD: Duration = Duration::from_millis(50);
+    let (mut elector, phase, _steps, readiness) = fenced();
+    phase.send_replace(Phase::Serving);
+    let taken = Instant::now();
+    assert_eq!(
+        elector.tick(taken).expect("the take"),
+        TickOutcome::Acquired { term: 1 }
+    );
+    let ends = elector.fence().turns_at(taken);
+    assert!(ends.is_some(), "an open fence names its window's end");
+    let (ran, runs) = mpsc::channel();
+    let mut readers = None;
+    // The writer of the phase holds its lock: a reader stops at its read
+    // of the phase, behind its read of the fence, until the lease is let
+    // go.
+    phase.send_modify(|_| {
+        let sample = thread::spawn({
+            let (ran, reader) = (ran.clone(), readiness.clone());
+            move || {
+                ran.send(()).expect("the case waits for the word");
+                reader.sample_at(taken)
+            }
+        });
+        let led = thread::spawn({
+            let reader = readiness.clone();
+            move || {
+                ran.send(()).expect("the case waits for the word");
+                reader.led()
+            }
+        });
+        for _ in 0..2 {
+            runs.recv().expect("a reader runs");
+        }
+        thread::sleep(HELD);
+        assert!(elector.release().expect("the release"));
+        readers = Some((sample, led));
+    });
+    let (sample, led) = readers.expect("two readers");
+    let sampled = sample.join().expect("the sample is read");
+    let led = led.join().expect("the lead is read");
+    let sampled = (sampled.0.state, sampled.1);
+    let whole = [(State::Leader, ends), (State::Follower, None)];
+    assert!(whole.contains(&sampled), "{sampled:?}");
+    assert!([(Some(1), ends), (None, None)].contains(&led), "{led:?}");
+    // A reader that names the lead read its fence ahead of the release.
+    sampled.0 == State::Leader || led.0.is_some()
+}
+
+/// A reader stopped inside its sample while the lease is released reads
+/// its fence once. A release that neither reader was ahead of stops no
+/// sample, so releases are run until a reader's word names the lead,
+/// twenty at the most. Code that reads the fence once fails the case only
+/// where twenty releases in a row find both readers late.
+#[test]
+fn a_reader_held_while_the_lease_is_released_reads_its_fence_once() {
+    /// How many releases are run for one that finds a reader.
+    const RUNS: usize = 20;
+    let found = (0..RUNS).any(|_| a_release_under_two_readers());
+    assert!(found, "no release of {RUNS} found a reader in its sample");
+}
+
 #[test]
 fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
     let (mut elector, phase, _steps, readiness) = fenced();
@@ -344,6 +415,52 @@ fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
     // Draining says so whatever the lag says.
     phase.send_replace(Phase::Draining);
     assert_eq!(readiness.state(), State::Draining);
+}
+
+#[test]
+fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wake_at() {
+    let mut elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
+        .expect("the default settings are in order");
+    // The bound of the longest interval a host states: no clock holds a
+    // frame's instant plus it.
+    let lag = Arc::new(Lag::new(Duration::from_secs(u64::MAX)));
+    lag.follow();
+    let (_standing, stepped) = watch::channel(ElectionObservation::default());
+    let (phase, readiness) = detached(elector.fence(), stepped, Arc::clone(&lag));
+    phase.send_replace(Phase::Serving);
+    // Before its first frame it is not ready: no lag, and not synced.
+    let start = Instant::now();
+    assert_eq!(readiness.sample_at(start).0, Sample::from(State::Syncing));
+
+    // A frame at the head: ready from it on.
+    lag.applied(start);
+    assert_eq!(readiness.sample_at(start).0.state, State::Follower);
+    // The lag holds the frame's instant at a whole microsecond.
+    let frame = start - lag.age(start).expect("a frame applied");
+    // A day on and sixty days on, with no further frame, it is ready
+    // still and says the frame's age. The sync does not lapse on this
+    // clock, and the fence of a replica that never led has no turn: the
+    // clock alone turns nothing.
+    let day = Duration::from_secs(86_400);
+    for behind in [day, 60 * day] {
+        let ready = Sample {
+            state: State::Follower,
+            lag: Some(behind),
+            synced: true,
+            restores: 0,
+        };
+        assert_eq!(readiness.sample_at(frame + behind), (ready, None));
+    }
+
+    // A leader follows nobody under such a bound either: it has no lag
+    // and is not synced, whatever frame its lag holds. A candidate alone
+    // over its lease leads from its take's own instant.
+    let taken = Instant::now();
+    assert_eq!(
+        elector.tick(taken).expect("the take"),
+        TickOutcome::Acquired { term: 1 }
+    );
+    assert_eq!(readiness.sample_at(taken).0, Sample::from(State::Leader));
 }
 
 #[tokio::test]

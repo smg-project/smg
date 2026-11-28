@@ -1025,8 +1025,9 @@ mod tests {
     /// The largest size beside that cadence asks for no pass, and writes
     /// none.
     #[test]
-    #[tracing_test::traced_test]
     fn a_size_no_pass_holds_is_said_when_its_trees_are_lent() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         const LINE: &str = "are held to no size";
         let lender = |max_size: u64| {
             let mut stated = document(128, 1);
@@ -1041,18 +1042,18 @@ mod tests {
         };
         lender(u64::MAX).token_tree(MODEL);
         assert!(
-            !logs_contain(LINE),
+            !logs.contain(LINE),
             "the largest size leaves nothing to say"
         );
 
         let trees = lender(4_096);
         trees.string_tree(MODEL);
-        assert!(!logs_contain(LINE), "a string tree takes no line");
+        assert!(!logs.contain(LINE), "a string tree takes no line");
         trees.token_tree(MODEL);
-        assert!(logs_contain(LINE), "the first token tree takes the line");
+        assert!(logs.contain(LINE), "the first token tree takes the line");
         trees.token_tree("another");
         trees.token_tree("roomy-a");
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let said: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
             let warns = |line: &&&str| {
                 line.contains("WARN")

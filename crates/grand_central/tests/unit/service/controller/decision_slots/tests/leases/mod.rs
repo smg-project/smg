@@ -253,7 +253,11 @@ async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
     // not this leader's to answer, and no lease.
     let mut bed = leading([]);
     bed.store.set_term(2);
-    assert_eq!(busy(&bed.ask(frame(4, 1)).await), Reason::NotLeader);
+    let answer = bed.ask(frame(4, 1)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    // The `Busy` carries term 1, the term of the last lease this replica
+    // held, and not the store's later term.
+    assert_eq!(answer.term, 1);
     assert_eq!(bed.counts.unleased.load(Ordering::Relaxed), 0);
     assert_eq!(bed.store.live(GATEWAY), 0);
 }
@@ -348,7 +352,7 @@ async fn a_pick_inside_its_workers_registration_window_books_its_count() {
         ..WorkerFacts::default()
     };
     let late = rewritten(&bed, facts);
-    let row = WorkersStore::get(&*bed.store, late).expect("the row");
+    let row = bed.store.get(late).expect("the row");
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);

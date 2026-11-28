@@ -683,9 +683,9 @@ impl Overlap {
     /// index where `indexed` and else from the predictor, with a margin's
     /// word. Whoever states blocks ends here: a prefix stage's own word
     /// ([`Scorer::said`](crate::engine::Scorer::said)) and the engine over
-    /// worker lists ([`Self::held`]), so the two name one source for one
-    /// count. The counts are halved where every statement ends
-    /// ([`Self::halved`]).
+    /// worker lists (`Self::held`, a method of the `in-process` feature),
+    /// so the two name one source for one count. The counts are halved
+    /// where every statement ends ([`Self::halved`]).
     pub(crate) fn of(blocks: u32, indexed: bool, request_blocks: u32, margin_held: bool) -> Self {
         let source = if blocks == 0 {
             OverlapSource::None
@@ -1131,6 +1131,19 @@ pub const TARGET_WORKER: &str = "target-worker";
 /// it.
 pub const BINDING: &str = "binding";
 
+/// Whether `name` is one of the engine's own refusal words: a name the
+/// engine sheds or declines under that no stock stage bears. The registry
+/// takes a host's stage of such a name, and no document can name that
+/// stage, so a host asks this of a name before it ships a stage. The
+/// public [`BINDING`] and [`TARGET_WORKER`] are among the words. A stock
+/// stage's name is none of them: the registry itself refuses a host's
+/// stage under one. The name is matched whole and by case. A later
+/// release may keep more names.
+#[must_use]
+pub fn refuses_under(name: &str) -> bool {
+    KEPT.contains(&name)
+}
+
 /// The stage a pool is shed under when none of its rows takes the pixels
 /// its request holds, an image or a video: the `epd` plan's vision rule
 /// sheds under it, and so does a request's vision demand
@@ -1156,6 +1169,26 @@ pub(crate) const CONTEXT_WINDOW: &str = "context-window";
 /// constraint as the request's was decided
 /// ([`UnmetDemand::Decoding`](crate::engine::demands::UnmetDemand::Decoding)).
 pub(crate) const DECODING: &str = "decoding";
+
+impl crate::engine::UnmetDemand {
+    /// The stage a pool this demand left nobody is shed under. A runtime is
+    /// the rest of a request's wire, and is shed as its gateway's wires
+    /// are. Vision is shed under the word of the `epd` plan's vision rule.
+    /// An encode request's encoders are shed under none of these: the
+    /// encode pass keeps their part of a demand in its one test of an
+    /// encoder, and names what they lack in its own order.
+    #[must_use]
+    pub const fn stage(self) -> &'static str {
+        match self {
+            Self::Runtime => WIRES,
+            Self::Vision => VISION,
+            Self::References => REFERENCES,
+            Self::Pipeline => PIPELINE,
+            Self::Window => CONTEXT_WINDOW,
+            Self::Decoding => DECODING,
+        }
+    }
+}
 
 /// The stage a decision names when it is refused for its affinity column:
 /// what a host counts its sheds under.
@@ -1248,13 +1281,16 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// stage of such a name, and the validator refuses a document that names
 /// it, and at the name it answers
 /// [`SpecError::BadStage`](crate::document::SpecError::BadStage): no
-/// document runs a stage registered under one. A stage can still bear
-/// such a name in ways the validator does not see. Three are known: a
-/// profile a host builds in code, a plain factory whose later build
-/// answers another name than it registered under, and a stage that
-/// answers one name where the registry or the validator asks it and
-/// another at a decision. Under [`CONTROLLER`] the client's door also
-/// reads a stage of the controller's own document.
+/// document runs a stage registered under one. The validator holds a
+/// stage to its registered name at every build, so no stage it takes
+/// answers such a name then. A stage can still bear one in ways the
+/// validator does not see. Two are known: a profile a host builds in
+/// code, and a stage that answers one name where the registry or the
+/// validator asks it and another behind that: where the engine is built,
+/// where a profile is kept, or at a decision. A host asks
+/// [`refuses_under`] of a name before it ships a stage. Under
+/// [`CONTROLLER`] the client's door also reads a stage of the
+/// controller's own document.
 pub(crate) const KEPT: [&str; 28] = [
     WIRES,
     SUBSET_HINT,

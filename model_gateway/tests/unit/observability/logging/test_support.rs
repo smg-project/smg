@@ -140,3 +140,97 @@ impl<S: tracing::Subscriber> Layer<S> for RefusalLineCounter {
         }
     }
 }
+
+/// The bytes a test's log layer wrote.
+#[derive(Clone, Default)]
+pub(crate) struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl Capture {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().clone()).expect("utf-8 lines")
+    }
+}
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Capture {
+        self.clone()
+    }
+}
+
+/// Every line this thread writes until the value drops, of every crate and
+/// at every level, in the plain line format with its fields: what a test
+/// reads to prove that a line, or a secret, is NOT written. The buffer of
+/// `traced_test` holds only the targets that begin with this crate's name,
+/// so an absence read there says nothing of what any other crate writes.
+#[must_use = "dropping the value uninstalls the subscriber"]
+pub(crate) struct EveryLine {
+    capture: Capture,
+    _subscriber: TestSubscriber,
+}
+
+/// This thread's lines from here on, of every crate and level.
+pub(crate) fn every_line() -> EveryLine {
+    let capture = Capture::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(capture.clone())
+        .with_ansi(false);
+    EveryLine {
+        capture,
+        _subscriber: test_subscriber(layer),
+    }
+}
+
+impl EveryLine {
+    /// Whether a line written so far holds `text`.
+    pub(crate) fn contain(&self, text: &str) -> bool {
+        self.capture.text().lines().any(|line| line.contains(text))
+    }
+
+    /// `judge` over the lines written so far; its error fails the test.
+    pub(crate) fn assert(&self, judge: impl Fn(&[&str]) -> Result<(), String>) {
+        let text = self.capture.text();
+        let lines: Vec<&str> = text.lines().collect();
+        if let Err(why) = judge(&lines) {
+            panic!("the judge of the lines: {why}");
+        }
+    }
+}
+
+impl Drop for EveryLine {
+    /// A test that panics prints the lines it read, as the writer of
+    /// `traced_test` prints each line it buffers; a passing test prints
+    /// nothing.
+    #[expect(
+        clippy::print_stdout,
+        reason = "the lines of a failed test are its output"
+    )]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            print!("{}", String::from_utf8_lossy(&self.capture.0.lock()));
+        }
+    }
+}
+
+/// A line of another crate's target, at TRACE, is among the lines.
+#[test]
+fn every_line_holds_a_trace_line_of_another_crates_target() {
+    let logs = every_line();
+    tracing::trace!(target: "another_crate::module", "a line of another crate");
+    logs.assert(|lines: &[&str]| match lines {
+        [line] if line.contains("TRACE another_crate::module: a line of another crate") => Ok(()),
+        _ => Err(format!("the lines read: {lines:?}")),
+    });
+}

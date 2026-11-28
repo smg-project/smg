@@ -3735,8 +3735,9 @@ async fn no_row_of_the_cache_trace_carries_a_registered_address_whole() {
 /// decision, the event-driven decision, the warm-up slice and diversion, and
 /// both hash decisions. Each names its worker masked.
 #[test]
-#[traced_test]
 fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // What tells each line among the test's lines.
     const LINES: [(&str, &[&str]); 8] = [
         (
@@ -3837,7 +3838,7 @@ fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
     let novel: Vec<u32> = (100..116).collect();
     route_tokens(&policy, &workers, &novel);
 
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let written = |told_by: &[&str]| -> Vec<&str> {
             lines
                 .iter()
@@ -5307,6 +5308,23 @@ fn accounting_books_the_dispatch_until_completion() {
 
     policy.on_request_complete("http://w1:8000");
     assert_eq!(accounting.pending_prefill_tokens("http://w1:8000"), 0);
+}
+
+/// The policy acts on a request's end only while it books dispatches. With
+/// no accounting, the default, its hook does nothing and it says so, which
+/// lets a registry report a request's end to no policy.
+#[test]
+fn the_policy_hears_a_request_end_only_while_it_books() {
+    assert_eq!(CacheAwareConfig::default().selection_accounting_ttl_ms, 0);
+    let quiet = CacheAwarePolicy::with_config(test_config());
+    assert!(quiet.accounting.is_none());
+    assert!(!quiet.hears_request_complete());
+
+    let booking = CacheAwarePolicy::with_config(CacheAwareConfig {
+        selection_accounting_ttl_ms: 60_000,
+        ..test_config()
+    });
+    assert!(booking.hears_request_complete());
 }
 
 #[test]

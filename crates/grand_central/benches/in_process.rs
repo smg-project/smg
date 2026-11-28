@@ -137,8 +137,8 @@ use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
-        Constraints, Decided, FixedFacts, Identity, InProcess, Phase, Plain, PromptEntry,
-        PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
+        Decided, FixedFacts, Identity, InProcess, Phase, Plain, PromptEntry, PublishedList,
+        Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -375,6 +375,15 @@ const CELLS: &[Cell] = &[
         name: "encode_signal_cost",
         document: signals::encode_document,
         request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    // An encode request with items that demands vision: its encoders alone
+    // are held to the demand, and neither side of its pair is.
+    Cell {
+        name: "encode_vision_round_robin",
+        document: || encode::of("round_robin"),
+        request: encode::seeing,
         words: encode::words,
         ..Cell::PLAIN
     },
@@ -628,11 +637,7 @@ fn plain(seed: u64) -> Request<'static> {
     facts.phase = Phase::Single;
     facts.prompt_tokens = 1_024;
     facts.seed = seed;
-    Request {
-        id: b"bench",
-        facts,
-        constraints: Constraints::default(),
-    }
+    Request::of(b"bench", facts)
 }
 
 /// A request held to a runtime, as a request pinned to a wire states it:

@@ -11,7 +11,6 @@ use smg_worker::{
     identity::basic::{Worker, WorkerType},
     test_support::{no_health_check, RefusedAddress},
 };
-use tracing_test::traced_test;
 
 use super::{
     super::*,
@@ -192,8 +191,9 @@ fn the_warn(lines: &[&str], needles: &[&str]) -> Result<(), String> {
 }
 
 #[test]
-#[traced_test]
 fn a_decode_side_the_engine_fails_is_an_engine_error_of_the_decode_worker() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let failure = runtime().block_on(stream_pd(
         vec![complete(0, "stop")],
         "0",
@@ -249,7 +249,7 @@ fn a_decode_side_the_engine_fails_is_an_engine_error_of_the_decode_worker() {
         .is_none(),
         "the prefill side, which completed, is not blamed:\n{rendered}"
     );
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         the_warn(
             lines,
             &[
@@ -272,8 +272,9 @@ fn a_decode_side_the_engine_fails_is_an_engine_error_of_the_decode_worker() {
 /// decode worker's engine error, and the rendezvous family counts it under
 /// the request phase on the prefill side.
 #[test]
-#[traced_test]
 fn a_decode_leg_failed_before_its_first_token_names_the_pairs_dead_bootstrap_port() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let refused = RefusedAddress::reserve();
     let port = refused.port();
     let source = pd_source_with(loopback_prefill(port));
@@ -321,7 +322,7 @@ fn a_decode_leg_failed_before_its_first_token_names_the_pairs_dead_bootstrap_por
         "the decode side carries the failure:\n{rendered}"
     );
     let port_field = format!("bootstrap_port={port}");
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         the_warn(
             lines,
             &[
@@ -365,8 +366,9 @@ fn a_decode_leg_failed_behind_a_live_bootstrap_port_keeps_the_engines_report() {
 }
 
 #[test]
-#[traced_test]
 fn a_prefill_side_lost_before_its_completion_is_a_backend_error_of_the_prefill_worker() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // The prefill side's RPC ends with UNAVAILABLE before its Complete.
     let failure = runtime().block_on(stream_pd(
         vec![],
@@ -416,7 +418,7 @@ fn a_prefill_side_lost_before_its_completion_is_a_backend_error_of_the_prefill_w
         .is_some_and(|line| line.ends_with(" 1")),
         "the request's outcome is one backend_error:\n{rendered}"
     );
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         the_warn(
             lines,
             &[

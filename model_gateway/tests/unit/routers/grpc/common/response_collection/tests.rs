@@ -11,7 +11,6 @@ use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, WorkerLoadGuard, WorkerType},
     test_support::RefusedAddress,
 };
-use tracing_test::traced_test;
 
 use super::*;
 use crate::routers::{
@@ -366,9 +365,10 @@ async fn a_decode_leg_the_engine_failed_without_a_reason_names_the_dead_rendezvo
 /// a log may carry: a side registered with userinfo and a query is
 /// written with the userinfo masked and the query cut, never as
 /// registered.
-#[traced_test]
 #[tokio::test]
 async fn the_dead_rendezvous_line_masks_the_prefill_sides_userinfo_and_query() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let refused = RefusedAddress::reserve();
     let prefill: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://engine:hunter2@127.0.0.1:30000?token=t0ken")
@@ -391,16 +391,16 @@ async fn the_dead_rendezvous_line_masks_the_prefill_sides_userinfo_and_query() {
     .err()
     .expect("the failure becomes the answer");
     assert!(
-        logs_contain("the sides could not rendezvous"),
+        logs.contain("the sides could not rendezvous"),
         "the dead-rendezvous line is the one written"
     );
     assert!(
-        !logs_contain("hunter2"),
+        !logs.contain("hunter2"),
         "the userinfo stays out of the log"
     );
-    assert!(!logs_contain("t0ken"), "the query stays out of the log");
+    assert!(!logs.contain("t0ken"), "the query stays out of the log");
     assert!(
-        logs_contain("127.0.0.1:30000"),
+        logs.contain("127.0.0.1:30000"),
         "the line still names the prefill side by host and port"
     );
 }
