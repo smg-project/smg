@@ -3198,8 +3198,12 @@ request ──> route (HTTP or gRPC, any family)
 
   For a side that is down or shed, the client reads classic's answer for the same fleet. A side
   that is vetoed whole and not shed is apart: over its overload thresholds with shedding off, or
-  under a liveness doubt. The engine's default crosses such a veto, as classic's does. Where a
-  stage still sheds the pair, such a side counts here as one with nobody open.
+  under a liveness doubt. The engine's default crosses such a veto, as classic's does, and a stage
+  can still shed the pair.
+
+  Such a side counts here as open while a pair stands over the vetoes alone. That is a prefill and
+  a partner of it the request may use, each ready, with its circuit not open and not shed. Both
+  sides then stand open, and the role is the side the engine's refusal names.
 
   A decision that the engine itself refused reads a 500 under the code
   `grand_central_decision_failed`: no retry hint, and no retry by the gateway. Single and pair
