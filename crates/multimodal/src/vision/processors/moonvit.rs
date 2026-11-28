@@ -73,8 +73,17 @@ impl MoonVitParams {
                 .get_extra::<usize>("patch_limit_on_one_side")
                 .unwrap_or(self.patch_limit_on_one_side)
                 .max(1),
-            mean: config.get_image_mean(),
-            std: config.get_image_std(),
+            // A config that names no mean or no std keeps the family's own.
+            mean: if config.image_mean.is_some() {
+                config.get_image_mean()
+            } else {
+                self.mean
+            },
+            std: if config.image_std.is_some() {
+                config.get_image_std()
+            } else {
+                self.std
+            },
         }
     }
 
