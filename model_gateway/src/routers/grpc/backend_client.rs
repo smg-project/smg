@@ -22,6 +22,7 @@ use std::{
 
 use async_trait::async_trait;
 use engine_zmq_adapter::admin::{flush_reply_wait, PROFILE_WAIT};
+use futures::future::try_join_all;
 use openai_protocol::{
     chat::ChatCompletionRequest,
     completion::CompletionRequest,
@@ -32,7 +33,7 @@ use openai_protocol::{
 use smg_grpc_client::{
     common_proto, connect_channel_with_timeout,
     engine_labels::{ModelInfo, ServerInfo},
-    sglang_proto,
+    sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
     tokenspeed_encoder::{tokenspeed_encoder_proto as tokenspeed_encoder, TokenSpeedEncoderClient},
     tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
@@ -983,7 +984,8 @@ pub(crate) fn connected_backend_client(worker: &dyn Worker) -> Option<Arc<Backen
 
 // The encode-worker wires of a rendezvous handoff (the EPD encode stage's
 // dispatch): the encoder RPC of a gRPC encode worker and the encode frame of
-// a TokenSpeed encode server on the direct ZMQ lane.
+// a TokenSpeed encode server on the direct ZMQ lane. Behind them, the encoder
+// RPCs of a prepared-input handoff.
 
 /// Hand an encode request to a TokenSpeed encode server over its worker's
 /// ZMQ connection. Nothing answers it: the server ships the embedding to the
@@ -1035,6 +1037,33 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
         ));
     }
     Ok(())
+}
+
+/// Hand the encode requests of one prepared request to an SGLang gRPC encode
+/// worker over its worker's own connection, all at once and each under
+/// `timeout`. A worker without a connection, or on another wire, fails the
+/// send before a request leaves; the first request the worker refuses fails
+/// it with the worker's own words.
+pub(crate) async fn send_sglang_encode_rpc(
+    worker: &dyn Worker,
+    requests: Vec<sglang_encoder::EncodeRequest>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let backend = get_backend_client(worker)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("encoder connection unavailable")?;
+    let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
+        return Err("encoder requires SGLang gRPC".into());
+    };
+    try_join_all(
+        requests
+            .into_iter()
+            .map(|request| client.encode_native(request, timeout)),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 /// Build a multimodal-carrying request (chat, messages) for a ZMQ backend: one

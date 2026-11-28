@@ -578,3 +578,41 @@ fn tokenspeed_generate_messages_expose_the_engine_weight_version() {
         "no other proto carries the field"
     );
 }
+
+/// Only a control item of the SGLang wire exports a prepared layout: an item
+/// of every other wire answers none, and so do an SGLang item that carries
+/// output beside its layout bytes and one that carries no layout bytes.
+#[test]
+fn only_an_sglang_control_item_exports_a_prepared_layout() {
+    for item in [
+        ProtoGenerateResponse::Vllm(Box::default()),
+        ProtoGenerateResponse::Trtllm(Box::default()),
+        ProtoGenerateResponse::Mlx(Box::default()),
+        ProtoGenerateResponse::TokenSpeed(Box::default()),
+    ] {
+        assert_eq!(item.into_prepared_layout(), None);
+    }
+
+    let control = sglang::GenerateResponse {
+        prepared_input: vec![7, 8, 9],
+        ..Default::default()
+    };
+    let with_output = sglang::GenerateResponse {
+        response: Some(sglang::generate_response::Response::Chunk(
+            sglang::GenerateStreamChunk::default(),
+        )),
+        ..control.clone()
+    };
+    assert_eq!(
+        ProtoGenerateResponse::Sglang(Box::new(control)).into_prepared_layout(),
+        Some(vec![7, 8, 9])
+    );
+    assert_eq!(
+        ProtoGenerateResponse::Sglang(Box::new(with_output)).into_prepared_layout(),
+        None
+    );
+    assert_eq!(
+        ProtoGenerateResponse::Sglang(Box::default()).into_prepared_layout(),
+        None
+    );
+}

@@ -5,11 +5,17 @@
 //! the four names the code takes from sibling modules come through the
 //! parent's imports.
 
+use std::time::Duration;
+
 use smg_grpc_client::{
-    mlx_proto as mlx, sglang_proto as sglang, tokenspeed_proto as tokenspeed,
-    trtllm_proto as trtllm, vllm_proto as vllm,
+    mlx_proto as mlx,
+    sglang_managed::{proto::PrefillStart, Limits},
+    sglang_proto as sglang, tokenspeed_proto as tokenspeed, trtllm_proto as trtllm,
+    vllm_proto as vllm,
 };
 use smg_worker::identity::basic::RuntimeType;
+use tokio::time::Instant;
+use tonic::Status;
 
 use super::{vllm_mm_hash_identity, vllm_mm_identity, EncodeItemBootstrapInfo, ProtoEmbedRequest};
 
@@ -907,6 +913,51 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// Split one frozen prepared control into the prefill and the decode
+    /// request before either RPC starts (SGLang only): each side takes its
+    /// request id from the binding, the prefill side is capped at one new
+    /// token with no minimum, and the decode side's prompt tokens and text
+    /// are cleared. Answers the time left the control names; `None`, with
+    /// nothing changed, where the prefill request carries no control or the
+    /// pair is of another wire. A control that does not parse, has no binding
+    /// or names no time left is refused before either request changes.
+    ///
+    /// Every parallel prefill and decode pair of every wire passes here: the
+    /// wire test is inlined at the call and a pair of another wire pays
+    /// nothing else.
+    #[inline]
+    pub(crate) fn split_prepared(
+        prefill: &mut Self,
+        decode: &mut Self,
+    ) -> Result<Option<Duration>, Status> {
+        let (Self::Sglang(p), Self::Sglang(d)) = (prefill, decode) else {
+            return Ok(None);
+        };
+        split_prepared_control(p, d)
+    }
+
+    /// Lay the layout the prefill side exported on the decode request of a
+    /// prepared attempt, with the time left before `deadline` restamped in
+    /// its control (SGLang only). A layout over the manifest bound, a
+    /// deadline that leaves no whole millisecond and a control that does not
+    /// parse are each refused before anything is written. A request of
+    /// another wire carries no prepared control: nothing is laid.
+    pub(crate) fn attach_prepared_layout(
+        &mut self,
+        layout: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<(), Status> {
+        let Self::Sglang(decode) = self else {
+            return Ok(());
+        };
+        if layout.len() > Limits::default().manifest_bytes {
+            return Err(Status::resource_exhausted("prepared input exceeds limit"));
+        }
+        refresh_prepared_timeout(decode, deadline)?;
+        decode.prepared_input = layout;
+        Ok(())
+    }
+
     /// Set the PD prefill->decode KV rendezvous params (TokenSpeed only).
     ///
     /// The gateway sends identical params to both the prefill and decode worker:
@@ -970,6 +1021,59 @@ impl ProtoGenerateRequest {
         );
         true
     }
+}
+
+/// Split the prepared control `p` carries into `p` and `d`, the prefill and
+/// the decode request of one SGLang pair: the body of
+/// [`ProtoGenerateRequest::split_prepared`] behind its wire test.
+fn split_prepared_control(
+    p: &mut sglang::GenerateRequest,
+    d: &mut sglang::GenerateRequest,
+) -> Result<Option<Duration>, Status> {
+    use prost::Message;
+    if p.prepared_control.is_empty() {
+        return Ok(None);
+    }
+    let control = PrefillStart::decode(p.prepared_control.as_slice())
+        .map_err(|_| Status::invalid_argument("invalid prepared control"))?;
+    let binding = control
+        .binding
+        .ok_or_else(|| Status::invalid_argument("missing prepared binding"))?;
+    if control.timeout_ms == 0 {
+        return Err(Status::deadline_exceeded("prepared request expired"));
+    }
+    p.request_id.clone_from(&binding.prefill_rid);
+    if let Some(params) = &mut p.sampling_params {
+        params.max_new_tokens = Some(1);
+        params.min_new_tokens = 0;
+    }
+    d.request_id.clone_from(&binding.decode_rid);
+    if let Some(tokens) = &mut d.tokenized {
+        tokens.input_ids.clear();
+        tokens.original_text.clear();
+    }
+    Ok(Some(Duration::from_millis(control.timeout_ms)))
+}
+
+/// Restamp the time left of the prepared control `decode` carries from
+/// `deadline`: the decode side's budget after the wait for the prefill side's
+/// layout. A deadline that leaves no whole millisecond is refused, then a
+/// control that does not parse.
+fn refresh_prepared_timeout(
+    decode: &mut sglang::GenerateRequest,
+    deadline: Instant,
+) -> Result<(), Status> {
+    use prost::Message;
+    let remaining_ms = deadline
+        .checked_duration_since(Instant::now())
+        .map(|d| d.as_millis() as u64)
+        .filter(|&ms| ms > 0)
+        .ok_or_else(|| Status::deadline_exceeded("prepared request expired"))?;
+    let mut control = PrefillStart::decode(decode.prepared_control.as_slice())
+        .map_err(|_| Status::invalid_argument("invalid prepared control"))?;
+    control.timeout_ms = remaining_ms;
+    decode.prepared_control = control.encode_to_vec();
+    Ok(())
 }
 
 #[cfg(test)]

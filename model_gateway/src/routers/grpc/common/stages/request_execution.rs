@@ -2107,21 +2107,15 @@ async fn execute_parallel_pd(
         clients.disaggregated_or_mismatch("execute_parallel_pd")?;
 
     let (mut prefill_request, mut decode_request) = parallel_pd_requests(proto_request, workers);
-    let prepared = if let (ProtoGenerateRequest::Sglang(p), ProtoGenerateRequest::Sglang(d)) =
-        (&mut prefill_request, &mut decode_request)
-    {
-        prepared_input::split_requests(p, d)
-            .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?
-            .map(|timeout| {
-                let relative_deadline = tokio::time::Instant::now() + timeout;
-                let deadline =
-                    prepared_deadline.map_or(relative_deadline, |abs| abs.min(relative_deadline));
-                let (tx, rx) = oneshot::channel();
-                ((deadline, tx), (deadline, rx))
-            })
-    } else {
-        None
-    };
+    let prepared = ProtoGenerateRequest::split_prepared(&mut prefill_request, &mut decode_request)
+        .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?
+        .map(|timeout| {
+            let relative_deadline = tokio::time::Instant::now() + timeout;
+            let deadline =
+                prepared_deadline.map_or(relative_deadline, |abs| abs.min(relative_deadline));
+            let (tx, rx) = oneshot::channel();
+            ((deadline, tx), (deadline, rx))
+        });
     let (prepared_prefill, prepared_decode) = match prepared {
         Some((p, d)) => (Some(p), Some(d)),
         None => (None, None),
@@ -2212,9 +2206,8 @@ async fn execute_parallel_pd(
     ));
     let decode_dispatch: SideDispatch = Box::pin(async move {
         if let Some((deadline, prepared_rx)) = prepared_decode {
-            if let ProtoGenerateRequest::Sglang(req) = &mut decode_request {
-                prepared_input::attach_decode_layout(deadline, prepared_rx, req).await?;
-            }
+            prepared_input::attach_decode_layout(deadline, prepared_rx, &mut decode_request)
+                .await?;
         }
         if let Some(key) = reuse_key {
             // Bound the optimization, not just inference. Stale capability
