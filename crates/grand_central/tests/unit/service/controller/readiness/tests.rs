@@ -10,7 +10,10 @@ use super::{channel, Phase, Readiness, Sample, State};
 use crate::{
     engine::view::WorkerId,
     service::{
-        controller::{election::ElectionObservation, standby::Lag},
+        controller::{
+            election::ElectionObservation,
+            standby::{Lag, LagWriter},
+        },
         elector::{ElectionSettings, Elector, Fence, MemoryLease, TickOutcome},
         replication::{Event, Log, LogPositionLost},
     },
@@ -36,10 +39,8 @@ pub(crate) fn fenced() -> (
     watch::Sender<ElectionObservation>,
     Readiness,
 ) {
-    over(
-        Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
-            .expect("the default settings are in order"),
-    )
+    let (elector, phase, steps, readiness, _) = fenced_written();
+    (elector, phase, steps, readiness)
 }
 
 /// The same over the candidate that is handed in.
@@ -52,8 +53,25 @@ fn over(
     Readiness,
 ) {
     let (steps, stepped) = watch::channel(ElectionObservation::default());
-    let (phase, readiness) = detached(elector.fence(), stepped, Arc::new(Lag::new(BOUND)));
+    let (phase, readiness) = detached(elector.fence(), stepped, Lag::new(BOUND).1);
     (elector, phase, steps, readiness)
+}
+
+/// [`fenced`]'s four, and the one writer of the lag its readiness reads:
+/// for a case that writes that lag as a standby does.
+fn fenced_written() -> (
+    Elector,
+    watch::Sender<Phase>,
+    watch::Sender<ElectionObservation>,
+    Readiness,
+    LagWriter,
+) {
+    let elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
+        .expect("the default settings are in order");
+    let (steps, stepped) = watch::channel(ElectionObservation::default());
+    let (writer, lag) = Lag::new(BOUND);
+    let (phase, readiness) = detached(elector.fence(), stepped, lag);
+    (elector, phase, steps, readiness, writer)
 }
 
 /// The bound the cases' standby reads synced under: no case waits it
@@ -253,9 +271,9 @@ async fn a_reader_sees_the_transitions_and_the_writer_leaving() {
 /// frame came and the run loop did not move.
 #[tokio::test]
 async fn a_waiter_is_woken_where_the_fences_window_ends_with_no_step() {
-    let (mut elector, phase, _steps, mut reader) = fenced();
+    let (mut elector, phase, _steps, mut reader, writer) = fenced_written();
     phase.send_replace(Phase::Serving);
-    reader.lag.follow();
+    writer.follow();
     // A take dated so that its window ends a tenth of a second from
     // now: a renewal that stalls from here closes the fence then.
     let now = Instant::now();
@@ -345,7 +363,7 @@ fn a_reader_held_while_the_lease_is_released_reads_its_fence_once() {
 
 #[test]
 fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
-    let (mut elector, phase, _steps, readiness) = fenced();
+    let (mut elector, phase, _steps, readiness, writer) = fenced_written();
     phase.send_replace(Phase::Serving);
     let lag = &readiness.lag;
     let read = |at| readiness.sample_at(at).0;
@@ -361,11 +379,11 @@ fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
     assert_eq!(read(start), sample(State::Follower, None, false));
 
     // The serve runs one: not ready before its first frame.
-    lag.follow();
+    writer.follow();
     assert_eq!(read(start), sample(State::Syncing, None, false));
 
     // A frame: ready while it is younger than the bound, not at it.
-    lag.applied(start);
+    writer.applied(start);
     // The lag holds the frame's instant at a whole microsecond.
     let frame = start - lag.age(start).expect("a frame applied");
     let under = BOUND - Duration::from_micros(1);
@@ -383,7 +401,7 @@ fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
     assert_eq!(readiness.sample_at(frame + BOUND).1, None);
 
     // The next frame ends the silence.
-    lag.applied(frame + BOUND);
+    writer.applied(frame + BOUND);
     assert_eq!(
         read(frame + BOUND),
         sample(State::Follower, Some(Duration::ZERO), true)
@@ -423,8 +441,8 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
         .expect("the default settings are in order");
     // The bound of the longest interval a host states: no clock holds a
     // frame's instant plus it.
-    let lag = Arc::new(Lag::new(Duration::from_secs(u64::MAX)));
-    lag.follow();
+    let (writer, lag) = Lag::new(Duration::from_secs(u64::MAX));
+    writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, readiness) = detached(elector.fence(), stepped, Arc::clone(&lag));
     phase.send_replace(Phase::Serving);
@@ -433,7 +451,7 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
     assert_eq!(readiness.sample_at(start).0, Sample::from(State::Syncing));
 
     // A frame at the head: ready from it on.
-    lag.applied(start);
+    writer.applied(start);
     assert_eq!(readiness.sample_at(start).0.state, State::Follower);
     // The lag holds the frame's instant at a whole microsecond.
     let frame = start - lag.age(start).expect("a frame applied");
@@ -467,10 +485,9 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
 async fn a_waiter_looks_again_when_a_frame_ends_a_silence_and_when_the_sync_lapses() {
     // A frame ends the silence: the lag tells the waiter, with no move
     // of the run loop and no step of the election.
-    let (elector, phase, _steps, mut reader) = fenced();
+    let (elector, phase, _steps, mut reader, writer) = fenced_written();
     phase.send_replace(Phase::Serving);
-    let lag = Arc::clone(&reader.lag);
-    lag.follow();
+    writer.follow();
     assert_eq!(
         within(&mut reader, State::Syncing).await,
         Some(State::Syncing)
@@ -478,18 +495,18 @@ async fn a_waiter_looks_again_when_a_frame_ends_a_silence_and_when_the_sync_laps
     let mut waiter = reader.clone();
     let (waited, ()) = tokio::join!(within(&mut waiter, State::Follower), async {
         tokio::task::yield_now().await;
-        lag.applied(Instant::now());
+        writer.applied(Instant::now());
     });
     assert_eq!(waited, Some(State::Follower));
 
     // The sync lapses by the clock alone, under a bound short enough
     // to wait out: the waiter is at the frame well inside it.
-    let short = Arc::new(Lag::new(Duration::from_millis(300)));
-    short.follow();
+    let (writer, short) = Lag::new(Duration::from_millis(300));
+    writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, mut reader) = detached(elector.fence(), stepped, Arc::clone(&short));
     phase.send_replace(Phase::Serving);
-    short.applied(Instant::now());
+    writer.applied(Instant::now());
     assert_eq!(
         within(&mut reader, State::Syncing).await,
         Some(State::Syncing)
@@ -526,14 +543,13 @@ async fn a_waiter_wakes_at_the_lapse_it_read_and_no_later() {
 
 #[test]
 fn a_sample_tells_the_restores_the_standby_asked_whatever_the_state() {
-    let (mut elector, phase, _steps, readiness) = fenced();
+    let (mut elector, phase, _steps, readiness, writer) = fenced_written();
     phase.send_replace(Phase::Serving);
-    let lag = &readiness.lag;
-    lag.follow();
+    writer.follow();
     let asked = |at| readiness.sample_at(at).0.restores;
     assert_eq!(asked(Instant::now()), 0);
-    lag.asked();
-    lag.asked();
+    writer.asked();
+    writer.asked();
     assert_eq!(asked(Instant::now()), 2);
     // The count is the replica's since its start: a take keeps it.
     assert_eq!(
