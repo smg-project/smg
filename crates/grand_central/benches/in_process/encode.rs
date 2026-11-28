@@ -36,6 +36,14 @@
 //! `encode_ring_own` no ring is lent, and the encode stage's own ring
 //! places each item.
 //!
+//! A cell named `encode_vision_...` states a hard demand for vision
+//! ([`seeing`]). With items that demand is the encoders' to meet, and no
+//! part of it is either side's of the pair: the cell counts an encode
+//! request's decision under a demand that judges neither side. It is
+//! asked through the engine's entry: the one call's request here states no
+//! demand, and a run of such a cell stops under `--entry place`,
+//! `place_ruled` and `place_held`.
+//!
 //! Every worker of the three lists has a load report, and a prefill states
 //! its rate as its measured input rate too, as in a pair's cell. Under a
 //! document that declares the bench's signal each decode's report states a
@@ -103,6 +111,14 @@ const TEXTS: usize = 1_024;
 pub(super) fn request(seed: u64) -> Request<'static> {
     let mut request = pair::request(seed);
     request.facts.media = images();
+    request
+}
+
+/// [`request`] that demands vision, as a host states it of a request whose
+/// media holds pixels. Every encoder of the run takes images.
+pub(super) fn seeing(seed: u64) -> Request<'static> {
+    let mut request = request(seed);
+    request.constraints.demands.vision = true;
     request
 }
 
@@ -208,16 +224,20 @@ impl Sides {
     /// The three lists as the host hands them for one request.
     fn lists<'a>(&'a self, host: &'a Host) -> EncodeLists<'a> {
         let places = |list: usize| Some(self.places.as_ref()?[list].as_slice());
-        let mut pair = PairLists::of(host.list.lent(), self.decodes.lent(), &self.classes, &Open);
-        pair.prefill_places = places(0);
-        pair.decode_places = places(1);
-        let mut encode_lists = EncodeLists::of(
-            pair,
-            self.encoders.lent(),
-            &self.facts,
-            &self.prefill_classes,
-        );
-        encode_lists.encoders_places = places(2);
+        let prefill = host.list.lent();
+        let decode = self.decodes.lent();
+        let prefill_places = places(0);
+        let decode_places = places(1);
+        let pair = {
+            let mut pair = PairLists::of(prefill, decode, &self.classes, &Open);
+            pair.prefill_places = prefill_places;
+            pair.decode_places = decode_places;
+            pair
+        };
+        let encoders = self.encoders.lent();
+        let encoders_places = places(2);
+        let mut encode_lists = EncodeLists::of(pair, encoders, &self.facts, &self.prefill_classes);
+        encode_lists.encoders_places = encoders_places;
         encode_lists
     }
 
@@ -327,12 +347,17 @@ impl Sides {
         ring: Option<&dyn LentRing>,
         rule: bool,
     ) -> Option<u32> {
-        let mut request = PlaceRequest::of(MODEL, WorkerLists::Encode(self.lists(host)));
-        request.prompt.tokens = Some(&place::PROMPT);
-        request.media = images();
-        request.encode = Some(items);
-        request.ring = ring;
-        request.admits = ruled::admits(rule);
+        let media = images();
+        let admits = ruled::admits(rule);
+        let request = {
+            let mut request = PlaceRequest::of(MODEL, WorkerLists::Encode(self.lists(host)));
+            request.prompt.tokens = Some(&place::PROMPT);
+            request.media = media;
+            request.encode = Some(items);
+            request.ring = ring;
+            request.admits = admits;
+            request
+        };
         let mut answer = host.engine.place(&request);
         let placement = answer.as_mut().ok()?;
         if placement.encoders.workers().len() != ITEMS {
@@ -385,6 +410,17 @@ pub(super) fn runs(run: &Run) -> bool {
     assert!(
         run.entry != ruled::ALONE,
         "a pair's cell alone takes place_alone"
+    );
+    // The one call's request states no hard demand here: a cell whose
+    // request demands one is asked through the engine's entry alone.
+    assert!(
+        !one_call || request(0).constraints.demands.is_none(),
+        "the place entries take an encode cell whose request states no demand"
+    );
+    // A cell named for a demand sends it: its first request is read here.
+    assert!(
+        !name.starts_with("encode_vision_") || request(0).constraints.demands.vision,
+        "a cell named `encode_vision_...` sends a request that demands vision"
     );
     // The run's rule of its route, where its entry states one.
     let rule = one_call && ruled::stated(run);

@@ -159,7 +159,7 @@ replaces the old one whole, under a number above the old one's.
 pub struct PolicySpec {
     pub api_version: String,                     // always "smg.policy/v1"
     pub generation: u64,                         // the document's number
-    // (one private field reads a `kind` line only to refuse it)
+    // (one private field reads a `kind` line only to refuse it; a `kind` with no value reads as left out)
     pub view: ViewSpec,                          // what a decision may read beyond the basic facts
     pub index: BTreeMap<String, IndexSpec>,      // settings of the record of sent prefixes, by model
     pub signals: BTreeMap<String, SignalSpec>,   // named values of a worker's report that stages read
@@ -197,7 +197,7 @@ pub struct Match {
     pub model: String,     // an exact id, `prefix*`, `*suffix` or `*`
     pub phase: Vec<Phase>, // single, prefill, decode, encode; empty covers every phase
     // tenant, priority, header, prompt_tokens and labels are in the schema; a document that
-    // writes one is refused as not in this build
+    // sets one is refused as not in this build (an empty `labels` list sets none)
 }
 ```
 
@@ -309,7 +309,8 @@ them:
   view carries no block for (its depth, or any cache boundary of the view, holds no whole block
   or more blocks than a request carries), and one that sets what the build does not run. The
   mode's own document is checked where it is applied, and its refusal still ends a start: sides
-  that state no policy run the main one.
+  that state no policy run the main one, except an encode side, which is placed by consistent
+  hashing.
 
 A request of the family left out is then refused: the token count in a gateway of one router,
 each single request in a gateway of many routers.
@@ -319,7 +320,7 @@ that the document replaces. The command line refuses such a flag where it was ty
 default value. The Python launcher cannot tell whether a flag was typed, and refuses one that is
 off its default. A configuration built by hand is compared instead. The document is accepted when
 the routing settings say the same document or say nothing. Otherwise the start is refused, and the
-error names the first difference. A gateway's start also refuses a supplied document whose
+error names the first difference. A start that turns on `grouped_dp_sticky` beside a supplied document is refused whatever the document says: the pin reads the gateway's own key, which the document's key sources need not be. A gateway's start also refuses a supplied document whose
 bindings differ in an overload word, and one whose overload block is on where the gateway states
 neither threshold (decision 10). A supplied document that binds no single request refuses each
 single request, in any gateway. For a prefill-decode mode of one router over HTTP that is the
@@ -451,7 +452,7 @@ What a policy remembers lives in several places, among them:
 generations. It can keep the last eight generations in a folder, one file each, and roll back to
 one of them.
 
-A gateway reads the supplied file by the crate's one read of a document (`Format::read`), the read an apply and a controller's file pass. A file named `.json` is read as JSON, any other name as YAML (`Format::of`). Either form is read into values first, and the document is built from those values by one typed read.
+A gateway reads the supplied file by the crate's one read of a document (`Format::read`), the read an apply and a controller's file pass. A file whose name has the extension `json`, in any letter case, is read as JSON, any other name as YAML (`Format::of`); a file named only `.json` has no extension and is read as YAML. Either form is read into values first, and the document is built from those values by one typed read.
 
 So a YAML document reads as JSON does. Text that looks like a number, a boolean or a null is written in quotes. A key with nothing under it is refused where a list or a map must stand. A list item with nothing in it is refused in a list of the spec's own.
 
@@ -508,7 +509,9 @@ The built-in stages:
 |---|---|
 | filter | `healthy`, `not-overloaded`, `has-capacity`, `has-room`, `not-tried` |
 | scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost` |
-| picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature` |
+| picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual` |
+
+The schema also holds the picker `best-with-temperature`. This build does not run it: a profile that picks by it is refused as not in this build.
 
 A program that embeds the crate can add stages of its own under new names
 (`StageRegistry::filter`, `scorer`, `picker`) and validate documents against that table.
@@ -1141,7 +1144,7 @@ pub struct Candidate {
     pub dp_size: u16,        // how many ranks its engine has
     pub wire_modes: WireModes, // protocols it serves
     pub engine_kind: u16,    // engine family, as a position in the document's list
-    pub connector: u16,      // prefill-decode connector, as a position in the document's list
+    pub connector: u16,      // prefill-decode connector, as a number a host assigns; the document declares no list of them, and the crate's rows read 0
     pub pair_class: u32,     // which decodes a prefill can pair with
     pub zone: u16,           // zone, as a position in the document's list
     pub labels: u64,         // one bit for each label the document declares (at most 64)
@@ -2721,10 +2724,71 @@ no places of its decode side is declined under `target-worker`, and so is an enc
 that states one. A controller's served decision is lent the same decodes and stated the number
 its pair's frame carries (section 10.1).
 
-One thing differs from classic there, by rule. **[planned]** The engine reads no encode
-request's header for a target yet. One limit is a supplied policy spec's own: a pair's target
-source holds a side only where that side's profile is the plain hash ring, because the spec has
-no word for a side.
+**[built]** An encode request can name its worker too: the number names its pair's workers, on
+each side that reads it, and no encoder. Classic takes such a request's pair by its pair
+selection, and picks an item's encoder under headers that hold the item's content hash alone
+(`assign_encode_workers` in `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
+A request that names no worker is placed as under any other document. A target source its
+binding names costs it one lookup of that source's header.
+
+A request the encode pass is not laid for is its pair's alone: it states no item and holds its
+decode to no images. Where it names a worker, it is answered as a pair that names that worker
+is, by the pair's own rule. The pair's entry answers it: that entry's refusals apply, and it is
+observed as a pair's request is.
+
+For any other request, where its prefill's side reads the number, the call counts the pair as
+it counts a pair's own, by the same lines. Those are the one read of the header for its number,
+the sides that read it, the demands, the masks and the count. A side is counted among the
+workers that meet its part of the hard demands. The media's part is the encoders' where the
+request carries an item. The call then asks as an encode request's call does, lent the three
+lists with the pair held to the places the number reached.
+
+The count asks no encoder. Classic's encode stage states which workers an encoder serves as the
+request's filter, and its pair selection counts the workers that filter takes (`eligible` in
+`worker_selection.rs`; `pair_pass`). That filter also keeps the decodes that take images, for a
+request that holds its decode to them. The engine's count asks the route's rule of each worker
+it counts, so a host states that rule for a request that names a worker. The cases state it as
+the stage does, and name its lines (`place/tests/encode/named.rs`).
+
+Under no rule the number counts as a pair's does. It can reach a prefill no encoder serves
+beside one that an encoder does. It can reach a decode that takes no images beside one that
+does, for a request that holds its decode to them. The decision held to that place names no
+worker, and the request is shed under `target-worker`: it takes the worker it names or none.
+Such a shed names no side where the encode pass made it.
+
+The number names no encoder, so what the call answers for its encoders stands as it is. A shed
+made for the encoders keeps its own name, and so does one by the places a host states for them.
+So does a gap the encode pass says over the lists whole: no pair that an encoder serves, or none
+whose decode takes images the request needs. Where the call has no worker for its asks and its
+last ask was given up for an encoder alone, that answer stands.
+
+A request can be shed under `target-worker` because its call's last ask could send to no pair.
+For a request the encode pass is laid for, that shed names no side. The walk of its targets
+writes none, where a pair's own names the side it could not send to.
+
+The count runs ahead of the call's decision, as a pair's does. So where a prefill is counted, a
+number that reaches no worker is said first, under `target-worker`. Classic's stage answers first
+where the request carries an item and no available encoder takes it.
+
+Where an encoder alone cannot be sent to, the call asks again, held as it was: three
+decisions at most. A pair held on both sides books its decode with its prefill, as a pair's own
+does. It is asked again behind an ask given up for an encoder alone, and the route's rule is
+asked of no list there.
+
+A pair held on its prefill alone asks again as any pair's does. Behind its first ask given up,
+a rule the request states is asked of the place the prefill is held to. A rule that refuses
+the prefill there sheds the request under `target-worker`, whatever that ask was given up for.
+
+Two parts of it are **[planned]**:
+
+- Where the decode's side alone is the plain hash ring, an encode request the pass is laid for
+  that names a worker is shed under `target-worker`, for the decode's side. An encode request's
+  decision counts no number.
+- A controller's served decision reads no number for an encode request's frame. The two doors
+  differ for such a request (section 10.1).
+
+One limit is a supplied policy spec's own. A pair's target source holds a side only where that
+side's profile is the plain hash ring: the spec has no word for a side.
 
 An encode request is placed over its three lists as a pair is over its two, each decision given the
 whole budget. Where it carries items its call makes three decisions at most. The later ones are
@@ -3008,9 +3072,16 @@ request ──> route (HTTP or gRPC, any family)
   the series can count such a request in a neighbouring bucket, above or below, where the match's
   share lies that close to a bucket's edge.
 
-  Where the engine places no worker for a single request, the gateway names the client's answer
-  itself, by classic's own judgement of the pool. The engine's word for the refusal goes to a log
-  line and no further: at `debug`, or at `warn` where the engine refused the decision itself.
+  A single request's route answers by the engine's word. A pool nobody is in keeps its answer. A
+  request the policy spec in force binds no single-request plan for is refused with a 501 under
+  the code `no_policy_plan_for_model`, with no retry hint. A decision the engine itself refused
+  reads the 500 below, judged from no pool.
+
+  Every other refusal is judged from the pool, as classic judges its own. Where that pool reads
+  unavailable, the refusal's line names what the engine shed the request under. The pair router's
+  token count is apart: it keeps its own 503 there, and writes no refusal line. The engine's own
+  line keeps its whole answer: at `debug`, or at `warn` where the engine refused the decision
+  itself.
 
   A pair's route answers by the engine's word. It is told to wait for a slot where the prefill
   side's filters leave its run nobody and a prefill with an open partner stands but for its
@@ -3020,17 +3091,33 @@ request ──> route (HTTP or gRPC, any family)
 
   A pair the policy spec in force binds no pair plan for is refused with a 501 under the code
   `no_policy_plan_for_model`, with no retry hint.
-  A model with no worker on a side, or with no pair that shares a transfer protocol, is answered
-  for that ahead of the engine, as under classic.
-  A pair the engine declined under any other name is answered as classic answers a policy that
-  picked nobody, under the engine's name, for the side the engine's refusal names.
 
-  Every other refusal is judged from the pools, as classic judges its own. A side with nobody open
-  is the fleet's own state, and it is the role, the prefills first: the answer is classic's for
-  the same fleet, whatever side the engine's refusal names. Where both sides stand open, the role
-  is the side the engine's refusal names, and the decode's where it names none. Two limits stand:
-  a side that a stage other than health or overload emptied reads as unavailable, and so does a
-  decision the engine itself refused.
+  A model with no worker on a side, or with no pair that shares a transfer protocol, is answered for
+  that ahead of the engine, as under classic. A pair the engine declined under any other name is
+  answered as classic answers a policy that picked nobody. So is a pair shed under the worker its
+  request names, whatever the reason. The answer stands under the engine's name, for the side the
+  engine's refusal names.
+
+  Every other refusal, but a decision the engine itself refused, is judged from the pools, as
+  classic judges its own. A side with nobody open is the fleet's own state, and it is the role, the
+  prefills first, whatever side the engine's refusal names. Where both sides stand open, the role
+  is the side the engine's refusal names, and the decode's where it names none.
+
+  The role's pool gives the verdict. A pool that the gateway sheds for overload keeps its overload
+  answer, and the refusal's line names no stage of the engine. Any other pool reads as unavailable,
+  whatever stage emptied a side. Where the engine shed the pair and the route answers by this
+  verdict, its refusal line names what the engine shed the pair under, and the side the answer is
+  for. A route can put an answer of its own in the verdict's place: the gRPC stage does for media
+  that no worker of the role processes, and the HTTP pair route's deep probe keeps its own 503.
+
+  For a side that is down or shed, the client reads classic's answer for the same fleet. A side
+  that is vetoed whole and not shed is apart: over its overload thresholds with shedding off, or
+  under a liveness doubt. The engine's default crosses such a veto, as classic's does. Where a
+  stage still sheds the pair, such a side counts here as one with nobody open.
+
+  A decision that the engine itself refused reads a 500 under the code
+  `grand_central_decision_failed`: no retry hint, and no retry by the gateway. Single and pair
+  routes answer it alike.
 
   The fourth, the encode stage's own selection, takes its pair from `select_pair` and refuses a request that carries an item for the encode workers by name **[planned]**: the gateway does not yet hand the engine an encode request's three lists.
 
@@ -3165,7 +3252,7 @@ request ──> route (HTTP or gRPC, any family)
 - **Membership.** The gateway's value for a model's workers gets one cell for each list, which
   the engine fills.
 
-  The pair classes a gateway hands with a pair's two lists are derived under the pairing of the document in force: beside a supplied document the registry takes that document's `plans.pd_pair.pairing` at its build, and no request reads it.
+  The pair classes a gateway hands with a pair's two lists are derived under the pairing of the document in force: beside a supplied document the registry takes that document's `plans.pd-pair.pairing` at its build, and no request reads it.
 
   On the wire that carries one runtime's request the classes also state each prefill's first partners: its partners on its own known runtime (`PartnerClasses::number_first`). The engine makes a pair among the prefills with a first partner open and those partners while there is one, so a pair on one known runtime goes ahead of a pair with a worker whose runtime is unknown, as under classic. The other wire states no first partner, and a fleet whose every partner would go first states none either.
 - **The rank.** A data-parallel worker registered rank by rank (every registration reads the worker's width and registers one worker a rank; an HTTP worker whose load route does not hold a row for every rank stays one worker, unless its host keeps a load source of its own for it) is the shape the engine serves in full. Each rank is then a worker object, and a record of its own in its list (`Candidate::dp_rank`, section 5.3). The record reads its own rank's named values (section 5.8). A stage that keeps load reports is told each rank's own report, under that rank (`Signal::Load`). `Candidate::engine` is the same number on every rank of one such worker. The request is sent with the rank of the record the engine picked: where a record is one rank, no rank choice runs behind the pick. A rank is chosen behind the pick in two places, each by classic's own code, with the engine on as under classic, and each inside a worker registered once for all its ranks: on the HTTP pair route, under a connector that holds both sides of a pair to one rank, the route's own turn names the rank both sides are sent to; and under the gateway's `--grouped-dp-sticky hash`, the gRPC dispatch pins a single request that has a sticky key, and where the runtime allows it a pair's prefill side, to that key's rank. That option is refused beside a supplied document.
@@ -3326,7 +3413,8 @@ session key nor its client's key.
 
 A frame that states no number is decided as it was, and the
 frame of a host older than the field states none. No encode request's frame is read for the
-number.
+number **[planned]**. The one call of a host's own process holds an encode request to the
+worker it names (section 8.2), so the two doors differ for such a request.
 
 A pair's frame states one number for its two sides, as one header gives a gateway's own process
 one (section 8.2). The controller counts it as the one call counts a pair's, by the same
@@ -4066,8 +4154,8 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by tenant, priority, header, prompt size, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that writes one is refused as not in this build |
-| `canary`, `override: allowed`, `admission` | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
+| Bindings by tenant, priority, header, prompt size, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
+| `canary`, `override: allowed`, an `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
 | The ten presets and the conversion from routing settings | **[built]** | |
 | A worker's `policy` label names its model's policy | **[partly]** | section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and puts the document in force, a document put in force keeps the stages of a profile that did not change, and the trees the engine is lent are made where a label's document first reads sent prefixes; open: a profile for each labelled model |
@@ -4081,7 +4169,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | Prefill-decode pairs on that engine | **[partly]** | the sheet of classic's pair choice (`pair_select`) replays through the pair's decision function, not through the engine; all 40 of its lines replay as recorded; the 8 lines behind the prefill admission's bound (`pair_bound`) and the 10 lines of a pair on one known runtime (`pair_runtime`) replay through that function as recorded, the 10 also over the classes a controller's pairing rule derives; the 23 lines of a pair that names its worker (`pair_named`) replay through the engine's one call for a host in process |
 | Encode-prefill-decode on that engine | **[partly]** | `InProcess::decide_encode_at` decides it over a host's three lists and issues the pair's lease, and `place` places it; the entry declines a request held to a wire that a worker of its pair's two lists is not dialed on, places its items on the encoders dialed on a wire it states, declines a request with items where the list holds encoders and none is, and declines one that states the later decode where its decode is held to the workers that take images, or where it carries items and demands vision or a way of processing its references: a decode asked again takes no items |
 | The lease and its events; the guard | **[built]** | |
-| The host contract of section 8.2 (`place`, `Placement`) | **[partly]** | `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes; an encode request's header for a target is not read |
+| The host contract of section 8.2 (`place`, `Placement`) | **[partly]** | `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes; an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images (section 8.2) |
 | The crate's bench of the kept engine | **[built]** | |
 | The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a pair's decode asked again, a host's table of stages at the start; an encode request that carries an item is refused by name until the gateway hands the engine its three lists; every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session never pushes the document and refuses a gateway's replay; a standby serves neither the worker list nor the snapshot (section 10.1) |
@@ -4248,7 +4336,7 @@ takes a document that names a pair's shadows, and a served controller asks no si
 shadow. The explain sample is kept by the served controller, and by the engine in a gateway's
 process for a single request and a pair's first decision. There an encode request decided with
 its items, a decode decided again and a pair's shadows are in no record. The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in. A request whose route states no id of its own is found by the gateway's own id of it, the one its response's `x-request-id` header shows (section 9.2). Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced. Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came. A configuration that names that header for a use of its own is served as for any header it names so. Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present. No worker is sent the header in either case. A document
-that writes `canary`, `override: allowed` or `admission` is refused. No engine runs them.
+that writes `canary`, `override: allowed` or an `admission` switched on is refused. No engine runs them.
 
 | Option | Cost |
 |---|---|

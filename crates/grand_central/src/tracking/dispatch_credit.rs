@@ -59,8 +59,8 @@ pub(crate) struct SentSettings {
 /// The profiles of a document that set the same time limit and report
 /// delay read one count: the engine tells every count each send it
 /// counts, and a report or a time limit ends a send only at a read. A
-/// count of its own would get no read under a profile that decides no
-/// request.
+/// profile that decides no request would give a count of its own no read
+/// from its decisions.
 ///
 /// Where a new document keeps a profile that reads a count, its engine
 /// goes on with that count, and the count built for the document's
@@ -299,7 +299,7 @@ impl DispatchCreditPass<'_> {
             .get(&(row.id, row.dp_rank))
             .map_or_else(CreditedDispatches::default, |since| {
                 let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
-                let sent = since.sent_through(self.through(sample));
+                let (sent, estimated_tokens) = since.credited_through(self.through(sample));
                 // The count of sends of no stated size and their
                 // estimates are read apart from the other two: beside a
                 // send that lands between the reads the count is held to
@@ -308,7 +308,7 @@ impl DispatchCreditPass<'_> {
                     requests: sent.requests,
                     tokens: sent.tokens,
                     unsized_requests: sent.unsized_requests.min(sent.requests),
-                    estimated_tokens: since.estimated(),
+                    estimated_tokens,
                 }
             })
     }

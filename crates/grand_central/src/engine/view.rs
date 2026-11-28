@@ -4,8 +4,8 @@
 //! host. The names are the wire's: a candidate on the wire is this row with
 //! its affinity facts and without its position and sample instant, a request
 //! this request without its host clock and its affinity column, and positions
-//! into the spec's declared lists (zones, engine kinds, connectors, labels,
-//! headers) are the same positions here.
+//! into the spec's declared lists (zones, engine kinds, labels, headers) are
+//! the same positions here.
 
 use std::sync::atomic::AtomicU64;
 
@@ -58,6 +58,26 @@ impl From<smg_worker::worker::WorkerType> for Role {
             WorkerType::Prefill => Self::Prefill,
             WorkerType::Decode => Self::Decode,
             WorkerType::Encode => Self::Encode,
+        }
+    }
+}
+
+impl crate::engine::Demands {
+    /// What a worker of `role`'s pool is held to: the request's demands,
+    /// less its completion's bound and the way its constraint was decided
+    /// for a prefill worker. A prefill runs the input: the decode beside it
+    /// holds the budget and generates the tokens a constraint holds. The
+    /// door reads a request's demands through this where it judges rows:
+    /// the role is the door's to know.
+    #[must_use]
+    pub const fn held_by(self, role: Role) -> Self {
+        match role {
+            Role::Prefill => Self {
+                output_window: 0,
+                decoding: 0,
+                ..self
+            },
+            Role::Single | Role::Decode | Role::Encode => self,
         }
     }
 }
@@ -923,8 +943,9 @@ pub struct Candidate {
     /// The engine family, as a position into the spec's declared list; `0`
     /// when unspecified.
     pub engine_kind: u16,
-    /// The pairing descriptor's connector, as a position into the spec's
-    /// declared list; `0` when none.
+    /// The pairing descriptor's connector, as a number a host assigns; `0`
+    /// when none. The spec declares no list of connectors, and the rows this
+    /// crate builds read `0`.
     pub connector: u16,
     /// Requests the deciding host holds on the worker right now: what
     /// [`RequestFacts::in_flight`] reads.

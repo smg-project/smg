@@ -561,7 +561,15 @@ fn hearing_only(kind: EventKind) -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
 fn a_pairs_word_is_told_wherever_the_document_hears_a_word_of_a_lease() {
     let told_of = |kind: EventKind| {
         let host = Host::under(hearing_only(kind), 1, 1);
-        assert_eq!(host.engine.in_force().hears, EventSet::of([kind]));
+        for word in [
+            EventKind::Issued,
+            EventKind::Dispatched,
+            EventKind::Completed,
+            EventKind::Released,
+        ] {
+            let takes = host.engine.in_force().takes(word);
+            assert_eq!(takes, EventSet::of([kind]).contains(word));
+        }
         let classes = every(1, 1);
         let (asks, now) = (host.asks(&classes, true), Instant::now());
         let decided = || {
