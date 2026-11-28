@@ -86,13 +86,22 @@ pub fn gpt_oss() -> Format {
         .turn_anchor("<|start|>assistant")
         .stop_tokens(["<|return|>", "<|call|>"])
         .with_layout(layout())
+        .close_ends_every_message()
 }
 
 /// How a forced call is written: the commentary message to the tool, its header the recipient
 /// and the JSON constraint with nothing between them, and the arguments as one JSON value; the
-/// turn's stop (`<|call|>`) closes it, so the call writes no close and a turn holds one call. A
-/// thought before it closes with `<|end|>` and the next message's `<|start|>assistant` follows.
-/// The answer has no layout of its own.
+/// turn's stop (`<|call|>`) closes it, so the call writes no close and a turn holds one call:
+/// the layout names no text between two calls, and a request that asks for one call at most
+/// gets the same tag. A thought before it closes with `<|end|>` and the next message's
+/// `<|start|>assistant` follows. The answer has no layout of its own.
+///
+/// The header is the spelling the gateway's Harmony pipeline holds a turn to, with no space before
+/// `<|constrain|>`; the model itself writes a space there, and the reader takes both
+/// (`docs/tables.md`). The same layout writes the tag of a request that owes no call, and the
+/// text after the thought's close stands in a JSON answer's tag. That close ends every message
+/// of the conversation, a user's too, so every generation prompt ends with it and the turn's
+/// opener: the table says so, and [`Format::thought_closed`] reads no prompt as a closed thought.
 fn layout() -> Layout {
     let piece = |text: &str| Segment::Lit(text.into());
     Layout {
@@ -316,18 +325,9 @@ mod tests {
         ]
     }
 
-    fn forced(format: &Format, reasoning_open: bool, one_call: bool) -> Option<Value> {
+    fn calls(format: &Format, options: Options) -> Option<Value> {
         format
-            .grammar_for(
-                &tools(),
-                Options {
-                    at_least_one: true,
-                    reasoning_open,
-                    thought_closed: false,
-                    one_call,
-                    start: GrammarStart::Unknown,
-                },
-            )
+            .grammar_for(&tools(), options)
             .map(|grammar| grammar.payload())
     }
 
@@ -340,47 +340,20 @@ mod tests {
     }
 
     /// The bytes the gateway's Harmony pipeline holds a forced call to, before the arguments.
+    /// What the tag takes and refuses around them, wherever the prompt and the engine leave the
+    /// model, is held as text in `tests/bellwether_templates.rs`.
     const FORCED: &str =
         "<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>";
 
-    #[test]
-    fn a_forced_call_is_held_to_the_bytes_the_harmony_pipeline_holds_it_to() {
-        // Behind the prompt: the commentary header, the recipient and the constraint, then the
-        // arguments; the turn's stop closes the call, so the tag ends with no text.
-        let payload = forced(&gpt_oss(), false, false).expect("a tag");
-        let call = &payload["format"]["elements"];
-        let lead = call[0]["value"].as_str().expect("the lead");
-        let tag = &call[1]["tags"][0];
-        assert_eq!(call[1]["type"], "triggered_tags");
-        assert_eq!(call[1]["at_least_one"], true);
-        assert_eq!(call[1]["stop_after_first"], true);
-        assert_eq!(
-            format!("{lead}{}", tag["begin"].as_str().expect("the header")),
-            FORCED
-        );
-        assert_eq!(tag["content"]["type"], "json_schema");
-        assert_eq!(tag["end"], "");
-        // Behind a thought the prompt left open, and behind one the tags write first, the next
-        // message's opener stands before the same bytes.
-        let open = forced(&gpt_oss(), true, false).expect("a tag");
-        let open = &open["format"]["elements"];
-        assert_eq!(open[0]["type"], "any_text");
-        assert_eq!(
-            open[1],
-            value!({"type": "const_string", "value": "<|start|>assistant"})
-        );
-        assert_eq!(open[2]["elements"], *call);
-        let first = forced(&gpt_oss().thinks_first(), false, false).expect("a tag");
-        let first = &first["format"]["elements"];
-        assert_eq!(first[0]["begin"], "<|channel|>analysis<|message|>");
-        assert_eq!(first[0]["end"], "<|end|><|start|>assistant");
-        assert_eq!(first[1]["elements"], *call);
-    }
-
+    /// The forced bytes are the pipeline's spelling, with no space before `<|constrain|>`; the
+    /// chat template renders one there. The table reads both as the same call.
     #[test]
     fn the_forced_bytes_read_back_as_the_call() {
         for output in [
             format!("{FORCED}{{\"city\": \"Paris\"}}"),
+            "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
+             {\"city\": \"Paris\"}"
+                .to_string(),
             format!(
                 "<|channel|>analysis<|message|>Need the weather.<|end|><|start|>assistant\
                  {FORCED}{{\"city\": \"Paris\"}}"
@@ -404,5 +377,153 @@ mod tests {
                 "{output}"
             );
         }
+    }
+
+    /// What the layout writes after the thought's close: the next message's opener.
+    const NEXT: &str = "<|start|>assistant";
+
+    const STARTS: [GrammarStart; 4] = [
+        GrammarStart::Unknown,
+        GrammarStart::Either,
+        GrammarStart::AfterReasoning,
+        GrammarStart::FirstToken,
+    ];
+
+    /// The thought a tag writes for an engine that starts at the first token inside it: text
+    /// with none of the table's terminals, up to the thought's close.
+    fn open_thought() -> Value {
+        value!({
+            "type": "tag",
+            "begin": "",
+            "content": {"type": "any_text", "excludes": [
+                "<|channel|>analysis<|message|>", "<|channel|>final<|message|>",
+                "<|channel|>commentary<|message|>", "<|channel|>analysis",
+                "<|channel|>commentary", "to=python", "to=browser", "to=container",
+                "<|message|>", "<|end|>", "<|start|>", "to=functions.", "<|call|>",
+            ]},
+            "end": "<|end|>",
+        })
+    }
+
+    /// A JSON answer's tag, which has no layout of its own, is the final message; behind an open
+    /// thought the next message's opener now stands after the thought's close, as before a call.
+    #[test]
+    fn a_json_answer_behind_an_open_thought_opens_the_next_message() {
+        let format = gpt_oss();
+        let schema = std::sync::Arc::new(value!({"type": "object"}));
+        let answer = |begin: &str| {
+            value!({
+                "type": "tag",
+                "begin": begin,
+                "content": {"type": "json_schema", "json_schema": {"type": "object"}},
+                "end": "<|end|>",
+            })
+        };
+        for start in STARTS {
+            let behind_the_prompt = format
+                .answer_grammar_for(&schema, false, start)
+                .expect("a tag")
+                .payload();
+            assert_eq!(
+                behind_the_prompt["format"],
+                answer("<|channel|>final<|message|>"),
+                "{start:?}"
+            );
+            let behind_a_thought = format
+                .answer_grammar_for(&schema, true, start)
+                .expect("a tag")
+                .payload();
+            let expected = match start {
+                GrammarStart::FirstToken => value!({"type": "sequence", "elements": [
+                    open_thought(),
+                    answer("<|start|>assistant<|channel|>final<|message|>"),
+                ]}),
+                GrammarStart::AfterReasoning => {
+                    answer("<|start|>assistant<|channel|>final<|message|>")
+                }
+                GrammarStart::Unknown | GrammarStart::Either => {
+                    answer("<|end|><|start|>assistant<|channel|>final<|message|>")
+                }
+            };
+            assert_eq!(behind_a_thought["format"], expected, "{start:?}");
+        }
+    }
+
+    /// A prompt of the family ends with the close of the message before the turn and the turn's
+    /// opener, the bytes the layout writes after a thought: `<|end|>` closes every message alike,
+    /// so such a prompt says nothing of a thought and reads as not closed
+    /// ([`Format::thought_closed`]).
+    #[test]
+    fn a_generation_prompt_does_not_read_as_a_closed_thought() {
+        let format = gpt_oss();
+        for prompt in [
+            "<|start|>user<|message|>Hi<|end|><|start|>assistant",
+            "<|start|>user<|message|>Hi<|end|>",
+            "<|start|>user<|message|>Hi",
+            "<|start|>user<|message|>Hi<|end|><|start|>assistant<|channel|>analysis<|message|>",
+        ] {
+            assert!(!format.thought_closed(prompt), "{prompt}");
+        }
+    }
+
+    /// The word is this table's own: every registry table whose layout writes text after the
+    /// thought's close still reads a prompt that ends with that close and that text as a closed
+    /// thought, as it did before this table said that its close ends every message.
+    #[test]
+    fn the_close_and_its_text_still_read_closed_in_every_registry_table() {
+        use crate::formats::registry::Table;
+        let closed: Vec<&str> = Table::ALL
+            .into_iter()
+            .filter(|table| {
+                let format = table.format();
+                let Some(thought) = format.layout().and_then(|layout| layout.thought.as_ref())
+                else {
+                    return false;
+                };
+                let Some(close) = thought.close.as_deref() else {
+                    return false;
+                };
+                !thought.after.is_empty()
+                    && format.thought_closed(&format!("x{close}{}", thought.after))
+            })
+            .map(Table::name)
+            .collect();
+        assert_eq!(
+            closed,
+            [
+                "qwen3",
+                "qwen3_tagged",
+                "seed_oss",
+                "minicpm5",
+                "dots3",
+                "glm4",
+                "longcat",
+                "muse_spark"
+            ]
+        );
+    }
+
+    /// An engine that starts the grammar behind its reasoning parser has read the thought the
+    /// model wrote itself on a prompt that opens none: the forced call then stands behind the
+    /// next message's opener, the first of the two begins the pipeline holds a forced call to.
+    #[test]
+    fn a_forced_call_behind_the_models_own_thought_opens_its_message() {
+        let format = gpt_oss();
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        let options = Options {
+            at_least_one: true,
+            reasoning_open: false,
+            thought_closed: format.thought_closed(prompt),
+            one_call: false,
+            start: GrammarStart::AfterReasoning,
+        };
+        let payload = calls(&format, options).expect("a tag");
+        let elements = &payload["format"]["elements"];
+        assert_eq!(elements[0], value!({"type": "const_string", "value": NEXT}));
+        let call = &elements[1]["elements"];
+        let lead = call[0]["value"].as_str().expect("the lead");
+        let header = call[1]["tags"][0]["begin"].as_str().expect("the header");
+        assert_eq!(format!("{NEXT}{lead}{header}"), format!("{NEXT}{FORCED}"));
+        assert_eq!(elements.as_array().map(Vec::len), Some(2));
     }
 }

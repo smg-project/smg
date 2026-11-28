@@ -381,6 +381,9 @@ pub struct Format {
     /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
+    /// Whether the thought's close ends every message of the conversation alike, so that a
+    /// prompt's end says nothing of the thought.
+    close_ends_every_message: bool,
     marker_tokens: Vec<String>,
     /// How the model's chat template writes a turn, where the table holds one.
     layout: Option<Box<Layout>>,
@@ -493,6 +496,7 @@ impl Format {
             stop_tokens: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
+            close_ends_every_message: false,
             marker_tokens: Vec::new(),
             layout: None,
             answer_whitespace: Whitespace::Free,
@@ -815,6 +819,16 @@ impl Format {
     /// Whether the template writes the thought before every call and answer.
     pub(crate) fn writes_thought_first(&self) -> bool {
         self.thinks_first
+    }
+
+    /// The thought's close ends every message of the conversation alike, a user's and a tool's
+    /// too (gpt-oss's `<|end|>`), so every generation prompt ends with it and with the text the
+    /// layout writes after it, whatever the request says of thinking: such a prompt has closed
+    /// no thought, and [`Self::thought_closed`] reads `false` for the table.
+    #[must_use]
+    pub(crate) fn close_ends_every_message(mut self) -> Self {
+        self.close_ends_every_message = true;
+        self
     }
 
     /// The answer's JSON holds runs of whitespace of at most `run` characters between its tokens
@@ -1682,16 +1696,20 @@ impl Format {
     /// (MiniMax M3), a prompt that ends with that close has closed the thought in the model's
     /// place, and a call the request forces is written at once. `false` for a prompt that leaves
     /// the thought open or to the model, for any other table whose layout writes nothing after
-    /// the close, and for a prompt that ends with the bare close where the layout writes text
-    /// after it (GLM 4.6's `<think></think>`, whose newline the tag still writes).
+    /// the close, for a prompt that ends with the bare close where the layout writes text after
+    /// it (GLM 4.6's `<think></think>`, whose newline the tag still writes), and for every prompt
+    /// of a table that says its close ends every message of the conversation alike (gpt-oss,
+    /// whose every generation prompt ends with the close of the message before the turn and the
+    /// turn's opener).
     pub fn thought_closed(&self, prompt: &str) -> bool {
         match self.layout().and_then(|layout| layout.thought.as_ref()) {
             Some(thought) if !thought.after.is_empty() => {
-                thought.close.as_deref().is_some_and(|close| {
-                    prompt
-                        .strip_suffix(&*thought.after)
-                        .is_some_and(|before| before.ends_with(close))
-                })
+                !self.close_ends_every_message
+                    && thought.close.as_deref().is_some_and(|close| {
+                        prompt
+                            .strip_suffix(&*thought.after)
+                            .is_some_and(|before| before.ends_with(close))
+                    })
             }
             _ => self.ends_with_the_close_left_to_the_model(prompt),
         }
