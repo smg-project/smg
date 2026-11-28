@@ -1,7 +1,7 @@
 //! Canonical multimodal request planning shared by protocol adapters, rendering,
 //! and preprocessing.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, num::NonZeroU16};
 
 use anyhow::Result;
 use llm_multimodal::{
@@ -33,6 +33,13 @@ pub(crate) struct MediaPlan {
     /// model's. It is no part's own rate, so it decides nothing about where
     /// the media is processed.
     request_video_fps: Option<f64>,
+    /// The long-side caps the request states for its image and video parts
+    /// that name none (the image cap, then the clip cap), for the gateway's
+    /// own pipeline. They are no part's own cap, so they decide nothing about
+    /// where the media is processed either. A cap is a few thousand pixels at
+    /// most, so sixteen bits hold each and the plan is no larger than without
+    /// them: a larger plan is moved by a block copy call on every request.
+    request_long_sides: (Option<NonZeroU16>, Option<NonZeroU16>),
     /// Whether the model's language model computes token positions from the
     /// grid tensors (`ModelProcessorSpec::language_model_reads_grids`),
     /// recorded when the plan is kept as media references for worker-side
@@ -50,6 +57,7 @@ impl Default for MediaPlan {
             modalities: Vec::new(),
             counts: HashMap::new(),
             request_video_fps: None,
+            request_long_sides: (None, None),
             language_model_reads_grids: true,
         }
     }
@@ -85,11 +93,32 @@ impl MediaPlan {
         plan
     }
 
-    /// Carry the rate the request states for sampling its video clips;
-    /// `rate` is read only for a plan that holds a video part.
-    pub(crate) fn with_request_video_fps(mut self, rate: impl FnOnce() -> Option<f64>) -> Self {
-        if self.modalities.contains(&Modality::Video) {
+    /// Carry what the request states for the gateway's own pipeline: `rate`,
+    /// the rate for sampling its video clips, read only for a plan that holds
+    /// a video part, and `caps`, the long-side caps for its image and video
+    /// parts that name none (the image cap, then the clip cap), read only for
+    /// a plan that holds an image or a video part. One pass over the plan's
+    /// modalities answers both; a cap that sixteen bits do not hold is none.
+    pub(crate) fn with_request_words(
+        mut self,
+        rate: impl FnOnce() -> Option<f64>,
+        caps: impl FnOnce() -> (Option<u32>, Option<u32>),
+    ) -> Self {
+        let (mut image, mut video) = (false, false);
+        for modality in &self.modalities {
+            match modality {
+                Modality::Image => image = true,
+                Modality::Video => video = true,
+                Modality::ImageEmbeds | Modality::Audio => {}
+            }
+        }
+        if video {
             self.request_video_fps = rate();
+        }
+        if image || video {
+            let held = |cap: Option<u32>| NonZeroU16::new(u16::try_from(cap?).ok()?);
+            let (image, video) = caps();
+            self.request_long_sides = (held(image), held(video));
         }
         self
     }
@@ -161,7 +190,38 @@ impl MediaPlan {
         self.counts.get(&modality).copied().unwrap_or_default()
     }
 
-    pub(crate) fn into_parts(self) -> Vec<MediaContentPart> {
+    /// The plan's parts for the gateway's own pipeline. Where the model
+    /// family sizes a part by a long-side cap (`sized_by_cap`), a part that
+    /// holds a cap and names none takes the cap the request states for its
+    /// modality: an image given by a URL or as base64 text the image cap, a
+    /// video given by a URL the clip cap. A part's own cap wins. Every other
+    /// part holds no cap and passes as it is: text, an image or a video
+    /// given as bytes, image embeddings and audio.
+    pub(crate) fn into_parts(mut self, sized_by_cap: bool) -> Vec<MediaContentPart> {
+        let wide = |cap: Option<NonZeroU16>| cap.map(|cap| u32::from(cap.get()));
+        let (image, video) = (
+            wide(self.request_long_sides.0),
+            wide(self.request_long_sides.1),
+        );
+        if sized_by_cap && (image.is_some() || video.is_some()) {
+            for part in &mut self.parts {
+                match part {
+                    MediaContentPart::ImageUrl {
+                        max_long_side_pixel,
+                        ..
+                    }
+                    | MediaContentPart::ImageBase64 {
+                        max_long_side_pixel,
+                        ..
+                    } => *max_long_side_pixel = max_long_side_pixel.or(image),
+                    MediaContentPart::VideoUrl {
+                        max_long_side_pixel,
+                        ..
+                    } => *max_long_side_pixel = max_long_side_pixel.or(video),
+                    _ => {}
+                }
+            }
+        }
         self.parts
     }
 

@@ -389,6 +389,18 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         ctx.components.video_start_fps,
         plan.request_video_fps(),
     );
+    // The family whose processor resizes its source media reads one selector
+    // of the model's config, once: set, the selected resize contract stands;
+    // unset, the aligned rule under a long-side cap, where the request's own
+    // size words bind its parts.
+    let resizes = ctx.spec.resizes_source_images();
+    let selected_resize = resizes
+        && ctx
+            .model_config
+            .preprocessor_config
+            .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
+            .unwrap_or(false);
+    let aligned_sizes = resizes && !selected_resize;
     let mut tracker = AsyncMultiModalTracker::new(ctx.components.media_connector.clone())
         .with_drain_on_error(ctx.components.drain_fetches_on_error)
         .with_fetch_observer(
@@ -398,24 +410,10 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         .with_default_video_sample_fps(sample_fps)
         .with_video_frame_sampling(frame_sampling)
         .with_image_transparency(ctx.transparency)
-        .with_minimax_sglang_resize(
-            ctx.spec.resizes_source_images()
-                && ctx
-                    .model_config
-                    .preprocessor_config
-                    .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
-                    .unwrap_or(false),
-        )
-        .with_minimax_image_resize(
-            ctx.spec.resizes_source_images()
-                && !ctx
-                    .model_config
-                    .preprocessor_config
-                    .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
-                    .unwrap_or(false),
-        );
+        .with_minimax_sglang_resize(selected_resize)
+        .with_minimax_image_resize(aligned_sizes);
 
-    for part in plan.into_parts() {
+    for part in plan.into_parts(aligned_sizes) {
         tracker
             .push_part(part)
             .context("Failed to push content part")?;

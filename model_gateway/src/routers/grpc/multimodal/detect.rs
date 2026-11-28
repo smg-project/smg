@@ -102,13 +102,50 @@ fn request_video_sample_fps(other: &Map<String, Value>) -> Option<f64> {
         .filter(|fps| llm_multimodal::sample_fps_in_range(*fps))
 }
 
+/// The long-side caps a chat request states for its image and video parts
+/// that name none (the image cap, then the clip cap): the `detail` and
+/// `max_long_side_pixel` words of `mm_processor_kwargs`, an engine extension
+/// carried in the request's passthrough fields, read by the rule of the
+/// family those words belong to
+/// ([`llm_multimodal::minimax_resize::request_long_sides`]). A word of
+/// another type than the engine's processor takes is no cap for either
+/// modality, and a modality whose own scope the request also states
+/// (`images_kwargs`, `videos_kwargs`) keeps its sizes: the parts are sized as
+/// if the key were absent, and the request is not refused for it.
+fn request_long_sides(other: &Map<String, Value>) -> (Option<u32>, Option<u32>) {
+    let Some(words) = other.get("mm_processor_kwargs").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let detail = match words.get("detail") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(detail)) => Some(detail.as_str()),
+        Some(_) => return (None, None),
+    };
+    let cap = match words.get("max_long_side_pixel") {
+        None | Some(Value::Null) => None,
+        Some(cap) => match cap.as_u64().and_then(|cap| u32::try_from(cap).ok()) {
+            Some(cap) => Some(cap),
+            None => return (None, None),
+        },
+    };
+    let (image, video) = llm_multimodal::minimax_resize::request_long_sides(detail, cap);
+    (
+        image.filter(|_| !words.contains_key("images_kwargs")),
+        video.filter(|_| !words.contains_key("videos_kwargs")),
+    )
+}
+
 /// Build the canonical ordered media plan for Chat Completions input, from
 /// the request's messages and its passthrough fields: a plan that holds a
 /// video part carries the rate the request states for its clips
-/// ([`request_video_sample_fps`]), and no other plan reads the key.
+/// ([`request_video_sample_fps`]), a plan that holds an image or a video part
+/// the long-side caps it states for them ([`request_long_sides`]), and no
+/// other plan reads either key.
 pub(crate) fn media_plan_chat(messages: &[ChatMessage], other: &Map<String, Value>) -> MediaPlan {
-    MediaPlan::new(extract_media_parts(messages))
-        .with_request_video_fps(|| request_video_sample_fps(other))
+    MediaPlan::new(extract_media_parts(messages)).with_request_words(
+        || request_video_sample_fps(other),
+        || request_long_sides(other),
+    )
 }
 
 /// Parse OpenAI detail string to multimodal ImageDetail enum.
