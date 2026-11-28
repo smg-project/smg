@@ -31,6 +31,7 @@ use crate::{
         sticky_sessions::SessionVerdict,
     },
     store::GatewayId,
+    tracking::lease::LeaseId,
 };
 
 /// The engine of `document`, as its host holds it: for the life of the
@@ -148,7 +149,11 @@ fn a_kept_place_is_the_pick_as_it_was_taken() {
         let named = (names.plan, names.profile.as_str(), names.picker.as_str());
         assert_eq!(named, ("single", "round_robin", "round-robin"));
     }
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 }
 
 /// A place kept for a caller that states an instant is dated at that
@@ -504,7 +509,7 @@ fn a_noted_place_is_kept_as_it_was_noted() {
         let answered = engine.decide_under(GatewayId::LOCAL, &asks, now);
         let (decided, _) = answered.expect("an answer").whole().expect("noted");
         let lease = decided.lease.expect("a lease").lease;
-        assert_eq!(lease.id.0, n, "one id a request");
+        assert_eq!(lease.id.0, LeaseId::OWN + n, "one id a request");
         let record = engine.explained(b"request").expect("the pick is kept");
         assert_eq!((record.decision, record.at), (decided.decision, now));
         assert_eq!(record.binding, Some(1), "this model's binding");
@@ -536,7 +541,11 @@ fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {
         assert!(matches!(answered, Ok(Decided::Alone(_))), "{answered:?}");
     }
     assert!(engine.explained(b"request").is_some(), "the pick is kept");
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 }
 
 /// A plain request that is never made is asked its id through its maker,

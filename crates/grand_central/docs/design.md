@@ -1109,7 +1109,8 @@ pub struct InProcess {
     applied: AtomicU64,   // the number of the document in force: an entry compares it with the number of
                           // the document its thread read last
     clock: DecisionClock, // one clock for every decision and every load report's age
-    leases: OwnWord,      // the last lease id taken, by a pair or in a thread's run: one atomic counter
+    leases: OwnWord,      // the last lease id reserved, by a pair or in a thread's run: one atomic counter,
+                          // which starts at the bit of a gateway's own ids (bit 63)
     sessions: Arc<SessionTable>, // the pins of every key a sessions rule placed: one table for the
                           // engine's life
     affinity: Affinity,   // cache affinity: the host's index of cache events, and the engine's own

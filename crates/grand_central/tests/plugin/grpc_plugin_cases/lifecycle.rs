@@ -17,7 +17,7 @@ use smg_grand_central::{
     },
     service::proto,
     stages::{Best, LeastRequests, Lifecycle},
-    tracking::{EventKind, EventSet, Lease, Membership, ReleaseReason, Side, Signal},
+    tracking::{EventKind, EventSet, Lease, LeaseId, Membership, ReleaseReason, Side, Signal},
 };
 
 use crate::{
@@ -347,6 +347,131 @@ fn a_dispatch_tells_the_plugin_the_index_its_lease_names() {
     match &seen.events[0].event {
         Some(proto::lifecycle_event::Event::Dispatched(d)) => assert_eq!(d.target_index, 1),
         other => panic!("dispatched, not {other:?}"),
+    }
+}
+
+/// A lease that an engine in a gateway's own process minted is the
+/// gateway's own on the plugin's wire: its id is the engine's first, the
+/// bit of a gateway-minted id over a count of one, and its origin reads
+/// LOCAL, as the contract states of both. It names no term.
+#[test]
+fn a_lease_an_engine_in_process_minted_reads_local() {
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            InProcess, LendsLists, LentList, ListCell, Picker, Request, RequestMaker, WorkerLists,
+        },
+        stages::StageRegistry,
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    /// One request and the list its host lends.
+    struct Asks<'a> {
+        request: Request<'a>,
+        members: LentList<'a>,
+    }
+
+    impl RequestMaker for Asks<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.request
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members)
+        }
+    }
+
+    let served = TestPlugin::serve();
+    let runtime = runtime();
+    let plugin = load(&runtime, &served, "own-engine");
+    let mut stages = StageRegistry::builtin();
+    let make = move || -> Box<dyn Picker> {
+        Box::new(GrpcPicker::new(plugin.bind(), Some(Box::new(Best))))
+    };
+    stages.picker("own-engine", make).expect("a free name");
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    let profile = document.profiles.get_mut("random");
+    profile.expect("the preset's profile").pick = "own-engine".into();
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let host = InProcess::new(spec.expect("the stages hold the picker"));
+    let list: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://worker-{at}:8000"), "m"))
+        .collect();
+    let cell = ListCell::default();
+    let asks = Asks {
+        request: Request::of(b"request", crate::facts(1)),
+        members: LentList::of(&list, &cell),
+    };
+    let guard = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now());
+    let guard = guard.expect("a decision");
+    assert!(guard.decision().pick().is_some(), "a pick");
+    // The lease the engine minted, as its issue shows it to the plugin.
+    let issued = |served: &TestPlugin| {
+        let seen = served.seen();
+        seen.events.iter().find_map(|event| match &event.event {
+            Some(proto::lifecycle_event::Event::Issued(issued)) => {
+                let shown = &issued.decision.as_ref().expect("the decision").leases[0];
+                Some((shown.id, shown.origin, shown.term))
+            }
+            _ => None,
+        })
+    };
+    assert!(eventually(|| issued(&served).is_some()));
+    let (id, origin, term) = issued(&served).expect("the issue");
+    let local = proto::LeaseOrigin::Local as i32;
+    assert_eq!(
+        (id, origin, term),
+        (0x8000_0000_0000_0001, local, 0),
+        "the id {id:#x}"
+    );
+}
+
+/// A lease's origin and term on the plugin's wire are read off its id, as
+/// the contract lays an id out. A controller's id reads CONTROLLER under
+/// the term it holds over the term's counter. A gateway's own id reads
+/// LOCAL and no term, wherever its count stands. The wire shows each id
+/// whole. The case lays out the ids itself.
+#[test]
+fn a_lease_reads_its_origin_and_term_off_its_id() {
+    let served = TestPlugin::serve();
+    let runtime = runtime();
+    let plugin = load(&runtime, &served, "lease-ids");
+    let engine = single_engine(profile(&plugin, ALL));
+    let decision = decide(&engine, &pool(4), 1);
+    let mut lease = Lease::default();
+    let controller = proto::LeaseOrigin::Controller as i32;
+    let local = proto::LeaseOrigin::Local as i32;
+    // A controller's ids: the first of term 0, the seventh of term 3, the
+    // last of the last. Then a gateway's own: the one past its first 2^32,
+    // and the last.
+    let laid: [(u64, i32, u64); 5] = [
+        (1, controller, 0),
+        (3 << 32 | 7, controller, 3),
+        (0x7fff_ffff_ffff_ffff, controller, 0x7fff_ffff),
+        (0x8000_0001_0000_0001, local, 0),
+        (u64::MAX, local, 0),
+    ];
+    for (at, (id, origin, term)) in laid.into_iter().enumerate() {
+        lease.id = LeaseId(id);
+        engine.on_decision_issued(&lease, &decision);
+        assert!(eventually(|| served.seen().events.len() == at + 1));
+        let seen = served.seen();
+        match &seen.events[at].event {
+            Some(proto::lifecycle_event::Event::Issued(issued)) => {
+                let shown = &issued.decision.as_ref().expect("the decision").leases[0];
+                let shown = (shown.id, shown.origin, shown.term);
+                assert_eq!(shown, (id, origin, term), "the id {id:#x}");
+            }
+            other => panic!("issued, not {other:?}"),
+        }
     }
 }
 
