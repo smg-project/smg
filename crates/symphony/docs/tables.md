@@ -1155,6 +1155,10 @@ What the table says:
   message to `user` with the schema as its body, ended by the turn's stop. The thought is the
   model's to write before them, as gpt-oss's analysis channel is: the template renders a thought
   only when the message has one, so the tags do not require it.
+- **A request that keeps the reasoning in the content gets the bodies alone.** The table says its
+  turn is a run of addressed messages (`Format::addressed_messages`), so the variant keeps every
+  header and message end dropped (`Format::without_reasoning`): the thought, an update and the
+  answer come back in the order the model wrote them, and a plain answer comes back bare.
 
 What the table leaves open: the Spark checkpoint's own recorded set, once bellwether has it (the
 table replays Muse Glimmer 30B's set, whose template writes the same turn of messages, bitwise);
