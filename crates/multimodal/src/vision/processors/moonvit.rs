@@ -25,6 +25,7 @@ use image::{DynamicImage, GenericImageView};
 use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
+    pixel_convert::{PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -270,7 +271,9 @@ fn write_patches(
 
 /// [`write_patches`] for a wire of two-byte elements: the same walk, and
 /// `cells` takes the grid's elements in the same order, each as the bytes of
-/// its level on the wire.
+/// its level on the wire. Out of line: its loops are compiled alone, so what
+/// the caller holds beside them does not move their registers.
+#[inline(never)]
 fn write_wire_patches(
     rgb: &[u8],
     (image_w, image_h): (usize, usize),
@@ -363,6 +366,9 @@ fn wire_norm(params: &MoonVitParams) -> PixelNorm {
 /// differ in `float32`. So the wire is written in the two narrow dtypes, and
 /// only when every level of every channel is its norm's; `None` otherwise,
 /// which leaves the caller the float tensor and its write.
+///
+/// Where the converter holds a vector formula for a patch layout it writes
+/// the patches, in the same words; the tables' walk is the road elsewhere.
 pub(crate) fn preprocess_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
@@ -382,6 +388,10 @@ pub(crate) fn preprocess_wire(
     if levels != on_wire(norm.table_f32()) {
         return None;
     }
+    // The converter's vector formula for the patches, where it holds one: its
+    // words are the norm's levels on the wire, the reference's by the check
+    // above.
+    let formula = WireWriter::for_patches(&norm, dtype);
     let patch = params.patch_size;
     let written = Cell::new(0);
     Some(batch(
@@ -393,8 +403,19 @@ pub(crate) fn preprocess_wire(
         |elements| buffer_pool::try_take(elements.saturating_mul(2)).map_err(refused),
         |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
             let elements = grid.0 * grid.1 * 3 * patch * patch;
-            let (cells, _) = wire[2 * written.get()..][..2 * elements].as_chunks_mut::<2>();
-            write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            let cells = &mut wire[2 * written.get()..][..2 * elements];
+            let layout = PatchGrid {
+                image: size,
+                grid,
+                patch,
+            };
+            let by_formula = formula
+                .as_ref()
+                .is_some_and(|formula| formula.write_patches(cells, rgb, &layout));
+            if !by_formula {
+                let (cells, _) = cells.as_chunks_mut::<2>();
+                write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            }
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
