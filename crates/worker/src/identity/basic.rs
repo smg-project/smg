@@ -588,6 +588,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         Duration::MAX
     }
 
+    /// Whether the worker still awaits its first cache, for the warm-up
+    /// slice: no read of [`Self::warmup_growth`] has seen its index holding a
+    /// block. While such a worker holds nothing it is thin for the warm-up
+    /// window of its admission alone; any other worker that holds nothing is
+    /// thin until it regrows. `false` for a worker that keeps no such record.
+    fn awaits_first_cache(&self) -> bool {
+        false
+    }
+
     /// Blocks the worker's index has gained since its current admission, for
     /// the warm-up slice; `indexed` is what the index holds for it now. A
     /// worker that does not track admissions reports the count itself.
@@ -1802,6 +1811,10 @@ impl Worker for BasicWorker {
 
     fn admitted_age(&self) -> Duration {
         self.runtime.load().admitted_age()
+    }
+
+    fn awaits_first_cache(&self) -> bool {
+        self.runtime.load().awaits_first_cache()
     }
 
     fn warmup_growth(&self, indexed: usize) -> usize {

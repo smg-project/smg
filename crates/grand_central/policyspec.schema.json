@@ -841,7 +841,7 @@
           "exclusiveMinimum": 0
         },
         "secs": {
-          "description": "How long after admission a worker counts as warming, in seconds; 0\nswitches the age rule off (default 60).",
+          "description": "How long after admission a worker counts as warming, in seconds; 0\nswitches the age rule off (default 60). For a single request a worker\nthat never held a block and holds nothing is thin for this long\nalone, counted from its admission, so never under 0; a side of a pair\nkeeps such a worker thin whatever its age.",
           "type": [
             "integer",
             "null"

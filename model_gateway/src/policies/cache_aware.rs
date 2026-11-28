@@ -1027,8 +1027,10 @@ struct Rows {
     /// workers' index sizes, what a thin worker is thin against.
     fleet_level: usize,
     /// Rows of the warm-up slice's candidates at the build: the workers
-    /// thinner than the fleet (an index emptied by a resync, or never fed)
-    /// whatever their age, else the workers inside the warm-up window
+    /// thinner than the fleet whatever their age (an index emptied by a
+    /// resync; one never fed, which holds nothing and never held a block,
+    /// inside the warm-up window of its admission alone), else the workers
+    /// inside the warm-up window
     /// (admitted within it, index still growing) unless every worker was (a
     /// young fleet slices nothing).
     warming: Vec<u32>,
@@ -1078,7 +1080,12 @@ impl Rows {
                     Some((indexed, grown)) => (*indexed, Some(*grown)),
                     None => (0, None),
                 };
-                if !warmup.applies(worker.admitted_age(), grown, indexed, fleet_level) {
+                // A worker that never held a block and holds nothing warms
+                // for the window of its admission alone.
+                let age = worker.admitted_age();
+                if !warmup.applies(age, grown, indexed, fleet_level)
+                    || warmup.first_window_over(worker.awaits_first_cache(), indexed, age)
+                {
                     continue;
                 }
                 if warmup.is_thin(indexed, fleet_level) {
@@ -2016,7 +2023,9 @@ impl CacheAwarePolicy {
     /// candidates are the pool table's, chosen at its build (refreshed every
     /// second, sooner once an index id changed hands): workers thinner than
     /// the fleet (see
-    /// [`liveness::Warmup::is_thin`]) whatever the fleet's age, else the
+    /// [`liveness::Warmup::is_thin`]) whatever the fleet's age, a worker that
+    /// never held a block and holds nothing for the window of its admission
+    /// alone ([`liveness::Warmup::first_window_over`]), else the
     /// workers inside the warm-up window unless every worker is (a young
     /// fleet slices nothing, a miss getting a load-balanced pick anyway); a
     /// settled fleet pays nothing here. Each candidate is checked live before
@@ -2057,12 +2066,12 @@ impl CacheAwarePolicy {
             }
             let indexed = table.rows().id_at[row].map(|id| indexer.worker_block_count(id));
             let grown = indexed.map(|indexed| worker.warmup_growth(indexed));
-            if !warmup.applies(
-                worker.admitted_age(),
-                grown,
-                indexed.unwrap_or(0),
-                table.rows().fleet_level,
-            ) {
+            let (held, age) = (indexed.unwrap_or(0), worker.admitted_age());
+            // A worker that never held a block and holds nothing warms for
+            // the window of its admission alone.
+            if !warmup.applies(age, grown, held, table.rows().fleet_level)
+                || warmup.first_window_over(worker.awaits_first_cache(), held, age)
+            {
                 continue;
             }
             if self.over_count_pressure_gate(workers[idx].load() as f64, avg_load, 0.0) {
@@ -2115,7 +2124,9 @@ impl CacheAwarePolicy {
     /// worker has anything in flight unless its last diversion is older than
     /// [`DIVERT_WINDOW_MS`] (the stamp lives on the worker, so it survives
     /// the table's rebuilds), so a hot fleet is not disturbed; and only until
-    /// its index crosses the thinness ratio of the fleet's level. Equal loads
+    /// its index crosses the thinness ratio of the fleet's level, or, for a
+    /// worker that never held a block and holds nothing, until the warm-up
+    /// window of its admission is over. Equal loads
     /// draw uniformly like the slice. A fleet with no thin worker returns
     /// before any clock read or counter: this costs the steady state nothing.
     /// Protection and the liveness vetoes apply through the routing state as
@@ -2183,7 +2194,15 @@ impl CacheAwarePolicy {
                 continue;
             }
             let indexed = table.rows().id_at[row].map_or(0, |id| indexer.worker_block_count(id));
-            if !warmup.is_thin(indexed, table.rows().fleet_level) {
+            // A worker that never held a block and holds nothing is thin for
+            // the window of its admission alone.
+            if !warmup.is_thin(indexed, table.rows().fleet_level)
+                || warmup.first_window_over(
+                    worker.awaits_first_cache(),
+                    indexed,
+                    worker.admitted_age(),
+                )
+            {
                 continue;
             }
             if state.load > 0 && now < worker.divert_until_ms() {
