@@ -268,6 +268,15 @@ impl Shared {
             kept,
             "the store held a word to the engine before its replica's"
         );
+        // The reader of who leads is built ahead of the deciders: what each
+        // of them reads holds a copy of it.
+        let lead = Leadership::new(
+            controller_id.clone(),
+            address,
+            elector,
+            standing,
+            Arc::clone(&feed.log),
+        );
         let deciders = DecisionSlots::start(
             deciders,
             decision_slots::QUEUE_DEPTH,
@@ -275,8 +284,7 @@ impl Shared {
                 store: Arc::clone(&store),
                 objects: Arc::clone(&objects),
                 loads,
-                fence: elector.fence(),
-                standing: standing.clone(),
+                lead: lead.clone(),
                 clock: Arc::new(Instant::now),
                 counts: Arc::default(),
             },
@@ -292,13 +300,7 @@ impl Shared {
             place.is_shared().then(|| elector.fence()),
         ));
         Ok(Self {
-            lead: Leadership::new(
-                controller_id.clone(),
-                address,
-                elector,
-                standing,
-                Arc::clone(&feed.log),
-            ),
+            lead,
             controller_id,
             generations: Arc::clone(&generations),
             objects: Arc::clone(&objects),

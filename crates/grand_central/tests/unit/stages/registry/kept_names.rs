@@ -2,15 +2,29 @@
 //! refusals: the list itself and the public test of a name against it,
 //! what the registry takes under such a name, what a document's check
 //! answers for one and for a name near one, and the check's refusal of
-//! a plain factory's build that answers another name than its own.
+//! a plain factory's build that answers another name than its own. One
+//! case counts how often the lookup asks a plain factory's build its
+//! name, whichever name the build answers.
 
-use std::sync::atomic::AtomicBool;
+use std::{cell::Cell, sync::atomic::AtomicBool};
 
 use super::*;
 use crate::engine::refuses_under;
 
+thread_local! {
+    /// The calls of an [`Under`]'s `name` on this thread, of every kind.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `name`, counted as one call of an [`Under`]'s `name` on this thread.
+fn asked(name: &'static str) -> &'static str {
+    ASKED.with(|calls| calls.set(calls.get() + 1));
+    name
+}
+
 /// A stage of each kind that answers the name it is made with: a host's
-/// stage under whatever name a case tries.
+/// stage under whatever name a case tries. Each call of its `name` is
+/// counted on the calling thread ([`ASKED`]).
 #[derive(Debug)]
 struct Under(&'static str);
 
@@ -18,7 +32,7 @@ impl Lifecycle for Under {}
 
 impl Filter for Under {
     fn name(&self) -> &'static str {
-        self.0
+        asked(self.0)
     }
 
     fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
@@ -28,7 +42,7 @@ impl Filter for Under {
 
 impl Scorer for Under {
     fn name(&self) -> &'static str {
-        self.0
+        asked(self.0)
     }
 
     fn score(
@@ -45,7 +59,7 @@ impl Scorer for Under {
 
 impl Picker for Under {
     fn name(&self) -> &'static str {
-        self.0
+        asked(self.0)
     }
 
     fn pick(
@@ -482,4 +496,72 @@ fn a_build_behind_another_entry_that_answers_another_name_is_refused_at_its_own_
         document.validate_in(&catalog, &[]).expect_err("refused"),
         misnamed(path, StageKind::Scorer, "weigh", "another")
     );
+}
+
+/// What a lookup handed on, where that is a stage it built: the calls
+/// counted when the lookup returned, and the name that stage answers the
+/// case, which is one call more.
+fn handed_on<T: ?Sized, F>(
+    found: Option<Found<T, F>>,
+    name: impl FnOnce(&T) -> &'static str,
+) -> Option<(usize, &'static str)> {
+    match found {
+        Some(Found::Built(stage)) => Some((ASKED.with(Cell::get), name(&stage))),
+        _ => None,
+    }
+}
+
+/// The name the build a lookup dropped had answered, where the lookup
+/// dropped one for its name.
+fn dropped_as<T: ?Sized, F>(found: Option<Found<T, F>>) -> Option<&'static str> {
+    match found {
+        Some(Found::Misnamed(said)) => Some(said),
+        _ => None,
+    }
+}
+
+/// The lookup asks a plain factory's build its name once, as the
+/// registration did: a filter, a scorer and a picker that count the calls
+/// of their `name` read one call more for each lookup, and one build
+/// more. The stage the lookup hands on answers the case that name and
+/// counts the case's call too: it is a build of that factory, and the
+/// lookup made one. A build that answers another name is asked once as
+/// well, where the lookup drops it.
+#[test]
+fn the_lookup_asks_a_plain_factorys_build_its_name_once() {
+    for way in [0, 2, 4] {
+        let mut catalog = StageRegistry::builtin();
+        let built = Arc::new(AtomicUsize::new(0));
+        let builds = || built.load(Ordering::Relaxed);
+        let calls = || ASKED.with(Cell::get);
+        let before = calls();
+        by_way(way, &mut catalog, "counted", &built).expect("a free name");
+        let registered = (builds(), calls() - before);
+        assert_eq!(registered, (1, 1), "way {way}: its registration");
+        for lookups in 1..=3 {
+            let before = calls();
+            let handed = match way {
+                0 => handed_on(catalog.find_filter("counted"), Filter::name),
+                2 => handed_on(catalog.find_scorer("counted"), Scorer::name),
+                _ => handed_on(catalog.find_picker("counted"), Picker::name),
+            };
+            // One call by the lookup, of a stage that answers the name.
+            let asked_once = Some((before + 1, "counted"));
+            assert_eq!(handed, asked_once, "way {way}: lookup {lookups}");
+            // The case's own call is counted too: the stage is the factory's.
+            assert_eq!(calls(), before + 2, "way {way}: the case's call");
+            assert_eq!(builds(), 1 + lookups, "way {way}: a build a lookup");
+        }
+        // A build that answers another name is asked once too.
+        let turned = turning(way, &mut catalog, "turns", "another");
+        turned.store(true, Ordering::Relaxed);
+        let before = calls();
+        let dropped = match way {
+            0 => dropped_as(catalog.find_filter("turns")),
+            2 => dropped_as(catalog.find_scorer("turns")),
+            _ => dropped_as(catalog.find_picker("turns")),
+        };
+        assert_eq!(dropped, Some("another"), "way {way}: its other name");
+        assert_eq!(calls(), before + 1, "way {way}: that build is asked once");
+    }
 }

@@ -1408,5 +1408,5 @@ impl Objects<Members> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/worker_host/objects/tests.rs"]
+#[path = "../../tests/unit/worker_host/objects/tests/mod.rs"]
 pub(super) mod tests;

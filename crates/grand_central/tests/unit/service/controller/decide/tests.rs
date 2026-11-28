@@ -44,7 +44,7 @@ use crate::{
                 },
                 Clock, DecideStats, DecisionSlots, Job, Reads,
             },
-            election::{ElectionObservation, LeasePlace},
+            election::{ElectionObservation, Leadership, LeasePlace},
             frame_loads,
             gateways::{tests::PATIENT, SessionPlace},
             principal::{tests::told, Layer, ENTRY},
@@ -164,6 +164,9 @@ async fn bed_over(
     // One holder for the service's calls, the store's word to the engine
     // and the bed's own deciders, as a replica has one.
     let (store, feed, objects, loads) = followed((store, feed));
+    // The bed's own deciders read through a reader over the feed's log, as
+    // the state's deciders do.
+    let log = Arc::clone(&feed.log);
     // The listeners' close is the case's to say: the bed keeps its
     // sender, and the state its receiver.
     let (stop, stopped) = watch::channel(false);
@@ -184,8 +187,7 @@ async fn bed_over(
         objects,
         loads: frame_loads::tests::silent(),
         store: Arc::clone(&store),
-        fence: elector.fence(),
-        standing: stood,
+        lead: Leadership::new(ID.to_owned(), ADDRESS.to_owned(), &elector, stood, log),
         clock,
         counts: Arc::default(),
     };
