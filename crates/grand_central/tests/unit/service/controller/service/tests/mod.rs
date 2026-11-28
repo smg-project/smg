@@ -1138,6 +1138,12 @@ fn a_follower_names_the_holder_its_last_look_saw() {
         service.leader_info(now),
         answer("controller-1", "10.0.0.8:30100", 4, false)
     );
+    // The state's own deciders read that sight through their copy of the
+    // reader: a `Busy` of theirs carries its term, and `known_term`, which
+    // a `Credit` carries, says it too.
+    let deciders = &service.shared.deciders;
+    assert_eq!(deciders.busy(vec![1], Reason::NotLeader).term, 4);
+    assert_eq!(deciders.known_term(), 4);
 
     // A holder that advertises no address is named by its id alone.
     standing.send_replace(saw("controller-9", 5));
