@@ -43,11 +43,13 @@
 //! does ([`LiftedVeto::Overload`]): a kept key's pick, and a pair placed by
 //! its weighing prefill profile. A host counts them all from the one mark.
 //! A pick beside a worker under its thresholds carries no mark.
+//!
+//! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
     classed, engines::run_owned, filter, keep_folded, leads, places, reason_of, run_single, shed,
     single_emptied, trace_of, Assignment, Binding, Buffers, Engine, Filter, PairSide, PairTable,
-    Picker, Plan, Profile, Scorer, Scratch, SessionRule, Set, PARTNERED,
+    Picker, Plan, Profile, Scratch, SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -644,14 +646,14 @@ pub(super) fn steered(
     buf: &mut Buffers,
 ) -> Decision {
     // Sized and not cleared: the scorer writes every score it is handed.
-    buf.scores.resize(buf.kept.len(), 0.0);
-    let band = LeastRequests.score(facts, candidates, &buf.kept, &mut buf.scores);
+    buf.size_scores();
+    let band = buf.score_by(&LeastRequests, facts, candidates);
     let mut targets = Targets::new();
     Best.pick(
         facts,
         candidates,
         &buf.kept,
-        &buf.scores,
+        buf.scores(),
         band,
         &mut targets,
     );
