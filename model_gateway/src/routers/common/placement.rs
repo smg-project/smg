@@ -2642,6 +2642,41 @@ fn relaxed_pair(
     }))
 }
 
+/// Whether a pair stands for the request over the vetoes alone: a prefill
+/// and a partner of it, each ready, with its circuit not open, not over
+/// its thresholds under `--worker-overload-shed`, and one that `admitted`
+/// takes. A liveness doubt stands against neither, nor do the thresholds
+/// where the gateway does not shed. A worker is read as the steering
+/// default reads one ([`relaxed_pair`]): ready, then its own circuit.
+/// `admitted` is asked of a worker whose state stands and of no other: a
+/// route's rule can take a lock.
+///
+/// These are the pairs that default's last search takes. Of a fleet whose
+/// state holds while it is read, a classic pass that finds nobody
+/// available on a side has a pair to place wherever one stands here:
+/// under its lift of a pool over its thresholds, or by that default. Its
+/// policies and a prefill admission gate have the last word. That pass
+/// can place a pair that does not stand here: a worker the registry has
+/// replaced can read as available by what its address publishes while
+/// its own circuit is open.
+fn pairs_over_vetoes(
+    registry: &WorkerRegistry,
+    pairs: &PdPairIndex,
+    admitted: impl Fn(&Arc<dyn Worker>) -> bool,
+) -> bool {
+    let shedding = registry.overload_shed_enabled();
+    let stands = |w: &Arc<dyn Worker>| {
+        overload::routable_but_for_veto(w.as_ref())
+            && !(shedding && w.is_overloaded())
+            && admitted(w)
+    };
+    pairs
+        .prefill
+        .iter()
+        .zip(&pairs.partners)
+        .any(|(prefill, partners)| stands(prefill) && partners.iter().any(&stands))
+}
+
 /// Whether `worker`'s engine (its base URL, which the ranks of a DP-aware
 /// worker share) is one a failed attempt of the request already dispatched
 /// to ([`PlacementInputs::tried`]).
@@ -3032,7 +3067,10 @@ fn with_pair_request<R>(
 /// [`PlacementFailure::PolicyDeclined`] with the engine's name, where a
 /// classic pass names its policy, for the side the engine's refusal names.
 /// Any other miss is judged from the pools, as a classic pass judges its own
-/// ([`failure_from`]). A side with nobody the request may use and that is
+/// ([`failure_from`]). Where a pair stands over the vetoes alone
+/// ([`pairs_over_vetoes`]) no side is read as closed, and the role is the
+/// side the engine's refusal names, the decode's where it names none.
+/// Else a side with nobody the request may use that is
 /// available is the fleet's own state, and it is the role, the prefills
 /// first: a classic pass answers a side that is down or shed the same.
 /// Where both sides have such a worker the fleet explains nothing, and the
@@ -3244,14 +3282,21 @@ fn pair_unplaced(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
-    let open = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
+    // A side stands open where a worker of it that the request may use is
+    // available. Where the sides' own reads close one, both stand open
+    // over a pair that stands over the vetoes alone. The pairs are walked
+    // at most once, behind those reads, and only where they close a side.
+    let available = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
+    let prefill_available = available(&pairs.prefill);
+    let both_open = (prefill_available && available(&pairs.decode_pool))
+        || pairs_over_vetoes(registry, pairs, admitted);
     // A side with nobody open is the fleet's own state, answered as a
     // classic pass answers it: the prefills first, then the decodes. With
     // both sides open the fleet explains nothing: the engine's side where
     // it names one, and the decode's where it names none.
-    let role = if !open(&pairs.prefill) {
+    let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
-    } else if !open(&pairs.decode_pool) {
+    } else if !both_open {
         WorkerRole::Decode
     } else {
         named.unwrap_or(WorkerRole::Decode)
@@ -3728,6 +3773,10 @@ pub(crate) fn retain_decodes_with_a_room(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/vetoed_sides.rs"]
+mod vetoed_sides;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
@@ -3806,7 +3855,7 @@ pub(crate) mod tests {
     }
 
     /// A vLLM gRPC PD fleet of such workers.
-    fn pd_registry(workers: &[(&str, WorkerType, Option<&str>)]) -> WorkerRegistry {
+    pub(super) fn pd_registry(workers: &[(&str, WorkerType, Option<&str>)]) -> WorkerRegistry {
         let registry = WorkerRegistry::new();
         for (url, worker_type, connector) in workers {
             registry
