@@ -19,7 +19,7 @@ use smg_grand_central::{
         RequestFacts as WireFacts, Side,
     },
     store::{GatewayId, Hand, MemoryStore},
-    tracking::{LeaseId, ReleaseReason, Said},
+    tracking::{Dispatch, LeaseId, ReleaseReason, Said, Side as LeaseSide},
 };
 use tokio::{runtime, sync::mpsc};
 use tonic::{
@@ -31,7 +31,7 @@ use super::{
     allocator::{counting, CALLS, COUNTING},
     kernel, model,
     threads::{Spent, SESSION},
-    Shape,
+    Road, Shape,
 };
 
 const GATEWAY: &str = "bench-gateway";
@@ -238,6 +238,21 @@ impl Ends {
         }
     }
 
+    /// Tells a pair's prefill dispatched under `lease` at the store's door,
+    /// which is what the pair's decode call waits for. `false` for a row
+    /// that reports on its session: the session's frames and the stream's
+    /// requests keep no order between them, so such a row asks no call.
+    fn prefill_sent(&mut self, gateway: GatewayId, lease: u64) -> bool {
+        let Self::Door(store, hand) = self else {
+            return false;
+        };
+        let hand = hand.get_or_insert_with(|| Hand::new(gateway));
+        let mut sent = Dispatch::default();
+        sent.side = LeaseSide::Prefill;
+        store.hand(hand, LeaseId(lease), Said::Dispatched(sent, Instant::now()));
+        true
+    }
+
     /// Hands the session the reports the stream still holds, as it ends.
     async fn rest(&mut self) {
         if let Self::Session { reports, held } = self {
@@ -282,18 +297,29 @@ fn slot(id: u64) -> usize {
     usize::try_from(id % RING).expect("a slot of the ring")
 }
 
-/// Request `id` of a row, for one of its models.
-fn request(id: u64, models: &[String], pair: bool) -> DecideRequest {
+/// Request `id` of a row, for one of its models, as the row's road asks
+/// it: a pair's enters at its prefill, and says so where its decode is sent
+/// later.
+///
+/// With `call`, the lease the request's first answer carried, the frame is
+/// the request's decode call: the request's own frame under that lease. Its
+/// id is the request's and one byte more, so the stream reads from the id
+/// an answer carries back whether the answer is a call's.
+fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideRequest {
     let name = models
         .get(slot(id) % models.len().max(1))
         .expect("a model of the row");
-    let phase = if pair {
+    let phase = if road.pair() {
         WirePhase::Prefill
     } else {
         WirePhase::default()
     };
+    let key = id.to_be_bytes();
     DecideRequest {
-        request_id: id.to_be_bytes().to_vec(),
+        request_id: match call {
+            None => key.to_vec(),
+            Some(_) => [key.as_slice(), [1].as_slice()].concat(),
+        },
         facts: Some(WireFacts {
             model: name.clone(),
             seed: id,
@@ -303,8 +329,17 @@ fn request(id: u64, models: &[String], pair: bool) -> DecideRequest {
         }),
         constraints: None,
         again: false,
+        decode_later: road.later(),
+        decode_of: call,
         ..Default::default()
     }
+}
+
+/// The number of the request an answer's id names: the eight bytes its
+/// request stated, with a decode call's one byte behind them or without.
+fn id_of(key: &[u8]) -> u64 {
+    let number = key.first_chunk().expect("the request's eight bytes");
+    u64::from_be_bytes(*number)
 }
 
 /// Hands the stream its next request and keeps the instant.
@@ -313,11 +348,11 @@ async fn hand(
     sent_at: &mut [(u64, Instant)],
     next: &mut u64,
     models: &[String],
-    pair: bool,
+    road: Road,
 ) {
     let id = *next;
     *next += 1;
-    let frame = request(id, models, pair);
+    let frame = request(id, models, road, None);
     if let Some(at) = sent_at.get_mut(slot(id)) {
         *at = (id, Instant::now());
     }
@@ -329,6 +364,13 @@ async fn hand(
 
 /// One stream of the shape: `in_flight` requests kept in flight until the
 /// warm and the measured decisions are answered.
+///
+/// On the road of a decode call a pair's first pick is not a decision of
+/// the row yet. The stream tells the pair's prefill dispatched and asks the
+/// decode under the lease that pick carried. The call's answer is the row's
+/// decision, and a pick's lease ends as any pick's. A call the controller
+/// refuses counts as the row's `Busy` answer, and its pair's lease is left
+/// as it stands: such a row is no count, and its line says so.
 pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tally {
     let gateway = gateway();
     let models: Vec<String> = (0..shape.models).map(model).collect();
@@ -359,7 +401,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
         counting();
     }
     for _ in 0..shape.in_flight {
-        hand(&requests, &mut sent_at, &mut next, &models, shape.pair).await;
+        hand(&requests, &mut sent_at, &mut next, &models, shape.road).await;
     }
     let mut done = 0;
     loop {
@@ -377,6 +419,21 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
             }
             Some(Answer::Credit(_)) | None => continue,
         };
+        // A pair's first pick on the road of a decode call, by its id of
+        // eight bytes: the row's decision is the answer to its call. An
+        // answer that brought no pick has no call to ask.
+        let first = shape.road == Road::Call && answer.request_id.len() == 8;
+        if let (true, Some(pick)) = (first, &pick) {
+            let lease = pick.lease.expect("a pair's pick carries its lease");
+            let at_door = ends.prefill_sent(gateway, lease);
+            assert!(at_door, "a row of decode calls reports at the store's door");
+            let call = request(id_of(&answer.request_id), &models, shape.road, Some(lease));
+            requests
+                .send(call)
+                .await
+                .expect("the stream takes the decode call");
+            continue;
+        }
         if let Some(pick) = &pick {
             ends.over(gateway, pick).await;
         }
@@ -390,12 +447,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
         // A counted run keeps no round trip: a sort of them would stay in
         // the difference of two runs.
         if done >= shape.warm && !shape.counted {
-            let id: [u8; 8] = answer
-                .request_id
-                .as_slice()
-                .try_into()
-                .expect("the request's eight bytes");
-            let id = u64::from_be_bytes(id);
+            let id = id_of(&answer.request_id);
             match sent_at.get(slot(id)) {
                 Some((held, at)) if *held == id => {
                     let took = received.saturating_duration_since(*at);
@@ -418,7 +470,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
         if shape.counted && done == shape.warm {
             counting();
         }
-        hand(&requests, &mut sent_at, &mut next, &models, shape.pair).await;
+        hand(&requests, &mut sent_at, &mut next, &models, shape.road).await;
     }
     if shape.counted {
         COUNTING.store(false, Ordering::Relaxed);
@@ -479,7 +531,7 @@ pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Ta
                     tally.late += 1;
                 }
                 requests
-                    .try_send(request(next, &models, shape.pair))
+                    .try_send(request(next, &models, shape.road, None))
                     .expect("a window of requests fits the stream's channel");
                 credit -= 1;
             }
