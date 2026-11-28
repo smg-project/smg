@@ -310,15 +310,15 @@ pub(crate) fn log_mm_timing_enabled() -> bool {
     mm_settings().log_mm_timing.value
 }
 
-/// How often the media crate's buffer pool is asked to trim. It frees its
-/// idle buffers at the second tick in a row with no take between them, so
-/// 30 to 60 seconds after the last image request took a buffer.
+/// How often the media crate's buffer pool is asked to trim. It frees an
+/// idle buffer at the second tick behind its return to the pool, so 30 to
+/// 60 seconds after the last image request used it.
 const POOL_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Trims the media crate's buffer pool for the life of the process: a
-/// gateway at rest behind a burst of image requests gives back the buffers
-/// the burst left idle, up to the pool's bound and its one buffer of the top
-/// class.
+/// gateway behind a burst of image requests gives back the buffers no
+/// request needed since, down to what its requests still use and at rest
+/// every one, up to the pool's bound and its one buffer of the top class.
 #[expect(
     clippy::disallowed_methods,
     reason = "a tick for the life of the process; nothing waits for it at shutdown"
@@ -356,13 +356,14 @@ impl Drop for TrimRole {
 
 /// Calls `trim` every [`POOL_TRIM_EVERY`] while this task holds the role
 /// behind `held`. A process may start more than one router, every start
-/// spawns this task, and the pool compares two calls in a row whoever makes
-/// them: so one task trims at a time and the others wait for the role, which
-/// comes free when its holder goes with its runtime.
+/// spawns this task, and the pool reads two calls in a row as a period apart
+/// whoever makes them: so one task trims at a time and the others wait for
+/// the role, which comes free when its holder goes with its runtime.
 async fn trim_on_a_period(held: &'static AtomicBool, trim: impl Fn() -> usize) {
     let mut tick = tokio::time::interval(POOL_TRIM_EVERY);
     // A late tick is not caught up: two ticks stay a period apart, so a
-    // trim always follows a whole period with no take.
+    // trim frees a buffer only behind a whole period in which no take
+    // needed it.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut role = None;
     loop {
