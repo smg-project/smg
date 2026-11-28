@@ -78,7 +78,9 @@ pub trait Filter: Any + Send + Sync + Debug {
     /// The filter's one name for its whole life. The registry asks it of a
     /// factory that takes no parameter, once, and the validator of each
     /// filter it takes from a factory. The engine asks it at a shed, of
-    /// the filter that left a request no row.
+    /// the filter that left a request no row, where an apply compares a
+    /// new profile with the standing one, and where it names the stages
+    /// of a decision it explains.
     fn name(&self) -> &'static str;
 
     fn keep(&self, facts: &RequestFacts<'_>, candidate: &Candidate, cx: &Constraints<'_>) -> bool;
@@ -287,7 +289,9 @@ impl ScoreFront {
 pub trait Scorer: Lifecycle + Debug {
     /// The scorer's one name for its whole life. The registry asks it of a
     /// factory that takes no parameter, once, and the validator of each
-    /// scorer it takes from a factory.
+    /// scorer it takes from a factory. The engine asks it where an apply
+    /// compares a new profile with the standing one, and where it names
+    /// the stages of a decision it explains.
     fn name(&self) -> &'static str;
 
     fn score(
@@ -649,7 +653,9 @@ pub trait Picker: Lifecycle + Debug {
     /// factory that takes no parameter, once, and the validator of each
     /// picker it takes from a factory. The engine asks it where it is
     /// built, to tell the crate's own pickers, and at a shed: a request
-    /// the picker gave no target is declined under it.
+    /// the picker gave no target is declined under it. It asks it too
+    /// where an apply compares a new profile with the standing one, and
+    /// where it names the stages of a decision it explains.
     fn name(&self) -> &'static str;
 
     /// Names the set the picker compares, before the scorers run: it moves
