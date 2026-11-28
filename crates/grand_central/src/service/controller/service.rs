@@ -65,7 +65,7 @@ use super::{
     replication::{Batches, Replication},
     session,
     snapshot::{self, SnapshotQuery},
-    standby::{Follower, Lag},
+    standby::{Follower, Lag, Lapse},
     watch_workers::{self, Feed, Readers, Source, Start, Watching},
     wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
@@ -207,10 +207,11 @@ pub(crate) struct Shared {
     /// election.
     pub(crate) floors: Floors,
     /// How far behind its leader this replica is while it follows one: the
-    /// standby loop writes it. It holds the bound a standby reads synced
-    /// under, the first of the three counts of design 5.4: the bind makes
-    /// it once, where the configuration is known.
-    pub(crate) lag: Arc<Lag>,
+    /// standby writes it, through the one writer the bind made with it, and
+    /// this state reads it. It holds the bound a standby reads synced under
+    /// ([`synced_within`](super::standby::synced_within)): the bind makes it
+    /// once, where the configuration is known.
+    lag: Arc<Lag>,
 }
 
 impl Shared {
@@ -390,6 +391,16 @@ impl Shared {
     /// ([`Leadership::leader_elsewhere`]).
     pub(crate) fn leader_elsewhere(&self) -> Leader {
         self.lead.leader_elsewhere()
+    }
+
+    /// What the standby's lag reads at `now`, by one read of it
+    /// ([`Lag::read`]): the age of the last frame at the head, and when the
+    /// sync lapses with no further such frame. `None` where the lag holds
+    /// no frame. The `Leader` call says a follower's `synced` and its lag
+    /// by this read, and leaves it out of its answer for a replica that
+    /// leads.
+    pub(crate) fn sync(&self, now: Instant) -> Option<(Duration, Lapse)> {
+        self.lag.read(now)
     }
 
     /// The term this replica leads under at `now`, once its store leads it
@@ -871,7 +882,7 @@ impl Service {
         // `synced` is the same read of that lag, and reads it alone: the
         // live ranks and the generation narrow the same bit with their
         // steps.
-        let read = shared.lag.read(now).filter(|_| !is_leader);
+        let read = shared.sync(now).filter(|_| !is_leader);
         proto::LeaderInfo {
             controller_id,
             address,
