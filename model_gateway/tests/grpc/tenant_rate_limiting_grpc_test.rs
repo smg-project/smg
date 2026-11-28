@@ -5,10 +5,9 @@
 //!
 //! Calls `RouterTrait` methods directly, mirroring `routers/grpc/router.rs`'s own `tests`
 //! module (`tests/unit/routers/grpc/router/tests.rs`), rather than going
-//! through the full HTTP app: `test_harness/src/test_app.rs`'s lightweight test
-//! app doesn't wire the tenant-resolution middleware that would otherwise
-//! populate `tenant_request_meta`, so a real per-request tenant identity is
-//! constructed here directly, same as the real middleware would produce.
+//! through the full HTTP app. No middleware runs on a direct call, so every
+//! call passes a `TenantRequestMeta` built here (`fresh_tenant`) in place of
+//! the one the tenant-resolution middleware attaches to a request.
 //!
 //! Determinism relies on `mock-worker`'s canned (non-`realistic`) gRPC mode:
 //! it always reports `prompt_tokens: 1` in its final response regardless of
