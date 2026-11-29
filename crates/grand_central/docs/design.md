@@ -189,8 +189,8 @@ pub struct BindingSpec {
     pub routing_key: Option<RoutingKeySpec>, // where a request's routing key is read from
     pub sessions: Option<SessionsSpec>,      // sticky sessions
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
-    // a canary, `override: allowed` and an admission switched on are in the schema and are
-    // refused: section 14
+    pub profile_override: Override,          // whether a request may name its profile (`override`)
+    // a canary and an admission switched on are in the schema and are refused: section 14
 }
 
 pub struct Match {
@@ -203,6 +203,12 @@ pub struct Match {
 ```
 
 A binding matches a request by its model and its phase. The first match in document order wins.
+A binding of the `single` plan that says `override: allowed` lets a request name the profile
+that decides it. The validator takes the word in the build of a host that says it hands names
+(`StageRegistry::naming_profiles`), and refuses it in any other. For each profile the binding could name, the engine holds the document with
+that binding's profile written as that one, over the same stage objects and the same session
+table. A request that names the profile is decided under it (`InProcess::place_overriding`),
+so every step of its decision reads one profile. `InProcess::place` reads none of it.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an
 id. Of any other it keeps a table of the ids its bindings name: a request's id finds its own
 bindings there. The engine then reads those bindings and the patterns' alone, in document order,
@@ -4491,7 +4497,8 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by prompt size (`match.prompt_tokens`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key or shadow, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states the field beside one of those is refused as not in this build, by the path of what stands beside it |
 | Bindings by tenant, priority, header, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
-| `canary`, `override: allowed`, an `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
+| `canary`, an `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
+| A request that names its profile (`override: allowed`) | **[partly]** | built under the `single` plan for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); an SMG gateway and the stock controller hand none yet, and each refuses the document as before; refused under `pd-pair` and `epd` |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
 | The ten presets and the conversion from routing settings | **[built]** | |
 | A worker's `policy` label names its model's policy | **[partly]** | section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and the engine's table of the labels puts the document in force, a document put in force keeps the stages of a profile that did not change, the trees the engine is lent are made where a label's document first reads sent prefixes, and each labelled model runs a profile of its own; open: the differences from classic that section 3.3 names |
@@ -4680,7 +4687,7 @@ takes a document that names a pair's shadows, and a served controller asks no si
 shadow. The explain sample is kept by the served controller, and by the engine in a gateway's
 process for a single request and a pair's first decision. There an encode request decided with
 its items, a decode decided again and a pair's shadows are in no record. The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in. A request whose route states no id of its own is found by the gateway's own id of it, the one its response's `x-request-id` header shows (section 9.2). Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced. Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came. A configuration that names that header for a use of its own is served as for any header it names so. Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present. No worker is sent the header in either case. A document
-that writes `canary`, `override: allowed` or an `admission` switched on is refused. No engine runs them.
+that writes `canary` or an `admission` switched on is refused. No engine runs them.
 
 | Option | Cost |
 |---|---|

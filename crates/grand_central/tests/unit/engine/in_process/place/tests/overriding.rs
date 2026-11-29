@@ -1,0 +1,322 @@
+//! The cases of a single request that names its profile
+//! ([`InProcess::place_overriding`]).
+
+use super::*;
+use crate::{document::spec::Override, engine::decision::PROFILE_OVERRIDE};
+
+/// The decline of a request that names a profile its binding cannot take.
+const DECLINED: Unplaced = Unplaced::Shed {
+    reason: ShedReason::PolicyDeclined,
+    emptied_by: PROFILE_OVERRIDE,
+    retry_after_secs: 1,
+    side: None,
+};
+
+/// A spec of three profiles and one binding, written as `binding` says.
+/// `first` takes the first worker of the list, `turns` the next worker in
+/// rotation, and `shade` is `first` under another name.
+fn spec(binding: &str) -> PolicySpec {
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {{
+                "first": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                "shade": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                "turns": {{ "filter": ["healthy"], "pick": "round-robin" }}
+            }},
+            "bindings": [{binding}]
+        }}"#
+    );
+    serde_json::from_str(&text).expect("the spec parses")
+}
+
+/// `document` in the engine of a host that hands the engine the profile a
+/// request names, as its catalog says. Over the stock catalog the
+/// validator refuses a binding that says `override: allowed`.
+fn naming(document: &PolicySpec) -> InProcess {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let spec = AppliedSpec::validate_in(document, &catalog, &[]);
+    InProcess::new(spec.expect("the document validates"))
+}
+
+/// [`spec`] in an engine such a host holds.
+fn engine(binding: &str) -> &'static InProcess {
+    hosted(naming(&spec(binding)))
+}
+
+/// The place in `list` of the worker a call placed its request on, with
+/// the label of the profile that decided.
+fn went(
+    list: &[Arc<dyn Worker>],
+    placed: Result<Placement<'_>, Unplaced>,
+) -> (usize, &'static str) {
+    let placement = placed.expect("a placement");
+    let at = list
+        .iter()
+        .position(|worker| Arc::ptr_eq(worker, &placement.worker));
+    (at.expect("a worker of the list"), placement.profile)
+}
+
+/// Whether `places` are the turns of one rotation over four workers: each
+/// the worker behind the one before it.
+fn rotates(places: &[usize]) -> bool {
+    places.windows(2).all(|turn| turn[1] == (turn[0] + 1) % 4)
+}
+
+/// Under a binding that says `override: allowed`, a request that names a
+/// profile is decided by it, and one that names none by the binding's own.
+/// The named profile decides as the same spec decides with the binding's
+/// `profile` written as that name. Here that is a rotation's turns, a
+/// worker each, where the binding's own profile takes the first worker
+/// each time. The plain requests between them take no turn of that
+/// rotation.
+#[test]
+fn a_request_that_names_a_profile_is_decided_by_that_profile() {
+    let allowed = engine(r#"{ "profile": "first", "override": "allowed" }"#);
+    let written = engine(r#"{ "profile": "turns" }"#);
+    let list = pool(4);
+    let (members, again) = (
+        PublishedList::new(Arc::clone(&list)),
+        PublishedList::new(Arc::clone(&list)),
+    );
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let other = PlaceRequest::of(MODEL, WorkerLists::Single(again.lent()));
+    let (mut named, mut as_written) = (Vec::new(), Vec::new());
+    for turn in 0..8 {
+        let own = went(&list, allowed.place(&request));
+        assert_eq!(own, (0, "first"), "turn {turn}: the binding's own profile");
+        let (at, label) = went(&list, allowed.place_overriding(&request, b"turns"));
+        assert_eq!(label, "turns", "turn {turn}: the named profile's label");
+        named.push(at);
+        let (at, label) = went(&list, written.place(&other));
+        assert_eq!(label, "turns", "turn {turn}");
+        as_written.push(at);
+    }
+    assert!(rotates(&named), "{named:?}: the named profile takes turns");
+    assert!(
+        rotates(&as_written),
+        "{as_written:?}: as the spec that writes it"
+    );
+}
+
+/// A name the binding cannot take declines the request under the engine's
+/// own name. Such a name is one no profile of the spec bears, or the name
+/// of a profile the binding could not name. Here that is the binding's
+/// shadow: the validator refuses a spec whose live decisions use a shadow
+/// profile. The same request with no name is placed.
+#[test]
+fn a_name_the_binding_cannot_take_declines_the_request() {
+    let allowed = engine(r#"{ "profile": "first", "shadow": "shade", "override": "allowed" }"#);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    for name in ["nobody", "shade", "Turns", "turns "] {
+        let declined = allowed.place_overriding(&request, name.as_bytes());
+        assert_eq!(declined.err(), Some(DECLINED), "{name}");
+    }
+    let declined = allowed.place_overriding(&request, &[0xff, 0xfe]);
+    assert_eq!(declined.err(), Some(DECLINED), "a name that is no text");
+    assert_eq!(went(&list, allowed.place(&request)), (0, "first"));
+    let (_, label) = went(&list, allowed.place_overriding(&request, b"turns"));
+    assert_eq!(label, "turns", "a profile the binding could name");
+}
+
+/// A request that names no profile its binding takes another for is placed
+/// as `place` places it. That is one with an empty name, one that names
+/// the binding's own profile, and any name under a binding that does not
+/// say `override: allowed`. Each takes the next turn of the one rotation
+/// its binding's profile turns, between two plain calls.
+#[test]
+fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
+    let bindings = [
+        r#"{ "profile": "turns", "override": "allowed" }"#,
+        r#"{ "profile": "turns", "override": "locked" }"#,
+        r#"{ "profile": "turns" }"#,
+    ];
+    for (binding, locked) in bindings.into_iter().zip([false, true, true]) {
+        let engine = engine(binding);
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+        let turns = [
+            went(&list, engine.place(&request)),
+            went(&list, engine.place_overriding(&request, b"")),
+            went(&list, engine.place_overriding(&request, b"turns")),
+            went(&list, engine.place(&request)),
+        ];
+        assert_eq!(turns.map(|(_, label)| label), ["turns"; 4], "{binding}");
+        let places = turns.map(|(at, _)| at);
+        assert!(rotates(&places), "{binding}: {places:?} are one rotation's");
+        // A locked binding ignores a name: another profile's, and no
+        // profile's. Its own profile decides.
+        let other = engine.place_overriding(&request, b"first");
+        let label = if locked { "turns" } else { "first" };
+        assert_eq!(went(&list, other).1, label, "{binding}");
+        let nobody = engine.place_overriding(&request, b"nobody");
+        match nobody {
+            Ok(placement) => assert!(locked && placement.profile == "turns", "{binding}"),
+            Err(refused) => assert!(!locked && refused == DECLINED, "{binding}: {refused:?}"),
+        }
+    }
+}
+
+/// A request over a pair's two lists names no profile: it is answered as
+/// `place` answers it, whatever name it is handed. Here the spec binds no
+/// pair, and both calls decline the request under `binding`.
+#[test]
+fn a_pair_that_is_handed_a_name_is_answered_as_place_answers_it() {
+    let engine = engine(r#"{ "profile": "first", "override": "allowed" }"#);
+    let members = PublishedList::new(pool(4));
+    let classes = PartnerClasses::default();
+    let pair = WorkerLists::Pair(pair_of(&members, &classes));
+    let request = PlaceRequest::of(MODEL, pair);
+    let plain = engine.place(&request).err();
+    assert!(plain.is_some(), "the spec binds no pair");
+    for name in ["turns", "nobody"] {
+        let named = engine.place_overriding(&request, name.as_bytes()).err();
+        assert_eq!(named, plain, "{name}");
+    }
+}
+
+/// A named profile decides with the stage objects of the spec in force,
+/// and under the binding's sessions rule over the one session table. A key
+/// that a plain request pinned is followed by a request that names another
+/// profile, and a key such a request pinned by a plain one.
+#[test]
+fn a_named_profile_keeps_the_specs_stages_and_its_session_pins() {
+    let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+    document.generation = 1;
+    let turns = spec(r#"{ "profile": "turns" }"#).profiles.remove("turns");
+    let turns = turns.expect("the rotation's profile");
+    document.profiles.insert("turns".to_owned(), turns);
+    document.bindings[0].profile_override = Override::Allowed;
+    let engine = hosted(naming(&document));
+
+    let in_force = engine.in_force();
+    let binding = in_force
+        .spec
+        .engine()
+        .binding_position(MODEL, Phase::Single);
+    let named = in_force.named(binding.expect("the binding"), b"turns");
+    let named = named.ok().flatten().expect("the named profile's spec");
+    let (own, kept) = (in_force.spec.engine(), named.spec.engine());
+    assert_eq!(own.profiles().len(), kept.profiles().len());
+    for (own, kept) in own.profiles().iter().zip(kept.profiles()) {
+        assert!(Arc::ptr_eq(own, kept), "{}: one set of stages", own.name);
+    }
+    assert!(
+        ptr::eq(own.sessions(), kept.sessions()),
+        "one session table"
+    );
+
+    let members = PublishedList::new(pool(16));
+    let went = |key: &str, name: &[u8]| {
+        let headers = [(MANUAL_SESSION_HEADER, key)];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let mut placement = engine
+            .place_overriding(&request, name)
+            .expect("a placement");
+        placement.sent(Side::Single);
+        (placement.id(), placement.profile)
+    };
+    let keys = ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"];
+    for (at, key) in keys.into_iter().enumerate() {
+        // A key's first request by turns: a plain one, then a named one.
+        let (first, then): (&[u8], &[u8]) = if at % 2 == 0 {
+            (b"", b"turns")
+        } else {
+            (b"turns", b"")
+        };
+        let (home, _) = went(key, first);
+        for name in [then, first, then] {
+            assert_eq!(went(key, name).0, home, "{key} follows its pin");
+        }
+    }
+    assert_eq!(
+        own.sessions().len(),
+        keys.len(),
+        "a pin a key, in one table"
+    );
+    assert_eq!(went("talk-1", b"turns").1, "turns");
+    assert_eq!(went("talk-1", b"").1, "manual");
+}
+
+/// A decision the engine kept of a request that named its profile is found
+/// by the request's id, and names the profile that decided.
+#[test]
+fn a_kept_decision_names_the_profile_the_request_named() {
+    let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
+    document.explain.sample = 1;
+    let engine = hosted(naming(&document));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let asked = |id: &'static str, name: &[u8]| {
+        let request = PlaceRequest {
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        went(&list, engine.place_overriding(&request, name));
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        let names = record.names(engine.standing_spec().engine());
+        names.expect("the record's names").profile
+    };
+    assert_eq!(asked("plain", b""), "first");
+    assert_eq!(asked("named", b"turns"), "turns");
+    // The newest record of an id, whichever spec kept it.
+    assert_eq!(asked("both", b"turns"), "turns");
+    assert_eq!(asked("both", b""), "first");
+    assert_eq!(asked("both", b"turns"), "turns");
+}
+
+/// A shadow asked beside a request that named its profile is counted for
+/// the request's binding, with the shadows of its plain requests.
+#[test]
+fn a_shadow_beside_a_named_profile_counts_for_the_binding() {
+    let binding = r#"{ "profile": "first", "shadow": "shade", "override": "allowed" }"#;
+    let engine = engine(binding);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let counted = || {
+        let mut all = 0;
+        engine.shadow_counts(|count| all += count.count);
+        all
+    };
+    assert_eq!(counted(), 0);
+    for _ in 0..3 {
+        went(&list, engine.place(&request));
+    }
+    assert_eq!(counted(), 3, "a shadow a plain request");
+    for _ in 0..5 {
+        went(&list, engine.place_overriding(&request, b"turns"));
+    }
+    assert_eq!(counted(), 8, "and one a request that named its profile");
+}
+
+/// A request that names its worker and its profile goes to the worker it
+/// names, under the profile it names.
+#[test]
+fn a_request_that_names_its_worker_too_goes_to_that_worker() {
+    let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
+    target::names_target(&mut document);
+    let engine = hosted(naming(&document));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    for at in [2, 0, 3] {
+        let number = at.to_string();
+        let headers = [(target::TARGET, number.as_str())];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let named = went(&list, engine.place_overriding(&request, b"turns"));
+        assert_eq!(named, (at, "turns"));
+        assert_eq!(went(&list, engine.place(&request)), (at, "first"));
+    }
+}

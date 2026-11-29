@@ -1264,14 +1264,16 @@ pub struct CanarySpec {
     pub header: Option<HeaderMatch>,
 }
 
-/// Whether a request may name its profile through the override header.
+/// Whether a request may name the profile that decides it, in place of the
+/// binding's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Override {
-    /// The override header is honoured.
+    /// A request that names a profile of the document is decided by it.
+    /// Under the `single` plan alone.
     Allowed,
-    /// The override header is ignored.
+    /// The binding's profile decides every request: a name is ignored.
     #[default]
     Locked,
 }
@@ -1422,7 +1424,8 @@ pub struct BindingSpec {
     /// A second profile deciding a share of the requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
-    /// Whether a request may name its profile (default `locked`).
+    /// Whether a request may name the profile that decides it (default
+    /// `locked`). `allowed` is the `single` plan's.
     #[serde(rename = "override", skip_serializing_if = "is_default")]
     pub profile_override: Override,
     /// Fairness admission; reserved in v1.

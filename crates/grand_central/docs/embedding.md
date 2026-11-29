@@ -405,3 +405,10 @@ These calls belong to a host's own code, not to a spec.
 - Under a sessions rule the shadow then starts from the session pins that decision read, whether or not the decision is committed first.
 - With a scratch that holds no reading of that decision, it reads the pins as they stand.
 - A host that shadows a request decides it through `Engine::decide_keeping`, each time it decides it. A debug build can stop on a mix of the two entries on one request.
+
+**A request that names its profile.**
+
+- A host says that it hands names where it validates a spec: its catalog is `StageRegistry::builtin().naming_profiles()`. Over any other catalog the validator refuses `override: allowed`.
+- The host hands the name to `InProcess::place_overriding`, beside the request. It reads the name where its client states it. The engine reads no header for it.
+- Under a binding that says `override: allowed`, the named profile decides the request. Under any other binding the call places the request as `InProcess::place` does.
+- A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`). [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.

@@ -2105,6 +2105,62 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     assert!(single.validate().is_ok());
 }
 
+/// A binding that says `override: allowed` validates under the single plan
+/// in the build of a host that hands the engine the profile a request
+/// names, as its catalog says ([`StageRegistry::naming_profiles`]). In that
+/// build the word is refused by the field's path under each plan of a
+/// pair, where one name says no side, with that reason.
+///
+/// A host that hands no name refuses the word under every plan, in the
+/// words it was refused in before. The stock catalog is such a host's, and
+/// so is the catalog of a host that makes some of the lifecycle's calls
+/// only. `locked`, the default, validates in each.
+#[test]
+fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
+    let bound = |plan: &str, word: &str| {
+        let profiles = match plan {
+            "single" => r#""profile":"p""#,
+            "pd-pair" => r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"q"}"#,
+            _ => r#""plan":"epd","profiles":{"encode":"q","prefill":"p","decode":"q"}"#,
+        };
+        spec_with_binding(&format!(r#"{{{profiles},"override":"{word}"}}"#))
+    };
+    let lacks = |plan: &str, catalog: &StageRegistry| match bound(plan, "allowed")
+        .validate_in(catalog, &[])
+    {
+        Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+        Ok(_) => None,
+        Err(other) => panic!("{plan}: refused as {other:?}"),
+    };
+    let naming = StageRegistry::builtin().naming_profiles();
+    assert_eq!(lacks("single", &naming), None);
+    let at = || "bindings[0].override".to_owned();
+    let pair = "a request that names its profile under the pd-pair plan";
+    let three = "a request that names its profile under the epd plan";
+    assert_eq!(lacks("pd-pair", &naming), Some((at(), pair)));
+    assert_eq!(lacks("epd", &naming), Some((at(), three)));
+    // A host that hands no name: the words of the build before, whatever
+    // the plan.
+    let unnamed = "the profile override header";
+    let stock = StageRegistry::builtin();
+    let some = StageRegistry::builtin().without_lifecycle();
+    for plan in ["single", "pd-pair", "epd"] {
+        for catalog in [&stock, &some] {
+            assert_eq!(lacks(plan, catalog), Some((at(), unnamed)), "{plan}");
+        }
+    }
+    let refused = bound("single", "allowed").validate().err();
+    let printed = refused.map(|refused| refused.to_string());
+    let said = format!("bindings[0].override: {unnamed} is not in this build");
+    assert_eq!(printed, Some(said));
+    for plan in ["single", "pd-pair", "epd"] {
+        for catalog in [&stock, &some, &naming] {
+            let locked = bound(plan, "locked").validate_in(catalog, &[]);
+            assert!(locked.is_ok(), "{plan}");
+        }
+    }
+}
+
 /// The manual picker runs on the prefill and the decode side of `epd`, as
 /// on the two sides of a pair. It runs on both, and on either one beside a
 /// picker of its own. With no rule on its binding such a side is placed by
@@ -2373,18 +2429,8 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         "the canary binding"
     );
 
-    assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","override":"allowed"}"#
-        )),
-        (
-            "bindings[0].override".to_string(),
-            "the profile override header"
-        )
-    );
-    assert!(spec_with_binding(r#"{"profile":"p","override":"locked"}"#)
-        .validate()
-        .is_ok());
+    // A binding's `override` has a case of its own
+    // ([`override_allowed_runs_under_the_single_plan_of_a_host_in_process`]).
     assert_eq!(
         spec_with_binding(r#"{"profile":"p","admission":{"enabled":true}}"#)
             .validate()

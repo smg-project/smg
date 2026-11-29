@@ -88,7 +88,9 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A binding that matches on a tenant, a priority, a header or labels. The fields are in the schema. A document that sets one is refused. An empty `labels` list sets none.
 - A binding that matches on a prompt size (`match.prompt_tokens`), beside five things. A document that states the field is refused where a binding of it states a plan of several sides, a sessions rule, a routing key or a shadow. It is refused too where a profile of it holds a stage that reads who holds a prompt, or a hash ring: `prefix-affinity`, `warmup-slice` or `consistent-hash`. Each refusal names the path of what stands beside the field.
 - A pair's shadows at an encode request's first decision, beside a side its sessions rule or its picker's assignment places and through a served controller, and plugin stages in a shadow profile. An encode request that names a worker and is answered as a pair is shadowed as a pair.
-- `canary`, `override: allowed` and `admission` on a binding, and `issue_session_id` in a sessions rule.
+- `canary` and `admission` on a binding, and `issue_session_id` in a sessions rule.
+- A request that names its profile (`override: allowed`) through an SMG gateway or the stock controller. Neither hands the engine a name yet, and each refuses a document that writes the word. A host that links the library hands one with `InProcess::place_overriding`.
+- `override: allowed` under `pd-pair` and `epd`. One name says no side of a pair, and a document that writes the word there is refused.
 - A sessions rule under `pd-pair` or `epd` that states `rule_placed: untold`, through the stock controller. Its file of leases keeps no word of a pair's side. In a host's own process a rule runs on both sides of a pair under either plan, or on the one side `sides` names.
 - The `best-with-temperature` picker, and three settings of `prefix-affinity`: `decay`, `accounting_ttl_ms` and `spill.uncached_credit`.
 - The record of sent prefixes on a standby. A standby starts with an empty record.

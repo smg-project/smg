@@ -395,6 +395,9 @@ pub struct StageRegistry {
     /// keeps no word of a pair's side, so a sessions rule that keeps a
     /// pair's side from its profile is in no build of that host.
     lifecycle: bool,
+    /// Whether the host hands the engine the profile a request names
+    /// ([`Self::naming_profiles`]).
+    names_profiles: bool,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
     /// adds. Two tables under one number build the same stage under each
@@ -442,6 +445,7 @@ impl StageRegistry {
                 ("best-with-temperature", Build::Typed),
             ],
             lifecycle: true,
+            names_profiles: false,
             own: 0,
         }
     }
@@ -468,6 +472,25 @@ impl StageRegistry {
     /// own hand, and not off a file of leases.
     pub(crate) fn makes_lifecycle_calls(&self) -> bool {
         self.lifecycle
+    }
+
+    /// The catalog of a host that hands the engine the profile a request
+    /// names. The host owes one thing for the word: it places a request
+    /// that names a profile with `InProcess::place_overriding`, and hands
+    /// that call the name.
+    ///
+    /// The validator takes a binding that says `override: allowed` over
+    /// this catalog. Over any other it refuses the word as not in this
+    /// build, so no host takes a word it does not keep.
+    #[must_use]
+    pub fn naming_profiles(mut self) -> Self {
+        self.names_profiles = true;
+        self
+    }
+
+    /// Whether the host hands the engine the profile a request names.
+    pub(crate) fn names_profiles(&self) -> bool {
+        self.names_profiles
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -704,9 +727,9 @@ fn find<'a, T: ?Sized, B, F>(
     })
 }
 
-/// The names by kind, the host's one fact, whether it makes the
-/// lifecycle's calls, and the table's number; a factory has nothing to
-/// print.
+/// The names by kind, the host's two facts and the table's number. The
+/// facts are whether the host makes the lifecycle's calls and whether it
+/// hands the engine a profile's name. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -714,6 +737,7 @@ impl fmt::Debug for StageRegistry {
             .field("scorers", &self.scorers().collect::<Vec<_>>())
             .field("pickers", &self.pickers().collect::<Vec<_>>())
             .field("lifecycle", &self.lifecycle)
+            .field("names_profiles", &self.names_profiles)
             .field("own", &self.own)
             .finish()
     }

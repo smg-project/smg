@@ -231,7 +231,7 @@ A binding takes a request when every field it states holds. The first binding th
 
 An empty `bindings` list works with one profile. That profile then serves every model under the plan `single`.
 
-A binding holds more than its match. The sections below cover the prompt's size, `overload`, `sessions`, `routing_key`, `shadow` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+A binding holds more than its match. The sections below cover the prompt's size, `overload`, `sessions`, `routing_key`, `shadow`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
 
 ### The prompt's size
 
@@ -578,6 +578,64 @@ A pair's side has rules of its own:
 - The engine over worker lists catches a shadow that panics. The live decision stands as made, and the engine's fault count rises by one.
 - A shadowed request waits for one more decision for each shadow asked. A spec that names no shadow decides as before.
 
+### A request that names its profile
+
+A binding's `override` says whether a request may name the profile that decides it.
+
+| `override` | Meaning |
+|---|---|
+| `locked` (default) | The binding's profile decides every request. A name is ignored. |
+| `allowed` | A request that names a profile of the spec is decided by that profile. |
+
+The word runs in a host that hands the engine the name a request states.
+No shipped host does yet.
+An SMG gateway and the standalone controller refuse a spec that writes it, in these words:
+
+<!-- refused -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  chat:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+  spread:
+    filter: [healthy, not-tried]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: chat
+    override: allowed
+```
+
+```text
+bindings[0].override: the profile override header is not in this build
+```
+
+A host that links the library says that it hands names when it validates the spec.
+There a request that names `spread` takes the next worker in rotation.
+A request that names no profile is decided by `chat`.
+
+- A named request is decided as the same spec would decide it with the binding's `profile` written as that name.
+- The binding's `sessions`, `routing_key`, `overload` and `shadow` stay. A key keeps its pins under either profile.
+- A request may name any profile of the spec that the binding could name. It cannot name one the validator would refuse there, such as a profile that a binding names as its `shadow`.
+- A name the binding cannot take declines the request under `profile-override`. The request takes the profile it names or none.
+- An empty name names no profile, and so does the binding's own profile's name.
+- A placement and a kept decision name the profile that decided.
+- The word belongs to the `single` plan. A spec that says `override: allowed` under `pd-pair` or `epd` is refused.
+- Such a spec is validated once more for each other profile when it is applied. A spec without the word pays nothing.
+
+**Who can name a profile today.**
+
+| Host | What it does |
+|---|---|
+| A host that links the library and decides in its own process | It says that it hands names (`StageRegistry::naming_profiles`). It hands the engine one with `InProcess::place_overriding`. |
+| An SMG gateway | It refuses a spec that says `override: allowed`. It reads no name from a request yet. |
+| The standalone controller | It refuses a spec that says `override: allowed`. Its frame carries no name. |
+| A host that decides over its own rows | It has no call that takes a name. Over the stock catalog it refuses the word. |
+
+This is not the gateway's routing-key override (`--routing-key-override`). That option writes a sessions rule for keyed requests.
+
 ### Reserved fields
 
 The validator checks each reserved field for shape and refuses its active use.
@@ -589,7 +647,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `match.header` | Any matcher. | `name` and `values`. |
 | `match.labels` | A list that is not empty. | Each label once. |
 | `canary` | Any block. | A `profile`, and exactly one of `percent` (1 to 100), `tenants` or `header`. |
-| `override` | `allowed`. | `locked` is the default. |
+| `override` | `allowed` in a host that hands the engine no name, and under `pd-pair` and `epd` in any host. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | `admission.enabled` | `true`. | |
 | `sessions.issue_session_id` | `true`. | |
 

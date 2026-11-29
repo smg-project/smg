@@ -1145,13 +1145,20 @@ pub const TARGET_WORKER: &str = "target-worker";
 /// it.
 pub const BINDING: &str = "binding";
 
+/// The name a request that names its profile is declined under
+/// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
+/// and the name is of no profile that binding could name. The call that
+/// takes a name says it (`InProcess::place_overriding`). A caller that
+/// reads the name may answer that no retry changes it.
+pub const PROFILE_OVERRIDE: &str = "profile-override";
+
 /// Whether `name` is one of the engine's own refusal words: a name the
 /// engine sheds or declines under that no stock stage bears. The registry
 /// takes a host's stage of such a name, and no document can name that
-/// stage, so a host asks this of a name before it ships a stage. The
-/// public [`BINDING`] and [`TARGET_WORKER`] are among the words. A stock
-/// stage's name is none of them: the registry itself refuses a host's
-/// stage under one. The name is matched whole and by case. A later
+/// stage, so a host asks this of a name before it ships a stage. The public
+/// [`BINDING`], [`TARGET_WORKER`] and [`PROFILE_OVERRIDE`] are among the
+/// words. A stock stage's name is none of them: the registry itself refuses
+/// a host's stage under one. The name is matched whole and by case. A later
 /// release may keep more names.
 #[must_use]
 pub fn refuses_under(name: &str) -> bool {
@@ -1307,12 +1314,13 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 28] = [
+pub(crate) const KEPT: [&str; 29] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
     TARGET_WORKER,
     BINDING,
+    PROFILE_OVERRIDE,
     VISION,
     REFERENCES,
     PIPELINE,

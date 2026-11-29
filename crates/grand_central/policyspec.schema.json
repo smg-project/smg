@@ -1419,7 +1419,7 @@
           ]
         },
         "override": {
-          "description": "Whether a request may name its profile (default `locked`).",
+          "description": "Whether a request may name the profile that decides it (default\n`locked`). `allowed` is the `single` plan's.",
           "$ref": "#/$defs/Override"
         },
         "admission": {
@@ -1875,15 +1875,15 @@
       ]
     },
     "Override": {
-      "description": "Whether a request may name its profile through the override header.",
+      "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",
       "oneOf": [
         {
-          "description": "The override header is honoured.",
+          "description": "A request that names a profile of the document is decided by it.\nUnder the `single` plan alone.",
           "type": "string",
           "const": "allowed"
         },
         {
-          "description": "The override header is ignored.",
+          "description": "The binding's profile decides every request: a name is ignored.",
           "type": "string",
           "const": "locked"
         }

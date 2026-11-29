@@ -17,7 +17,8 @@
 //!   text);
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
-//!   the validator's words: the guarantees page shows the two there are;
+//!   the validator's words: the guarantees page shows two, and the policy
+//!   spec's page one;
 //! - the three stage tables of the README and of the stages' page, each
 //!   between its `begin` and `end` marks, name the catalog's filters,
 //!   scorers and pickers: every name, no other, in the catalog's order;
@@ -152,8 +153,9 @@ const BENCHMARKS_DOCUMENTS: usize = 0;
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
 
-/// The documents the pages show refused: both stand on the guarantees page.
-const REFUSALS: usize = 2;
+/// The documents the pages show refused: two stand on the guarantees page
+/// and one on the policy spec's page.
+const REFUSALS: usize = 3;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that
