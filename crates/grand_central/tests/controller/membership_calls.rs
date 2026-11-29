@@ -626,6 +626,7 @@ async fn the_store_holds_the_rows_the_door_answered() {
                 consumer: false,
                 connector: "connector-a".to_owned(),
                 references: false,
+                contract: String::new(),
             }),
             // And a priority and a drain window of its own.
             priority: Some(-5),

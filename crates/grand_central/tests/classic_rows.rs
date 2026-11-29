@@ -1505,7 +1505,7 @@ fn an_encode_pair_sheet_with_a_prepared_input_encoder_loads_and_names_its_row() 
     );
     let skipped = |name: &str, place: usize| {
         format!(
-            "sheet: {name}: encoder {place} states the prepared-input form, which this crate's encode rule does not read: the row is not replayed"
+            "sheet: {name}: encoder {place} states the prepared-input form, and the row holds no contract for it: the row is not replayed"
         )
     };
     assert!(

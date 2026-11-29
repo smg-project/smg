@@ -1058,6 +1058,7 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             consumer: !producer,
             connector: CONNECTOR.to_owned(),
             references: false,
+            contract: String::new(),
         };
         let register = |spec: WorkerSpec, mode: Mode| {
             let mut operator = operator.clone();

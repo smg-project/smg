@@ -37,6 +37,11 @@
 //! demand or as its own. An encoder is held to no window and to no way of
 //! deciding a constraint: it runs neither the prompt nor the completion.
 //!
+//! A class that takes a prepared input places an item by the load its
+//! encoders hold ([`EncodeHandoff::PreparedInput`], [`under_the_bound`]):
+//! the law is the pass's own for that form, and no field of a policy spec
+//! turns it.
+//!
 //! A request held to places of a list takes a worker at one of them, on
 //! each of the three lists ([`Constraints::places`]). An encoder outside the
 //! encoders' places is not open to the request: no item is placed on it,
@@ -53,8 +58,8 @@ use crate::{
     engine::{
         decision::{
             Decision, Pick, ShedReason, Target, Trace, AFFINITY_COLUMN, BINDING, DECODE_VISION,
-            EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_MEDIA, ENCODE_SCOPE, ENCODE_VISION,
-            PLACES, TARGET_WORKER,
+            EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_ITEMS, ENCODE_MEDIA, ENCODE_SCOPE,
+            ENCODE_VISION, PLACES, TARGET_WORKER,
         },
         demands::{DemandFacts, Demands, References, UnmetDemand},
         sticky_sessions::SessionVerdict,
@@ -65,6 +70,7 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells},
     policies::consistent_hashing::{Head, LentRing},
+    store::EncodeHandoff,
     Draw,
 };
 
@@ -81,8 +87,9 @@ pub struct EncoderFacts {
     /// numbers the classes from 1 over the encoders it lends, as their
     /// first encoder stands.
     pub class: u32,
-    /// Its registration states the pushing form, with its role or without.
-    pub pushes: bool,
+    /// The form its registration states for the handoff, with its role or
+    /// without.
+    pub handoff: EncodeHandoff,
     /// It processes the references of an item itself.
     pub references: bool,
 }
@@ -115,6 +122,13 @@ pub struct EncodePool<'a> {
     /// either: read as stating nothing past its end, it would answer a
     /// host's mistake as an encoder that lacks a fact.
     pub demands: &'a [DemandFacts],
+    /// An encoder's limit of running requests as its registration states
+    /// it, by the encoder's place, and `u32::MAX` for one that states none.
+    /// Asked where the chosen class takes a prepared input and its profile
+    /// places a key under the load bound, of the encoders offered to that
+    /// key and of no other. `None` holds no encoder to a limit. The engine
+    /// of a host's own process reads each off its worker object.
+    pub(crate) limit: Option<&'a dyn Fn(usize) -> u32>,
 }
 
 /// The encode items of a request and what it asks for them.
@@ -516,6 +530,9 @@ pub(super) struct EncodeScratch {
     decodes: Admitted,
     /// The chosen class's open encoders that take the request's media.
     offered: Admitted,
+    /// The offered encoders a key may take under the load bound of a class
+    /// that takes a prepared input ([`under_the_bound`]).
+    bounded: Vec<u32>,
 }
 
 /// The encode classes of the encoders one decision reads: the classes with
@@ -893,7 +910,9 @@ fn encode_gap(encode: &EncodePool<'_>, wanted: &Wanted<'_>, any_member: bool) ->
     // its role: one that states no end, and one that states an end and is
     // off the request's wire. This test reads no wire, and so no runtime
     // of a demand.
-    if rows().any(|(at, (row, of))| of.pushes && wanted.references(at, *of) && wanted.vision(row)) {
+    let pushes = |of: &EncoderFacts| of.handoff == EncodeHandoff::Push;
+    if rows().any(|(at, (row, of))| pushes(of) && wanted.references(at, *of) && wanted.vision(row))
+    {
         return EC_COMPATIBLE;
     }
     if !encode.encoders.is_empty() && wanted.names_media() {
@@ -959,6 +978,60 @@ fn saturation(
         .max()?;
     let stage = hard().nth(last)?.name();
     (reason_of(stage) == ShedReason::Saturated).then_some(stage)
+}
+
+/// The factor of the load bound over the encoders' mean load, as a
+/// fraction: five fourths ([`under_the_bound`]).
+const BOUND_FACTOR: (u64, u64) = (5, 4);
+
+/// The load bound of a class that takes a prepared input: which of `rows`,
+/// the encoders offered to a key, the key may take, into `places` by their
+/// index, ascending. The law is the pass's own for that form, and no field
+/// of a policy spec turns it.
+///
+/// The ceiling is 1 while the rows' requests in flight sum under their
+/// number. Else it is five fourths of that sum plus one, over their number,
+/// rounded up. An encoder's cap is the lesser of the ceiling and its limit
+/// of running requests, which `limit` answers by a row's index. The key may
+/// take every encoder that holds fewer requests than its cap. Where none
+/// does it may take one: the least loaded, one under its limit ahead of one
+/// at it, and among equals the first in the rows' order from the key's
+/// place, `place` modulo their number.
+///
+/// Out of line: a class of another form never comes here.
+#[inline(never)]
+fn under_the_bound(
+    rows: &[Candidate],
+    limit: impl Fn(usize) -> u32,
+    place: u64,
+    places: &mut Vec<u32>,
+) {
+    places.clear();
+    let count = rows.len() as u64;
+    let Some(start) = place.checked_rem(count) else {
+        return;
+    };
+    let total: u64 = rows.iter().map(|row| u64::from(row.in_flight)).sum();
+    let (over, under) = BOUND_FACTOR;
+    let ceiling = if total < count {
+        1
+    } else {
+        (total.saturating_add(1).saturating_mul(over)).div_ceil(count.saturating_mul(under))
+    };
+    let below = |at: usize, row: &Candidate| {
+        u64::from(row.in_flight) < ceiling && row.in_flight < limit(at)
+    };
+    places.extend(
+        (0u32..)
+            .zip(rows)
+            .filter_map(|(at, row)| below(at as usize, row).then_some(at)),
+    );
+    if !places.is_empty() {
+        return;
+    }
+    let from = (0..rows.len()).map(|step| (start as usize + step) % rows.len());
+    let least = from.min_by_key(|&at| (rows[at].in_flight >= limit(at), rows[at].in_flight));
+    places.extend(least.map(|at| at as u32));
 }
 
 /// Whether a set holds `class`: by its bit, or by `far`, the ascending list
@@ -1055,6 +1128,24 @@ impl Engine {
     /// offered: the place its request states on a lent ring places no
     /// item. `placed` holds each placed key's encoder; a request without
     /// items reads no encoder and places none.
+    ///
+    /// Under a class that takes a prepared input
+    /// ([`EncodeHandoff::PreparedInput`]) a profile that places a key by
+    /// its text places one item under a load bound, which no field of a
+    /// policy spec turns. The ceiling is 1 while the offered encoders'
+    /// requests in flight sum under their number. Else it is five fourths
+    /// of that sum plus one, over their number, rounded up. An encoder's
+    /// cap is the lesser of the ceiling and its limit of running requests,
+    /// as its host states it. The profile places the key among the
+    /// encoders that hold fewer requests than their cap. Where none does,
+    /// the key goes to the least loaded, one under its limit ahead of one
+    /// at it. Among equals it goes to the first in the encoders' order
+    /// from the key's place: the place it states on the lent ring, or its
+    /// own fingerprint, modulo their number. Under any other profile the
+    /// item is placed over the encoders offered, with no bound. A request
+    /// that carries several items for such a class is declined under
+    /// `encode-items`, behind its pair, whose claims are taken back: the
+    /// pass spreads no items of that form.
     ///
     /// What this side cannot read truly is declined. A request with items
     /// names `encode-column` when a column of the encode pool is not one
@@ -1568,13 +1659,14 @@ impl Engine {
         let class = chosen.map_or(0, class_of);
         // The chosen class's opened encoders are offered to each key. A
         // key's constraints state no place, so the admission asks none and
-        // nothing holds a key off them.
-        let mut pushes = false;
+        // nothing holds a key off them. The encoders of one class state one
+        // form.
+        let mut form = EncodeHandoff::None;
         let kept = encoders.opened().iter().filter_map(|&at| {
             let at = at as usize;
             let (row, of) = (encode.encoders.get(at)?, encode.facts.get(at)?);
             (of.class == class).then(|| {
-                pushes = of.pushes;
+                form = of.handoff;
                 (at, row)
             })
         });
@@ -1595,9 +1687,18 @@ impl Engine {
             offered_lists = numbered;
             encode_cx = &offered_lists;
         }
-        let one = items.one.filter(|_| pushes);
+        let one = items.one.filter(|_| form == EncodeHandoff::Push);
         placed.one = one.is_some();
         let keys = one.as_ref().map_or(items.keys, std::slice::from_ref);
+        // A class that takes a prepared input places one item here. The
+        // items of a request that carries several are not spread yet: the
+        // request is declined behind its pair, whose claims go with it, and
+        // no item is placed on an encoder.
+        let prepared = form == EncodeHandoff::PreparedInput;
+        if prepared && keys.len() > 1 {
+            self.withdraw(facts, pick);
+            return declined(ENCODE_ITEMS);
+        }
         // What the ring lent for the items is asked for a key's text, by
         // the encode profile's word: the engine's two questions of the
         // profiles a request is placed by on a lent ring, asked of this
@@ -1612,6 +1713,17 @@ impl Engine {
             };
             Some((ring, asked))
         });
+        // Under a prepared input a profile that places a key by its text
+        // holds the key to the encoders under the load bound. Any other
+        // profile runs over the encoders offered, as for every other form.
+        // Such a profile holds a scorer, so a host that fills its rows with
+        // no read of a worker object never does so under it: the counts
+        // the bound reads are the objects' own.
+        let bounded = prepared && self.key_place_of((Some(usize::from(index)), None));
+        let limit = |at: usize| {
+            let stated = encode.limit?;
+            Some(stated(offered.origin(at as u32) as usize))
+        };
         // Each key draws its own sequence, derived from the request's seed.
         let mut seeds = Draw::new(Draw::new(facts.seed).next_u64());
         for key in keys {
@@ -1627,6 +1739,26 @@ impl Engine {
                 Some((ring, at)) => (Some(*ring), at),
                 None => (None, &[]),
             };
+            // The encoders the key may take under the bound, stated as the
+            // places of its run: the engine's own rule for a request held
+            // to a part of its list, whatever the profile lists. The key's
+            // place among them is the one it states on the lent ring, and
+            // its own fingerprint where it states none. With every encoder
+            // under its cap the run is the one of any other form.
+            let held;
+            let mut encode_cx = encode_cx;
+            if bounded {
+                let at = ring_positions.first().copied().unwrap_or(key.hash);
+                let limit = |row| limit(row).unwrap_or(u32::MAX);
+                under_the_bound(offered_rows, limit, at, &mut side.bounded);
+                if side.bounded.len() != offered_rows.len() {
+                    held = Constraints {
+                        places: Some(&side.bounded),
+                        ..*encode_cx
+                    };
+                    encode_cx = &held;
+                }
+            }
             let key_facts = RequestFacts {
                 session_key: *key,
                 seed: seeds.next_u64(),

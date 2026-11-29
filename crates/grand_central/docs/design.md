@@ -3399,7 +3399,7 @@ request ──> route (HTTP or gRPC, any family)
 
   A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand. A pair on the prepared-input handoff reads the 501 below.
 
-  Two fleets differ from classic there, and both are **[planned]**. Encoders that hand a prepared input on are of no class the engine reads. Where the pair so placed is theirs, the request reads the 501 `encode_under_grand_central`, as every request with an item did before.
+  Two fleets differ from classic there, and both are **[planned]**. The stage states no end for encoders that hand a prepared input on, so they are of no class the engine reads there. The engine's class rule reads that form, and its encode pass places one item of it (`EncodeHandoff::PreparedInput`). Where the pair so placed is theirs, the request reads the 501 `encode_under_grand_central`, as every request with an item did before.
 
   The second is a fleet with no shed option and an encoder over its overload thresholds. Classic may use that encoder where no encoder under them serves a pair it can place. A profile that lists the overload filter steers no item to it (section 5.6, step 8). So classic places the request where the engine's reads the 503, or the two place it on two pairs.
 

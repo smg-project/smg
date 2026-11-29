@@ -9,6 +9,9 @@
 //! an encoder hands to the prefills that state the same end.** An end is
 //! the worker's runtime, the form its registration states for the handoff
 //! ([`EncodeHandoff`]) and, under a push, the connector it states its role on.
+//! Under a prepared input an end is the runtime, the form and the contract
+//! the worker states ([`EncodeOffer::contract`]): a worker that states no
+//! contract states no end, as a push with no connector states none.
 //! The encoders of one end are one class, a prefill names the class of its
 //! end, and no item is handed across two classes.
 //!
@@ -29,18 +32,18 @@
 //! derivation, so a number is read with the classes of one derivation,
 //! never compared across two and never kept.
 //!
-//! Every value here is opaque text: a runtime and a connector are compared
-//! for equality and never interpreted. Deriving an offer from what an
-//! engine reports is the registration handshake's.
+//! Every value here is opaque text: a runtime, a connector and a contract
+//! are compared for equality and never interpreted. Deriving an offer from
+//! what an engine reports is the registration handshake's.
 //!
 //! What a stated value is follows the pairing rule
 //! ([`pairing`](crate::store::pairing)): a runtime's name is compared as
 //! it is handed and is never read, and an empty one is unknown. Whoever
 //! makes a member hands the reading: a worker host hands the worker
 //! crate's reading of a row's engine kind, and the row's own text where
-//! that crate does not know the kind. A connector is free text,
-//! which the store's door normalizes once a write
-//! ([`EncodeOffer::normalized`]), so a blank one states no connector.
+//! that crate does not know the kind. A connector is free text, and so is
+//! a contract. The store's door normalizes both once a write
+//! ([`EncodeOffer::normalized`]), so a blank one states none.
 //!
 //! The two facts a registration states, the form and the offer, are the
 //! types of the store's worker record and stand with it
@@ -89,15 +92,16 @@ enum Part {
     Prefill,
 }
 
-/// A worker's end: its runtime, the form and, under a push, the connector.
-/// No end holds an empty name, and a rendezvous has no connector at all: a
-/// key is compared once a worker, and two empty names compare slowly in
-/// some C libraries' vectorized `memcmp`.
+/// A worker's end: its runtime, the form and one text more, the connector
+/// under a push and the contract under a prepared input. No end holds an
+/// empty name, and a rendezvous has no text at all: a key is compared once
+/// a worker, and two empty names compare slowly in some C libraries'
+/// vectorized `memcmp`.
 type End<'a> = (&'a str, EncodeHandoff, Option<&'a str>);
 
 /// The end `member` states as `part`, or `None` when it states none: no
-/// form, an unknown runtime, or under a push no role of that part on a
-/// connector.
+/// form, an unknown runtime, under a push no role of that part on a
+/// connector, or under a prepared input no contract.
 fn end<'a>(member: &EncodeMember<'a>, part: Part) -> Option<End<'a>> {
     let runtime = known(member.runtime)?;
     let offer = member.offer;
@@ -111,6 +115,10 @@ fn end<'a>(member: &EncodeMember<'a>, part: Part) -> Option<End<'a>> {
             };
             let connector = offer.connector.as_deref().filter(|name| !name.is_empty())?;
             stated.then_some((runtime, EncodeHandoff::Push, Some(connector)))
+        }
+        EncodeHandoff::PreparedInput => {
+            let contract = offer.contract.as_deref().filter(|text| !text.is_empty())?;
+            Some((runtime, EncodeHandoff::PreparedInput, Some(contract)))
         }
     }
 }
@@ -249,9 +257,8 @@ impl EncodeClasses {
     ///
     /// An encoder's class is the one it has here: `0` where it states no
     /// end, where there is no class, and for an offer past the encoders
-    /// derived. It pushes where its registration states the pushing form,
-    /// with its role or without. It takes an item's references where its
-    /// offer says so.
+    /// derived. Its form is the one its registration states, with its role
+    /// or without. It takes an item's references where its offer says so.
     ///
     /// A host that holds its own lists of workers writes these for its
     /// encoders by this one rule.
@@ -264,7 +271,7 @@ impl EncodeClasses {
             .enumerate()
             .map(|(at, offer)| EncoderFacts {
                 class: self.encoders.get(at).copied().unwrap_or(0),
-                pushes: offer.handoff == EncodeHandoff::Push,
+                handoff: offer.handoff,
                 references: offer.references,
             });
         stated.collect()

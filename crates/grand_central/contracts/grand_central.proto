@@ -942,10 +942,10 @@ message PairingDescriptor {
 }
 
 // A worker's end of the encode handoff, with its two EC roles: the form its
-// registration states and, under a push, the connector the role is stated
-// on. A pairing descriptor's connector is the pair's, and no part of this.
-// A host derives from the offers of its workers which encoders hand an item
-// to which prefills.
+// registration states, under a push the connector the role is stated on,
+// and under a prepared input the contract. A pairing descriptor's connector
+// is the pair's, and no part of this. A host derives from the offers of its
+// workers which encoders hand an item to which prefills.
 message EncodeOffer {
   // Unspecified is no end, as a registration that names no form reads.
   EncodeHandoff handoff = 1;
@@ -960,6 +960,11 @@ message EncodeOffer {
   string connector = 4;
   // The worker, an encoder, processes an item's references itself.
   bool references = 5;
+  // The contract the worker states for a prepared input: any text its host
+  // composes, compared whole and never parsed, under the connector's rules.
+  // It is read under a prepared input alone, where a worker that states
+  // none hands to nobody. Empty, or blank in a registration, states none.
+  string contract = 6;
 }
 
 // How an encoder hands an encoded item to a prefill.
@@ -969,6 +974,11 @@ enum EncodeHandoff {
   ENCODE_HANDOFF_PUSH = 1;
   // The encoder and the prefill meet at a rendezvous.
   ENCODE_HANDOFF_RENDEZVOUS = 2;
+  // The encoder hands the prefill a prepared input, under one contract. A
+  // build that does not know this word refuses a registration or a told
+  // row that states it: every controller and standby is upgraded before a
+  // worker states it.
+  ENCODE_HANDOFF_PREPARED_INPUT = 3;
 }
 
 // Per-worker overrides over the spec's defaults; unset means the spec's value.

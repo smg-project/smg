@@ -195,8 +195,9 @@ request's items as one key, a hash of them, so such an answer has one key howeve
 `consistent_hashing` a key's encoder is the owner the gateway's ring gives it among the encoders offered; another
 ring gives the same key another of them.
 
-A `handoff` is `push`, `rendezvous` or `prepared_input`. This crate's encode rule reads the first two. A row with an
-encoder of the third loads with its sheet and is not replayed: the replay names the row as a defect.
+A `handoff` is `push`, `rendezvous` or `prepared_input`. A row states what this crate's encode rule reads of the
+first two, and no contract for the third. A row with an encoder of the third loads with its sheet and is not
+replayed: the replay names the row as a defect.
 
 The rows of `pair_select.json` are sequence rows and drawn rows whose pick is a pair. A row names the policy each
 pool runs under (`power_of_two` carries its load metric after a colon), whether shedding is on and, when the row

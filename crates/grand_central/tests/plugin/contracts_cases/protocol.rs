@@ -782,6 +782,7 @@ const MEMBERSHIP_FIELDS: &[(&str, &[ResumeField])] = &[
             ("consumer", 3, Type::Bool),
             ("connector", 4, Type::String),
             ("references", 5, Type::Bool),
+            ("contract", 6, Type::String),
         ],
     ),
     (
@@ -895,7 +896,10 @@ fn the_membership_fields_are_pinned() {
     assert_eq!(typed, [".smg.policy.v1.EncodeHandoff"]);
     assert_eq!(
         enum_values(controller, "EncodeHandoff"),
-        Some(proto_enum("ENCODE_HANDOFF", &["Push", "Rendezvous"]))
+        Some(proto_enum(
+            "ENCODE_HANDOFF",
+            &["Push", "Rendezvous", "PreparedInput"]
+        ))
     );
 
     // The two thresholds no judge read left the message: their numbers and

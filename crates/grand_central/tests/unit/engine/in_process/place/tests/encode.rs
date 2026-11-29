@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     engine::{decision_engine::DecodeRefused, EncoderFacts},
+    store::EncodeHandoff,
     tracking::lease::TransportClass,
 };
 
@@ -126,7 +127,7 @@ type Said<'a> = (&'a [EncoderFacts], &'a [u32]);
 /// What an encoder of the one encode class states: no push, no references.
 const PLAIN: EncoderFacts = EncoderFacts {
     class: 1,
-    pushes: false,
+    handoff: EncodeHandoff::Rendezvous,
     references: false,
 };
 
@@ -264,7 +265,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     }
     // The one encoder pushes, takes references and hands to the prefill.
     let pushes = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         references: true,
         ..PLAIN
     }];
@@ -486,7 +487,7 @@ fn items_handed_as_one_are_placed_on_one_encoder_and_the_placement_says_so() {
         ..EncodeItems::default()
     };
     let pushing = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         ..PLAIN
     }; 2];
     let request = asking(three.lists((&pushing, &[1])), items);

@@ -132,6 +132,7 @@ fn full() -> WorkerRow {
             consumer: false,
             connector: Some("connector-a".to_owned()),
             references: true,
+            contract: Some("contract-a".to_owned()),
         },
         priority: -5,
         drain_settle_secs: Some(45),

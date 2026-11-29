@@ -37,10 +37,11 @@ use crate::{
         },
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry, Best},
-    store::GatewayId,
+    store::{EncodeHandoff, GatewayId},
     tracking::lease::{EventSet, Lease, LeaseId, Side},
 };
 
+mod prepared_input;
 mod signals;
 
 /// A host's reads of its own admission, as two tests of a place: whether
@@ -758,7 +759,11 @@ impl Enc {
     /// What its host says of its handoff: an encoder of class 1.
     fn facts(self) -> EncoderFacts {
         EncoderFacts {
-            pushes: self.pushes,
+            handoff: if self.pushes {
+                EncodeHandoff::Push
+            } else {
+                EncodeHandoff::Rendezvous
+            },
             references: self.references.is_some(),
             ..of(1)
         }

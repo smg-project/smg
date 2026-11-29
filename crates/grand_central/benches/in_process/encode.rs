@@ -446,7 +446,6 @@ pub(super) fn runs(run: &Run) -> bool {
     sees.vision = true;
     let mut class = EncoderFacts::default();
     class.class = 1;
-    class.pushes = false;
     class.references = false;
     let sides = Sides {
         classes: PartnerClasses::number(decodes.len(), every),
