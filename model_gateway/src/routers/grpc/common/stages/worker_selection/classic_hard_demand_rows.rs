@@ -522,11 +522,14 @@ impl Bed {
             connection: transport.mode(),
             requires_media_refs: request.refs.is_some(),
             pipeline: pin,
+            hints: false,
         });
         let media = MediaDemands {
             media_refs: request.refs.is_some(),
             vision: request.vision,
             pipeline: pin,
+            refs_stripped_decode: false,
+            hints: false,
         };
         let context = request
             .window
@@ -543,7 +546,7 @@ impl Bed {
         let admits: Option<CandidateFilter<'_>> = decided_on.is_some().then_some(&alike);
         let mut placed = BTreeSet::new();
         for _ in 0..ROUNDS * self.workers.len().max(1) {
-            let Some(worker) = self.stage.select_regular(
+            let worker = match self.stage.select_regular(
                 MODEL,
                 context,
                 media,
@@ -556,12 +559,15 @@ impl Bed {
                 None,
                 wire,
                 &[],
-            ) else {
-                assert!(placed.is_empty(), "a request placed once is placed again");
-                let refusal = self
-                    .stage
-                    .context_selection_failure(MODEL, wire, media, context);
-                return refused(refusal).await;
+            ) {
+                Ok(worker) => worker,
+                Err(miss) => {
+                    assert!(placed.is_empty(), "a request placed once is placed again");
+                    let refusal = self
+                        .stage
+                        .context_selection_failure(MODEL, wire, media, context, miss);
+                    return refused(refusal).await;
+                }
             };
             let at = self
                 .workers

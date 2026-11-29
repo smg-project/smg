@@ -20,7 +20,9 @@ use crate::{
         shown_hashes, shown_size,
     },
     service::proto,
-    tracking::lease::{wire, Lease, LeaseKind, Membership, Outcome, ReleaseReason, Side, Signal},
+    tracking::lease::{
+        wire, Lease, LeaseId, LeaseKind, Membership, Outcome, ReleaseReason, Side, Signal,
+    },
 };
 
 /// The stage bits of the protocol, as `Stage` numbers them.
@@ -321,6 +323,20 @@ pub(crate) fn stamp(
 // --- the lifecycle ---------------------------------------------------------
 
 fn lease(l: &Lease, exposure: &Exposure) -> proto::Lease {
+    // The id says who minted it, as the contract lays an id out
+    // (`LeaseOrigin`): a gateway's own id carries its bit and no term, and
+    // a controller's holds the term that minted it. A lease's origin is
+    // read here as its id's minter. The contract parts the two for one
+    // lease, a gateway's fallback that a controller re-minted (its origin
+    // stays LOCAL), and no controller re-mints one yet.
+    let (origin, term) = if l.id.0 & LeaseId::OWN == 0 {
+        (
+            proto::LeaseOrigin::Controller,
+            l.id.0 >> LeaseId::MINTED_UNDER,
+        )
+    } else {
+        (proto::LeaseOrigin::Local, 0)
+    };
     proto::Lease {
         id: l.id.0,
         kind: (match l.kind {
@@ -335,14 +351,9 @@ fn lease(l: &Lease, exposure: &Exposure) -> proto::Lease {
             Reveal::Hash | Reveal::Plain => l.session.get(),
         },
         tokens: l.prompt_size(),
-        term: 0,
+        term,
         dispatch_ttl_ms: 0,
-        // Bit 63 set is a gateway-minted lease (the design's two id spaces).
-        origin: (if l.id.0 >> 63 == 1 {
-            proto::LeaseOrigin::Local
-        } else {
-            proto::LeaseOrigin::Controller
-        }) as i32,
+        origin: origin as i32,
     }
 }
 

@@ -60,8 +60,8 @@ impl EngineBuilder {
 
     /// The count of sends that an earlier profile's stages asked for under
     /// `settings`. A later profile under the same two settings reads that
-    /// one: the engine records a send in every count, so two counts under
-    /// one pair of settings would hold the same sends.
+    /// one: the engine tells every count each send it counts, so two counts
+    /// under one pair of settings would be told the same sends.
     pub(crate) fn sent_under(&self, settings: SentSettings) -> Option<Arc<DispatchCredit>> {
         let mut counts = self.sent_credits.iter();
         counts.find(|count| count.settings == settings).cloned()
@@ -104,7 +104,9 @@ impl Engine {
     /// their stages read, the build's age limit of load reports and the
     /// number of its stage table. A decision by rank checks a report's age
     /// by that limit, and no call changes it after: an engine made in code
-    /// ([`Engine::new`]) checks none.
+    /// ([`Engine::new`]) checks none. The build's pickers are its stage
+    /// table's, and the engine is told so here
+    /// ([`Engine::made_by_a_catalog`]): one made in code is not.
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,
@@ -114,6 +116,7 @@ impl Engine {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
         engine.max_report_age_ms = build.max_report_age_ms;
         engine.sent_credits = build.sent_credits;
+        engine.made_by_a_catalog();
         #[cfg(feature = "in-process")]
         {
             engine.sent_of = build.sent_of;

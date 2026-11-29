@@ -20,7 +20,9 @@ use llm_multimodal::{
 };
 use llm_tokenizer::TokenizerTrait;
 use openai_protocol::worker::MmProcessingMode;
-use smg_grpc_client::{sglang_proto as sglang, vllm_proto as vllm, WorkerMediaFault};
+use smg_grpc_client::{
+    sglang_proto as sglang, vllm_proto as vllm, MediaItemHints, WorkerMediaFault,
+};
 use smg_worker::{
     connection::http_client::build_with,
     identity::basic::{RuntimeType, WorkerType},
@@ -111,7 +113,8 @@ pub struct WorkerMediaSettings {
     /// loader the engine registers for its processor class, none for a
     /// sampler that never followed a loader): a spec that samples the way a
     /// loader does would otherwise sample a clip differently from the engine's
-    /// own server.
+    /// own server. The interval walk is refused none and takes the rate a
+    /// `video.fps` entry states (`interval_walk_start_fps`).
     pub video_loader_rule: Option<String>,
     /// The engine's encoder budget: the most feature tokens it can place for
     /// one media item (vLLM's encoder-cache budget, the "budget of N tokens"
@@ -183,7 +186,9 @@ fn default_loader_reads(entry: &str) -> bool {
 /// stamps of a clip without decoder timing). A key one of these loaders
 /// ignores (`min_frames` for the walk, `temporal_patch_size` for the spread)
 /// is refused with the others rather than telling the per-class loaders apart
-/// by key.
+/// by key. The interval walk ([`FrameSampling::Interval`]) is the walk of
+/// such a loader as well, one that reads the rate alone of these keys: no
+/// rule refuses it, and it follows the rate ([`interval_walk_start_fps`]).
 fn loader_rule_conflict(
     rule: Option<&str>,
     spec_name: &str,
@@ -211,6 +216,43 @@ fn loader_rule_conflict(
          inprocess or redis",
         conflicting.join("; ")
     ))
+}
+
+/// The rate the reported loader rules state for the interval walk
+/// ([`FrameSampling::Interval`]): the engine's loader for that walk reads the
+/// `fps` of the media kwargs as its rate, so the engine's own server walks a
+/// clip at the rate its start states, and the pipeline does the same. A value
+/// that is no number inside the range a part's own rate is held to is no
+/// rate: the walk keeps the spec's default, as under a start that states
+/// none, and says so in one warning that names the key and the range. The
+/// engine's own default, `-1`, alone gets no warning: it states no rate. No
+/// other sampler takes a rate from the rules: [`loader_rule_conflict`]
+/// refuses the loader-style ones, and the rest never followed a loader.
+fn interval_walk_start_fps(rule: Option<&str>, sampling: FrameSampling) -> Option<f64> {
+    if sampling != FrameSampling::Interval {
+        return None;
+    }
+    let stated = rule?
+        .split("; ")
+        .find_map(|entry| {
+            entry
+                .trim()
+                .strip_prefix(LOADER_FLAG_RULE)?
+                .strip_prefix("video.fps=")
+        })?
+        .trim();
+    match stated.parse::<f64>() {
+        Ok(fps) if llm_multimodal::sample_fps_in_range(fps) => Some(fps),
+        Ok(-1.0) => None,
+        _ => {
+            warn!(
+                stated,
+                "the video.fps of the engine's start is no rate from 0.2 to 5, the range the \
+                 interval walk takes; the walk keeps the processor's default rate"
+            );
+            None
+        }
+    }
 }
 
 /// What set a modality's effective per-request item limit.
@@ -332,21 +374,25 @@ fn check_item_counts(
     Ok(())
 }
 
-/// One `media_refs` item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One `media_refs` item, with the per-item hints the request carried, which
+/// the pipeline applies and bounds as it does on the Router.
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkerMediaItem {
     pub modality: Modality,
     pub url: String,
     pub detail: Option<ImageDetail>,
+    pub hints: MediaItemHints,
 }
 
 impl WorkerMediaItem {
-    /// Construct a plain item without per-item image detail overrides.
+    /// Construct a plain item without per-item image detail overrides or
+    /// hints.
     pub fn new(modality: Modality, url: String) -> Self {
         Self {
             modality,
             url,
             detail: None,
+            hints: MediaItemHints::default(),
         }
     }
 }
@@ -604,7 +650,10 @@ impl WorkerMediaPipeline {
             settings.max_items,
             modality_limit_override,
         );
-        if serves_video(&item_limits) {
+        // Both reads of the loader rule stand behind this one test: a
+        // pipeline that is never handed a video walks no clip, so the rate
+        // its start states is not read and a dropped one draws no warning.
+        let video_start_fps = if serves_video(&item_limits) {
             if let Some(message) = loader_rule_conflict(
                 settings.video_loader_rule.as_deref(),
                 spec_name,
@@ -612,7 +661,10 @@ impl WorkerMediaPipeline {
             ) {
                 anyhow::bail!(message);
             }
-        }
+            interval_walk_start_fps(settings.video_loader_rule.as_deref(), video_sampling)
+        } else {
+            None
+        };
         // The processors of the modalities the pipeline serves are built here,
         // so a preprocessor config they cannot serve stops the engine's start
         // rather than failing its requests.
@@ -678,6 +730,7 @@ impl WorkerMediaPipeline {
             drain_fetches_on_error: true,
             inflight: None,
             video_frame_budget: settings.video_frame_budget,
+            video_start_fps,
             // The worker processes its own requests' media: no router's
             // mode applies.
             pixels_go_to: WorkerType::Regular,
@@ -957,7 +1010,9 @@ impl WorkerMediaPipeline {
     /// the worker as the flag's owner: the router relays the refusal in its
     /// 400, and its own per-item input bound (`SMG_*_MAX_INPUT_BYTES`, 256 MiB
     /// by default) is checked earlier with a message of its own, so a reader
-    /// of either knows which launcher to set.
+    /// of either knows which launcher to set. The item's hints become the
+    /// part's, as the Router's request would have carried them; a sampling
+    /// rate on an image is refused, since an image part has none.
     fn part(
         &self,
         index: usize,
@@ -981,18 +1036,25 @@ impl WorkerMediaPipeline {
                 )));
             }
         }
+        let hints = item.hints;
         Ok(match item.modality {
+            Modality::Image if hints.fps.is_some() => {
+                return Err(WorkerMediaError::Invalid(format!(
+                    "media_refs[{index}]: fps is a video hint; an image takes max_long_side_pixel \
+                     alone"
+                )))
+            }
             Modality::Image => MediaContentPart::ImageUrl {
                 url: Arc::new(item.url),
                 detail: item.detail,
-                max_long_side_pixel: None,
+                max_long_side_pixel: hints.max_long_side_pixel,
                 uuid: None,
             },
             Modality::Video => MediaContentPart::VideoUrl {
                 url: Arc::new(item.url),
                 uuid: None,
-                fps: None,
-                max_long_side_pixel: None,
+                fps: hints.fps,
+                max_long_side_pixel: hints.max_long_side_pixel,
             },
             other => {
                 return Err(WorkerMediaError::Invalid(format!(
@@ -1991,6 +2053,28 @@ mod tests {
                 output.batches[0].pixel_values.as_ref().unwrap().shape,
                 vec![(tokens * 4) as u32, 1176]
             );
+            // The same cap on the worker's own item is applied as the router
+            // applies it below.
+            let hinted = WorkerMediaItem {
+                hints: MediaItemHints {
+                    max_long_side_pixel: Some(1000),
+                    fps: None,
+                },
+                ..item.clone()
+            };
+            let worker_side = pipeline
+                .process(vec![1, 32000, 2], vec![hinted], false)
+                .await
+                .unwrap();
+            assert_eq!(
+                worker_side
+                    .prompt_token_ids
+                    .iter()
+                    .filter(|&&id| id == 32000)
+                    .count(),
+                router_tokens,
+                "{width}x{height}: the worker applies the item's cap"
+            );
             // The router also accepts a non-grid request cap, before handing
             // the aligned dimensions to the same cached image processor.
             let plan = MediaPlan::new(vec![MediaContentPart::ImageUrl {
@@ -2072,6 +2156,130 @@ mod tests {
         }
         std::fs::remove_file(config).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// The hints of `max_long_side_pixel` and `fps`.
+    fn hints(max_long_side_pixel: Option<u32>, fps: Option<f64>) -> MediaItemHints {
+        MediaItemHints {
+            max_long_side_pixel,
+            fps,
+        }
+    }
+
+    /// An item's hints become its content part's, as the Router's request
+    /// would carry them; a sampling rate on an image is refused before any
+    /// fetch, since an image part has none.
+    #[tokio::test]
+    async fn an_items_hints_become_its_content_parts() {
+        let (_dir, pipeline) = glm_video_test_pipeline().await;
+        let image = WorkerMediaItem {
+            hints: hints(Some(504), None),
+            ..WorkerMediaItem::new(Modality::Image, "https://a/1.png".to_string())
+        };
+        let MediaContentPart::ImageUrl {
+            max_long_side_pixel,
+            ..
+        } = pipeline.part(0, image.clone()).unwrap()
+        else {
+            panic!("an image item is an image part");
+        };
+        assert_eq!(max_long_side_pixel, Some(504));
+        let video = WorkerMediaItem {
+            hints: hints(Some(1008), Some(2.0)),
+            ..WorkerMediaItem::new(Modality::Video, "https://a/1.mp4".to_string())
+        };
+        let MediaContentPart::VideoUrl {
+            max_long_side_pixel,
+            fps,
+            ..
+        } = pipeline.part(1, video).unwrap()
+        else {
+            panic!("a video item is a video part");
+        };
+        assert_eq!((max_long_side_pixel, fps), (Some(1008), Some(2.0)));
+        let error = pipeline
+            .part(
+                2,
+                WorkerMediaItem {
+                    hints: hints(Some(504), Some(2.0)),
+                    ..image
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, WorkerMediaError::Invalid(message) if message.contains("fps is a video hint")),
+            "{error}"
+        );
+    }
+
+    /// The worker holds an item's hints to the bounds the Router's pipeline
+    /// holds them to, as the request's own media fault the Router answers a
+    /// 400 `invalid_multimodal_request` for: a video's rate outside 0.2 to
+    /// 5 fps, a frame cap outside 150 to 3584 pixels or off the 28-pixel
+    /// grid, an image cap off that grid. A process with no video decoder
+    /// refuses a video part up front, so the video cases run where ffmpeg
+    /// and ffprobe are installed and skip elsewhere; the image case runs on
+    /// every host.
+    #[tokio::test]
+    async fn a_hint_out_of_the_pipelines_bounds_is_the_requests_media_fault() {
+        let (_dir, pipeline) = glm_video_test_pipeline().await;
+        let videos_decode = video_tools_available();
+        let video = |hinted| WorkerMediaItem {
+            hints: hinted,
+            ..testsrc_video_item()
+        };
+        let image = |hinted| WorkerMediaItem {
+            hints: hinted,
+            ..blank_png_item()
+        };
+        for (name, item, prompt) in [
+            ("fps below the range", video(hints(None, Some(0.1))), 32003),
+            ("fps above the range", video(hints(None, Some(6.0))), 32003),
+            (
+                "fps not a number",
+                video(hints(None, Some(f64::NAN))),
+                32003,
+            ),
+            (
+                "frame cap below the range",
+                video(hints(Some(140), None)),
+                32003,
+            ),
+            (
+                "frame cap above the range",
+                video(hints(Some(3612), None)),
+                32003,
+            ),
+            (
+                "frame cap off the grid",
+                video(hints(Some(1000), None)),
+                32003,
+            ),
+            (
+                "image cap off the grid",
+                image(hints(Some(500), None)),
+                32000,
+            ),
+        ] {
+            if item.modality == Modality::Video && !videos_decode {
+                continue;
+            }
+            let error = pipeline
+                .process(vec![1, prompt, 2], vec![item], false)
+                .await
+                .expect_err(name);
+            assert!(
+                matches!(
+                    error,
+                    WorkerMediaError::Media {
+                        fault: WorkerMediaFault::Client,
+                        code: MediaErrorCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "{name}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2241,6 +2449,15 @@ mod tests {
         assert_eq!(
             loaded.video_preprocessor_config.as_ref().unwrap().do_resize,
             Some(false)
+        );
+        // The family's entry stamps a video only where its config carries the mark.
+        assert_eq!(
+            loaded
+                .video_preprocessor_config
+                .as_ref()
+                .unwrap()
+                .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY),
+            Some(true)
         );
         // Independent day-0 source resize: 112², 504², 1036², and 2016x112.
         for (width, height, tokens) in [
@@ -2451,6 +2668,112 @@ mod unsupported_model_tests {
             );
         }
         assert_eq!(loader_rule_conflict(None, "gemma4", loader), None);
+    }
+
+    /// A start that states a loader rate walks a clip of the interval walk at
+    /// that rate, the rate the engine's own loader reads: a clip of twelve
+    /// seconds gives 25 frames at the rate 2 where the spec's default of 1
+    /// gives 13.
+    /// A value the loader takes for no rate, a start that states none and
+    /// every other sampler keep the default.
+    #[tokio::test]
+    async fn the_interval_walk_follows_the_rate_the_start_states() {
+        let dir = tempfile::Builder::new()
+            .prefix("minimax-m3-")
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"minimax_m3_vl","image_token_index":32000,"video_token_index":32003}"#,
+        )
+        .unwrap();
+        let settings = WorkerMediaSettings {
+            video_loader_rule: Some("--media-io-kwargs video.fps=2".to_string()),
+            ..pipeline_settings(dir.path().to_str().unwrap())
+        };
+        let tokenizer = Arc::new(MockTokenizer::new().with_tokens(&[
+            ("]<]image[>[", 32000),
+            ("]<]start of image[>[", 32001),
+            ("]<]end of image[>[", 32002),
+            ("]<]video[>[", 32003),
+        ]));
+        let pipeline = WorkerMediaPipeline::new(settings, tokenizer).await.unwrap();
+        assert_eq!(pipeline.components.video_start_fps, Some(2.0));
+        let frames = |sample_fps| {
+            let walk = llm_multimodal::VideoFetchConfig {
+                sample_fps,
+                sampling: FrameSampling::Interval,
+                ..Default::default()
+            };
+            llm_multimodal::media::sampled_frame_indices(360, 30.0, walk).len()
+        };
+        assert_eq!((frames(1.0), frames(2.0)), (13, 25));
+
+        let stated = "--media-io-kwargs video.fps=2";
+        for (rule, rate) in [
+            (Some(stated), Some(2.0)),
+            (
+                Some("VLLM_VIDEO_LOADER_BACKEND=opencv_dynamic; --media-io-kwargs video.fps=0.5"),
+                Some(0.5),
+            ),
+            (Some("--media-io-kwargs video.fps=-1"), None),
+            (Some("--media-io-kwargs video.fps=10"), None),
+            (Some("--media-io-kwargs video.fps=fast"), None),
+            (Some("--media-io-kwargs video.num_frames=8"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                interval_walk_start_fps(rule, FrameSampling::Interval),
+                rate,
+                "{rule:?}"
+            );
+        }
+        assert_eq!(
+            interval_walk_start_fps(Some(stated), FrameSampling::Even),
+            None
+        );
+    }
+
+    /// A stated rate the interval walk does not take is named in one warning
+    /// with its key and the range, zero and the negatives too. The engine's
+    /// own default, `-1`, and a rate inside the range, its edges included,
+    /// stay silent.
+    #[test]
+    fn a_start_rate_the_interval_walk_does_not_take_is_warned() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        for (stated, rate, warned) in [
+            ("0.2", Some(0.2), false),
+            ("5", Some(5.0), false),
+            ("-1", None, false),
+            ("-1.0", None, false),
+            ("0", None, true),
+            ("-2", None, true),
+            ("0.19", None, true),
+            ("5.01", None, true),
+            ("NaN", None, true),
+            ("fast", None, true),
+        ] {
+            let rule = format!("--media-io-kwargs video.fps={stated}");
+            assert_eq!(
+                interval_walk_start_fps(Some(&rule), FrameSampling::Interval),
+                rate,
+                "{stated}"
+            );
+            let field = format!("stated=\"{stated}\"");
+            logs.assert(|lines: &[&str]| {
+                let said: Vec<&&str> = lines.iter().filter(|line| line.contains(&field)).collect();
+                let named = said
+                    .iter()
+                    .filter(|line| line.contains("video.fps") && line.contains("0.2 to 5"))
+                    .count();
+                if (said.len(), named) == (usize::from(warned), usize::from(warned)) {
+                    Ok(())
+                } else {
+                    Err(format!("{stated}: {said:?}"))
+                }
+            });
+        }
     }
 
     /// A family on the engine's default loader passes the rules that loader
@@ -2712,5 +3035,47 @@ mod unsupported_model_tests {
         assert!(!serves_video(&HashMap::new()), "no video in the spec");
         assert!(!serves_video(&at(0)), "an engine limit of 0");
         assert!(serves_video(&at(1)));
+    }
+
+    /// Nor is the rate the start states read there: a value the interval
+    /// walk does not take draws no warning from a pipeline that walks no
+    /// clip, and the one warning from a pipeline that can be handed one.
+    #[tokio::test]
+    async fn a_start_rate_is_read_only_where_a_video_can_be_handed_in() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        let dir = tempfile::Builder::new()
+            .prefix("minimax-m3-")
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"minimax_m3_vl","image_token_index":32000,"video_token_index":32003}"#,
+        )
+        .unwrap();
+        for (stated, video_limit, warnings) in [("7", Some(0), 0), ("9", None, 1)] {
+            let settings = WorkerMediaSettings {
+                video_loader_rule: Some(format!("--media-io-kwargs video.fps={stated}")),
+                engine_item_limits: video_limit
+                    .map(|limit| HashMap::from([(Modality::Video, limit)]))
+                    .unwrap_or_default(),
+                ..pipeline_settings(dir.path().to_str().unwrap())
+            };
+            let tokenizer = Arc::new(MockTokenizer::new().with_tokens(&[
+                ("]<]image[>[", 32000),
+                ("]<]start of image[>[", 32001),
+                ("]<]end of image[>[", 32002),
+                ("]<]video[>[", 32003),
+            ]));
+            let pipeline = WorkerMediaPipeline::new(settings, tokenizer).await.unwrap();
+            assert_eq!(pipeline.components.video_start_fps, None, "{stated}");
+            let field = format!("stated=\"{stated}\"");
+            logs.assert(|lines: &[&str]| {
+                match lines.iter().filter(|line| line.contains(&field)).count() {
+                    said if said == warnings => Ok(()),
+                    said => Err(format!("{stated}: {said} warning lines, not {warnings}")),
+                }
+            });
+        }
     }
 }

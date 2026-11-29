@@ -224,20 +224,17 @@ pub(crate) fn stated_items(
 
 /// The hard demands a frame states (`DecideRequest.demands`), or the field
 /// that puts them out of range. A message with no part demands nothing, on
-/// any frame. A stated demand is read on every frame but an encode
-/// request's. That frame is out of range by `demands`: its decision holds
-/// no demand yet, so it drops none in silence.
+/// any frame. A stated demand is read on every frame: a part out of its
+/// own range is refused by its name, and no demand is refused for the kind
+/// of its frame.
 ///
-/// `phase` is the phase the frame's facts state, or the decode phase for a
-/// decode call. An encode request's frame states the encode phase there,
-/// with its items or with none. The check of a frame received hands that
-/// phase ([`Checked::new`]). A sender whose callers share one stream reads
-/// the field here too, and hands the same phase.
+/// The check of a frame received reads the field here ([`Checked::new`]).
+/// A sender whose callers share one stream reads it here too.
 ///
 /// Out of line: a frame that states no message reads none of it.
 #[cold]
 #[inline(never)]
-pub(crate) fn stated_demands(stated: &proto::Demands, phase: Phase) -> Result<Demands, Refusal> {
+pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal> {
     // Every field by its name: one the contract gains stops the build here,
     // so no demand passes unread.
     let proto::Demands {
@@ -258,18 +255,14 @@ pub(crate) fn stated_demands(stated: &proto::Demands, phase: Phase) -> Result<De
     let Ok(decoding) = u8::try_from(decoding) else {
         return Err(Refusal::OutOfRange("demands.decoding"));
     };
-    let demands = Demands {
+    Ok(Demands {
         runtime,
         vision,
         references,
         input_window,
         output_window,
         decoding,
-    };
-    if !demands.is_none() && phase == Phase::Encode {
-        return Err(Refusal::OutOfRange("demands"));
-    }
-    Ok(demands)
+    })
 }
 
 /// A `DecideRequest` the engine's record holds whole.
@@ -351,11 +344,9 @@ impl Checked {
             };
             Box::new(Items { stated, placed })
         });
-        // A stated demand is read at the phase the frame states, ahead of
-        // the phase its items are read at.
         let demands = match &request.demands {
             None => Demands::default(),
-            Some(stated) => stated_demands(stated, phase)?,
+            Some(stated) => stated_demands(stated)?,
         };
         let phase = if items.is_some() {
             Phase::Prefill
@@ -457,7 +448,9 @@ impl Checked {
 
     /// The request's hard demands as the frame states them
     /// (`DecideRequest.demands`). The count of a frame that names its
-    /// worker reads them: a worker they leave out takes no number.
+    /// worker reads them: a worker they leave out takes no number. A pair
+    /// that reads the number on neither side runs no count, and its
+    /// decision holds them as every frame's does.
     pub(crate) const fn demands(&self) -> Demands {
         self.demands
     }
@@ -931,17 +924,13 @@ pub(super) fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// Where a controller's lease id holds the term that minted it: the bits
-/// from this one up, over the term's counter.
-const MINTED_UNDER: u32 = 32;
-
 /// A lease this controller minted, as the wire carries it under the term
 /// that minted it, with `left`: what is left, where it is sent, of the time
 /// its gateway has to name the dispatch. The term is the one in the id's
-/// own bits ([`MINTED_UNDER`]): a decode call answered under a later term
-/// names a lease an earlier one minted. The decide call issues one kind of
-/// lease, a credit: on a single request's target, or on each side of a
-/// pair under one id.
+/// own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered under a
+/// later term names a lease an earlier one minted. The decide call issues
+/// one kind of lease, a credit: on a single request's target, or on each
+/// side of a pair under one id.
 fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     let side = match lease.side {
         Side::Single => proto::Side::Single,
@@ -957,7 +946,7 @@ fn lease(lease: &Lease, left: Duration) -> proto::Lease {
         generation: lease.generation,
         session_key: lease.session.get(),
         tokens: lease.tokens,
-        term: lease.id.0 >> MINTED_UNDER,
+        term: lease.id.0 >> LeaseId::MINTED_UNDER,
         dispatch_ttl_ms: millis(left),
         origin: proto::LeaseOrigin::Controller.into(),
     }

@@ -1286,10 +1286,11 @@ fn naming(seed: u64, holders: &[crate::engine::AffinityHolder]) -> RequestFacts<
 /// next, and a named row the draw reached too is handed out once.
 #[test]
 fn the_rows_a_host_named_join_the_rows_a_sampled_best_drew() {
+    use crate::engine::affinity_feed::LOOKS_BEHIND;
     let engine = preset("cache_aware");
     assert_eq!(engine.needs().sample, 16);
     let holders = [holding(20, 8), holding(40, 12)];
-    view::LOOKS_BEHIND.with(|looks| looks.set(0));
+    LOOKS_BEHIND.with(|looks| looks.set(0));
     for (down, lead) in [(64u32, 40u32), (40, 20)] {
         let pool = pool_of(64, |i| i == down);
         for seed in 0..200u64 {
@@ -1305,7 +1306,7 @@ fn the_rows_a_host_named_join_the_rows_a_sampled_best_drew() {
     }
     // Behind the draw the stages search the rows named: no walk looked
     // behind its cursor in any of the decisions.
-    assert_eq!(view::LOOKS_BEHIND.with(std::cell::Cell::get), 0);
+    assert_eq!(LOOKS_BEHIND.with(std::cell::Cell::get), 0);
 }
 
 /// The resident-work stage answers row by row, as the least-load stage

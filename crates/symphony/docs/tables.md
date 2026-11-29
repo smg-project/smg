@@ -33,6 +33,16 @@ The definition is the table below; the `Engine` runs it, and decides everything 
   table's, the close kept (`registry`). The Nemotron 3 groups' thinking-off prompt ends with the
   bare `<think></think>`, so the newline stays the tag's; Step 3.5 Flash's prompt always opens the
   thought.
+- Between two calls the Qwen3 and Qwen 3.5 templates write one newline
+  (`</tool_call>\n<tool_call>`), which the table's layout carries too (`between_calls`): the tag
+  of a required turn that may hold several calls takes the calls, that newline after each once,
+  twice or not at all, and no other text (`grammar`). A group's `after` does not replace it. The
+  NVIDIA Nemotron 3 groups' templates write the same one newline; the LFM3 templates and d1-2B's
+  write two (`</tool_call>\n\n<tool_call>`), and Step 3.5 Flash's and Step 5 Preview's write
+  nothing (`</tool_call><tool_call>`): the tag takes both, since the newline may stand twice or
+  be left out. The fixture test
+  `every_recorded_qwen3_models_text_between_two_calls_is_one_its_tag_takes` reads every recorded
+  group's rendering against this and names the groups that write nothing or two newlines.
 
 The tests here are the engine's as much as this format's: they were written against the hand-written
 parser this table replaced, and hold the table to the same events.
@@ -392,9 +402,14 @@ What this table says beyond the DSML one:
   default, whose generation prompt has no marker. Under `thinking_mode: disabled` the
   generation prompt ends with `</mm:think>`: the template closed the thought in the model's
   place (`Format::thought_closed`), and a forced or required call is written at once, the block
-  alone, with no thought and no second close before it. The `auto` tag and a JSON answer's tag
-  admit the thought, or a second close, in both, and an answer that writes one with thinking
-  off reads back as content, as the legacy parser's tag has it.
+  alone, with no thought and no second close before it. The `auto` tag admits the thought, or a
+  second close, in both, and an answer that writes one with thinking off reads back as content,
+  as the legacy parser's tag has it. A JSON answer's grammar takes no closed reading
+  (`Format::answer_grammar_for`): asked as on a prompt with no marker it admits them too, and
+  a thought written there comes back as content that no longer parses as the JSON the request
+  asked for (a second close alone the reader drops). A caller that read the
+  prompt closed asks the answer as after the thought (`reasoning_open` with
+  `GrammarStart::AfterReasoning`) and gets the schema alone, as the gateway does.
 - **Two states for the calls, as for DSML:** `calls` is the template's wrapping (a newline after
   `<tool_call>` and after `</invoke>`), `invoke` one call's arguments, read by the XML assembler
   (`tagged::xml`); a second invoke before the first closed ends the first,
@@ -1140,6 +1155,10 @@ What the table says:
   message to `user` with the schema as its body, ended by the turn's stop. The thought is the
   model's to write before them, as gpt-oss's analysis channel is: the template renders a thought
   only when the message has one, so the tags do not require it.
+- **A request that keeps the reasoning in the content gets the bodies alone.** The table says its
+  turn is a run of addressed messages (`Format::addressed_messages`), so the variant keeps every
+  header and message end dropped (`Format::without_reasoning`): the thought, an update and the
+  answer come back in the order the model wrote them, and a plain answer comes back bare.
 
 What the table leaves open: the Spark checkpoint's own recorded set, once bellwether has it (the
 table replays Muse Glimmer 30B's set, whose template writes the same turn of messages, bitwise);
@@ -1165,10 +1184,42 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   pipeline reads them; every thought of a turn is kept, in order.
 - **The stop closes the last call.** `<|call|>` and `<|return|>` are stop tokens the stop decoder
   hides; a `<|start|>` inside a call's body ends the call where it stands.
+- **The tag keeps the exits of a call out of its JSON** (`Format::keeps_exits_out_of_json`): the
+  reader ends a call at `<|call|>`, `<|end|>` and `<|start|>` wherever the JSON of its arguments
+  stands, so the JSON node of the tag lists the three as `excludes`, and a backend that honours
+  the list writes no string or key that spells one. The Lark spelling has no rule for such a
+  list: it writes the node without it and says so in its notes. A turn written with no tag still
+  ends the call at such a spelling, as the reader of `kimi_k2` does (its section records that
+  cut, and its tag excludes nothing).
+- **The tag of a forced call writes what the gateway's Harmony pipeline holds that call to**
+  (`Format::with_layout`): the commentary message to the tool,
+  `<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>` and the arguments as one
+  JSON value, closed by the turn's stop; a thought before it closes with `<|end|>` and the next
+  message's `<|start|>assistant` follows. The thought is the model's to write: the tags do not
+  require it. Where a request requires a call and names no function, the tag ends after its first
+  call, where the pipeline's does not; the turn's stop ends the turn there either way.
+- **The same layout moves two more tags of the table.** A request that owes no call gets a tag
+  too, where the table gave none: a trigger on `to=functions.` that holds the rest of the header
+  to `NAME<|constrain|>json<|message|>` and the arguments to the tool's schema, one call a turn.
+  The pipeline sends no tag for such a request, so this tag is the table's own, and it is narrower
+  than the reader: it shuts out a header with a space before `<|constrain|>`, one that names the
+  recipient before the channel, and one with no constraint mark, each of which the table reads as
+  a call; and its trigger is plain text, so a thought that holds those letters is held to a header
+  the table then reads as part of the thought. A JSON answer's tag behind an open thought writes
+  `<|start|>assistant` after the thought's close, before `<|channel|>final<|message|>`.
+- **No prompt reads as a closed thought.** `<|end|>` ends every message of the conversation, a
+  user's too, so every generation prompt ends `<|end|><|start|>assistant`: the close and the text
+  the layout writes after it. The table says so, and `Format::thought_closed` answers `false` for
+  every prompt of it, as before the layout: behind a thought the model wrote, a grammar that
+  starts there is given `<|start|>assistant` and then the forced call.
 
-What it leaves open: the registry does not list the table, since it has no layout yet and so
-writes no structural tag for a forced call or a JSON answer; the gateway's Harmony pipeline serves
-the family until both are there.
+What it leaves open: the forced header is the pipeline's spelling, with no space before
+`<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,
+as every recorded case of this crate has it); the table reads both, and whether the tags take the
+written spelling is decided when the table takes the pipeline's place, with the tag of a request
+that owes no call. A JSON answer has no layout of its own; and the registry does not list the
+table yet, so no name and no model id selects it: the gateway's Harmony pipeline serves the family
+until it does.
 
 ## Kimi K2 (`kimi_k2`)
 

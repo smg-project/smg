@@ -2,8 +2,9 @@
 //! in the case's own process, a fleet of mock engines beside it, and one
 //! handle, [`Harness`], through which a case registers the fleet, feeds the
 //! store and asks the service through the crate's reference client.
-//! Included by path beside `common/engines.rs` and `common/net.rs` (the
-//! including binary names them `engines` and `net`).
+//! Included by path beside `common/engines.rs`, `common/net.rs` and
+//! `common/pair.rs` (the including binary names them `engines`, `net` and
+//! `pair`).
 //!
 //! Every fact the store holds of an engine came from that engine, through a
 //! sink. Loads are the controller's own load monitor's: the harness writes
@@ -12,7 +13,7 @@
 //! each engine its wire's health check once an interval and keeps how the
 //! dial ended, for a case to read. KV events are the controller's own too:
 //! its feed is the one writer of its worker host's KV tables, and a
-//! listener ([`subscribe`]) holds one event stream an engine and keeps what
+//! listener ([`kv_events`]) holds one event stream an engine and keeps what
 //! the stream said, for a case to read beside the tables. A dial is
 //! bounded, so an engine that stops answering costs a turn that bound and
 //! no more.
@@ -32,8 +33,13 @@
 //! newest report of it. A case calls the handle alone, so a move of either
 //! rewrites no case.
 
+// The harness is itself included by path, so a plain `mod` line would look for
+// this file in `tests/common/`.
+#[path = "fleet/kv_events.rs"]
+mod kv_events;
+
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
@@ -45,7 +51,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kv_index::{compute_content_hash, SequenceHash, StoredBlock};
 use mock_worker::{
     config::{Config as EngineConfig, SchedulerWire},
     engine::{EngineParams, LoadsLike, TimingModel},
@@ -64,24 +69,18 @@ use smg_grand_central::{
             register_worker_request::Mode, worker_event::Event, Completed, Dispatched, LeaderInfo,
             Side, Welcome,
         },
-        replication::{Event as Logged, Log},
+        replication::{Entry, Event as Logged, Log, LogPositionLost},
     },
     stages::StageRegistry,
     store::{
         GatewayId, HealthPolicy, LeaseState, MemoryStore, Position, Registrant, Signals,
-        WorkerFacts, WorkerStatus, WorkersStore,
+        WorkerFacts, WorkerRow, WorkerStatus,
     },
     tracking::LeaseId,
     worker_host::{KvTables, Members, Objects},
 };
-use smg_grpc_client::{
-    common_proto::{kv_cache_event::Data, KvEventBatch},
-    tokenspeed_proto, vllm_proto, TokenSpeedSchedulerClient, VllmEngineClient,
-};
-use smg_worker::{
-    kv_events::port::{KvCursor, ResyncReason},
-    load::state::LoadReceiver,
-};
+use smg_grpc_client::{tokenspeed_proto, vllm_proto, TokenSpeedSchedulerClient, VllmEngineClient};
+use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
 use tokio::{
     io::{copy, sink},
     net::{TcpListener, TcpStream},
@@ -93,6 +92,7 @@ use tonic::{
     codegen::tokio_stream::StreamExt, metadata::AsciiMetadataValue, transport::Channel, Request,
 };
 
+use self::kv_events::Events;
 use crate::{
     engines::{engine_config, eventually},
     net::loopback,
@@ -119,41 +119,6 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Room for a loaded host on top of a wait's own timing.
 pub const ROOM: Duration = Duration::from_secs(30);
-
-/// Every reason the KV tables count a resync under.
-const RESYNCS: [ResyncReason; 6] = [
-    ResyncReason::OutOfRange,
-    ResyncReason::DataLoss,
-    ResyncReason::SnapshotAbandoned,
-    ResyncReason::PublisherRestart,
-    ResyncReason::GapCleared,
-    ResyncReason::Snapshot,
-];
-
-/// A reason's place in [`RESYNCS`]. The match names every reason, so a new
-/// one fails to build here, beside the list that must name it.
-const fn place(reason: ResyncReason) -> usize {
-    match reason {
-        ResyncReason::OutOfRange => 0,
-        ResyncReason::DataLoss => 1,
-        ResyncReason::SnapshotAbandoned => 2,
-        ResyncReason::PublisherRestart => 3,
-        ResyncReason::GapCleared => 4,
-        ResyncReason::Snapshot => 5,
-    }
-}
-
-// Every place of the list holds its reason, read at the build.
-const _: () = {
-    let mut at = 0;
-    while at < RESYNCS.len() {
-        assert!(
-            place(RESYNCS[at]) == at,
-            "a resync reason is out of its place"
-        );
-        at += 1;
-    }
-};
 
 /// The metadata entry a caller states its name in.
 const PRINCIPAL: &str = "x-smg-principal";
@@ -201,25 +166,6 @@ pub struct Moved {
     pub engine: usize,
     pub from: WorkerStatus,
     pub to: WorkerStatus,
-}
-
-/// One rank's KV events: what the listener's stream delivered beside what
-/// the controller's KV tables hold of it, read at one instant. The two come
-/// by streams of their own, so they agree only at rest.
-#[derive(Clone, Copy, Debug)]
-pub struct Heard {
-    /// The engine's data-parallel rank the row stands for.
-    pub rank: u16,
-    /// The last sequence the engine's stream delivered for the rank; `0`
-    /// when none came.
-    pub last: u64,
-    /// The blocks the stream's events left the engine holding.
-    pub held: usize,
-    /// The blocks the controller's index holds for the row.
-    pub indexed: usize,
-    /// The rank's cursor in the KV tables, when the rank has been heard
-    /// from.
-    pub cursor: Option<KvCursor>,
 }
 
 /// An engine's death.
@@ -314,39 +260,6 @@ struct Dialed {
     engine: usize,
     turn: u64,
     end: DialEnd,
-}
-
-/// What the listeners heard, a row at a time. The controller's KV tables
-/// have a writer of their own, its feed, so a read sees the two in step
-/// only at rest.
-#[derive(Default)]
-struct Events {
-    rows: Mutex<HashMap<WorkerId, Stream>>,
-    /// What refuses each engine's stream, by the engine's index: a dial or
-    /// a subscription that failed or outlasted its bound, a stream that
-    /// broke. An engine whose stream stands open has none.
-    refused: Mutex<HashMap<usize, String>>,
-    /// The snapshot chunks that came: an engine's own stream carries none.
-    snapshots: AtomicU64,
-}
-
-/// One row's stream as its listener heard it.
-#[derive(Default)]
-struct Stream {
-    /// The last sequence the stream delivered.
-    last: u64,
-    /// The blocks the stream's events left the engine holding, by its
-    /// hashes. An engine's own stream carries no snapshot chunk (a relay's
-    /// does), so stores, removals and clears are the whole of it. A stream
-    /// opened again past the engine's replay buffer would part it from the
-    /// index: the replay starts this set over with what the buffer still
-    /// holds, and the index keeps what its own stream brought. No engine of
-    /// the fleet opens one.
-    held: HashSet<SequenceHash>,
-    /// The first chain the stream stored, in the chain's order: the blocks of
-    /// the first store under no parent, then of each store whose parent is
-    /// the chain's last block. A prompt's head as the engine holds it.
-    head: Vec<StoredBlock>,
 }
 
 /// An engine as the harness's dialer dials it: its address and the rows its
@@ -619,13 +532,7 @@ async fn start_engine(ranks: u16, runtime: RuntimeType) -> Result<Engine, String
 
 /// One rank written through the controller's holder, as a registration
 /// call writes one, pending: a rank of a wider engine under a controller.
-fn written(
-    workers: &Objects<Members>,
-    store: &MemoryStore,
-    endpoint: &str,
-    shape: &Shape,
-    rank: u16,
-) -> Option<WorkerId> {
+fn written(replica: &Replica, endpoint: &str, shape: &Shape, rank: u16) -> Option<WorkerId> {
     let stated = WorkerFacts {
         key: format!("{endpoint}@{rank}"),
         engine: endpoint.to_owned(),
@@ -643,8 +550,7 @@ fn written(
         health: health_policy(),
         ..WorkerFacts::default()
     };
-    let written = workers.upsert(store, stated, Registrant::Control)?;
-    Some(written.id())
+    replica.write(stated)
 }
 
 /// Sends one short request named `id` to the engine at `endpoint` on the
@@ -776,150 +682,6 @@ async fn probe(
         {
             let end = dial(&mut clients, runtime, &endpoint).await;
             turns.dialed.lock().push(Dialed { engine, turn, end });
-        }
-    }
-}
-
-/// One event of an engine's batch as the listener keeps it.
-enum KvEvent {
-    /// Blocks stored in order after `parent`; `None` starts a chain.
-    Stored {
-        parent: Option<SequenceHash>,
-        blocks: Vec<StoredBlock>,
-    },
-    /// Blocks evicted, by the engine's hashes.
-    Removed(Vec<SequenceHash>),
-    /// The engine emptied its cache.
-    Cleared,
-}
-
-/// One engine batch as the events an index applies: every block under the
-/// engine's own hash, its content hash made of its token ids. The harness's
-/// engines publish one cache group in one tier, so this decode chooses
-/// nothing: which blocks reach an index is a collector's decision.
-fn decode(batch: &KvEventBatch) -> Vec<KvEvent> {
-    batch
-        .events
-        .iter()
-        .filter_map(|event| {
-            Some(match event.data.as_ref()? {
-                Data::Stored(stored) => KvEvent::Stored {
-                    parent: stored.parent_block_hash.map(SequenceHash::from),
-                    blocks: stored
-                        .blocks
-                        .iter()
-                        .map(|block| StoredBlock {
-                            seq_hash: SequenceHash::from(block.block_hash),
-                            content_hash: compute_content_hash(&block.token_ids),
-                        })
-                        .collect(),
-                },
-                Data::Removed(removed) => KvEvent::Removed(
-                    removed
-                        .block_hashes
-                        .iter()
-                        .copied()
-                        .map(SequenceHash::from)
-                        .collect(),
-                ),
-                Data::Cleared(_) => KvEvent::Cleared,
-            })
-        })
-        .collect()
-}
-
-/// One batch as its rank's row keeps it: the last sequence, and the blocks
-/// its events leave the engine holding. The controller is handed nothing
-/// here: its KV tables have its own feed. A batch that carries a load
-/// record alone is passed by, and its record is not written here: loads
-/// are the monitor's. A snapshot chunk is a relay's: its start is a
-/// collector's word to every row of the engine, which this listener does
-/// not say, so a chunk is counted and passed by.
-fn keep(engine: &Probed, events: &Events, batch: &KvEventBatch) {
-    if batch.load.as_ref().is_some_and(|load| load.load_only) {
-        return;
-    }
-    if batch.snapshot.is_some() {
-        events.snapshots.fetch_add(1, Ordering::SeqCst);
-        return;
-    }
-    let rank = u16::try_from(batch.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX);
-    let Some(&id) = engine.ids.get(usize::from(rank)) else {
-        return;
-    };
-    let decoded = decode(batch);
-    let mut rows = events.rows.lock();
-    let row = rows.entry(id).or_default();
-    row.last = batch.sequence_number;
-    for event in decoded {
-        match event {
-            KvEvent::Stored { parent, blocks } => {
-                if parent == row.head.last().map(|block| block.seq_hash) {
-                    row.head.extend(&blocks);
-                }
-                row.held.extend(blocks.iter().map(|block| block.seq_hash));
-            }
-            KvEvent::Removed(hashes) => {
-                for hash in hashes {
-                    row.held.remove(&hash);
-                }
-            }
-            KvEvent::Cleared => row.held.clear(),
-        }
-    }
-}
-
-/// The case's listener on the KV events: one stream an engine, every rank's
-/// batches on it, each kept as it arrives ([`keep`]). The stream is asked
-/// from zero each time it opens, and the engine's rows start over: an
-/// engine asked from zero replays what its buffer still holds. A stream
-/// that ends is opened again after one probe interval. What refuses a dial
-/// or a stream is kept until a stream opens, so a wait that runs out can
-/// say why.
-async fn subscribe(engine: Probed, events: Arc<Events>, mut stop: watch::Receiver<bool>) {
-    loop {
-        let opened = tokio::time::timeout(DIAL_TIMEOUT, async {
-            let client = VllmEngineClient::connect(&engine.endpoint)
-                .await
-                .map_err(|error| format!("the dial: {error}"))?;
-            client
-                .subscribe_kv_events(0)
-                .await
-                .map_err(|status| format!("the subscription: {status}"))
-        })
-        .await
-        .unwrap_or_else(|_| Err(format!("no stream within {DIAL_TIMEOUT:?}")));
-        let refusal = match opened {
-            Ok(mut stream) => {
-                events.refused.lock().remove(&engine.engine);
-                {
-                    // The engine replays from zero: its rows start over,
-                    // and the controller is told nothing.
-                    let mut rows = events.rows.lock();
-                    for id in &engine.ids {
-                        rows.remove(id);
-                    }
-                }
-                loop {
-                    let batch = tokio::select! {
-                        batch = stream.message() => batch,
-                        _ = stop.wait_for(|stop| *stop) => return,
-                    };
-                    match batch {
-                        Ok(Some(batch)) => keep(&engine, &events, &batch),
-                        Ok(None) => break None,
-                        Err(status) => break Some(format!("the stream: {status}")),
-                    }
-                }
-            }
-            Err(refusal) => Some(refusal),
-        };
-        if let Some(refusal) = refusal {
-            events.refused.lock().insert(engine.engine, refusal);
-        }
-        tokio::select! {
-            () = tokio::time::sleep(PROBE_INTERVAL) => {}
-            _ = stop.wait_for(|stop| *stop) => return,
         }
     }
 }
@@ -1131,6 +893,63 @@ impl Replica {
         self.gateway
     }
 
+    /// The port of the replication listener. A pair's standby is started
+    /// on the same port, at an address of its own.
+    fn replication_port(&self) -> u16 {
+        self.replication.port()
+    }
+
+    /// What a harness keeps of the controller it asks: the controller's
+    /// store, which the harness applies a document to and reads the leases
+    /// of, and its KV tables, which a case reads beside what an engine's
+    /// stream said. A harness takes the two at once, at its start and at a
+    /// hand-over: one of them from another controller is a fault no case
+    /// would name.
+    fn handles(&self) -> (Arc<MemoryStore>, Arc<KvTables>) {
+        (Arc::clone(&self.store), Arc::clone(&self.tables))
+    }
+
+    /// The rows of the controller's first copy, by registration key: what
+    /// its worker objects state, each in the status its own store was
+    /// told.
+    fn rows(&self) -> Vec<WorkerRow> {
+        self.workers.checkpoint(&self.store).rows
+    }
+
+    /// The row the holder keeps under `id`, as its object states it.
+    fn row(&self, id: WorkerId) -> Option<WorkerRow> {
+        self.workers.read_row(id)
+    }
+
+    /// Writes `stated` through the controller's holder, as a registration
+    /// call writes a row: the row's id, or none where the store took no
+    /// write.
+    fn write(&self, stated: WorkerFacts) -> Option<WorkerId> {
+        let written = self
+            .workers
+            .upsert(&self.store, stated, Registrant::Control)?;
+        Some(written.id())
+    }
+
+    /// The load monitor's newest snapshot: the one the controller hands a
+    /// decision whose document reads loads. A call reads one snapshot and
+    /// holds the monitor's channel no longer than the read.
+    fn loads(&self) -> Arc<LoadSnapshot> {
+        Arc::clone(&self.loads.borrow())
+    }
+
+    /// Where the controller's membership log stands.
+    fn log_head(&self) -> Position {
+        self.readiness.log_head()
+    }
+
+    /// The entries of the controller's membership log after `at`, oldest
+    /// first, into `batch`: one batch at most, so a caller reads on from
+    /// the last entry it took until a read finds nothing.
+    fn log_after(&self, at: Position, batch: &mut Vec<Entry>) -> Result<(), LogPositionLost> {
+        self.readiness.log_after(at, Log::BATCH, batch)
+    }
+
     /// Stops the serve under a bound; it must end clean. A serve that
     /// ended before its stop fails with its own end.
     pub async fn stop(mut self) -> Result<(), String> {
@@ -1173,9 +992,10 @@ impl Harness {
         replica.reaches(State::Leader).await?;
         let (client, operator) = Self::clients(&replica).await?;
         let (stop_feeds, _) = watch::channel(false);
+        let (store, tables) = replica.handles();
         Ok(Self {
-            store: Arc::clone(&replica.store),
-            tables: Arc::clone(&replica.tables),
+            store,
+            tables,
             replica,
             client,
             operator,
@@ -1203,7 +1023,7 @@ impl Harness {
     pub async fn start_pair(lease: &Path) -> Result<(Self, Replica), String> {
         let mut leader = Replica::start_at("fleet-leader", Some(lease), LEADER, 0).await?;
         leader.reaches(State::Leader).await?;
-        let port = leader.replication.port();
+        let port = leader.replication_port();
         let mut standby = Replica::start_at("fleet-standby", Some(lease), STANDBY, port).await?;
         standby.reaches(State::Follower).await?;
         let mut harness = Self::around(leader).await?;
@@ -1232,15 +1052,16 @@ impl Harness {
         Ok((client, operator))
     }
 
-    /// How many of the fleet's ranks `standby`'s own store holds ready:
-    /// what a controller that follows has of its leader's log. A row no
-    /// registration made is an error, and so is a load report: a leader
-    /// sends a standby none, and a standby polls nobody.
+    /// How many of the fleet's ranks `standby` holds ready in a first copy:
+    /// the rows its worker objects state, each in the status its own store
+    /// was told. It is what a controller that follows has of its leader's
+    /// log. A row no registration made is an error, and so is a load
+    /// report: a leader sends a standby none, and a standby polls nobody.
     pub fn followed(&self, standby: &Replica) -> Result<usize, String> {
-        let cut = standby.store.checkpoint();
-        let reports = standby.loads.borrow();
+        let rows = standby.rows();
+        let reports = standby.loads();
         let mut held = 0;
-        for row in &cut.rows {
+        for row in &rows {
             if reports.report(&row.facts.key).is_some() {
                 return Err(format!("the standby holds a load report: {:?}", row.id));
             }
@@ -1265,11 +1086,13 @@ impl Harness {
     /// promoted controller probes its rows from its take on.
     pub async fn hand_over(&mut self, standby: Replica) -> Result<(), String> {
         let stopped = std::mem::replace(&mut self.replica, standby);
+        // Taken with the replica, ahead of the first wait: a hand-over that
+        // ends at one of its waits leaves the harness no controller's store
+        // or tables beside another's replica.
+        (self.store, self.tables) = self.replica.handles();
         stopped.stop().await?;
         self.replica.reaches(State::Leader).await?;
         let (client, operator) = Self::clients(&self.replica).await?;
-        self.store = Arc::clone(&self.replica.store);
-        self.tables = Arc::clone(&self.replica.tables);
         self.client = client;
         self.operator = operator;
         Ok(())
@@ -1409,7 +1232,7 @@ impl Harness {
         if shape.ranks == 1 {
             return self.add(endpoint, shape).await;
         }
-        written(&self.replica.workers, &self.store, endpoint, shape, rank)
+        written(&self.replica, endpoint, shape, rank)
             .ok_or_else(|| format!("the store took no write of rank {rank} at {endpoint}"))
     }
 
@@ -1484,77 +1307,6 @@ impl Harness {
         self.feeding = true;
     }
 
-    /// Starts the listener of one engine.
-    fn subscriber(&mut self, engine: Probed) {
-        self.feeds.spawn(subscribe(
-            engine,
-            Arc::clone(&self.events),
-            self.stop_feeds.subscribe(),
-        ));
-    }
-
-    /// The first chain the first rank of the engine at `engine` stored, in
-    /// the chain's order, each block by the hash of its tokens: what a
-    /// request that brings the same prompt states of its head.
-    pub fn head(&self, engine: usize) -> Vec<u64> {
-        let streams = self.events.rows.lock();
-        self.members
-            .iter()
-            .find(|(_, (of, rank))| *of == engine && *rank == 0)
-            .and_then(|(id, _)| streams.get(id))
-            .map(|stream| {
-                stream
-                    .head
-                    .iter()
-                    .map(|block| block.content_hash.0)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// The KV events of the engine at `engine`, a rank a row: what each
-    /// stream delivered beside what the controller's KV tables hold of it.
-    pub fn heard(&self, engine: usize) -> Vec<Heard> {
-        let streams = self.events.rows.lock();
-        let mut rows: Vec<Heard> = self
-            .members
-            .iter()
-            .filter(|(_, (of, _))| *of == engine)
-            .map(|(id, (_, rank))| {
-                let stream = streams.get(id);
-                Heard {
-                    rank: *rank,
-                    last: stream.map_or(0, |stream| stream.last),
-                    held: stream.map_or(0, |stream| stream.held.len()),
-                    indexed: self.tables.indexed_blocks(*id, *rank),
-                    cursor: self.tables.cursor(*id, *rank),
-                }
-            })
-            .collect();
-        rows.sort_unstable_by_key(|row| row.rank);
-        rows
-    }
-
-    /// What refuses the event stream of the engine at `engine`, in the
-    /// subscriber's words; `None` when nothing refuses it.
-    pub fn refused(&self, engine: usize) -> Option<String> {
-        self.events.refused.lock().get(&engine).cloned()
-    }
-
-    /// The gaps on any engine's stream: the resyncs the controller's KV
-    /// tables count, under every reason.
-    pub fn gaps(&self) -> u64 {
-        RESYNCS
-            .iter()
-            .map(|reason| self.tables.resyncs(*reason))
-            .sum()
-    }
-
-    /// The snapshot chunks any engine's stream carried.
-    pub fn snapshot_chunks(&self) -> u64 {
-        self.events.snapshots.load(Ordering::SeqCst)
-    }
-
     /// Patches the overload thresholds of every rank of the engine at
     /// `engine` on the control listener, each under the revision its row
     /// stands at: an operator's patch. The engine's next overload verdict
@@ -1575,8 +1327,8 @@ impl Harness {
         }
         for id in ids {
             let row = self
-                .store
-                .get(id)
+                .replica
+                .row(id)
                 .ok_or("a rank of the engine holds no row")?;
             let mut request = Request::new(proto::PatchWorkerRequest {
                 worker_id: id.0,
@@ -1609,13 +1361,13 @@ impl Harness {
     /// decision is given the monitor's snapshot, and [`Self::pool`] reads
     /// the same one: the monitor polls on its own clock.
     pub fn monitored(&self, engines: &[usize], since: Instant) -> bool {
-        let snapshot = self.replica.loads.borrow();
+        let snapshot = self.replica.loads();
         let mut rows = self.members.iter();
         rows.all(|(id, (engine, _))| {
             if !engines.contains(engine) {
                 return true;
             }
-            let row = WorkersStore::get(self.store.as_ref(), *id);
+            let row = self.replica.row(*id);
             row.is_some_and(|row| {
                 let report = snapshot.report(&row.facts.key);
                 report.is_some_and(|(_, sampled)| sampled >= since)
@@ -1623,20 +1375,22 @@ impl Harness {
         })
     }
 
-    /// The pool serving `model` in `role` as the store holds it at this
-    /// instant, each row named by its engine: the rows of the workers'
-    /// table that serve the model in that role. A row is healthy where its
-    /// status is ready, and its load is the load monitor's newest report
-    /// of it, as a decision's record states it. The rows come in the
-    /// table's order, by registration key: no case reads their order. The
-    /// overload verdict is no part of a row here: a case reads a veto in
-    /// the picks the service answers.
+    /// The pool serving `model` in `role` at this instant, each row named
+    /// by its engine: the rows of the replica's first copy that serve the
+    /// model in that role. A row's models are the ones its worker object
+    /// serves, and its status is the one the store was told.
+    ///
+    /// A row is healthy where its status is ready, and its load is the
+    /// load monitor's newest report of it, as a decision's record states
+    /// it. The rows come in the copy's order, by registration key: no case
+    /// reads their order. The overload verdict is no part of a row here: a
+    /// case reads a veto in the picks the service answers.
     pub fn pool(&self, model: &str, role: Role) -> Result<Vec<Seen>, String> {
-        let (_, mut rows) = self.store.all_rows();
+        let mut rows = self.replica.rows();
         rows.retain(|row| {
             row.facts.role == role && row.facts.models.iter().any(|served| served == model)
         });
-        let reports = self.replica.loads.borrow();
+        let reports = self.replica.loads();
         rows.iter()
             .map(|row| {
                 let (engine, rank) = *self.members.get(&row.id).ok_or_else(|| {
@@ -1956,7 +1710,7 @@ impl Harness {
 
     /// A place in the controller's membership log, for [`Harness::moved`].
     pub fn mark(&self) -> Position {
-        self.replica.readiness.log_head()
+        self.replica.log_head()
     }
 
     /// Each status of a fleet's row the store moved since `mark`, in the
@@ -1966,7 +1720,7 @@ impl Harness {
         let head = self.mark();
         let (mut at, mut moved, mut batch) = (mark, Vec::new(), Vec::new());
         while at != head {
-            let read = self.replica.readiness.log_after(at, Log::BATCH, &mut batch);
+            let read = self.replica.log_after(at, &mut batch);
             read.map_err(|_| format!("the controller's log no longer holds {at:?}"))?;
             if batch.is_empty() {
                 break;

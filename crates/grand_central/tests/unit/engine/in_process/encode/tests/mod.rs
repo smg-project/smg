@@ -24,15 +24,13 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
     engine::{
         decision::{LiftedVeto, ShedReason, Targets, SUBSET_HINT},
-        decision_engine::{DecisionEngine, HeldDecision, HeldDecode},
+        decision_engine::{Decides, DecisionEngine, HeldDecision, HeldDecode, RequestMaker},
         demands::{DemandFacts, References},
-        framework::{DecisionScope, Filter, Picker, TieBand},
-        in_process::pair::PairAdmission,
-        list_cell::PublishedList,
-        pair_classes::PartnerClasses,
+        explain::shadow::ShadowSide,
+        framework::{pair_classes::PartnerClasses, DecisionScope, Filter, Picker, TieBand},
+        in_process::{lists::PublishedList, pair::PairAdmission},
         prompt_hashes::{HashSeeds, PromptHashes},
         records::worker_id,
-        shadow::ShadowSide,
         view::{
             Candidate, Constraints, FixedFacts, Identity, MediaCounts, PoolFacts, RequestFacts,
             WireModes, WorkerId,
@@ -40,7 +38,7 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry, Best},
     store::GatewayId,
-    tracking::lease::{EventSet, Lease, Side},
+    tracking::lease::{EventSet, Lease, LeaseId, Side},
 };
 
 mod signals;
@@ -360,7 +358,7 @@ impl Host {
                     placed,
                     |_| true,
                     noted,
-                    Some(SessionCountedUnder::default),
+                    SessionCountedUnder::default,
                 )
             }
         };
@@ -1167,6 +1165,64 @@ fn a_requests_vision_is_its_encoders_to_meet_where_it_has_items() {
     assert_eq!(gap(&decision), Some("vision"));
     assert_eq!(gap(&decision), gap(&pair));
     assert!(placed.encoders().is_empty(), "no key stays placed");
+}
+
+/// Where an encode request that carries an item is decided as one, a
+/// demand whose every part is the encoders' to meet judges no side of its
+/// pair. Its vision and its references are its encoders': the pair's
+/// sides are held to the rest ([`Demands::beside_encoders`]), which then
+/// states nothing, and neither side is judged. A completion's bound
+/// beside them judges the decodes alone, and the input's bound each side.
+///
+/// A side that is judged writes the places it keeps into its decision's
+/// list for it: the thread's list here, where no decision is asked
+/// inside another. So a list that still holds its mark tells a side
+/// this decision's demand did not judge.
+#[test]
+fn a_demand_for_the_media_alone_judges_no_side_of_the_requests_pair() {
+    // A place no list holds: the mark of a list that was not written.
+    const MARK: u32 = u32::MAX;
+    // Both encoders push with their role and process references by their
+    // own pipeline. The first takes images.
+    let pushing = Enc::on(0).pushing().processing(false);
+    let fleet = fleet((0, 0), [pushing.seeing(), pushing]);
+    // The sides of the pair one decision's demand judged, the prefills'
+    // and then the decodes', and the place of the encoder its item went
+    // to.
+    let judged = |media: (bool, bool), demands: Demands| {
+        BUFFERS.with_borrow_mut(|buffers| buffers.meeting = [vec![MARK], vec![MARK]]);
+        let answer = answered(&fleet, media, demands);
+        let sides = BUFFERS.with_borrow(|buffers| {
+            let [prefills, decodes] = &buffers.meeting;
+            [prefills.as_slice() != [MARK], decodes.as_slice() != [MARK]]
+        });
+        (sides, answer)
+    };
+    let (image, both) = ((true, false), (true, true));
+    let none = Demands::default();
+    let pixels = Demands {
+        vision: true,
+        ..none
+    };
+    assert_eq!(judged(image, pixels), ([false, false], Ok(0)), "vision");
+    let any = Demands {
+        references: References::Any,
+        ..pixels
+    };
+    let neither = ([false, false], Ok(0));
+    assert_eq!(judged(both, any), neither, "vision and references");
+    let budget = Demands {
+        output_window: 1_024,
+        ..pixels
+    };
+    let decodes = ([false, true], Ok(0));
+    assert_eq!(judged(image, budget), decodes, "a budget: the decodes");
+    let prompt = Demands {
+        input_window: 1_024,
+        ..pixels
+    };
+    let each = ([true, true], Ok(0));
+    assert_eq!(judged(image, prompt), each, "the input: each side");
 }
 
 /// A host hears the encode pass's own two words for the encoders' media,
@@ -2416,12 +2472,14 @@ impl RequestMaker for Asks<'_> {
         }
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        self.lists
-    }
-
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         self.loads
+    }
+}
+
+impl LendsLists for Asks<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        self.lists
     }
 }
 
@@ -2443,16 +2501,18 @@ impl RequestMaker for Keyed<'_> {
         request
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        self.0.workers()
-    }
-
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         self.0.loads()
     }
 
     fn session_counted_under(&self) -> SessionCountedUnder {
         self.1
+    }
+}
+
+impl LendsLists for Keyed<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        self.0.workers()
     }
 }
 
@@ -2487,9 +2547,14 @@ impl Filter for ReadsCounts {
 /// An encoder's row carries no count under any of those names: an item goes
 /// by its side's policy, whatever the request's key.
 ///
-/// The entry of a host that files a pick's lease itself names no count
-/// ([`Loaded::decide_encode_without_lease`]): a controller refuses a rule
-/// under `epd`, and each row of its encode request carries none, as it did.
+/// The entry of a host that files a pick's lease itself hands its maker's
+/// word too ([`Loaded::decide_encode_without_lease`]). Each side reads its
+/// count under the name that maker states, and an encoder's row carries
+/// none.
+///
+/// Where the document's one sessions rule states no cap, the document
+/// reads no count, and no row carries one, whatever its worker holds,
+/// under either entry.
 ///
 /// The classic gateway's sticky map reads the count for the role it pins,
 /// under the key's own text, and never for an encoder
@@ -2512,11 +2577,15 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
         profile.filter.push("reads-counts".into());
     }
     let ruled = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = ruled.bindings[0].sessions.clone();
-    rule.as_mut().expect("the stock rule").inflight_cap = 2;
-    document.bindings[0].sessions = rule;
+    document.bindings[0].sessions = ruled.bindings[0].sessions.clone();
     document.view.headers.push("x-smg-routing-key".to_owned());
+    // The rule's cap under the reads below: two, and 65535 under the last
+    // two, which is how a document states no cap.
+    let cap = std::cell::Cell::new(2);
     let spec = || {
+        let mut document = document.clone();
+        let rule = document.bindings[0].sessions.as_mut();
+        rule.expect("the stock rule").inflight_cap = cap.get();
         let digest = document.digest().expect("a digest");
         let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
         spec.expect("a rule under the three-sided plan")
@@ -2605,14 +2674,24 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
     // Each side under its own session's number: the other side's is no
     // count of its key.
     assert_eq!(read(number, [decode, prefill], true), neither, "crossed");
-    // The entry of a host that files a pick's lease itself names no count:
-    // its rows carry none under either word, whatever is counted there.
-    assert_eq!(read(text, [TALK; 2], false), neither, "unleased, a guard's");
+    // The entry of a host that files a pick's lease itself reads the same
+    // counts, under the name its maker states and under no other.
+    assert_eq!(read(text, [TALK; 2], false), both, "unleased, a guard's");
     assert_eq!(
         read(number, [prefill, decode], false),
-        neither,
+        both,
         "unleased, the held decisions'"
     );
+    assert_eq!(
+        read(number, [TALK; 2], false),
+        neither,
+        "unleased, no held decision's count"
+    );
+    // The document's one rule states no cap now, and the document reads
+    // no count: no row of either side carries one, under either entry.
+    cap.set(u16::MAX);
+    assert_eq!(read(text, [TALK; 2], true), neither, "no cap");
+    assert_eq!(read(text, [TALK; 2], false), neither, "unleased, no cap");
 }
 
 /// The side of each issue a stage heard.
@@ -2653,7 +2732,8 @@ impl Picker for Hears {
 
 /// A host under the stock encode document whose encode side picks through
 /// a stage that keeps the issues it hears, and those issues. The engine
-/// tells every profile's picker each word, so one stage hears them all.
+/// tells a word to the stages of every profile that name it, and this
+/// stage names each: it hears them all.
 fn hearing(prefills: usize, decodes: usize, encoders: usize) -> (Host, Heard) {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -2711,7 +2791,10 @@ fn the_engines_entry_answers_as_the_three_lists_and_issues_the_pairs_lease_alone
         assert_eq!(pair_of(&decided.decision), pair_of(&decision));
         assert_eq!((places(&placed), encoders.len()), (encoders, 2));
     }
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 3
+    );
     assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode].repeat(3));
     // The entry that issues nothing: the fourth decision of each engine,
     // into a list that holds nothing yet.
@@ -2722,7 +2805,10 @@ fn the_engines_entry_answers_as_the_three_lists_and_issues_the_pairs_lease_alone
     let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
     assert_eq!(pair_of(&unleased.expect("a decision")), pair_of(&decision));
     assert_eq!((places(&placed), encoders.len()), (encoders, 2));
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 3
+    );
     assert_eq!((heard.lock().len(), unheard.lock().len()), (6, 0));
 }
 
@@ -2820,7 +2906,7 @@ fn a_request_shed_or_declined_by_its_wires_issues_nothing_and_places_no_key() {
     let (decided, _) = decided.expect("a decision");
     assert_eq!(gap(&decided.decision), Some("encoders"));
     assert!(decided.lease.is_none() && placed.encoders().is_empty());
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(heard.lock().is_empty());
     // In each of the pair's two lists in turn, the first worker is dialed
     // over gRPC. Every other worker of the three lists is dialed over HTTP.
@@ -2860,7 +2946,7 @@ fn a_request_shed_or_declined_by_its_wires_issues_nothing_and_places_no_key() {
         assert_eq!(declined_under(&decided.decision), Some(WIRES));
         assert!(decided.lease.is_none(), "list {list}");
         // The decided requests alone took an id and were told.
-        assert_eq!(entry.leases.0.load(Ordering::Relaxed), 3);
+        assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 3);
         assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode].repeat(3));
     }
 }
@@ -2927,7 +3013,7 @@ fn an_item_is_placed_on_an_encoder_dialed_on_a_wire_its_request_states() {
         assert!(leased.lease.is_none() && placed.encoders().is_empty());
     }
     // The decided requests alone took an id and were told.
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 4);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 4);
     assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode].repeat(4));
 }
 
@@ -2967,7 +3053,7 @@ fn encoders_all_on_other_wires_decline_a_request_with_an_item_under_the_wires_na
     assert!(leased.lease.is_none() && placed.encoders().is_empty());
     let unleased = entry.decide_encode_without_lease(&http, items, &mut placed, now);
     assert_eq!(declined_under(&unleased.expect("a decision")), Some(WIRES));
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(heard.lock().is_empty());
     // With no item the same request is its pair's, and takes no encoder.
     let none = EncodeItems::default();
@@ -3062,7 +3148,7 @@ fn a_decision_that_panics_behind_a_placed_key_leaves_no_key_placed() {
     let decided = (host.engine).decide_encode_at(&asks, items, &mut placed, || now);
     assert_eq!(decided.err(), Some(DecisionRefused::Faulted));
     assert!(placed.encoders().is_empty(), "no key stays placed");
-    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
 }
 
 /// The decode of `first`, a pair's first decision whose decode is sent
@@ -3117,11 +3203,15 @@ fn an_encode_requests_decode_is_asked_again_over_its_three_lists() {
         pair_of(&first.decision).expect("a pair"),
         first.lease.map(|l| l.lease.id),
     );
+    assert_eq!(id, Some(LeaseId(LeaseId::OWN + 1)), "the engine's first");
     let decode = decode_again(&host, &asks, first, now);
     assert_eq!(decode.lease.map(|l| l.lease.id), id, "the pair's lease");
     assert_eq!(pair_of(&decode.decision).map(|pair| pair.0), Some(pair.0));
     assert_eq!(*heard.lock(), [Side::Prefill, Side::Decode]);
-    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        host.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 1
+    );
 }
 
 /// An encode request under a binding that names a decode shadow. Its first
@@ -3293,7 +3383,7 @@ fn a_request_whose_decode_is_held_to_images_and_sent_later_is_declined() {
         assert!(leased.lease.is_none() && placed.encoders().is_empty());
     }
     // Two decisions a hold were issued, and no decline said a word.
-    assert_eq!(entry.leases.0.load(Ordering::Relaxed), 4);
+    assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 4);
     let issued = [Side::Prefill, Side::Decode].repeat(4);
     assert_eq!(*heard.lock(), issued);
     // Under no hold the later decode is stated: a request that asks no
@@ -3406,7 +3496,10 @@ fn a_request_whose_media_is_its_encoders_to_meet_is_declined_where_its_decode_is
         assert!(leased.lease.is_none() && placed.encoders().is_empty());
     }
     // Two decisions a demand were issued, and no decline said a word.
-    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        host.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 4
+    );
     let issued = [Side::Prefill, Side::Decode].repeat(4);
     assert_eq!(*heard.lock(), issued);
     // With no item the request takes no encoder, and its pair is held to

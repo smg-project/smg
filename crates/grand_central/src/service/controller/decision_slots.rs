@@ -205,7 +205,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use super::{
-    election::ElectionObservation,
+    election::Leadership,
     frame_decision::{self, FrameBuffers},
     frame_loads::FrameLoads,
     lease_words::issuing,
@@ -218,11 +218,11 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
-        framework::{release, Engine},
+        framework::{release, Engine, Issuing},
         view::{fingerprint, Phase},
     },
     service::{
-        elector::{term_said, Fence},
+        elector::term_said,
         proto::{self, busy::Reason},
     },
     stages::lifecycle::Lifecycle,
@@ -486,30 +486,22 @@ pub(crate) struct Reads {
     /// The channel of the replica's load monitor: a decision reads the
     /// reports of the snapshot that stands on it.
     pub(crate) loads: LoadReceiver,
-    /// The controller's one fence.
-    pub(crate) fence: Arc<Fence>,
-    /// The election's last sight of the lease, for the term a `Busy`
-    /// carries.
-    pub(crate) standing: watch::Receiver<ElectionObservation>,
+    /// A copy of the replica's reader of who leads: a decision reads the
+    /// fence through it twice, and a `Busy` and a `Credit` carry the
+    /// highest term it knows.
+    pub(crate) lead: Leadership,
     pub(crate) clock: Clock,
     pub(crate) counts: Arc<DecideStats>,
 }
 
 impl Reads {
-    /// The highest term this replica knows, which a `Busy` and a `Credit`
-    /// carry: no answer of a replica falls in term, leading or not.
-    pub(crate) fn known_term(&self) -> u64 {
-        let seen = self.standing.borrow().term;
-        seen.max(self.fence.term())
-    }
-
     /// The `Busy` that answers the request `id` for `reason`, under the
     /// highest term this replica knows, counted at its reason.
     pub(crate) fn busy(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
         if let Some(count) = self.counts.busy.get(reason as usize) {
             count.fetch_add(1, Ordering::Relaxed);
         }
-        wire::busy(id, self.known_term(), reason)
+        wire::busy(id, self.lead.known_term(), reason)
     }
 }
 
@@ -650,9 +642,10 @@ impl DecisionSlots {
         (self.reads.clock)()
     }
 
-    /// The highest term this replica knows ([`Reads::known_term`]).
+    /// The highest term this replica knows ([`Leadership::known_term`]),
+    /// which a `Credit` carries.
     pub(crate) fn known_term(&self) -> u64 {
-        self.reads.known_term()
+        self.reads.lead.known_term()
     }
 
     /// A `Busy` of a stream's reader ([`Reads::busy`]).
@@ -1028,8 +1021,8 @@ impl Deciding {
         received: Instant,
         now: Instant,
     ) -> Result<(u64, DecisionCall<'a, Checked>), Reason> {
-        let Reads { fence, counts, .. } = &self.reads;
-        let term = fence.leader_term(now).ok_or(Reason::NotLeader)?;
+        let Reads { lead, counts, .. } = &self.reads;
+        let term = lead.leading(now).ok_or(Reason::NotLeader)?;
         if request.says_more() {
             if request.has_text() {
                 counts.texts.fetch_add(1, Ordering::Relaxed);
@@ -1084,7 +1077,7 @@ impl Deciding {
         let Reads {
             store,
             objects,
-            fence,
+            lead,
             clock,
             counts,
             ..
@@ -1186,7 +1179,7 @@ impl Deciding {
             let since = taken.since(handed);
             let left = DISPATCH_TTL.saturating_sub(since);
             let spent = matches!(filed, Ok(Some(_))) && left < wire::Leased::LEAST;
-            let failed = if fence.leader_term(handed) != Some(term) {
+            let failed = if lead.leading(handed) != Some(term) {
                 Some((Reason::NotLeader, ReleaseReason::Abandoned))
             } else if taken.outlasted(since) || spent {
                 counts.outlasted.fetch_add(1, Ordering::Relaxed);
@@ -1560,7 +1553,7 @@ fn take_back(
 ) {
     if store.unissue_decode(gateway, lease.id, issue) {
         if let Some(engine) = issuing(world, lease) {
-            engine.on_released(lease, reason);
+            engine.released(lease, reason);
         }
     }
 }

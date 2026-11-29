@@ -74,7 +74,7 @@ use crate::{
     engine::{
         decision::{Decision, Target},
         decision_engine::{
-            DecideOutcome, DecisionEngine, DecisionRefused, DecodeRefused, HeldDecision,
+            DecideOutcome, Decides, DecisionEngine, DecisionRefused, DecodeRefused, HeldDecision,
             HeldDecode, Leased, Request, RequestMaker,
         },
         view::WorkerId,
@@ -212,18 +212,26 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
 
 impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// One decision of `door` for `gateway`'s `request` at `now`, on the
-    /// calling thread ([`DecisionEngine::decide`]), held.
+    /// calling thread ([`Decides::decide_under`]), held: for a request
+    /// its host stated ahead.
     ///
     /// # Errors
     ///
     /// [`DecisionRefused`]: the door made no decision for the request.
-    pub fn decide(
+    pub fn decide<'r>(
         door: D,
         gateway: GatewayId,
-        request: &Request<'_>,
+        request: &Request<'r>,
         now: Instant,
-    ) -> Result<Self, DecisionRefused> {
-        let decided = door.decide(gateway, request, now)?;
+    ) -> Result<Self, DecisionRefused>
+    where
+        D::Target: Decides<Request<'r>>,
+    {
+        // A request stated ahead lends no list, so the crate's engine
+        // answers it no place. A door that lends one of its own may: a
+        // guard has nothing to hold of a place.
+        let decided = door.decide_under(gateway, request, now)?;
+        let (decided, _) = decided.whole().ok_or(DecisionRefused::Faulted)?;
         let later = request.constraints.decode_later;
         Ok(Self::hold(
             Arm::Engine { door, gateway },
@@ -234,7 +242,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// [`DecisionGuard::decide`] for a request its host makes from the world
-    /// the door decides under ([`DecisionEngine::decide_under`]), where the
+    /// the door decides under ([`Decides::decide_under`]), where the
     /// host hands no single list of its own: the door's answer is then
     /// whole. A host that hands one asks its door itself, since a place
     /// may answer it with nothing to hold, and holds a whole answer by
@@ -243,12 +251,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// # Errors
     ///
     /// [`DecisionRefused`]: the door made no decision for the request.
-    pub fn decide_under(
+    pub fn decide_under<M: RequestMaker>(
         door: D,
         gateway: GatewayId,
-        maker: &impl RequestMaker,
+        maker: &M,
         now: Instant,
-    ) -> Result<Self, DecisionRefused> {
+    ) -> Result<Self, DecisionRefused>
+    where
+        D::Target: Decides<M>,
+    {
         let decided = door.decide_under(gateway, maker, now)?;
         let (decided, later) = decided.whole().ok_or(DecisionRefused::Faulted)?;
         Ok(Self::holding(door, gateway, decided, later, now))
@@ -348,9 +359,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// Decides the pair's decode side while its prefill is dispatched and
     /// held. A pick replaces the held targets and takes the new first
     /// target. If the door sheds, the handle answers the decision it holds,
-    /// the first pick's: this answer does not tell a shed from a pick. The
-    /// lease's `due` does ([`Self::lease`]): a pick moves it to the call's
-    /// deadline and a shed leaves the first.
+    /// the first pick's: this answer does not tell a shed from a pick.
+    /// [`Self::decode_chosen`] does: `false` behind a pick, and still `true`
+    /// behind a shed. A pick also moves the lease's `due` ([`Self::lease`])
+    /// to the call's deadline.
     ///
     /// The decode's dispatch still says its span since the first decision:
     /// the side's lease keeps that decision's issue instant.
@@ -366,25 +378,31 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// dispatched (the prefill is not held), and a pair whose two sides
     /// are owed nothing (a lease that is gone). A handle over a link is
     /// refused as not chosen: no link asks a decode later.
-    pub fn decide_decode(
+    pub fn decide_decode<'r>(
         &mut self,
-        request: &Request<'_>,
+        request: &Request<'r>,
         now: Instant,
-    ) -> Result<&Decision, DecisionRefused> {
-        self.decode_decided(|door, gateway, held| door.decide_decode(gateway, request, held, now))
+    ) -> Result<&Decision, DecisionRefused>
+    where
+        D::Target: Decides<Request<'r>>,
+    {
+        self.decide_decode_under(request, now)
     }
 
     /// [`Self::decide_decode`] for a request its host makes from the world
-    /// the call decides under ([`DecisionEngine::decide_decode_under`]).
+    /// the call decides under ([`Decides::decide_decode_under`]).
     ///
     /// # Errors
     ///
     /// As [`Self::decide_decode`].
-    pub fn decide_decode_under(
+    pub fn decide_decode_under<M: RequestMaker>(
         &mut self,
-        maker: &impl RequestMaker,
+        maker: &M,
         now: Instant,
-    ) -> Result<&Decision, DecisionRefused> {
+    ) -> Result<&Decision, DecisionRefused>
+    where
+        D::Target: Decides<M>,
+    {
         self.decode_decided(|door, gateway, held| {
             door.decide_decode_under(gateway, maker, held, now)
         })
@@ -507,12 +525,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///
     /// As [`Self::decide_decode`].
     #[cfg(feature = "in-process")]
-    pub(crate) fn decode_placed_under(
+    pub(crate) fn decode_placed_under<M: RequestMaker>(
         &mut self,
-        maker: &impl RequestMaker,
+        maker: &M,
         now: Instant,
         mut sendable: impl FnMut(&Target) -> bool,
-    ) -> Result<Option<Decision>, DecisionRefused> {
+    ) -> Result<Option<Decision>, DecisionRefused>
+    where
+        D::Target: Decides<M>,
+    {
         let (decision, lease) = (self.decided.decision, self.decided.lease);
         let before = (self.decided.decode_session, self.stated, self.index);
         let (target, chosen) = (self.target, self.decode);
@@ -913,24 +934,27 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A request that states a hard demand states it in its frame
     /// (`DecideRequest.demands`), and the controller keeps the workers that
     /// meet it. Each side of a pair is held to its role's part of the
-    /// demand. A request that names its worker is counted over the workers
-    /// that meet it. That takes a session whose welcome chose protocol 2,
-    /// or a later version the link's hello offered.
+    /// demand. Where an encode request carries items, its encoders are held
+    /// to its runtime and its media's parts, and its pair to every part but
+    /// the media's. With no item its pair is held as a pair's own. A request
+    /// that names its worker is counted over the workers that meet it. That
+    /// takes a session whose welcome chose protocol 2, or a later version
+    /// the link's hello offered.
     ///
-    /// Two requests that state a demand are answered
-    /// [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`] before
-    /// anything is sent, and their host decides them itself:
-    ///
-    /// - a request over a session on protocol 1, whose controller may read no
-    ///   demand and would then pick among workers the demand rules out, or
-    ///   on a version the hello did not offer
-    /// - an encode request, which a controller holds to no demand yet
+    /// A request that states a demand over a session on protocol 1 is
+    /// answered [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`]
+    /// before anything is sent, and its host decides it itself. Its
+    /// controller may read no demand, and would then pick among workers
+    /// the demand rules out. So is one over a version the hello did not
+    /// offer.
     ///
     /// A shed keeps the stage of the demand that left nobody
     /// (`Shed::emptied_by`), as the door in process names it. Any other
-    /// stage of a controller's shed reads `controller`. `wires` and
-    /// `vision` also name the controller's own shed of a gateway's reach
-    /// and of an encode request's media, as they do in process.
+    /// stage of a controller's shed reads `controller`. So do the encode
+    /// pass's own stages, which name the shed of an encode request whose
+    /// demand no encoder meets. `wires` and `vision` also name the
+    /// controller's own shed of a gateway's reach and of an encode
+    /// request's media, as they do in process.
     ///
     /// A request's places and its stalled and held rows are positions of
     /// its host's own list. They cross with no request, with a demand or
@@ -1004,7 +1028,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         now: Instant,
         budget: Duration,
     ) -> Result<Self, DecisionUnavailable> {
-        Self::sendable(link, request, false)?;
+        Self::sendable(link, request)?;
         Self::answered(link, wire::request(request, named), now, budget, |_, _| {
             Ok(())
         })
@@ -1044,7 +1068,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
     ) -> Result<Self, DecisionUnavailable> {
         placed.clear();
-        Self::sendable(link, request, true)?;
+        Self::sendable(link, request)?;
         if request.facts.phase != Phase::Prefill {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
                 "facts.phase",
@@ -1059,41 +1083,32 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 
     /// What a handle refuses of a request before anything is sent: a
     /// budget of 0, and a hard demand its controller would not hold
-    /// ([`Self::demands_sendable`]). `encode` is whether the request is an
-    /// encode request, whose frame states the encode phase.
-    fn sendable(
-        link: &Link,
-        request: &Request<'_>,
-        encode: bool,
-    ) -> Result<(), DecisionUnavailable> {
+    /// ([`Self::demands_sendable`]).
+    fn sendable(link: &Link, request: &Request<'_>) -> Result<(), DecisionUnavailable> {
         if request.facts.budget_micros == 0 {
             return Err(DecisionUnavailable::Late);
         }
         if request.constraints.demands.is_none() {
             return Ok(());
         }
-        Self::demands_sendable(link, request, encode)
+        Self::demands_sendable(link)
     }
 
     /// Whether a request's hard demands go out in its frame. They do over
-    /// a session whose welcome chose a protocol that states them, on every
-    /// frame but one that states the encode phase. Out of line: a request
-    /// that demands nothing reads none of it.
+    /// a session whose welcome chose a protocol that states them. Out of
+    /// line: a request that demands nothing reads none of it.
     #[cold]
     #[inline(never)]
-    fn demands_sendable(
-        link: &Link,
-        request: &Request<'_>,
-        encode: bool,
-    ) -> Result<(), DecisionUnavailable> {
-        let unsent = |field| Err(DecisionUnavailable::Unsent(Error::OutOfRange(field)));
+    fn demands_sendable(link: &Link) -> Result<(), DecisionUnavailable> {
         // A controller on protocol 1 reads no demand, and a welcome on a
         // version the hello did not offer says nothing of it. One on
-        // protocol 2 holds it on every frame but one of the encode phase,
-        // which it refuses. So no demand is dropped on the way.
-        if !reads_demands(link.welcome().protocol) || encode || request.facts.phase == Phase::Encode
-        {
-            return unsent("constraints.demands");
+        // protocol 2 holds a demand on every frame, or ends the stream by
+        // the field's name where its build reads none on that frame. So no
+        // demand is dropped on the way.
+        if !reads_demands(link.welcome().protocol) {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "constraints.demands",
+            )));
         }
         Ok(())
     }

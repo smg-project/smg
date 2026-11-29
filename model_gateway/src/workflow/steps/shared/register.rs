@@ -6,11 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use smg_worker::{
-    health::bootstrap_probe,
-    identity::basic::Worker,
-    registry::{worker_model_ids, WorkerId},
-};
+use smg_worker::{health::bootstrap_probe, identity::basic::Worker, registry::WorkerId};
 use tracing::debug;
 use wfaas::{
     StepExecutor, StepId, StepResult, StepStatus, WorkflowContext, WorkflowData, WorkflowError,
@@ -133,7 +129,10 @@ fn register_worker(
         WorkerRegistrationMode::CreateOnly => registry
             .register(worker.clone())
             .ok_or_else(|| step_failed(format!("Worker {} already exists", worker.redacted_url()))),
-        WorkerRegistrationMode::Upsert => Ok(registry.register_or_replace(worker)),
+        // A registration of the URL: over a worker its removal drains the
+        // new worker starts without that mark, and is admitted as any new
+        // worker is.
+        WorkerRegistrationMode::Upsert => Ok(registry.register_or_replace_clearing_drain(worker)),
         WorkerRegistrationMode::ReplaceById {
             worker_id,
             expected_revision,
@@ -200,7 +199,7 @@ fn write_batch(
         worker_ids.push(worker_id);
     }
 
-    after_write(app_context, workers, symphony_table);
+    after_write(workers, symphony_table);
 
     // WorkerMonitor subscribes to registry events directly (see
     // `smg_worker::load::monitor::WorkerMonitor::start_event_loop`), so this
@@ -220,13 +219,9 @@ fn write_batch(
 
 /// What a registration does beside the registry's write, once every worker
 /// of the batch stands in the registry: the parser series of
-/// `symphony_table`, the port probe and the retry settings of each model.
-/// The registry's own write moved the pool sizes.
-fn after_write(
-    app_context: &AppContext,
-    workers: &[Arc<dyn Worker>],
-    symphony_table: Option<&'static str>,
-) {
+/// `symphony_table` and the port probe. The registry's own write moved the
+/// pool sizes and settled the retry settings of each model.
+fn after_write(workers: &[Arc<dyn Worker>], symphony_table: Option<&'static str>) {
     // Under Symphony the failure classes of the table that reads these
     // workers' model exist at zero from here, once every worker of the
     // batch is in the registry: a registration refused before leaves no
@@ -245,30 +240,6 @@ fn after_write(
     if let Some(worker) = workers.first() {
         bootstrap_probe::spawn_bootstrap_port_probe(worker.as_ref());
     }
-
-    // Update per-model retry config (last write wins).
-    // Only update if the worker has non-empty retry overrides in its spec.
-    for worker in workers {
-        let resilience_spec = &worker.metadata().spec.resilience;
-        let has_retry_overrides = resilience_spec.max_retries.is_some()
-            || resilience_spec.initial_backoff_ms.is_some()
-            || resilience_spec.max_backoff_ms.is_some()
-            || resilience_spec.backoff_multiplier.is_some()
-            || resilience_spec.jitter_factor.is_some()
-            || resilience_spec.disable_retry.is_some();
-
-        if has_retry_overrides {
-            let resolved = worker.resilience();
-            let retry_config = resolved.retry.clone();
-            for model_id in worker_model_ids(worker) {
-                app_context.worker_registry.set_model_retry_config(
-                    &model_id,
-                    retry_config.clone(),
-                    resolved.retry_enabled,
-                );
-            }
-        }
-    }
 }
 
 /// A test's hold on the registry step, between the engine's cancel read for
@@ -276,41 +247,8 @@ fn after_write(
 /// lands in while the step runs, whose worker the job's end then reads from
 /// the registry. Placed by URL for its next registration, taken once.
 #[cfg(test)]
-pub(crate) mod registration_hold {
-    use std::sync::{Arc, LazyLock};
-
-    use dashmap::DashMap;
-    use tokio::sync::Notify;
-
-    /// The hold on one URL's registry step: `reached` fires when the step is
-    /// in its window, `release` lets it write.
-    pub(crate) struct RegistrationHold {
-        pub(crate) reached: Notify,
-        pub(crate) release: Notify,
-    }
-
-    static HOLDS: LazyLock<DashMap<String, Arc<RegistrationHold>>> = LazyLock::new(DashMap::new);
-
-    /// Places a hold on the next registry step for `url`.
-    pub(crate) fn place(url: &str) -> Arc<RegistrationHold> {
-        let hold = Arc::new(RegistrationHold {
-            reached: Notify::new(),
-            release: Notify::new(),
-        });
-        HOLDS.insert(url.to_string(), Arc::clone(&hold));
-        hold
-    }
-
-    /// The step's side: under a hold placed for `url`, says the window is
-    /// reached and waits for the release; without one, returns at once.
-    pub(crate) async fn honour(url: &str) {
-        let Some((_, hold)) = HOLDS.remove(url) else {
-            return;
-        };
-        hold.reached.notify_one();
-        hold.release.notified().await;
-    }
-}
+#[path = "../../../../tests/unit/workflow/steps/shared/register/registration_hold.rs"]
+pub(crate) mod registration_hold;
 
 #[async_trait]
 impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorkersStep {
@@ -361,313 +299,5 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::model_card::ModelCard;
-    use smg_worker::jobs::WorkerJobAsker;
-
-    use super::*;
-    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
-
-    fn worker_at(url: &str, model_id: &str) -> Arc<dyn Worker> {
-        Arc::new(
-            BasicWorkerBuilder::new(url)
-                .model(ModelCard::new(model_id))
-                .build(),
-        )
-    }
-
-    fn worker(model_id: &str) -> Arc<dyn Worker> {
-        worker_at("http://worker:8080", model_id)
-    }
-
-    /// The registry names what a registration left in it: its own workers
-    /// while they are the entries under their URLs, by id and revision, and
-    /// nothing once a worker under the URL is another one.
-    #[test]
-    fn the_registry_names_what_a_registration_left_in_it() {
-        use openai_protocol::worker::WorkerSpec;
-        use wfaas::{WorkflowId, WorkflowInstanceId};
-
-        use crate::{
-            app_context::testing::app_context_for_tests, config::RouterConfig,
-            routers::common::snapshot::WorkerRegistry,
-            workflow::steps::create_worker_workflow_data,
-        };
-        let url = "http://worker:8080";
-        let registry = Arc::new(WorkerRegistry::new());
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
-        let id = registry
-            .register(Arc::clone(&worker))
-            .expect("the worker registers");
-        let mut data = create_worker_workflow_data(
-            WorkerSpec::new(url),
-            WorkerRegistrationMode::CreateOnly,
-            app_context_for_tests(RouterConfig::default(), Arc::clone(&registry), None),
-            WorkerJobAsker::Api,
-        );
-        data.actual_workers = Some(vec![Arc::clone(&worker)]);
-        let state = WorkflowState::new(
-            WorkflowInstanceId::new(),
-            WorkflowId::new("worker_registration"),
-            data,
-        );
-        assert_eq!(
-            registered_entries(&registry, &state),
-            HashMap::from([(id.as_str().to_string(), worker.revision())]),
-            "the registration's worker is the entry under its URL"
-        );
-        registry.remove(&id);
-        let other: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
-        registry.register(other).expect("another worker registers");
-        assert!(
-            registered_entries(&registry, &state).is_empty(),
-            "the worker under the URL is not this registration's"
-        );
-    }
-
-    /// A terminal state says whether its registry step landed: the step's
-    /// record reads `Succeeded` once the workers are in the registry, whatever
-    /// the workflow's own status became after it; no record, or a step that
-    /// did not run through, means nothing landed.
-    #[test]
-    fn a_terminal_state_says_whether_its_registry_step_landed() {
-        use openai_protocol::worker::WorkerSpec;
-        use wfaas::{StepState, WorkflowId, WorkflowInstanceId, WorkflowStatus};
-
-        use crate::{
-            app_context::testing::app_context_for_tests, config::RouterConfig,
-            routers::common::snapshot::WorkerRegistry,
-            workflow::steps::create_worker_workflow_data,
-        };
-        let data = create_worker_workflow_data(
-            WorkerSpec::new("http://worker:8080"),
-            WorkerRegistrationMode::CreateOnly,
-            app_context_for_tests(
-                RouterConfig::default(),
-                Arc::new(WorkerRegistry::new()),
-                None,
-            ),
-            WorkerJobAsker::Api,
-        );
-        let mut state = WorkflowState::new(
-            WorkflowInstanceId::new(),
-            WorkflowId::new("worker_registration"),
-            data,
-        );
-        state.status = WorkflowStatus::Cancelled;
-        assert!(
-            !registered_in(&state),
-            "no record of the step, nothing landed"
-        );
-        let step = StepId::new(REGISTER_WORKERS_STEP);
-        for status in [
-            StepStatus::Pending,
-            StepStatus::Running,
-            StepStatus::Failed,
-            StepStatus::Skipped,
-        ] {
-            state.step_states.insert(
-                step.clone(),
-                StepState {
-                    status,
-                    ..StepState::default()
-                },
-            );
-            assert!(
-                !registered_in(&state),
-                "a {status:?} registry step landed nothing"
-            );
-        }
-        state.step_states.insert(
-            step,
-            StepState {
-                status: StepStatus::Succeeded,
-                ..StepState::default()
-            },
-        );
-        assert!(
-            registered_in(&state),
-            "a cancelled workflow whose registry step succeeded left its workers"
-        );
-    }
-
-    fn replace_by_id(worker_id: &WorkerId, expected_revision: u64) -> WorkerRegistrationMode {
-        WorkerRegistrationMode::ReplaceById {
-            worker_id: worker_id.as_str().to_string(),
-            expected_revision,
-        }
-    }
-
-    #[test]
-    fn create_only_rejects_duplicate_url_and_keeps_existing_worker() {
-        let registry = WorkerRegistry::new();
-        let original_id = registry.register(worker("original-model")).unwrap();
-
-        let result = register_worker(
-            &registry,
-            worker("replacement-model"),
-            &WorkerRegistrationMode::CreateOnly,
-        );
-
-        assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-        assert_eq!(
-            registry.get_id_by_url("http://worker:8080"),
-            Some(original_id)
-        );
-        assert_eq!(registry.get_by_model("original-model").len(), 1);
-        assert!(registry.get_by_model("replacement-model").is_empty());
-    }
-
-    #[test]
-    fn upsert_replaces_the_worker_at_the_same_url() {
-        let registry = WorkerRegistry::new();
-        let original_id = registry.register(worker("original-model")).unwrap();
-
-        let new_id = register_worker(
-            &registry,
-            worker("replacement-model"),
-            &WorkerRegistrationMode::Upsert,
-        )
-        .unwrap();
-
-        // Replacing at the same URL keeps the worker ID stable, so callers
-        // holding the ID from the original registration stay valid.
-        assert_eq!(new_id, original_id);
-        assert_eq!(registry.get_id_by_url("http://worker:8080"), Some(new_id));
-        assert_eq!(registry.get_by_model("replacement-model").len(), 1);
-        assert!(registry.get_by_model("original-model").is_empty());
-    }
-
-    #[test]
-    fn create_only_rejects_the_batch_before_registering_any_worker() {
-        let registry = WorkerRegistry::new();
-        registry
-            .register(worker_at("http://rank1:8080", "taken"))
-            .unwrap();
-
-        // A data-parallel spec expands to several workers. Rank 0 is free and
-        // rank 1 is taken, so the whole batch must be refused untouched.
-        let batch = vec![
-            worker_at("http://rank0:8080", "new-model"),
-            worker_at("http://rank1:8080", "new-model"),
-        ];
-        let result = check_batch(&registry, &batch, &WorkerRegistrationMode::CreateOnly);
-
-        assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-        assert!(registry.get_by_url("http://rank0:8080").is_none());
-        assert_eq!(registry.get_by_model("taken").len(), 1);
-        assert!(registry.get_by_model("new-model").is_empty());
-    }
-
-    #[test]
-    fn replace_by_id_refuses_a_multi_worker_batch() {
-        let registry = WorkerRegistry::new();
-        let original_id = registry.register(worker("original-model")).unwrap();
-
-        let batch = vec![
-            worker_at("http://worker:8080", "new-model"),
-            worker_at("http://worker:8081", "new-model"),
-        ];
-        let result = check_batch(&registry, &batch, &replace_by_id(&original_id, 0));
-
-        assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-    }
-
-    #[test]
-    fn replace_by_id_applies_the_new_spec() {
-        let registry = WorkerRegistry::new();
-        let original_id = registry.register(worker("original-model")).unwrap();
-
-        let new_id = register_worker(
-            &registry,
-            worker("replacement-model"),
-            &replace_by_id(&original_id, 0),
-        )
-        .unwrap();
-
-        assert_eq!(new_id, original_id);
-        assert_eq!(registry.get_by_model("replacement-model").len(), 1);
-        assert!(registry.get_by_model("original-model").is_empty());
-    }
-
-    #[test]
-    fn replace_by_id_does_not_restore_an_older_spec_over_a_newer_one() {
-        let registry = WorkerRegistry::new();
-        let original_id = registry.register(worker("original-model")).unwrap();
-
-        // Two PUTs are accepted while the worker sits at revision 0, and the
-        // newer one finishes first. Replacing bumps the revision.
-        register_worker(
-            &registry,
-            worker("newer-model"),
-            &replace_by_id(&original_id, 0),
-        )
-        .unwrap();
-
-        let result = register_worker(
-            &registry,
-            worker("older-model"),
-            &replace_by_id(&original_id, 0),
-        );
-
-        assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-        assert_eq!(registry.get_by_model("newer-model").len(), 1);
-        assert!(registry.get_by_model("older-model").is_empty());
-    }
-
-    #[test]
-    fn create_only_rejects_a_batch_that_repeats_a_url() {
-        let registry = WorkerRegistry::new();
-
-        let batch = vec![
-            worker_at("http://rank0:8080", "new-model"),
-            worker_at("http://rank0:8080", "new-model"),
-        ];
-        let result = check_batch(&registry, &batch, &WorkerRegistrationMode::CreateOnly);
-
-        assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-        assert!(registry.get_by_url("http://rank0:8080").is_none());
-    }
-
-    #[test]
-    fn replace_by_id_does_not_resurrect_a_removed_worker() {
-        let registry = WorkerRegistry::new();
-        let original_id = registry.register(worker("original-model")).unwrap();
-        // Stands in for a DELETE that lands while the replacement workflow runs.
-        assert!(registry.remove(&original_id).is_some());
-
-        let result = register_worker(
-            &registry,
-            worker("replacement-model"),
-            &replace_by_id(&original_id, 0),
-        );
-
-        assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-        assert!(registry.get_by_url("http://worker:8080").is_none());
-    }
-
-    #[test]
-    fn replace_by_id_does_not_overwrite_a_recreated_worker() {
-        let registry = WorkerRegistry::new();
-        let original_id = registry.register(worker("original-model")).unwrap();
-        // Stands in for DELETE + POST on the same URL while the replacement
-        // workflow runs: same URL, different worker, new ID.
-        assert!(registry.remove(&original_id).is_some());
-        let recreated_id = registry.register(worker("recreated-model")).unwrap();
-        assert_ne!(recreated_id, original_id);
-
-        let result = register_worker(
-            &registry,
-            worker("replacement-model"),
-            &replace_by_id(&original_id, 0),
-        );
-
-        assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
-        assert_eq!(
-            registry.get_id_by_url("http://worker:8080"),
-            Some(recreated_id)
-        );
-        assert_eq!(registry.get_by_model("recreated-model").len(), 1);
-        assert!(registry.get_by_model("replacement-model").is_empty());
-    }
-}
+#[path = "../../../../tests/unit/workflow/steps/shared/register/tests.rs"]
+mod tests;

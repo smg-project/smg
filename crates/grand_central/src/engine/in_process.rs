@@ -9,7 +9,7 @@
 //! gives that pass its pick:
 //!
 //! - **Once a membership.** The gateway publishes each list with an empty
-//!   cell beside it ([`ListCell`](super::list_cell::ListCell)) and lends
+//!   cell beside it ([`ListCell`](lists::ListCell)) and lends
 //!   the two together ([`LentList`]). The engine makes its value of the
 //!   list into the cell at the list's first ask: the list's handle, the
 //!   pool's own word and the list's records. The value stands for as long
@@ -29,9 +29,9 @@
 //!   ([`InProcess::pick_among`]).
 //!
 //! **A whole decision.** A gateway whose routers ask the engine for the
-//! whole decision asks through [`DecisionEngine`], as it asks a controller's
+//! whole decision asks through [`Decides`], as it asks a controller's
 //! engine: the binding, its rules and the profile, over the list its
-//! request's maker hands ([`RequestMaker::workers`]), with a lease the
+//! request's maker hands ([`LendsLists::workers`]), with a lease the
 //! request's guard holds to its end. The engine files no lease and keeps no
 //! note of a request: the guard lends back what a later word needs
 //! ([`HeldDecision`]). A single request is decided in [`single`], and a pair
@@ -56,6 +56,7 @@ mod document;
 pub(super) mod encode;
 mod keys;
 mod labels;
+pub(crate) mod lists;
 pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
@@ -95,28 +96,30 @@ pub(crate) use self::place::target as named_worker;
 use self::{
     document::InForce,
     encode::EncodeLists,
+    lists::{HandedLists, LentList},
     overlap::{Affinity, PoolAffinity},
     place::Made,
 };
 use super::{
     decision_engine::{
-        AlonePick, DecideOutcome, Decided, DecisionEngine, DecisionRefused, HeldDecision, Request,
-        RequestMaker, WorkerLists,
+        AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
+        Request, RequestMaker,
     },
-    framework::{release, AloneProfile, Engine, NotAlone, Picker, Place, PoolWord, ShadowRows},
+    explain::shadow::Shadowed,
+    framework::{
+        release, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord, ShadowRows,
+    },
     lease_events,
-    list_cell::{HandedLists, LentList},
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    shadow::Shadowed,
-    sticky_sessions::{shards_for_this_host, SessionTable},
+    sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
     document::spec::AppliedSpec,
     stages::Lifecycle,
     store::GatewayId,
-    tracking::lease::{EventKind, EventSet, Membership, Said, Side},
+    tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
 };
 
 /// How many documents the engines of this process took so far.
@@ -211,9 +214,12 @@ pub struct InProcess {
     /// of the registry's follow, or a telling of load reports
     /// ([`Self::upkeep_faults`]). The engine's own, for its life.
     held: HeldFaults,
-    /// The last lease id handed out. A pair's lease writes it, and a thread
+    /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
-    /// one atomic step, on cache lines of its own.
+    /// one atomic step, on cache lines of its own. It starts at the bit of
+    /// a gateway's own ids ([`LeaseId::OWN`]), so an id the engine mints
+    /// carries that bit until the word has stepped 2^63 past it: 2^57 runs
+    /// of a thread's 64 ids at the least.
     leases: OwnWord,
     /// The session table, one for the engine's life: the pins of every key
     /// a sessions rule placed. The document's engine reads and writes it
@@ -234,8 +240,61 @@ pub struct InProcess {
     members: membership::Handed,
     /// The host's worker lists, once it handed them ([`Self::set_lists`]):
     /// the engine's own task fills their cells ahead of their requests.
-    pub(super) lists: HandedLists,
+    lists: HandedLists,
 }
+
+/// The workers a request may be sent to, as its host lends them for one
+/// decision: each list with the cell the host keeps beside it
+/// ([`LentList`]). The engine asks a cell for
+/// its own value of the list inside the decision, where it decides over
+/// the list, under the document it decides under: a host holds no value of
+/// a list and asks the engine for none. A plain single request that one
+/// pick does not decide lends its list again behind its making, since a
+/// maker may name its list while it makes the request: a cell the pick
+/// asked is not asked again.
+/// A list is the host's own: the host finds a target's worker at the
+/// target's position in the list it lent, with no lookup by id.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub enum WorkerLists<'a> {
+    /// The host hands no list.
+    #[default]
+    None,
+    /// A single request's list, and the one list of a request of another
+    /// phase that stands alone.
+    Single(LentList<'a>),
+    /// A pair's two lists, its prefills and its decodes, with the pair
+    /// classes of their workers and the host's reads of its admission.
+    Pair(pair::PairLists<'a>),
+    /// An encode request's three lists: its pair's two and its encoders,
+    /// with what the encode side reads of the workers beside their records
+    /// ([`InProcess::decide_encode_at`]).
+    /// The engine's other entries take no items: through them the three
+    /// are the pair's two, for a request with no item and for a decode
+    /// asked again. Such a decision does not read whether a decode takes
+    /// images, so the encode entry declines a request that states the
+    /// later decode where its decode is held to the ones that take images:
+    /// by its demand, or by the preference of references beside an image
+    /// or a video.
+    Encode(EncodeLists<'a>),
+}
+
+/// A request's maker that lends the engine its host's lists. The crate
+/// implements [`Decides`] on the engine for such a maker.
+pub trait LendsLists: RequestMaker {
+    /// The workers the request may be sent to, where its host holds them:
+    /// the lists the decision's targets name by position
+    /// ([`Target::position`](super::decision::Target::position),
+    /// [`Pair::decode_position`](super::decision::Pair::decode_position)).
+    /// The engine decides over these and refuses a request that hands
+    /// none.
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::None
+    }
+}
+
+/// A request its host stated ahead lends no list.
+impl LendsLists for Request<'_> {}
 
 /// The document's word of a binding's shadow: the binding's position, and
 /// how its shadow profile reads the live decision's affinity rows.
@@ -328,7 +387,7 @@ impl PoolMembers {
     /// registrations state it: read once a list, at the first call. A
     /// request that dials each of them may be sent to any worker of the
     /// list. A host hands a whole decision such a list
-    /// ([`RequestMaker::workers`]): the pool of its request's route, or a
+    /// ([`LendsLists::workers`]): the pool of its request's route, or a
     /// list of its own for a request held to one wire.
     #[must_use]
     pub fn wires(&self) -> WireModes {
@@ -408,7 +467,7 @@ impl InProcess {
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
-            leases: OwnWord(AtomicU64::new(0)),
+            leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
             loads: task::Loads::default(),
@@ -544,6 +603,42 @@ impl InProcess {
         }
     }
 
+    /// One word of a lease, `said` of the decision `held`, told to those
+    /// who hear it under a catch of its own ([`Self::word_caught`]).
+    /// `issuing` is what hears at the engine that issued the lease: the
+    /// engine in force for a lease of its own generation, and for an older
+    /// one what the document kept of the stages that stood by then
+    /// ([`InForce::stood_at`]). `sends` is the engine in force, whose
+    /// counts of sends take a dispatch.
+    #[inline(always)]
+    fn told_of<I: Issuing>(&self, issuing: I, sends: &Engine, held: &HeldDecision<'_>, said: Said) {
+        let micros = |at| self.clock.micros(at);
+        let tell = || match held.lease.side {
+            Side::Single => {
+                lease_events::single(&lease_events::of_host(issuing, sends), held, said);
+            }
+            // A pair's guard holds its prefill side's lease.
+            Side::Prefill => {
+                lease_events::pair(&lease_events::of_host(issuing, sends), held, said, micros);
+            }
+            // No lease is issued for a side on its own.
+            Side::Decode | Side::Encode => {}
+        };
+        self.word_caught(tell);
+    }
+
+    /// [`Self::told_of`] for a lease an earlier document than `document`
+    /// issued: the stages that stood by the lease's generation hear its
+    /// word ([`InForce::stood_at`]). Out of line: such a word is told for
+    /// the requests an apply finds in flight, and a word of the document
+    /// in force keeps one telling in its caller.
+    #[cold]
+    #[inline(never)]
+    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let stood = document.stood_at(held.lease.generation);
+        self.told_of(stood, document.spec.engine(), held, said);
+    }
+
     /// One word of a store's membership, said under the store's lock of its
     /// workers ([`Self::hears`]): the document's engine hears it whole, its
     /// session table and then its stages ([`Lifecycle::on_membership`]). A
@@ -627,8 +722,8 @@ impl InProcess {
     ///
     /// A lease's issue is such a word at a first decision and at a decode's
     /// own call alike: the call answers its pick and the lease all the same
-    /// ([`DecisionEngine::decide_under`],
-    /// [`DecisionEngine::decide_decode_under`]).
+    /// ([`Decides::decide_under`],
+    /// [`Decides::decide_decode_under`]).
     #[must_use]
     pub fn unheard(&self) -> u64 {
         self.held.words.load(Ordering::Relaxed)
@@ -834,8 +929,7 @@ impl<'d> Loaded<'_, 'd> {
     /// The picker of `profile`.
     #[inline]
     fn picker_of(self, profile: AloneProfile) -> Option<&'d dyn Picker> {
-        let profiles = self.document.spec.engine().profiles();
-        Some(profiles.get(usize::from(profile.0))?.picker.as_ref())
+        self.document.spec.engine().alone_picker(profile)
     }
 
     /// The request `maker` makes, as this engine decides it. A request that
@@ -870,7 +964,7 @@ impl InProcess {
         }
     }
 
-    /// The one entry ([`DecisionEngine::decide_under`]) for a host that
+    /// The one entry ([`Decides::decide_under`]) for a host that
     /// hands a clock and no instant: `clock` is read once, where the
     /// decision is dated. A place ([`Decided::Alone`]) dates nothing, so it
     /// is answered with no read of a clock, and with no copy of a decision:
@@ -883,7 +977,7 @@ impl InProcess {
     /// [`DecisionRefused`]: the engine made no decision for the request.
     pub fn decide_at(
         &self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         clock: impl FnOnce() -> Instant,
     ) -> Result<Decided, DecisionRefused> {
         let mut whole = None;
@@ -920,7 +1014,7 @@ impl Loaded<'_, '_> {
     /// its request itself and hands none.
     fn decide_into(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
@@ -981,7 +1075,7 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         now: Instant,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
         let own = self;
@@ -1036,7 +1130,7 @@ impl Loaded<'_, '_> {
     /// target its host holds of the pair's first decision, and nothing its
     /// host hears of later ([`Self::decide_without_lease`]). The decision
     /// is the one the leasing entry makes for a guard's decode call
-    /// ([`DecisionEngine::decide_decode_under`]). The host files the decode
+    /// ([`Decides::decide_decode_under`]). The host files the decode
     /// side's issue and tells the stages of it.
     ///
     /// `issued_micros` is the instant the pair's lease was issued at, as
@@ -1044,6 +1138,11 @@ impl Loaded<'_, '_> {
     /// A claim the call makes for its key takes that date
     /// ([`pair::date_decode_claim`]): the host tells each word of the side
     /// under that lease's date.
+    ///
+    /// `claimed` is the claim the lease's first decision made for its
+    /// decode side, as the host's record states it: the key, and the
+    /// worker, `WorkerId(0)` where it claimed none. A call that claims
+    /// another worker under that key hands it on with its date.
     ///
     /// A call that hands no pair's lists is decided over no worker.
     ///
@@ -1056,8 +1155,9 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_decode_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         held: &super::decision::Target,
+        claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
     ) -> Result<super::decision::Decision, DecisionRefused> {
@@ -1091,7 +1191,8 @@ impl Loaded<'_, '_> {
             if let Ok(decision) = &decided {
                 let facts = &request.facts;
                 let key = || pair::decode_session(facts);
-                pair::date_decode_claim(own, decision, key, facts.now_micros, issued_micros);
+                let at = facts.now_micros;
+                pair::date_decode_claim(own, decision, key, at, || claimed, issued_micros);
             }
             decided
         })
@@ -1146,10 +1247,11 @@ impl Loaded<'_, '_> {
     /// too, as the copy that carries them ([`signals::decide`]).
     ///
     /// `maker` is the request's own, handed on for its entry in a token
-    /// tree its host lends. A copy that carries signal cells is decided
-    /// inside that tree like the request it was made of, and hands its
-    /// maker as a trait object ([`signals::decide`]). `late` is handed on
-    /// with it ([`Self::decide_into`]).
+    /// tree or a placement map its host lends. A copy that carries signal
+    /// cells is decided inside that tree or map like the request it was
+    /// made of, and hands its maker as a trait object
+    /// ([`signals::decide`]). `late` is handed on with it
+    /// ([`Self::decide_into`]).
     #[inline]
     #[expect(
         clippy::too_many_arguments,
@@ -1193,7 +1295,7 @@ impl Loaded<'_, '_> {
     /// decode.
     fn placed_or(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
@@ -1220,7 +1322,7 @@ impl Loaded<'_, '_> {
                     // A document that keeps a sample and takes no word: the
                     // place is the whole answer all the same, counted
                     // toward the thread's next sample behind the pick.
-                    if !document.hears.intersects(EventSet::LEASE) {
+                    if !document.hears_leases() {
                         sample::place(self, maker, pick, members, clock);
                         return Ok(Some(pick));
                     }
@@ -1230,7 +1332,7 @@ impl Loaded<'_, '_> {
                     // reads ready a second time, as a noted pick's target
                     // is read at its walk. A worker that turned not ready
                     // behind the pick is noted.
-                    if !document.hears_beside_table.intersects(EventSet::LEASE)
+                    if !document.hears_leases_of(SessionVerdict::None)
                         && single::still_ready(pick, members)
                     {
                         if document.samples {
@@ -1340,15 +1442,16 @@ impl Loaded<'_, '_> {
 /// and is counted with them. A panic in a stage that hears a word is held
 /// here too and counted ([`InProcess::unheard`]): the request goes on.
 ///
-/// A word of a lease is told to the stages of the document in force, where
-/// that document issued the lease. A lease issued under a document that a
-/// new one replaced since is told to nobody ([`InProcess::apply`]). The
+/// The engine tells a word of a lease to stages that take it and to no
+/// other. Such a stage is the document in force's where that document
+/// issued the lease. For a lease an earlier document issued it is one the
+/// document in force kept that stood then ([`InProcess::apply`]). The
 /// shadow counts are those of the document in force.
-impl DecisionEngine for InProcess {
+impl<M: LendsLists> Decides<M> for InProcess {
     fn decide_under(
         &self,
         _: GatewayId,
-        maker: &impl RequestMaker,
+        maker: &M,
         now: Instant,
     ) -> Result<Decided, DecisionRefused> {
         self.decide_at(maker, move || now)
@@ -1360,7 +1463,7 @@ impl DecisionEngine for InProcess {
     fn decide_decode_under(
         &self,
         _: GatewayId,
-        maker: &impl RequestMaker,
+        maker: &M,
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
@@ -1395,10 +1498,18 @@ impl DecisionEngine for InProcess {
             })
         })
     }
+}
 
+/// What the engine hears of a lease, its upkeep and its reads of the
+/// document in force.
+impl DecisionEngine for InProcess {
     fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
         // A single's word no stage takes is told to nobody. A pair's
-        // dispatch may carry its decode's issue: every word of one is told.
+        // dispatch may carry its decode's issue: where the document hears
+        // any word of a lease, every word of a pair goes to the rule of a
+        // lease's words, which says what its stages hear. Where it hears
+        // none of them, a pair's word is told to nobody either. Both rules
+        // are of a lease the document in force issued.
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -1410,24 +1521,15 @@ impl DecisionEngine for InProcess {
         // force: a send is a fact of its worker, whatever document decided
         // it.
         let document = self.in_force();
-        let sends = document.spec.engine();
-        let mut engine = sends;
         if held.lease.generation != document.spec.generation() {
-            engine = document.stood_at(held.lease.generation);
-        } else if held.lease.side == Side::Single && !document.hears.contains(kind) {
-            return;
+            self.told_older(&document, held, said);
+        } else if match held.lease.side {
+            Side::Single => document.takes(kind),
+            _ => document.hears_leases(),
+        } {
+            let sends = document.spec.engine();
+            self.told_of(sends, sends, held, said);
         }
-        let micros = |at| self.clock.micros(at);
-        let tell = || match held.lease.side {
-            Side::Single => lease_events::single(&lease_events::of_host(engine, sends), held, said),
-            // A pair's guard holds its prefill side's lease.
-            Side::Prefill => {
-                lease_events::pair(&lease_events::of_host(engine, sends), held, said, micros);
-            }
-            // No lease is issued for a side on its own.
-            Side::Decode | Side::Encode => {}
-        };
-        self.word_caught(tell);
     }
 
     // No lease is filed, so no pass ends one: a lease ends at its guard's

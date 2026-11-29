@@ -173,7 +173,7 @@ worker of a row is as young as the row, and no index holds a thousand blocks).
 The rows of `encode_pair.json` are sequence rows of their own shape. A row is a fleet: its encoders, its prefill
 workers and its decode workers, each named by its place in its list, with what the gateway reads of it from its
 registration and the requests the router holds on it (`in_flight`). An encoder has its `runtime`, the `handoff` its
-runtime hands an encoded item to a prefill worker in (`push`, `rendezvous`, or none), whether it states the
+runtime hands an encoded item to a prefill worker in (one of three forms, or none), whether it states the
 producer role of a `connector` (`ec_producer`), whether it takes `images`, whether it processes `references` itself
 and whether it is ready (`open`). A prefill worker has its consumer role and connector and its `partners`, the
 decode workers the gateway pairs it with. A decode worker has whether its registration says it takes images; the
@@ -188,6 +188,9 @@ refused placement of the pair adds the `role` it names and `why`). Without `fano
 request's items as one key, a hash of them, so such an answer has one key however many items the request has. Under
 `consistent_hashing` a key's encoder is the owner the gateway's ring gives it among the encoders offered; another
 ring gives the same key another of them.
+
+A `handoff` is `push`, `rendezvous` or `prepared_input`. This crate's encode rule reads the first two. A row with an
+encoder of the third loads with its sheet and is not replayed: the replay names the row as a defect.
 
 The rows of `pair_select.json` are sequence rows and drawn rows whose pick is a pair. A row names the policy each
 pool runs under (`power_of_two` carries its load metric after a colon), whether shedding is on and, when the row
@@ -293,7 +296,9 @@ pool, which is the pool's order and no rule of the policy.
   wires and each of its three pairing modes the row records the verdict on every prefill and decode (the component
   the pair is refused on, or none), each prefill's partners by index in the decode pool, and the refusal the gateway
   reports when no pair is left. Nothing in a row draws: the recorder builds each row twice and stops if the two
-  builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all.
+  builds differ, so a pair row is the same in every recording of one commit and replays whole or not at all. The
+  replay holds a row's refusal to the row's own keys and verdicts, which replay against the crate: the crate keeps no
+  refusal of its own.
 
 `overload.json` holds a fourth kind, which picks nothing either:
 
@@ -487,6 +492,8 @@ fails once the reason no longer holds.
 - `encode_pair.json`: all 52 rows replay. In the nine that place items by consistent hashing a key's encoder is
   not held to the recorded one: two rings place no key alike. The replay holds each key to the encoders it was
   offered and equal keys to one encoder.
+
+  No row has an encoder of the `prepared_input` form, which the replay does not decide.
 - `pair_select.json`: none. All 40 rows replay, a refusal by its reason and its role. The pair's decision judges
   one list for its refusal, as the gateway's selection does.
 
@@ -503,10 +510,13 @@ fails once the reason no longer holds.
 - `pair_named.json`: none. All 23 rows replay, through the one call of a host in process. Of a refusal the replay
   holds why and the role, as the pair placement's does. The gateway's `declined` is the engine's shed under
   `target-worker`, and its role is the side that shed names.
-- `pair_sticky.json`: 23 rows replay, through the one call of a host in process, under the document the routing
-  settings give for the row. The other 2 are pairs of which one side runs under `consistent_hashing`: the gateway's
-  sticky map places the other side alone, the settings write no document for such a pair yet, and the replay holds
-  their refusal to the override's setting and to that side.
+- `pair_sticky.json`: none. All 25 rows replay, through the one call of a host in process, under the document the
+  routing settings give for the row. Two are pairs with one side under `consistent_hashing`: the gateway's sticky
+  map places the other side alone, and the settings' rule names that side.
+  - The gateway lends the engine its own ring, and the sheet does not record it. The replay lends those two rows
+    a ring built from their answers.
+  - No step of those rows takes a key's owner on the ring down. Two rows of the replay's own do, and bring it
+    up again.
 - `overload.json`: none where the worker is one object for all its ranks, as the recording gateway held it. All 25
   rows replay there, verdict for verdict, through the worker crate's load monitor. The replay builds the holder of
   worker objects with the calls a controller builds its own with, and writes the row's worker into the store the

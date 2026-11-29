@@ -595,9 +595,9 @@ async fn another_makers_row_fails_a_registration_with_the_stores_sentence() {
     let write = f.write();
     let error = write.execute(&mut cx).await.expect_err("another maker");
     assert_eq!(
-            error.to_string(),
-            "Step failed: write_workers_at_door - the row was made by a control call: its maker alone changes it"
-        );
+        error.to_string(),
+        "Step failed: write_workers_at_door - the row was made by a control call: its maker alone changes it"
+    );
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     assert_eq!(f.store.by_key(&occupied), before);
     assert!(f.store.by_key(&available).is_none());
@@ -615,7 +615,7 @@ async fn a_fact_past_its_bound_fails_a_registration_by_its_name() {
         .expect_err("model id is too long");
     assert!(
         matches!(&error, WorkflowError::StepFailed { step_id, message }
-            if step_id == &StepId::new("write_workers_at_door") && message.starts_with("models"))
+        if step_id == &StepId::new("write_workers_at_door") && message.starts_with("models"))
     );
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     assert_eq!(f.store.epoch(), 0);
@@ -718,7 +718,7 @@ async fn a_registration_retries_only_when_the_door_or_row_moved() {
         };
         let error = write.execute(&mut cx).await.expect_err("refused");
         assert!(matches!(&error, WorkflowError::StepFailed { step_id, .. }
-                if step_id == &StepId::new("write_workers_at_door")));
+            if step_id == &StepId::new("write_workers_at_door")));
         assert_eq!(
             StepExecutor::<Registration>::is_retryable(&write, &error),
             retryable
@@ -1131,6 +1131,34 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
     assert_eq!(f.store.all_rows().1.len(), 2);
 }
 
+/// The registration step's write of an add, tried again, reads each rank
+/// that stands as an upsert reads it. So a standing rank that states the
+/// default window's own number is the job's own rank: the write lays the
+/// rank that is left, and the rank that stood keeps its number.
+#[tokio::test]
+async fn an_add_tried_again_reads_a_standing_rank_as_an_upsert_does() {
+    let number = u32::try_from(HealthCheckConfig::default().drain_settle_secs)
+        .expect("the default window in a row's width");
+    let f = Fixture::new();
+    let ranks = ranked_workers(2);
+    let own = facts(ranks[1].as_ref(), None);
+    assert_eq!(own.drain_settle_secs, None);
+    let standing = WorkerFacts {
+        drain_settle_secs: Some(number),
+        ..own
+    };
+    f.laid(standing.clone());
+    let mut cx = f.registration(WorkerJobAsker::Api, ranks);
+    cx.data.registration_mode = WorkerRegistrationMode::CreateOnly;
+    f.write()
+        .execute(&mut cx)
+        .await
+        .expect("the first rank laid");
+    assert_eq!(f.store.all_rows().1.len(), 2);
+    let kept = f.store.by_key(&standing.key).expect("the rank that stood");
+    assert_eq!(kept.facts.drain_settle_secs, Some(number));
+}
+
 #[tokio::test]
 async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
     let f = Fixture::new();
@@ -1290,6 +1318,96 @@ async fn a_replacement_by_id_clears_a_threshold_it_leaves_out_and_the_other_verb
     assert_eq!(pair().waiting_requests, Some(3));
 }
 
+/// A row may state the drain window at the default's own number, as a
+/// control call's registration does, and a built worker that waits the
+/// default states no window of its own. An upsert and an update in place
+/// keep the row's number. A replacement by id reads with no word of the
+/// row: the row states the window the replacement's worker waits, as wide
+/// as a row holds, or none at the default, whatever stood.
+#[tokio::test]
+async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_keep_it() {
+    let f = Fixture::new();
+    let default = HealthCheckConfig::default().drain_settle_secs;
+    let number = u32::try_from(default).expect("the default window in a row's width");
+    let waiting = |window: u64| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            models: vec![ModelCard::new("model")].into(),
+            ..WorkerSpec::new(URL.to_owned())
+        };
+        let checks = HealthCheckConfig {
+            drain_settle_secs: window,
+            ..HealthCheckConfig::default()
+        };
+        let built = <BasicWorkerBuilder>::from_spec(spec).health_config(checks);
+        Arc::new(built.build())
+    };
+    let row = || f.store.by_key(URL).expect("the row").facts;
+    let standing = || {
+        let id = f.host.registry.get_id_by_url(URL).expect("the worker's id");
+        let live = f.host.registry.get(&id).expect("the worker");
+        (id, live)
+    };
+    let write = f.write();
+
+    // The row states the default's own number.
+    f.laid(WorkerFacts {
+        drain_settle_secs: Some(number),
+        ..facts(waiting(default).as_ref(), None)
+    });
+    assert_eq!(row().drain_settle_secs, Some(number));
+
+    // An upsert of a worker that waits the default keeps the row's.
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default)]);
+    cx.data.registration_mode = WorkerRegistrationMode::Upsert;
+    write.execute(&mut cx).await.expect("upserted");
+    assert_eq!(row().drain_settle_secs, Some(number));
+
+    // So does an update in place.
+    let (id, live) = standing();
+    let seen = f.objects.standing_of(&id, &live).expect("its row");
+    let over = Some(Over::Updated(&live));
+    f.door
+        .found_built(
+            &Registrant::Control,
+            Precondition::AtRevision(seen),
+            &waiting(default),
+            over,
+        )
+        .expect("updated");
+    assert_eq!(row().drain_settle_secs, Some(number));
+
+    // A replacement by id that waits another window states it over the
+    // row's number.
+    let (id, live) = standing();
+    let by_id = |live: &Arc<dyn Worker>| WorkerRegistrationMode::ReplaceById {
+        worker_id: id.as_str().to_owned(),
+        expected_revision: live.revision(),
+    };
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default + 40)]);
+    cx.data.registration_mode = by_id(&live);
+    write.execute(&mut cx).await.expect("replaced");
+    assert_eq!(row().drain_settle_secs, Some(number + 40));
+
+    // One that waits the default states no window, whatever stood.
+    f.laid(WorkerFacts {
+        drain_settle_secs: Some(number),
+        ..row()
+    });
+    assert_eq!(row().drain_settle_secs, Some(number));
+    let (_, live) = standing();
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default)]);
+    cx.data.registration_mode = by_id(&live);
+    write.execute(&mut cx).await.expect("replaced again");
+    assert_eq!(row().drain_settle_secs, None);
+
+    // Over a row that states none, one that waits another window sets it.
+    let (_, live) = standing();
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default + 40)]);
+    cx.data.registration_mode = by_id(&live);
+    write.execute(&mut cx).await.expect("replaced a third time");
+    assert_eq!(row().drain_settle_secs, Some(number + 40));
+}
+
 /// At a step's second read a worker registered anew under the URL is
 /// told from one that left.
 #[tokio::test]
@@ -1325,7 +1443,7 @@ async fn a_registration_needs_created_workers_and_an_asker_that_registers() {
         .await
         .expect_err("health cannot register");
     assert!(matches!(&error, WorkflowError::StepFailed { step_id, .. }
-            if step_id == &StepId::new("write_workers_at_door")));
+        if step_id == &StepId::new("write_workers_at_door")));
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     cx.data.actual_workers = None;
     let error = write
@@ -1691,7 +1809,7 @@ fn the_lines_at_the_door_order_their_steps() {
         assert_eq!(detection.timeout, Some(Duration::from_secs(67)));
         assert!(
             matches!(&detection.retry_policy, Some(policy) if policy.max_attempts == 9
-                && matches!(policy.backoff, BackoffStrategy::Fixed(value) if value == Duration::from_secs(7)))
+            && matches!(policy.backoff, BackoffStrategy::Fixed(value) if value == Duration::from_secs(7)))
         );
         let write = workflow.steps.last().expect("the write step");
         assert_eq!(write.id, StepId::new("write_workers_at_door"));
@@ -1710,7 +1828,7 @@ fn the_lines_at_the_door_order_their_steps() {
         assert_eq!(retry.max_attempts, 3);
         assert!(
             matches!(retry.backoff, BackoffStrategy::Exponential { base, max }
-                if base == Duration::from_secs(1) && max == Duration::from_secs(30))
+            if base == Duration::from_secs(1) && max == Duration::from_secs(30))
         );
     }
 

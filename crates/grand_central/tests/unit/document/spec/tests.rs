@@ -1,9 +1,15 @@
+use std::{collections::BTreeSet, sync::Arc};
+
+use sha2::{Digest as _, Sha256};
+
 use super::*;
 use crate::{
     engine::{
-        view::HashKind, Candidate, Constraints, Filter, PoolFacts, RequestFacts, Targets, TieBand,
+        view::HashKind, Binding, Candidate, Constraints, Engine, Filter, Picker, Plan, PoolFacts,
+        RequestFacts, Scorer, Targets, TieBand,
     },
     stages::Lifecycle,
+    tracking::dispatch_credit::DispatchCredit,
 };
 
 #[test]
@@ -54,9 +60,9 @@ fn a_parameter_key_written_twice_is_refused_inside_maps_and_lists() {
 fn the_order_of_a_scorers_parameter_keys_is_in_no_digest() {
     let document = |score: &str| -> PolicySpec {
         serde_yaml::from_str(&format!(
-                "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    score: {score}\n    pick: best\n"
-            ))
-            .expect("a well-formed document")
+            "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    score: {score}\n    pick: best\n"
+        ))
+        .expect("a well-formed document")
     };
     let one = document(
         "[{ queue-price: { weight: 2, per_request: 500, costs: [{ unit: 17, flat: 3 }] } }]",
@@ -335,7 +341,7 @@ fn a_profile_weighs_by_a_scorers_own_word_and_by_no_need() {
     }
 }
 
-fn doc(text: &str) -> PolicySpec {
+pub(super) fn doc(text: &str) -> PolicySpec {
     serde_json::from_str(text).expect("a well-formed document")
 }
 
@@ -345,7 +351,7 @@ fn parse_error(text: &str) -> String {
         .to_string()
 }
 
-fn spec_with_score(score: &str) -> PolicySpec {
+pub(super) fn spec_with_score(score: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"filter":["healthy"],"score":[{score}],"pick":"best"}}}}}}"#
     ))
@@ -358,7 +364,7 @@ fn spec_with_pick(pick: &str) -> PolicySpec {
 }
 
 /// Two profiles and an allow-listed header, for the binding tests.
-fn spec_with_binding(binding: &str) -> PolicySpec {
+pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"p":{{"pick":"best"}},"q":{{"pick":"random"}}}},"bindings":[{binding}]}}"#
     ))
@@ -1082,6 +1088,20 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
     assert!(err.contains("unknown field `ttl`"), "{err}");
 }
 
+/// A `kind` with no value reads as left out: the document is the one
+/// without the line, and it validates.
+#[test]
+fn a_kind_with_no_value_reads_as_left_out() {
+    let no_value = doc(r#"{ "apiVersion": "smg.policy/v1", "kind": null,
+          "profiles": { "p": { "pick": "random" } } }"#);
+    let left_out = doc(r#"{ "apiVersion": "smg.policy/v1",
+          "profiles": { "p": { "pick": "random" } } }"#);
+    assert_eq!(no_value, left_out);
+    no_value
+        .validate()
+        .expect("a kind with no value reads as left out");
+}
+
 /// A key written twice in one of the document's maps is refused by name
 /// where it is read: the profiles, the index and a binding's profiles.
 /// A JSON document ran the last of the two before.
@@ -1123,19 +1143,19 @@ fn a_map_key_written_twice_is_refused_by_name() {
 #[test]
 fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
     let documents = [
-            (
-                "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\n  p: {pick: round-robin}\n",
-                "p",
-            ),
-            (
-                "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
-                "a*",
-            ),
-            (
-                "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  - match: {model: \"*\"}\n    profiles: {single: p, single: p}\n",
-                "single",
-            ),
-        ];
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\n  p: {pick: round-robin}\n",
+            "p",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
+            "a*",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  - match: {model: \"*\"}\n    profiles: {single: p, single: p}\n",
+            "single",
+        ),
+    ];
     for (document, key) in documents {
         let refused = serde_yaml::from_str::<PolicySpec>(document)
             .expect_err("a key written twice")
@@ -1653,7 +1673,7 @@ fn the_view_checks_block_size_boundaries_and_the_hash_cap() {
         bad_field(&spec_with_view(r#"{"boundaries":[0,16]}"#)),
         "view.boundaries[0]"
     );
-    for boundaries in ["[256,128]", "[256,256]"] {
+    for boundaries in ["[256,128]", "[256,256]", "[16,0]"] {
         assert_eq!(
             bad_field(&spec_with_view(&format!(
                 r#"{{"boundaries":{boundaries}}}"#
@@ -1874,45 +1894,6 @@ fn a_source_left_out_reads_cache_events_and_sent_prefixes() {
     assert!(left_out.events && left_out.sent_prefixes);
     let index = needs(r#"{"prefix-affinity":{"source":"index"}}"#);
     assert!(index.events && !index.sent_prefixes);
-}
-
-#[test]
-fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
-    let spec = spec_with_score(
-        r#"{"least-cost":{"terms":{"load.running":7},"unreported":"missing-as-zero"}}"#,
-    );
-    let catalog = StageRegistry::builtin();
-    let entry = &spec.profiles["p"].score[0];
-    let from = StageInputs {
-        catalog: &catalog,
-        reports: LoadReportReader::new(None),
-        signals: &[],
-    };
-    let Scored::Typed(stage) = scored(
-        entry,
-        "p",
-        &At::new("profiles.p.score[0]"),
-        from,
-        SentSettings::default(),
-        &mut SentSlot::default(),
-    )
-    .expect("a built-in scorer") else {
-        panic!("a typed scorer");
-    };
-    let Resolved::Built(scorer) = scorer_of(
-        &stage,
-        Gates::of(None, None, None),
-        &spec.view,
-        &[],
-        || panic!("no term reads sends"),
-        &At::new("profiles.p.score[0].least-cost"),
-    )
-    .expect("valid parameters") else {
-        panic!("least-cost is built");
-    };
-    assert_eq!(scorer.name(), "least-cost");
-    assert!(scorer.row_wise());
-    assert!(!scorer.front_wise());
 }
 
 /// Only a `sent.` term makes the profile's count of sends, and a time
@@ -2372,13 +2353,14 @@ fn a_table_goes_under_a_number_of_its_own_by_each_of_its_six_adders() {
     }
 }
 
-/// A profile is kept only where its stages bear the standing profile's
-/// names in their order: a factory that builds a stage of another name
-/// at a later call has its profile built new, and kept once the name
-/// stands again.
+/// A plain factory's every build is held to the name it is registered
+/// under: a factory that builds a stage of another name at a later call
+/// has its document refused at that validation, by both names. The
+/// standing document is as it was: once the factory answers its name
+/// again the next validation passes and keeps the standing profile.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_profile_whose_factory_builds_a_stage_of_another_name_is_built_new() {
+fn a_profile_whose_factory_builds_a_stage_of_another_name_is_refused() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     let calls = AtomicUsize::new(0);
@@ -2387,7 +2369,7 @@ fn a_profile_whose_factory_builds_a_stage_of_another_name_is_built_new() {
     let added = own.picker("turns", move || {
         let call = calls.fetch_add(1, Relaxed);
         Box::new(ReadsHashes(
-            ["turns", "turns", "another", "another"][call.min(3)],
+            ["turns", "turns", "another", "turns"][call.min(3)],
         ))
     });
     added.expect("a free name");
@@ -2398,12 +2380,18 @@ fn a_profile_whose_factory_builds_a_stage_of_another_name_is_built_new() {
         Arc::ptr_eq(&new.profiles()[0], &old.profiles()[0])
     };
     let standing = validated().expect("a valid document");
-    let mut next = validated().expect("a valid document");
-    next.keep_from(&standing);
-    assert!(!same(&next, &standing), "another name: built new");
-    let mut third = validated().expect("a valid document");
-    third.keep_from(&next);
-    assert!(same(&third, &next), "the same name again: kept");
+    let refused = validated().expect_err("another name");
+    let reason = r#"picker registered as "turns" answers the name "another""#;
+    assert_eq!(
+        refused,
+        SpecError::BadStage {
+            path: "profiles.p.pick.turns".to_string(),
+            reason: reason.to_string(),
+        }
+    );
+    let mut third = validated().expect("the registered name again");
+    third.keep_from(&standing);
+    assert!(same(&third, &standing), "the same name again: kept");
 }
 
 /// A profile is kept only where its stages say of themselves what the
@@ -2411,10 +2399,11 @@ fn a_profile_whose_factory_builds_a_stage_of_another_name_is_built_new() {
 /// that answers otherwise one thing a validation or the engine reads
 /// of a stage has its profile built new: the words it takes, the load
 /// reports, a need, a mark, its ranks, the rule of its heads, its
-/// warm-up ruling, a filter of another type under one name, the
-/// lifecycle's calls, or no ask for the count of sends. The other
-/// reader of its count of sends is kept, and the count with it. The
-/// same stage again is kept.
+/// warm-up ruling, the lifecycle's calls, or no ask for the count of
+/// sends. The other reader of its count of sends is kept, and the count
+/// with it. The same stage again is kept. A filter of the engine's own
+/// type under the guest's name is no such stage: it answers the name
+/// `healthy`, and its document is refused.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
@@ -2492,8 +2481,8 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
             (self.0 == 7).then_some(rule)
         }
     }
-    /// A guest filter that says what `healthy` says, and is no type of
-    /// the engine's own.
+    /// A guest filter that keeps the rows `healthy` keeps, under a name
+    /// of its own, and is no type of the engine's own.
     #[derive(Debug)]
     struct Wraps(&'static str);
     impl Filter for Wraps {
@@ -2527,13 +2516,12 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
         Ok(Box::new(Says(said)))
     });
     added.expect("a free name");
-    // The registration asks the name once: `guest`. A validation then
-    // builds a filter that names itself `healthy`, the engine's own
-    // type at the last turn.
+    // The registration asks the name once, and each validation again:
+    // `guest`. At 8 the factory builds the engine's own type, which
+    // names itself `healthy`.
     let added = own.filter("guest", move || match filter.load(Relaxed) {
-        u8::MAX => Box::new(Wraps("guest")),
         8 => Box::new(Healthy),
-        _ => Box::new(Wraps("healthy")),
+        _ => Box::new(Wraps("guest")),
     });
     added.expect("a free name");
     // `p` and `q` read one count of sends, and `p` holds the guests.
@@ -2556,7 +2544,6 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
         (5, "other ranks"),
         (6, "a rule of heads"),
         (7, "a warm-up ruling"),
-        (8, "a filter of another type"),
         (9, "the lifecycle's calls"),
         (10, "no ask for the count"),
     ];
@@ -2577,6 +2564,14 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
         third.keep_from(&next);
         assert_eq!(kept(&third, &next), all, "{what}: the same stage again");
     }
+    // The engine's own filter under the guest's name: nothing is built
+    // to keep or to build anew.
+    says.store(8, Relaxed);
+    let refused = validated().expect_err("another name");
+    assert_eq!(
+        refused.to_string(),
+        r#"profiles.p.filter[0].guest: filter registered as "guest" answers the name "healthy""#
+    );
 }
 
 /// A spec that keeps one count of sends and builds a second, under
@@ -2894,12 +2889,12 @@ fn a_prefix_depth_the_view_cannot_carry_is_refused() {
         )
     );
     assert_eq!(
-            boundary("[64,4112]"),
-            (
-                "view.boundaries[1]".to_string(),
-                "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key"
-            )
-        );
+        boundary("[64,4112]"),
+        (
+            "view.boundaries[1]".to_string(),
+            "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key"
+        )
+    );
     // A view that no prefix key reads keeps such boundaries.
     assert!(spec_with_view(r#"{"boundaries":[8,4112]}"#)
         .validate()
@@ -3010,6 +3005,7 @@ fn the_manual_preset_states_its_whole_rule() {
             issue_session_id: false,
             recovery: Recovery::Original,
             rule_placed: RulePlaced::Told,
+            sides: None,
         }
     );
     assert_eq!(spec.view.headers, ["x-smg-routing-key"]);
@@ -3065,18 +3061,16 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     assert!(single.validate().is_ok());
 }
 
-/// The manual picker runs on the prefill and the decode side of `epd`,
-/// as on the two sides of a pair: on both, and on either one beside a
-/// picker of its own. With no rule on its binding such a side is placed
-/// by its assignment, in the build of a host that makes the
-/// lifecycle's calls and in the build of one that makes some only.
-/// Under a rule it follows its key in the first build. The second
-/// refuses a rule under `epd` by the plan's name, whatever its sides'
-/// pickers.
+/// The manual picker runs on the prefill and the decode side of `epd`, as
+/// on the two sides of a pair. It runs on both, and on either one beside a
+/// picker of its own. With no rule on its binding such a side is placed by
+/// its assignment. Under a rule that tells its stages it follows its key.
+/// Both hold in the build of a host that makes the lifecycle's calls and
+/// in the build of one that makes some only.
 ///
-/// A gateway's own check takes any policy on the prefill and the
-/// decode side of its encode mode, `manual` among them
-/// (`model_gateway/src/config/validation.rs:1005-1010`).
+/// A gateway's own check takes any policy on the prefill and the decode
+/// side of its encode mode, the manual one among them: `validate_mode` in
+/// `model_gateway/src/config/validation.rs`.
 #[test]
 fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
     let rule = r#","sessions":{"sticky_header":"x-session-id","inflight_cap":65535}"#;
@@ -3093,18 +3087,7 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
         assert!(bare.validate_in(&some, &[]).is_ok(), "{sides}");
         let ruled = epd(prefill, decode, rule);
         assert!(ruled.validate().is_ok(), "{sides}");
-        let refused = ruled.validate_in(&some, &[]).err();
-        assert!(
-            matches!(
-                refused,
-                Some(SpecError::BadSessions {
-                    index: 0,
-                    name: "plan",
-                    ..
-                })
-            ),
-            "{sides}: {refused:?}"
-        );
+        assert!(ruled.validate_in(&some, &[]).is_ok(), "{sides}");
     }
 }
 
@@ -3122,134 +3105,6 @@ fn a_pairs_sessions_rule_is_in_the_build_of_a_host_that_makes_some_lifecycle_cal
     for catalog in [StageRegistry::builtin(), some] {
         assert!(pair.validate_in(&catalog, &[]).is_ok());
     }
-}
-
-/// A sessions rule runs under the single plan, and on the two sides of
-/// a pair, under a cap or under none. A cap under the pair makes the
-/// document's engine read a worker's count of a key's requests, the
-/// schema's default cap as one that is written. A rule that keeps what
-/// it places from the profile runs under a pair in the build of a host
-/// that makes the lifecycle's calls, where each side of a pick states
-/// its own word. In the build of a host that makes some only it is
-/// refused by that field's name, and the refusal says why: that host
-/// tells a lease's words off a file, which keeps no word of a pair's
-/// side.
-///
-/// Under `epd` the rule runs on the pair's two sides in the build of a
-/// host that makes the lifecycle's calls, under either word, and a cap
-/// makes the document's engine read a key's count as under a pair. The
-/// build of a host that makes some only refuses the rule by the plan's
-/// name, whatever its word.
-///
-/// A gateway's sticky map places each role of a pair under that role's
-/// own key, and hands its policy no request it placed
-/// (`model_gateway/src/policies/registry.rs:762-769`, `:794-797`).
-#[test]
-fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
-    let built = |plan: &str, profiles: &str, sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"{plan}","profiles":{profiles},"sessions":{sessions}}}"#
-        ))
-        .validate()
-    };
-    let under = |plan: &str, profiles: &str, sessions: &str| built(plan, profiles, sessions).err();
-    let pair = r#"{"prefill":"q","decode":"q"}"#;
-    let uncapped = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
-    // Whether the pair's engine reads the count of a key's requests.
-    let counted = |sessions: &str| {
-        built("pd-pair", pair, sessions).map(|built| built.needs().session_in_flight)
-    };
-    assert_eq!(counted(uncapped), Ok(false));
-    for capped in [
-        r#"{"sticky_header":"x-session-id"}"#,
-        r#"{"sticky_header":"x-session-id","inflight_cap":4}"#,
-    ] {
-        assert_eq!(counted(capped), Ok(true), "{capped}");
-    }
-    let untold = r#"{"sticky_header":"x-session-id","inflight_cap":65535,"rule_placed":"untold"}"#;
-    assert_eq!(under("pd-pair", pair, untold), None);
-    let some = StageRegistry::builtin().without_lifecycle();
-    let on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"pd-pair","profiles":{pair},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .err()
-    };
-    assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
-    let refused = on_file(untold);
-    assert_eq!(
-        refused,
-        Some(SpecError::BadSessions {
-            index: 0,
-            name: "rule_placed",
-            reason: UNTOLD_ON_FILE,
-        })
-    );
-    assert_eq!(
-        refused.map(|err| err.to_string()),
-        Some(format!(
-            "binding 0: sessions rule_placed is not {UNTOLD_ON_FILE}"
-        ))
-    );
-    assert!(UNTOLD_ON_FILE.ends_with("a file of leases keeps no side's word"));
-    // The single plan takes each of the three, under either host.
-    for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
-        let single = spec_with_binding(&format!(r#"{{"profile":"q","sessions":{rule}}}"#));
-        assert_eq!(single.validate().err(), None, "{rule}");
-        assert_eq!(single.validate_in(&some, &[]).err(), None, "{rule}");
-    }
-    let epd = r#"{"encode":"q","prefill":"q","decode":"q"}"#;
-    let capped = r#"{"sticky_header":"x-session-id"}"#;
-    for rule in [uncapped, untold, capped] {
-        assert_eq!(under("epd", epd, rule), None, "{rule}");
-        let refused = spec_with_binding(&format!(
-            r#"{{"plan":"epd","profiles":{epd},"sessions":{rule}}}"#
-        ))
-        .validate_in(&some, &[])
-        .err();
-        assert_eq!(
-            refused,
-            Some(SpecError::BadSessions {
-                index: 0,
-                name: "plan",
-                reason: "`single` or `pd-pair`",
-            }),
-            "{rule}"
-        );
-        assert_eq!(
-            refused.map(|err| err.to_string()),
-            Some("binding 0: sessions plan is not `single` or `pd-pair`".to_string()),
-            "{rule}"
-        );
-    }
-    let counts =
-        |sessions: &str| built("epd", epd, sessions).map(|built| built.needs().session_in_flight);
-    assert_eq!((counts(uncapped), counts(capped)), (Ok(false), Ok(true)));
-    // The rule's needs are the pair's two sides': the encode phase
-    // takes none of them, by any of the engine's three answers.
-    let ruled = built("epd", epd, capped).expect("a rule under epd");
-    let bare = spec_with_binding(&format!(r#"{{"plan":"epd","profiles":{epd}}}"#))
-        .validate()
-        .expect("the plan alone");
-    for side in [Phase::Prefill, Phase::Decode] {
-        assert!(ruled.needs_for_phase(side).session_in_flight, "{side:?}");
-        assert!(!bare.needs_for_phase(side).session_in_flight, "{side:?}");
-    }
-    let of_encode = |engine: &Engine| {
-        let rows: Vec<Needs> = engine
-            .needs_rows()
-            .into_iter()
-            .filter(|row| row.1 == Phase::Encode)
-            .map(|row| row.2)
-            .collect();
-        (
-            engine.needs_for_phase(Phase::Encode),
-            engine.reads_for("m", Phase::Encode),
-            rows,
-        )
-    };
-    assert_eq!(of_encode(&ruled), of_encode(&bare));
 }
 
 #[test]
@@ -3375,17 +3230,17 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     );
     // A sweep for ever under a finite idle time would never forget a key.
     assert_eq!(
-            spec_with_binding(
-                r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}}"#
-            )
-            .validate()
-            .err(),
-            Some(SpecError::BadSessions {
-                index: 0,
-                name: "sweep_s",
-                reason: "finite while ttl_s is",
-            })
-        );
+        spec_with_binding(
+            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}}"#
+        )
+        .validate()
+        .err(),
+        Some(SpecError::BadSessions {
+            index: 0,
+            name: "sweep_s",
+            reason: "finite while ttl_s is",
+        })
+    );
     // An idle time for ever keeps every key and sweeps nothing, whatever
     // the sweep says; a finite pair maps to the rule in microseconds.
     let rule = |sessions: &str| {
@@ -3467,12 +3322,12 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         "bindings[0].canary.percent"
     );
     assert_eq!(
-            not_in_build(&spec_with_binding(
-                r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
-            ))
-            .1,
-            "the canary binding"
-        );
+        not_in_build(&spec_with_binding(
+            r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
+        ))
+        .1,
+        "the canary binding"
+    );
 
     assert_eq!(
         not_in_build(&spec_with_binding(
@@ -3514,9 +3369,9 @@ fn a_routing_key_block_is_checked_in_shape() {
     // Every form of a source, `cookie` among the headers: no value of
     // these enters a view, so none is held to `view.headers`.
     assert!(block(
-            r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","max_bytes":8192},{"header":"cookie"}],"strip_lineage":true}"#
-        )
-        .is_ok());
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","max_bytes":8192},{"header":"cookie"}],"strip_lineage":true}"#
+    )
+    .is_ok());
     // A header named `rid` and the request's own id are two sources.
     assert!(block(r#"{"sources":[{"header":"rid"},{"rid":true}]}"#).is_ok());
     let refused = |text: &str| block(text).expect_err(text).to_string();
@@ -3533,53 +3388,53 @@ fn a_routing_key_block_is_checked_in_shape() {
     assert!(block(&beside_eight(4)).is_ok());
     let five = beside_eight(5);
     for (text, message) in [
-            (
-                r#"{"sources":[]}"#,
-                "bindings[0].routing_key.sources = 0 entries is not a list of one to eight sources",
-            ),
-            (
-                nine.as_str(),
-                "bindings[0].routing_key.sources = 9 entries is not a list of one to eight sources",
-            ),
-            (
-                five.as_str(),
-                "bindings[0].routing_key.sources = 5 client entries is not a list of four client sources at most",
-            ),
-            (
-                r#"{"sources":[{}]}"#,
-                "bindings[0].routing_key.sources[0] = neither is not one of header and rid",
-            ),
-            (
-                r#"{"sources":[{"header":"x-a","rid":true}]}"#,
-                "bindings[0].routing_key.sources[0] = both is not one of header and rid",
-            ),
-            (
-                r#"{"sources":[{"header":"X-A"}]}"#,
-                "bindings[0].routing_key.sources[0].header = X-A is not a lowercase header name",
-            ),
-            (
-                r#"{"sources":[{"header":"authorization"}]}"#,
-                "bindings[0].routing_key.sources[0].header: header \"authorization\" is on the deny-list",
-            ),
-            (
-                r#"{"sources":[{"header":"x-a"},{"header":"x-a"}]}"#,
-                "bindings[0].routing_key.sources[1]: \"x-a\" appears twice",
-            ),
-            (
-                r#"{"sources":[{"rid":true},{"rid":true}]}"#,
-                "bindings[0].routing_key.sources[1]: \"rid\" appears twice",
-            ),
-            (
-                r#"{"sources":[{"rid":true,"max_bytes":0}]}"#,
-                "bindings[0].routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
-            ),
-            (
-                r#"{"sources":[{"rid":true,"max_bytes":8193}]}"#,
-                "bindings[0].routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
-            ),
-        ] {
-            assert_eq!(refused(text), message);
-        }
+        (
+            r#"{"sources":[]}"#,
+            "bindings[0].routing_key.sources = 0 entries is not a list of one to eight sources",
+        ),
+        (
+            nine.as_str(),
+            "bindings[0].routing_key.sources = 9 entries is not a list of one to eight sources",
+        ),
+        (
+            five.as_str(),
+            "bindings[0].routing_key.sources = 5 client entries is not a list of four client sources at most",
+        ),
+        (
+            r#"{"sources":[{}]}"#,
+            "bindings[0].routing_key.sources[0] = neither is not one of header and rid",
+        ),
+        (
+            r#"{"sources":[{"header":"x-a","rid":true}]}"#,
+            "bindings[0].routing_key.sources[0] = both is not one of header and rid",
+        ),
+        (
+            r#"{"sources":[{"header":"X-A"}]}"#,
+            "bindings[0].routing_key.sources[0].header = X-A is not a lowercase header name",
+        ),
+        (
+            r#"{"sources":[{"header":"authorization"}]}"#,
+            "bindings[0].routing_key.sources[0].header: header \"authorization\" is on the deny-list",
+        ),
+        (
+            r#"{"sources":[{"header":"x-a"},{"header":"x-a"}]}"#,
+            "bindings[0].routing_key.sources[1]: \"x-a\" appears twice",
+        ),
+        (
+            r#"{"sources":[{"rid":true},{"rid":true}]}"#,
+            "bindings[0].routing_key.sources[1]: \"rid\" appears twice",
+        ),
+        (
+            r#"{"sources":[{"rid":true,"max_bytes":0}]}"#,
+            "bindings[0].routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
+        ),
+        (
+            r#"{"sources":[{"rid":true,"max_bytes":8193}]}"#,
+            "bindings[0].routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
+        ),
+    ] {
+        assert_eq!(refused(text), message);
+    }
     // A host's own denied name, its tenant header, is refused as a
     // credential is.
     let tenant = spec_with_binding(
@@ -3608,12 +3463,12 @@ fn a_routing_key_block_is_checked_in_shape() {
     // Client sources alone are no block: a sessions rule beside the
     // block would have no source of a session's key.
     assert_eq!(
-            client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
-            Some(
-                "bindings[0].routing_key.sources = client entries alone is not a list of one to eight sources"
-                    .to_string()
-            )
-        );
+        client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
+        Some(
+            "bindings[0].routing_key.sources = client entries alone is not a list of one to eight sources"
+                .to_string()
+        )
+    );
     // A header is named once each way.
     assert_eq!(
         client(r#"{"header":"x-forwarded-for"},{"header":"x-forwarded-for","client":true}"#),
@@ -3647,13 +3502,13 @@ fn a_routing_key_block_is_checked_in_shape() {
         r#"{"header":"cookie","client":true},{"header":"x-target","target":true}"#,
     ] {
         assert_eq!(
-                client(alone).map(|refused| refused.to_string()),
-                Some(
-                    "bindings[0].routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
-                        .to_string()
-                ),
-                "{alone}"
-            );
+            client(alone).map(|refused| refused.to_string()),
+            Some(
+                "bindings[0].routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
+                    .to_string()
+            ),
+            "{alone}"
+        );
     }
     // A header is named once as the target's too, and a block names
     // one target.
@@ -3662,13 +3517,13 @@ fn a_routing_key_block_is_checked_in_shape() {
         None
     );
     assert_eq!(
-            client(r#"{"header":"x-a","target":true},{"header":"x-b","target":true}"#)
-                .map(|refused| refused.to_string()),
-            Some(
-                "bindings[0].routing_key.sources = 2 target entries is not a list of one target source at most"
-                    .to_string()
-            )
-        );
+        client(r#"{"header":"x-a","target":true},{"header":"x-b","target":true}"#)
+            .map(|refused| refused.to_string()),
+        Some(
+            "bindings[0].routing_key.sources = 2 target entries is not a list of one target source at most"
+                .to_string()
+        )
+    );
     // A target source is a header alone.
     for refused in [
         r#"{"rid":true,"target":true}"#,
@@ -3686,10 +3541,10 @@ fn a_routing_key_block_is_checked_in_shape() {
     // One spelling or the other beside a sessions rule.
     let beside = |sessions: &str| {
         spec_with_binding(&format!(
-                r#"{{"profile":"p","routing_key":{{"sources":[{{"rid":true}}]}},"sessions":{sessions}}}"#
-            ))
-            .validate()
-            .err()
+            r#"{{"profile":"p","routing_key":{{"sources":[{{"rid":true}}]}},"sessions":{sessions}}}"#
+        ))
+        .validate()
+        .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
     for (sessions, name) in [
@@ -3713,12 +3568,12 @@ fn a_routing_key_block_is_checked_in_shape() {
 #[test]
 fn the_applied_document_answers_a_bindings_key_sources() {
     let applied = AppliedSpec::validate(&doc(
-            r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
                 {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"cookie"}]}},
                 {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
                 {"profile":"p"}]}"#,
-        ))
-        .expect("the document validates");
+    ))
+    .expect("the document validates");
     let read = |model: &str| {
         applied
             .key_sources_for(model, Phase::Single)
@@ -3771,11 +3626,11 @@ fn the_applied_document_answers_a_bindings_key_sources() {
 fn the_applied_document_says_whether_a_binding_names_a_target() {
     let applied = |second: &str| {
         AppliedSpec::validate(&doc(&format!(
-                r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
                 {{"match":{{"model":"chat/*"}},"profile":"p","routing_key":{{"sources":[{{"header":"x-smg-routing-key"}}]}}}},
                 {{"profile":"p"{second}}}]}}"#
-            )))
-            .expect("the document validates")
+        )))
+        .expect("the document validates")
     };
     assert!(!applied("").names_target());
     let named = applied(
@@ -4166,11 +4021,11 @@ fn a_filter_entry_round_trips_a_bare_name_as_a_string_and_a_map_as_a_map() {
     );
     let written = serde_json::to_string(&spec).expect("serializes");
     assert!(
-            written.contains(
-                r#""filter":["healthy",{"min-free":{"by":{"class":"a","zone":3},"slots":2}},"not-tried"]"#
-            ),
-            "{written}"
-        );
+        written.contains(
+            r#""filter":["healthy",{"min-free":{"by":{"class":"a","zone":3},"slots":2}},"not-tried"]"#
+        ),
+        "{written}"
+    );
     assert_eq!(doc(&written), spec);
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
     let from_yaml: PolicySpec = serde_yaml::from_str(&yaml).expect("yaml round trip");
@@ -4259,95 +4114,6 @@ fn the_index_map_resolves_by_specificity_and_refuses_an_ambiguous_pair() {
             first: "*cd".into(),
             second: "ab*".into()
         })
-    );
-}
-
-/// An index key, with a count of the times it is read.
-struct Read<'a>(&'a str, &'a std::cell::Cell<usize>);
-
-impl AsRef<str> for Read<'_> {
-    fn as_ref(&self) -> &str {
-        self.1.set(self.1.get() + 1);
-        self.0
-    }
-}
-
-/// The overlap pass reads each index key once, whatever their number: a
-/// thousand keys are a thousand reads and eight thousand are eight
-/// thousand. A pass over every pair reads them by the square.
-#[test]
-fn the_overlap_pass_reads_each_index_key_once() {
-    for entries in [1_000, 8_000] {
-        // A prefix and a suffix by turns, of two literal lengths: no two
-        // overlap, so no pass ends early.
-        let keys: Vec<String> = (0..entries)
-            .map(|n| {
-                if n % 2 == 0 {
-                    format!("p{n:05}*")
-                } else {
-                    format!("*{n:05}ss")
-                }
-            })
-            .collect();
-        let reads = std::cell::Cell::new(0);
-        let found = overlap(keys.iter().map(|key| Read(key, &reads)));
-        assert!(found.is_none(), "{entries} keys of no overlap");
-        assert_eq!(reads.get(), entries, "{entries} keys");
-    }
-}
-
-/// The pass over every pair, as the check ran before: the measure of
-/// the pair the overlap pass names.
-fn pairwise<'a>(keys: &[&'a str]) -> Option<(&'a str, &'a str)> {
-    let ambiguous = |a: &str, b: &str| matches!((side(a), side(b)), (Some((sa, la)), Some((sb, lb))) if sa != sb && la == lb);
-    keys.iter().enumerate().find_map(|(place, first)| {
-        let second = keys[place + 1..]
-            .iter()
-            .find(|second| ambiguous(first, second))?;
-        Some((*first, *second))
-    })
-}
-
-/// The next of a draw's numbers, under `bound`.
-fn below(state: &mut u64, bound: u64) -> usize {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    usize::try_from((*state >> 33) % bound).expect("under the bound")
-}
-
-/// The pair refused is the pair a pass over every pair names: the first
-/// key with a later partner, and its first partner. Four thousand key
-/// sets by draw, of ids, prefixes, suffixes and `*`, in the map's order.
-#[test]
-fn the_overlap_named_is_the_pair_a_pass_over_every_pair_names() {
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let (mut overlapping, mut distinct) = (0, 0);
-    for _ in 0..4_000 {
-        let mut keys = BTreeSet::new();
-        for _ in 0..below(&mut state, 12) {
-            let literal: String = (0..below(&mut state, 4))
-                .map(|_| ["a", "b"][below(&mut state, 2)])
-                .collect();
-            keys.insert(match below(&mut state, 4) {
-                0 => format!("{literal}*"),
-                1 => format!("*{literal}"),
-                2 => "*".to_owned(),
-                _ => format!("{literal}x"),
-            });
-        }
-        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let named = overlap(keys.iter().copied());
-        assert_eq!(named, pairwise(&keys), "{keys:?}");
-        if named.is_some() {
-            overlapping += 1;
-        } else {
-            distinct += 1;
-        }
-    }
-    assert!(
-        overlapping > 500 && distinct > 500,
-        "{overlapping} sets overlap, {distinct} do not"
     );
 }
 
@@ -4465,14 +4231,6 @@ fn every_refusal_names_its_field() {
                 model: word(),
             },
             "bindings[2].match.model",
-        ),
-        (
-            SpecError::BadSessions {
-                index: 2,
-                name: "plan",
-                reason: "so",
-            },
-            "bindings[2].plan",
         ),
         (
             SpecError::BadSessions {
@@ -4705,15 +4463,15 @@ fn a_warmup_slice_beside_two_spill_gates_is_refused() {
         assert_eq!(refused(&score), path, "{score}");
     }
     for loads in [
-            format!("{wide},{tight}"),
-            format!(r#"{wide},{wide},"warmup-slice""#),
-            r#"{"prefix-affinity":{"spill":{"rel":1.5,"abs":64}}},"prefix-affinity","warmup-slice""#
-                .to_owned(),
-            r#"{"prefix-affinity":{"spill":{"prefix_margin_tokens":512}}},"prefix-affinity","warmup-slice""#
-                .to_owned(),
-        ] {
-            assert!(spec_with_score(&loads).validate().is_ok(), "{loads}");
-        }
+        format!("{wide},{tight}"),
+        format!(r#"{wide},{wide},"warmup-slice""#),
+        r#"{"prefix-affinity":{"spill":{"rel":1.5,"abs":64}}},"prefix-affinity","warmup-slice""#
+            .to_owned(),
+        r#"{"prefix-affinity":{"spill":{"prefix_margin_tokens":512}}},"prefix-affinity","warmup-slice""#
+            .to_owned(),
+    ] {
+        assert!(spec_with_score(&loads).validate().is_ok(), "{loads}");
+    }
 }
 
 /// The spill parameters of a prefix-affinity entry reach the gates the
@@ -4802,9 +4560,9 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
     };
     assert_eq!(numbered.digest(), Ok(digest), "the line is not in it");
     let yaml: PolicySpec = serde_yaml::from_str(
-            "profiles:\n  p:\n    pick: best   # a comment\n    score: [least-load]\n    filter: [healthy]\ngeneration: 3\napiVersion: smg.policy/v1\n",
-        )
-        .expect("the same document in YAML, its keys in another order");
+        "profiles:\n  p:\n    pick: best   # a comment\n    score: [least-load]\n    filter: [healthy]\ngeneration: 3\napiVersion: smg.policy/v1\n",
+    )
+    .expect("the same document in YAML, its keys in another order");
     assert_eq!(yaml.digest(), Ok(digest), "the form is not in it");
 
     let mut moved = written.clone();
@@ -4819,9 +4577,9 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
     // The one line a document can write that no canonical form carries:
     // the validator refuses it, and the digest does not read it.
     let kinded: PolicySpec = serde_yaml::from_str(
-            "kind: PolicySpec\napiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\n",
-        )
-        .expect("a kind line parses");
+        "kind: PolicySpec\napiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\n",
+    )
+    .expect("a kind line parses");
     assert_eq!(kinded.digest(), Ok(digest), "a kind line is not in it");
     assert_eq!(
         kinded.validate().err(),
@@ -4955,70 +4713,6 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
         assert_ne!(document, &base, "{field} is changed");
         let moved = document.digest().expect("a digest") != digest;
         assert_eq!(moved, *field != "generation", "{field}");
-    }
-}
-
-/// The digest copies none of the document: what it hashes is, byte for
-/// byte, the JSON the document itself writes under a zeroed line. Held
-/// for every preset, under a line and under none, for a document that
-/// writes every field the schema names and for one that writes the
-/// least: a field left out where it is the default is left out of both.
-#[test]
-fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
-    let base = PolicySpec::preset("least_load").expect("a preset");
-    let every_field = PolicySpec {
-        explain: ExplainSpec { sample: 2 },
-        view: ViewSpec {
-            headers: vec!["x-team".to_owned()],
-            ..base.view.clone()
-        },
-        index: BTreeMap::from([("another*".to_owned(), IndexSpec::default())]),
-        signals: BTreeMap::from([(
-            "held".to_owned(),
-            SignalSpec {
-                unit: "tokens".to_owned(),
-                max_age_ms: Some(4_000),
-                across_ranks: AcrossRanks::Max,
-            },
-        )]),
-        plans: PlansSpec {
-            pd_pair: PdPairPlanSpec {
-                pairing: Pairing::Off,
-                ..PdPairPlanSpec::default()
-            },
-        },
-        bindings: vec![BindingSpec::default()],
-        ..base
-    };
-    let written = serde_json::to_value(&every_field).expect("the document is JSON");
-    let schema = serde_json::to_value(PolicySpec::schema()).expect("the schema is JSON");
-    let fields = |of: &serde_json::Value| -> BTreeSet<String> {
-        let fields = of.as_object().expect("a map of fields");
-        fields.keys().cloned().collect()
-    };
-    assert_eq!(
-        fields(&written),
-        fields(&schema["properties"]),
-        "the document writes every field the schema names"
-    );
-    let least = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
-    let mut documents = vec![every_field, least];
-    for name in PRESETS {
-        let preset = PolicySpec::preset(name).expect(name);
-        documents.push(PolicySpec {
-            generation: 7,
-            ..preset.clone()
-        });
-        documents.push(preset);
-    }
-    for document in documents {
-        let borrowed = serde_json::to_string(&document.lineless()).expect("serializes");
-        let owned = serde_json::to_string(&PolicySpec {
-            generation: 0,
-            ..document
-        })
-        .expect("serializes");
-        assert_eq!(borrowed, owned);
     }
 }
 

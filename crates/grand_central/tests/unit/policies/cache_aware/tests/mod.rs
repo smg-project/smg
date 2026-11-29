@@ -433,7 +433,8 @@ fn every_reader_of_the_column_declares_it_whatever_feeds_it() {
 /// source: a host may state zero where no stage declares the size
 /// ([`Needs::prompt_size`]), and a zero size reads every sent prefix as
 /// the whole prompt. The classic policy is handed the prompt's length
-/// always (`model_gateway/src/policies/cache_aware.rs:3474-3482`).
+/// always (`select_worker_with_tokens`,
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn the_stages_that_read_the_prompts_size_declare_it() {
     for source in [
@@ -803,7 +804,7 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
 /// and the two read the same scores.
 #[test]
 fn behind_a_draw_the_stages_search_the_rows_named_and_keep_no_cursor() {
-    use crate::engine::view::LOOKS_BEHIND;
+    use crate::engine::affinity_feed::LOOKS_BEHIND;
     let pool: Vec<Held> = (0..6).map(|row| candidate(row, 2, 0)).collect();
     let pool = rows(&pool);
     // A draw's order. The holders are shallow, so the slice takes the
