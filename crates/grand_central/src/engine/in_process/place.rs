@@ -510,16 +510,6 @@ impl<'a> PlaceRequest<'a> {
     }
 }
 
-/// What a maker's word derived of its request's routing key ahead of the
-/// request's making ([`RequestMaker::states_session_key`]): the key with
-/// its text, as the binding's sources handed it
-/// ([`KeySources::session`](crate::document::KeySources::session)), and
-/// the generation of the document it was derived under.
-struct SaidKey<'a> {
-    generation: u64,
-    session: Option<(DerivedKey<'a>, &'a str)>,
-}
-
 /// One request as the engine makes it of what its caller stated: the one
 /// place a fact of a request is made.
 pub(super) struct Made<'r, 'a> {
@@ -559,11 +549,19 @@ pub(super) struct Made<'r, 'a> {
     /// The request's routing value in the clear, as the last making
     /// derived it ([`Made::key`]).
     key: Cell<Option<&'a str>>,
-    /// The request's routing key as the maker's word derived it ahead of
-    /// the request's making ([`SaidKey`]): the next making under the
-    /// word's document takes it and reads the key's sources no second time
-    /// ([`Made::keys`]). None where the word was not asked.
-    said: Cell<Option<SaidKey<'a>>>,
+    /// The generation of the document the maker's word was asked under,
+    /// ahead of the request's making
+    /// ([`RequestMaker::states_session_key`]): the next making under that
+    /// document takes what the word derived ([`Self::said`]) and derives
+    /// the routing value no second time ([`Made::keys`]). None where the
+    /// word was not asked, and behind the making that took it.
+    said_under: Cell<Option<u64>>,
+    /// The request's routing value as the maker's word derived it, with
+    /// its text as its source handed it
+    /// ([`KeySources::session`](crate::document::KeySources::session)):
+    /// none where no source of the binding holds one. Read where
+    /// [`Self::said_under`] names the making's document.
+    said: Cell<Option<(DerivedKey<'a>, &'a str)>>,
     /// Where the request's key stands on the ring its caller lends, taken
     /// at the request's first making and borrowed by each one after it:
     /// none where the request carries no key or is lent no ring.
@@ -688,6 +686,7 @@ impl<'r, 'a> Made<'r, 'a> {
             of_call: None,
             headers: OnceCell::new(),
             key: Cell::new(None),
+            said_under: Cell::new(None),
             said: Cell::new(None),
             place: OnceCell::new(),
             heads: OnceCell::new(),
@@ -790,15 +789,26 @@ impl<'r, 'a> Made<'r, 'a> {
     ///
     /// Where the engine asked ahead of this making whether the request
     /// states a key ([`RequestMaker::states_session_key`]), the routing
-    /// value is the one that word derived under the same document: its
-    /// sources are read once a decision. A making under another document
-    /// reads them by its own.
+    /// value is the one that word derived under the same document: it is
+    /// derived once a decision, and a value the word found asks the
+    /// binding's sources no second time. A making under a document of
+    /// another generation derives it by that document's own sources.
     fn keys(
         &self,
         spec: &AppliedSpec,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
         let request = self.request;
+        // The word is asked of a request its binding's sources key, and
+        // never of one its call makes with no key: a value it found is the
+        // request's, and where it found none the client's value is read.
+        let said = match self.said_under.take() {
+            Some(generation) if generation == spec.generation() => Some(self.said.get()),
+            _ => None,
+        };
+        if let Some(Some((key, text))) = said {
+            return DerivedKeys::keyed(key, place(text, Some(key.source)));
+        }
         let sources = spec.key_sources_for(request.model, request.phase());
         let unkeyed = || self.of_call.is_some_and(|call| call.unkeyed);
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
@@ -806,9 +816,9 @@ impl<'r, 'a> Made<'r, 'a> {
         };
         let headers = request.headers;
         let header = move |name: &str| headers.header(name);
-        let session = match self.said.take() {
-            Some(said) if said.generation == spec.generation() => said.session,
-            _ => sources.session(&header, request.request_id),
+        let session = match said {
+            Some(_) => None,
+            None => sources.session(&header, request.request_id),
         };
         sources.derive_keys_from(session, header, place)
     }
@@ -1346,11 +1356,8 @@ impl RequestMaker for Made<'_, '_> {
         let headers = request.headers;
         let header = move |name: &str| headers.header(name);
         let session = sources.session(&header, request.request_id);
-        let generation = spec.generation();
-        self.said.set(Some(SaidKey {
-            generation,
-            session,
-        }));
+        self.said.set(session);
+        self.said_under.set(Some(spec.generation()));
         session.is_some()
     }
 

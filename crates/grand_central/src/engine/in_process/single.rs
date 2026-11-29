@@ -16,11 +16,14 @@
 //! A place whose profile leaves the placement to its binding's sessions
 //! rule is decided so too, for a request that states no key of the rule,
 //! where the rule's assignment is `random` ([`Engine::alone_for`]): the
-//! rule pins nothing for such a request, and its assignment's draw is one
-//! pick. There the request's maker is asked one word ahead of the pick,
+//! rule pins nothing for such a request, and its assignment draws a worker
+//! for it. There the request's maker is asked one word ahead of the pick,
 //! with the document: whether the request states a key
 //! ([`RequestMaker::states_session_key`]). A request that states one, and
-//! one whose maker does not say, is made and decided by its rule.
+//! one whose maker does not say, is made and decided as before. The pick
+//! is one draw of the calling thread's own over the list
+//! ([`Loaded::pick_assigned`]), and a draw that lands on a worker that is
+//! not eligible leaves the request to the whole pass.
 //!
 //! **A key's rows, between** ([`keys::decide`]). A keyed request that is
 //! made is decided by the rows its key names: under a sessions rule its
@@ -150,12 +153,13 @@ pub(super) use crate::engine::decision::PLACES;
 ///
 /// The pick is the profile's picker's, for every plain request of a place
 /// that picker decides alone. At a place whose sessions rule's assignment
-/// decides a request with no key ([`Engine::alone_for`]) it is that
-/// assignment's draw ([`Loaded::pick_assigned`]), for a request whose maker
+/// decides a request with no key ([`Engine::alone_for`]) it is one draw of
+/// that assignment ([`Loaded::pick_assigned`]), for a request whose maker
 /// says it states no key of the rule
 /// ([`RequestMaker::states_session_key`]): the maker is asked there and
-/// nowhere else, with the document, and a request that states a key takes
-/// the whole pass, where its rule pins it.
+/// nowhere else, with the document, and a request that states a key is
+/// made and decided by its rule, as before. A draw that lands on a worker
+/// that is not eligible answers `None` too.
 ///
 /// Where the rule finds no eligible worker, the turn a rotation took of the
 /// list is handed back, under a profile whose whole decision draws the

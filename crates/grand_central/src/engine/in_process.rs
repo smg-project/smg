@@ -920,26 +920,34 @@ impl Loaded<'_, '_> {
         })
     }
 
-    /// One pick of the assignment `random` over `members`, ahead of a
+    /// One draw of the assignment `random` over `members`, ahead of a
     /// whole decision: the short path of a request with no key at a place
     /// whose sessions rule's assignment decides it ([`single::alone`]). The
-    /// draw is the `random` picker's own rule, as that preset's one pick
-    /// is ([`Self::pick_ahead`]). It takes no turn of the list, so none is
-    /// handed back where it keeps nobody.
+    /// draw is the `random` picker's own, of the calling thread's sequence
+    /// ([`Picker::pick_among`]): one place of the list, taken where its
+    /// worker's read passes `admits`. `None` where it does not: the whole
+    /// decision behind it draws among the workers its filters keep, so the
+    /// two together are a uniform draw over those workers.
+    ///
+    /// The draw is not made again and no other worker is read. Over a list
+    /// no worker of which passes, the picker's own rule for a pool
+    /// ([`Self::pick_ahead`]) reads the workers its draws land on and then
+    /// the list, ahead of a whole decision that reads the list again: this
+    /// pays one read.
     #[inline]
     pub(super) fn pick_assigned(
         self,
         members: &PoolMembers,
-        admits: impl Fn(RoutingState) -> bool + Copy,
+        admits: impl Fn(RoutingState) -> bool,
     ) -> Option<usize> {
+        let workers = &members.workers;
+        if workers.is_empty() {
+            return None;
+        }
         let picker = self.document.spec.engine().random_assignment();
-        pick_by(
-            picker,
-            &members.workers,
-            &members.rotation.0,
-            admits,
-            |_| (),
-        )
+        let at = picker.pick_among(0, workers.len());
+        let worker = workers.get(at)?;
+        admits(worker.routing_state()).then_some(at)
     }
 }
 

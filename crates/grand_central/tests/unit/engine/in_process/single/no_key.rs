@@ -86,15 +86,14 @@ fn placing(decided: &DecideOutcome) -> (u32, SessionVerdict, PlacedBy) {
 }
 
 /// Under the `manual` preset a request whose maker says it states no key
-/// is decided by one pick: the place of a worker that is ready, with no
+/// is decided by one pick: the place of a worker of the list, with no
 /// request made. The maker is asked once a decision. The draw is the
-/// calling thread's own: one seed names many workers, and every ready
-/// worker is drawn over a run.
+/// calling thread's own: one seed names many workers, and every worker is
+/// drawn over a run.
 #[test]
 fn a_request_with_no_key_is_decided_by_one_pick_with_none_made() {
     let engine = preset("manual");
     let list = pool(8);
-    list[3].set_status(WorkerStatus::NotReady);
     let members = PublishedList::new(Arc::clone(&list));
     let says = Says::of(request(), &members, false);
     let mut picked = [0_u32; 8];
@@ -107,9 +106,60 @@ fn a_request_with_no_key_is_decided_by_one_pick_with_none_made() {
         assert_eq!(says.asked.get(), round, "asked once a decision");
     }
     assert_eq!(says.asks.made.get(), 0, "no request is made");
+    assert!(picked.iter().all(|&picks| picks > 0), "{picked:?}");
+}
+
+/// The pick is one draw over the list. A draw that lands on a worker that
+/// is not ready picks nobody: the request is made and takes the whole
+/// pass, which draws among the workers its filters keep. Neither road
+/// names the worker that is not ready, and every ready worker is named
+/// over a run.
+#[test]
+fn a_draw_that_lands_on_a_worker_not_ready_leaves_the_whole_pass() {
+    let engine = preset("manual");
+    let list = pool(8);
+    list[3].set_status(WorkerStatus::NotReady);
+    let members = PublishedList::new(Arc::clone(&list));
+    let says = Says::of(request(), &members, false);
+    let mut picked = [0_u32; 8];
+    let mut whole = 0;
+    for round in 1..=512 {
+        let place = match answered_to(&engine, &says) {
+            Decided::Alone(pick) => pick.place as usize,
+            Decided::Whole(decided, _) => {
+                whole += 1;
+                placing(&decided).0 as usize
+            }
+        };
+        picked[place] += 1;
+        assert_eq!(says.asked.get(), round, "asked once a decision");
+    }
+    assert!(whole > 0, "a draw lands on the worker that is not ready");
+    assert_eq!(says.asks.made.get(), whole, "made for the whole pass alone");
     assert_eq!(picked[3], 0, "a worker that is not ready is not picked");
     let ready = picked.iter().enumerate().filter(|&(at, _)| at != 3);
     assert!(ready.clone().all(|(_, &picks)| picks > 0), "{picked:?}");
+}
+
+/// Over a list no worker of which is ready every draw picks nobody: each
+/// request is asked its word once, made once and left to the whole pass,
+/// which answers it as it answers a maker that does not say.
+#[test]
+fn a_list_with_nobody_ready_takes_the_whole_pass() {
+    let engine = preset("manual");
+    let list = pool(8);
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let says = Says::of(request(), &members, false);
+    let asks = Asks::of(request(), Some(&members));
+    let silent = decided(&engine, &asks).decision.pick().is_some();
+    for round in 1..=16 {
+        let said = decided_for(&engine, &says).decision.pick().is_some();
+        assert_eq!(said, silent, "round {round}: as a maker that does not say");
+        assert_eq!((says.asked.get(), says.asks.made.get()), (round, round));
+    }
 }
 
 /// A maker written before the word exists does not say whether its request

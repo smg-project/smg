@@ -1628,7 +1628,7 @@ On main three pickers say so: round robin, `random` and `passthrough`.
 A profile whose picker leaves the placement to its binding's sessions rule is decided by one pick
 too, for a request that states no key of the rule: where the rule's assignment is `random`, the
 profile holds no scorer and no filter beyond the health tests, and the binding names no shadow.
-The pick is the `random` picker's own rule (the table below): it draws from the calling thread's
+The pick is one draw of the `random` picker (the table below): it draws from the calling thread's
 sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
 assignment such a request takes the full path.
 
@@ -1650,7 +1650,7 @@ assignment such a request takes the full path.
    | round robin | It adds one to the list's counter and takes the worker it lands on if that worker is eligible. Where it is not, the engine reads the list once and the rotation picks among the eligible workers. |
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
-   | the `manual` picker, under a rule of assignment `random` | The `random` picker's rule, for a request with no key. |
+   | the `manual` picker, under a rule of assignment `random` | For a request with no key, it draws one position below the list's size from the calling thread's own draw sequence and takes the worker drawn if that worker is eligible. Where it is not, the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. It reads no other worker. |
 
    Where no worker of the list is eligible, the request takes the full path. A turn that round
    robin took of the list's counter is handed back first. Where the full path then draws the
@@ -2163,7 +2163,7 @@ the decode side adds `has-room`.
 | `least_load` | `least-load` | `best` | the same |
 | `consistent_hashing` | `consistent-hash` | `best` | nothing where the host lends its ring and states the request's place; else one hash ring, of the workers its decisions have read |
 | `prefix_hash` | `consistent-hash` by the routing key, else by the prompt's first 256 tokens, with a bounded-load rule; `least-requests` | `best` | the same ring |
-| `manual` | none | `manual`, with a sessions rule | routing key to pinned worker, with an expiry; a request with no key draws from the decision's seed, and its one pick from the calling thread's own draw sequence, as `random` does |
+| `manual` | none | `manual`, with a sessions rule | routing key to pinned worker, with an expiry; a request with no key draws from the decision's seed, and its one pick is one draw from the calling thread's own draw sequence |
 | `cache_aware` | `warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load` | `best` over a sample of 16 | the record of sent prefixes; the warm-up counters; the dispatch count of `least-load` |
 | `bucket` | `bucket` | `best` | for each model, the ranges of prompt sizes each worker takes, and a time window of booked tokens |
 

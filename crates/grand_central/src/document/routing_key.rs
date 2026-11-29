@@ -116,6 +116,19 @@ pub struct DerivedKeys<'a> {
     pub ring_position: Option<u64>,
 }
 
+impl<'a> DerivedKeys<'a> {
+    /// The keys of a request that carries the routing key `key`: no
+    /// client's key is read beside one. `ring_position` is where the key's
+    /// text stands on the ring its caller lends, none where none is lent.
+    pub(crate) const fn keyed(key: DerivedKey<'a>, ring_position: Option<u64>) -> Self {
+        Self {
+            session: Some(key),
+            client_key: 0,
+            ring_position,
+        }
+    }
+}
+
 impl KeySources {
     /// The sources of `binding`: its `routing_key` block, or the headers of
     /// its sessions rule where the rule names them. `None` where the
@@ -209,8 +222,9 @@ impl KeySources {
     /// [`Self::derive`], with the key's text as its source handed it: the
     /// text a lent ring places the request by. A maker that is asked ahead
     /// of its request's making whether the request states a key asks it
-    /// here, and hands what it was answered to that making
-    /// ([`Self::derive_keys_from`]): the one rule says the key both times.
+    /// here, and keeps what it was answered for that making
+    /// ([`Self::derive_keys_from`], [`DerivedKeys::keyed`]): the one rule
+    /// says the key both times.
     pub(crate) fn session<'a>(
         &self,
         header: &impl Fn(&str) -> Option<&'a [u8]>,
@@ -345,11 +359,7 @@ impl KeySources {
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
         match session {
-            Some((key, text)) => DerivedKeys {
-                session: Some(key),
-                client_key: 0,
-                ring_position: place(text, Some(key.source)),
-            },
+            Some((key, text)) => DerivedKeys::keyed(key, place(text, Some(key.source))),
             None => {
                 let client = self.client(&header);
                 DerivedKeys {

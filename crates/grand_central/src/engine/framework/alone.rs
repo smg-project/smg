@@ -6,11 +6,11 @@
 //! place, found once where that policy is built and never at a request.
 //!
 //! The engine of a gateway's own process asks the same test for its short
-//! path, and one thing more of it ([`Engine::alone_for`]): a place whose
-//! profile leaves the placement to a sessions rule of assignment `random`
-//! is decided by one pick too, for a request that states no key of the
-//! rule. That answer is the engine's own: a caller that asks
-//! [`Engine::place_for`] is answered as before.
+//! path, and one thing more of it (`Engine::alone_for`, under the
+//! `in-process` feature): a place whose profile leaves the placement to a
+//! sessions rule of assignment `random` is decided by one pick too, for a
+//! request that states no key of the rule. That answer is the engine's
+//! own: a caller that asks [`Engine::place_for`] is answered as before.
 
 use std::fmt;
 
@@ -209,11 +209,11 @@ impl Engine {
     /// can: whether a request states a key of its place's sessions rule.
     /// So it is answered the place of a rule whose assignment `random`
     /// decides a request with no key by one pick too, with the word
-    /// `true`: the pick is that assignment's
-    /// ([`Self::random_assignment`]), the draw that places such a request
-    /// on the full path, and a request that states a key stays the rule's,
-    /// which pins it. With `false` the pick is the profile's picker's, for
-    /// every request the short path takes ([`Place::Alone`]).
+    /// `true`: the pick is one draw of that assignment's picker
+    /// ([`Self::random_assignment`]), which places such a request on the
+    /// full path too, and a request that states a key stays the rule's.
+    /// With `false` the pick is the profile's picker's, for every request
+    /// the short path takes ([`Place::Alone`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, bool)> {
         let place = self.named(model, phase).ok()?;
@@ -225,10 +225,10 @@ impl Engine {
         }
     }
 
-    /// The picker of the assignment `random`: the draw a sessions rule of
-    /// that assignment places a request by ([`Self::place`]), and the one
-    /// pick of a request with no key at a place of such a rule
-    /// ([`Self::alone_for`]).
+    /// The picker of the assignment `random`: a sessions rule of that
+    /// assignment places a request by its pick ([`Self::place`]), and the
+    /// one pick of a request with no key at a place of such a rule is one
+    /// draw of it ([`Self::alone_for`]).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn random_assignment(&self) -> &dyn super::Picker {
@@ -356,7 +356,7 @@ impl Engine {
 
     /// How far one pick decides `place`. The one function that says so:
     /// [`Self::in_the_way`] answers a caller by it, and the engine of a
-    /// gateway's own process its short path ([`Self::alone_for`]).
+    /// gateway's own process its short path (`Self::alone_for`).
     ///
     /// Nothing stands in the way of a place whose profile's stages ask no
     /// more than one pick of its picker ([`Self::stage_in_the_way`]) under
@@ -397,10 +397,11 @@ impl Engine {
     /// single plan, a rule of that assignment, and no shadow. Under
     /// `min_load` and `min_group` the assignment reads every row the
     /// filters keep, under `delegate` and under no rule such a picker's
-    /// profile reads them too, and a shadow runs beside a whole decision:
-    /// one pick does none of these. No rule of this build issues a session
-    /// id to a request that states none (`issue_session_id` is refused by
-    /// name): under a rule that did, such a request would be the rule's.
+    /// request is placed as under `min_load`, and a shadow runs beside a
+    /// whole decision: one pick does none of these. No rule of this build
+    /// issues a session id to a request that states none
+    /// (`issue_session_id` is refused by name): under a rule that did, such
+    /// a request would be the rule's.
     fn assigned_at_random(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
         let random = binding

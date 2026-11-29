@@ -137,10 +137,11 @@ pub trait RequestMaker {
     /// [`RequestMaker::make`], with the document, for a plain single
     /// request of a place whose sessions rule's assignment decides a
     /// request with no key by one pick, and nowhere else. A request that
-    /// states no key is then decided by that pick with none made, as a
-    /// plain request of a place one pick of a picker decides is. One that
-    /// states a key, and one whose maker does not say, is made and decided
-    /// by its rule.
+    /// states no key is then decided by that pick where the pick finds its
+    /// worker, with none made, as a plain request of a place one pick of a
+    /// picker decides is: a pick that finds none leaves the request to its
+    /// whole decision, which makes it. One that states a key, and one whose
+    /// maker does not say, is made and decided as before.
     ///
     /// The answer is the making's own. A maker that reads the key of the
     /// document's sources answers by the rule that derives it
