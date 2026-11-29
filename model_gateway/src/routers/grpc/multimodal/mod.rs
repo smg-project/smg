@@ -17,7 +17,14 @@
 //! - [`refs`]: router-vs-worker processing resolution and the media-reference
 //!   payload for workers that process media themselves.
 
-use std::{collections::HashSet, fmt::Display, sync::Arc};
+use std::{
+    collections::HashSet,
+    fmt::Display,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use axum::response::Response;
 use llm_multimodal::{
@@ -79,8 +86,9 @@ pub(crate) use assemble::{
     assemble_tokenspeed_for_encode, encode_routing_hashes,
 };
 pub(crate) use capability::{
-    ensure_backend_supports_modalities, ensure_model_accepts_media, fleet_reads_format,
-    request_needs_vision, worker_language_model_only, MediaFacts,
+    decode_takes_media_identity, ensure_backend_supports_modalities, ensure_model_accepts_media,
+    fleet_reads_format, media_counts, prefill_returns_media_identity, request_needs_vision,
+    worker_language_model_only, worker_takes_stripped_refs_side, MediaFacts,
 };
 #[cfg(test)]
 pub(crate) use config::tests::{hub_answering, HubEnv};
@@ -99,15 +107,15 @@ pub(crate) use plan::{
     validate_rendered_media_anchors, DeploymentFault, MediaPlan, PlaceholderTokens, RequestRefusal,
 };
 pub(crate) use process::process_multimodal_plan;
-#[cfg(test)]
-pub(crate) use refs::MM_PROCESSOR_LABEL;
 pub(crate) use refs::{
-    assemble_media_refs, ensure_selection_supports_media_refs, media_refs_pipeline_pin,
-    models_without_media_processing, pool_processes_media_refs,
-    registration_lacks_media_processing, resolve_mm_processing, worker_accepts_media_refs,
-    worker_runs_gateway_pipeline, worker_supports_ec_transfer, MmProcessing, MmRefsError,
-    GATEWAY_PIPELINE_PROCESSOR,
+    assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
+    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_hints,
+    pool_processes_media_refs, registration_lacks_media_processing, resolve_mm_processing_for,
+    worker_accepts_media_refs, worker_applies_hints, worker_supports_ec_transfer, MmProcessing,
+    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
 };
+#[cfg(test)]
+pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
@@ -303,6 +311,77 @@ pub(crate) fn log_mm_timing_enabled() -> bool {
     mm_settings().log_mm_timing.value
 }
 
+/// How often the media crate's buffer pool is asked to trim. It frees an
+/// idle buffer at the second tick behind its return to the pool, so 30 to
+/// 60 seconds after the last image request used it.
+const POOL_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Trims the media crate's buffer pool for the life of the process: a
+/// gateway behind a burst of image requests gives back the buffers no
+/// request needed since, down to what its requests still use and at rest
+/// every one, up to the pool's bound and its one buffer of the top class.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a tick for the life of the process; nothing waits for it at shutdown"
+)]
+pub(crate) fn spawn_buffer_pool_trim() {
+    tokio::spawn(trim_on_a_period(
+        &POOL_TRIMMER,
+        llm_multimodal::buffer_pool::trim_if_quiet,
+    ));
+}
+
+/// Set while a task of this process holds the role of trimming the pool.
+static POOL_TRIMMER: AtomicBool = AtomicBool::new(false);
+
+/// The role of trimming the pool: one task of the process holds it at a
+/// time and gives it back when it goes with its runtime.
+struct TrimRole(&'static AtomicBool);
+
+impl TrimRole {
+    /// Takes the role behind `held` unless a live task holds it.
+    fn claim(held: &'static AtomicBool) -> Option<Self> {
+        // The guard is made only where the exchange won: one made on a lost
+        // exchange would give the role back at its drop.
+        held.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(held))
+    }
+}
+
+impl Drop for TrimRole {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Calls `trim` every [`POOL_TRIM_EVERY`] while this task holds the role
+/// behind `held`. A process may start more than one router, every start
+/// spawns this task, and the pool reads two calls in a row as a period apart
+/// whoever makes them: so one task trims at a time and the others wait for
+/// the role, which comes free when its holder goes with its runtime.
+async fn trim_on_a_period(held: &'static AtomicBool, trim: impl Fn() -> usize) {
+    let mut tick = tokio::time::interval(POOL_TRIM_EVERY);
+    // A late tick is not caught up: two ticks stay a period apart, so a
+    // trim frees a buffer only behind a whole period in which no take
+    // needed it.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut role = None;
+    loop {
+        tick.tick().await;
+        if role.is_none() {
+            // Taken at one tick and used from the next: the holder before
+            // this one may have trimmed less than a period ago.
+            role = TrimRole::claim(held);
+            continue;
+        }
+        let freed = trim();
+        if freed > 0 {
+            tracing::debug!(freed, "the media buffer pool freed its idle buffers");
+        }
+    }
+}
+
 /// Output of the multimodal processing pipeline.
 pub(crate) struct MultimodalOutput {
     /// Token IDs with placeholder tokens expanded to the correct count per media item.
@@ -332,6 +411,10 @@ pub(crate) struct MultimodalIntermediate {
     /// when no batch is images; a video's or an audio clip's placeholders
     /// are not image tokens.
     image_prompt_tokens: Option<u32>,
+    /// Whether the model's language model computes token positions from the
+    /// grid tensors (`ModelProcessorSpec::language_model_reads_grids`).
+    /// `true` until the spec says otherwise.
+    language_model_reads_grids: bool,
 }
 
 impl MultimodalIntermediate {
@@ -356,6 +439,7 @@ impl MultimodalIntermediate {
             batches,
             encoder_input_format: EncoderInputFormat::Reference,
             image_prompt_tokens: None,
+            language_model_reads_grids: true,
         })
     }
 
@@ -381,10 +465,30 @@ impl MultimodalIntermediate {
         &self.batches
     }
 
-    /// Whether a batch carries the grid tensors a disaggregated decode side
-    /// derives its positions from ([`VLLM_MROPE_GRID_KEYS`]): such a side
-    /// cannot be served by a decode worker without a vision encoder.
-    pub(crate) fn has_mrope_grids(&self) -> bool {
+    pub(crate) fn with_language_model_reads_grids(
+        mut self,
+        language_model_reads_grids: bool,
+    ) -> Self {
+        self.language_model_reads_grids = language_model_reads_grids;
+        self
+    }
+
+    /// The spec's answer: whether the model's language model computes token
+    /// positions from the grid tensors.
+    pub(crate) fn language_model_reads_grids(&self) -> bool {
+        self.language_model_reads_grids
+    }
+
+    /// Whether a disaggregated decode side of this request derives its
+    /// positions from grid tensors: a batch carries them
+    /// ([`VLLM_MROPE_GRID_KEYS`]) and the model's language model reads them
+    /// ([`Self::language_model_reads_grids`]). Such a side cannot be served
+    /// by a decode worker without a vision encoder.
+    pub(crate) fn decode_side_needs_grids(&self) -> bool {
+        self.language_model_reads_grids && self.has_grids()
+    }
+
+    fn has_grids(&self) -> bool {
         self.batches.iter().any(|batch| {
             batch
                 .preprocessed

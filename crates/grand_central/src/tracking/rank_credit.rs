@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     hash::BuildHasher,
     sync::{
-        atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -32,8 +32,24 @@ use crate::{
 /// dispatches themselves sit in [`DISPATCH_LANES`] lanes, each behind its own
 /// lock and fed by the threads mapped to it: concurrent dispatches to one row
 /// (deciders that read the same minimum book the same rank) rarely share a
-/// lock. `oldest_micros` tells a decision whether its report's sample reaches
-/// any held dispatch without taking one.
+/// lock. A row past its bound keeps its oldest dispatches as two folds
+/// ([`Folds`]) and counts each of them still. `oldest_micros` tells a
+/// decision whether a release through its report's sample has work, with
+/// no lock taken.
+///
+/// The locks have one order: a lane's, then the folds'. A settle, a release,
+/// a read of the row's dispatches one by one and a copy's read hold the
+/// eight lanes in lane order, and fold what waits past the bound first
+/// ([`RankCredit::settle_held`]). A release and a read one by one take the
+/// folds' lock for that where two of the row's words say it holds a fold
+/// or a dispatch past its bound ([`RankCredit::folds_idle`]: the folds'
+/// count and the held word's). While the held word's count holds
+/// ([`LANES_MOST`]), neither finds a dispatch that waits. A copy's read
+/// takes the lock always, and finds none whatever the word counts. A
+/// copy lays what it read on a row no thread shares yet: a lane's
+/// dispatches under that lane's lock, the folds under the eight and the
+/// folds' own. A record holds one lane alone. None is taken behind the
+/// folds' lock.
 #[derive(Debug)]
 pub(crate) struct RankCredit {
     /// The held token-work in the high bits and the held requests in the low
@@ -43,34 +59,44 @@ pub(crate) struct RankCredit {
     /// of a lease that states no size, in a count of sends. As wide as the
     /// held word's count of requests, which bounds it. A word of its own,
     /// written behind the held word at a record and lowered ahead of it
-    /// at a release and at a retirement, so it never counts a dispatch
-    /// the held word does not. The held word's subtraction there is a
-    /// `Release` and the read of both words loads the held word with
+    /// where dispatches go, at a release and at a settle
+    /// ([`Self::unprice`], [`Self::take_fold_out`]), so it never counts a
+    /// dispatch the held word does not. The held word's subtraction there
+    /// is a `Release` and the read of both words loads the held word with
     /// `Acquire`, so a reader finds that order on every target. A read
-    /// loads the two words apart: across a record, a release or a
-    /// retirement it may see one without the other for the dispatch in
-    /// flight.
+    /// loads the two words apart: across a record it may see one without
+    /// the other for the dispatch in flight, and across a release or a
+    /// settle for each dispatch that its held word counts and that goes
+    /// between its two loads.
     unsized_held: AtomicU16,
     /// The estimates of the held dispatches that stated no size, summed:
     /// what a reader that prices such a send by its text adds to the
     /// stated token-work ([`Self::counts_through`]). A word of its own,
     /// kept as the count beside it is: raised behind the held word at a
-    /// record, and lowered ahead of it at a release and at a retirement,
+    /// record, and lowered ahead of it at a release and at a settle,
     /// whose subtraction from the held word is a `Release`. A read loads
     /// the held word with `Acquire` and this one behind it. Across a
     /// record it may see a dispatch in one word and not in the other: its
     /// request without its estimate, or the estimate of a dispatch that
     /// landed behind the read of the held word. Across a release or a
-    /// retirement it may miss the estimate of a dispatch the held word
-    /// still counts, and reads that send at no tokens: it never adds the
+    /// settle it may miss the estimate of a dispatch the held word it
+    /// loaded still counts, and reads that send at no tokens: each such
+    /// dispatch that goes between its two loads. It never adds the
     /// estimate of a dispatch the held word has let go.
     estimated_held: AtomicU64,
-    /// The lowest of the lanes' front instants; `u64::MAX` when none. A
-    /// dispatch lowers it under its lane's lock; a release recomputes it
-    /// under every lane's lock, so it never reads above any lane's front.
+    /// The lowest of the lanes' front instants and the folds';
+    /// `u64::MAX` when none. A dispatch lowers it under its lane's lock; a
+    /// release recomputes it under every lane's lock, so it never reads
+    /// above any lane's front. Where a read is called for it holds no
+    /// more than [`READ_CALLED_FOR`].
     oldest_micros: AtomicU64,
-    /// Each lane's front instant, as the lane published it under its lock.
-    fronts: LaneFronts,
+    /// The dispatches the folds hold: what a dispatch past the bound reads
+    /// of the folds with no lock of theirs. Stored under every lane's lock
+    /// and read under one lane's, so a reader finds it as the last settle
+    /// or release left it.
+    folded: AtomicU32,
+    /// The row's oldest dispatches past its bound.
+    folds: Mutex<Folds>,
     lanes: [DispatchLane; DISPATCH_LANES],
 }
 
@@ -147,29 +173,26 @@ impl SendSize {
 
 /// A lane's dispatches: the instant and the size of each, oldest first.
 /// The one type that holds them: a record holds a dispatch here, and a
-/// release and a retirement let the oldest go. Its lane's lock guards it.
+/// release and a settle let the oldest go. Its lane's lock guards it.
 #[derive(Debug, Default)]
 struct Dispatches(VecDeque<(u64, SendSize)>);
 
 impl Dispatches {
-    /// Holds one dispatch of `size` made at `at_micros`, and says whether
-    /// it is the oldest held now.
+    /// Holds one dispatch of `size` made at `at_micros`.
     ///
     /// It lands at its instant's place: a dispatch that waited for its
     /// lane's lock, or one a stepped clock dated earlier, lands behind a
-    /// later one, and the release and the retirement read a lane from its
+    /// later one, and the release and the settle read a lane from its
     /// oldest. Instants mostly rise, so the newest is asked
     /// first: a dispatch no older than it is a push, and the place is
     /// searched for the one that is.
-    fn hold(&mut self, at_micros: u64, size: SendSize) -> bool {
+    fn hold(&mut self, at_micros: u64, size: SendSize) {
         let newest = self.0.back().map(|&(held_at, _)| held_at);
         if newest.is_some_and(|newest| newest > at_micros) {
             let at = self.0.partition_point(|&(held_at, _)| held_at <= at_micros);
             self.0.insert(at, (at_micros, size));
-            at == 0
         } else {
             self.0.push_back((at_micros, size));
-            newest.is_none()
         }
     }
 
@@ -179,14 +202,14 @@ impl Dispatches {
     }
 
     /// Lets the oldest dispatch go where it was made at or before
-    /// `through_micros`, and hands back its size.
-    fn let_go(&mut self, through_micros: u64) -> Option<SendSize> {
+    /// `through_micros`, and hands back its instant and its size.
+    fn let_go(&mut self, through_micros: u64) -> Option<(u64, SendSize)> {
         let &(at, size) = self.0.front()?;
         if at > through_micros {
             return None;
         }
         self.0.pop_front();
-        Some(size)
+        Some((at, size))
     }
 
     /// How many dispatches it holds.
@@ -197,37 +220,217 @@ impl Dispatches {
 
 /// One lane of a row's dispatches, on a cache line of its own: the threads
 /// mapped to it append here, and its traffic never invalidates another lane.
-/// The instant at its front stands beside the other lanes' ([`LaneFronts`]).
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
     dispatches: Mutex<Dispatches>,
 }
 
-/// The instant at the front of each of a row's lanes, `u64::MAX` when none,
-/// on one cache line of their own: a retirement reads all of them, and a
-/// lane's own line stays with the threads that append to it and with the
-/// retirement that takes its front.
-#[derive(Debug)]
-#[repr(align(64))]
-struct LaneFronts([AtomicU64; DISPATCH_LANES]);
-
 /// Lanes per rank row. A deciding thread keeps the lane it drew first; a
 /// host with more deciding threads than lanes shares them.
 const DISPATCH_LANES: usize = 8;
 
-/// Dispatches kept per rank row between reports, over its lanes: a dispatch
-/// that lands past the bound lets the row's oldest go, by instant across
-/// the lanes, so the newest credits stay and the row holds the bound: rows
-/// that stand there read level, and a decision spreads its sends over
-/// them. The row holds at most the bound and one dispatch per deciding
-/// thread, so the request count's [`REQUEST_BITS`] bits never fill.
+/// Entries kept per rank row between reports: a dispatch in a lane is one
+/// entry, and a fold is one ([`Folds`]). A row past the bound folds its
+/// oldest dispatches, by instant across the lanes, and counts each of them
+/// still: the newest keep an entry each, and a decision spreads its sends
+/// by what every row was sent. The entries are counted at a settle. Between
+/// two settles the dispatches past the bound wait in their lanes
+/// ([`SETTLE_BATCH`]), and a settle of a row whose folds hold their most
+/// lets go what its lanes hold past their newest 8,192 ([`FOLDED_MOST`]).
 pub(crate) const RANK_CREDIT_KEPT: u64 = 8_192;
 
-/// The low bits of [`RankCredit::held`] that count requests: room for the
-/// kept dispatches, with the token-work above them.
+/// The low bits of [`RankCredit::held`] that count requests, with the
+/// token-work above them: room for [`LANES_MOST`] dispatches in the lanes
+/// and [`FOLDED_MOST`] in the folds.
 const REQUEST_BITS: u32 = 16;
 const REQUEST_MASK: u64 = (1 << REQUEST_BITS) - 1;
+
+/// The dispatches a row's lanes hold at most: the bound, the ones that wait
+/// for a settle ([`WAITING_MOST`]) and one dispatch a deciding thread. The
+/// share leaves 7,168 for those threads: the held word's count fills for no
+/// host whose threads that record into one row at once are fewer. The
+/// row's folds take the rest of the count.
+const LANES_MOST: u64 = 1 << 14;
+
+/// The dispatches a row's two folds hold at most: the held word's count
+/// less the lanes' share, 49,152, six times the bound. Folds that stand
+/// there take no more: a settle then lets go what the lanes hold past
+/// their newest 8,192 dispatches ([`RankCredit::settle_held`]), the ones a
+/// row kept before it counted on. So such a row counts at most 57,344
+/// dispatches behind a settle, and no fewer than a row that keeps its
+/// newest 8,192 and no fold.
+const FOLDED_MOST: u64 = (1 << REQUEST_BITS) - LANES_MOST;
+
+/// How many dispatches a row's lanes hold past 8,192 ahead of one settle
+/// ([`RankCredit::settle`]): the dispatch that makes them this many takes
+/// the row's eight locks and the folds' and settles. The settle folds
+/// them as far as the folds have room, and one more for each fold that
+/// stands behind it, which is an entry of the bound itself: 257 or 258
+/// dispatches where one thread feeds the row and the folds take them
+/// all. A larger batch takes the locks less often and holds them
+/// longer, since a settle moves its batch under them; this one is a
+/// thirty-second of the bound.
+const SETTLE_BATCH: u64 = 256;
+
+/// The dispatches past the bound a row lets wait before every further
+/// dispatch settles them itself: four batches. The dispatch whose turn it
+/// was to settle takes the eight locks behind the dispatches that land
+/// meanwhile, so under many callers more than one batch can wait. Past
+/// four, each caller waits for the locks in its own turn: the lanes hold
+/// this many past the bound and one dispatch a caller, and no more.
+const WAITING_MOST: u64 = 4 * SETTLE_BATCH;
+
+/// What a row's oldest instant holds where a read is called for: the lowest
+/// value above the instant a read of no sample releases through.
+///
+/// The first dispatch past the bound of a row that holds no fold lowers the
+/// word to it ([`RankCredit::past_bound`]): the fold its settle bears is the
+/// row's first, and the first read with a sample is to release that fold or
+/// seal it ([`Folds`]). A release stores it again where it leaves a first
+/// fold unsealed, as a release through instant zero does, and a copy lays
+/// it with such a fold ([`RankCredit::hold_folds`]).
+///
+/// Two places compare the word. A read compares it with the instant it
+/// releases through ([`RankCredit::reaches`]): at the mark every read with
+/// a sample takes the release, and a read of no sample takes none. A record
+/// lowers the word to its dispatch's instant where that is earlier, so the
+/// mark stays under every instant but zero. The release never reads the
+/// word: it stores the lowest instant the row holds once the first fold is
+/// released or sealed ([`RankCredit::release_held`]). None of them takes
+/// the mark for the time of a dispatch: one dated at the mark's own
+/// instant is let go by the release the mark calls for.
+///
+/// The call is stored behind the dispatch's count, under its lane's lock.
+/// A read that loads the count between the two takes no release: it counts
+/// the dispatch, and the read behind it seals. The first fold then takes
+/// as many more of the row's oldest dispatches as landed between those
+/// two reads.
+///
+/// A report sampled at the clock's origin is read as no sample: a row
+/// without a report is read through instant zero too.
+const READ_CALLED_FOR: u64 = 1;
+
+// The held word's token-work holds every dispatch its count holds at the
+// largest size: a size is held under 2^31.
+const _: () = assert!(REQUEST_BITS + 31 <= u64::BITS - REQUEST_BITS);
+const _: () = assert!(RANK_CREDIT_KEPT + WAITING_MOST < LANES_MOST);
+
+/// A row's oldest dispatches as one entry of its bound: what they sum to,
+/// dated at the newest of them. A report sampled at or after that instant
+/// reflects them all, so a release lets the fold go whole.
+#[derive(Clone, Copy, Debug, Default)]
+struct Fold {
+    /// The instant of the newest dispatch folded in.
+    newest_micros: u64,
+    /// The token-work of the folded dispatches that stated a size.
+    tokens: u64,
+    /// The estimates of those that stated none, summed.
+    estimates: u64,
+    /// The dispatches folded in: none where the fold does not stand. In
+    /// 32 bits: a fold that stands holds [`FOLDED_MOST`] at the most, and
+    /// the dispatches one settle lets go are summed as a fold, exactly
+    /// while they are fewer than 2^32 ([`RankCredit::settle_held`]).
+    sends: u32,
+    /// How many of them stated no size, counted as the row's own word of
+    /// them counts: in 16 bits, wrapping. A fold that stands holds fewer.
+    /// The dispatches a settle lets go in one step can be more.
+    unsized_sends: u16,
+}
+
+impl Fold {
+    /// Whether the fold holds a dispatch.
+    const fn stands(&self) -> bool {
+        self.sends != 0
+    }
+
+    /// Folds in one dispatch of `size` made at `at_micros`. The fold keeps
+    /// the later instant, so no release takes a dispatch made behind its
+    /// sample.
+    fn take(&mut self, at_micros: u64, size: SendSize) {
+        self.newest_micros = self.newest_micros.max(at_micros);
+        self.tokens += u64::from(size.tokens());
+        self.estimates += u64::from(size.estimate());
+        self.sends += 1;
+        // Wrapping, as the row's word of them wraps at a record.
+        self.unsized_sends = self
+            .unsized_sends
+            .wrapping_add(u16::from(size.is_unsized()));
+    }
+}
+
+/// The two folds of a row past its bound: the first, and the one that takes
+/// dispatches once the first is sealed.
+///
+/// A row keeps [`RANK_CREDIT_KEPT`] entries, and past that its oldest
+/// dispatches are folded: into the first fold, or into the second once the
+/// first is sealed. A release lets a fold go where it reaches the fold's
+/// instant, and seals a first fold it falls short of. The dispatches folded
+/// from then on stand in the second, so the first one's instant stays and a
+/// later report reaches it. Without the seal a row that takes more than its
+/// bound between a sample and the read of it would move its one fold's
+/// instant past every sample, and no report would release it. So where
+/// dispatches land in the order of their instants, a row counts more than
+/// no report reflects by at most what one sealed fold holds.
+///
+/// Dispatches that land late, dated before the newest of a sealed first
+/// fold, join that fold at a settle: the oldest of them, one for each
+/// entry that stands past the bound, as far as the folds have room
+/// ([`RankCredit::settle_held`]). The fold's instant stays, so the report
+/// that reflects the fold reflects them too. The second fold then holds
+/// no dispatch dated before the first one's newest, and is never dated
+/// ahead of it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Folds {
+    first: Fold,
+    second: Fold,
+    /// A release fell short of the first fold: the dispatches folded from
+    /// then on stand in the second, but for the ones that landed late.
+    sealed: bool,
+}
+
+impl Folds {
+    /// How many of a row's entries stand past its bound, where its lanes
+    /// hold `singles` dispatches: each of those is an entry, and so is
+    /// each fold that stands.
+    fn past(&self, singles: u64) -> u64 {
+        let standing = u64::from(self.first.stands()) + u64::from(self.second.stands());
+        (singles + standing).saturating_sub(RANK_CREDIT_KEPT)
+    }
+
+    /// The dispatches the two hold.
+    const fn sends(&self) -> u32 {
+        self.first.sends + self.second.sends
+    }
+
+    /// The dispatches the folds still take: none at [`FOLDED_MOST`].
+    fn room(&self) -> u64 {
+        FOLDED_MOST.saturating_sub(u64::from(self.sends()))
+    }
+
+    /// The fold that takes the row's next dispatch past its bound.
+    fn open(&mut self) -> &mut Fold {
+        if self.sealed {
+            &mut self.second
+        } else {
+            &mut self.first
+        }
+    }
+
+    /// What a row's oldest instant takes of the folds: the first one's
+    /// instant, since the second is never dated ahead of it, `u64::MAX`
+    /// where none stands, and no more than the call for a read where the
+    /// first is not sealed ([`READ_CALLED_FOR`]).
+    fn oldest(&self) -> u64 {
+        if !self.first.stands() {
+            u64::MAX
+        } else if self.sealed {
+            self.first.newest_micros
+        } else {
+            self.first.newest_micros.min(READ_CALLED_FOR)
+        }
+    }
+}
 
 /// The two numbers a held word says ([`RankCredit::held`]), each as wide
 /// as the word: what the crate's own passes price.
@@ -274,11 +477,13 @@ pub struct DispatchCounts {
     /// The number of sends.
     pub requests: u32,
     /// The prompt tokens of the sends: the count each one stated, and for
-    /// a send that stated none the bytes of its text over four. A send of
-    /// no tokens and no text adds none. A stage that reads this number
-    /// asks for each request's size
+    /// a send that stated none the bytes of its text over four, each held
+    /// under 2^31. A send of no tokens and no text adds none. A stage that
+    /// reads this number is to ask for each request's size
     /// ([`Needs::prompt_size`](crate::document::Needs::prompt_size)), as
-    /// the document's two stages do where a term names `sent.tokens`.
+    /// the document's two stages do where a term names `sent.tokens`:
+    /// where no stage asks, a host that can send a request on without
+    /// reading its prompt may state no bytes of its text.
     pub tokens: u64,
 }
 
@@ -300,24 +505,6 @@ fn lane_of_this_thread() -> usize {
     })
 }
 
-impl Default for LaneFronts {
-    fn default() -> Self {
-        Self(std::array::from_fn(|_| AtomicU64::new(u64::MAX)))
-    }
-}
-
-impl LaneFronts {
-    /// Publishes the front of lane `at`, under that lane's lock. Under the
-    /// largest value where the lane holds a dispatch: that value says an
-    /// empty lane alone, to a retirement that reads the fronts with no lock.
-    fn publish(&self, at: usize, dispatches: &Dispatches) {
-        let oldest = dispatches
-            .oldest()
-            .map_or(u64::MAX, |front| front.min(u64::MAX - 1));
-        self.0[at].store(oldest, Ordering::Release);
-    }
-}
-
 impl Default for RankCredit {
     fn default() -> Self {
         Self {
@@ -325,11 +512,28 @@ impl Default for RankCredit {
             unsized_held: AtomicU16::new(0),
             estimated_held: AtomicU64::new(0),
             oldest_micros: AtomicU64::new(u64::MAX),
-            fronts: LaneFronts::default(),
+            folded: AtomicU32::new(0),
+            folds: Mutex::default(),
             lanes: Default::default(),
         }
     }
 }
+
+/// A dispatch on its way out of a row: the held word still counts it, and
+/// its price is out of the row's other two words. Where it stated no size,
+/// [`RankCredit::unprice`] took its estimate out of the estimates' word
+/// and its mark out of the count of no stated size. One that stated its
+/// size has no such price, and the release of a row that holds no dispatch
+/// of no stated size makes this value with no first step
+/// ([`RankCredit::unpriced_stated`]). The held word's step takes the value:
+/// the dispatch leaves that word behind its price.
+#[must_use = "the held word still counts the dispatch"]
+struct Unpriced(SendSize);
+
+/// A row's held word as one load found it ([`RankCredit::held_word`]). The
+/// loads of the row's other two words take this value: a read hands them
+/// the one its own load made, so it loads them behind the held word.
+struct HeldWord(u64);
 
 impl RankCredit {
     /// One dispatch as the held word counts it.
@@ -343,8 +547,7 @@ impl RankCredit {
     pub(crate) fn record(&self, at_micros: u64, size: SendSize) {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
-        // The lane's front moves only where the dispatch lands there.
-        let front = dispatches.hold(at_micros, size);
+        dispatches.hold(at_micros, size);
         let held = self
             .held
             .fetch_add(Self::weight(size.tokens()), Ordering::Relaxed);
@@ -353,126 +556,291 @@ impl RankCredit {
             self.estimated_held
                 .fetch_add(u64::from(size.estimate()), Ordering::Relaxed);
         }
-        if front {
-            self.fronts.publish(at, &dispatches);
-        }
         // Under the lane's lock: a release, which holds every lane, never
         // recomputes the row's oldest past this dispatch. Dispatch instants
         // mostly rise, so this is a read.
         if at_micros < self.oldest_micros.load(Ordering::Acquire) {
             self.oldest_micros.fetch_min(at_micros, Ordering::AcqRel);
         }
-        drop(dispatches);
-        // The dispatch found the row at its bound: the row's oldest goes
-        // for it, by instant across the lanes, so the newest credits stay,
-        // whichever lane holds them, past a partial release.
+        // The dispatch found the row at its bound. The row counts it as it
+        // counts every other, and its oldest are folded in their turn.
         if held & REQUEST_MASK >= RANK_CREDIT_KEPT {
-            self.retire_oldest();
+            self.past_bound(held, dispatches);
+        } else {
+            drop(dispatches);
         }
     }
 
-    /// Takes a dispatch of `tokens` its lane let go out of the held word.
-    /// The subtraction is a `Release`: a read that loads the word with
-    /// `Acquire` finds every write made ahead of it, the count of the
-    /// dispatches of no tokens among them ([`Self::sent_through`]).
-    fn take_out(&self, tokens: u32) {
-        self.held.fetch_sub(Self::weight(tokens), Ordering::Release);
+    /// What a dispatch that found the row at its bound does behind its
+    /// record, with `held` the word as its own step found it: the
+    /// dispatches counted ahead of it. Its own steps write none of the
+    /// row's three words; the settle it runs lets dispatches go where the
+    /// folds hold their most. Under its lane's lock still, it reads what
+    /// the folds hold, which stands still there: a settle and a release
+    /// store it under every lane's lock.
+    ///
+    /// The first dispatch past the bound of a row that holds no fold calls
+    /// for a read ([`READ_CALLED_FOR`]). The dispatch then waits in its
+    /// lane with the others, and the one that brings the lanes to
+    /// [`SETTLE_BATCH`] dispatches past 8,192 settles them
+    /// ([`Self::settle`]). A dispatch that finds [`WAITING_MOST`] waiting
+    /// settles them itself, whichever it is, and waits for the lanes
+    /// behind a settle that runs.
+    ///
+    /// How many wait is a hint here and no more: the word counts the
+    /// dispatches other lanes are landing, and a release may run between
+    /// this read and the settle. The settle counts the lanes again under
+    /// its own locks and moves what stands past the bound then, and one
+    /// that finds none moves none.
+    #[cold]
+    #[inline(never)]
+    fn past_bound(&self, held: u64, lane: MutexGuard<'_, Dispatches>) {
+        let sends = held & REQUEST_MASK;
+        let folded = u64::from(self.folded.load(Ordering::Relaxed));
+        if sends == RANK_CREDIT_KEPT && folded == 0 {
+            self.oldest_micros
+                .fetch_min(READ_CALLED_FOR, Ordering::AcqRel);
+        }
+        drop(lane);
+        // The dispatches the lanes hold past 8,192, this one among them.
+        let waiting = (sends + 1).saturating_sub(folded + RANK_CREDIT_KEPT);
+        if waiting != 0 && (waiting.is_multiple_of(SETTLE_BATCH) || waiting >= WAITING_MOST) {
+            self.settle();
+        }
+    }
+
+    /// Settles the dispatches that wait past the row's bound, under every
+    /// lane's lock and the folds', as a release holds them.
+    #[cold]
+    #[inline(never)]
+    fn settle(&self) {
+        let mut held_lanes = self.lock_lanes();
+        let mut folds = self.folds.lock();
+        self.settle_held(&mut held_lanes, &mut folds);
+    }
+
+    /// [`Self::settle`] under the hold of every lane's lock and the folds'
+    /// that its caller keeps. The lanes' dispatches and the standing folds
+    /// are the row's entries. The row's oldest dispatches past the bound
+    /// go into the open fold ([`Self::take_oldest`]). A fold born here is
+    /// an entry itself, so its birth takes one dispatch more.
+    ///
+    /// Dispatches that landed late, dated before the newest of a sealed
+    /// first fold, go into that fold ahead of the others, and the fold's
+    /// instant stays ([`Folds`]). The lanes' fronts say whether one did.
+    /// They are asked that where a dispatch stands past the bound of a row
+    /// whose first fold is sealed and the folds have room, and at no other
+    /// settle.
+    ///
+    /// It is right at any call: it counts the lanes under the locks, moves
+    /// what stands past the bound then, and moves none where none does.
+    /// A release, a read of the dispatches one by one and a copy's read run
+    /// it first, so while the folds have room each finds them as a fold at
+    /// every dispatch would have left them: the open fold changes at a
+    /// release alone.
+    ///
+    /// Folds that hold their most take no more ([`FOLDED_MOST`]). There the
+    /// lanes let go what they hold past their newest [`RANK_CREDIT_KEPT`]
+    /// dispatches. They go summed as a fold, and leave the row's three
+    /// words in one step, as a fold a release reaches leaves them
+    /// ([`Self::take_fold_out`]). The step is exact past the width of the
+    /// held word's count too, while fewer than 2^32 go: the fold that
+    /// sums them counts in 32 bits ([`Fold::sends`]). Under the bound of
+    /// threads the held word's count has room for ([`LANES_MOST`]),
+    /// fewer than 8,192 go. The row's oldest instant stays where it was:
+    /// a value too low costs a release walk, never a missed one.
+    fn settle_held(
+        &self,
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        folds: &mut Folds,
+    ) {
+        let singles: usize = held_lanes.iter().map(|lane| lane.len()).sum();
+        let mut singles = singles as u64;
+        let (mut past, mut room) = (folds.past(singles), folds.room());
+        if folds.sealed && past != 0 && room != 0 {
+            // A lane's front dated before the sealed fold's newest landed
+            // late, so that newest is past the clock's origin.
+            let newest = folds.first.newest_micros;
+            let fronts = held_lanes.iter().filter_map(|lane| lane.oldest());
+            if fronts.min().is_some_and(|oldest| oldest < newest) {
+                let count = past.min(room);
+                let joined = Self::take_oldest(held_lanes, count, newest - 1, &mut folds.first);
+                (singles, past, room) = (singles - joined, past - joined, room - joined);
+            }
+        }
+        if past != 0 && room != 0 {
+            let born = u64::from(!folds.open().stands());
+            let count = (past + born).min(room);
+            singles -= Self::take_oldest(held_lanes, count, u64::MAX, folds.open());
+        }
+        let over = singles.saturating_sub(RANK_CREDIT_KEPT);
+        if over != 0 && folds.room() == 0 {
+            let mut gone = Fold::default();
+            Self::take_oldest(held_lanes, over, u64::MAX, &mut gone);
+            self.take_fold_out(gone);
+        }
+        self.publish_folds(folds);
+    }
+
+    /// Takes the oldest dispatches out of the lanes and sums them into
+    /// `fold`: `count` of them at most, and none dated past
+    /// `through_micros`. By instant across the lanes, and of two lanes at
+    /// one instant the lower one first. The lanes keep no order of two
+    /// such dispatches: the gateway's history folds them in the order of
+    /// their bookings. A lane hands its dispatches in one run while they
+    /// stay the row's oldest ([`Self::oldest_run`]), so the dispatches of
+    /// a row one thread feeds go in one run. Says how many went.
+    fn take_oldest(
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        count: u64,
+        through_micros: u64,
+        fold: &mut Fold,
+    ) -> u64 {
+        // Each lane's front, read here and again behind a run of the lane.
+        let mut fronts: [Option<u64>; DISPATCH_LANES] =
+            std::array::from_fn(|at| held_lanes[at].oldest());
+        // Summed in a value of the loop's own: the fold stands behind a
+        // reference, and each dispatch would be written through it.
+        let mut sum = *fold;
+        let mut left = count;
+        while left != 0 {
+            let Some((at, run_through)) = Self::oldest_run(&fronts) else {
+                break;
+            };
+            let lane = &mut held_lanes[at];
+            let run_through = run_through.min(through_micros);
+            let before = left;
+            while left != 0 {
+                let Some((at_micros, size)) = lane.let_go(run_through) else {
+                    break;
+                };
+                sum.take(at_micros, size);
+                left -= 1;
+            }
+            // The row's oldest dispatch is dated past `through_micros`.
+            if left == before {
+                break;
+            }
+            fronts[at] = lane.oldest();
+        }
+        *fold = sum;
+        count - left
+    }
+
+    /// The lane whose front is the row's oldest dispatch, the lower lane
+    /// of two at one instant, and the instant through which that lane's
+    /// dispatches stay the row's oldest: the lowest front of the other
+    /// lanes, less a microsecond where that front's lane is a lower one,
+    /// since at one instant the lower lane goes first. `fronts` holds each
+    /// lane's front instant. `None` where the lanes hold no dispatch.
+    fn oldest_run(fronts: &[Option<u64>; DISPATCH_LANES]) -> Option<(usize, u64)> {
+        let fronts = fronts.iter().enumerate();
+        let mut fronts = fronts.filter_map(|(at, &front)| Some((front?, at)));
+        let mut oldest = fronts.next()?;
+        // The lowest front of the other lanes.
+        let mut next = None;
+        for front in fronts {
+            if front < oldest {
+                next = Some(oldest);
+                oldest = front;
+            } else if next.is_none_or(|next| front < next) {
+                next = Some(front);
+            }
+        }
+        let through_micros = match next {
+            None => u64::MAX,
+            Some((next_micros, lane)) if oldest.1 < lane => next_micros,
+            // A lower lane's front is later than the oldest, so past zero.
+            Some((next_micros, _)) => next_micros - 1,
+        };
+        Some((oldest.1, through_micros))
+    }
+
+    /// Stores what the folds hold where it changed, under every lane's
+    /// lock ([`Self::folded`]). A settle that moved nothing stores nothing
+    /// on the line every decision loads for the row.
+    fn publish_folds(&self, folds: &Folds) {
+        let sends = folds.sends();
+        if self.folded.load(Ordering::Relaxed) != sends {
+            self.folded.store(sends, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the row holds no fold and no dispatch past its bound, read
+    /// under every lane's lock, where both words stand still. A release of
+    /// such a row and a read of its dispatches leave the folds' lock
+    /// alone: they run as they ran before a row kept folds.
+    #[inline(always)]
+    fn folds_idle(&self) -> bool {
+        self.folded.load(Ordering::Relaxed) == 0
+            && self.held.load(Ordering::Relaxed) & REQUEST_MASK <= RANK_CREDIT_KEPT
+    }
+
+    /// The row's folds behind a settle, under the hold of every lane's
+    /// lock its caller keeps: none where the row holds no fold and no
+    /// dispatch past its bound, with the folds' lock left alone.
+    fn settle_under(&self, held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES]) -> Folds {
+        if self.folds_idle() {
+            return Folds::default();
+        }
+        let mut folds = self.folds.lock();
+        self.settle_held(held_lanes, &mut folds);
+        *folds
+    }
+
+    /// The first step of a dispatch's leaving the row at a release: where
+    /// it stated no size, its estimate leaves the estimates' word and its
+    /// mark the count of no stated size. The held word still counts it,
+    /// and that word's step takes the value handed back
+    /// ([`Self::take_out`]).
+    #[inline(always)]
+    fn unprice(&self, size: SendSize) -> Unpriced {
+        if size.is_unsized() {
+            self.estimated_held
+                .fetch_sub(u64::from(size.estimate()), Ordering::Relaxed);
+            self.unsized_held.fetch_sub(1, Ordering::Relaxed);
+        }
+        Unpriced(size)
+    }
+
+    /// The value of a dispatch that stated its size, made with no first
+    /// step: such a dispatch has no price to leave. A debug build checks
+    /// that the size is stated.
+    #[inline(always)]
+    fn unpriced_stated(size: SendSize) -> Unpriced {
+        debug_assert!(!size.is_unsized(), "the dispatch stated its size");
+        Unpriced(size)
+    }
+
+    /// The second step at a release: takes the dispatch its lane let go
+    /// out of the held word. The subtraction is a `Release`: a read that
+    /// loads the word with `Acquire` finds every write made ahead of it,
+    /// the count of the dispatches of no tokens among them
+    /// ([`Self::sent_through`]).
+    #[inline(always)]
+    fn take_out(&self, gone: Unpriced) {
+        let Unpriced(size) = gone;
+        self.held
+            .fetch_sub(Self::weight(size.tokens()), Ordering::Release);
     }
 
     /// Every lane's dispatches under their locks, taken in lane order: the
-    /// one order of every hold of them. A retirement holds one lane's lock
+    /// one order of every hold of them. A record holds one lane's lock
     /// alone, so it waits on none of them for a second lane.
     fn lock_lanes(&self) -> [MutexGuard<'_, Dispatches>; DISPATCH_LANES] {
         std::array::from_fn(|i| self.lanes[i].dispatches.lock())
     }
 
-    /// Lets the row's oldest dispatch go for one that landed past the
-    /// bound: the front of the lane that publishes the lowest instant,
-    /// under that lane's lock alone. Each dispatch that lands past the
-    /// bound lets one go, so the row holds the bound again once they are
-    /// through. A row a release took to the bound in the meantime keeps
-    /// its dispatches: the bound is read and the dispatch taken out in one
-    /// step of the held word, so retirements under two lanes' locks never
-    /// let two go for one. The row's oldest instant stays where it was: a
-    /// value too low costs a release walk, never a missed one.
-    fn retire_oldest(&self) {
-        loop {
-            // Each lane's front as the lane published it, read with no
-            // lock; the lowest lane of the lowest instant.
-            let (oldest, at) =
-                self.fronts
-                    .0
-                    .iter()
-                    .enumerate()
-                    .fold((u64::MAX, 0), |low, (at, front)| {
-                        let front = front.load(Ordering::Acquire);
-                        if front < low.0 {
-                            (front, at)
-                        } else {
-                            low
-                        }
-                    });
-            let mut dispatches = self.lanes[at].dispatches.lock();
-            // The bound read again under the lock: a release since this
-            // dispatch landed may have taken the row to it, and then the
-            // newer credits stay.
-            if self.held.load(Ordering::Relaxed) & REQUEST_MASK <= RANK_CREDIT_KEPT {
-                return;
-            }
-            // Under the lock the lane's published front is its own. One
-            // past the instant read means the one read went to another
-            // dispatch's retirement, and the lanes are read again.
-            let front = self.fronts.0[at].load(Ordering::Relaxed);
-            if front > oldest {
-                continue;
-            }
-            let Some(&(_, size)) = dispatches.0.front() else {
-                continue;
-            };
-            // The estimate and the count of no stated size first and the
-            // held word next, as a release lowers them. The bound and the
-            // subtraction are one step of that word: a retirement under
-            // another lane's lock reads the same word, and one of the two
-            // takes the last dispatch past the bound.
-            if size.is_unsized() {
-                self.estimated_held
-                    .fetch_sub(u64::from(size.estimate()), Ordering::Relaxed);
-                self.unsized_held.fetch_sub(1, Ordering::Relaxed);
-            }
-            // A case reads the row here, between the two writes.
-            #[cfg(test)]
-            if let Some(read) = tests::BETWEEN_A_RETIREMENTS_WRITES.get() {
-                read(self);
-            }
-            let weight = Self::weight(size.tokens());
-            let taken = self
-                .held
-                .try_update(Ordering::Release, Ordering::Relaxed, |held| {
-                    (held & REQUEST_MASK > RANK_CREDIT_KEPT).then(|| held - weight)
-                });
-            if taken.is_err() {
-                if size.is_unsized() {
-                    self.unsized_held.fetch_add(1, Ordering::Relaxed);
-                    self.estimated_held
-                        .fetch_add(u64::from(size.estimate()), Ordering::Relaxed);
-                }
-                return;
-            }
-            dispatches.0.pop_front();
-            self.fronts.publish(at, &dispatches);
-            return;
-        }
-    }
-
     /// The held requests and their tokens, stated or estimated, once the
     /// dispatches made at or before `through_micros` are released: a
-    /// report sampled then reflects them, or a time limit ends them. What
+    /// report sampled then reflects them, or a time limit ends them. A
+    /// folded dispatch goes with the newest of its fold ([`Folds`]). What
     /// a document's `sent.` terms read: a send that stated no token count
     /// adds its estimate. Inlined into a reader's row loop: three loads
     /// and a compare a row, the row's oldest instant, the held word and
     /// the estimates' word, with the release behind a call. The held word
     /// is loaded with `Acquire`, against the `Release` of a release's and
-    /// a retirement's subtraction: the estimates are read as they stood at
+    /// a settle's subtraction: the estimates are read as they stood at
     /// that write or later, so no read adds the estimate of a dispatch
     /// the held word has let go, on any target.
     #[inline(always)]
@@ -480,18 +848,14 @@ impl RankCredit {
         if self.reaches(through_micros) {
             self.release_through(through_micros);
         }
-        let held = self.held.load(Ordering::Acquire);
-        DispatchCounts {
-            // The word's low bits: the narrower type cuts none of them.
-            requests: (held & REQUEST_MASK) as u32,
-            tokens: (held >> REQUEST_BITS) + self.estimated(),
-        }
+        let held = self.held_word();
+        self.counts_behind(&held)
     }
 
     /// The held requests and stated token-work of [`Self::counts_through`]
     /// with the count of the held dispatches of no tokens in the
     /// estimates' place: three loads too. The held word is loaded with
-    /// `Acquire`, against the `Release` of a release's and a retirement's
+    /// `Acquire`, against the `Release` of a release's and a settle's
     /// subtraction: the count is read as it stood at that write or later,
     /// so no read finds more dispatches of no tokens than dispatches
     /// across a release, on any target.
@@ -500,25 +864,73 @@ impl RankCredit {
         if self.reaches(through_micros) {
             self.release_through(through_micros);
         }
-        let held = self.held.load(Ordering::Acquire);
+        let held = self.held_word();
+        self.sent_behind(&held)
+    }
+
+    /// The four numbers of a whole read once the dispatches made at or
+    /// before `through_micros` are released: the three of
+    /// [`Self::sent_through`], and the estimates of the held dispatches
+    /// that stated no size, summed. Inlined into a reader's row loop: four
+    /// loads and a compare a row, the row's oldest instant, the held word
+    /// and, behind it, the count and the estimates, with the release
+    /// behind a call.
+    #[inline(always)]
+    pub(crate) fn credited_through(&self, through_micros: u64) -> (SentCredit, u64) {
+        if self.reaches(through_micros) {
+            self.release_through(through_micros);
+        }
+        let held = self.held_word();
+        (self.sent_behind(&held), self.estimated_behind(&held))
+    }
+
+    /// The first step of a read: the held word, loaded with `Acquire`
+    /// against the `Release` of a release's and a settle's
+    /// subtraction. A read hands the value to the loads of the row's other
+    /// two words, and so finds each as it stood at that subtraction or
+    /// later.
+    #[inline(always)]
+    fn held_word(&self) -> HeldWord {
+        HeldWord(self.held.load(Ordering::Acquire))
+    }
+
+    /// The second step of [`Self::counts_through`]: the requests the held
+    /// word counts and their tokens, stated or estimated, with the
+    /// estimates' word loaded behind it.
+    #[inline(always)]
+    fn counts_behind(&self, held: &HeldWord) -> DispatchCounts {
+        DispatchCounts {
+            // The word's low bits: the narrower type cuts none of them.
+            requests: (held.0 & REQUEST_MASK) as u32,
+            tokens: (held.0 >> REQUEST_BITS) + self.estimated_behind(held),
+        }
+    }
+
+    /// The second step of [`Self::sent_through`]: the requests and the
+    /// stated tokens the held word counts, with the count of the
+    /// dispatches of no tokens loaded behind it.
+    #[inline(always)]
+    fn sent_behind(&self, held: &HeldWord) -> SentCredit {
         SentCredit {
-            requests: (held & REQUEST_MASK) as u32,
-            tokens: held >> REQUEST_BITS,
+            requests: (held.0 & REQUEST_MASK) as u32,
+            tokens: held.0 >> REQUEST_BITS,
             unsized_requests: u32::from(self.unsized_held.load(Ordering::Relaxed)),
         }
     }
 
-    /// The estimates of the held dispatches that stated no size, as the
-    /// word stands: read behind the held word ([`Self::estimated_held`]).
+    /// The estimates of the held dispatches that stated no size, as their
+    /// word stands behind the held word's load ([`Self::estimated_held`]).
     #[inline(always)]
-    pub(crate) fn estimated(&self) -> u64 {
+    fn estimated_behind(&self, _held: &HeldWord) -> u64 {
         self.estimated_held.load(Ordering::Relaxed)
     }
 
     /// Calls `each` with the instant and the stated tokens of every
-    /// dispatch the row holds once those made at or before
+    /// dispatch the row's lanes hold once those made at or before
     /// `through_micros` are released: the dispatches
-    /// [`Self::counts_through`] counts. Lane by
+    /// [`Self::counts_through`] counts, but for the ones a row past its
+    /// bound has folded ([`Folds`]), which keep no instant and no size of
+    /// their own. Lane by
     /// lane, oldest first within a lane. The release and the calls run
     /// under one hold of every lane's lock, so the row stands still from
     /// the release on: no dispatch made at or before the instant lands
@@ -528,30 +940,108 @@ impl RankCredit {
     /// The release runs where the row's oldest instant reaches
     /// `through_micros`, read under the hold. A dispatch lowers that
     /// instant under its lane's lock, a release stores it under every
-    /// lane's and a retirement leaves it. So past `through_micros` it says
-    /// that no lane holds a dispatch the release would take, and such a
-    /// read stores nothing on the line every decision loads for the row.
+    /// lane's and a settle leaves it. So past `through_micros` it says
+    /// that no lane holds a dispatch the release would take. Such a read
+    /// settles what waits past the bound: of a row that holds a fold it
+    /// takes the folds' lock for that, whether a dispatch waits or not.
+    /// Of a row that holds no fold and no dispatch past its bound it
+    /// loads two words more than a read with no settle, and stores
+    /// nothing on the line every decision loads for the row.
     pub(crate) fn each_through(&self, through_micros: u64, mut each: impl FnMut(u64, u32)) {
         let mut held_lanes = self.lock_lanes();
         if self.reaches(through_micros) {
             self.release_held(&mut held_lanes, through_micros);
+        } else {
+            self.settle_under(&mut held_lanes);
         }
         for &(at_micros, size) in held_lanes.iter().flat_map(|dispatches| &dispatches.0) {
             each(at_micros, size.tokens());
         }
     }
 
-    /// The dispatches the row holds, each with its instant and its size,
-    /// lane by lane. Read under one hold of every lane's lock, as a
-    /// release holds them: none lands and none goes meanwhile.
-    fn held_sends(&self) -> Vec<(u64, SendSize)> {
-        let held_lanes = self.lock_lanes();
-        let lanes = held_lanes.iter();
-        lanes.flat_map(|lane| lane.0.iter().copied()).collect()
+    /// What the row holds: its folds, and the dispatches of each of its
+    /// lanes, oldest first, each with its instant and its size. Read under
+    /// one hold of every lane's lock, as a release holds them, behind a
+    /// settle: none lands and none goes meanwhile.
+    ///
+    /// The settle runs by the lanes themselves, whatever the held word
+    /// counts, so the read is a settled row's: the bound's dispatches in
+    /// its lanes at most. The held word's count of requests is
+    /// [`REQUEST_BITS`] bits wide: a row whose lanes hold 65,536
+    /// dispatches that no settle reached reads as one with no work for
+    /// its folds ([`Self::folds_idle`]). A read that trusted that word
+    /// would hand such a row's lanes as they stand, so this one does not
+    /// ask it.
+    fn held_sends(&self) -> HeldSends {
+        let mut held_lanes = self.lock_lanes();
+        let mut folds = self.folds.lock();
+        self.settle_held(&mut held_lanes, &mut folds);
+        let lanes = std::array::from_fn(|at| held_lanes[at].0.iter().copied().collect());
+        (*folds, lanes)
     }
 
-    /// Whether the row holds a dispatch made at or before the sample: one
-    /// a report sampled then reflects, which its release takes.
+    /// Holds from here on the dispatches lane `at` of another row held,
+    /// oldest first, in the same lane here: a copy lays them behind the
+    /// folds ([`Credits::copy_fullest`]). Two dispatches of one instant
+    /// that stood in two lanes then fold here as they fold in that row.
+    /// The three words and the oldest instant take them as records do.
+    /// The dispatches are a settled read's ([`Self::held_sends`]): a
+    /// lane's share of the bound at most, which the count of those of no
+    /// stated size holds.
+    fn hold_lane(&self, at: usize, sends: &[(u64, SendSize)]) {
+        let Some(&(oldest_micros, _)) = sends.first() else {
+            return;
+        };
+        let mut dispatches = self.lanes[at].dispatches.lock();
+        let (mut held, mut unsized_sends, mut estimates) = (0, 0, 0);
+        for &(at_micros, size) in sends {
+            dispatches.hold(at_micros, size);
+            held += Self::weight(size.tokens());
+            unsized_sends += u16::from(size.is_unsized());
+            estimates += u64::from(size.estimate());
+        }
+        self.held.fetch_add(held, Ordering::Relaxed);
+        self.unsized_held
+            .fetch_add(unsized_sends, Ordering::Relaxed);
+        self.estimated_held.fetch_add(estimates, Ordering::Relaxed);
+        self.oldest_micros
+            .fetch_min(oldest_micros, Ordering::AcqRel);
+    }
+
+    /// Holds from here on the folds another row held, on a row that holds
+    /// nothing yet: a copy lays them ahead of the dispatches of its lanes
+    /// ([`Credits::copy_fullest`]). The three words take what the folds
+    /// hold, as records raise them. The oldest instant takes what a release
+    /// stores of such folds ([`Folds::oldest`]): a first fold that is not
+    /// sealed calls for a read, as the one it was copied from did.
+    fn hold_folds(&self, held: Folds) {
+        if !held.first.stands() {
+            return;
+        }
+        let _held_lanes = self.lock_lanes();
+        let mut folds = self.folds.lock();
+        let tokens = held.first.tokens + held.second.tokens;
+        self.held.fetch_add(
+            tokens << REQUEST_BITS | u64::from(held.sends()),
+            Ordering::Relaxed,
+        );
+        self.unsized_held.fetch_add(
+            held.first.unsized_sends + held.second.unsized_sends,
+            Ordering::Relaxed,
+        );
+        self.estimated_held.fetch_add(
+            held.first.estimates + held.second.estimates,
+            Ordering::Relaxed,
+        );
+        *folds = held;
+        self.publish_folds(&folds);
+        self.oldest_micros
+            .fetch_min(held.oldest(), Ordering::AcqRel);
+    }
+
+    /// Whether a release through the sample has work: the row holds a
+    /// dispatch or a fold dated at or before it, which a report sampled
+    /// then reflects, or a read is called for ([`READ_CALLED_FOR`]).
     #[inline(always)]
     pub(crate) fn reaches(&self, sampled_at_micros: u64) -> bool {
         self.oldest_micros.load(Ordering::Acquire) <= sampled_at_micros
@@ -594,40 +1084,113 @@ impl RankCredit {
     /// [`Self::release_through`] under the hold of every lane's lock its
     /// caller keeps: the release itself and the row's oldest instant.
     /// Inlined by force into the release, whose body it was.
+    ///
+    /// A row that holds a fold or a dispatch past its bound releases its
+    /// folds first ([`Self::release_folds`]). Any other row leaves the
+    /// folds' lock alone.
     #[inline(always)]
     fn release_held(
         &self,
         held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
         sampled_at_micros: u64,
     ) {
+        let folds_oldest = if self.folds_idle() {
+            u64::MAX
+        } else {
+            self.release_folds(held_lanes, sampled_at_micros)
+        };
         // No dispatch lands under every lane's lock, so the count of the
         // held dispatches of no tokens stands still here: a row that
         // holds none releases by the loop it ran before that count was
-        // kept.
+        // kept. Each of its dispatches stated its size, as long as that
+        // count has not wrapped: it is as wide as the held word's count
+        // of requests and counts no dispatch that word does not, so it
+        // wraps only where that word's count has overflowed.
         if self.unsized_held.load(Ordering::Relaxed) != 0 {
             self.release_marked(held_lanes, sampled_at_micros);
         } else {
-            for (at, dispatches) in held_lanes.iter_mut().enumerate() {
-                while let Some(size) = dispatches.let_go(sampled_at_micros) {
-                    self.take_out(size.tokens());
+            for dispatches in held_lanes.iter_mut() {
+                while let Some((_, size)) = dispatches.let_go(sampled_at_micros) {
+                    self.take_out(Self::unpriced_stated(size));
                 }
-                self.fronts.publish(at, dispatches);
             }
         }
-        let oldest = self
-            .fronts
-            .0
-            .iter()
-            .map(|front| front.load(Ordering::Acquire))
-            .min()
-            .unwrap_or(u64::MAX);
-        self.oldest_micros.store(oldest, Ordering::Release);
+        let fronts = held_lanes.iter().filter_map(|lane| lane.oldest());
+        let oldest = fronts.min().unwrap_or(u64::MAX);
+        self.oldest_micros
+            .store(oldest.min(folds_oldest), Ordering::Release);
+    }
+
+    /// The folds' part of a release, under the hold of every lane's lock,
+    /// and what the row's oldest instant takes of them behind it
+    /// ([`Folds::oldest`]).
+    ///
+    /// The dispatches that wait past the bound are folded first
+    /// ([`Self::settle_held`]). A first fold the sample reaches goes whole,
+    /// and the one behind it stands first: it goes too where the sample
+    /// reaches it, and no sample reaches it ahead of the first
+    /// ([`Folds`]). A first fold the release falls short of is sealed,
+    /// but by a release through instant zero, which is a read of no
+    /// sample: that one leaves the read called for ([`READ_CALLED_FOR`]).
+    #[cold]
+    #[inline(never)]
+    fn release_folds(
+        &self,
+        held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
+        sampled_at_micros: u64,
+    ) -> u64 {
+        let mut folds = self.folds.lock();
+        self.settle_held(held_lanes, &mut folds);
+        while folds.first.stands() && folds.first.newest_micros <= sampled_at_micros {
+            self.take_fold_out(folds.first);
+            folds.first = std::mem::take(&mut folds.second);
+            folds.sealed = false;
+        }
+        if folds.first.stands() && sampled_at_micros != 0 {
+            folds.sealed = true;
+        }
+        self.publish_folds(&folds);
+        folds.oldest()
+    }
+
+    /// Takes a fold out of the row's three words, one a release reaches
+    /// or the dispatches a settle lets go: the price of its dispatches of
+    /// no stated size first and the held word behind, as each dispatch a
+    /// release lets go leaves them ([`Self::unprice`], [`Self::take_out`]).
+    /// A read that loads the held word ahead of these steps and a price
+    /// behind them reads the fold's dispatches of no stated size at no
+    /// tokens: what a read across a release of that many singles reads,
+    /// here in one step of each word.
+    ///
+    /// The step is exact while the fold counts every dispatch it holds:
+    /// fewer than 2^32 of them ([`Fold::sends`]). The held word is one
+    /// sum, modulo its 64 bits: a record adds a dispatch's tokens above
+    /// [`REQUEST_BITS`] and one below, a count past that width carries
+    /// into the token-work, and token-work past its own width leaves the
+    /// word. So the fold's count is added to its tokens, wrapping as the
+    /// word wraps, and the word is left what the dispatches that stay
+    /// sum to. The count of those of no stated size wraps in the fold as
+    /// in the row's word ([`Fold::take`]), so the estimates are asked
+    /// beside it: a fold whose count of them wrapped to none takes its
+    /// estimates out all the same.
+    fn take_fold_out(&self, fold: Fold) {
+        if fold.unsized_sends != 0 || fold.estimates != 0 {
+            self.estimated_held
+                .fetch_sub(fold.estimates, Ordering::Relaxed);
+            self.unsized_held
+                .fetch_sub(fold.unsized_sends, Ordering::Relaxed);
+        }
+        self.held.fetch_sub(
+            (fold.tokens << REQUEST_BITS).wrapping_add(u64::from(fold.sends)),
+            Ordering::Release,
+        );
     }
 
     /// The release of a row that holds a dispatch of no tokens: each one
     /// that goes leaves the estimates' word and that count first and the
-    /// held word next, so a read that crosses the release misses the
-    /// price of one dispatch at most.
+    /// held word next. So a read adds no price of a dispatch the held
+    /// word has let go, and may miss the price of each one that its held
+    /// word counts and that goes between its own loads.
     #[cold]
     #[inline(never)]
     fn release_marked(
@@ -635,27 +1198,25 @@ impl RankCredit {
         held_lanes: &mut [MutexGuard<'_, Dispatches>; DISPATCH_LANES],
         sampled_at_micros: u64,
     ) {
-        for (at, dispatches) in held_lanes.iter_mut().enumerate() {
-            while let Some(size) = dispatches.let_go(sampled_at_micros) {
-                if size.is_unsized() {
-                    self.estimated_held
-                        .fetch_sub(u64::from(size.estimate()), Ordering::Relaxed);
-                    self.unsized_held.fetch_sub(1, Ordering::Relaxed);
-                }
-                self.take_out(size.tokens());
+        for dispatches in held_lanes.iter_mut() {
+            while let Some((_, size)) = dispatches.let_go(sampled_at_micros) {
+                let gone = self.unprice(size);
+                self.take_out(gone);
             }
-            self.fronts.publish(at, dispatches);
         }
     }
 
-    /// Dispatches held over every lane, for tests and dumps.
-    fn len(&self) -> usize {
-        self.lanes
-            .iter()
-            .map(|lane| lane.dispatches.lock().len())
-            .sum()
+    /// The dispatches the row counts, as the held word stands: the ones in
+    /// its lanes and the ones it has folded.
+    fn sends(&self) -> usize {
+        // The word's low bits: no type here is narrower.
+        (self.held.load(Ordering::Relaxed) & REQUEST_MASK) as usize
     }
 }
+
+/// One read of what a row holds ([`RankCredit::held_sends`]): its folds, and
+/// the dispatches of each of its lanes, oldest first.
+type HeldSends = (Folds, [Vec<(u64, SendSize)>; DISPATCH_LANES]);
 
 /// A candidate row's identity in the tally: the worker and the DP rank. A row
 /// is one worker or one rank of a data-parallel worker, and a rank's report
@@ -787,7 +1348,7 @@ impl Credits {
             .load()
             .iter()
             .filter(|((id, _), _)| *id == worker)
-            .map(|(_, since)| since.len())
+            .map(|(_, since)| since.sends())
             .sum()
     }
 
@@ -796,7 +1357,7 @@ impl Credits {
         self.tally
             .load()
             .get(&(worker, dp_rank))
-            .map_or(0, |since| since.len())
+            .map_or(0, |since| since.sends())
     }
 
     /// The entry of `rank`, entered where the tally did not know the rank.
@@ -831,23 +1392,29 @@ impl Credits {
 
     /// Holds from here on a copy of what the `standing` tallies hold: of
     /// each rank, the dispatches of the tally that holds the most there.
-    /// A tally takes every dispatch its engine is told and lets go a
-    /// prefix by time, so the fullest row of a rank holds what the other
-    /// rows of it hold, but for a dispatch an earlier copy missed: a row
-    /// that came of a copy lacks it, and so does a copy made of that row.
-    /// Every standing row of a rank is read, one row's lanes held at a
-    /// time for the read of its dispatches alone, and the longest read is
-    /// the one copied ([`Self::longest_read`]). The rows are compared by
+    /// A tally takes every dispatch its engine is told and lets go by
+    /// time: a dispatch of its lanes at its own instant, a folded one with
+    /// its fold. The fullest row of a rank is the one that counts the most
+    /// at its own read, and no more is said of it: it can lack a dispatch
+    /// another row of the rank still holds. One an earlier copy missed,
+    /// which a row that came of that copy lacks too; one a row whose
+    /// folds take no more let go ([`RankCredit::settle_held`]); or one
+    /// this row let go where another row, read through other instants,
+    /// keeps it, in a lane or in a fold. Every standing row of a rank is
+    /// read, one row's lanes held at a time for the read of its
+    /// dispatches alone, and the longest read is the one copied
+    /// ([`Self::longest_read`]). The rows are compared by
     /// what was read under their locks, since the choice is handed the
     /// reads and no row: a release that crosses the copy takes no dispatch
     /// between the choice of a row and its read. The reads of a rank's
     /// rows are of different instants: a dispatch told between two of them
-    /// is in the copy only where the longest read holds it. Each dispatch
-    /// enters its row here as a send does ([`RankCredit::record`]), at its
-    /// instant and its size: a row past its bound lets its oldest go. They
-    /// enter oldest first, so each lands at its lane's end. What this
-    /// tally held until then is let go, and it shares no row with the
-    /// standing ones.
+    /// is in the copy only where the longest read holds it. The folds of
+    /// the row read enter first, as they stand
+    /// ([`RankCredit::hold_folds`]). The dispatches of each of its lanes
+    /// then enter the same lane here, at their instants and their sizes
+    /// ([`RankCredit::hold_lane`]): what lands later folds in the copy as
+    /// it folds in the row read. What this tally held until then is let
+    /// go, and it shares no row with the standing ones.
     pub(crate) fn copy_fullest<'a>(&self, standing: impl Iterator<Item = &'a Self>) {
         let tallies: Vec<_> = standing.map(|credits| credits.tally.load_full()).collect();
         let mut next = RankTable::default();
@@ -861,8 +1428,10 @@ impl Credits {
                 let later = tallies[at + 1..].iter();
                 let rows = std::iter::once(since).chain(later.filter_map(|tally| tally.get(rank)));
                 let copy = RankCredit::default();
-                for (at_micros, size) in Self::longest_read(rows.map(|row| row.held_sends())) {
-                    copy.record(at_micros, size);
+                let (folds, lanes) = Self::longest_read(rows.map(|row| row.held_sends()));
+                copy.hold_folds(folds);
+                for (at, sends) in lanes.iter().enumerate() {
+                    copy.hold_lane(at, sends);
                 }
                 next.insert(*rank, Arc::new(copy));
             }
@@ -870,19 +1439,22 @@ impl Credits {
         self.tally.store(Arc::new(next));
     }
 
-    /// The longest of `reads`, oldest first: of two as long, the earlier.
-    /// A read is one row's dispatches as its lanes hand them, lane by
-    /// lane, so the longest is put in the order of its instants here.
-    fn longest_read(reads: impl Iterator<Item = Vec<(u64, SendSize)>>) -> Vec<(u64, SendSize)> {
-        let mut longest = reads.fold(Vec::new(), |longest, read| {
-            if read.len() > longest.len() {
+    /// The longest of `reads`, as it was read: of two as long, the
+    /// earlier. A read is one row's folds and the dispatches of each of
+    /// its lanes, and it is as long as the dispatches it counts, folded or
+    /// not.
+    fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
+        let counted = |(folds, lanes): &HeldSends| {
+            let singles: usize = lanes.iter().map(Vec::len).sum();
+            folds.sends() as usize + singles
+        };
+        reads.fold(HeldSends::default(), |longest, read| {
+            if counted(&read) > counted(&longest) {
                 read
             } else {
                 longest
             }
-        });
-        longest.sort_unstable_by_key(|&(at_micros, _)| at_micros);
-        longest
+        })
     }
 
     /// Credits the rank a dispatch landed on. `credit` is handed the

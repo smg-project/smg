@@ -17,8 +17,9 @@ use std::{collections::HashMap, sync::Arc};
 use anyhow::Result;
 use axum::response::Response;
 use llm_multimodal::{EncoderInputFormat, Modality};
+use smg_grand_central::engine::MediaCounts;
 use smg_worker::{
-    identity::basic::{RuntimeType, Worker, WorkerType},
+    identity::basic::{RuntimeType, Worker, WorkerType, MOONCAKE_CONNECTOR, NIXL_CONNECTOR},
     labels::SUPPORTS_VISION_LABEL,
 };
 
@@ -29,7 +30,10 @@ use super::{
     refs::worker_accepts_media_refs,
     MultimodalIntermediate,
 };
-use crate::routers::{common::snapshot::WorkerRegistry, error};
+use crate::routers::{
+    common::{kv_transfer::mints_kv_engine_id, snapshot::WorkerRegistry},
+    error,
+};
 
 /// What the media gates read from a model's workers together, before one of
 /// them is selected. The answers depend on the membership alone: a worker
@@ -144,6 +148,49 @@ pub(crate) fn worker_language_model_only(worker: &dyn Worker) -> bool {
         .labels
         .get(SUPPORTS_VISION_LABEL)
         .is_some_and(|value| value == "false")
+}
+
+/// Whether `worker` can take a media-references request's decode side
+/// stripped to text and content hashes, without processing the references
+/// itself: a vLLM engine running as a language model only, on the NIXL
+/// connector, whose relayed handoff always asks the prefill side for its
+/// media identity. The vLLM sequential dispatch alone builds that side
+/// (`sequential_pd`). A pair of another runtime sends its decode side the
+/// references themselves. A Mooncake pair asks for the identity only when
+/// its prefill has an engine id, which a decode worker cannot answer for, so
+/// its workers stay held to the references predicate too.
+pub(crate) fn worker_takes_stripped_refs_side(worker: &dyn Worker) -> bool {
+    decode_takes_media_identity(worker)
+        && worker.metadata().spec.kv_connector.as_deref() == Some(NIXL_CONNECTOR)
+}
+
+/// Whether a decode worker's side of a single-sample media-references
+/// request is made of its prefill's media identity: a vLLM engine running as
+/// a language model only, which the sequential dispatch serves
+/// `RefsThenIdentity` whether or not it processes references itself
+/// (`sequential_pd`). Paired with a prefill that returns no identity
+/// ([`prefill_returns_media_identity`]), the dispatch refuses the request.
+pub(crate) fn decode_takes_media_identity(worker: &dyn Worker) -> bool {
+    worker.metadata().spec.runtime_type == RuntimeType::Vllm && worker_language_model_only(worker)
+}
+
+/// Whether `worker`, a prefill worker, returns the media identity a
+/// stripped references side is made of ([`decode_takes_media_identity`]):
+/// the sequential dispatch asks it for one on its connector
+/// (`sequential_pd::solicits_identity`): NIXL always, Mooncake when its
+/// handoff is minted an engine id (`kv_transfer::mints_kv_engine_id`, the
+/// dispatch's reading without its warning), and no other connector. The
+/// dispatch reads a pair's connector off its prefill, so a decode paired
+/// with a prefill on no connector, which lenient pairing allows, is asked
+/// for no identity and refuses the request.
+pub(crate) fn prefill_returns_media_identity(worker: &dyn Worker) -> bool {
+    let spec = &worker.metadata().spec;
+    spec.runtime_type == RuntimeType::Vllm
+        && match spec.kv_connector.as_deref() {
+            Some(NIXL_CONNECTOR) => true,
+            Some(MOONCAKE_CONNECTOR) => mints_kv_engine_id(worker),
+            _ => false,
+        }
 }
 
 /// Whether every worker of `model_id` that a request's pixels go to runs
@@ -406,6 +453,37 @@ pub(crate) fn request_needs_vision(
     decoded.chain(referenced).any(is_pixel_modality)
 }
 
+/// The media a request carries, by count, as Grand Central reads a
+/// request's: the items of its decoded batches and of its media-reference
+/// plan, each under its kind. An image handed as embeddings is no pixel
+/// ([`is_pixel_modality`]) and is counted under none. So the counts hold an
+/// image or a video exactly where the request needs a vision encoder
+/// ([`request_needs_vision`]).
+pub(crate) fn media_counts(
+    intermediate: Option<&MultimodalIntermediate>,
+    refs: Option<&MediaPlan>,
+) -> MediaCounts {
+    let decoded = intermediate
+        .into_iter()
+        .flat_map(MultimodalIntermediate::batches)
+        .map(|batch| (batch.media.modality(), batch.media.len()));
+    let referenced = refs.into_iter().flat_map(|plan| {
+        let counted = |kind: &Modality| (*kind, plan.count(*kind));
+        plan.modalities().iter().map(counted)
+    });
+    let mut counts = MediaCounts::NONE;
+    for (kind, items) in decoded.chain(referenced) {
+        let count = match kind {
+            Modality::Image => &mut counts.images,
+            Modality::Audio => &mut counts.audio,
+            Modality::Video => &mut counts.video,
+            Modality::ImageEmbeds => continue,
+        };
+        *count = count.saturating_add(u16::try_from(items).unwrap_or(u16::MAX));
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +576,53 @@ mod tests {
         }]);
         assert!(request_needs_vision(None, Some(&image)));
         assert!(!request_needs_vision(None, Some(&MediaPlan::default())));
+    }
+
+    /// A request's media is counted by kind, over its decoded batches and
+    /// its reference plan, and an image handed as embeddings under none. So
+    /// the counts hold pixels exactly where the request needs vision.
+    #[test]
+    fn a_requests_media_is_counted_by_kind() {
+        use llm_multimodal::MediaContentPart;
+
+        let image = || MediaContentPart::ImageUrl {
+            url: "data:image/png;base64,AAAA".to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        };
+        let audio = || MediaContentPart::AudioUrl {
+            url: "data:audio/wav;base64,AAAA".to_string().into(),
+            uuid: None,
+        };
+        let video = MediaContentPart::VideoUrl {
+            url: "data:video/mp4;base64,AAAA".to_string().into(),
+            uuid: None,
+            fps: None,
+            max_long_side_pixel: None,
+        };
+        let counted = |decoded: Option<&MultimodalIntermediate>, refs: Option<&MediaPlan>| {
+            let counts = media_counts(decoded, refs);
+            assert_eq!(
+                counts.holds_pixels(),
+                request_needs_vision(decoded, refs),
+                "{counts:?}"
+            );
+            (counts.images, counts.audio, counts.video)
+        };
+
+        assert_eq!(media_counts(None, None), MediaCounts::NONE);
+        let decoded = single_image_intermediate();
+        assert_eq!(counted(Some(&decoded), None), (1, 0, 0));
+        let mixed = MediaPlan::new([image(), audio(), image(), video, audio(), audio()]);
+        assert_eq!(counted(None, Some(&mixed)), (2, 3, 1));
+        assert_eq!(counted(None, Some(&MediaPlan::new([audio()]))), (0, 1, 0));
+        // An image stated as embeddings is no pixel.
+        let embeds = MediaPlan::new([MediaContentPart::ImageEmbeds {
+            payload: serde_json::Value::Null,
+            uuid: None,
+        }]);
+        assert_eq!(counted(None, Some(&embeds)), (0, 0, 0));
     }
 
     fn single_image_intermediate() -> MultimodalIntermediate {

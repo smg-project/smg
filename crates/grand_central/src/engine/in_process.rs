@@ -9,7 +9,7 @@
 //! gives that pass its pick:
 //!
 //! - **Once a membership.** The gateway publishes each list with an empty
-//!   cell beside it ([`ListCell`](super::list_cell::ListCell)) and lends
+//!   cell beside it ([`ListCell`](lists::ListCell)) and lends
 //!   the two together ([`LentList`]). The engine makes its value of the
 //!   list into the cell at the list's first ask: the list's handle, the
 //!   pool's own word and the list's records. The value stands for as long
@@ -29,9 +29,9 @@
 //!   ([`InProcess::pick_among`]).
 //!
 //! **A whole decision.** A gateway whose routers ask the engine for the
-//! whole decision asks through [`DecisionEngine`], as it asks a controller's
+//! whole decision asks through [`Decides`], as it asks a controller's
 //! engine: the binding, its rules and the profile, over the list its
-//! request's maker hands ([`RequestMaker::workers`]), with a lease the
+//! request's maker hands ([`LendsLists::workers`]), with a lease the
 //! request's guard holds to its end. The engine files no lease and keeps no
 //! note of a request: the guard lends back what a later word needs
 //! ([`HeldDecision`]). A single request is decided in [`single`], and a pair
@@ -56,6 +56,7 @@ mod document;
 pub(super) mod encode;
 mod keys;
 mod labels;
+pub(crate) mod lists;
 pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
@@ -95,30 +96,30 @@ pub(crate) use self::place::target as named_worker;
 use self::{
     document::InForce,
     encode::EncodeLists,
+    lists::{HandedLists, LentList},
     overlap::{Affinity, PoolAffinity},
     place::Made,
 };
 use super::{
     decision_engine::{
-        AlonePick, DecideOutcome, Decided, DecisionEngine, DecisionRefused, HeldDecision, Request,
-        RequestMaker, WorkerLists,
+        AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
+        Request, RequestMaker,
     },
+    explain::shadow::Shadowed,
     framework::{
         release, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
-    list_cell::{HandedLists, LentList},
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    shadow::Shadowed,
-    sticky_sessions::{shards_for_this_host, SessionTable},
+    sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
     document::spec::AppliedSpec,
     stages::Lifecycle,
     store::GatewayId,
-    tracking::lease::{EventKind, EventSet, Membership, Said, Side},
+    tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
 };
 
 /// How many documents the engines of this process took so far.
@@ -213,9 +214,12 @@ pub struct InProcess {
     /// of the registry's follow, or a telling of load reports
     /// ([`Self::upkeep_faults`]). The engine's own, for its life.
     held: HeldFaults,
-    /// The last lease id handed out. A pair's lease writes it, and a thread
+    /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
-    /// one atomic step, on cache lines of its own.
+    /// one atomic step, on cache lines of its own. It starts at the bit of
+    /// a gateway's own ids ([`LeaseId::OWN`]), so an id the engine mints
+    /// carries that bit until the word has stepped 2^63 past it: 2^57 runs
+    /// of a thread's 64 ids at the least.
     leases: OwnWord,
     /// The session table, one for the engine's life: the pins of every key
     /// a sessions rule placed. The document's engine reads and writes it
@@ -236,8 +240,61 @@ pub struct InProcess {
     members: membership::Handed,
     /// The host's worker lists, once it handed them ([`Self::set_lists`]):
     /// the engine's own task fills their cells ahead of their requests.
-    pub(super) lists: HandedLists,
+    lists: HandedLists,
 }
+
+/// The workers a request may be sent to, as its host lends them for one
+/// decision: each list with the cell the host keeps beside it
+/// ([`LentList`]). The engine asks a cell for
+/// its own value of the list inside the decision, where it decides over
+/// the list, under the document it decides under: a host holds no value of
+/// a list and asks the engine for none. A plain single request that one
+/// pick does not decide lends its list again behind its making, since a
+/// maker may name its list while it makes the request: a cell the pick
+/// asked is not asked again.
+/// A list is the host's own: the host finds a target's worker at the
+/// target's position in the list it lent, with no lookup by id.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub enum WorkerLists<'a> {
+    /// The host hands no list.
+    #[default]
+    None,
+    /// A single request's list, and the one list of a request of another
+    /// phase that stands alone.
+    Single(LentList<'a>),
+    /// A pair's two lists, its prefills and its decodes, with the pair
+    /// classes of their workers and the host's reads of its admission.
+    Pair(pair::PairLists<'a>),
+    /// An encode request's three lists: its pair's two and its encoders,
+    /// with what the encode side reads of the workers beside their records
+    /// ([`InProcess::decide_encode_at`]).
+    /// The engine's other entries take no items: through them the three
+    /// are the pair's two, for a request with no item and for a decode
+    /// asked again. Such a decision does not read whether a decode takes
+    /// images, so the encode entry declines a request that states the
+    /// later decode where its decode is held to the ones that take images:
+    /// by its demand, or by the preference of references beside an image
+    /// or a video.
+    Encode(EncodeLists<'a>),
+}
+
+/// A request's maker that lends the engine its host's lists. The crate
+/// implements [`Decides`] on the engine for such a maker.
+pub trait LendsLists: RequestMaker {
+    /// The workers the request may be sent to, where its host holds them:
+    /// the lists the decision's targets name by position
+    /// ([`Target::position`](super::decision::Target::position),
+    /// [`Pair::decode_position`](super::decision::Pair::decode_position)).
+    /// The engine decides over these and refuses a request that hands
+    /// none.
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::None
+    }
+}
+
+/// A request its host stated ahead lends no list.
+impl LendsLists for Request<'_> {}
 
 /// The document's word of a binding's shadow: the binding's position, and
 /// how its shadow profile reads the live decision's affinity rows.
@@ -330,7 +387,7 @@ impl PoolMembers {
     /// registrations state it: read once a list, at the first call. A
     /// request that dials each of them may be sent to any worker of the
     /// list. A host hands a whole decision such a list
-    /// ([`RequestMaker::workers`]): the pool of its request's route, or a
+    /// ([`LendsLists::workers`]): the pool of its request's route, or a
     /// list of its own for a request held to one wire.
     #[must_use]
     pub fn wires(&self) -> WireModes {
@@ -410,7 +467,7 @@ impl InProcess {
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
-            leases: OwnWord(AtomicU64::new(0)),
+            leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
             loads: task::Loads::default(),
@@ -665,8 +722,8 @@ impl InProcess {
     ///
     /// A lease's issue is such a word at a first decision and at a decode's
     /// own call alike: the call answers its pick and the lease all the same
-    /// ([`DecisionEngine::decide_under`],
-    /// [`DecisionEngine::decide_decode_under`]).
+    /// ([`Decides::decide_under`],
+    /// [`Decides::decide_decode_under`]).
     #[must_use]
     pub fn unheard(&self) -> u64 {
         self.held.words.load(Ordering::Relaxed)
@@ -687,13 +744,6 @@ impl InProcess {
     /// the calling thread keeps no document for it.
     pub(super) fn applied(&self) -> u64 {
         self.document.load().applied
-    }
-
-    /// How many values of a list the engine made so far, for a case that
-    /// counts the fills of a cell.
-    #[cfg(test)]
-    pub(super) fn values_made(&self) -> u64 {
-        self.epochs.load(Ordering::Relaxed)
     }
 
     /// The engine's value of one pool with no records made: `pool` is the
@@ -814,7 +864,10 @@ impl InProcess {
     /// read, no table looked up, no lock taken and nothing allocated. Where
     /// a rotation's turn lands on a refused worker the pool is passed over
     /// once, as [`Self::pick_among`] passes over a list. A rule that asked
-    /// every worker and kept none is not followed by that pass.
+    /// every worker and kept none is not followed by that pass. A turn
+    /// that a rotation took of a pool no worker of which passes stays
+    /// taken: this caller holds its own rule for such a pool, and no whole
+    /// decision of the engine draws the pool's turn behind it.
     #[must_use]
     pub fn pick(
         &self,
@@ -839,7 +892,65 @@ impl Loaded<'_, '_> {
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
-        pick_by(picker, &members.workers, &members.rotation.0, admits)
+        let word = &members.rotation.0;
+        pick_by(picker, &members.workers, word, admits, |_| ())
+    }
+
+    /// [`Self::pick_over`] ahead of a whole decision over `members`: a
+    /// single request's short path asks it ([`single::alone`]). Where the
+    /// pick keeps nobody, the turn it took of the list is handed back
+    /// under a profile whose whole decision draws the list's turn
+    /// ([`hand_turn_back`]).
+    #[inline]
+    pub(super) fn pick_ahead(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let picker = self.picker_of(profile)?;
+        let engine = self.document.spec.engine();
+        let word = &members.rotation.0;
+        pick_by(picker, &members.workers, word, admits, |pool| {
+            hand_turn_back(engine, profile, pool);
+        })
+    }
+}
+
+/// Hands a pool's rotation back the turn that a pick alone took and kept
+/// nobody by ([`Loaded::pick_ahead`]): one step back of the pool's own
+/// word, where a whole decision under `profile` draws the pool's turn
+/// first ([`Engine::draws_turn`]) and the pool holds a worker, and nowhere
+/// else. A request that the whole pass behind the pick draws the list's
+/// turn for ([`Picker::draw_first`]) takes one turn of its list and not
+/// two. A picker that takes turns and does not draw keeps the turn of its
+/// pick.
+///
+/// The mark says what the profile's decisions draw, and not what the one
+/// decision behind this pick will: no fact of the request is made yet.
+/// Where that decision steps no word of this pool, the request takes no
+/// turn of it. Such are a request that states a later attempt, which a
+/// rotation's draw leaves ahead of its step, one the decision declines
+/// ahead of its draw, and one whose maker names another list while it
+/// makes the request.
+///
+/// The step back is a second write of a word that every deciding thread
+/// shares. Between the two writes another request can take the next turn,
+/// and the draw behind this pick then lands on that turn too: one turn is
+/// handed twice. Where a worker of the list turns eligible in between,
+/// both requests can be sent to that one worker, and one turn of the list
+/// is passed over.
+///
+/// Out of line: a pick that finds its worker runs none of it. The short
+/// path's pick that keeps nobody runs it under every picker, and it
+/// writes nothing under a profile with no such mark. It reads the pool as
+/// the pick was handed it, and one word of the profile's marks where the
+/// pool holds a worker.
+#[cold]
+#[inline(never)]
+fn hand_turn_back(engine: &Engine, profile: AloneProfile, pool: &PoolWord<'_>) {
+    if pool.rows != 0 && engine.draws_turn(profile) {
+        pool.word.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -872,8 +983,7 @@ impl<'d> Loaded<'_, 'd> {
     /// The picker of `profile`.
     #[inline]
     fn picker_of(self, profile: AloneProfile) -> Option<&'d dyn Picker> {
-        let profiles = self.document.spec.engine().profiles();
-        Some(profiles.get(usize::from(profile.0))?.picker.as_ref())
+        self.document.spec.engine().alone_picker(profile)
     }
 
     /// The request `maker` makes, as this engine decides it. A request that
@@ -908,7 +1018,7 @@ impl InProcess {
         }
     }
 
-    /// The one entry ([`DecisionEngine::decide_under`]) for a host that
+    /// The one entry ([`Decides::decide_under`]) for a host that
     /// hands a clock and no instant: `clock` is read once, where the
     /// decision is dated. A place ([`Decided::Alone`]) dates nothing, so it
     /// is answered with no read of a clock, and with no copy of a decision:
@@ -921,7 +1031,7 @@ impl InProcess {
     /// [`DecisionRefused`]: the engine made no decision for the request.
     pub fn decide_at(
         &self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         clock: impl FnOnce() -> Instant,
     ) -> Result<Decided, DecisionRefused> {
         let mut whole = None;
@@ -958,7 +1068,7 @@ impl Loaded<'_, '_> {
     /// its request itself and hands none.
     fn decide_into(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
@@ -1019,7 +1129,7 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         now: Instant,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
         let own = self;
@@ -1074,7 +1184,7 @@ impl Loaded<'_, '_> {
     /// target its host holds of the pair's first decision, and nothing its
     /// host hears of later ([`Self::decide_without_lease`]). The decision
     /// is the one the leasing entry makes for a guard's decode call
-    /// ([`DecisionEngine::decide_decode_under`]). The host files the decode
+    /// ([`Decides::decide_decode_under`]). The host files the decode
     /// side's issue and tells the stages of it.
     ///
     /// `issued_micros` is the instant the pair's lease was issued at, as
@@ -1099,7 +1209,7 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_decode_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         held: &super::decision::Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
@@ -1191,10 +1301,11 @@ impl Loaded<'_, '_> {
     /// too, as the copy that carries them ([`signals::decide`]).
     ///
     /// `maker` is the request's own, handed on for its entry in a token
-    /// tree its host lends. A copy that carries signal cells is decided
-    /// inside that tree like the request it was made of, and hands its
-    /// maker as a trait object ([`signals::decide`]). `late` is handed on
-    /// with it ([`Self::decide_into`]).
+    /// tree or a placement map its host lends. A copy that carries signal
+    /// cells is decided inside that tree or map like the request it was
+    /// made of, and hands its maker as a trait object
+    /// ([`signals::decide`]). `late` is handed on with it
+    /// ([`Self::decide_into`]).
     #[inline]
     #[expect(
         clippy::too_many_arguments,
@@ -1238,7 +1349,7 @@ impl Loaded<'_, '_> {
     /// decode.
     fn placed_or(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
@@ -1265,7 +1376,7 @@ impl Loaded<'_, '_> {
                     // A document that keeps a sample and takes no word: the
                     // place is the whole answer all the same, counted
                     // toward the thread's next sample behind the pick.
-                    if !document.hears.intersects(EventSet::LEASE) {
+                    if !document.hears_leases() {
                         sample::place(self, maker, pick, members, clock);
                         return Ok(Some(pick));
                     }
@@ -1275,7 +1386,7 @@ impl Loaded<'_, '_> {
                     // reads ready a second time, as a noted pick's target
                     // is read at its walk. A worker that turned not ready
                     // behind the pick is noted.
-                    if !document.hears_beside_table.intersects(EventSet::LEASE)
+                    if !document.hears_leases_of(SessionVerdict::None)
                         && single::still_ready(pick, members)
                     {
                         if document.samples {
@@ -1385,15 +1496,16 @@ impl Loaded<'_, '_> {
 /// and is counted with them. A panic in a stage that hears a word is held
 /// here too and counted ([`InProcess::unheard`]): the request goes on.
 ///
-/// A word of a lease is told to the stages of the document in force, where
-/// that document issued the lease. A lease issued under a document that a
-/// new one replaced since is told to nobody ([`InProcess::apply`]). The
+/// The engine tells a word of a lease to stages that take it and to no
+/// other. Such a stage is the document in force's where that document
+/// issued the lease. For a lease an earlier document issued it is one the
+/// document in force kept that stood then ([`InProcess::apply`]). The
 /// shadow counts are those of the document in force.
-impl DecisionEngine for InProcess {
+impl<M: LendsLists> Decides<M> for InProcess {
     fn decide_under(
         &self,
         _: GatewayId,
-        maker: &impl RequestMaker,
+        maker: &M,
         now: Instant,
     ) -> Result<Decided, DecisionRefused> {
         self.decide_at(maker, move || now)
@@ -1405,7 +1517,7 @@ impl DecisionEngine for InProcess {
     fn decide_decode_under(
         &self,
         _: GatewayId,
-        maker: &impl RequestMaker,
+        maker: &M,
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
@@ -1440,10 +1552,18 @@ impl DecisionEngine for InProcess {
             })
         })
     }
+}
 
+/// What the engine hears of a lease, its upkeep and its reads of the
+/// document in force.
+impl DecisionEngine for InProcess {
     fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
         // A single's word no stage takes is told to nobody. A pair's
-        // dispatch may carry its decode's issue: every word of one is told.
+        // dispatch may carry its decode's issue: where the document hears
+        // any word of a lease, every word of a pair goes to the rule of a
+        // lease's words, which says what its stages hear. Where it hears
+        // none of them, a pair's word is told to nobody either. Both rules
+        // are of a lease the document in force issued.
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -1457,7 +1577,10 @@ impl DecisionEngine for InProcess {
         let document = self.in_force();
         if held.lease.generation != document.spec.generation() {
             self.told_older(&document, held, said);
-        } else if held.lease.side != Side::Single || document.hears.contains(kind) {
+        } else if match held.lease.side {
+            Side::Single => document.takes(kind),
+            _ => document.hears_leases(),
+        } {
             let sends = document.spec.engine();
             self.told_of(sends, sends, held, said);
         }
@@ -1498,13 +1621,15 @@ impl DecisionEngine for InProcess {
 
 /// [`InProcess::pick`] by one test of a worker's read, compiled once a
 /// test: the picker's own pick over the pool's word, then the pass where
-/// that pick left the pool open.
+/// that pick left the pool open. Where neither keeps a worker,
+/// `kept_nobody` is handed the pool as the pick was handed it.
 #[inline(always)]
 fn pick_by(
     picker: &dyn Picker,
     workers: &[Arc<dyn Worker>],
     word: &AtomicU64,
     admits: impl Fn(RoutingState) -> bool + Copy,
+    kept_nobody: impl FnOnce(&PoolWord<'_>),
 ) -> Option<usize> {
     let pool = PoolWord {
         rows: workers.len(),
@@ -1515,12 +1640,20 @@ fn pick_by(
             .get(at)
             .is_some_and(|worker| admits(worker.routing_state()))
     });
-    // A rule that asked every worker and kept none has the pool's answer:
-    // the pass would read them all again to name nobody.
-    if picked.is_some() || picker.asks_every_worker() {
+    if picked.is_some() {
         return picked;
     }
-    among(picker, workers, admits)
+    // A rule that asked every worker and kept none has the pool's answer:
+    // the pass would read them all again to name nobody.
+    let picked = if picker.asks_every_worker() {
+        None
+    } else {
+        among(picker, workers, admits)
+    };
+    if picked.is_none() {
+        kept_nobody(&pool);
+    }
+    picked
 }
 
 /// [`InProcess::pick_among`] by one test of a worker's read: the workers

@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
@@ -36,7 +37,7 @@ use tonic_health::pb::{
 
 use crate::{
     admin_ops::{AdminOps, ProfileOptions},
-    bootstrap::{accept_and_close, bind},
+    bootstrap::{accept_and_close, bind, handed},
     config::{Config, Role, SchedulerWire},
     drain::{InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
@@ -74,6 +75,36 @@ fn recorded_model() -> Option<RecordedModel> {
     vllm::recorded_model()
         .or_else(tokenspeed::recorded_model)
         .or_else(sglang::recorded_model)
+}
+
+/// Whether a replay was started with a tokenizer of its own, which it then
+/// states in place of the recorded one: a path that is stated (a config
+/// built in process may state none) and is not the model id (what the
+/// command line lays where the flag is absent).
+fn own_tokenizer(cfg: &Config) -> bool {
+    !cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id
+}
+
+/// Lay the tokenizer path a replay was started with over the entry `key` of
+/// its recorded server arguments. An engine names its tokenizer there as
+/// well as in the model info and a gateway reads both, so the path of the
+/// command line goes in both places. Arguments without the entry stay as
+/// recorded, and so does a replay with no tokenizer of its own
+/// ([`own_tokenizer`]).
+fn state_tokenizer(cfg: &Config, args: Option<&mut prost_types::Struct>, key: &str) {
+    use prost_types::value::Kind;
+
+    if !own_tokenizer(cfg) {
+        return;
+    }
+    let Some(entry) = args.and_then(|args| args.fields.get_mut(key)) else {
+        return;
+    };
+    if let Some(Kind::StringValue(path)) = &mut entry.kind {
+        path.clone_from(&cfg.tokenizer_path);
+    } else {
+        entry.kind = Some(Kind::StringValue(cfg.tokenizer_path.clone()));
+    }
 }
 
 /// Serve the mock gRPC service of the configured wire on `port` until the
@@ -125,10 +156,46 @@ pub async fn serve_with_listener_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
+    serve_on(cfg, listener, None, shutdown).await;
+}
+
+/// [`serve_with_listener_until`] with the bootstrap port bound by the caller
+/// too: `bootstrap` stands on the port the configuration numbers for this
+/// worker ([`Config::bootstrap_port_for`]), and the worker answers it as it
+/// answers the one it binds itself. A caller that needs a free bootstrap
+/// port binds port 0, reads the number back into the configuration and hands
+/// the listener over, so the number is never free between the pick and the
+/// worker's bind. A listener on any other port stops the worker as a port
+/// that cannot be bound does, and so does one handed to a worker that
+/// numbers none or to a recorder, which binds none.
+pub async fn serve_with_listeners_until(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    bootstrap: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_on(cfg, listener, Some(bootstrap), shutdown).await;
+}
+
+/// The worker behind both listener forms. `bootstrap` is the bootstrap
+/// listener its caller bound; with `None` the worker binds the port its
+/// configuration numbers, where it numbers one.
+async fn serve_on(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    bootstrap: Option<TcpListener>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    let addr = listener.local_addr().ok();
     if let Some(upstream) = cfg.replay.record_upstream.clone() {
+        // A recorder binds no bootstrap port: it advertises none to a
+        // listener handed to it.
+        if let Some(Err(e)) = bootstrap.map(|bound| handed(bound, None)) {
+            tracing::error!("grpc worker {addr:?} {e}");
+            return;
+        }
         return record::serve(&cfg, &upstream, listener, shutdown).await;
     }
-    let addr = listener.local_addr().ok();
     let capture = match &cfg.replay.capture {
         Some(path) => match Capture::open(path) {
             Ok(capture) => Some(Arc::new(capture)),
@@ -155,7 +222,11 @@ pub async fn serve_with_listener_until(
         .map(|a| a.port())
         .and_then(|port| port.checked_sub(cfg.grpc_base_port))
         .and_then(|index| cfg.bootstrap_port_for(index));
-    let bootstrap = match bind(&cfg.host, bootstrap_port).await {
+    let bootstrap = match bootstrap {
+        Some(bound) => handed(bound, bootstrap_port),
+        None => bind(&cfg.host, bootstrap_port).await,
+    };
+    let bootstrap = match bootstrap {
         Ok(listener) => listener,
         Err(e) => {
             tracing::error!("grpc worker {addr:?} {e}");
@@ -259,11 +330,24 @@ pub async fn serve_with_listener_until(
                     .max_decoding_message_size(max_message_bytes)
                     .max_encoding_message_size(max_message_bytes),
             ),
-            SchedulerWire::Sglang => builder.add_service(
-                sglang::Server::new(service)
-                    .max_decoding_message_size(max_message_bytes)
-                    .max_encoding_message_size(max_message_bytes),
-            ),
+            // An encode worker on this wire serves the engine's encoder
+            // service on the scheduler's port: the gateway's encode request
+            // is that service's `Encode`, sent over the channel of its
+            // scheduler client.
+            SchedulerWire::Sglang => {
+                let encoder = (service.cfg.role == Some(Role::Encode)).then(|| {
+                    sglang::EncoderServer::new(service.clone())
+                        .max_decoding_message_size(max_message_bytes)
+                        .max_encoding_message_size(max_message_bytes)
+                });
+                builder
+                    .add_service(
+                        sglang::Server::new(service)
+                            .max_decoding_message_size(max_message_bytes)
+                            .max_encoding_message_size(max_message_bytes),
+                    )
+                    .add_optional_service(encoder)
+            }
         };
         if let Err(e) = routes
             .add_service(HealthServer::new(health))
@@ -758,6 +842,44 @@ pub(crate) enum Frame {
 pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame, Status>> + Send>>;
 pub(crate) type TokenizerStream =
     Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
+
+/// The tokenizer fetch a replay hands back: the chunks its record holds for
+/// `call`, as the engine sent them. `None` where the record holds no fetch,
+/// and where the replay was started with a tokenizer path of its own: it
+/// states that path in its model info, and the recorded bundle is the one
+/// of another path.
+fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
+    if own_tokenizer(cfg) {
+        return Ok(None);
+    }
+    // A record that does not decode ends the call here, before its first
+    // chunk: the store read the chunks once, as the record was loaded.
+    script::recorded_fetch(call)
+        .map(|fetch| fetch.map(tokenizer_chunks))
+        .transpose()
+}
+
+/// The chunks of a recorded tokenizer fetch, each decoded as the stream is
+/// polled for it, off the bytes the store shares: a fetch holds one chunk
+/// beside them and no copy of the bundle.
+fn tokenizer_chunks(mut recorded: impl Buf + Send + 'static) -> TokenizerStream {
+    use prost::Message as _;
+
+    let chunks = std::iter::from_fn(move || {
+        if !recorded.has_remaining() {
+            return None;
+        }
+        let chunk = common::GetTokenizerChunk::decode_length_delimited(&mut recorded)
+            .map_err(|e| Status::internal(format!("the recorded tokenizer: {e}")));
+        // The store read every chunk, so none fails here; were one to, its
+        // status ends the fetch.
+        if chunk.is_err() {
+            recorded.advance(recorded.remaining());
+        }
+        Some(chunk)
+    });
+    Box::pin(stream::iter(chunks))
+}
 
 /// The KV transport a disaggregated mock worker advertises on every wire (as
 /// a transfer backend, or as the connector that carries it): the mock moves
@@ -2119,19 +2241,14 @@ fn scripted_stream(
     }))
 }
 
-/// The load record the engine's `GetLoads` figures make, as reported for
-/// `loads_like` (the vLLM shape has no queued token-work).
-fn load_record(
-    snapshot: &engine::LoadSnapshot,
-    like: LoadsLike,
-    sample: u64,
-) -> common::EngineLoad {
+/// The load record the engine's `GetLoads` figures make: the queued
+/// token-work on every load shape, as each servicer's pushed record has it.
+fn load_record(snapshot: &engine::LoadSnapshot, sample: u64) -> common::EngineLoad {
     let unsigned = |value: i32| u32::try_from(value).unwrap_or(0);
     common::EngineLoad {
         running_requests: unsigned(snapshot.num_running_reqs),
         waiting_requests: unsigned(snapshot.num_waiting_reqs),
-        waiting_uncached_tokens: matches!(like, LoadsLike::Mock)
-            .then(|| unsigned(snapshot.num_waiting_uncached_tokens)),
+        waiting_uncached_tokens: Some(unsigned(snapshot.num_waiting_uncached_tokens)),
         token_usage: snapshot.token_usage,
         gen_throughput: snapshot.gen_throughput,
         prefill_throughput: snapshot.prefill_throughput,
@@ -2224,7 +2341,7 @@ impl RankLoadSource {
     /// answer does, and the rank's named values as its polled row does.
     fn record(&self, like: LoadsLike, step_reports: bool, sample: u64) -> common::EngineLoad {
         let snapshot = self.engine.load().as_reported_by(like);
-        let mut record = load_record(&snapshot, like, sample);
+        let mut record = load_record(&snapshot, sample);
         record.num_resident_tokens = snapshot
             .num_resident_tokens
             .filter(|_| self.counts_resident)
@@ -2599,6 +2716,85 @@ mod tests {
             .expect("watch item")
             .expect("a stream item")
             .status()
+    }
+
+    /// A recorded fetch that counts the bytes read off it.
+    struct Watched {
+        record: bytes::Bytes,
+        read: Arc<AtomicUsize>,
+    }
+
+    impl Buf for Watched {
+        fn remaining(&self) -> usize {
+            self.record.remaining()
+        }
+
+        fn chunk(&self) -> &[u8] {
+            self.record.chunk()
+        }
+
+        fn advance(&mut self, cnt: usize) {
+            self.read.fetch_add(cnt, Ordering::Relaxed);
+            self.record.advance(cnt);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_tokenizer_fetch_reads_one_chunk_of_its_record_a_poll() {
+        use prost::Message as _;
+
+        // Two chunks as a recorder keeps them, each behind its length, the
+        // fingerprint on the last; `ends` is where each ends in the record.
+        let chunks = [("the first chunk, ", ""), ("the last", "f00d")].map(|(data, sha256)| {
+            common::GetTokenizerChunk {
+                data: data.as_bytes().to_vec(),
+                sha256: sha256.to_string(),
+            }
+        });
+        let (mut record, mut ends) = (Vec::new(), Vec::new());
+        for chunk in &chunks {
+            chunk
+                .encode_length_delimited(&mut record)
+                .expect("a chunk behind its length");
+            ends.push(record.len());
+        }
+        let read = Arc::new(AtomicUsize::new(0));
+        let mut fetch = tokenizer_chunks(Watched {
+            record: record.into(),
+            read: Arc::clone(&read),
+        });
+        // The stream is made of a record nobody read: no chunk is decoded,
+        // and none of the record is copied, before the first poll.
+        assert_eq!(read.load(Ordering::Relaxed), 0);
+        for (chunk, end) in chunks.iter().zip(ends) {
+            let handed = fetch.next().await.expect("a chunk").expect("it decodes");
+            assert_eq!(&handed, chunk);
+            assert_eq!(read.load(Ordering::Relaxed), end, "one chunk a poll");
+        }
+        assert!(fetch.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_tokenizer_fetch_ends_at_a_chunk_that_does_not_decode() {
+        // One whole chunk (two bytes of data behind its length), then one
+        // whose length promises more than the record holds: what the store
+        // refuses as it loads a record, handed to the stream all the same.
+        let record: &[u8] = &[0x04, 0x0a, 0x02, 0x61, 0x62, 0x10, 0x0a];
+        let mut fetch = tokenizer_chunks(record);
+        let whole = fetch.next().await.expect("a chunk").expect("it decodes");
+        assert_eq!(whole.data, b"ab");
+        let status = fetch
+            .next()
+            .await
+            .expect("a status")
+            .expect_err("cut short");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(
+            status.message().starts_with("the recorded tokenizer: "),
+            "{}",
+            status.message()
+        );
+        assert!(fetch.next().await.is_none());
     }
 
     /// A watch has no end of its own, so the worker's stop ends it: the
@@ -3710,6 +3906,23 @@ mod tests {
             };
             let record = source.record(LoadsLike::Mock, false, 0);
             assert_eq!(record.num_resident_tokens, wanted);
+        }
+    }
+
+    /// A rank's pushed record carries the queued token-work on both load
+    /// shapes, as the vLLM servicer's record does: zero for an idle rank,
+    /// never unset.
+    #[tokio::test]
+    async fn a_load_record_carries_the_queued_token_work_on_both_shapes() {
+        let source = RankLoadSource {
+            engine: Engine::spawn(engine::EngineParams::default()),
+            prefill_pending: Arc::new(AtomicU64::new(0)),
+            counts_resident: false,
+            values: Vec::new(),
+        };
+        for like in [LoadsLike::Mock, LoadsLike::Vllm] {
+            let record = source.record(like, false, 0);
+            assert_eq!(record.waiting_uncached_tokens, Some(0), "{like:?}");
         }
     }
 

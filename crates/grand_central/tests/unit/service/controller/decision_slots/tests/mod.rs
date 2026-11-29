@@ -26,9 +26,10 @@ use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, Targets},
-        decision_engine::{Decided, WorkerLists},
+        decision_engine::Decided,
         decision_slot::DecisionSlot,
         framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
+        in_process::WorkerLists,
         view::{
             self, fingerprint, Candidate, Constraints, PoolFacts, RequestFacts, Role, WireModes,
             WorkerId,
@@ -37,7 +38,7 @@ use crate::{
     policies::{power_of_two::PowerOfTwoMetric, random::Random},
     service::{
         controller::{
-            election::ElectionObservation,
+            election::{ElectionObservation, Leadership, LeasePlace},
             frame_loads::{self, FrameLoads},
             frame_request::FrameRequest,
             gateways::{
@@ -45,7 +46,8 @@ use crate::{
                 Gateways, Vetoed,
             },
             lifecycle,
-            standby::{self, Lag},
+            replication::journaled_at,
+            standby::{self, Lag, LagWriter},
             watch_workers::Feed,
             wire::{self, Checked},
             worker_objects::WorkerObjects,
@@ -56,9 +58,11 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
         DecodeIssue, DecodeMark, GatewayId, HealthSink, LeaseState, LeasesStore, MembershipChange,
-        MemoryStore, Registrant, WorkerFacts, WorkerStatus, WorkersStore,
+        MemoryStore, Registrant, WorkerFacts, WorkerStatus,
     },
-    tracking::lease::{Dispatch, Lease, LeaseId, ReleaseReason, Said, Side, DISPATCH_TTL},
+    tracking::lease::{
+        Dispatch, EventKind, EventSet, Lease, LeaseId, ReleaseReason, Said, Side, DISPATCH_TTL,
+    },
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -69,16 +73,12 @@ impl DecisionSlots {
     }
 }
 
-mod asked_again;
 mod busy;
-mod decode;
 pub(crate) mod encode;
 mod faults;
 mod fence;
 mod gateway;
-mod give_up;
 mod leases;
-mod marks;
 mod measured;
 mod named;
 mod pair;
@@ -186,24 +186,33 @@ pub(crate) fn followed(
     (store, feed, objects, frame_loads::tests::silent())
 }
 
+/// The four of a run loop's side, as the service's shared state takes
+/// them.
+pub(crate) type RunSide = (
+    watch::Receiver<ElectionObservation>,
+    watch::Receiver<bool>,
+    watch::Receiver<Option<u64>>,
+    Arc<Lag>,
+);
+
 /// `standing` with the rest of a run loop's side where no serve runs,
 /// as the service's shared state takes the four: the listeners' close
 /// nobody says, the role's word nobody tells, and a lag under the bound
 /// of no load poll interval. The two words' senders stand to the
 /// process's end, so a stream over the state reads no word and no end
-/// of its telling.
-pub(crate) fn unserved(
-    standing: watch::Receiver<ElectionObservation>,
-) -> (
-    watch::Receiver<ElectionObservation>,
-    watch::Receiver<bool>,
-    watch::Receiver<Option<u64>>,
-    Arc<Lag>,
-) {
+/// of its telling. The lag's writer is dropped here: a case that writes
+/// the lag takes [`written`].
+pub(crate) fn unserved(standing: watch::Receiver<ElectionObservation>) -> RunSide {
+    written(standing).0
+}
+
+/// [`unserved`]'s four, and the one writer of their lag: for a case that
+/// writes the lag as a standby does, or builds a standby.
+pub(crate) fn written(standing: watch::Receiver<ElectionObservation>) -> (RunSide, LagWriter) {
     static UNTOLD: OnceLock<(watch::Sender<bool>, watch::Sender<Option<u64>>)> = OnceLock::new();
     let (stop, role) = UNTOLD.get_or_init(|| (watch::Sender::new(false), watch::Sender::new(None)));
-    let lag = Arc::new(Lag::new(standby::synced_within(Duration::ZERO)));
-    (standing, stop.subscribe(), role.subscribe(), lag)
+    let (writer, lag) = Lag::new(standby::synced_within(Duration::ZERO));
+    ((standing, stop.subscribe(), role.subscribe(), lag), writer)
 }
 
 /// A store, a candidate of its election and the deciders over both.
@@ -233,6 +242,28 @@ fn applied(document: &PolicySpec) -> AppliedSpec {
 pub(crate) fn preset(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
+    applied(&document)
+}
+
+/// The `cache_aware` preset as generation `generation` under a hash index
+/// whose view holds a boundary at every block, as deep as a request
+/// carries hashes. A decision that is named its rows can then read and
+/// write the engine's record of sent prefixes. Under a tree index such a
+/// decision reads no record, and a served controller lends no tree, so
+/// the preset itself is named no holder here
+/// ([`a_served_request_named_its_rows_goes_by_load`]).
+pub(crate) fn keyed_cache_aware(generation: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
+    document.generation = generation;
+    let (block, deepest) = (
+        applied(&document).block_size(),
+        document.view.max_block_hashes,
+    );
+    document.view.boundaries = (1..=deepest).map(|blocks| blocks * block).collect();
+    document.index.entry("*".into()).or_default();
+    for index in document.index.values_mut() {
+        index.kind = spec::IndexKind::Hash;
+    }
     applied(&document)
 }
 
@@ -269,7 +300,7 @@ pub(crate) fn written_ready(
         written,
         MembershipChange::Registered { .. } | MembershipChange::Replaced { .. }
     ) {
-        let row = objects.record(id).expect("the record the write laid");
+        let row = objects.read_row(id).expect("the row the write laid");
         objects.connect_row(store, id, row.revision);
     }
     id
@@ -339,7 +370,9 @@ fn bed(
     (deciders, depth): (usize, usize),
     steps: impl IntoIterator<Item = Step>,
 ) -> Bed {
-    let store = Arc::new(MemoryStore::new().with_decision_slots(deciders));
+    // The bed's store journals to a log of its own, as a replica's does:
+    // the reader of who leads stands over that log.
+    let (store, feed) = journaled_at(&LeasePlace::Process, 0, deciders);
     let objects = holder(&store);
     let (workers, _sides) = fleet(&store, &objects);
     if let Some(spec) = spec {
@@ -373,8 +406,13 @@ fn bed(
         store: Arc::clone(&store),
         objects,
         loads: published,
-        fence: elector.fence(),
-        standing: stood,
+        lead: Leadership::new(
+            "controller-0".to_owned(),
+            "10.0.0.7:30100".to_owned(),
+            &elector,
+            stood,
+            Arc::clone(&feed.log),
+        ),
         clock,
         counts: Arc::default(),
     };
@@ -690,7 +728,7 @@ async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() 
     let (store, objects) = (Arc::clone(&bed.store), Arc::clone(&bed.reads.objects));
     let set = |worker: WorkerId, status: WorkerStatus| {
         if status == WorkerStatus::Draining {
-            let row = WorkersStore::get(&*store, worker).expect("the row");
+            let row = store.get(worker).expect("the row");
             assert!(objects.drain_row(&store, worker, row.revision));
         } else {
             stand(&objects, &store, worker, status);
@@ -832,12 +870,12 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
     }
 }
 
-/// A served decision writes the record of sent prefixes at its lease's
-/// issue, as the door does in process: on workers that publish no cache
-/// events a request lands where its prefix was sent.
+/// Under a hash index a served decision can write the record of sent
+/// prefixes behind its pick: on workers that publish no cache events a
+/// request then lands where its prefix was sent.
 #[tokio::test]
 async fn a_served_request_lands_where_its_prefix_was_sent() {
-    let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
     // Each lease on file books its worker: load alone would send the
     // next request to another.
@@ -847,13 +885,30 @@ async fn a_served_request_lands_where_its_prefix_was_sent() {
     }
 }
 
+/// Under a tree index a served decision that is named its rows reads and
+/// writes no record of sent prefixes: the `cache_aware` preset's. Its
+/// holders are the index's or a lent tree's, and a served controller lends
+/// no tree (`EventIndexes`). So on workers that publish no cache events
+/// the request is named no holder: the record holds no worker behind it,
+/// and the next request of its prefix goes by load, to another worker than
+/// the one a lease books.
+#[tokio::test]
+async fn a_served_request_named_its_rows_goes_by_load() {
+    let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let sent = picked(&bed.ask(hashed(1, 100)).await);
+    assert_eq!(sent_prefixes(&bed).unwrap_or_default(), Vec::new());
+    let next = picked(&bed.ask(hashed(2, 101)).await);
+    assert_ne!(next, sent, "the lease on file books the first worker");
+    assert_eq!(sent_prefixes(&bed).unwrap_or_default(), Vec::new());
+}
+
 /// An entry of the record of sent prefixes is a prediction made at the
 /// decision. A served decision whose last read of the clock finds its
 /// budget gone leaves as `Busy` and gives its lease up. Its entry
 /// stays, and the next request with that prefix follows it.
 #[tokio::test]
 async fn a_decision_that_leaves_as_busy_keeps_its_prefix_for_the_next_request() {
-    let fresh = |steps: Vec<Step>| bed(Some(preset("cache_aware", 1)), true, (1, 8), steps);
+    let fresh = |steps: Vec<Step>| bed(Some(keyed_cache_aware(1)), true, (1, 8), steps);
     // Where the late request lands, and a second request that lands
     // elsewhere as the first of its prefix, each on a bed of its own.
     let late = picked(&fresh(Vec::new()).ask(hashed(1, 100)).await);
@@ -886,15 +941,15 @@ fn sent_prefixes(bed: &Bed) -> Option<Vec<WorkerId>> {
     held.into_iter().find(of_model).map(|(_, workers)| workers)
 }
 
-/// The bed under the `cache_aware` preset behind one request of a hashed
-/// prompt, with the worker the request was sent to and the facts that
-/// worker is registered under: the model's record holds a place for
-/// that worker alone.
+/// The bed under the `cache_aware` preset and a hash index
+/// ([`keyed_cache_aware`]) behind one request of a hashed prompt, with the
+/// worker the request was sent to and the facts that worker is registered
+/// under: the model's record holds a place for that worker alone.
 async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
-    let mut bed = bed(Some(preset("cache_aware", 1)), true, (1, 8), []);
+    let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = WorkersStore::get(&*bed.store, sent).expect("the row");
+    let row = bed.store.get(sent).expect("the row");
     (bed, sent, row.facts)
 }
 
@@ -905,7 +960,7 @@ async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
 #[tokio::test]
 async fn a_request_lands_where_its_prefix_was_sent_under_the_generation_before() {
     let (mut bed, sent, _) = sent_one_prefix().await;
-    let next = preset("cache_aware", 2);
+    let next = keyed_cache_aware(2);
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
     // Each lease on file books its worker: load alone would send the
@@ -924,10 +979,10 @@ async fn a_request_lands_where_its_prefix_was_sent_under_the_generation_before()
 #[tokio::test]
 async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_before() {
     let (bed, sent, facts) = sent_one_prefix().await;
-    let next = preset("cache_aware", 2);
+    let next = keyed_cache_aware(2);
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = WorkersStore::get(&*bed.store, sent).expect("the row");
+    let row = bed.store.get(sent).expect("the row");
     bed.store.remove(sent, row.revision).expect("removed");
     assert_eq!(
         sent_prefixes(&bed),
@@ -1061,6 +1116,10 @@ impl Lifecycle for Told {
 
     fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
         self.0.lock().push((lease.id.0, Some(reason)));
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::of([EventKind::Issued, EventKind::Released])
     }
 }
 
@@ -1386,7 +1445,7 @@ fn sides_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u32)> {
 /// objects count it.
 fn booked<const N: usize>(bed: &Bed, workers: [WorkerId; N]) -> [usize; N] {
     workers.map(|id| {
-        let row = WorkersStore::get(&*bed.store, id).expect("the row");
+        let row = bed.store.get(id).expect("the row");
         let object = bed.reads.objects.registry().get_by_url(&row.facts.key);
         object.expect("its object").load()
     })
@@ -1552,6 +1611,11 @@ fn keyed(key: u64, seed: u64) -> proto::DecideRequest {
         form: Some(proto::identity::Form::Hash(key)),
     });
     frame
+}
+
+/// The pins the engine of `store` holds for `session`.
+pub(crate) fn pins_of(store: &MemoryStore, session: view::Session) -> Option<[WorkerId; 2]> {
+    store.with_snapshot(|world| world.spec().engine().sessions().pins(session))
 }
 
 /// Stands the bed's worker `worker` in `status`: on its object, as a

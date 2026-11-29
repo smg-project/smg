@@ -26,7 +26,10 @@ use std::{
 
 use tokio::sync::watch;
 
-use super::{election::ElectionObservation, standby::Lag};
+use super::{
+    election::ElectionObservation,
+    standby::{Lag, Lapse},
+};
 use crate::{
     service::{
         elector::Fence,
@@ -182,7 +185,7 @@ impl Readiness {
     /// sync lapses with no further frame, and where the fence's window
     /// opens or ends with no further write of the election. A waiter
     /// sleeps to that instant ([`Readiness::moved_by`]), so no such turn
-    /// falls between two reads.
+    /// falls between two reads but one in the clock's last millisecond.
     pub(crate) fn read(&self) -> (State, Option<Instant>) {
         let (sample, turn) = self.sample_at(Instant::now());
         (sample.state, turn)
@@ -201,25 +204,33 @@ impl Readiness {
     /// that leaves says so before its fence closes.
     pub(crate) fn led(&self) -> (Option<u64>, Option<Instant>) {
         let now = Instant::now();
-        let term = self.fence.leader_term(now);
-        let (sample, turn) = self.sample_under(term, now);
+        let (term, fence_turn) = self.fence.term_and_turn(now);
+        let (sample, turn) = self.sample_under(term, fence_turn, now);
         let leads = matches!(sample.state, State::Starting | State::Leader);
         (term.filter(|_| leads), turn)
     }
 
     fn sample_at(&self, now: Instant) -> (Sample, Option<Instant>) {
-        self.sample_under(self.fence.leader_term(now), now)
+        let (term, fence_turn) = self.fence.term_and_turn(now);
+        self.sample_under(term, fence_turn, now)
     }
 
-    /// The sample at `now` under `term`, the fence's word at that instant.
-    fn sample_under(&self, term: Option<u64>, now: Instant) -> (Sample, Option<Instant>) {
+    /// The sample at `now` under `term` and `fence_turn`: the fence's word
+    /// at that instant and its next turn, the two of one read of it
+    /// ([`Fence::term_and_turn`]).
+    fn sample_under(
+        &self,
+        term: Option<u64>,
+        fence_turn: Option<Instant>,
+        now: Instant,
+    ) -> (Sample, Option<Instant>) {
         let leads = term.is_some();
         // A leader follows nobody: it has no lag and no sync to lapse.
         let (lag, lapse) = match self.lag.read(now) {
-            Some((age, lapse)) if !leads => (Some(age), lapse),
+            Some((age, lapse)) if !leads => (Some(age), Some(lapse)),
             _ => (None, None),
         };
-        let synced = lapse.is_some();
+        let synced = lapse.is_some_and(Lapse::synced);
         let state = match *self.phase.borrow() {
             Phase::Starting => State::Starting,
             Phase::Draining => State::Draining,
@@ -227,11 +238,14 @@ impl Readiness {
             Phase::Serving if self.lag.follows() && !synced => State::Syncing,
             Phase::Serving => State::Follower,
         };
-        // The clock alone turns the state at the sync's lapse and at the
-        // fence's next turn: the earlier of the two.
-        let turn = match (lapse, self.fence.turns_at(now)) {
-            (Some(lapse), Some(fence)) => Some(lapse.min(fence)),
-            (lapse, fence) => lapse.or(fence),
+        // By the clock alone the state and the sync turn at no instant but
+        // the sync's lapse and the fence's next turn: the earlier of the
+        // two is handed on. A sync that does not lapse on this clock has no
+        // instant of its own.
+        let lapse = lapse.and_then(Lapse::instant);
+        let turn = match (lapse, fence_turn) {
+            (Some(lapse), Some(fence_turn)) => Some(lapse.min(fence_turn)),
+            (lapse, fence_turn) => lapse.or(fence_turn),
         };
         let restores = self.lag.asks();
         let sample = Sample {
@@ -249,7 +263,9 @@ impl Readiness {
     /// election step, when a frame turns a standby's sync, when that sync
     /// lapses, and where the fence's window opens or ends: a fence that
     /// closes between two steps, or opens there one renew deadline after a
-    /// take, is seen at that instant.
+    /// take, is seen at that instant. One turn of the clock is not waited
+    /// for: an instant in the clock's last millisecond, which is handed to
+    /// no timer.
     pub async fn wait_for(&mut self, wanted: State) -> Option<State> {
         loop {
             let (state, turn) = self.read();
@@ -265,7 +281,8 @@ impl Readiness {
     /// its caller read with the state ([`Readiness::read`]): a follower of
     /// the role reads the state again then. An instant already past
     /// resolves at once, so a state the clock turned since that read is
-    /// read again. `None` when the controller is gone.
+    /// read again. An instant in the clock's last millisecond is slept to
+    /// as none is ([`reached`]). `None` when the controller is gone.
     pub(crate) async fn moved_by(&mut self, turn: Option<Instant>) -> Option<()> {
         tokio::select! {
             Ok(()) = self.turns.changed() => Some(()),
@@ -282,10 +299,22 @@ impl Readiness {
     }
 }
 
+/// The room on the clock a turn needs to be handed to a timer. A timer
+/// rounds its deadline up to its next millisecond: it adds less than one,
+/// by a sum that does not check the clock.
+const ROUNDS_UP: Duration = Duration::from_millis(1);
+
+/// The turn handed to a timer: `turn` where the clock holds an instant a
+/// millisecond past it, and none where it does not.
+fn timed(turn: Option<Instant>) -> Option<Instant> {
+    turn.filter(|turn| turn.checked_add(ROUNDS_UP).is_some())
+}
+
 /// Resolves at `turn`, at once where it is past; never where there is
-/// none.
+/// none. Never either where it is handed to no timer ([`timed`]): a sleep
+/// to the clock's last millisecond is a sleep to no turn.
 pub(super) async fn reached(turn: Option<Instant>) {
-    match turn {
+    match timed(turn) {
         Some(turn) => tokio::time::sleep_until(turn.into()).await,
         None => std::future::pending().await,
     }

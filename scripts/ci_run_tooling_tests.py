@@ -32,6 +32,11 @@ COMPONENTS = (
         "scripts/k8s-runner-resources/runner-values-cpu.yaml",
         "scripts/tests/test_runner_values_policy.py",
     ),
+    ("scripts/ci_setup_jit_cache.sh", "scripts/tests/test_ci_jit_cache.py"),
+    (
+        "scripts/ci_prune_gpu_runner_images.sh",
+        "scripts/tests/test_ci_prune_gpu_runner_images.py",
+    ),
 )
 # Regression suites of scripts that predate them. A pair is named in the change
 # that brings the suite, and both paths must exist: a suite the tree lacks is an
@@ -45,6 +50,11 @@ REGRESSIONS = (
     ),
     ("scripts/bfcl/run_ab.py", "scripts/tests/test_bfcl_run_ab.py"),
     (".github/workflows/nightly-bfcl.yml", "scripts/tests/test_bfcl_score_caller.py"),
+    ("scripts/ci_build_wheel.sh", "scripts/tests/test_ci_build_split.py"),
+    (
+        ".github/workflows/pr-test-rust.yml",
+        "scripts/tests/test_pr_test_workflow_scheduling.py",
+    ),
 )
 
 

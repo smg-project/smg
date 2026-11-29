@@ -1,7 +1,8 @@
 //! The cases of a key's pin and of the tree a host lends: the count a capped
 //! sessions rule reads, what a lent tree holds of a followed pin's prompt, a
-//! request with no key, a pinned key held to places, the entry a decision
-//! asks for, and a worker's sessions when it is said gone and back.
+//! request with no key, a key that a full table gave no room, a pinned key
+//! held to places, the entry a decision asks for, and a worker's sessions
+//! when it is said gone and back.
 
 use super::*;
 
@@ -27,12 +28,14 @@ fn a_keys_count_is_read_under_the_name_its_requests_maker_states() {
             self.0.make(spec)
         }
 
-        fn workers(&self) -> WorkerLists<'_> {
-            self.0.workers()
-        }
-
         fn session_counted_under(&self) -> SessionCountedUnder {
             SessionCountedUnder::SessionNumber
+        }
+    }
+
+    impl LendsLists for ByNumber<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            self.0.workers()
         }
     }
 
@@ -43,7 +46,7 @@ fn a_keys_count_is_read_under_the_name_its_requests_maker_states() {
     fn next(
         engine: &InProcess,
         list: &[Arc<dyn Worker>],
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         name: &str,
     ) -> (SessionVerdict, bool) {
         let now = Instant::now();
@@ -124,10 +127,6 @@ impl RequestMaker for Sends<'_> {
         self.asks.plain()
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        self.asks.workers()
-    }
-
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         self.asks.loads()
     }
@@ -143,6 +142,12 @@ impl RequestMaker for Sends<'_> {
 
     fn sends_to(&self, _: &Target) -> bool {
         self.to
+    }
+}
+
+impl LendsLists for Sends<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        self.asks.workers()
     }
 }
 
@@ -299,6 +304,49 @@ fn a_request_with_no_key_is_never_its_sessions_rules() {
         };
         assert_eq!(placed_by(9), keyed, "a key, ruled: {ruled}");
     }
+}
+
+/// A key that a full session table gave no room is issued no lease under
+/// a document whose session table alone takes a word: the table has no
+/// word for its pick, as for a request with no key, and the guard hands
+/// no target. The key that took the last room is issued one. Its guard
+/// stands to the case's end: the table stays full while the next key is
+/// decided.
+#[test]
+fn a_key_a_full_table_gave_no_room_is_issued_no_lease() {
+    let engine = {
+        let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+        document.generation = 1;
+        let applied = AppliedSpec::validate(&document).expect("the document validates");
+        InProcess::new(applied)
+    };
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let asks_of = |key: u64| {
+        let mut asked = request();
+        asked.facts.session_key = Identity::hashed(key);
+        Asks::of(asked, Some(&members))
+    };
+    let (last, next) = (asks_of(8), asks_of(9));
+    let now = Instant::now();
+    engine.standing_spec().engine().sessions().one_room_left();
+    let held =
+        DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &last, now).expect("a decision");
+    let said = held.decision().pick().expect("a pick").session_verdict;
+    assert!(matches!(said, SessionVerdict::Claimed(_)), "{said:?}");
+    assert!(held.lease().is_some(), "the key that took the last room");
+    let mut full =
+        DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &next, now).expect("a decision");
+    let placed = full.decision().pick().expect("the key is placed");
+    let (said, named) = (placed.session_verdict, placed.targets.first().is_some());
+    assert_eq!(
+        (said, named, full.lease().is_some()),
+        (SessionVerdict::None, true, false)
+    );
+    assert!(
+        full.take(0).is_none(),
+        "a guard with no lease hands no target"
+    );
 }
 
 /// A pin followed under a host that lends its string tree. The

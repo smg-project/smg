@@ -6,6 +6,21 @@ use llm_multimodal::{
 use super::*;
 use crate::observability::metrics::test_support::global_recorder;
 
+/// A tokenizer with no vocabulary, for a spec lookup that reads the model's
+/// config alone.
+struct NoTokenizer;
+impl Tokenizer for NoTokenizer {
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
+        None
+    }
+}
+
 /// The queue wait is measured on the pool thread before the work and
 /// recorded there: a task behind the one held thread records at least
 /// the time from its queueing to the hold's release and at most the time
@@ -338,18 +353,6 @@ fn preprocessor_config_for_video_is_the_video_config_when_shipped() {
 /// samples a clip the way its processor groups it.
 #[test]
 fn video_sampling_reads_the_processors_config() {
-    struct NoTokenizer;
-    impl Tokenizer for NoTokenizer {
-        fn token_to_id(&self, _token: &str) -> Option<u32> {
-            None
-        }
-        fn id_to_token(&self, _id: u32) -> Option<String> {
-            None
-        }
-        fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
-            None
-        }
-    }
     let model = serde_json::json!({
         "model_type": "muse_spark", "image_token_id": 1, "video_token_id": 2
     });
@@ -373,7 +376,7 @@ fn video_sampling_reads_the_processors_config() {
     );
 
     assert_eq!(
-        video_sampling(spec, &shared_only, None),
+        video_sampling(spec, &shared_only, None, None, None),
         (
             Some(1.0),
             FrameSampling::TemporalGroups {
@@ -383,7 +386,7 @@ fn video_sampling_reads_the_processors_config() {
         )
     );
     assert_eq!(
-        video_sampling(spec, &with_video, None),
+        video_sampling(spec, &with_video, None, None, None),
         (
             Some(2.0),
             FrameSampling::TemporalGroups {
@@ -392,6 +395,18 @@ fn video_sampling_reads_the_processors_config() {
             }
         )
     );
+    // A rate the engine's start states goes ahead of the config's, and a rate
+    // the request states ahead of both.
+    assert_eq!(
+        video_sampling(spec, &with_video, None, Some(4.0), None).0,
+        Some(4.0)
+    );
+    for start_fps in [None, Some(4.0)] {
+        assert_eq!(
+            video_sampling(spec, &with_video, None, start_fps, Some(0.5)).0,
+            Some(0.5)
+        );
+    }
 }
 
 #[test]
@@ -571,6 +586,49 @@ fn image_prompt_tokens_are_the_image_replacements_alone() {
         "a video's placeholders are not image tokens"
     );
     assert_eq!(image_prompt_tokens(std::iter::empty()), None);
+}
+
+/// The intermediate takes the spec's answer to whether the language model
+/// reads the grid tensors: MiniMax M3's grids feed only its vision tower,
+/// and Qwen2-VL keeps the default, that its positions read them.
+#[test]
+fn the_intermediate_carries_the_specs_answer_on_the_grids() {
+    let registry = ModelRegistry::new();
+    let intermediate = |model_id: &str, model_type: &str| {
+        let config = serde_json::json!({ "model_type": model_type });
+        let spec = registry
+            .lookup(&ModelMetadata {
+                model_id,
+                tokenizer: &NoTokenizer,
+                config: &config,
+            })
+            .expect("the family's spec");
+        let image = Arc::new(ImageFrame::new(
+            image::RgbImage::new(28, 28).into(),
+            Default::default(),
+            Default::default(),
+            ImageSource::InlineBytes,
+            model_id.to_string(),
+        ));
+        let part = PreparedMultimodalPart {
+            preprocessed: PreprocessedEncoderInputs::new(
+                ndarray::Array2::<f32>::zeros((1, 1)),
+                vec![1],
+                vec![(28, 28)],
+            ),
+            media: MediaBatch::Images(vec![image]),
+            prompt_replacements: Vec::new(),
+            search_token_id: None,
+            placeholder_token_id: None,
+            field_layouts: spec.encoder_field_layouts_for(Modality::Image),
+            keep_on_cpu_keys: Vec::new(),
+            encoder_input_key: None,
+        };
+        intermediate_of(vec![part], vec![Vec::new()], spec).expect("one image batch")
+    };
+
+    assert!(!intermediate("MiniMax-M3", "minimax_m3_vl").language_model_reads_grids());
+    assert!(intermediate("Qwen2-VL-7B-Instruct", "qwen2_vl").language_model_reads_grids());
 }
 
 #[test]
@@ -944,4 +1002,71 @@ fn test_expand_tokens_rejects_negative_replacement_token() {
     };
     let error = expand_tokens_for_modalities(&[100], &[expansion]).unwrap_err();
     assert!(error.to_string().contains("Invalid negative token ID"));
+}
+
+/// A long-side cap the request states reaches the part the gateway's own
+/// pipeline fetches under the family that sizes a part by a cap, and under no
+/// other: the frame the tracker hands back is sized by the aligned rule under
+/// the cap there, and keeps its source size elsewhere.
+#[tokio::test]
+async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use llm_multimodal::MediaContentPart;
+
+    use crate::routers::grpc::multimodal::{
+        config::MultimodalConfigRegistry, settings::MultimodalSettings,
+    };
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(448, 224))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let url = Arc::new(format!("data:image/png;base64,{}", STANDARD.encode(png)));
+    let components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+    // (model type, the size of the frame the tracker hands back)
+    for (model_type, sized) in [("minimax_m3_vl", (224, 112)), ("qwen2_vl", (448, 224))] {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": model_type}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let spec = components
+            .model_registry
+            .lookup(&ModelMetadata {
+                model_id: model_type,
+                tokenizer: &NoTokenizer,
+                config: &config.config,
+            })
+            .unwrap_or_else(|| panic!("{model_type}: no spec"));
+        let ctx = PlanContext {
+            components: &components,
+            model_id: model_type,
+            model_type: Some(model_type),
+            spec,
+            tokenizer_id: "tok",
+            model_config: &config,
+            vision_processors: config.vision_processors(spec),
+            image_wire_dtype: None,
+            image_wire_cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+            encoder_budget: None,
+        };
+        let plan = MediaPlan::new([MediaContentPart::ImageUrl {
+            url: url.clone(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+        .with_request_words(|| None, || (Some(224), None));
+
+        let fetched = fetch_media(plan, &ctx).await.unwrap();
+        let size = fetched.images[0].size();
+        assert_eq!((size.width, size.height), sized, "{model_type}");
+    }
 }

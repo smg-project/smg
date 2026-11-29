@@ -37,7 +37,8 @@ complete), `GetLoads`, `Abort`, and (realistic mode only) `SubscribeKvEvents`, a
 the admin fan-out's `FlushCache` (every rank's cache cleared at once,
 `success: true`), `StartProfile` and `StopProfile` (a run in progress refused
 with `success: false`, the trace file written at the stop), the same on each
-wire; the other RPCs (`GetTokenizer`, embeddings, LoRA) return `unimplemented`.
+wire; the other RPCs (`GetTokenizer`, embeddings, LoRA) return `unimplemented`
+(a replay answers `GetTokenizer` where its recording holds the fetch).
 `GetLoads` and the pushed load record count a rank's resident tokens
 (`num_resident_tokens`, the context tokens of the requests it runs) on the
 TokenSpeed wire, whose load report has the figure; the other two wires send
@@ -49,7 +50,7 @@ and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
 is a struct of named fields the admin API's info patch sets by name: the mock
 moves no KV cache and names Mooncake as its transport on every wire). The
-encode role (`--worker-type encode`) is the two wires' with an encoder. On the
+encode role (`--worker-type encode`) is the three gRPC wires'. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
 reads as vision-capable with a worker-side media processor (`mm_processor`
@@ -73,7 +74,7 @@ tokenizer a chat request that carries an image is refused with
 `multimodal_not_supported`. A model directory of a vision family serves it:
 every worker is started with `--model mock-llava --tokenizer <dir>` and
 registered with `<dir>` as its tokenizer path, which the gateway reads itself
-(the mock serves no tokenizer: where the gateway cannot read `<dir>`, the
+(the mock serves no tokenizer of its own: where the gateway cannot read `<dir>`, the
 model's requests are answered with `tokenizer_load_failed` once the load has
 failed), and `<dir>` holds a `config.json` of the llava family (`model_type`,
 `image_token_index`, the vision tower's `patch_size` and `image_size`),
@@ -89,7 +90,35 @@ a prefill and a decode worker take the request. That holds with the gateway's
 Grand Central off and its media processing at `auto` or `router` (the
 defaults are off and `auto`); with `--mm-processing worker` the gateway does
 not process the media and refuses the request with `multimodal_not_supported`.
-The SGLang wire has no encode role. On the TokenSpeed and the SGLang wires a
+On the SGLang wire the encode worker serves the engine's encoder service on
+the scheduler's port: `Encode` takes the media references of one modality
+(`image` or `video` in any case; a part that names none is an image part) as
+one part of a request's parts, under an index below their count (the engine
+also holds that count to its bound of images; the mock holds no such bound),
+with the host of its prefill worker, and counts in `encodes`; a prefill
+worker handed
+a prepared control answers its layout before any frame, and a decode worker
+takes its prompt from that layout. A worker refuses the prepared request its
+engine refuses: a prefill worker one that its control does not name as the
+prefill side, that carries a layout, or whose control counts media and names
+no endpoint of the encoder; a decode worker one whose layout is missing,
+names another request, or carries another version or binding than its
+control; either one whose control carries no binding or a binding that is
+not whole (the client crate's `validate_binding`: both request names, a
+bootstrap with a host, a port and a room, the wire's layout contract, a
+processor contract and a model revision), is of another version than the
+wire's, or names a timeout of zero, one that still carries raw media, or a
+layout with no control; a worker with no role every request with a prepared
+control. A worker reads the control ahead of the request's media batches, as
+the engine does: a request both refuse draws the refusal of its control. The
+engine also holds the binding's contract names and the
+timeout's upper bound to its own configuration: the mock has none and reads
+neither.
+What a gateway reads of such a worker at registration is set through the
+admin API's info patch: the capability (the `sglang_prepared` server arg) and,
+on the encode worker, the server args by which the engine's encoder says that
+it processes media references itself (`mm_processor`, `mm_media_ref_schemes`).
+On the TokenSpeed and the SGLang wires a
 request's media items are checked against the shape the engine's adapter
 requires before the canned answer: a known modality, the TokenSpeed item's
 content hash and, on the prefill and regular roles, its encoder input (or the
@@ -297,7 +326,7 @@ experiments against it transfer to engines:
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
 | `--output-prefix-ids` | none | the token ids every output starts with, before the synthetic ids: a stream shaped for a gateway that parses the engine's tokens (a channel header, say); the canned gRPC and ZMQ workers and the realistic engine shape their output with it (the canned HTTP worker does not read it) |
-| `--loads-like` | mock | `vllm`: report only what the vLLM servicer reports (running, waiting, `token_usage`, maxima), so the gateway's expected-wait routes as it does on a vLLM fleet |
+| `--loads-like` | mock | kept for starts that name it: `mock` and `vllm` report the same figures, since the vLLM servicer fills every figure the simulator knows (the queued token-work, the used-token count, the generation throughput and the cache hit rate beside running, waiting, `token_usage` and the maxima) |
 | `--supports-vision` | unset | what the gRPC workers' model info says of vision input from their start: the `supports_vision` entry of the info the admin API patches (`/admin/info/{port}`), seeded; unset, an encode worker on the vLLM wire says `true` and every other worker `false` |
 | `--admin-port` | off | process-wide admin API (below) |
 | `--drain-timeout-secs` | 5 | on SIGTERM or SIGINT: stop accepting, let the requests in flight finish for this long, then exit 0 either way |
@@ -505,7 +534,11 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
   worker is registered) and advertises it as
-  `disaggregation_bootstrap_port`.
+  `disaggregation_bootstrap_port`. A test that serves a gRPC worker
+  in-process can bind that port itself and hand the listener over
+  (`grpc::serve_with_listeners_until`), so the number is never free between
+  the pick and the bind; a listener on another port than the worker numbers
+  stops the worker.
   With `--prefill-engine true` a realistic gRPC prefill worker first runs
   the prompt on its engine as a request of no output, as a regular worker
   prefills it: the prefix cache holds the prompt, `/admin/requests` records
@@ -734,13 +767,23 @@ what the engine says; the file replays later with no engine behind it.
   and under `recorded` the facts of the exchange: the `wire`, the choice's
   `index`, what the request `asked` beyond its prompt, the fold of that
   (`variant`) and the count of output ids its completion carried
-  (`complete_ids`). Each gRPC worker of the process keeps the answers of
-  `GetModelInfo` and `GetServerInfo` once each, as the bytes of the message
-  in hex, in the info file: `PATH` with its extension replaced by
+  (`complete_ids`). The gRPC workers of the process keep the answers of
+  `GetModelInfo` and `GetServerInfo` once each between them, as the bytes of
+  the message in hex, in the info file: `PATH` with its extension replaced by
   `info.jsonl` (`session.jsonl` gives `session.info.jsonl`, and two records
   that differ only in their extension share one info file); an info answer
   whose line the file took nothing of is written by the next answer of its
-  kind. Of a
+  kind. A `GetTokenizer` fetch that ends well is kept there too, once a
+  path, as one line: its chunks one behind the other, each behind its
+  length, two bytes of the file for a byte of the bundle (a fetch of 2 MiB
+  is a line of about 4 MiB). One fetch waits for the file at a time: a
+  fetch that a status ended is not kept, and neither is one that begins
+  while another waits, even where it alone ends well; the next fetch that
+  begins with none waiting is kept. A fetch whose chunks sum above 200 MiB,
+  what a gateway takes of a bundle at most, passes through and is not kept.
+  The gRPC workers of the process share the file: with `--grpc-count` above
+  one a path is kept once between them and one fetch waits at a time. A
+  replay reads the first line of a path. Of a
   `GetServerInfo` answer the SGLang and TokenSpeed wires hand two free-form
   maps, the arguments the engine was started with and its scheduler's
   state, and a start argument may be a key: the info file keeps of each map
@@ -804,7 +847,13 @@ what the engine says; the file replays later with no engine behind it.
   there stays the worker's own. While an info file is loaded the recorded
   answers stand: `supports_vision` set at the start (`--supports-vision`)
   or through the admin API is not read on any wire, and neither are the
-  server arguments set there on the wire of the recording.
+  server arguments set there on the wire of the recording. A replay
+  answers `GetTokenizer` with the recorded chunks where the info file holds
+  a fetch of its wire, unless it was started with a `--tokenizer` path
+  other than the `--model` path: then, and with no fetch recorded, the call
+  is `unimplemented` as on any mock. The fetches a replay answers share the
+  one copy of the recorded bundle it keeps; each holds one chunk beside it
+  at a time.
 - One recording of text requests serves all three wires: the fields the
   wires state differently for one client request are brought to one form
   before the fold (a temperature left unstated reads 1.0, a `top_k` that is
@@ -840,7 +889,12 @@ what the engine says; the file replays later with no engine behind it.
   scores of a request that also generates (a row for each output token) are
   not kept either: such a request replays without them.
 - A replay states the tokenizer a gateway reads from its worker:
-  `--tokenizer` names the model's tokenizer files.
+  `--tokenizer` names the model's tokenizer files. The info file keeps the
+  tokenizer path the engine stated, a folder of the engine's host where the
+  engine reads local files, and on the wire of the recording a replay
+  started without `--tokenizer`, or with one equal to `--model`, hands that
+  path to the gateway: a recording that leaves its host is replayed with a
+  `--tokenizer` other than `--model`.
 
 ```bash
 # record: gateway -> this worker -> the engine

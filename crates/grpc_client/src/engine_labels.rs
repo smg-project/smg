@@ -11,7 +11,10 @@
 use std::collections::HashMap;
 
 use openai_protocol::worker::ConstrainedDecoding;
-use smg_worker::labels::{flat_labels, SUPPORTS_VISION_LABEL};
+use smg_worker::{
+    labels::{flat_labels, SUPPORTS_VISION_LABEL},
+    pd::prepared_input,
+};
 
 use crate::{
     media_identity::sglang as media_contract, mlx_proto, sglang_proto, tokenspeed_proto,
@@ -155,6 +158,8 @@ impl ServerInfo {
 
 /// Keys worth extracting from SGLang gRPC `server_args` (which contains the full config).
 const SGLANG_GRPC_KEYS: &[&str] = &[
+    prepared_input::CAPABILITY_LABEL,
+    prepared_input::PAIRING_KEY_LABEL,
     "multimodal_encoder_dtype",
     media_contract::LABEL,
     "mm_processor",
@@ -341,6 +346,21 @@ mod tests {
         assert_eq!(info.to_labels()["cache_partition_fields"], "cache_salt");
         let older = ServerInfo::Vllm(Box::default()).to_labels();
         assert!(!older.contains_key("cache_partition_fields"));
+    }
+
+    /// A vLLM worker that applies a media reference's per-item hints says so
+    /// as the `mm_item_hints` label, `"true"`, the spelling the router reads;
+    /// one that does not (any processor but `smg`, the Python servicer) reads
+    /// `"false"`, which the router treats as no capability.
+    #[test]
+    fn vllm_item_hints_flatten_into_a_label() {
+        let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
+            mm_item_hints: true,
+            ..Default::default()
+        }));
+        assert_eq!(info.to_labels()["mm_item_hints"], "true");
+        let without = ServerInfo::Vllm(Box::default()).to_labels();
+        assert_eq!(without["mm_item_hints"], "false");
     }
 
     /// A vLLM worker's `GetServerInfo` fields flatten into labels as they

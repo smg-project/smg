@@ -30,13 +30,15 @@ use crate::{
                 WorkerRegistry,
             },
         },
+        error::extract_error_code_from_response,
         grpc::{
             backend_client::BasicWorkerBuilder,
             context::RequestContext,
             multimodal::{
                 ensure_model_accepts_media, media_refs_pipeline_pin, MediaContext, MediaPlan,
                 MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings,
-                PlaceholderTokens, GATEWAY_PIPELINE_PROCESSOR, MM_PROCESSOR_LABEL,
+                PlaceholderTokens, GATEWAY_PIPELINE_PROCESSOR, MM_ITEM_HINTS_LABEL,
+                MM_PROCESSOR_LABEL,
             },
             regular::stages::testing::components_over,
             testing::unreadable_model_dir,
@@ -52,6 +54,20 @@ async fn context() -> (RequestContext, Arc<dyn Tokenizer>) {
 
 /// The same over `registry`, whose workers serve model "m".
 async fn context_over(registry: WorkerRegistry) -> (RequestContext, Arc<dyn Tokenizer>) {
+    context_of(
+        registry,
+        serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "Hello world"}]
+        }),
+    )
+    .await
+}
+
+/// [`context_over`] for the chat request `body`.
+async fn context_of(
+    registry: WorkerRegistry,
+    body: serde_json::Value,
+) -> (RequestContext, Arc<dyn Tokenizer>) {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     let tokenizer_registry = Arc::new(TokenizerRegistry::new());
     let loaded = tokenizer.clone();
@@ -64,10 +80,7 @@ async fn context_over(registry: WorkerRegistry) -> (RequestContext, Arc<dyn Toke
         Arc::new(registry),
         crate::config::ParserChoice::Legacy,
     );
-    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-        "model": "m", "messages": [{"role": "user", "content": "Hello world"}]
-    }))
-    .unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
     (
         RequestContext::for_chat(Arc::new(request), None, "m".into(), components),
         tokenizer,
@@ -231,6 +244,168 @@ async fn media_a_worker_processes_itself_leaves_as_references_with_the_pin_set()
         Some(1)
     );
     assert_eq!(ctx.state.media_refs_pipeline, expected_pin);
+}
+
+/// Media kept as references carries the spec's answer to whether the
+/// language model reads the grid tensors, as placeholder preparation
+/// recorded it: worker selection reads it off the plan.
+#[tokio::test]
+async fn kept_references_carry_the_specs_answer_on_the_grids() {
+    for reads in [true, false] {
+        let (mut ctx, tokenizer) = context().await;
+        let mut placeholders = PlaceholderTokens::worker_only();
+        placeholders.set_language_model_reads_grids(reads);
+        let media = media_for(
+            MediaPlan::new([MediaContentPart::AudioUrl {
+                url: "https://a/1.wav".to_string().into(),
+                uuid: None,
+            }]),
+            MmProcessingMode::Worker,
+            placeholders,
+        );
+        let Ok(rendered) = prepare_rendered_prompt(
+            &mut ctx,
+            &tokenizer,
+            "Hello world",
+            PromptEncoding::FromText,
+            Some(media),
+            &[],
+            "test",
+        )
+        .await
+        else {
+            panic!("worker-side media is prepared as references");
+        };
+        assert_eq!(
+            rendered
+                .multimodal_refs
+                .as_ref()
+                .map(MediaPlan::language_model_reads_grids),
+            Some(reads)
+        );
+    }
+}
+
+/// A hinted image forwarded to a fleet whose workers apply the hints leaves
+/// with the hint demand set, the one worker selection and the dispatch's
+/// wire read for every attempt; the same image without hints leaves it
+/// unset.
+#[tokio::test]
+async fn hinted_media_forwarded_to_workers_that_apply_hints_sets_the_hint_demand() {
+    let image = |max_long_side_pixel| {
+        MediaPlan::new([MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel,
+        }])
+    };
+    let placeholders = PlaceholderTokens::worker_only();
+    for (name, plan, hinted) in [
+        ("a hinted image", image(Some(504)), true),
+        ("an image without hints", image(None), false),
+    ] {
+        let (mut ctx, tokenizer) = context_over(registry_with(vec![grpc_worker(
+            "grpc://127.0.0.1:9830",
+            "m",
+            RuntimeType::Vllm,
+            &[
+                (MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR),
+                (MM_ITEM_HINTS_LABEL, "true"),
+            ],
+        )]))
+        .await;
+        let media = media_for(plan, MmProcessingMode::Worker, placeholders.clone());
+        let rendered = match prepare_rendered_prompt(
+            &mut ctx,
+            &tokenizer,
+            "Hello world",
+            PromptEncoding::FromText,
+            Some(media),
+            &[],
+            "test",
+        )
+        .await
+        {
+            Ok(rendered) => rendered,
+            Err(response) => panic!("{name}: refused with {}", response.status()),
+        };
+        assert!(rendered.multimodal_refs.is_some(), "{name}");
+        assert_eq!(ctx.state.media_refs_hints, hinted, "{name}");
+    }
+}
+
+/// A hinted request pinned to SGLang (a LoRA adapter) keeps its hints with
+/// the router, as no SGLang worker applies them: on a fleet of workers that
+/// apply hints it is not forwarded, and with no media spec to preprocess it
+/// it is the hint's refusal. The same request without the adapter forwards.
+#[tokio::test]
+async fn a_hinted_request_pinned_to_sglang_keeps_its_hints_with_the_router() {
+    let fleet = || {
+        registry_with(vec![grpc_worker(
+            "grpc://127.0.0.1:9831",
+            "m",
+            RuntimeType::Vllm,
+            &[
+                (MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR),
+                (MM_ITEM_HINTS_LABEL, "true"),
+            ],
+        )])
+    };
+    let hinted = || {
+        MediaPlan::new([MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: Some(504),
+        }])
+    };
+    for (name, body, forwards) in [
+        (
+            "with a LoRA adapter",
+            serde_json::json!({
+                "model": "m", "lora_path": "adapter-a",
+                "messages": [{"role": "user", "content": "Hello world"}]
+            }),
+            false,
+        ),
+        (
+            "without an adapter",
+            serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "Hello world"}]
+            }),
+            true,
+        ),
+    ] {
+        let (mut ctx, tokenizer) = context_of(fleet(), body).await;
+        let media = media_for(
+            hinted(),
+            MmProcessingMode::Worker,
+            PlaceholderTokens::worker_only(),
+        );
+        let prepared = prepare_rendered_prompt(
+            &mut ctx,
+            &tokenizer,
+            "Hello world",
+            PromptEncoding::FromText,
+            Some(media),
+            &[],
+            "test",
+        )
+        .await;
+        match (forwards, prepared) {
+            (true, Ok(rendered)) => assert!(rendered.multimodal_refs.is_some(), "{name}"),
+            (false, Err(response)) => {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+                assert_eq!(
+                    extract_error_code_from_response(&response),
+                    "multimodal_hint_unsupported_in_worker_mode",
+                    "{name}"
+                );
+            }
+            (_, other) => panic!("{name}: {:?}", other.map(|_| ()).map_err(|r| r.status())),
+        }
+    }
 }
 
 /// A prompt without media is the renderer's tokens and nothing else: no

@@ -20,9 +20,8 @@ use crate::{
     },
     engine::{
         decision::Decision,
-        decision_engine::{DecideOutcome, DecisionEngine, Request, RequestMaker, WorkerLists},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        decision_engine::{DecideOutcome, Decides, DecisionEngine, Request, RequestMaker},
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         records,
         sticky_sessions::{shards_for_this_host, SessionVerdict},
         view::{Constraints, Identity, Phase, RequestFacts, Session, WorkerId},
@@ -69,7 +68,9 @@ impl RequestMaker for Asks<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.request
     }
+}
 
+impl LendsLists for Asks<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         WorkerLists::Single(self.members.lent())
     }
@@ -218,7 +219,9 @@ impl RequestMaker for Derives<'_> {
             constraints: Constraints::default(),
         }
     }
+}
 
+impl LendsLists for Derives<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         WorkerLists::Single(self.members.lent())
     }
@@ -598,6 +601,42 @@ fn a_release_at_a_failed_commit_behind_a_new_document_withdraws_its_sessions_cla
     assert_eq!(pick.trace.generation, 2, "under the new document");
     assert_ne!(pick.session_verdict, SessionVerdict::Pinned);
     assert!(!pick.trace.drew_first(), "the whole pass places the key");
+}
+
+/// A handle released as a late decision gives its key's claim back, as one
+/// released at a failed commit: the key's next request is placed anew and
+/// claims for itself. A handle dropped ahead of its dispatch states no
+/// cause. Its lease is given up as abandoned and its claim stays, so the
+/// key's next request follows it: a gateway's sticky map keeps the pin of a
+/// request it selected for and never sent.
+#[test]
+fn a_handle_released_as_a_late_decision_gives_its_claim_back_and_a_dropped_one_keeps_it() {
+    let engine = preset("manual");
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let now = Instant::now();
+    for (key, late) in [(71, true), (72, false)] {
+        let asks = keyed(key, &members);
+        let first = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now);
+        let mut first = first.expect("a decision");
+        let verdict = first.decision().pick().expect("a pick").session_verdict;
+        let SessionVerdict::Claimed(claimed) = verdict else {
+            panic!("a new key's decision claims its worker: {verdict:?}");
+        };
+        if late {
+            first.released(ReleaseReason::LateDecision, now);
+        }
+        drop(first);
+        let next = decided(&engine, &asks).decision;
+        let verdict = next.pick().expect("a pick").session_verdict;
+        if late {
+            let anew = matches!(verdict, SessionVerdict::Claimed(_));
+            assert!(anew, "the key is placed anew: {verdict:?}");
+        } else {
+            assert_eq!(verdict, SessionVerdict::Pinned, "the claim stays");
+            assert_eq!(targets(&next)[0].1, claimed);
+        }
+    }
 }
 
 /// The engine's own pass drops the session keys past their end, off the

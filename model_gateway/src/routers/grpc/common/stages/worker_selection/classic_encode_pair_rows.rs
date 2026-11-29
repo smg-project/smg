@@ -11,7 +11,8 @@
 //! A worker is named by its place in its list. An encoder's `handoff` is the
 //! form its runtime hands an encoded item to a prefill worker in, as the
 //! gateway's table has it: a push to the prefill worker, a meeting at a
-//! rendezvous, or none. `offered` and `keys` are written down by a wrapper
+//! rendezvous, `prepared_input` when the worker advertises `sglang_prepared`,
+//! or none. `offered` and `keys` are written down by a wrapper
 //! around the encode policy, which passes every call on unchanged: they are
 //! what the selection handed that policy, in its order.
 //!
@@ -63,8 +64,9 @@ const MODEL: &str = "m";
 const PUSH: RuntimeType = RuntimeType::Vllm;
 /// The runtime whose encoder and prefill worker meet at a rendezvous.
 const MEET: RuntimeType = RuntimeType::TokenSpeed;
-/// A runtime that serves a prefill and decode pair and states no encode
-/// handoff.
+/// A runtime that serves a prefill and decode pair and, when registered
+/// without the `sglang_prepared` capability, serves no prepared-input encode
+/// item (so its `handoff` records as `null`).
 const BARE: RuntimeType = RuntimeType::Sglang;
 
 /// The policies, in their configuration spelling; the load metric follows
@@ -170,7 +172,7 @@ fn meet() -> Reg {
     Reg::of(MEET, &[])
 }
 
-/// A worker of the runtime with no encode handoff, in any role.
+/// An SGLang worker registered without `sglang_prepared` labels, in any role.
 fn bare() -> Reg {
     Reg::of(BARE, &[])
 }
@@ -204,7 +206,8 @@ fn closing(fleet: &Fleet, encoders: &[usize]) -> Fleet {
 struct Encoder {
     runtime: &'static str,
     /// The form the runtime hands an encoded item over in: `push`,
-    /// `rendezvous`, or nothing.
+    /// `rendezvous`, `prepared_input` (when `sglang_prepared` is advertised),
+    /// or nothing.
     handoff: Option<&'static str>,
     /// The registration states the producer role of a connector.
     ec_producer: bool,
@@ -341,6 +344,9 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
         EpdSelectionFailure::DecodeVisionUnsupported => named("decode_vision_unsupported"),
         EpdSelectionFailure::EncodeNotSupported => named("encode_not_supported"),
         EpdSelectionFailure::EncodeVisionUnsupported => named("encode_vision_unsupported"),
+        // No row of the recorder's sheet carries per-item hints, so none
+        // records this refusal. It has its name all the same.
+        EpdSelectionFailure::HintsNotApplied => named("hints_not_applied"),
         // The recorder does not start Grand Central, so no row of its sheet
         // records this refusal. It has its name all the same.
         EpdSelectionFailure::EncodeUnderGrandCentral => named("encode_under_grand_central"),
@@ -355,6 +361,8 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
                 PlacementFailure::NoCompatiblePair { .. } => "no_compatible_pair",
                 PlacementFailure::PrefillAtCapacity => "at_capacity",
                 PlacementFailure::NoPlanBound(_) => "no_plan_bound",
+                PlacementFailure::DecisionFailed(_) => "decision_failed",
+                PlacementFailure::ShedUnder(_) => "shed_under",
             }),
         },
     }
@@ -391,21 +399,44 @@ struct Watched {
     calls: Mutex<Vec<Call>>,
 }
 
-impl LoadBalancingPolicy for Watched {
-    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+impl Watched {
+    /// Records one pick of the policy inside and hands it on.
+    fn told(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+        picked: Option<usize>,
+    ) -> Option<usize> {
         let key = info
             .headers
             .and_then(|headers| headers.get("x-smg-routing-key"))
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let picked = self.inner.select_worker(workers, info);
         self.calls.lock().expect("the calls").push(Call {
             offered: workers.iter().map(|w| w.url().to_string()).collect(),
             key,
             picked,
         });
         picked
+    }
+}
+
+impl LoadBalancingPolicy for Watched {
+    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+        self.told(workers, info, self.inner.select_worker(workers, info))
+    }
+
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        self.told(
+            workers,
+            info,
+            self.inner.select_worker_bounded(workers, info),
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -527,6 +558,9 @@ impl Bed {
             .map(|worker| Encoder {
                 runtime: runtime(worker).as_str(),
                 handoff: match PdProtocol::encode_handoff(runtime(worker)) {
+                    Some(EncodeHandoff::PreparedInput) => {
+                        worker.prepared_input().map(|_| "prepared_input")
+                    }
                     Some(EncodeHandoff::Push) => Some("push"),
                     Some(EncodeHandoff::Rendezvous) => Some("rendezvous"),
                     None => None,
@@ -588,6 +622,8 @@ impl Bed {
                     media_refs: request.references,
                     vision: request.images,
                     pipeline: PipelinePin::Any,
+                    refs_stripped_decode: false,
+                    hints: false,
                 },
                 decode_vision: request.decode_images,
                 image_fanout: request.fanout,

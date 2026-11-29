@@ -216,7 +216,9 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
         // of a model another label decided, a name that is no policy's, a
         // label the spec refused, a label beside a supplied spec that gives
         // the model another profile, and a label of a model whose single
-        // requests no profile places. The label's value is free text and is
+        // requests no profile places. One refused label writes no line
+        // here: the settings' own policy's, whose model the main profile
+        // places under that policy. The label's value is free text and is
         // not written.
         if let Some(hint) = policy_hint {
             let policies = &app_context.policy_registry;
@@ -384,9 +386,10 @@ mod tests {
     /// whose label names another policy says so once, and so does one whose
     /// label names no policy. The classic step, which follows the engine's
     /// here, writes none of these lines.
-    #[traced_test]
     #[tokio::test]
     async fn under_the_engine_a_worker_of_any_role_gets_no_classic_policy() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         use crate::{app_context::AppContextBuilder, routers::common::snapshot::WorkerMonitor};
 
         let roles = [
@@ -401,7 +404,7 @@ mod tests {
         ];
         let wanted = format!("Worker label policy of model {MODEL} is not what places");
         let written = |count: usize| {
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let named = lines.iter().filter(|line| line.contains(&wanted));
                 match named.filter(|line| line.contains("WARN")).count() {
                     found if found == count => Ok(()),
@@ -442,15 +445,17 @@ mod tests {
             // the four that carried it wrote the line: the engine's two
             // lines below stand alone behind the classic pass too.
             let placing = policies.placing_profile(MODEL);
-            let named = grand_central.then_some("power_of_two");
-            assert_eq!(placing.as_deref(), named);
+            let named = grand_central.then(|| {
+                smg_grand_central::document::RoutingSettings::label_profile("power_of_two", MODEL)
+            });
+            assert_eq!(placing, named);
             written(if grand_central { 0 } else { others.len() });
             for (nth, (url, label)) in others.into_iter().enumerate() {
                 let worker = grpc_worker_at(url, WorkerType::Regular);
                 register(&app_context, worker, &[("policy", label)]).await;
                 written(if grand_central { nth + 1 } else { others.len() });
             }
-            assert_eq!(policies.placing_profile(MODEL).as_deref(), named);
+            assert_eq!(policies.placing_profile(MODEL), named);
         }
     }
 
@@ -683,9 +688,10 @@ mod tests {
         assert!(logs_contain("ipc:///tmp/smg-zmq/a.ipc"));
     }
 
-    #[traced_test]
     #[test]
     fn kv_event_capable_and_non_cache_aware_workers_stay_quiet() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         // gRPC has the KV-event stream, so cache_aware is served in full...
         UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
             "glm-5.2",
@@ -699,7 +705,7 @@ mod tests {
             false,
         );
 
-        assert!(!logs_contain("has no KV-event stream"));
+        assert!(!logs.contain("has no KV-event stream"));
     }
 
     /// One value per side of a pair: the prefill side's, then the decode
@@ -775,21 +781,26 @@ mod tests {
         }
     }
 
-    #[traced_test]
     #[test]
     fn a_width_of_its_own_is_a_conflict_only_off_the_room() {
-        only_the_warned_pairs_log("has conflicting dp_size", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has conflicting dp_size", |text| logs.contain(text));
     }
 
-    #[traced_test]
     #[test]
     fn a_method_of_its_own_is_a_conflict_only_off_the_room() {
-        only_the_warned_pairs_log("has conflicting load_balance_method", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has conflicting load_balance_method", |text| {
+            logs.contain(text)
+        });
     }
 
-    #[traced_test]
     #[test]
     fn several_prefill_ranks_are_warned_about_only_off_the_room() {
-        only_the_warned_pairs_log("has dp_size > 1", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has dp_size > 1", |text| logs.contain(text));
     }
 }

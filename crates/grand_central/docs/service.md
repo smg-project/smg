@@ -225,6 +225,9 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - No flag sets a registration's timing yet. A registration takes a gateway's defaults: a pause of 30 seconds between two probes of a starting worker, and a startup timeout of 1800 seconds.
 - A found worker's row states the worker crate's default health checks.
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role. A spec applied later does not write that word again.
+- A found gRPC worker's row states a context window: the widest its model cards state, where each card states one above 0. A worker on another wire, or with a card that states none, states none of its own.
+- A frame that states an input window or an output window past a row's window is not answered that worker. A prefill worker is held to the input alone, and an encoder that takes a pair's media to neither.
+- The row keeps its window until a registration whose cards state another, which starts the worker's next life under a new id. A pass that registers the worker again with cards that state none of their own leaves the row's window as it stands.
 
 ### What a pass does not register
 
@@ -260,7 +263,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - An ask takes one credit and waits for its own answer inside its budget. With no credit left an ask does not wait for one: it is refused at once.
 - Reports go through a bounded queue, and a full queue ends the link.
 
-**What stays with the host.** The host handles dispatch, fallbacks, retries, lease ownership and reconnection. There is no bundled operator CLI.
+**What stays with the host.** The host handles dispatch, fallbacks, retries and lease ownership. It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-link). There is no bundled operator CLI.
 
 [Reference client](../src/service/client.rs) · [Worker watcher](../src/service/watcher.rs)
 
@@ -276,7 +279,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
-| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a document](../REFERENCE.md#updating-a-document) describes. |
+| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown`, `WatchRegime` | Return `UNIMPLEMENTED` after admission. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
 
@@ -419,6 +422,20 @@ For example, the watch may start again while a request is running. Its lease sta
 - If its worker is still present, the request still counts toward that worker's in-flight total. The worker keeps its gateway vetoes.
 - If the worker has left, the lease ends when the host reports the request's end.
 - A worker still present keeps its session pins through the snapshot.
+
+### A keeper of the link
+
+`LinkKeeper::start` does the following and the dialing above in one task, for a host that asks a controller for its decisions.
+
+- It takes the settings of the dial, the store, the host's `Objects` and a function it calls after each event the store takes.
+- `link()` is the host's one link, there from the start. With no session standing, an ask on it answers `DecisionUnavailable::Ended` and a report waits for the next session.
+- The keeper opens the watch on the link's channel, so one session stands for the gateway id.
+- After a session's end, or a dial that fails, it waits and dials the link again in place. The wait is 250 ms at first and doubles each time, up to five seconds.
+- A replica that does not lead names the leader, and the keeper dials that leader at once. It follows two such words in a row, then waits.
+- The wait starts again at 250 ms once the watch tells an event at a place. A quiet fleet tells none, so a session opened again with no change keeps the last wait.
+- A watch that fails while the session stands opens again on that session, behind the same wait. The asks the session carries go on.
+- `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
+- `stop()` ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
 
 ## Worker credentials
 

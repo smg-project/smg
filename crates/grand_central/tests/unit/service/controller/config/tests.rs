@@ -108,13 +108,13 @@ fn a_default_overload_threshold_is_one_a_worker_can_stay_under() {
         }
     }
     assert_eq!(
-            ConfigError::OverloadWaitingRequests(0).to_string(),
-            "a default overload threshold of 0 queued requests: the count is from 1 to 9223372036854775807, the most a load report states"
-        );
+        ConfigError::OverloadWaitingRequests(0).to_string(),
+        "a default overload threshold of 0 queued requests: the count is from 1 to 9223372036854775807, the most a load report states"
+    );
     assert_eq!(
-            ConfigError::OverloadTokenUsageOutOfRange.to_string(),
-            "the default overload threshold of usage is not above 0 and at most 1: a worker at or above it is vetoed"
-        );
+        ConfigError::OverloadTokenUsageOutOfRange.to_string(),
+        "the default overload threshold of usage is not above 0 and at most 1: a worker at or above it is vetoed"
+    );
 }
 
 #[test]

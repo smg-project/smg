@@ -871,7 +871,77 @@ fn a_draw_that_claims_dates_its_claim_by_its_decisions_instant() {
     engine.on_released(&lease(501), ReleaseReason::CommitFailed);
     assert_eq!(pins(), Some([claimed, WorkerId(0)]), "another instant");
     engine.on_released(&lease(500), ReleaseReason::CommitFailed);
-    assert_eq!(pins(), Some([WorkerId(0); 2]), "its own lease");
+    assert_eq!(pins(), None, "its own lease");
+}
+
+/// The give-back behind a draw that claims and sheds: under a rule without
+/// a TTL the key keeps no row, as behind the whole decision that names no
+/// worker, and under a TTL the row stays to its end. The engine hands a
+/// host that keeps [`Engine::new`]'s word no draw that claims and sheds, so
+/// such a host reaches this give-back by none. For such a host a draw that
+/// claims is the stock rotation's ([`Engine::drawn_for`]), asked behind a
+/// turn's row that the filters kept: the rotation or the whole pass behind
+/// it names a worker. So the case makes the draw itself, for a picker that
+/// takes no turn and declines a pool whose first survivor is of the
+/// refused pair class.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_draw_that_claims_and_sheds_gives_its_keys_room_back_under_no_ttl() {
+    let ttl = SessionRule {
+        ttl_micros: Some(1_000),
+        sweep_micros: 100,
+        ..SESSIONS
+    };
+    for (rule, held, site) in [(SESSIONS, 0, "no TTL"), (ttl, 1, "a TTL")] {
+        let profile = Profile {
+            picker: Box::new(RefusesClass(7)),
+            ..round_robin_profile()
+        };
+        let engine = session_engine_of(profile, rule);
+        // Every row is ready, the turn's row among them. The pool's first
+        // row is of the class the picker declines.
+        let mut fixed = pool_of(20, |_| false);
+        fixed[0].pair_class = 7;
+        let word = AtomicU64::new(3);
+        let pool = PoolFacts {
+            word: Some(&word),
+            ..PoolFacts::default()
+        };
+        let facts = RequestFacts {
+            session_key: Identity::hashed(41),
+            now_micros: 500,
+            ..request(0)
+        };
+        // The engine answers no draw for this picker.
+        let none = engine.drawn_for(&facts, &pool, fixed.len());
+        assert!(none.is_none(), "{site}");
+        let (entry, index, _) = engine
+            .resolve(facts.model, facts.phase)
+            .expect("the binding");
+        let drawn = Drawn {
+            index,
+            vetoed: entry.vetoed,
+            claims: true,
+        };
+        let mut rows = vec![Candidate::default(); fixed.len()];
+        let decision = engine.decide_claimed(
+            drawn,
+            &facts,
+            &pool,
+            &fixed,
+            &mut rows,
+            &mut |head: &Candidate, row: &mut Candidate| *row = *head,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        let shed = decision.expect("the draw decides");
+        assert_eq!(
+            shed_of(&shed),
+            Some((ShedReason::PolicyDeclined, "refuses-class")),
+            "{site}"
+        );
+        assert_eq!(engine.sessions().len(), held, "{site}");
+    }
 }
 
 #[test]
@@ -1286,10 +1356,11 @@ fn naming(seed: u64, holders: &[crate::engine::AffinityHolder]) -> RequestFacts<
 /// next, and a named row the draw reached too is handed out once.
 #[test]
 fn the_rows_a_host_named_join_the_rows_a_sampled_best_drew() {
+    use crate::engine::affinity_feed::LOOKS_BEHIND;
     let engine = preset("cache_aware");
     assert_eq!(engine.needs().sample, 16);
     let holders = [holding(20, 8), holding(40, 12)];
-    view::LOOKS_BEHIND.with(|looks| looks.set(0));
+    LOOKS_BEHIND.with(|looks| looks.set(0));
     for (down, lead) in [(64u32, 40u32), (40, 20)] {
         let pool = pool_of(64, |i| i == down);
         for seed in 0..200u64 {
@@ -1305,7 +1376,7 @@ fn the_rows_a_host_named_join_the_rows_a_sampled_best_drew() {
     }
     // Behind the draw the stages search the rows named: no walk looked
     // behind its cursor in any of the decisions.
-    assert_eq!(view::LOOKS_BEHIND.with(std::cell::Cell::get), 0);
+    assert_eq!(LOOKS_BEHIND.with(std::cell::Cell::get), 0);
 }
 
 /// The resident-work stage answers row by row, as the least-load stage

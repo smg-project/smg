@@ -13,7 +13,7 @@ use crate::{
     engine::view::{Role, WireModes, WorkerId},
     service::{
         controller::{
-            decision_slots::tests::{followed, frame_for, holder, lent_pick, preset, unserved},
+            decision_slots::tests::{followed, frame_for, holder, lent_pick, preset, written},
             election::LeasePlace,
             replication::{
                 journaled,
@@ -27,7 +27,7 @@ use crate::{
         replication::{Entry, Event},
     },
     stages::registry,
-    store::{WorkerFacts, WorkerStatus, WorkersStore},
+    store::{LeasesStore, WorkerFacts, WorkerStatus, WorkersStore},
     worker_host::tests::lay_standing,
 };
 
@@ -44,12 +44,21 @@ impl Lag {
     /// Whether this replica is synced at `now`: its last frame at the head
     /// is younger than the bound.
     fn synced(&self, now: Instant) -> bool {
-        self.read(now).is_some_and(|(_, lapse)| lapse.is_some())
+        self.read(now).is_some_and(|(_, lapse)| lapse.synced())
     }
 
     /// The bound [`Lag::synced`] reads under.
     pub(in crate::service::controller) fn within(&self) -> Duration {
         self.within
+    }
+}
+
+impl LagWriter {
+    /// The lag this writer writes. The cases of a standby read the count of
+    /// its asks and its turns through the standby's own writer, and their
+    /// set-up reads there the word its build said.
+    fn lag(&self) -> &Arc<Lag> {
+        &self.lag
     }
 }
 

@@ -24,13 +24,14 @@ use super::{
 use crate::{
     document::spec::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, ShadowSpec},
     engine::{
-        decision_engine::{Decided, DecisionEngine, WorkerLists},
+        decision_engine::{Decided, Decides},
         framework::Place,
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, WorkerLists},
         records::worker_id,
+        sticky_sessions::SessionVerdict,
     },
     store::GatewayId,
-    tracking::lease::EventSet,
+    tracking::lease::LeaseId,
 };
 
 /// The engine of `document`, as its host holds it: for the life of the
@@ -148,7 +149,11 @@ fn a_kept_place_is_the_pick_as_it_was_taken() {
         let named = (names.plan, names.profile.as_str(), names.picker.as_str());
         assert_eq!(named, ("single", "round_robin", "round-robin"));
     }
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 }
 
 /// A place kept for a caller that states an instant is dated at that
@@ -363,8 +368,7 @@ fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
         let engine = hosted(&document);
         let handle = engine.spec();
         let one_pick = matches!(handle.place_for(MODEL, Phase::Single), Place::Alone(_));
-        let beside = engine.in_force().hears_beside_table;
-        let hears = beside.intersects(EventSet::LEASE);
+        let hears = engine.in_force().hears_leases_of(SessionVerdict::None);
         assert_eq!((one_pick, hears), (alone, noted), "{road}");
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
@@ -490,8 +494,8 @@ fn a_singles_record_holds_what_its_shadow_said() {
 #[test]
 fn a_noted_place_is_kept_as_it_was_noted() {
     let engine = hosted(&noting(1));
-    let beside = engine.in_force().hears_beside_table;
-    assert!(beside.intersects(EventSet::LEASE), "a count takes a word");
+    let beside = engine.in_force().hears_leases_of(SessionVerdict::None);
+    assert!(beside, "a count takes a word");
     let handle = engine.spec();
     let alone = matches!(handle.place_for(MODEL, Phase::Single), Place::Alone(_));
     assert!(alone, "one pick decides the place");
@@ -505,7 +509,7 @@ fn a_noted_place_is_kept_as_it_was_noted() {
         let answered = engine.decide_under(GatewayId::LOCAL, &asks, now);
         let (decided, _) = answered.expect("an answer").whole().expect("noted");
         let lease = decided.lease.expect("a lease").lease;
-        assert_eq!(lease.id.0, n, "one id a request");
+        assert_eq!(lease.id.0, LeaseId::OWN + n, "one id a request");
         let record = engine.explained(b"request").expect("the pick is kept");
         assert_eq!((record.decision, record.at), (decided.decision, now));
         assert_eq!(record.binding, Some(1), "this model's binding");
@@ -526,9 +530,9 @@ fn a_noted_place_is_kept_as_it_was_noted() {
 #[test]
 fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {
     let engine = hosted(&ruled_ahead(sampling("round_robin", 2)));
-    assert!(engine.in_force().hears.intersects(EventSet::LEASE));
-    let beside = engine.in_force().hears_beside_table;
-    assert!(!beside.intersects(EventSet::LEASE), "the table alone");
+    assert!(engine.in_force().hears_leases());
+    let beside = engine.in_force().hears_leases_of(SessionVerdict::None);
+    assert!(!beside, "the table alone");
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let asks = Asks::of(request(), Some(&members));
@@ -537,7 +541,11 @@ fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {
         assert!(matches!(answered, Ok(Decided::Alone(_))), "{answered:?}");
     }
     assert!(engine.explained(b"request").is_some(), "the pick is kept");
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 }
 
 /// A plain request that is never made is asked its id through its maker,

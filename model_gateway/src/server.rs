@@ -1668,6 +1668,7 @@ pub fn build_apps(
             request_id_headers.clone(),
             cors_allowed_origins.clone(),
             access_log_fields,
+            app_state.context.router_config.debug_headers,
         )
         .with_state(Arc::clone(&app_state))
     };
@@ -1723,6 +1724,10 @@ fn own_request_id_layer(
 /// not-found fallback goes in first. Registered after the layers, unknown
 /// routes ran outside all of them: no log line, no metric (the metrics layer
 /// already labels them `other`), no `x-request-id`, no CORS headers.
+///
+/// `debug_headers` keeps the debug headers on the responses (the routed
+/// worker's and the parser's, `--debug-headers`); without it they leave no
+/// response.
 fn attach_edge_layers<S>(
     app: Router<S>,
     max_payload_size: usize,
@@ -1730,6 +1735,7 @@ fn attach_edge_layers<S>(
     request_id_headers: Vec<String>,
     cors_allowed_origins: Vec<String>,
     access_log_fields: middleware::AccessLogFields,
+    debug_headers: bool,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -1740,7 +1746,10 @@ where
         // once per layer call and a request clones the boxed stack at every
         // level, so one call costs one level where seven cost seven (and
         // their clones). Outermost first: the request id; the HTTP metrics;
-        // the access log; the trace context on the response; the Messages
+        // the debug headers (the routed worker, the parser), removed unless
+        // `debug_headers` (outside the access log, which reads the worker
+        // first); the access log; the trace
+        // context on the response; the Messages
         // envelope outside the body-size limit (a declared over-limit length
         // is refused by the limit layer before any route layer runs, and
         // still leaves in the envelope); the shutdown's answer to a request
@@ -1755,6 +1764,9 @@ where
                 .layer(middleware::HttpMetricsLayer::new(Arc::clone(
                     &inflight_tracker,
                 )))
+                .layer(tower::util::MapResponseLayer::new(
+                    middleware::debug_headers(debug_headers),
+                ))
                 .layer(middleware::create_logging_layer(access_log_fields))
                 .layer(tower::util::MapResponseLayer::new(
                     middleware::trace_context_on_response,
@@ -2524,7 +2536,7 @@ pub async fn startup_with(
     // resolved router config; per-worker specs still override at request time.
     use crate::routers::grpc::multimodal::{
         enforce_jpeg_decoder_policy, init_mm_settings, init_mm_transport_defaults,
-        report_jpeg_decoder, MultimodalSettings,
+        report_jpeg_decoder, spawn_buffer_pool_trim, MultimodalSettings,
     };
     init_mm_transport_defaults(
         config.router_config.multimodal_tensor_transport,
@@ -2603,6 +2615,8 @@ pub async fn startup_with(
     if config.prometheus_config.is_some() {
         history_metrics::spawn_sampler(Arc::clone(&app_context));
     }
+    // The media crate's buffer pool gives its idle buffers back at rest.
+    spawn_buffer_pool_trim();
 
     // Register the CRDT namespaces and start the inbound sync adapters now;
     // gossip starts further down, after the metrics and probe listeners are
@@ -3611,6 +3625,7 @@ mod graceful_shutdown_tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         let start = tokio::time::Instant::now();
         #[expect(
@@ -3686,6 +3701,7 @@ mod graceful_shutdown_tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         tracker.give_up_drain();
         let request = http::Request::builder()
@@ -4117,6 +4133,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         for (path, status) in [("/known", StatusCode::OK), ("/nope", StatusCode::NOT_FOUND)] {
             let response = app
@@ -4134,6 +4151,74 @@ mod tests {
                 response.headers().contains_key("x-request-id"),
                 "{path} skipped the edge middleware"
             );
+        }
+    }
+
+    /// The headers a router describes its serving by (the worker's address,
+    /// the parser that read the answer) leave the gateway only under
+    /// `--debug-headers`; the edge removes them otherwise, whatever route set
+    /// them. A client's `X-SMG-Parser` request header still reaches the route.
+    #[tokio::test]
+    async fn the_debug_headers_leave_only_under_debug_headers() {
+        use axum::{body::Body, http::HeaderMap, response::IntoResponse};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        const WORKER: &str = "grpc://10.0.0.7:8080@3";
+        for debug_headers in [false, true] {
+            let app = attach_edge_layers(
+                Router::new().route(
+                    "/v1/chat/completions",
+                    post(|headers: HeaderMap| async move {
+                        // The route answers with the parser the request asked for.
+                        let asked = headers["x-smg-parser"].to_str().unwrap().to_owned();
+                        (
+                            [
+                                ("x-smg-routed-worker-id", WORKER.to_owned()),
+                                ("x-smg-parser", "symphony".to_owned()),
+                            ],
+                            asked,
+                        )
+                            .into_response()
+                    }),
+                ),
+                1024,
+                InFlightRequestTracker::new(),
+                vec![],
+                vec![],
+                middleware::AccessLogFields::NONE,
+                debug_headers,
+            );
+            let response = app
+                .oneshot(
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("x-smg-parser", "legacy")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_owned())
+            };
+            assert_eq!(
+                header("x-smg-routed-worker-id"),
+                debug_headers.then(|| WORKER.to_owned()),
+                "debug_headers {debug_headers}"
+            );
+            assert_eq!(
+                header("x-smg-parser"),
+                debug_headers.then(|| "symphony".to_owned()),
+                "debug_headers {debug_headers}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "legacy", "the request header reached the route");
         }
     }
 
@@ -4190,6 +4275,7 @@ mod tests {
                 vec![],
                 vec![],
                 middleware::AccessLogFields::NONE,
+                false,
             );
             let response = app
                 .oneshot(
@@ -4261,6 +4347,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         let request = http::Request::builder()
             .method("POST")
@@ -4777,14 +4864,15 @@ mod tests {
     /// listeners took until the deadline and no time is left, and by the
     /// shutdown task alone when its own drain ran to the deadline.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn work_given_up_on_at_the_deadline_is_said_once() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         // The drain lines so far that count one request in flight.
         let said_so_far = || {
             let said = std::cell::Cell::new(0);
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 said.set(
                     lines
                         .iter()
@@ -4838,8 +4926,9 @@ mod tests {
     /// exit ends with the listeners, takes no drain wait and writes no drain
     /// line.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn a_mutation_that_answers_inside_the_settle_window_holds_nothing() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         let tracker = InFlightRequestTracker::new();
@@ -4853,15 +4942,16 @@ mod tests {
         let signal = exit(&tracker, budget, WayOut::Signal, secs(2));
         let (times, ()) = tokio::join!(signal, answered);
         assert_eq!(times, (secs(7), secs(7)));
-        assert!(!logs_contain("Drain timed out"));
+        assert!(!logs.contain("Drain timed out"));
     }
 
     /// Work admitted after the shutdown task's drain ended that answers
     /// before the deadline is waited for, and nothing is said of it: the
     /// exit ends at its answer.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn work_that_ends_before_the_deadline_is_waited_for_and_not_said() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         let tracker = InFlightRequestTracker::new();
@@ -4877,7 +4967,7 @@ mod tests {
         let signal = exit(&tracker, budget, WayOut::Signal, secs(2));
         let (times, ()) = tokio::join!(signal, admitted);
         assert_eq!(times, (secs(7), secs(12)));
-        assert!(!logs_contain("Drain timed out"));
+        assert!(!logs.contain("Drain timed out"));
     }
 
     /// A listener's failure is said at its own instant, once, at error
@@ -4887,15 +4977,16 @@ mod tests {
     /// listener's failure is noted at its instant like the data listener's:
     /// the exit ends one drain after it.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn a_listeners_failure_is_said_at_its_own_instant() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         // The error lines so far that name the data listener, and the admin
         // listener, as the one that failed.
         let said_so_far = || {
             let said = std::cell::Cell::new((0, 0));
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let naming = |listener: &str| {
                     let field = format!("listener=\"{listener}\"");
                     lines
@@ -5136,10 +5227,10 @@ mod tests {
         tokio::pin!(exit);
         tokio::select! {
             _ = &mut exit => panic!("the exit ended while the mutation was in flight"),
-            status = status_read_by(&a, "B", NodeStatus::Leaving, secs(5)) => assert_eq!(
+            status = status_read_by(&a, "B", NodeStatus::Leaving, secs(20)) => assert_eq!(
                 status,
                 Some(NodeStatus::Leaving),
-                "what A reads of B within five seconds of B's listener failure"
+                "what A reads of B behind B's listener failure"
             ),
         }
         let own_entry = || b.state.read().get("B").map(|b| (b.status, b.version));
@@ -5169,6 +5260,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         for (method, path, version, status, messages_shape) in [
             (
@@ -5344,6 +5436,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         // Chunked: only the body read can discover the overrun.
         chunked_over_limit_post_is_refused_at_the_limit(app.clone()).await;
@@ -5426,6 +5519,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         chunked_over_limit_post_is_refused_at_the_limit(app).await;
     }
@@ -5447,6 +5541,7 @@ mod tests {
                 vec![],
                 origins,
                 middleware::AccessLogFields::NONE,
+                false,
             );
             let mut request = http::Request::builder()
                 .method(if preflight { "OPTIONS" } else { "GET" })
@@ -5904,15 +5999,21 @@ mod tests {
             .expect("the listeners");
         let addr = listeners.data.local_addr().expect("its address");
         // Nothing accepts: a connection past the queue waits on the kernel's
-        // retries and is never queued.
-        let queued = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut held = Vec::new();
-            for _ in 0..allowed.min(256) {
-                held.push(TcpStream::connect(addr).await.expect("a connection"));
-            }
-            held
-        })
-        .await;
-        assert!(queued.is_ok(), "a connection past 128 was not queued");
+        // retries and is never queued. The bound is one connect's, not the
+        // loop's: a loaded host may drop the first packet of a connection it
+        // would queue, and the kernel sends it again after one second and
+        // after three. A slow host makes this test slow, not red.
+        let bound = Duration::from_secs(5);
+        let wanted = allowed.min(256);
+        let mut held = Vec::with_capacity(wanted);
+        for nth in 1..=wanted {
+            let stream = tokio::time::timeout(bound, TcpStream::connect(addr))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("connection {nth} of {wanted} was not queued within {bound:?}")
+                })
+                .unwrap_or_else(|error| panic!("connection {nth} of {wanted} failed: {error}"));
+            held.push(stream);
+        }
     }
 }

@@ -2725,6 +2725,24 @@ class TestEngineMetrics:
         assert _rust_router_kwargs()["engine_metrics"] is False
 
 
+class TestDebugHeaders:
+    """--debug-headers is off by default, as on the Rust CLI, and reaches the Rust
+    router: a launcher-started router keeps the routed worker's address off its
+    responses unless asked."""
+
+    def test_off_by_default(self):
+        assert RouterArgs().debug_headers is False
+        assert parse_router_args([]).debug_headers is False
+
+    def test_flag_turns_it_on(self):
+        assert parse_router_args(["--debug-headers"]).debug_headers is True
+        assert _prefixed(["--router-debug-headers"]).debug_headers is True
+
+    def test_reaches_the_rust_router(self):
+        assert _rust_router_kwargs(debug_headers=True)["debug_headers"] is True
+        assert _rust_router_kwargs()["debug_headers"] is False
+
+
 class TestPdPairingMode:
     """--pd-pairing-mode takes the Rust CLI's choices with its default (lenient) and
     reaches the Rust router; a launcher-started router always paired leniently."""
@@ -2756,6 +2774,9 @@ class TestGrandCentral:
     def test_the_switch_parses_each_choice(self, value):
         assert parse_router_args(["--grand-central", value]).grand_central == value
         assert _prefixed(["--router-grand-central", value]).grand_central == value
+        # The option's name before the rename parses onto the same field.
+        assert parse_router_args(["--policy-controller", value]).grand_central == value
+        assert _prefixed(["--router-policy-controller", value]).grand_central == value
 
     def test_an_unknown_switch_value_is_refused(self):
         with pytest.raises(SystemExit):

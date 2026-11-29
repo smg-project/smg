@@ -18,7 +18,8 @@ struct MetricsState {
     handle: PrometheusHandle,
     /// Grand Central, where the gateway started one, and what the
     /// scrapes so far published of its shadow counts. A scrape reads the
-    /// engine's fault counts too, and keeps nothing of them.
+    /// engine's fault counts and the size of its session table too, and
+    /// keeps nothing of them.
     engine: Option<(&'static InProcess, Arc<ShadowsPublished>)>,
 }
 
@@ -29,6 +30,7 @@ async fn prometheus_handler(State(state): State<MetricsState>) -> impl IntoRespo
     if let Some((engine, published)) = &state.engine {
         super::metrics::record_policy_shadow_activity(engine, published);
         super::metrics::record_policy_fault_activity(engine);
+        super::metrics::record_policy_session_keys(engine);
     }
     let mut body = state.handle.render();
     worker_series::render_into(&mut body);
@@ -55,6 +57,11 @@ async fn bind_metrics_listener(addr: SocketAddr) -> Result<tokio::net::TcpListen
 /// each scrape publishes that engine's shadow counts too
 /// (`smg_policy_shadow_decisions_total`), and the panics it held and counted
 /// (`smg_policy_faults_total`). With no engine neither family is published.
+///
+/// Each scrape sets the gauge of the classic manual cache too
+/// (`smg_manual_policy_cache_entries`), to the size of that engine's session
+/// table. With no engine a scrape writes nothing of that gauge: the classic
+/// manual policy alone writes it.
 pub async fn start_metrics_server(
     handle: PrometheusHandle,
     host: String,

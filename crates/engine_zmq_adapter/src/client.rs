@@ -47,6 +47,7 @@ use crate::{
     sglang::{
         aggregate_control, cache_partition_fields_arg, constraint_ref as sglang_constraint_ref,
         control_outcome, encode_media_refs, fan_out_sglang_requests, room_residue_rank,
+        send_answer_tag_as_schema as sglang_send_answer_tag_as_schema,
         translate_embed_request_sglang, translate_request_sglang, RankPlacement, SglangConnection,
         SglangGenerateStream, SglangProfileStart,
     },
@@ -59,18 +60,21 @@ use crate::{
     },
     tokenspeed::{
         constraint_ref as tokenspeed_constraint_ref, fan_out_tokenspeed_requests, loads_by_rank,
+        send_answer_tag_as_schema as tokenspeed_send_answer_tag_as_schema,
         translate_encode_request, translate_request_tokenspeed_for, EncodeRendezvous, GridTensors,
         TokenSpeedConnection, TokenSpeedGenerateStream, TokenSpeedHandshakes,
     },
     trtllm::{
-        constraint_ref as trtllm_constraint_ref, fan_out_trtllm_requests, translate_request_trtllm,
+        constraint_ref as trtllm_constraint_ref, fan_out_trtllm_requests,
+        send_answer_tag_as_schema as trtllm_send_answer_tag_as_schema, translate_request_trtllm,
         TrtllmGenerateStream,
     },
     vllm::{
         constraint_ref as vllm_constraint_ref, fan_out_requests, has_media, kv_transfer_params,
         now_secs, pulls_on_do_remote_prefill, ranked_candidate_count, refuse_greedy_choices,
-        translate_media, translate_request_with_media, translated_from_processed,
-        validate_token_ids, ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds,
+        send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
+        translate_request_with_media, translated_from_processed, validate_token_ids,
+        ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds,
     },
 };
 
@@ -397,14 +401,42 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// External encoder assignment for a managed Prefill request.
+///
+/// `encoder_urls` holds the ordered receive endpoints indexed by `image_counts`
+/// and `video_counts`, matching SGLang's `encoder_urls` + `num_items_assigned`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedExternalEncode {
+    pub encoder_urls: Vec<String>,
+    pub image_counts: Vec<u32>,
+    pub video_counts: Vec<u32>,
+}
+
+impl ManagedExternalEncode {
+    /// Single-encoder assignment for the fast path (`num_encoders == 1`).
+    pub fn single(endpoint: impl Into<String>, images: u32, videos: u32) -> Self {
+        Self {
+            encoder_urls: vec![endpoint.into()],
+            image_counts: if images > 0 { vec![images] } else { Vec::new() },
+            video_counts: if videos > 0 { vec![videos] } else { Vec::new() },
+        }
+    }
+
+    /// Return whether at least one image or video item is assigned to external encoders.
+    pub fn has_media(&self) -> bool {
+        self.image_counts.iter().any(|&n| n > 0) || self.video_counts.iter().any(|&n| n > 0)
+    }
+}
+
 impl ZmqEngineClient {
     /// Submit one managed SGLang request through the native plugin.
-    /// `external` is `Some((encoder_receive_endpoint, image_count, video_count))` on Prefill.
+    /// `external` is `Some(...)` on Prefill with the ordered encoder receive endpoints
+    /// and per-encoder modality counts.
     pub async fn generate_sglang_managed(
         &self,
         mut req: sglang_proto::GenerateRequest,
         binding: &managed::InputBinding,
-        external: Option<(&str, u32, u32)>,
+        external: Option<&ManagedExternalEncode>,
         manifest: Option<&managed::PreparedDecodeInput>,
     ) -> Result<SglangGenerateStream, tonic::Status> {
         use prost::Message;
@@ -434,12 +466,11 @@ impl ZmqEngineClient {
                 .input_ids
                 .clone_from(&input.unpadded_ids);
         }
-        if let Some(sp) = req.sampling_params.as_ref() {
-            refuse_unenforceable_constraint(
-                sglang_constraint_ref(sp),
-                self.structured_outputs_support(),
-            )
-            .map_err(constraint_refused_status)?;
+        if let Some(sp) = req.sampling_params.as_mut() {
+            let support = self.structured_outputs_support();
+            sglang_send_answer_tag_as_schema(sp, support);
+            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
+                .map_err(constraint_refused_status)?;
         }
         let original_text = req.tokenized.as_ref().map(|t| t.original_text.clone());
         let bootstrap = binding
@@ -495,24 +526,35 @@ impl ZmqEngineClient {
                 native.disagg_prefill_dp_rank = rank;
             }
         }
-        if let Some((endpoint, images, videos)) = external {
-            if images > 0 || videos > 0 {
+        if let Some(ext) = external {
+            if ext.has_media() {
                 native.input_text = original_text.filter(|text| !text.is_empty());
                 if native.input_text.is_none() {
                     return Err(tonic::Status::invalid_argument(
                         "managed P requires the rendered prompt",
                     ));
                 }
+                if ext.encoder_urls.is_empty()
+                    || ext.encoder_urls.iter().any(String::is_empty)
+                    || (!ext.image_counts.is_empty()
+                        && ext.image_counts.len() != ext.encoder_urls.len())
+                    || (!ext.video_counts.is_empty()
+                        && ext.video_counts.len() != ext.encoder_urls.len())
+                {
+                    return Err(tonic::Status::invalid_argument(
+                        "invalid managed external encode plan",
+                    ));
+                }
                 native.need_wait_for_mm_inputs = Some(true);
                 let mut assigned = BTreeMap::new();
-                if images > 0 {
-                    assigned.insert(1, vec![images]);
+                if ext.image_counts.iter().any(|&n| n > 0) {
+                    assigned.insert(1, ext.image_counts.clone());
                 }
-                if videos > 0 {
-                    assigned.insert(2, vec![videos]);
+                if ext.video_counts.iter().any(|&n| n > 0) {
+                    assigned.insert(2, ext.video_counts.clone());
                 }
                 native.num_items_assigned = Some(assigned);
-                native.encoder_urls = Some(vec![endpoint.to_owned()]);
+                native.encoder_urls = Some(ext.encoder_urls.clone());
             }
         }
         let mut envelope = vec![
@@ -523,9 +565,7 @@ impl ZmqEngineClient {
             ),
             (
                 OpaqueValue::from("text_only"),
-                OpaqueValue::from(
-                    external.is_some_and(|(_, images, videos)| images == 0 && videos == 0),
-                ),
+                OpaqueValue::from(external.is_some_and(|ext| !ext.has_media())),
             ),
         ];
         if let Some(manifest) = manifest {
@@ -1134,7 +1174,8 @@ impl ZmqEngineClient {
         };
         let support = self.structured_outputs_support();
         // On the request's own `n`: every sub below carries `n = 1`.
-        if let Some(sp) = req.sampling_params.as_ref() {
+        if let Some(sp) = req.sampling_params.as_mut() {
+            vllm_send_answer_tag_as_schema(sp, support);
             refuse_greedy_choices(sp).map_err(tonic::Status::invalid_argument)?;
             // A constraint the engine's grammar backend cannot enforce is
             // refused here, before anything reaches the engine, as on every
@@ -1307,7 +1348,7 @@ impl ZmqEngineClient {
     /// [`GridTensors`]).
     pub async fn generate_tokenspeed_streams_for_model(
         &self,
-        req: tokenspeed_proto::GenerateRequest,
+        mut req: tokenspeed_proto::GenerateRequest,
         grid_tensors: GridTensors,
     ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
@@ -1323,12 +1364,11 @@ impl ZmqEngineClient {
         }
         // A constraint the engine's grammar backend cannot enforce is refused
         // here, before anything reaches the engine, as on every wire.
-        if let Some(sp) = req.sampling_params.as_ref() {
-            refuse_unenforceable_constraint(
-                tokenspeed_constraint_ref(sp),
-                self.structured_outputs_support(),
-            )
-            .map_err(constraint_refused_status)?;
+        if let Some(sp) = req.sampling_params.as_mut() {
+            let support = self.structured_outputs_support();
+            tokenspeed_send_answer_tag_as_schema(sp, support);
+            refuse_unenforceable_constraint(tokenspeed_constraint_ref(sp), support)
+                .map_err(constraint_refused_status)?;
         }
         let connection = TokenSpeedConnection {
             grid_tensors,
@@ -1479,7 +1519,7 @@ impl ZmqEngineClient {
     /// identity supplied by an untrusted RPC caller.
     pub async fn generate_sglang_streams_dispatching_with_mm_hasher(
         &self,
-        req: sglang_proto::GenerateRequest,
+        mut req: sglang_proto::GenerateRequest,
         trace_headers: Option<BTreeMap<String, String>>,
         dispatcher: Option<&Arc<dyn SglangEncodeDispatcher>>,
         hasher: Option<&crate::SglangCpuMmHasher>,
@@ -1491,12 +1531,11 @@ impl ZmqEngineClient {
         };
         // A constraint the engine's grammar backend cannot enforce is refused
         // here, before anything reaches the engine, as on every wire.
-        if let Some(sp) = req.sampling_params.as_ref() {
-            refuse_unenforceable_constraint(
-                sglang_constraint_ref(sp),
-                self.structured_outputs_support(),
-            )
-            .map_err(constraint_refused_status)?;
+        if let Some(sp) = req.sampling_params.as_mut() {
+            let support = self.structured_outputs_support();
+            sglang_send_answer_tag_as_schema(sp, support);
+            refuse_unenforceable_constraint(sglang_constraint_ref(sp), support)
+                .map_err(constraint_refused_status)?;
         }
         let max_model_len = self.prompt_bound()?;
         // The connected scheduler ranks: a request is placed among them as
@@ -1660,7 +1699,7 @@ impl ZmqEngineClient {
     /// engine's own spans.
     pub async fn generate_trtllm_streams(
         &self,
-        req: trtllm_proto::GenerateRequest,
+        mut req: trtllm_proto::GenerateRequest,
         trace_headers: Option<BTreeMap<String, String>>,
     ) -> Result<Vec<TrtllmGenerateStream>, tonic::Status> {
         let ZmqBackend::Trtllm(client) = &self.backend else {
@@ -1670,11 +1709,10 @@ impl ZmqEngineClient {
         };
         // A constraint the engine's grammar backend cannot enforce is refused
         // here, before anything reaches the engine, as on every wire.
-        refuse_unenforceable_constraint(
-            trtllm_constraint_ref(&req),
-            self.structured_outputs_support(),
-        )
-        .map_err(constraint_refused_status)?;
+        let support = self.structured_outputs_support();
+        trtllm_send_answer_tag_as_schema(&mut req, support);
+        refuse_unenforceable_constraint(trtllm_constraint_ref(&req), support)
+            .map_err(constraint_refused_status)?;
         let max_model_len = self.prompt_bound()?;
         let mut streams = Vec::new();
         for (index, sub) in fan_out_trtllm_requests(req).into_iter().enumerate() {
@@ -2529,13 +2567,9 @@ mod tests {
         req.request_id = "prefill-rid".into();
         req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
 
+        let mixed_ext = ManagedExternalEncode::single("http://enc:30000", 2, 1);
         let _stream_mixed = client
-            .generate_sglang_managed(
-                req.clone(),
-                &binding,
-                Some(("http://enc:30000", 2, 1)),
-                None,
-            )
+            .generate_sglang_managed(req.clone(), &binding, Some(&mixed_ext), None)
             .await
             .unwrap();
         let frame = engine.recv_request().await.unwrap();
@@ -2546,12 +2580,14 @@ mod tests {
             wire.num_items_assigned,
             Some(BTreeMap::from([(1, vec![2]), (2, vec![1])]))
         );
+        assert_eq!(wire.encoder_urls, Some(vec!["http://enc:30000".into()]));
 
-        let mut video_binding = binding;
+        let mut video_binding = binding.clone();
         video_binding.prefill_rid = "prefill-rid-video".into();
         req.request_id = "prefill-rid-video".into();
+        let video_ext = ManagedExternalEncode::single("http://enc:30000", 0, 1);
         let _stream_video = client
-            .generate_sglang_managed(req, &video_binding, Some(("http://enc:30000", 0, 1)), None)
+            .generate_sglang_managed(req.clone(), &video_binding, Some(&video_ext), None)
             .await
             .unwrap();
         let frame = engine.recv_request().await.unwrap();
@@ -2559,6 +2595,30 @@ mod tests {
         assert_eq!(
             wire.num_items_assigned,
             Some(BTreeMap::from([(2, vec![1])]))
+        );
+
+        let mut fanout_binding = binding;
+        fanout_binding.prefill_rid = "prefill-rid-fanout".into();
+        req.request_id = "prefill-rid-fanout".into();
+        let fanout_ext = ManagedExternalEncode {
+            encoder_urls: vec!["http://enc0:30000".into(), "http://enc1:30000".into()],
+            image_counts: vec![2, 2],
+            video_counts: vec![1, 0],
+        };
+        let _stream_fanout = client
+            .generate_sglang_managed(req, &fanout_binding, Some(&fanout_ext), None)
+            .await
+            .unwrap();
+        let frame = engine.recv_request().await.unwrap();
+        let wire: TokenizedGenerateReqInput = decode_msgpack(&frame[1]).unwrap();
+        assert_eq!(wire.need_wait_for_mm_inputs, Some(true));
+        assert_eq!(
+            wire.encoder_urls,
+            Some(vec!["http://enc0:30000".into(), "http://enc1:30000".into()])
+        );
+        assert_eq!(
+            wire.num_items_assigned,
+            Some(BTreeMap::from([(1, vec![2, 2]), (2, vec![1, 0])]))
         );
     }
 
@@ -2620,8 +2680,9 @@ mod tests {
         req.data_parallel_rank = Some(0);
         req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
 
+        let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
         let _stream = client
-            .generate_sglang_managed(req, &binding, Some(("http://enc:30000", 1, 0)), None)
+            .generate_sglang_managed(req, &binding, Some(&ext), None)
             .await
             .unwrap();
         let frame = rank1.recv_request().await.unwrap();

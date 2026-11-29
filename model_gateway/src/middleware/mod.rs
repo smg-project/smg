@@ -35,8 +35,8 @@ pub use body_limit::{RequestBodyLimit, RequestBodyLimitLayer};
 pub use body_timeout::{RequestBodyTimeoutLayer, RequestBodyTimeouts};
 pub use concurrency::{AdmissionQueue, ConcurrencyLimitLayer};
 pub use logging::{
-    create_logging_layer, trace_context_on_response, AccessLogFields, AccessLogRecord,
-    ProbeResponse, ReportedRefusal, RequestLogger, RequestSpan, ResponseLogger,
+    create_logging_layer, debug_headers, trace_context_on_response, AccessLogFields,
+    AccessLogRecord, ProbeResponse, ReportedRefusal, RequestLogger, RequestSpan, ResponseLogger,
     StreamFailureLogger,
 };
 pub use messages_errors::{

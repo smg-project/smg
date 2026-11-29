@@ -151,9 +151,11 @@ enum Commands {
 // launcher's `RouterArgs`: --cache-match-threshold (--cache-threshold),
 // --spill-abs-threshold (--balance-abs-threshold), --spill-rel-threshold
 // (--balance-rel-threshold), --sticky-key-idle-secs (--max-idle-secs),
-// --sticky-sessions (--routing-key-override) and --worker-auto-recovery
-// (--remove-unhealthy-workers); the hidden ones: --model (--model-path),
-// --runtime (--backend), and `start` for the `launch` subcommand.
+// --sticky-sessions (--routing-key-override), --worker-auto-recovery
+// (--remove-unhealthy-workers) and --policy-controller (--grand-central;
+// --policy-controller is the switch's name before #8451); the hidden ones:
+// --model (--model-path), --runtime (--backend), and `start` for the
+// `launch` subcommand.
 // Keep clap's generated construction functions on sibling stack frames. In
 // debug builds, deriving all flags together exceeds a 2 MiB thread stack.
 // Add flags to their responsibility's group so construction stays bounded;
@@ -645,9 +647,11 @@ struct RoutingArgs {
     /// transfer protocol. `lenient` refuses only a known difference in
     /// runtime, transport or KV layout (unknown components and engine
     /// versions pair with anything); `strict` also refuses unknown
-    /// components and version differences; `off` compares nothing of it.
-    /// On the gRPC wire two known runtimes never pair, in any mode: its
-    /// requests are in the runtime's own message type.
+    /// components and version differences; `off` compares nothing of it,
+    /// except prepared-input (`sglang_prepared_key`) compatibility so managed
+    /// and unmanaged workers never mix. On the gRPC wire two known runtimes
+    /// never pair, in any mode: its requests are in the runtime's own message
+    /// type.
     #[arg(
         long,
         value_parser = ["off", "lenient", "strict"],
@@ -732,6 +736,7 @@ struct RoutingArgs {
     /// start says so once
     #[arg(
         long,
+        visible_alias = "policy-controller",
         value_parser = ["on", "off"],
         default_value = "off",
         help_heading = "Routing Policy"
@@ -947,8 +952,11 @@ struct WorkerArgs {
     /// else router), `router` (always the gateway), `worker` (the engine,
     /// except that a request whose items carry per-item hints
     /// (max_long_side_pixel, fps) is preprocessed by the gateway, which
-    /// applies them; models without worker expansion are rejected). Falls
-    /// back to `SMG_MM_PROCESSING`, then `auto`.
+    /// applies them, unless every media-processing worker of the model
+    /// applies them itself (mm_item_hints) and the request sets no image
+    /// detail, carries no audio and is not pinned to SGLang (a LoRA adapter,
+    /// scoring); models without worker expansion are rejected). Falls back to
+    /// `SMG_MM_PROCESSING`, then `auto`.
     #[arg(long, value_parser = parse_mm_processing, help_heading = "Multimodal")]
     mm_processing: Option<MmProcessingMode>,
 
@@ -1223,6 +1231,15 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
+    /// Send the response headers that describe how a request was served:
+    /// the worker it went to (x-smg-routed-worker-id) and the parser that
+    /// read the answer (x-smg-parser). Off by default: the worker's header is
+    /// its address, which a client outside the deployment should not see. The
+    /// access log records the worker either way under
+    /// --access-log-fields worker
+    #[arg(long, default_value_t = false, help_heading = "Logging")]
+    debug_headers: bool,
+
     // ==================== Prometheus Metrics ====================
     /// Port to expose Prometheus metrics (at least 1). Each listener (--port,
     /// --prometheus-port, --health-check-port, --mesh-port) needs its own
@@ -1345,7 +1362,8 @@ struct ServingArgs {
     /// validation defers to the worker, and the provider profile's request
     /// normalization (which the buffered path applies) is skipped. This also
     /// bounds the transcription audio held for one resend after a pre-response
-    /// connection failure; 0 disables both kinds of buffering.
+    /// connection failure and for the retries that take a failed transcription
+    /// to another worker; 0 disables both kinds of buffering.
     #[arg(long, default_value_t = 1_048_576, help_heading = "Request Handling")]
     max_buffered_request_bytes: u64,
 
@@ -2249,6 +2267,8 @@ mod tests {
             (&[][..], false),
             (&["--grand-central", "on"][..], true),
             (&["--grand-central", "off"][..], false),
+            (&["--policy-controller", "on"][..], true),
+            (&["--policy-controller", "off"][..], false),
         ] {
             let config = cli_args_from(flags)
                 .to_router_config(vec![], vec![])
@@ -2259,6 +2279,17 @@ mod tests {
             .expect_err("the switch takes only on and off");
         assert_eq!(refusal.kind(), ErrorKind::InvalidValue);
         assert!(refusal.to_string().contains("--grand-central"));
+    }
+
+    /// `--help` names the switch's earlier spelling beside it, so a launch
+    /// check that reads the help for the flags it passes finds it.
+    #[test]
+    fn the_help_names_the_switchs_earlier_spelling() {
+        use clap::CommandFactory;
+
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--grand-central"), "{help}");
+        assert!(help.contains("[alias: --policy-controller]"), "{help}");
     }
 
     fn policy_file(
@@ -4855,6 +4886,20 @@ mod tests {
         assert_eq!(server_config.router_config.mm_turbojpeg, None);
         assert!(!server_config.router_config.log_mm_timing);
         assert!(!server_config.router_config.mm_allow_private_media_hosts);
+    }
+
+    /// `--debug-headers` turns the routed worker's response header on, in
+    /// both configs; without it the header stays off.
+    #[test]
+    fn debug_headers_flow_into_both_configs() {
+        let cli = cli_args_from(&["--debug-headers"]);
+        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
+        assert!(router_config.debug_headers);
+        let server_config = cli.to_server_config(router_config).unwrap();
+        assert!(server_config.router_config.debug_headers);
+
+        let unset = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!unset.debug_headers);
     }
 
     /// `--access-log-fields` takes the record's optional fields by name,

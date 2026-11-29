@@ -43,13 +43,11 @@
 //! runtime with the wire, the references and their pipeline with the
 //! items', vision with the request's pixels. So the name follows the
 //! pass's order whether a request states a fact as a demand or as its own.
-
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
-
-use crate::engine::{decision, view::Role};
+//!
+//! No code of this file names another module of the engine:
+//! [`Demands::held_by`] is written beside `Role` in `engine/view.rs`, and
+//! [`UnmetDemand::stage`] beside the stage names it answers in
+//! `engine/decision.rs`.
 
 /// Where a request's media by reference may be processed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,9 +68,11 @@ pub enum References {
 }
 
 /// What a request demands of the worker that takes it. The default demands
-/// nothing. Further demands add their fields: a host writes the rest of the
-/// type as `..Demands::default()`.
+/// nothing. Further demands add their fields: a host starts from
+/// `Demands::default()` and assigns the demands it states, since no literal
+/// of the record builds outside this crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Demands {
     /// The runtime the request stays on: a retry states the number its
     /// first attempt's worker registered ([`DemandFacts::runtime`]), and
@@ -181,24 +181,6 @@ impl Demands {
         None
     }
 
-    /// What a worker of `role`'s pool is held to: the request's demands,
-    /// less its completion's bound and the way its constraint was decided
-    /// for a prefill worker. A prefill runs the input: the decode beside it
-    /// holds the budget and generates the tokens a constraint holds. The
-    /// door reads a request's demands through this where it judges rows:
-    /// the role is the door's to know.
-    #[must_use]
-    pub const fn held_by(self, role: Role) -> Self {
-        match role {
-            Role::Prefill => Self {
-                output_window: 0,
-                decoding: 0,
-                ..self
-            },
-            Role::Single | Role::Decode | Role::Encode => self,
-        }
-    }
-
     /// What an encoder is held to where a pair takes the request beside
     /// it: these demands less both windows and the way the constraint was
     /// decided. Such an encoder runs neither the input nor the completion:
@@ -297,26 +279,6 @@ pub enum UnmetDemand {
     /// The worker decides a constraint another way than the request's was
     /// decided, or states no way.
     Decoding,
-}
-
-impl UnmetDemand {
-    /// The stage a pool this demand left nobody is shed under. A runtime is
-    /// the rest of a request's wire, and is shed as its gateway's wires
-    /// are. Vision is shed under the word of the `epd` plan's vision rule.
-    /// An encode request's encoders are shed under none of these: the
-    /// encode pass keeps their part of a demand in its one test of an
-    /// encoder, and names what they lack in its own order.
-    #[must_use]
-    pub const fn stage(self) -> &'static str {
-        match self {
-            Self::Runtime => decision::WIRES,
-            Self::Vision => decision::VISION,
-            Self::References => decision::REFERENCES,
-            Self::Pipeline => decision::PIPELINE,
-            Self::Window => decision::CONTEXT_WINDOW,
-            Self::Decoding => decision::DECODING,
-        }
-    }
 }
 
 #[cfg(test)]

@@ -33,10 +33,13 @@
 //!   a request; the [`Engine`] resolves a request to its binding and decides.
 //!   A scorer or picker allocates nothing per decision. The consistent-hash
 //!   scorer owns its ring ([`policies::consistent_hashing`]), fed by the
-//!   membership hooks. The
-//!   prefixes sent to a model's workers without cache events are kept by
-//!   the sent-prefix predictor ([`tracking`]). A profile that reads sent
-//!   prefixes reads that record at the naming.
+//!   membership hooks. The sent-prefix predictor ([`tracking`]) keeps
+//!   prefixes sent to a model's workers without cache events. A profile
+//!   that reads sent prefixes can read and write that record at two kinds
+//!   of decision: one whose column is filled, and under a hash index one
+//!   that is named its rows. Under a tree index a decision that is named
+//!   its rows reads and writes no record: a tree its host lends names it,
+//!   or the index of cache events, or nobody.
 //! - 4.5, the stages in code ([`stages`]): the [`StageRegistry`] of the stages
 //!   a build knows by name, the stock build's and the ones a host registers. A
 //!   document names either kind the same way, and the validator resolves every
@@ -64,9 +67,8 @@
 //!   writes (membership and status, a term's start), each at its
 //!   position under its term, told by the store through
 //!   [`store::Journal`]; the rejoin rule and the bounded read a standby or a watcher of
-//!   the rows is served by, and the store's cut at one position
-//!   ([`store::MemoryStore::checkpoint`]). The stream, the standby and the
-//!   watch are later steps.
+//!   the rows is served by, and the rows' cut at one position, taken off
+//!   the worker objects (`worker_host::Objects::checkpoint`).
 //!
 //! - Section 9, the WebAssembly plugin host (the `plugins::wasm` module, behind the `wasm`
 //!   feature): user policies as components of the committed `smg:policy`
@@ -105,6 +107,12 @@
 //!   follows a controller's worker list with. It dials the controller,
 //!   keeps the watcher's watch open, waits and dials again after an error,
 //!   and goes to the leader a replica names.
+//! - Behind the same feature, the link keeper
+//!   (`service::worker_follower::LinkKeeper`): the task of a gateway that
+//!   asks a controller for its decisions. It keeps the gateway's one link
+//!   dialed, dials it again in place after a session's end, and follows
+//!   the same watch on the link's channel, under one session of the
+//!   gateway's name.
 //! - Behind the `worker-host` feature, a replica's worker objects
 //!   (`worker_host`): one object of the worker crate for every row of the
 //!   membership store, in a registry the host hands in, built, replaced and

@@ -135,9 +135,9 @@ fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
     assert!(asked.elapsed() >= wait, "{:?}", asked.elapsed());
     assert_eq!(refused, StoreRefused::Held(wait));
     assert_eq!(
-            refused.to_string(),
-            "another controller holds the directory, waited on for 150ms: one controller holds a spec store"
-        );
+        refused.to_string(),
+        "another controller holds the directory, waited on for 150ms: one controller holds a spec store"
+    );
 
     // What stands in the lock file is no part of the lock. A start
     // after the drop waits: a child process of another case may hold a

@@ -69,18 +69,18 @@ use smg_grand_central::{
             register_worker_request::Mode, worker_event::Event, Completed, Dispatched, LeaderInfo,
             Side, Welcome,
         },
-        replication::{Event as Logged, Log},
+        replication::{Entry, Event as Logged, Log, LogPositionLost},
     },
     stages::StageRegistry,
     store::{
         GatewayId, HealthPolicy, LeaseState, MemoryStore, Position, Registrant, Signals,
-        WorkerFacts, WorkerStatus, WorkersStore,
+        WorkerFacts, WorkerRow, WorkerStatus,
     },
     tracking::LeaseId,
     worker_host::{KvTables, Members, Objects},
 };
 use smg_grpc_client::{tokenspeed_proto, vllm_proto, TokenSpeedSchedulerClient, VllmEngineClient};
-use smg_worker::load::state::LoadReceiver;
+use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
 use tokio::{
     io::{copy, sink},
     net::{TcpListener, TcpStream},
@@ -532,13 +532,7 @@ async fn start_engine(ranks: u16, runtime: RuntimeType) -> Result<Engine, String
 
 /// One rank written through the controller's holder, as a registration
 /// call writes one, pending: a rank of a wider engine under a controller.
-fn written(
-    workers: &Objects<Members>,
-    store: &MemoryStore,
-    endpoint: &str,
-    shape: &Shape,
-    rank: u16,
-) -> Option<WorkerId> {
+fn written(replica: &Replica, endpoint: &str, shape: &Shape, rank: u16) -> Option<WorkerId> {
     let stated = WorkerFacts {
         key: format!("{endpoint}@{rank}"),
         engine: endpoint.to_owned(),
@@ -556,8 +550,7 @@ fn written(
         health: health_policy(),
         ..WorkerFacts::default()
     };
-    let written = workers.upsert(store, stated, Registrant::Control)?;
-    Some(written.id())
+    replica.write(stated)
 }
 
 /// Sends one short request named `id` to the engine at `endpoint` on the
@@ -900,6 +893,63 @@ impl Replica {
         self.gateway
     }
 
+    /// The port of the replication listener. A pair's standby is started
+    /// on the same port, at an address of its own.
+    fn replication_port(&self) -> u16 {
+        self.replication.port()
+    }
+
+    /// What a harness keeps of the controller it asks: the controller's
+    /// store, which the harness applies a document to and reads the leases
+    /// of, and its KV tables, which a case reads beside what an engine's
+    /// stream said. A harness takes the two at once, at its start and at a
+    /// hand-over: one of them from another controller is a fault no case
+    /// would name.
+    fn handles(&self) -> (Arc<MemoryStore>, Arc<KvTables>) {
+        (Arc::clone(&self.store), Arc::clone(&self.tables))
+    }
+
+    /// The rows of the controller's first copy, by registration key: what
+    /// its worker objects state, each in the status its own store was
+    /// told.
+    fn rows(&self) -> Vec<WorkerRow> {
+        self.workers.checkpoint(&self.store).rows
+    }
+
+    /// The row the holder keeps under `id`, as its object states it.
+    fn row(&self, id: WorkerId) -> Option<WorkerRow> {
+        self.workers.read_row(id)
+    }
+
+    /// Writes `stated` through the controller's holder, as a registration
+    /// call writes a row: the row's id, or none where the store took no
+    /// write.
+    fn write(&self, stated: WorkerFacts) -> Option<WorkerId> {
+        let written = self
+            .workers
+            .upsert(&self.store, stated, Registrant::Control)?;
+        Some(written.id())
+    }
+
+    /// The load monitor's newest snapshot: the one the controller hands a
+    /// decision whose document reads loads. A call reads one snapshot and
+    /// holds the monitor's channel no longer than the read.
+    fn loads(&self) -> Arc<LoadSnapshot> {
+        Arc::clone(&self.loads.borrow())
+    }
+
+    /// Where the controller's membership log stands.
+    fn log_head(&self) -> Position {
+        self.readiness.log_head()
+    }
+
+    /// The entries of the controller's membership log after `at`, oldest
+    /// first, into `batch`: one batch at most, so a caller reads on from
+    /// the last entry it took until a read finds nothing.
+    fn log_after(&self, at: Position, batch: &mut Vec<Entry>) -> Result<(), LogPositionLost> {
+        self.readiness.log_after(at, Log::BATCH, batch)
+    }
+
     /// Stops the serve under a bound; it must end clean. A serve that
     /// ended before its stop fails with its own end.
     pub async fn stop(mut self) -> Result<(), String> {
@@ -942,9 +992,10 @@ impl Harness {
         replica.reaches(State::Leader).await?;
         let (client, operator) = Self::clients(&replica).await?;
         let (stop_feeds, _) = watch::channel(false);
+        let (store, tables) = replica.handles();
         Ok(Self {
-            store: Arc::clone(&replica.store),
-            tables: Arc::clone(&replica.tables),
+            store,
+            tables,
             replica,
             client,
             operator,
@@ -972,7 +1023,7 @@ impl Harness {
     pub async fn start_pair(lease: &Path) -> Result<(Self, Replica), String> {
         let mut leader = Replica::start_at("fleet-leader", Some(lease), LEADER, 0).await?;
         leader.reaches(State::Leader).await?;
-        let port = leader.replication.port();
+        let port = leader.replication_port();
         let mut standby = Replica::start_at("fleet-standby", Some(lease), STANDBY, port).await?;
         standby.reaches(State::Follower).await?;
         let mut harness = Self::around(leader).await?;
@@ -1001,15 +1052,16 @@ impl Harness {
         Ok((client, operator))
     }
 
-    /// How many of the fleet's ranks `standby`'s own store holds ready:
-    /// what a controller that follows has of its leader's log. A row no
-    /// registration made is an error, and so is a load report: a leader
-    /// sends a standby none, and a standby polls nobody.
+    /// How many of the fleet's ranks `standby` holds ready in a first copy:
+    /// the rows its worker objects state, each in the status its own store
+    /// was told. It is what a controller that follows has of its leader's
+    /// log. A row no registration made is an error, and so is a load
+    /// report: a leader sends a standby none, and a standby polls nobody.
     pub fn followed(&self, standby: &Replica) -> Result<usize, String> {
-        let cut = standby.store.checkpoint();
-        let reports = standby.loads.borrow();
+        let rows = standby.rows();
+        let reports = standby.loads();
         let mut held = 0;
-        for row in &cut.rows {
+        for row in &rows {
             if reports.report(&row.facts.key).is_some() {
                 return Err(format!("the standby holds a load report: {:?}", row.id));
             }
@@ -1034,11 +1086,13 @@ impl Harness {
     /// promoted controller probes its rows from its take on.
     pub async fn hand_over(&mut self, standby: Replica) -> Result<(), String> {
         let stopped = std::mem::replace(&mut self.replica, standby);
+        // Taken with the replica, ahead of the first wait: a hand-over that
+        // ends at one of its waits leaves the harness no controller's store
+        // or tables beside another's replica.
+        (self.store, self.tables) = self.replica.handles();
         stopped.stop().await?;
         self.replica.reaches(State::Leader).await?;
         let (client, operator) = Self::clients(&self.replica).await?;
-        self.store = Arc::clone(&self.replica.store);
-        self.tables = Arc::clone(&self.replica.tables);
         self.client = client;
         self.operator = operator;
         Ok(())
@@ -1178,7 +1232,7 @@ impl Harness {
         if shape.ranks == 1 {
             return self.add(endpoint, shape).await;
         }
-        written(&self.replica.workers, &self.store, endpoint, shape, rank)
+        written(&self.replica, endpoint, shape, rank)
             .ok_or_else(|| format!("the store took no write of rank {rank} at {endpoint}"))
     }
 
@@ -1273,8 +1327,8 @@ impl Harness {
         }
         for id in ids {
             let row = self
-                .store
-                .get(id)
+                .replica
+                .row(id)
                 .ok_or("a rank of the engine holds no row")?;
             let mut request = Request::new(proto::PatchWorkerRequest {
                 worker_id: id.0,
@@ -1307,13 +1361,13 @@ impl Harness {
     /// decision is given the monitor's snapshot, and [`Self::pool`] reads
     /// the same one: the monitor polls on its own clock.
     pub fn monitored(&self, engines: &[usize], since: Instant) -> bool {
-        let snapshot = self.replica.loads.borrow();
+        let snapshot = self.replica.loads();
         let mut rows = self.members.iter();
         rows.all(|(id, (engine, _))| {
             if !engines.contains(engine) {
                 return true;
             }
-            let row = WorkersStore::get(self.store.as_ref(), *id);
+            let row = self.replica.row(*id);
             row.is_some_and(|row| {
                 let report = snapshot.report(&row.facts.key);
                 report.is_some_and(|(_, sampled)| sampled >= since)
@@ -1321,20 +1375,22 @@ impl Harness {
         })
     }
 
-    /// The pool serving `model` in `role` as the store holds it at this
-    /// instant, each row named by its engine: the rows of the workers'
-    /// table that serve the model in that role. A row is healthy where its
-    /// status is ready, and its load is the load monitor's newest report
-    /// of it, as a decision's record states it. The rows come in the
-    /// table's order, by registration key: no case reads their order. The
-    /// overload verdict is no part of a row here: a case reads a veto in
-    /// the picks the service answers.
+    /// The pool serving `model` in `role` at this instant, each row named
+    /// by its engine: the rows of the replica's first copy that serve the
+    /// model in that role. A row's models are the ones its worker object
+    /// serves, and its status is the one the store was told.
+    ///
+    /// A row is healthy where its status is ready, and its load is the
+    /// load monitor's newest report of it, as a decision's record states
+    /// it. The rows come in the copy's order, by registration key: no case
+    /// reads their order. The overload verdict is no part of a row here: a
+    /// case reads a veto in the picks the service answers.
     pub fn pool(&self, model: &str, role: Role) -> Result<Vec<Seen>, String> {
-        let (_, mut rows) = self.store.all_rows();
+        let mut rows = self.replica.rows();
         rows.retain(|row| {
             row.facts.role == role && row.facts.models.iter().any(|served| served == model)
         });
-        let reports = self.replica.loads.borrow();
+        let reports = self.replica.loads();
         rows.iter()
             .map(|row| {
                 let (engine, rank) = *self.members.get(&row.id).ok_or_else(|| {
@@ -1654,7 +1710,7 @@ impl Harness {
 
     /// A place in the controller's membership log, for [`Harness::moved`].
     pub fn mark(&self) -> Position {
-        self.replica.readiness.log_head()
+        self.replica.log_head()
     }
 
     /// Each status of a fleet's row the store moved since `mark`, in the
@@ -1664,7 +1720,7 @@ impl Harness {
         let head = self.mark();
         let (mut at, mut moved, mut batch) = (mark, Vec::new(), Vec::new());
         while at != head {
-            let read = self.replica.readiness.log_after(at, Log::BATCH, &mut batch);
+            let read = self.replica.log_after(at, &mut batch);
             read.map_err(|_| format!("the controller's log no longer holds {at:?}"))?;
             if batch.is_empty() {
                 break;

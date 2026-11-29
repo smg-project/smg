@@ -126,7 +126,7 @@ impl Blocks {
     /// The term of `lease`, as the mint lays an id out: the half over its
     /// counter. A gateway's own id reads a term no controller leads.
     fn term_of(lease: LeaseId) -> u64 {
-        lease.0 >> u32::BITS
+        lease.0 >> LeaseId::MINTED_UNDER
     }
 
     /// The block of `lease`'s counter.

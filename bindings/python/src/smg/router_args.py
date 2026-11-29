@@ -410,6 +410,8 @@ class RouterArgs:
     control_plane_api_keys_file: str | None = None
     control_plane_audit_enabled: bool = False
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
+    # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
+    debug_headers: bool = False
     decode_expected_workers: int | None = None
     decode_min_ready_percent: int | None = None
     decode_min_ready_workers: int | None = None
@@ -525,8 +527,8 @@ class RouterArgs:
     max_background_responses: int = 1024
     # Most bytes the router may buffer for a request it holds only to keep
     # it retryable; larger eligible requests stream and forfeit router retries.
-    # Also bounds transcription audio held for one pre-response resend; 0
-    # disables both kinds of buffering
+    # Also bounds transcription audio held for one pre-response resend and for
+    # the retries on another worker; 0 disables both kinds of buffering
     max_buffered_request_bytes: int = 1048576
     # Standing-concurrency cap (-1 to disable); permits span the full response
     max_concurrent_requests: int = -1
@@ -1027,6 +1029,8 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}grand-central",
+            # The option's name before #8451, kept as a second spelling.
+            f"--{prefix}policy-controller",
             choices=["on", "off"],
             default=RouterArgs.grand_central,
             help=(
@@ -1166,9 +1170,10 @@ class RouterArgs:
                 " transfer protocol. lenient refuses only a known difference in runtime,"
                 " transport or KV layout (unknown components and engine versions pair"
                 " with anything); strict also refuses unknown components and version"
-                " differences; off compares nothing of it. On the gRPC wire two known"
-                " runtimes never pair, in any mode: its requests are in the runtime's"
-                " own message type"
+                " differences; off compares nothing of it, except prepared-input"
+                " (sglang_prepared_key) compatibility so managed and unmanaged workers"
+                " never mix. On the gRPC wire two known runtimes never pair, in any"
+                " mode: its requests are in the runtime's own message type"
             ),
         )
         routing_group.add_argument(
@@ -1567,8 +1572,9 @@ class RouterArgs:
                 " the worker as the client sent it: JSON validation defers to"
                 " the worker, and the provider profile's request normalization"
                 " is skipped. This also bounds the transcription audio held"
-                " for one resend after a pre-response connection failure; 0"
-                " disables both kinds of buffering"
+                " for one resend after a pre-response connection failure and"
+                " for the retries that take a failed transcription to another"
+                " worker; 0 disables both kinds of buffering"
             ),
         )
         routing_group.add_argument(
@@ -1853,7 +1859,11 @@ class RouterArgs:
                 " router), router (always the gateway), worker (the engine, except"
                 " that a request whose items carry per-item hints"
                 " (max_long_side_pixel, fps) is preprocessed by the gateway, which"
-                " applies them; models without worker expansion are rejected unless"
+                " applies them, unless every media-processing worker of the model"
+                " applies them itself (mm_item_hints) and the request sets no image"
+                " detail, carries no audio and is not pinned to SGLang (a LoRA"
+                " adapter, scoring); models without worker"
+                " expansion are rejected unless"
                 " every media-processing worker runs the gateway's own pipeline,"
                 " mm_processor=smg)."
                 " Falls back to SMG_MM_PROCESSING, then auto"
@@ -1993,6 +2003,18 @@ class RouterArgs:
                 " space- or comma-separated (e.g. client_addr worker response_bytes, or"
                 " client_addr,worker as the Rust CLI takes it). Without this flag the record"
                 " keeps the fields it has always had."
+            ),
+        )
+        logging_group.add_argument(
+            f"--{prefix}debug-headers",
+            action="store_true",
+            default=RouterArgs.debug_headers,
+            help=(
+                "Send the response headers that describe how a request was served: the worker"
+                " it went to (x-smg-routed-worker-id) and the parser that read the answer"
+                " (x-smg-parser). Off by default: the worker's header is its address, which a"
+                " client outside the deployment should not see. The access log records the"
+                " worker either way under --access-log-fields worker."
             ),
         )
 

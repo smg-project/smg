@@ -232,8 +232,15 @@ impl ChatRequestBuildingStage {
         )
         .await?;
 
+        // The table that reads the response says whether it reads a call with
+        // no tool declared: the spec's rule reads the word of the table as
+        // assigned (`symphony::assign_for`; its variant without calls answers
+        // `false`), `false` where the legacy parsers read.
+        let table_reads = assignment
+            .as_ref()
+            .is_some_and(|assignment| assignment.format.reads_calls_without_tools());
         // Only the client-facing usage drops them; settlement keeps the engine's count.
-        let mut spec = ChatResponseSpec::for_request(chat_request.as_ref(), provider);
+        let mut spec = ChatResponseSpec::for_request(chat_request.as_ref(), provider, table_reads);
         spec.unbilled_prompt_tokens = unbilled_prompt_tokens;
         spec.image_tokens = image_tokens;
         spec.reasoning_in_prefill = reasoning_in_prefill;

@@ -720,9 +720,9 @@ fn apply_registry_event<G: Generation>(
         }
         // The loop's own transitions and a contact's promotion find their
         // deadline in place. Another writer's finds none when the worker last
-        // read a state without a slot: the activation of a replacement that
-        // inherited `Draining` puts back in service a worker the schedule no
-        // longer holds.
+        // read a state without a slot (`Draining`, or `Failed` with its
+        // removal due): a transition out of it puts back in service a worker
+        // the schedule no longer holds.
         Ok(WorkerEvent::StatusChanged { worker_id, .. })
             if !next_check.contains_key(&worker_id) =>
         {
@@ -801,11 +801,21 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    let due_ids: Vec<WorkerId> = next_check
+    // The free slots go to the workers that have been due longest. Taken in
+    // map order, the same workers filled the slots of every round whose
+    // probes outlasted their interval, and the rest were never probed.
+    let mut due: Vec<(tokio::time::Instant, &WorkerId)> = next_check
         .iter()
         .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
-        .map(|(worker_id, _)| worker_id.clone())
-        .take(capacity)
+        .map(|(worker_id, deadline)| (*deadline, worker_id))
+        .collect();
+    if due.len() > capacity {
+        due.select_nth_unstable_by_key(capacity, |(deadline, _)| *deadline);
+        due.truncate(capacity);
+    }
+    let due_ids: Vec<WorkerId> = due
+        .into_iter()
+        .map(|(_, worker_id)| worker_id.clone())
         .collect();
 
     let mut removals = Vec::new();
@@ -1390,7 +1400,13 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
         worker_id: &WorkerId,
         revision: u64,
     ) -> Option<(WorkerStatus, WorkerStatus)> {
-        self.transition_status_if_revision(worker_id, revision, WorkerStatus::Ready)
+        // Decided under the worker's lock: a worker its removal drains stays
+        // so, and a signal queued before the mark does not put it back.
+        self.apply_if_revision(worker_id, revision, |worker| {
+            let leaving = worker.status() == WorkerStatus::Draining;
+            ((), (!leaving).then_some(WorkerStatus::Ready))
+        })?
+        .1
     }
 }
 

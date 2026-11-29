@@ -10,6 +10,7 @@
 
 use std::{collections::BTreeMap, pin::Pin};
 
+use enc::sglang_encoder_server::{SglangEncoder, SglangEncoderServer};
 use engine_zmq_client::protocol::sglang::multimodal::SglangWireTensor;
 use futures::{Stream, StreamExt};
 use prost::Message;
@@ -17,7 +18,11 @@ use sg::{
     generate_response::Response as GenResp,
     sglang_scheduler_server::{SglangScheduler, SglangSchedulerServer},
 };
-use smg_grpc_client::{common_proto as common, sglang_proto as sg};
+use smg_grpc_client::{
+    common_proto as common, sglang_encoder_proto as enc,
+    sglang_managed::{proto as epd, validate_binding, VERSION},
+    sglang_proto as sg,
+};
 use tonic::{Request, Response, Status};
 
 use super::{
@@ -25,6 +30,8 @@ use super::{
     Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
+    config::Role,
+    drain::InFlight,
     engine::KvEventStream,
     replay::f32_json,
     script::{self, MatchedStop},
@@ -34,11 +41,12 @@ use crate::{
 /// beside a record file ([`script::recorded_info`]).
 const MODEL_INFO_CALL: &str = "/sglang.grpc.scheduler.SglangScheduler/GetModelInfo";
 const SERVER_INFO_CALL: &str = "/sglang.grpc.scheduler.SglangScheduler/GetServerInfo";
+const TOKENIZER_CALL: &str = "/sglang.grpc.scheduler.SglangScheduler/GetTokenizer";
 
 /// The model of a record file made on this wire ([`super::recorded_model`]).
 pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     let recorded = script::recorded_info(MODEL_INFO_CALL)?;
-    let info = sg::GetModelInfoResponse::decode(recorded.as_slice()).ok()?;
+    let info = sg::GetModelInfoResponse::decode(recorded).ok()?;
     Some(super::RecordedModel {
         max_context_length: info.max_context_length,
         max_req_input_len: info.max_req_input_len,
@@ -155,6 +163,7 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
 }
 
 pub(super) type Server = SglangSchedulerServer<MockScheduler>;
+pub(super) type EncoderServer = SglangEncoderServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<sg::GenerateResponse, Status>> + Send>>;
 
 /// A request's media batches (`mm_inputs` and `extra_mm_inputs`, one per
@@ -299,7 +308,17 @@ impl SglangScheduler for MockScheduler {
         &self,
         request: Request<sg::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        // An encode worker on this wire takes its requests on the encoder
+        // service: a `Generate` here went to the wrong pool.
+        if self.cfg.role == Some(Role::Encode) {
+            return Err(Status::failed_precondition(
+                "mock-worker: an encode worker on this wire takes Encode, not Generate",
+            ));
+        }
         let req = request.into_inner();
+        // The control is read ahead of the media batches, as the engine
+        // reads it: a request both refuse draws the refusal of its control.
+        let prepared = prepared(self.cfg.role, &req)?;
         check_mm_inputs(&req)?;
         let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
         // One identity keys all the spans of a batch ([`batch_identity`]).
@@ -326,6 +345,11 @@ impl SglangScheduler for MockScheduler {
                 .collect()
         };
         let tokenized = req.tokenized.unwrap_or_default();
+        let (prompt_ids, layout) = match prepared {
+            Prepared::None => (tokenized.input_ids, None),
+            Prepared::Export(layout) => (tokenized.input_ids, Some(layout)),
+            Prepared::Import(prompt_ids) => (prompt_ids, None),
+        };
         let params = req.sampling_params.unwrap_or_default();
         let rendezvous = req
             .disaggregated_params
@@ -338,7 +362,7 @@ impl SglangScheduler for MockScheduler {
         let frames = self
             .generate_frames(GenerateInput {
                 request_id: req.request_id.clone(),
-                prompt_ids: tokenized.input_ids,
+                prompt_ids,
                 rendered: tokenized.original_text,
                 choices: usize::try_from(params.n).unwrap_or(usize::MAX),
                 max_new: params.max_new_tokens,
@@ -354,9 +378,19 @@ impl SglangScheduler for MockScheduler {
             })
             .await?;
         let request_id = req.request_id;
-        Ok(Response::new(Box::pin(frames.map(move |item| {
-            item.map(|frame| response(&request_id, frame))
-        }))))
+        // A prefill worker of the prepared-input road answers its layout
+        // before any frame: the gateway hands those bytes to the decode side.
+        let layout = layout.map(|prepared_input| {
+            Ok(sg::GenerateResponse {
+                request_id: request_id.clone(),
+                prepared_input,
+                ..Default::default()
+            })
+        });
+        Ok(Response::new(Box::pin(
+            futures::stream::iter(layout)
+                .chain(frames.map(move |item| item.map(|frame| response(&request_id, frame)))),
+        )))
     }
 
     /// One vector per request, deterministic from the input's ids
@@ -410,9 +444,9 @@ impl SglangScheduler for MockScheduler {
         // recorded engine did; a tokenizer stated on the command line is the
         // one of this host, so its path goes in place of the engine's own.
         if let Some(recorded) = script::recorded_info(MODEL_INFO_CALL) {
-            let mut info = sg::GetModelInfoResponse::decode(recorded.as_slice())
+            let mut info = sg::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
-            if self.cfg.tokenizer_path != self.cfg.model_id {
+            if super::own_tokenizer(&self.cfg) {
                 info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
             }
             return Ok(Response::new(info));
@@ -459,9 +493,12 @@ impl SglangScheduler for MockScheduler {
     ) -> Result<Response<sg::GetServerInfoResponse>, Status> {
         self.overrides.server_info().refusal("server info")?;
         if let Some(recorded) = script::recorded_info(SERVER_INFO_CALL) {
-            return sg::GetServerInfoResponse::decode(recorded.as_slice())
-                .map(Response::new)
-                .map_err(|e| Status::internal(format!("the recorded server info: {e}")));
+            let mut info = sg::GetServerInfoResponse::decode(recorded)
+                .map_err(|e| Status::internal(format!("the recorded server info: {e}")))?;
+            // A gateway reads this entry over the tokenizer path of the
+            // model info.
+            super::state_tokenizer(&self.cfg, info.server_args.as_mut(), "tokenizer_path");
+            return Ok(Response::new(info));
         }
         Ok(Response::new(sg::GetServerInfoResponse {
             server_args: self.server_args(),
@@ -542,7 +579,12 @@ impl SglangScheduler for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        Err(Status::unimplemented("mock-worker"))
+        // A replay hands back the fetch its record holds; the mock has no
+        // tokenizer artifacts of its own to serve.
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+            Some(chunks) => Ok(Response::new(chunks)),
+            None => Err(Status::unimplemented("mock-worker")),
+        }
     }
 
     async fn subscribe_kv_events(
@@ -571,6 +613,261 @@ impl SglangScheduler for MockScheduler {
         _request: Request<sg::ListLoadedLoRaAdaptersRequest>,
     ) -> Result<Response<sg::ListLoadedLoRaAdaptersResponse>, Status> {
         Err(Status::unimplemented("mock-worker"))
+    }
+}
+
+/// What a request of the prepared-input road asks of this worker's role.
+enum Prepared {
+    /// No prepared control: an ordinary request.
+    None,
+    /// A prefill worker's: the layout it answers before any frame.
+    Export(Vec<u8>),
+    /// A decode worker's: the prompt ids its layout carries.
+    Import(Vec<u32>),
+}
+
+/// Read a request's prepared control as `role` takes it, refusing what the
+/// engine refuses of a gateway that slipped. A worker with no role takes no
+/// prepared input, and a request of the road carries no raw media: its
+/// encode worker took the references. A prefill worker's request is the one
+/// its control's binding names as the prefill side, carries no layout, and
+/// names the encoder's endpoint where its control counts media; it exports
+/// a layout that carries the binding and its own prompt ids. A decode
+/// worker's request comes with its input ids cleared and the layout its
+/// prefill side exported: one with no layout, or with a layout that names
+/// another decode request or carries another version or binding than its
+/// control, is refused. A worker with a role refuses a layout that comes
+/// with no control, and reads a control in its engine's order: a binding
+/// that is missing or not whole (the client crate's `validate_binding`) is
+/// refused first, then another version than the wire's, then raw media,
+/// then a timeout of zero. The engine also holds the binding's contract
+/// names and the timeout's upper bound to its own configuration: the mock
+/// has none and reads neither. A worker with no role reads no layout.
+/// `Generate` reads all of this ahead of the request's media batches
+/// (`check_mm_inputs`), as the engine does: a request both refuse draws the
+/// refusal of its control.
+fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, Status> {
+    if req.prepared_control.is_empty() {
+        if role.is_some() && !req.prepared_input.is_empty() {
+            return Err(Status::failed_precondition(
+                "mock-worker: a prepared layout comes with its control, got none",
+            ));
+        }
+        return Ok(Prepared::None);
+    }
+    let Some(role) = role else {
+        return Err(Status::failed_precondition(
+            "mock-worker: a worker with no role takes no prepared input",
+        ));
+    };
+    let control = epd::PrefillStart::decode(req.prepared_control.as_slice()).map_err(|e| {
+        Status::invalid_argument(format!(
+            "mock-worker: a prepared control that does not decode: {e}"
+        ))
+    })?;
+    let binding = control.binding.as_ref().ok_or_else(|| {
+        Status::invalid_argument("mock-worker: a prepared control carries its binding, got none")
+    })?;
+    validate_binding(binding).map_err(|refusal| {
+        Status::new(
+            refusal.code(),
+            format!(
+                "mock-worker: the binding of a prepared control is not whole: {}",
+                refusal.message()
+            ),
+        )
+    })?;
+    if control.version != VERSION {
+        return Err(Status::failed_precondition(format!(
+            "mock-worker: a prepared control of version {}, the wire is of version {VERSION}",
+            control.version
+        )));
+    }
+    if req.mm_inputs.is_some() || !req.extra_mm_inputs.is_empty() {
+        return Err(Status::invalid_argument(
+            "mock-worker: a prepared request carries no raw media, its encode worker took the \
+             references",
+        ));
+    }
+    if control.timeout_ms == 0 {
+        return Err(Status::invalid_argument(
+            "mock-worker: a prepared control names its timeout, got zero",
+        ));
+    }
+    match role {
+        Role::Prefill => {
+            if binding.prefill_rid != req.request_id {
+                return Err(Status::invalid_argument(format!(
+                    "mock-worker: the prepared control names the prefill request {:?}, this \
+                     request is {:?}",
+                    binding.prefill_rid, req.request_id
+                )));
+            }
+            if !req.prepared_input.is_empty() {
+                return Err(Status::invalid_argument(
+                    "mock-worker: a prepared prefill request carries no layout, it answers one",
+                ));
+            }
+            if control.image_count.saturating_add(control.video_count) > 0
+                && control.encoder_receive_endpoint.is_empty()
+            {
+                return Err(Status::invalid_argument(
+                    "mock-worker: a prepared control that counts media names the endpoint of \
+                     its encoder, got none",
+                ));
+            }
+            let unpadded_ids = req
+                .tokenized
+                .as_ref()
+                .map(|tokenized| tokenized.input_ids.clone())
+                .unwrap_or_default();
+            let layout = epd::PreparedDecodeInput {
+                version: control.version,
+                binding: control.binding,
+                unpadded_ids,
+                ..Default::default()
+            };
+            Ok(Prepared::Export(layout.encode_to_vec()))
+        }
+        Role::Decode => {
+            if req.prepared_input.is_empty() {
+                return Err(Status::invalid_argument(
+                    "mock-worker: a prepared decode request carries the layout its prefill side \
+                     exported, got none",
+                ));
+            }
+            let layout =
+                epd::PreparedDecodeInput::decode(req.prepared_input.as_slice()).map_err(|e| {
+                    Status::invalid_argument(format!(
+                        "mock-worker: a prepared layout that does not decode: {e}"
+                    ))
+                })?;
+            let named = layout
+                .binding
+                .as_ref()
+                .map_or("", |binding| binding.decode_rid.as_str());
+            if named != req.request_id {
+                return Err(Status::invalid_argument(format!(
+                    "mock-worker: the prepared layout names the decode request {named:?}, this \
+                     request is {:?}",
+                    req.request_id
+                )));
+            }
+            if layout.version != control.version || layout.binding != control.binding {
+                return Err(Status::invalid_argument(
+                    "mock-worker: the prepared layout carries another version or binding than \
+                     its control",
+                ));
+            }
+            Ok(Prepared::Import(layout.unpadded_ids))
+        }
+        // An encode worker's `Generate` is refused before this read.
+        Role::Encode => Ok(Prepared::None),
+    }
+}
+
+/// The engine's encoder service, served by an encode worker on the
+/// scheduler's port: the gateway hands it a request's media references of
+/// one modality and reads its acceptance. The embedding would travel to the
+/// prefill side out of band; the mock moves nothing and counts the request
+/// in the admin API's `encodes`. The gateway calls `Encode` alone, so the
+/// two other calls answer unimplemented.
+#[tonic::async_trait]
+impl SglangEncoder for MockScheduler {
+    async fn encode(
+        &self,
+        request: Request<enc::EncodeRequest>,
+    ) -> Result<Response<enc::EncodeResponse>, Status> {
+        let req = request.into_inner();
+        // The request's own checks come first, as on the TokenSpeed wire: a
+        // malformed request spends no armed fault. The engine's encoder
+        // takes the references of one modality as one part of the request's
+        // parts, named by a request id.
+        if req.req_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "mock-worker: an encode request names its request id, got an empty one",
+            ));
+        }
+        if req.mm_items.is_empty() {
+            return Err(Status::invalid_argument(
+                "mock-worker: an encode request carries the media references of one modality, \
+                 got none",
+            ));
+        }
+        // The modality as the engine's encoder parses it: a part that names
+        // none is an image part, `image` and `video` are taken in any case.
+        let modality = if req.modality.is_empty() || req.modality.eq_ignore_ascii_case("image") {
+            "image"
+        } else if req.modality.eq_ignore_ascii_case("video") {
+            "video"
+        } else {
+            return Err(Status::invalid_argument(format!(
+                "mock-worker: an encode request names the image or the video modality, got {:?}",
+                req.modality
+            )));
+        };
+        // The engine's encoder takes one part of a request's parts under an
+        // index below their count (a gateway sends one part for each modality
+        // an encoder holds media of), and the host of the prefill worker a
+        // part is handed to. The engine also holds the count to its bound of
+        // images, or to two where that is smaller: the mock holds no such
+        // bound and takes a count above it.
+        if req.part_idx >= req.num_parts {
+            return Err(Status::invalid_argument(format!(
+                "mock-worker: an encode request is one part of its request's parts, numbered \
+                 below their count, got part {} of {}",
+                req.part_idx, req.num_parts
+            )));
+        }
+        if req.prefill_host.is_empty() {
+            return Err(Status::invalid_argument(
+                "mock-worker: an encode request names the host of its prefill worker",
+            ));
+        }
+        // The realistic engine's fault and admission hooks apply as to the
+        // prefill role, and the request counts in flight until its answer; an
+        // armed `finish=error` is the engine refusing the request.
+        let _in_flight = InFlight::enter_on(&self.in_flight);
+        let finish_error = self.admit_without_tokens(&req.req_id, None).await?;
+        self.ops.record_encode();
+        tracing::info!(
+            "mock-worker {}: encode request {} of {} {} reference(s), part {} of {} {}",
+            self.name,
+            req.req_id,
+            req.mm_items.len(),
+            modality,
+            req.part_idx,
+            req.num_parts,
+            if finish_error {
+                "refused by the armed fault"
+            } else {
+                "accepted"
+            }
+        );
+        if finish_error {
+            return Err(Status::internal(
+                "mock-worker: the armed fault refused the encode request",
+            ));
+        }
+        Ok(Response::new(enc::EncodeResponse::default()))
+    }
+
+    async fn send(
+        &self,
+        _request: Request<enc::SendRequest>,
+    ) -> Result<Response<enc::SendResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock-worker: the encoder service answers Encode alone",
+        ))
+    }
+
+    async fn scheduler_receive_url(
+        &self,
+        _request: Request<enc::SchedulerReceiveUrlRequest>,
+    ) -> Result<Response<enc::SchedulerReceiveUrlResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock-worker: the encoder service answers Encode alone",
+        ))
     }
 }
 
@@ -639,7 +936,7 @@ mod tests {
 
     use serde_json::json;
     use sg::sglang_scheduler_client::SglangSchedulerClient;
-    use smg_grpc_client::tokenspeed_proto as ts;
+    use smg_grpc_client::{sglang_managed::LAYOUT, tokenspeed_proto as ts};
     use tokio::sync::watch;
     use tonic::{transport::Channel, Code};
     use tonic_health::pb::{
@@ -1004,6 +1301,40 @@ mod tests {
             server_arg(&info, "disaggregation_transfer_backend").as_deref(),
             Some(super::super::KV_TRANSPORT),
             "the transport the gateway pairs this wire's workers on"
+        );
+    }
+
+    /// A list and an object an info patch sets reach a client of this wire
+    /// as a list and a struct in the server args, as an engine servicer's do.
+    #[tokio::test]
+    async fn a_patched_list_and_object_reach_the_server_args_in_their_kinds() {
+        use prost_types::value::Kind;
+
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_381);
+        let patch = json!({
+            "weight_version": ["a", "b"],
+            "kv_cache_dtype": {"bits": 8},
+        });
+        service.overrides.patch_info(patch.as_object().unwrap());
+        let info = service
+            .get_server_info(Request::new(sg::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        let args = info.server_args.expect("server args").fields;
+        let kind = |key: &str| args.get(key).and_then(|value| value.kind.as_ref());
+        assert!(
+            matches!(kind("weight_version"), Some(Kind::ListValue(list)) if list.values.len() == 2),
+            "a list of two members: {:?}",
+            kind("weight_version")
+        );
+        assert!(
+            matches!(
+                kind("kv_cache_dtype"),
+                Some(Kind::StructValue(entry)) if entry.fields.contains_key("bits")
+            ),
+            "a struct with its member: {:?}",
+            kind("kv_cache_dtype")
         );
     }
 
@@ -1572,5 +1903,576 @@ mod tests {
         // answer.
         assert_eq!(float, asked_pixels(&["image"], &[0, 0, 128, 63]));
         assert_ne!(float, asked_pixels(&["video"], &[0, 0, 128, 63]));
+    }
+
+    /// A prepared control as a gateway writes it for the pair of `id`: one
+    /// image, taken by the encoder that receives at `endpoint`.
+    /// A control of the wire's version whose binding is whole: the engine
+    /// holds a control to both before it reads the rest of the request.
+    fn prepared_start(id: &str, endpoint: &str) -> epd::PrefillStart {
+        epd::PrefillStart {
+            version: VERSION,
+            timeout_ms: 120_000,
+            binding: Some(epd::InputBinding {
+                prefill_rid: format!("{id}-p"),
+                decode_rid: format!("{id}-d"),
+                bootstrap: Some(epd::Bootstrap {
+                    host: "127.0.0.1".to_string(),
+                    port: 8998,
+                    room: 7,
+                }),
+                layout_contract: LAYOUT.to_string(),
+                processor_contract: "processor-1".to_string(),
+                model_revision: "weights-1".to_string(),
+            }),
+            encoder_receive_endpoint: endpoint.to_string(),
+            image_count: 1,
+            ..Default::default()
+        }
+    }
+
+    fn prepared_control(id: &str) -> Vec<u8> {
+        prepared_start(id, "127.0.0.1:9000").encode_to_vec()
+    }
+
+    /// On the prepared-input road a prefill worker answers its layout before
+    /// any frame and a decode worker takes its prompt from that layout (a
+    /// gateway clears the decode request's input ids); a decode request with
+    /// no layout, or with the layout of another request, is refused.
+    #[tokio::test]
+    async fn the_prefill_side_exports_the_layout_the_decode_side_takes() {
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8998),
+                ..Config::default()
+            },
+            65_391,
+        );
+        let mut start = disaggregated(request("sw-e1-p", &[1, 2, 3], false), 8998);
+        start.prepared_control = prepared_control("sw-e1");
+        let frames = read_frames(&prefill, start).await;
+        let first = frames.first().expect("the layout");
+        assert!(
+            first.response.is_none(),
+            "the layout comes alone: {first:?}"
+        );
+        let layout = epd::PreparedDecodeInput::decode(first.prepared_input.as_slice())
+            .expect("the layout decodes");
+        assert_eq!(layout.unpadded_ids, [1, 2, 3]);
+        assert_eq!(
+            layout.binding.as_ref().expect("the binding").decode_rid,
+            "sw-e1-d"
+        );
+        assert!(
+            frames.len() > 1
+                && frames
+                    .iter()
+                    .skip(1)
+                    .all(|frame| frame.response.is_some() && frame.prepared_input.is_empty()),
+            "the frames follow the layout: {frames:?}"
+        );
+        let plain = disaggregated(request("sw-e2-p", &[1, 2, 3], false), 8998);
+        let plain = read_frames(&prefill, plain).await;
+        assert!(
+            plain.iter().all(|frame| frame.response.is_some()),
+            "no control, no layout: {plain:?}"
+        );
+
+        let (decode, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Decode),
+                grpc_wire: SchedulerWire::Sglang,
+                ..Config::default()
+            },
+            65_392,
+        );
+        let mut take = disaggregated(request("sw-e1-d", &[], false), 8998);
+        take.prepared_control = prepared_control("sw-e1");
+        let no_layout = decode
+            .generate(Request::new(take.clone()))
+            .await
+            .err()
+            .expect("no layout, not a stream");
+        assert_eq!(no_layout.code(), Code::InvalidArgument, "{no_layout:?}");
+        take.prepared_input.clone_from(&first.prepared_input);
+        let mut crossed = take.clone();
+        crossed.request_id = "sw-e9-d".to_string();
+        let crossed = decode
+            .generate(Request::new(crossed))
+            .await
+            .err()
+            .expect("the layout of another request, not a stream");
+        assert_eq!(crossed.code(), Code::InvalidArgument, "{crossed:?}");
+        let taken = prepared(Some(Role::Decode), &take)
+            .ok()
+            .and_then(|taken| match taken {
+                Prepared::Import(prompt_ids) => Some(prompt_ids),
+                Prepared::None | Prepared::Export(_) => None,
+            });
+        assert_eq!(
+            taken.as_deref(),
+            Some(&[1, 2, 3][..]),
+            "the prompt of the layout"
+        );
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read_frames(&decode, take),
+        )
+        .await
+        .expect("the decode side answers");
+        assert!(
+            !answered.is_empty() && answered.iter().all(|frame| frame.response.is_some()),
+            "{answered:?}"
+        );
+    }
+
+    /// A prefill worker refuses the prepared request its engine refuses: one
+    /// its control does not name as the prefill side, one that carries a
+    /// layout, one that still carries raw media, and one whose control
+    /// counts media and names no endpoint of the encoder, has no binding or
+    /// one that is not whole, names a timeout of zero, or is of another
+    /// version than the wire's. A control of another version with no
+    /// binding is refused for its binding: the engine reads that first.
+    #[tokio::test]
+    async fn a_prefill_worker_refuses_a_prepared_request_its_engine_refuses() {
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8997),
+                ..Config::default()
+            },
+            65_394,
+        );
+        let mut start = disaggregated(request("sw-e5-p", &[1, 9, 9, 2], false), 8997);
+        start.prepared_control = prepared_control("sw-e5");
+        let mut renamed = start.clone();
+        renamed.request_id = "sw-e5".to_string();
+        let mut with_layout = start.clone();
+        with_layout.prepared_input = vec![1];
+        let with_media = with_batch(start.clone(), image_batch(1, 2));
+        let mut no_endpoint = start.clone();
+        no_endpoint.prepared_control = prepared_start("sw-e5", "").encode_to_vec();
+        let mut unbound = start.clone();
+        unbound.prepared_control = epd::PrefillStart {
+            binding: None,
+            ..prepared_start("sw-e5", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let unwhole = |spoil: fn(&mut epd::InputBinding)| {
+            let mut control = prepared_start("sw-e5", "127.0.0.1:9000");
+            spoil(control.binding.as_mut().expect("the fixture's binding"));
+            let mut refused = start.clone();
+            refused.prepared_control = control.encode_to_vec();
+            refused
+        };
+        let mut untimed = start.clone();
+        untimed.prepared_control = epd::PrefillStart {
+            timeout_ms: 0,
+            ..prepared_start("sw-e5", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let mut renumbered_unbound = start.clone();
+        renumbered_unbound.prepared_control = epd::PrefillStart {
+            version: VERSION + 1,
+            binding: None,
+            ..prepared_start("sw-e5", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let status = prefill
+            .generate(Request::new(renamed.clone()))
+            .await
+            .err()
+            .expect("another request id: refused, not a stream");
+        assert!(
+            status
+                .message()
+                .contains(r#"names the prefill request "sw-e5-p", this request is "sw-e5""#),
+            "the refusal names both requests as they stand: {status:?}"
+        );
+        for (what, refused) in [
+            ("another request id", renamed),
+            ("a layout", with_layout),
+            ("raw media", with_media),
+            ("no encoder endpoint", no_endpoint),
+            ("no binding", unbound),
+            ("no bootstrap", unwhole(|binding| binding.bootstrap = None)),
+            (
+                "no decode request",
+                unwhole(|binding| binding.decode_rid.clear()),
+            ),
+            (
+                "another layout contract",
+                unwhole(|binding| binding.layout_contract.push('2')),
+            ),
+            (
+                "no processor contract",
+                unwhole(|binding| binding.processor_contract.clear()),
+            ),
+            (
+                "no model revision",
+                unwhole(|binding| binding.model_revision.clear()),
+            ),
+            (
+                "a bootstrap port of zero",
+                unwhole(|binding| {
+                    binding
+                        .bootstrap
+                        .as_mut()
+                        .expect("the fixture's bootstrap")
+                        .port = 0;
+                }),
+            ),
+            ("a timeout of zero", untimed),
+            ("another version and no binding", renumbered_unbound),
+        ] {
+            let status = prefill
+                .generate(Request::new(refused))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
+            assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status:?}");
+        }
+        let mut renumbered = start.clone();
+        renumbered.prepared_control = epd::PrefillStart {
+            version: VERSION + 1,
+            ..prepared_start("sw-e5", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let status = prefill
+            .generate(Request::new(renumbered))
+            .await
+            .err()
+            .expect("a control of another version: refused, not a stream");
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        let frames = read_frames(&prefill, start).await;
+        assert!(
+            frames
+                .first()
+                .is_some_and(|first| !first.prepared_input.is_empty()),
+            "the request its control names is answered its layout: {frames:?}"
+        );
+    }
+
+    /// A decode worker refuses the prepared request its engine refuses: one
+    /// whose layout carries another binding or another version than its
+    /// control, one whose control carries a binding that is not whole or a
+    /// timeout of zero, though its layout agrees with it, one whose control
+    /// is of another version than the wire's, alone, with a layout that
+    /// agrees with it or with a timeout of zero, and a layout that comes
+    /// with no control; a worker with no role reads no layout.
+    #[tokio::test]
+    async fn a_decode_worker_refuses_a_prepared_request_its_engine_refuses() {
+        let (decode, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Decode),
+                grpc_wire: SchedulerWire::Sglang,
+                ..Config::default()
+            },
+            65_396,
+        );
+        let start = prepared_start("sw-e7", "127.0.0.1:9000");
+        let layout = epd::PreparedDecodeInput {
+            version: start.version,
+            binding: start.binding.clone(),
+            unpadded_ids: vec![1, 2, 3],
+            ..Default::default()
+        };
+        let mut take = disaggregated(request("sw-e7-d", &[], false), 8996);
+        take.prepared_control = start.encode_to_vec();
+        take.prepared_input = layout.encode_to_vec();
+        let mut foreign = take.clone();
+        foreign.prepared_control = prepared_control("sw-e8");
+        let mut aged = take.clone();
+        aged.prepared_input = epd::PreparedDecodeInput {
+            version: VERSION + 1,
+            ..layout.clone()
+        }
+        .encode_to_vec();
+        let mut unwhole = start.clone();
+        unwhole
+            .binding
+            .as_mut()
+            .expect("the fixture's binding")
+            .bootstrap = None;
+        let mut loose = take.clone();
+        loose.prepared_control = unwhole.encode_to_vec();
+        loose.prepared_input = epd::PreparedDecodeInput {
+            binding: unwhole.binding,
+            ..layout.clone()
+        }
+        .encode_to_vec();
+        let mut untimed = take.clone();
+        untimed.prepared_control = epd::PrefillStart {
+            timeout_ms: 0,
+            ..start.clone()
+        }
+        .encode_to_vec();
+        for (what, refused) in [
+            ("the control of another pair", foreign),
+            ("a layout of another version", aged),
+            ("a binding with no bootstrap, as its layout", loose),
+            ("a timeout of zero", untimed),
+        ] {
+            let status = decode
+                .generate(Request::new(refused))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
+            assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status:?}");
+        }
+        let another = epd::PrefillStart {
+            version: VERSION + 1,
+            ..start
+        };
+        let mut renumbered = take.clone();
+        renumbered.prepared_control = another.encode_to_vec();
+        let mut agreed = renumbered.clone();
+        agreed.prepared_input = epd::PreparedDecodeInput {
+            version: another.version,
+            ..layout
+        }
+        .encode_to_vec();
+        let mut untimed_too = take.clone();
+        untimed_too.prepared_control = epd::PrefillStart {
+            timeout_ms: 0,
+            ..another
+        }
+        .encode_to_vec();
+        let mut drew = Vec::new();
+        for (what, refused) in [
+            ("a control of another version", renumbered),
+            ("a pair that agrees on another version", agreed),
+            ("another version and a timeout of zero", untimed_too),
+        ] {
+            let status = decode.generate(Request::new(refused)).await.err();
+            drew.push((what, status.map(|status| status.code())));
+        }
+        assert_eq!(
+            drew,
+            [
+                (
+                    "a control of another version",
+                    Some(Code::FailedPrecondition)
+                ),
+                (
+                    "a pair that agrees on another version",
+                    Some(Code::FailedPrecondition)
+                ),
+                (
+                    "another version and a timeout of zero",
+                    Some(Code::FailedPrecondition)
+                ),
+            ],
+            "a control is held to the version of the wire before its layout or its timeout is read"
+        );
+        let mut bare = take.clone();
+        bare.prepared_control.clear();
+        assert!(
+            matches!(prepared(None, &bare), Ok(Prepared::None)),
+            "a worker with no role reads no layout, as its engine"
+        );
+        let status = decode
+            .generate(Request::new(bare))
+            .await
+            .err()
+            .expect("a layout with no control, not a stream");
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        let taken = prepared(Some(Role::Decode), &take);
+        assert!(
+            matches!(&taken, Ok(Prepared::Import(ids)) if ids[..] == [1, 2, 3]),
+            "the request its control and its layout bind is taken"
+        );
+    }
+
+    /// A worker reads a prepared control ahead of the request's media
+    /// batches, as its engine: where a request carries a control, or a
+    /// layout with no control, beside a tensor batch the media check
+    /// refuses, the refusal is the control's; with neither, the media check
+    /// answers.
+    #[tokio::test]
+    async fn a_prepared_control_is_read_ahead_of_the_media_batches() {
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8995),
+                ..Config::default()
+            },
+            65_397,
+        );
+        let (plain, _stop_plain) = media_service(65_398);
+        let mut start = disaggregated(request("sw-e10-p", &[1, 9, 9, 2], false), 8995);
+        start.prepared_control = prepared_control("sw-e10");
+        let mut bare = start.clone();
+        bare.prepared_control.clear();
+        let mut lone_layout = bare.clone();
+        lone_layout.prepared_input = vec![1];
+        let mut renumbered = start.clone();
+        renumbered.prepared_control = epd::PrefillStart {
+            version: VERSION + 1,
+            ..prepared_start("sw-e10", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let mut drew = Vec::new();
+        for (what, service, mut req) in [
+            ("no control", &prefill, bare),
+            ("a whole control", &prefill, start.clone()),
+            ("a control of another version", &prefill, renumbered),
+            ("a layout with no control", &prefill, lone_layout),
+            ("a control and no role", &plain, start),
+        ] {
+            // An extra batch with no primary one: the media check refuses it.
+            req.extra_mm_inputs = vec![image_batch(1, 2)];
+            let status = service
+                .generate(Request::new(req))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
+            let by_the_media_check = status.message().contains("without a primary");
+            drew.push((what, status.code(), by_the_media_check));
+        }
+        assert_eq!(
+            drew,
+            [
+                ("no control", Code::InvalidArgument, true),
+                ("a whole control", Code::InvalidArgument, false),
+                (
+                    "a control of another version",
+                    Code::FailedPrecondition,
+                    false
+                ),
+                ("a layout with no control", Code::FailedPrecondition, false),
+                ("a control and no role", Code::FailedPrecondition, false),
+            ],
+            "a control answers ahead of the media check"
+        );
+    }
+
+    /// A worker with no role takes no prepared input, as its engine: a
+    /// request with a prepared control went to the wrong pool.
+    #[tokio::test]
+    async fn a_worker_with_no_role_refuses_a_prepared_control() {
+        let (service, _stop) = media_service(65_395);
+        let mut req = request("sw-e6-p", &[1, 2, 3], false);
+        req.prepared_control = prepared_control("sw-e6");
+        let status = service
+            .generate(Request::new(req))
+            .await
+            .err()
+            .expect("a prepared control, not a stream");
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    }
+
+    /// The encode role's `Encode` takes one part of a request's media and
+    /// counts it, under every index below the request's count of parts; a
+    /// part with no request id, no media, another modality, no prefill host
+    /// or an index at or above the count is refused and not counted;
+    /// `Generate` belongs to the pair and the two other calls of the encoder
+    /// service are not served.
+    #[tokio::test]
+    async fn an_encode_worker_takes_one_part_of_a_requests_media() {
+        let (encode, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Encode),
+                grpc_wire: SchedulerWire::Sglang,
+                ..Config::default()
+            },
+            65_393,
+        );
+        let part = enc::EncodeRequest {
+            mm_items: vec!["https://example.com/a.png".to_string()],
+            req_id: "sw-e3-p_local_part_0".to_string(),
+            num_parts: 1,
+            part_idx: 0,
+            prefill_host: "127.0.0.1".to_string(),
+            modality: "image".to_string(),
+            ..Default::default()
+        };
+        // The engine's encoder reads a part that names no modality as an
+        // image part, and takes `image` and `video` in any case.
+        for modality in ["image", "", "Image", "VIDEO"] {
+            SglangEncoder::encode(
+                &encode,
+                Request::new(enc::EncodeRequest {
+                    modality: modality.to_string(),
+                    ..part.clone()
+                }),
+            )
+            .await
+            .unwrap_or_else(|status| panic!("modality {modality:?} is accepted: {status:?}"));
+        }
+        assert_eq!(encode.ops.status()["encodes"], 4);
+        // Media split over several encoders reaches each as one part of the
+        // request's parts: every index below the count is taken, whatever
+        // the count.
+        for (part_idx, num_parts) in [(0, 2), (1, 2), (0, 3), (2, 3)] {
+            SglangEncoder::encode(
+                &encode,
+                Request::new(enc::EncodeRequest {
+                    part_idx,
+                    num_parts,
+                    ..part.clone()
+                }),
+            )
+            .await
+            .unwrap_or_else(|status| {
+                panic!("part {part_idx} of {num_parts} is accepted: {status:?}")
+            });
+        }
+        assert_eq!(encode.ops.status()["encodes"], 8);
+        for refused in [
+            enc::EncodeRequest {
+                req_id: String::new(),
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                mm_items: Vec::new(),
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                modality: "audio".to_string(),
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                part_idx: 1,
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                prefill_host: String::new(),
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                num_parts: 0,
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                num_parts: 3,
+                part_idx: 3,
+                ..part.clone()
+            },
+        ] {
+            let status = SglangEncoder::encode(&encode, Request::new(refused))
+                .await
+                .expect_err("refused");
+            assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+        }
+        assert_eq!(
+            encode.ops.status()["encodes"],
+            8,
+            "a refused part is not counted"
+        );
+        let generate = encode
+            .generate(Request::new(request("sw-e4", &[1, 2, 3], false)))
+            .await
+            .err()
+            .expect("an encode worker takes no Generate");
+        assert_eq!(generate.code(), Code::FailedPrecondition, "{generate:?}");
+        let send = SglangEncoder::send(&encode, Request::new(enc::SendRequest::default()))
+            .await
+            .expect_err("not served");
+        assert_eq!(send.code(), Code::Unimplemented, "{send:?}");
     }
 }

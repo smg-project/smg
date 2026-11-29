@@ -156,8 +156,8 @@ pub struct Config {
     /// worker generates as a regular one, an encode worker answers the
     /// encoder's side of the media handoff (the vLLM gRPC wire's encoder
     /// completion with the media identity and a transfer handle per item,
-    /// the TokenSpeed gRPC wire's encoder service); each advertises the role
-    /// in its
+    /// the TokenSpeed and the SGLang gRPC wires' encoder service); each
+    /// advertises the role in its
     /// server info as the engines do (`disaggregation_mode`, or `kv_role`
     /// and `ec_role` behind their connectors on the vLLM wire; the ZMQ ranks
     /// declare it in their handshake). One process gives the role to its HTTP
@@ -228,8 +228,11 @@ pub enum Role {
     /// media item), as its scheduler proto carries the handoff; on the
     /// TokenSpeed wire it is the engine's encoder service beside the
     /// scheduler, whose `Encode` accepts the media with its rendezvous rooms
-    /// while `Generate` is refused. The SGLang wire and the HTTP workers have
-    /// no encode role.
+    /// while `Generate` is refused; on the SGLang wire it is the engine's
+    /// encoder service on the scheduler's port, whose `Encode` accepts a
+    /// request's media references of one modality, beside a prefill worker
+    /// that answers the prepared layout first and a decode worker that
+    /// takes it. The HTTP workers have no encode role.
     Encode,
 }
 
@@ -760,14 +763,6 @@ impl Config {
                     .to_string(),
             );
         }
-        if cfg.role == Some(Role::Encode) && cfg.grpc_wire == SchedulerWire::Sglang {
-            return Err(
-                "--worker-type encode answers the vLLM wire's encoder-cache handoff or the \
-                 TokenSpeed wire's encoder service: pass --grpc-wire vllm or tokenspeed, not \
-                 sglang (that wire has no encode role)"
-                    .to_string(),
-            );
-        }
         if cfg.bootstrap_base_port.is_some() && !cfg.role.is_some_and(Role::hosts_rendezvous) {
             return Err(
                 "--bootstrap-base-port needs --worker-type prefill or encode: only the side a \
@@ -1285,8 +1280,9 @@ pub fn usage() -> String {
                                 its answer back as it came (with --record); --script, --engine and\n\
                                 --worker-type do not reach a gRPC worker that records\n\
        --record <path>          with --record-upstream: append each Generate exchange to <path> as\n\
-                                lines --script replays, and the engine's info answers to <path>\n\
-                                with its extension replaced by info.jsonl\n\
+                                lines --script replays, and the engine's info answers and one\n\
+                                tokenizer fetch to <path> with its extension replaced by\n\
+                                info.jsonl\n\
      \n\
      Realistic engine simulator (vLLM pass loop over a block-level KV pool; opt-in):\n\
        --engine <canned|realistic>  engine mode (default canned)\n\
@@ -1344,8 +1340,8 @@ pub fn usage() -> String {
                                 window group's stores name the window tail and a Mamba group's the
                                 state block at the prompt's replay boundary, as vLLM 0.31.0 retains
                                 them by default (one group on the SGLang wire)\n\
-       --loads-like <mock|vllm>  load report: everything the simulator knows, or only what the\n\
-                                vLLM servicer reports (running, waiting, token_usage, maxima)\n\
+       --loads-like <mock|vllm>  kept for starts that name it: both values report the same\n\
+                                figures (the vLLM servicer fills all the simulator knows)\n\
        --step-reports <bool>    the load record says the wire reports every scheduler step (as\n\
                                 vLLM's stats-only step batches do) instead of token batches only\n\
                                 (default false): decides which bound the gateway judges the\n\
@@ -1363,8 +1359,8 @@ pub fn usage() -> String {
                                 prompt side's completion alone (no output, no script), a decode\n\
                                 worker generates as a regular one, an encode worker answers the\n\
                                 encoder's side of the media handoff (the vllm gRPC wire's encoder\n\
-                                completion, the tokenspeed wire's encoder service); each advertises the\n\
-                                role in its server info (disaggregation_mode; kv_role and\n\
+                                completion, the tokenspeed and sglang wires' encoder service); each\n\
+                                advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
        --bootstrap-base-port <port>  first bootstrap port of the prefill or encode workers: worker\n\
                                 i binds base+i (a ZMQ rank I binds base+grpc_count+I, after the\n\
@@ -2215,14 +2211,13 @@ mod tests {
         assert!(refused.contains("do not go together"), "{refused}");
     }
 
-    /// The encode role is the two gRPC wires' with an encoder: it parses on
-    /// the vLLM and the TokenSpeed wires (the default wire among them), binds
-    /// a bootstrap port when given one as a prefill worker does, and is
-    /// refused on the SGLang wire with the reason.
+    /// The encode role is the three gRPC wires': it parses on the vLLM, the
+    /// TokenSpeed and the SGLang wires (the default wire among them) and
+    /// binds a bootstrap port when given one as a prefill worker does.
     #[test]
-    fn the_encode_role_is_the_vllm_and_tokenspeed_wires() {
+    fn the_encode_role_is_the_three_grpc_wires() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "2"];
-        for wire in ["vllm", "tokenspeed"] {
+        for wire in ["vllm", "tokenspeed", "sglang"] {
             let encode =
                 parse(&[&grpc[..], &["--grpc-wire", wire, "--worker-type", "encode"]].concat())
                     .expect("encode workers on a wire with an encoder");
@@ -2251,18 +2246,6 @@ mod tests {
         let default_wire = parse(&[&grpc[..], &["--worker-type", "encode"]].concat())
             .expect("the default wire is tokenspeed, which has an encoder");
         assert_eq!(default_wire.grpc_wire, SchedulerWire::TokenSpeed);
-        let refused = parse(
-            &[
-                &grpc[..],
-                &["--grpc-wire", "sglang", "--worker-type", "encode"],
-            ]
-            .concat(),
-        )
-        .expect_err("the encode role is refused on the sglang wire");
-        assert!(
-            refused.contains("pass --grpc-wire vllm or tokenspeed") && refused.contains("sglang"),
-            "{refused}"
-        );
     }
 
     /// `--prefill-engine true` is taken only where the process serves

@@ -1,7 +1,7 @@
 //! Canonical multimodal request planning shared by protocol adapters, rendering,
 //! and preprocessing.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, num::NonZeroU16};
 
 use anyhow::Result;
 use llm_multimodal::{
@@ -23,11 +23,44 @@ use super::{
 /// multimodal pipeline. Text remains in the message representation used by the
 /// chat template; media is kept here in authored order for fetching and count
 /// validation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct MediaPlan {
     parts: Vec<MediaContentPart>,
     modalities: Vec<Modality>,
     counts: HashMap<Modality, usize>,
+    /// The rate the request states for sampling its video clips: the default
+    /// of this plan's clips in the gateway's own pipeline, ahead of the
+    /// model's. It is no part's own rate, so it decides nothing about where
+    /// the media is processed.
+    request_video_fps: Option<f64>,
+    /// The long-side caps the request states for its image and video parts
+    /// that name none (the image cap, then the clip cap), for the gateway's
+    /// own pipeline. They are no part's own cap, so they decide nothing about
+    /// where the media is processed either. A cap is a few thousand pixels at
+    /// most, so sixteen bits hold each and the plan is no larger than without
+    /// them: a larger plan is moved by a block copy call on every request.
+    request_long_sides: (Option<NonZeroU16>, Option<NonZeroU16>),
+    /// Whether the model's language model computes token positions from the
+    /// grid tensors (`ModelProcessorSpec::language_model_reads_grids`),
+    /// recorded when the plan is kept as media references for worker-side
+    /// processing. `true` until the model's spec says otherwise.
+    language_model_reads_grids: bool,
+}
+
+/// Every field empty except `language_model_reads_grids`, which is `true`: a
+/// plan no spec answered for keeps the refusal of a language-model-only
+/// decode worker.
+impl Default for MediaPlan {
+    fn default() -> Self {
+        Self {
+            parts: Vec::new(),
+            modalities: Vec::new(),
+            counts: HashMap::new(),
+            request_video_fps: None,
+            request_long_sides: (None, None),
+            language_model_reads_grids: true,
+        }
+    }
 }
 
 impl MediaPlan {
@@ -58,6 +91,42 @@ impl MediaPlan {
             plan.parts.push(part);
         }
         plan
+    }
+
+    /// Carry what the request states for the gateway's own pipeline: `rate`,
+    /// the rate for sampling its video clips, read only for a plan that holds
+    /// a video part, and `caps`, the long-side caps for its image and video
+    /// parts that name none (the image cap, then the clip cap), read only for
+    /// a plan that holds an image or a video part. One pass over the plan's
+    /// modalities answers both; a cap that sixteen bits do not hold is none.
+    pub(crate) fn with_request_words(
+        mut self,
+        rate: impl FnOnce() -> Option<f64>,
+        caps: impl FnOnce() -> (Option<u32>, Option<u32>),
+    ) -> Self {
+        let (mut image, mut video) = (false, false);
+        for modality in &self.modalities {
+            match modality {
+                Modality::Image => image = true,
+                Modality::Video => video = true,
+                Modality::ImageEmbeds | Modality::Audio => {}
+            }
+        }
+        if video {
+            self.request_video_fps = rate();
+        }
+        if image || video {
+            let held = |cap: Option<u32>| NonZeroU16::new(u16::try_from(cap?).ok()?);
+            let (image, video) = caps();
+            self.request_long_sides = (held(image), held(video));
+        }
+        self
+    }
+
+    /// The rate the request states for sampling its video clips, if it
+    /// states one in range and the plan holds a clip.
+    pub(crate) fn request_video_fps(&self) -> Option<f64> {
+        self.request_video_fps
     }
 
     /// The plan's items of `modality` per source (`url`, `data_url`,
@@ -121,12 +190,56 @@ impl MediaPlan {
         self.counts.get(&modality).copied().unwrap_or_default()
     }
 
-    pub(crate) fn into_parts(self) -> Vec<MediaContentPart> {
+    /// The plan's parts for the gateway's own pipeline. Where the model
+    /// family sizes a part by a long-side cap (`sized_by_cap`), a part that
+    /// holds a cap and names none takes the cap the request states for its
+    /// modality: an image given by a URL or as base64 text the image cap, a
+    /// video given by a URL the clip cap. A part's own cap wins. Every other
+    /// part holds no cap and passes as it is: text, an image or a video
+    /// given as bytes, image embeddings and audio.
+    pub(crate) fn into_parts(mut self, sized_by_cap: bool) -> Vec<MediaContentPart> {
+        let wide = |cap: Option<NonZeroU16>| cap.map(|cap| u32::from(cap.get()));
+        let (image, video) = (
+            wide(self.request_long_sides.0),
+            wide(self.request_long_sides.1),
+        );
+        if sized_by_cap && (image.is_some() || video.is_some()) {
+            for part in &mut self.parts {
+                match part {
+                    MediaContentPart::ImageUrl {
+                        max_long_side_pixel,
+                        ..
+                    }
+                    | MediaContentPart::ImageBase64 {
+                        max_long_side_pixel,
+                        ..
+                    } => *max_long_side_pixel = max_long_side_pixel.or(image),
+                    MediaContentPart::VideoUrl {
+                        max_long_side_pixel,
+                        ..
+                    } => *max_long_side_pixel = max_long_side_pixel.or(video),
+                    _ => {}
+                }
+            }
+        }
         self.parts
     }
 
     pub(crate) fn parts(&self) -> &[MediaContentPart] {
         &self.parts
+    }
+
+    /// Record the spec's answer (see [`PlaceholderTokens::language_model_reads_grids`]).
+    pub(crate) fn set_language_model_reads_grids(&mut self, reads: bool) {
+        self.language_model_reads_grids = reads;
+    }
+
+    /// Whether the model's language model computes token positions from the
+    /// grid tensors. When it does not, a disaggregated decode side that
+    /// pulls the prefill's KV derives its positions without them and can be
+    /// served the prefill's media identity stripped to text and hashes.
+    pub(crate) fn language_model_reads_grids(&self) -> bool {
+        self.language_model_reads_grids
     }
 
     /// Whether every part is a plain image/audio/video URL without per-item
@@ -159,7 +272,7 @@ impl MediaPlan {
 /// templates receive canonical `image` / `audio` / `video` parts. Keeping the
 /// mapping typed prevents the former `image_placeholder` argument from being
 /// accidentally reused for every modality.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct PlaceholderTokens {
     tokens: HashMap<Modality, String>,
     /// Modalities whose anchor a vLLM worker can expand itself.
@@ -172,6 +285,25 @@ pub(crate) struct PlaceholderTokens {
     /// placeholders, their expansion and the per-prompt limits, as on the
     /// engine's own server.
     worker_only: bool,
+    /// The spec's answer to whether the model's language model computes
+    /// token positions from the grid tensors
+    /// (`ModelProcessorSpec::language_model_reads_grids`); `true` for a
+    /// model without a spec.
+    language_model_reads_grids: bool,
+}
+
+/// Every field empty except `language_model_reads_grids`, which is `true`
+/// until a spec answers.
+impl Default for PlaceholderTokens {
+    fn default() -> Self {
+        Self {
+            tokens: HashMap::new(),
+            worker_expandable: HashMap::new(),
+            rendered_markers: Vec::new(),
+            worker_only: false,
+            language_model_reads_grids: true,
+        }
+    }
 }
 
 impl PlaceholderTokens {
@@ -201,6 +333,18 @@ impl PlaceholderTokens {
 
     pub(crate) fn set_worker_expandable(&mut self, modality: Modality, expandable: bool) {
         self.worker_expandable.insert(modality, expandable);
+    }
+
+    pub(crate) fn set_language_model_reads_grids(&mut self, reads: bool) {
+        self.language_model_reads_grids = reads;
+    }
+
+    /// Whether the model's language model computes token positions from the
+    /// grid tensors: an M-RoPE model (the Qwen-VL family) does, and a
+    /// disaggregated decode side stripped of them would mis-rotate every
+    /// generated token. `true` when no spec answered.
+    pub(crate) fn language_model_reads_grids(&self) -> bool {
+        self.language_model_reads_grids
     }
 
     /// Whether a vLLM worker can expand the rendered anchor for `modality`
@@ -420,6 +564,7 @@ async fn prepare_placeholder_tokens_with_env(
             )
         })?;
     let mut placeholders = PlaceholderTokens::default();
+    placeholders.set_language_model_reads_grids(spec.language_model_reads_grids());
     for &modality in plan.modalities() {
         let token = spec
             .placeholder_token_for(&metadata, modality)

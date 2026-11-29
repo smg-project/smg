@@ -34,13 +34,14 @@
 //! ([`set_aside_by_the_registry`]).
 //! Every request read with `legacy` keeps the older parsers. The response names
 //! the parser that read it in `x-smg-parser`, legacy when the choice was Symphony but no table
-//! took the request, so a client comparing the two can tell which one read each answer, and the
+//! took the request, so a client comparing the two can tell which one read each answer (the
+//! gateway sends that header only under `--debug-headers`; the edge removes it otherwise), and the
 //! gateway counts such a request once by the reason (`smg_symphony_fallback_total`,
 //! [`telemetry`]), so an operator can tell how often, and why, before and after the default
 //! changes. What a
 //! request asks of the channels takes a variant of the table rather than another reader: where the
-//! legacy path would run no tool parser (no tools declared, for a provider that reads calls only
-//! with them), the table without its calls; with `separate_reasoning: false`, the table without
+//! legacy path would run no tool parser (no tools declared, for a provider and a table that read
+//! calls only with them), the table without its calls; with `separate_reasoning: false`, the table without
 //! its thought ([`assign_for`]). A `tool_choice` of `none` over declared tools keeps the table's
 //! calls: the prompt declares the tools as under `auto`, as the engine's own server renders it,
 //! and the reader drops every call the model writes anyway, counted per table
@@ -72,6 +73,7 @@ mod reader;
 pub(crate) mod telemetry;
 pub(crate) mod template;
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/regular/symphony/testing.rs"]
 pub(crate) mod testing;
 
 use axum::http::HeaderMap;
