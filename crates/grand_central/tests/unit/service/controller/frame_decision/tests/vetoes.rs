@@ -148,7 +148,7 @@ fn a_veto_holds_back_a_worker_laid_again_under_a_model_its_row_does_not_name() {
 }
 
 /// A veto written inside its worker's registration window stands in a
-/// world that names no slot for the worker. Where that worker is removed
+/// world that does not list the worker. Where that worker is removed
 /// while a decision holds the world, the decision holds it back as no
 /// member and passes over its veto: its place is stated once. A frame that
 /// names its worker by number reads the held places one entry a place, so
@@ -198,9 +198,9 @@ fn a_named_ask_counts_past_a_vetoed_worker_removed_before_any_world_listed_it() 
     store.gateway_veto(GATEWAY, leaves, until);
     store.gateway_veto(GATEWAY, vetoed, until);
     // The world a decision in flight holds: both vetoes stand in it, and
-    // it names no slot for a worker of the three.
+    // it lists no worker of the three.
     let older = store.snapshot();
-    assert_eq!(older.booked_of(leaves), None, "no world lists it yet");
+    assert!(!older.lists(leaves), "no world lists it yet");
     let reached = inside_removal(&replica, leaves, move |store, objects| {
         let mut frame = frame_for(PAIRED, 1, 7);
         frame.named_worker = Some(0);
@@ -248,9 +248,9 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     let now = Instant::now();
     store.gateway_veto(GATEWAY, late, Some(now + Duration::from_secs(60)));
     // The world a decision in flight holds: the veto stands in it, and it
-    // names no slot for the worker.
+    // does not list the worker.
     let older = store.snapshot();
-    assert_eq!(older.booked_of(late), None, "no world lists it yet");
+    assert!(!older.lists(late), "no world lists it yet");
     // The decision's reads of its list, in a decision's order.
     let generation = objects.registry().model_generation(PAIRED);
     let generation = generation.expect("the model's members");
@@ -288,5 +288,5 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     };
     assert_eq!(held.stalled, [place], "the place is stated once");
     assert_eq!(held.held, [place], "and held once");
-    assert_eq!(store.filed_slot(late), None, "the removal landed");
+    assert!(!store.lists(late), "the removal landed");
 }

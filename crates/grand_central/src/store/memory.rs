@@ -11,7 +11,7 @@ use std::{
     ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -32,10 +32,7 @@ use crate::{
         applied::EngineFaults,
         health::VetoWrite,
         journal::{Journal, Position},
-        leases::{
-            DecodeMark, DecodeSide, HostCount, InFlightCounts, LeaseRecord, LeaseRefused,
-            LeaseState, Sides, WorkerSlot,
-        },
+        leases::{DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, Sides},
         membership::same_worker,
         snapshot::{
             as_stated, left_models, micros, OutsideLists, StoreSnapshot, Writer, PUBLISH_WINDOW,
@@ -43,8 +40,9 @@ use crate::{
         workers::{MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
         GatewayId, StaleGeneration,
     },
-    tracking::lease::{
-        Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL,
+    tracking::{
+        lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
+        HostCount,
     },
 };
 
@@ -95,16 +93,17 @@ pub struct MemoryStore {
     /// What a decision reads, through one load: swapped whole at each
     /// publication.
     world: ArcSwap<StoreSnapshot>,
-    /// Every member on file that no published world names yet, each with
-    /// its slot in the counts. The write that files a member puts it
-    /// here, and no other write does: a world names every member its
-    /// build read, in a pool or in none. A membership build empties the
-    /// table behind its publication, and no other publication touches
-    /// it. A leaf lock: nothing is taken under it.
-    joined: Mutex<Vec<(WorkerId, WorkerSlot)>>,
-    /// The store's counts of the leases on file, for the write that gives
-    /// a joining member its slot.
-    counts: Arc<InFlightCounts>,
+    /// Every member on file that no published world lists yet, by its id.
+    /// The write that files a member puts it here, and no other write
+    /// does: a controller's world lists every member its build read. A
+    /// membership build empties the table behind its publication, and no
+    /// other publication touches it. A leaf lock: nothing is taken under
+    /// it.
+    joined: Mutex<Vec<WorkerId>>,
+    /// The host's reader of a worker's count, once the host gave one
+    /// ([`MemoryStore::counted_by`]): what a door of the leases asks where
+    /// a side books a worker.
+    counted: OnceLock<CountOf>,
     /// Where the store's clock starts.
     origin: Instant,
     /// Where the term is told, and that a write's locks are let go; `None`
@@ -193,10 +192,7 @@ impl MemoryStore {
         let origin = now.checked_sub(history).unwrap_or(now);
         let writer = Writer::new(window, origin, runtime_name);
         let world = ArcSwap::new(writer.world());
-        // The leases' file writes the counts the writer's shapes name, and
-        // a membership write gives a joining member its slot in them.
-        let counts = writer.counts();
-        let leases = Leases::empty(0, Arc::clone(&counts), origin);
+        let leases = Leases::empty(0, origin);
         Self {
             workers: Mutex::default(),
             health: Mutex::default(),
@@ -205,7 +201,7 @@ impl MemoryStore {
             blocks: Blocks::default(),
             world,
             joined: Mutex::default(),
-            counts,
+            counted: OnceLock::new(),
             origin,
             journal: None,
             wake: Mutex::new(None),
@@ -293,10 +289,7 @@ impl MemoryStore {
     /// which the restore holds from its start until it has read the ids
     /// on file: the leases it ends are those, and none of a term taken
     /// behind it. Ahead of the restore, the journal weighs the cut
-    /// against the take. An issue reads its slot before it takes its
-    /// file's turn ([`MemoryStore::issue`]): one that read it ahead of the
-    /// swap and waited here books a slot the restored world does not
-    /// read, until its lease ends.
+    /// against the take.
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is told behind them.
@@ -323,8 +316,8 @@ impl MemoryStore {
     /// for. A key the cut holds under a new id takes its pins where it is
     /// the worker it was, and another worker's pins leave. A key the cut
     /// drops is filed as gone by this store's own clock, as a followed
-    /// removal files it. A worker still present keeps its count
-    /// slot and gateway vetoes. Its row is the cut's, the admission instant
+    /// removal files it. A worker still present keeps its gateway
+    /// vetoes. Its row is the cut's, the admission instant
     /// too: a holder of worker objects states the instant it keeps on the
     /// cut's row before it hands the cut here (`Objects::watch_from`).
     ///
@@ -344,18 +337,16 @@ impl MemoryStore {
         true
     }
 
-    /// Lays the rows and publishes their world. A watch carries local
-    /// state for the ids it sees again. A standby gives every row a
-    /// fresh slot. The session pins take the steps
+    /// Lays the rows and publishes their world. A watch carries the
+    /// gateway vetoes on the ids it sees again. The session pins take the steps
     /// of the writes the cut stands for ([`Workers::lay_gone`]). The ids
     /// whose pins leave are returned, for the caller to forget behind its
     /// locks ([`Self::forget_gone`]). `None`, with the store as it was,
     /// where the journal refuses the cut's place.
     fn lay_snapshot(&self, cut: StoreCheckpoint, keep_local: bool) -> Option<Vec<WorkerId>> {
         let mut workers = self.workers.lock();
-        // The previous membership. A watch carries its local state for the
-        // ids it sees again. A restore carries none of it. Either door reads
-        // the rows the cut drops: their session pins take a leave's steps.
+        // The previous membership. Either door reads the rows the cut
+        // drops: their session pins take a leave's steps.
         let mut previous;
         {
             let mut health = self.health.lock();
@@ -378,31 +369,13 @@ impl MemoryStore {
             for row in cut.rows {
                 let id = row.id;
                 workers.by_key.insert(row.facts.key.clone(), id);
-                let kept = if keep_local {
-                    previous.remove(&id).or_else(|| workers.rows.remove(&id))
-                } else {
-                    None
-                };
-                let held = if let Some(kept) = kept {
-                    Row { row, ..kept }
-                } else {
-                    Row {
-                        row,
-                        slot: self.join(id),
-                    }
-                };
-                workers.rows.insert(id, held);
+                workers.rows.insert(id, Row { row });
             }
             if keep_local {
                 // Prune each table once for the whole membership.
                 let stays = |id: &WorkerId| workers.rows.contains_key(id);
                 health.vetoes.retain(|(_, id), _| stays(id));
             }
-        }
-        // The rows the cut drops stay in hand. Each one's slot is given to
-        // no row again, so the count its host handed for it goes.
-        for held in previous.values() {
-            self.counts.left(held.slot);
         }
         previous.retain(|id, _| !workers.rows.contains_key(id));
         // The session pins take the steps of the writes the cut stands
@@ -538,7 +511,7 @@ impl MemoryStore {
 
     /// A decided membership change, written under the write's hold of the
     /// membership lock: the tables, the epoch and the
-    /// journal's telling, the member's count slot, the build
+    /// journal's telling, the build
     /// the write owes or pays, the word to the stages and the session
     /// pins. One body for every writer that hands a change with the
     /// row it leaves: [`Self::follow`] hands a leader's, and where the
@@ -675,12 +648,12 @@ impl MemoryStore {
         }
         workers.step();
         // Behind the journal's word stand moves alone, and none refuses.
-        // The row a write takes out leaves first: its count slot is told
-        // so, and the worker's health tables go with it.
+        // The row a write takes out leaves first, and the worker's health
+        // tables go with it.
         let held = out.and_then(|id| {
             let held = workers.rows.remove(&id)?;
             self.forget_worker(id);
-            Some(self.row_left(held))
+            Some(held.row)
         });
         // The key's index, and what its session pins follow or leave with.
         match (change, &laid) {
@@ -707,7 +680,7 @@ impl MemoryStore {
             _ => {}
         }
         // The table follows the row told: over the row that stood under
-        // its id, or under a new id with a count slot of its own.
+        // its id, or under a new id.
         if let Some(row) = laid {
             match workers.rows.entry(row.id) {
                 Entry::Occupied(mut held) => {
@@ -722,8 +695,8 @@ impl MemoryStore {
                     off = left_models(old.facts, &held.get().row.facts);
                 }
                 Entry::Vacant(free) => {
-                    let slot = self.join(row.id);
-                    free.insert(Row { row, slot });
+                    self.join(row.id);
+                    free.insert(Row { row });
                 }
             }
         }
@@ -1115,8 +1088,8 @@ impl MemoryStore {
     /// join, and a write in place that takes its worker off no model. The
     /// build is owed until the store's window ends and takes in every
     /// write since the last: a storm of those writes builds once a window,
-    /// never once a write. A lease asks for none: it books the slot the
-    /// member's write gave it ([`Self::join`]).
+    /// never once a write. A lease asks for none: it books the count its
+    /// host keeps of the worker ([`Self::counted_by`]).
     fn owe(&self, at: Instant) {
         let first = self.loads.lock().writer.owe(at);
         self.wake_host(first);
@@ -1416,11 +1389,6 @@ struct Workers {
 
 struct Row {
     row: WorkerRow,
-    /// The slot of the worker's count of the leases on file, given at the
-    /// write that first files it ([`MemoryStore::join`]). A member keeps
-    /// it across builds, and the slot of a worker that left is given to no
-    /// one: the leases still on file for it end on the count they booked.
-    slot: WorkerSlot,
 }
 
 impl Workers {
@@ -1544,9 +1512,9 @@ impl Workers {
         (follows, ended)
     }
 
-    /// Every member as a build reads it: its row and the slot of its count.
-    fn members(&self) -> impl Iterator<Item = (&WorkerRow, WorkerSlot)> {
-        self.rows.values().map(|row| (&row.row, row.slot))
+    /// Every member as a build reads it: its row.
+    fn members(&self) -> impl Iterator<Item = &WorkerRow> {
+        self.rows.values().map(|row| &row.row)
     }
 
     /// The row under `id` when `revision` is still its revision. A status
@@ -2041,7 +2009,8 @@ impl MemoryStore {
 }
 
 /// The membership store, as its host reads it: the epoch of its last write,
-/// and a count the host keeps beside a row. Neither entry reads a row.
+/// and the reader of the counts the host keeps of its workers. Neither
+/// entry reads a row.
 ///
 /// Neither writes one. A host writes a row through the holder of its
 /// worker objects. A store with no holder takes a decided change
@@ -2094,19 +2063,31 @@ impl MemoryStore {
         self.workers.lock().epoch
     }
 
-    /// Takes the count the store's host keeps for the row `id`
-    /// ([`HostCount`]): the store keeps it equal to the count its leases
-    /// on file book on that worker. Whether the store keeps it: `false`
-    /// for a row that is gone. The holder of a host's worker objects hands
-    /// one as it lays a row's object.
+    /// Gives the store its host's reader of a worker's count: for a
+    /// worker's id, the handle of the count the host keeps of that worker's
+    /// requests ([`HostCount`]), or none for a worker it keeps no count
+    /// of. A door of the leases asks it where a side books a worker, and
+    /// the file keeps the handle it answered: the side frees on that
+    /// handle and asks no second time. So a lease booked on a count frees
+    /// on that count, whatever the host answers for the id by then.
     ///
-    /// Kept beside the cell of the row's slot in the counts, the one the
-    /// leases' doors book. Under the workers lock, as the write that takes
-    /// a row is: no count is kept for a row that left.
-    pub fn host_count(&self, id: WorkerId, count: Box<dyn HostCount>) -> bool {
-        let workers = self.workers.lock();
-        let slot = workers.rows.get(&id).map(|held| held.slot);
-        slot.is_some_and(|slot| self.counts.beside(slot, count))
+    /// Given once: the first stays, and the answer says whether this one
+    /// was kept. A store given none books nothing, and so does a side
+    /// whose worker the reader answers none for.
+    ///
+    /// The reader is asked under a turn of the leases' files, or under no
+    /// lock of the store. It answers a handle it owns or none and steps no
+    /// count. It takes no door's turn, no document door's lock, no object's
+    /// mutation lock and no lock of the store. The crate's holder of worker
+    /// objects answers under its entries' read lock alone
+    /// (`Objects::count_of`, under the `worker-host` feature): the order of
+    /// the locks is said once there, at the holder's turn.
+    #[must_use = "the first reader stays: one the store did not keep is never asked"]
+    pub fn counted_by(
+        &self,
+        reader: impl Fn(WorkerId) -> Option<Arc<dyn HostCount>> + Send + Sync + 'static,
+    ) -> bool {
+        self.counted.set(Box::new(reader)).is_ok()
     }
 }
 
@@ -2276,8 +2257,6 @@ struct Leases {
     /// a pair, `issue_decided_pair`) and leave under one
     /// ([`Leases::leave`]): no other door lays or takes either.
     decodes: Decodes,
-    /// The store's counts, a cell a worker: what the leases on file book.
-    counts: Arc<InFlightCounts>,
     /// The block of the term's counter the file mints from, as far as it
     /// minted into it ([`MemoryStore::issue_decided`]).
     minted: Minted,
@@ -2351,20 +2330,20 @@ pub(crate) const ABANDONED: usize = 2;
 /// for the one it adds, so the queue shortens under any run of issues.
 const DUE_STEPS: usize = 4;
 
-/// A lease on file with the slot of the count it books on its worker: a
+/// A lease on file with the handle of the count it books on its worker: a
 /// single's lease whole, or the prefill part of a pair's.
 struct Held {
     record: LeaseRecord,
     /// `None` for a lease on a worker that is no member when the lease was
-    /// written or moved ([`Slots::of`]): it books no row a decision reads.
-    /// A pair's prefill side that ended books none.
-    booked: Option<WorkerSlot>,
+    /// written or moved ([`Counts::of`]): it books no count a decision
+    /// reads. A pair's prefill side that ended books none.
+    booked: Option<Count>,
     /// The place of a pair's decode side in the file's list
     /// ([`Decodes`]), read where the record carries the mark of a pair's
     /// lease. A single's entry names no place of its own.
     decode: u32,
     /// Whether the lease's sides book their keys' requests in flight, each
-    /// on its worker's count ([`InFlightCounts::book`]): said once, where
+    /// on its worker's count ([`book`]): said once, where
     /// the lease is filed, so an end frees what the filing booked. A
     /// decision's lease counts where [`MemoryStore::issue_keyed`] files it,
     /// and a pair's decision always (`issue_decided_pair`). A
@@ -2373,12 +2352,11 @@ struct Held {
     keyed: bool,
 }
 
-/// The decode side of a pair's lease on file, with the slot of the count
-/// it books until it ends.
-#[derive(Clone, Copy)]
+/// The decode side of a pair's lease on file, with the handle of the
+/// count it books until it ends.
 struct FiledDecode {
     side: DecodeSide,
-    booked: Option<WorkerSlot>,
+    booked: Option<Count>,
     /// Whether the side started as chosen, kept after issue or dispatch.
     filed_chosen: bool,
     /// How many calls issued the side. An undo names the count it issued
@@ -2421,9 +2399,9 @@ type Replaced = (DecodeSide, Instant);
 pub(crate) type HeldPair = (WorkerId, Option<(WorkerId, u16)>, (Session, WorkerId), u64);
 
 impl FiledDecode {
-    /// `side` as a door files it with `booked`, the slot of its worker's
+    /// `side` as a door files it with `booked`, the handle of its worker's
     /// count. Only a live side books a count at filing.
-    fn laid(side: DecodeSide, booked: Option<WorkerSlot>) -> Self {
+    fn laid(side: DecodeSide, booked: Option<Count>) -> Self {
         let booked = booked.filter(|_| side.state.is_live());
         let filed_chosen = side.state.is_chosen();
         Self {
@@ -2581,9 +2559,9 @@ impl Decodes {
     }
 }
 
-/// A pair's decode side with the slot of its worker's count, as a door
+/// A pair's decode side with the handle of its worker's count, as a door
 /// that files a pair is handed them; `None` files a single's lease.
-type Paired = Option<(DecodeSide, Option<WorkerSlot>)>;
+type Paired = Option<(DecodeSide, Option<Count>)>;
 
 /// Whether `side` of the lease `found` waits for its dispatch: a single's
 /// lease is its one lease under any side.
@@ -2621,22 +2599,82 @@ fn state_after_deadline(state: LeaseState) -> LeaseState {
     }
 }
 
-/// Moves a side's booking to the slot `to`: the count it booked is free
-/// and `to`'s is booked, and with them the count of `session` on each,
-/// where the side counts for its key.
-fn rebook(
-    counts: &InFlightCounts,
-    booked: &mut Option<WorkerSlot>,
-    to: Option<WorkerSlot>,
-    session: Session,
+/// The handle of one worker's count of requests in flight, as a lease's
+/// file keeps it from the side's booking to its end.
+type Count = Arc<dyn HostCount>;
+
+/// The host's reader of a worker's count by the worker's id
+/// ([`MemoryStore::counted_by`]).
+type CountOf = Box<dyn Fn(WorkerId) -> Option<Count> + Send + Sync>;
+
+/// One lease more books the worker of `count`, in one atomic step of the
+/// host's own count. The turn of a leases' file orders that file's
+/// writers alone, and two files book one worker where it serves two
+/// models: neither step is lost under the other. `session` is the
+/// lease's where the lease counts for its key: the count takes the
+/// session's step too. A lease that counts for no key names
+/// [`Session::NONE`].
+fn book(count: &dyn HostCount, session: Session) {
+    count.booked();
+    if !session.is_none() {
+        count.session_booked(session);
+    }
+}
+
+/// One lease that booked the worker of `count` books it no longer: the
+/// twin of [`book`], on the handle the booking kept. `session` is the one
+/// its booking named.
+fn free(count: &dyn HostCount, session: Session) {
+    count.freed();
+    if !session.is_none() {
+        count.session_freed(session);
+    }
+}
+
+/// What the sides of a lease take of the counts as they are laid on file:
+/// `record` books `booked`, its worker's count, and `decode`, the side laid
+/// beside it, books its own ([`book_decode`]). Where the lease counts for
+/// its key (`counts`) the record books the key's too ([`keyed`]). Each
+/// handle is the one the file keeps for its side: the side frees on it.
+fn book_laid(
+    record: &LeaseRecord,
+    booked: Option<&dyn HostCount>,
+    decode: Option<&FiledDecode>,
+    counts: bool,
 ) {
-    let first = *booked;
-    *booked = to;
-    counts.moved(first, to, session);
+    if let Some(booked) = booked {
+        book(booked, keyed(counts, record));
+    }
+    if let Some(decode) = decode {
+        book_decode(decode, counts);
+    }
+}
+
+/// `decode`, a decode side on its way into its place, books its worker's
+/// count where it is filed live, and where the lease counts for its key
+/// (`counts`) the key's ([`keyed_decode`]).
+fn book_decode(decode: &FiledDecode, counts: bool) {
+    if let Some(booked) = &decode.booked {
+        book(booked.as_ref(), keyed_decode(counts, &decode.side));
+    }
+}
+
+/// Moves a side's booking to `to`, the handle of another worker's count:
+/// `to` is booked before the count the side booked is free, and with them
+/// the count of `session` on each, where the side counts for its key. A
+/// reader that reads the worker the booking leaves and then the worker it
+/// goes to counts the request on one of the two or on both.
+fn rebook(booked: &mut Option<Count>, to: Option<Count>, session: Session) {
+    if let Some(to) = &to {
+        book(to.as_ref(), session);
+    }
+    if let Some(first) = mem::replace(booked, to) {
+        free(first.as_ref(), session);
+    }
 }
 
 /// The session `record`'s own part books for on its worker's count
-/// ([`InFlightCounts::book`]): its key's where its lease counts for its
+/// ([`book`]): its key's where its lease counts for its
 /// key (`counts`, [`Held::keyed`]), and none where it does not. A
 /// single's lease counts while it is on file, and a pair's prefill part
 /// while it lives, as each books its worker's count ([`marked`]). What
@@ -2667,12 +2705,11 @@ fn keyed_decode(counts: bool, decode: &DecodeSide) -> Session {
 impl Leases {
     /// An empty file under `term`, sharing its deadline hint with the
     /// file that owns its turn.
-    fn empty(term: u64, counts: Arc<InFlightCounts>, origin: Instant) -> Self {
+    fn empty(term: u64, origin: Instant) -> Self {
         Self {
             term,
             records: HashMap::default(),
             decodes: Decodes::default(),
-            counts,
             minted: Minted::default(),
             due: VecDeque::new(),
             next_due: Arc::new(NextDue::new(origin)),
@@ -2695,23 +2732,19 @@ impl Leases {
         Some(LeaseId(term << LeaseId::MINTED_UNDER | u64::from(counter)))
     }
 
-    /// Files `record` under `key` with `booked`, the slot of the count it
+    /// Files `record` under `key` with `booked`, the handle of the count it
     /// books: a single's lease, or with `pair` the prefill part of a
     /// pair's beside its decode side. A record on file under that key
     /// gives its counts back first.
-    fn file(
-        &mut self,
-        key: Key,
-        mut record: LeaseRecord,
-        booked: Option<WorkerSlot>,
-        pair: Paired,
-    ) {
+    fn file(&mut self, key: Key, mut record: LeaseRecord, booked: Option<Count>, pair: Paired) {
         self.end(&key);
         let booked = marked(&mut record, booked, &pair);
         let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
-        let decode = side.map_or(0, |side| self.decodes.lay(key, side));
         // A record filed whole says nothing of its decision: it counts
         // for its key wherever it has one.
+        book_laid(&record, booked.as_deref(), side.as_ref(), true);
+        self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
+        let decode = side.map_or(0, |side| self.decodes.lay(key, side));
         let held = Held {
             record,
             booked,
@@ -2719,36 +2752,14 @@ impl Leases {
             keyed: true,
         };
         self.records.insert(key, held);
-        self.laid(key, &record, booked, true);
-        if let Some(side) = side {
-            self.decode_laid(key, &record, &side, true);
-        }
     }
 
-    /// What a record just laid on file takes: it books `booked`, its
-    /// worker's count, and where its lease counts for its key (`counts`)
-    /// the key's ([`keyed`]), and its dispatch deadline is queued where it
-    /// is filed as issued.
-    fn laid(&mut self, key: Key, record: &LeaseRecord, booked: Option<WorkerSlot>, counts: bool) {
-        if let Some(booked) = booked {
-            self.counts.book(booked, keyed(counts, record));
-        }
-        if record.state.is_issued() {
-            self.queue(record.dispatch_deadline, key);
-        }
-    }
-
-    /// What `decode`, the decode side just laid beside `record` under
-    /// `key`, takes: it books its worker's count where it is filed live,
-    /// and where the lease counts for its key (`counts`) the key's
-    /// ([`keyed_decode`]), and the lease's dispatch deadline is queued for
-    /// it where the record's own filing queued none: a lease takes one
-    /// place of the queue.
-    fn decode_laid(&mut self, key: Key, record: &LeaseRecord, decode: &FiledDecode, counts: bool) {
-        if let Some(booked) = decode.booked {
-            self.counts.book(booked, keyed_decode(counts, &decode.side));
-        }
-        if decode.side.state.is_issued() && !record.state.is_issued() {
+    /// Queues the dispatch deadline of the lease laid under `key` where a
+    /// side of it is filed as issued: `record`, or `decode`, the side laid
+    /// beside it. A lease takes one place of the queue.
+    fn queue_laid(&mut self, key: Key, record: &LeaseRecord, decode: Option<&DecodeSide>) {
+        let issued = record.state.is_issued() || decode.is_some_and(|side| side.state.is_issued());
+        if issued {
             self.queue(record.dispatch_deadline, key);
         }
     }
@@ -2814,7 +2825,7 @@ impl Leases {
         held.record.dispatch_deadline = deadline;
         let ended = !held.record.state.is_live() && !decode.side.state.is_live();
         if let Some(booked) = decode.booked.take() {
-            self.counts.free(booked, side_key);
+            free(booked.as_ref(), side_key);
         }
         if ended {
             let held = entry.remove();
@@ -2831,7 +2842,7 @@ impl Leases {
         &mut self,
         key: Key,
         mut decode: DecodeSide,
-        booked: Option<WorkerSlot>,
+        booked: Option<Count>,
         now: Instant,
     ) -> Result<(crate::tracking::Lease, DecodeIssue), DecodeRefused> {
         let (held, found) = self.chosen_decode(&key)?;
@@ -2847,12 +2858,14 @@ impl Leases {
             issues: count,
             ..*found
         };
-        *found = laid;
         held.record.dispatch_deadline = now + DISPATCH_TTL;
         let (record, keyed) = (held.record, held.keyed);
+        // The side books the handle its place takes with it.
+        book_decode(&laid, keyed);
+        *found = laid;
         #[cfg(feature = "controller")]
         self.decodes.keep(kept.0, key, kept.1);
-        self.decode_laid(key, &record, &laid, keyed);
+        self.queue_laid(key, &record, Some(&decode));
         Ok((decode.lease(&record.lease), DecodeIssue(count)))
     }
 
@@ -2909,8 +2922,8 @@ impl Leases {
         key: &Key,
         shape: impl FnOnce(Held, Option<DecodeSide>) -> T,
     ) -> T {
-        if let Some(booked) = held.booked {
-            self.counts.free(booked, keyed(held.keyed, &held.record));
+        if let Some(booked) = &held.booked {
+            free(booked.as_ref(), keyed(held.keyed, &held.record));
         }
         let decode = if held.record.decode.is_some() {
             self.unpaired(held.decode, key, held.keyed)
@@ -2927,8 +2940,8 @@ impl Leases {
     #[inline(never)]
     fn unpaired(&mut self, at: u32, key: &Key, counts: bool) -> Option<DecodeSide> {
         let decode = self.decodes.take(at, key)?;
-        if let Some(booked) = decode.booked {
-            self.counts.free(booked, keyed_decode(counts, &decode.side));
+        if let Some(booked) = &decode.booked {
+            free(booked.as_ref(), keyed_decode(counts, &decode.side));
         }
         Some(decode.side)
     }
@@ -2969,7 +2982,7 @@ impl Leases {
     #[inline(always)]
     fn dispatched(
         &mut self,
-        slots: Slots<'_>,
+        counts: Counts<'_>,
         key: &Key,
         dispatch: Dispatch,
         at: Instant,
@@ -2982,7 +2995,7 @@ impl Leases {
         if held.record.decode.is_some() {
             if let Some(decode) = self.decodes.get_mut(held.decode, key) {
                 found.decode = Some(decode.side);
-                Self::dispatched_side(slots, &self.counts, held, decode, dispatch, at);
+                Self::dispatched_side(counts, held, decode, dispatch, at);
             }
             return Some(found);
         }
@@ -2999,14 +3012,12 @@ impl Leases {
             return Some(found);
         };
         if target != held.record.target {
-            let first = held.booked;
-            held.booked = slots.of(target);
             let session = if held.keyed {
                 held.record.lease.session
             } else {
                 Session::NONE
             };
-            self.counts.moved(first, held.booked, session);
+            rebook(&mut held.booked, counts.of(target), session);
             held.record.target = target;
         }
         held.record.lease.target_index = dispatch.target_index;
@@ -3019,8 +3030,7 @@ impl Leases {
     /// that names one, and stays chosen at an index its pick holds no
     /// target at.
     fn dispatched_side(
-        slots: Slots<'_>,
-        counts: &InFlightCounts,
+        counts: Counts<'_>,
         held: &mut Held,
         decode: &mut FiledDecode,
         dispatch: Dispatch,
@@ -3042,13 +3052,12 @@ impl Leases {
                 side.state = LeaseState::Dispatched { at };
                 if let Some((target, _)) = named {
                     if target != side.target {
-                        let to = slots.of(target);
                         let session = if held.keyed {
                             side.session
                         } else {
                             Session::NONE
                         };
-                        rebook(counts, &mut decode.booked, to, session);
+                        rebook(&mut decode.booked, counts.of(target), session);
                         side.target = target;
                     }
                     side.target_index = dispatch.target_index;
@@ -3065,9 +3074,9 @@ impl Leases {
                 side.target = target;
                 side.target_index = dispatch.target_index;
                 side.state = LeaseState::Dispatched { at };
-                decode.booked = slots.of(side.target);
-                if let Some(booked) = decode.booked {
-                    counts.book(booked, keyed_decode(held.keyed, side));
+                decode.booked = counts.of(side.target);
+                if let Some(booked) = &decode.booked {
+                    book(booked.as_ref(), keyed_decode(held.keyed, side));
                 }
             }
             _ => {}
@@ -3128,7 +3137,7 @@ impl Leases {
         }
         *state = ended;
         if let Some(booked) = booked.take() {
-            self.counts.free(booked, side_key);
+            free(booked.as_ref(), side_key);
         }
         if !held.record.state.is_live() && !decode.side.state.is_live() {
             let held = entry.remove();
@@ -3292,18 +3301,14 @@ impl Leases {
     }
 }
 
-/// Marks `record` as a door files it, in place, and gives the slot it
+/// Marks `record` as a door files it, in place, and gives the handle it
 /// books: with `pair` the record takes the mark of a pair's lease, and a
 /// prefill side that ended books none; a
 /// record alone is a single's and carries no mark. A pair's record states
 /// no word of a request kept from its profile, whatever its caller wrote
 /// ([`LeaseRecord::untold`]): both sides of a pair are told. In place: the
 /// record is not copied on its way to the file.
-fn marked(
-    record: &mut LeaseRecord,
-    booked: Option<WorkerSlot>,
-    pair: &Paired,
-) -> Option<WorkerSlot> {
+fn marked(record: &mut LeaseRecord, booked: Option<Count>, pair: &Paired) -> Option<Count> {
     record.decode = pair.as_ref().map(|_| DecodeMark);
     record.untold &= pair.is_none();
     booked.filter(|_| pair.is_none() || record.state.is_live())
@@ -3312,9 +3317,9 @@ fn marked(
 impl MemoryStore {
     /// Issues the lease of one decision made under `record.term`, the
     /// store's own term: the store mints its id ([`Leases::mint`]), files
-    /// the record under it and books `booked`, the slot of the record's
-    /// target's count as the decision's own world names it
-    /// ([`StoreSnapshot::booked_of`]). `Ok` is the lease as filed, with its id.
+    /// the record under it and books the count its host keeps of the
+    /// record's target ([`Self::counted_by`]). `Ok` is the lease as filed,
+    /// with its id.
     ///
     /// # Errors
     ///
@@ -3340,17 +3345,15 @@ impl MemoryStore {
     pub(crate) fn issue_decided(
         &self,
         record: LeaseRecord,
-        booked: Option<WorkerSlot>,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
-        self.issue_minted(record, booked, None, false, issued)
+        self.issue_minted(record, None, false, issued)
     }
 
     /// Issues the two leases of one pair's decision under the one id the
     /// store mints: [`Self::issue_keyed`] for `record`, the prefill
     /// part, with `side`, the decode side, laid beside it under the same
-    /// hold of the turn. `booked` holds the slots of the counts the sides
-    /// book, the prefill's first. `issued` hears the prefill and then the
+    /// hold of the turn. `issued` hears the prefill and then the
     /// decode if it was issued. `Ok` is the prefill side's lease.
     ///
     /// The lease counts for each side's key, under any sessions rule and
@@ -3369,24 +3372,25 @@ impl MemoryStore {
         &self,
         record: LeaseRecord,
         side: DecodeSide,
-        [booked, decode]: [Option<WorkerSlot>; 2],
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
-        self.issue_minted(record, booked, Some((side, decode)), true, issued)
+        self.issue_minted(record, Some(side), true, issued)
     }
 
-    /// [`MemoryStore::issue_decode`] with the slot from the decision's world.
-    /// The `issued` callback hears the decode lease under the file's turn.
+    /// [`MemoryStore::issue_decode`] for a caller that tells the issue:
+    /// the `issued` callback hears the decode lease under the file's turn.
     /// The lease comes with the issue's count, for a caller that may undo
     /// it ([`Self::unissue_decode`]).
     pub(crate) fn issue_decided_decode(
         &self,
         gateway: GatewayId,
         lease: LeaseId,
-        (decode, booked): (DecodeSide, Option<WorkerSlot>),
+        decode: DecodeSide,
         now: Instant,
         issued: impl FnOnce(&crate::tracking::Lease),
     ) -> Result<(crate::tracking::Lease, DecodeIssue), DecodeRefused> {
+        // The handle of the side's count: asked before the turn is taken.
+        let booked = self.counts().of(decode.target);
         let mut leases = self.turn_of(self.file_of(lease));
         let (lease, issue) = leases.issue_decode((gateway, lease), decode, booked, now)?;
         issued(&lease);
@@ -3397,7 +3401,7 @@ impl MemoryStore {
     /// sessions rule and under none: the lease books one request of its key
     /// on its worker until it leaves the file, whatever the decision did
     /// with the key's pin, and the worker's count of the key's requests
-    /// steps with the lease's own ([`InFlightCounts::book`]). A pair's
+    /// steps with the lease's own ([`book`]). A pair's
     /// decision counts for each side's key (`issue_decided_pair`). The
     /// lease of any other decision books no key.
     ///
@@ -3411,10 +3415,9 @@ impl MemoryStore {
     pub(crate) fn issue_keyed(
         &self,
         record: LeaseRecord,
-        booked: Option<WorkerSlot>,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
-        self.issue_minted(record, booked, None, true, issued)
+        self.issue_minted(record, None, true, issued)
     }
 
     /// Takes back the issue that stands of the decode side of `gateway`'s
@@ -3595,13 +3598,18 @@ impl MemoryStore {
     fn issue_minted(
         &self,
         mut record: LeaseRecord,
-        booked: Option<WorkerSlot>,
-        pair: Paired,
+        pair: Option<DecodeSide>,
         keyed: bool,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
         use std::collections::hash_map::Entry;
 
+        // The handle of each side's count, asked of the host's reader
+        // before the turn is taken. A side filed chosen asks none.
+        let counts = self.counts();
+        let booked = counts.of(record.target);
+        let told = pair;
+        let pair: Paired = pair.map(|side| (side, counts.of_side(&side)));
         // The file of the decider that issues, under its turn: what is
         // handed is applied, and the due leases ended and told, where the
         // caller may act at that file.
@@ -3625,8 +3633,10 @@ impl MemoryStore {
             let key = (record.gateway, record.lease.id);
             // An id on file already is a restored lease's: the next one.
             if let Entry::Vacant(entry) = on_file.records.entry(key) {
-                // The decode side is laid under the lease's own key, and
-                // the record's entry names its place.
+                // Each side books the handle the file takes with it. The
+                // decode side is laid under the lease's own key, and the
+                // record's entry names its place.
+                book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
                 let decode = side.map_or(0, |side| on_file.decodes.lay(key, side));
                 entry.insert(Held {
                     record,
@@ -3637,15 +3647,12 @@ impl MemoryStore {
                 break key;
             }
         };
-        leases.laid(key, &record, booked, keyed);
-        if let Some(side) = side {
-            leases.decode_laid(key, &record, &side, keyed);
-        }
+        leases.queue_laid(key, &record, told.as_ref());
         // The file's write and its tell under one hold of the turn: the
         // lease is told issued before any holder can end it. The decode
         // is told after the prefill when both are issued together.
         issued(&record.lease);
-        if let Some((side, _)) = pair.filter(|(side, _)| side.state.is_issued()) {
+        if let Some(side) = told.filter(|side| side.state.is_issued()) {
             issued(&side.lease(&record.lease));
         }
         // A second lease is looked for where a first one was ended: a
@@ -3739,13 +3746,8 @@ impl MemoryStore {
         // them would go with its file.
         let empty = self.files.iter().all(|file| file.take().records.is_empty());
         assert!(empty, "a store's files are laid before a lease is filed");
-        let (term, counts) = {
-            let leases = self.files[0].take();
-            (leases.term, Arc::clone(&leases.counts))
-        };
-        let files = turn::Files::of(deciders, &self.files, || {
-            Leases::empty(term, Arc::clone(&counts), self.origin)
-        });
+        let term = self.files[0].take().term;
+        let files = turn::Files::of(deciders, &self.files, || Leases::empty(term, self.origin));
         self.files = files;
         self
     }
@@ -3818,66 +3820,63 @@ impl MemoryStore {
     }
 }
 
-/// Where a door of the leases reads the slot of a worker's count: the
-/// store's standing world, and its table of the members no world lists
-/// yet. One word, the store's own: the dispatch arm carries it under
-/// every take of a turn.
+/// Where a door of the leases asks the handle of a worker's count: the
+/// reader the store's host gave ([`MemoryStore::counted_by`]). One word,
+/// the store's own: the dispatch arm carries it under every take of a
+/// turn.
 #[derive(Clone, Copy)]
-struct Slots<'a>(&'a MemoryStore);
+struct Counts<'a>(&'a MemoryStore);
 
-impl Slots<'_> {
-    /// The slot of `target`'s count: `None` for a worker that is no
-    /// member. The standing world names a member's slot from its first
-    /// build on, in a pool or in none, and such a target takes no lock.
-    /// Inlined into each door: a named target's read costs the door no
-    /// call, one read for each lease it files.
-    #[inline(always)]
-    fn of(self, target: WorkerId) -> Option<WorkerSlot> {
-        if let Some(slot) = self.0.world.load().booked_of(target) {
-            return Some(slot);
-        }
-        self.filed(target)
+impl Counts<'_> {
+    /// The handle of `target`'s count: none for a worker the host keeps
+    /// no count of, and none from a store whose host gave no reader.
+    /// Asked once for each side that books, where it books: the file
+    /// keeps the answer, and the side frees on it.
+    #[inline]
+    fn of(self, target: WorkerId) -> Option<Count> {
+        self.0.counted.get().and_then(|reader| reader(target))
     }
 
-    /// The slot of a target the standing world does not name. A member
-    /// inside its registration window is read from the table its write
-    /// filed it in. A build publishes before it empties the table, so a
-    /// target the table no longer holds is read off the world again.
-    /// The table's lock is a leaf, taken under the turn or with no lock
-    /// held.
-    #[cold]
-    fn filed(self, target: WorkerId) -> Option<WorkerSlot> {
-        let filed = {
-            let joined = self.0.joined.lock();
-            joined
-                .iter()
-                .find(|&&(id, _)| id == target)
-                .map(|&(_, slot)| slot)
-        };
-        filed.or_else(|| self.0.world.load().booked_of(target))
+    /// The handle `side`, a pair's decode side, books at its filing: a
+    /// live side's. A side filed chosen books none until its issue or its
+    /// dispatch, and asks none.
+    #[inline]
+    fn of_side(self, side: &DecodeSide) -> Option<Count> {
+        if side.state.is_live() {
+            self.of(side.target)
+        } else {
+            None
+        }
     }
 }
 
 impl MemoryStore {
-    /// The reader of the leases' doors ([`Slots::of`]).
-    fn slots(&self) -> Slots<'_> {
-        Slots(self)
+    /// The reader of the leases' doors ([`Counts::of`]).
+    fn counts(&self) -> Counts<'_> {
+        Counts(self)
     }
 
-    /// The slot of a target the world a decision read does not list,
-    /// where its registration filed one ([`Slots::filed`]). A decision
-    /// over worker objects can pick a member inside its registration
-    /// window: the objects follow a registration as its write lands, a
-    /// build ahead of the world that lists it. It can pick a worker whose
-    /// row a removal took too, until the object ends: the slot is found
-    /// here until the removal's build publishes, and that of a worker no
-    /// build had listed until that build empties the table. From there
-    /// neither the table nor the standing world names the worker: `None`,
-    /// and a decision whose own world does not name it either files no
-    /// lease for a side it issues on the pick.
+    /// Whether the store lists `target`, a worker the world a decision
+    /// read does not list: in its table of the members that joined since
+    /// the last membership build, then in the world that stands. A
+    /// decision over worker objects can pick a member inside its
+    /// registration window: the objects follow a registration as its write
+    /// lands, a build ahead of the world that lists it. It can pick a
+    /// worker whose row a removal took too, until the object ends: such a
+    /// worker is listed here until the removal's build publishes, and one
+    /// no build had listed until that build empties the table. From there
+    /// neither the table nor the standing world lists the worker, and a
+    /// decision whose own world does not list it either files no lease for
+    /// a side it issues on the pick.
+    ///
+    /// A build publishes before it empties the table, so a target the
+    /// table no longer holds is read off the world again. The table's lock
+    /// is a leaf, taken with no lock held.
     #[cfg(feature = "controller")]
-    pub(crate) fn filed_slot(&self, target: WorkerId) -> Option<WorkerSlot> {
-        self.slots().filed(target)
+    #[cold]
+    pub(crate) fn lists(&self, target: WorkerId) -> bool {
+        let joined = self.joined.lock().contains(&target);
+        joined || self.world.load().lists(target)
     }
 
     /// The term the calling decider's own file stands under
@@ -3890,22 +3889,12 @@ impl MemoryStore {
         self.files[self.acting()].take().term
     }
 
-    /// Gives the member a membership write files its slot in the counts,
-    /// and files it for the leases' doors until a world lists it. Called
-    /// under the workers lock, by the write that makes the member's row.
-    fn join(&self, id: WorkerId) -> WorkerSlot {
-        let slot = self.counts.claim();
-        self.joined.lock().push((id, slot));
-        slot
-    }
-
-    /// The row of a member that left the store, its slot told so: the
-    /// count its host handed for it gives up the leases that stand and
-    /// goes ([`InFlightCounts::left`]). Called under the workers lock, by
-    /// the write that takes the member's row.
-    fn row_left(&self, held: Row) -> WorkerRow {
-        self.counts.left(held.slot);
-        held.row
+    /// Files the member a membership write made, by its id, until a world
+    /// lists it: a decision that picked it finds it here ([`Self::lists`]).
+    /// Called under the workers lock, by the write that makes the member's
+    /// row.
+    fn join(&self, id: WorkerId) {
+        self.joined.lock().push(id);
     }
 
     /// Empties the table of the members no world named. Called behind
@@ -3967,7 +3956,7 @@ impl MemoryStore {
     fn issue_filed(
         &self,
         record: LeaseRecord,
-        booked: Option<WorkerSlot>,
+        booked: Option<Count>,
         pair: Paired,
     ) -> Result<(), LeaseRefused> {
         // The file the id names for good, asked under a file's turn: a
@@ -4044,9 +4033,9 @@ impl MemoryStore {
     /// Files `record`, a single's lease. A record alone is a single's: the
     /// mark of a pair's lease is cleared on it.
     pub fn issue(&self, record: LeaseRecord) -> Result<(), LeaseRefused> {
-        // The slot of the record's target's count: read before the turn is
-        // taken.
-        let booked = self.slots().of(record.target);
+        // The handle of the record's target's count: asked before the turn
+        // is taken.
+        let booked = self.counts().of(record.target);
         self.issue_filed(record, booked, None)
     }
 
@@ -4056,10 +4045,10 @@ impl MemoryStore {
     /// a dispatch deadline of its own. A pair that is handed to another
     /// store travels by this door, with its decode side.
     pub fn issue_pair(&self, record: LeaseRecord, decode: DecodeSide) -> Result<(), LeaseRefused> {
-        // The slot of each side's count, read as a single's.
-        let slots = self.slots();
-        let booked = slots.of(record.target);
-        let pair = (decode, slots.of(decode.target));
+        // The handle of each side's count, asked as a single's.
+        let counts = self.counts();
+        let booked = counts.of(record.target);
+        let pair = (decode, counts.of_side(&decode));
         self.issue_filed(record, booked, Some(pair))
     }
 
@@ -4077,8 +4066,7 @@ impl MemoryStore {
         decode: DecodeSide,
         now: Instant,
     ) -> Result<(), DecodeRefused> {
-        let booked = self.slots().of(decode.target);
-        self.issue_decided_decode(gateway, lease, (decode, booked), now, |_| ())
+        self.issue_decided_decode(gateway, lease, decode, now, |_| ())
             .map(|_| ())
     }
 
@@ -4100,7 +4088,7 @@ impl MemoryStore {
         at: Instant,
     ) -> bool {
         self.turn_of(self.file_of(lease))
-            .dispatched(self.slots(), &(gateway, lease), dispatch, at)
+            .dispatched(self.counts(), &(gateway, lease), dispatch, at)
             // A pair needs its decode place even to dispatch its prefill.
             .is_some_and(|found| found.record.decode.is_none() || found.decode.is_some())
     }
@@ -4170,10 +4158,9 @@ impl MemoryStore {
     /// page lists no decode side, and the mark of a pair's lease is
     /// cleared on what it lists.
     pub fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize {
-        // A page may list a lease on a member whose first build is owed:
-        // its slot is read where its write filed it, so each lease the
-        // pages list books its worker's count and no build is asked for.
-        let slots = self.slots();
+        // Each lease the pages list books the count its host keeps of its
+        // worker, asked under the file's turn: no build is asked for.
+        let counts = self.counts();
         // Each file's turn in the files' order, one at a time: the
         // gateway's leases there go, and the records its ids name are
         // filed. A record whose id names no file yet is filed in none
@@ -4192,7 +4179,7 @@ impl MemoryStore {
                 if record.gateway != gateway || record.term > term || !here {
                     continue;
                 }
-                let booked = slots.of(record.target);
+                let booked = counts.of(record.target);
                 leases.file((gateway, record.lease.id), *record, booked, None);
             }
             held += leases.of(gateway).len();

@@ -886,7 +886,8 @@ fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant)
     // asks for one.
     store.publish_now();
     let world = store.snapshot();
-    assert!(world.booked_of(worker).is_some(), "the worker is published");
+    let listed = store.row(worker).is_some() && !store.unlisted(worker);
+    assert!(listed, "the worker is published");
     let vetoes = world.gateway_vetoes(gateway);
     let veto = vetoes.standing_among(&[(worker, 0)], now).next();
     veto.map_or((false, false), |veto| (veto.held, true))

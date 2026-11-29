@@ -40,6 +40,18 @@ impl MemoryStore {
         self.joined.lock().len()
     }
 
+    /// Whether `id` joined since the last membership build: no world
+    /// lists it yet.
+    pub(crate) fn unlisted(&self, id: WorkerId) -> bool {
+        self.joined.lock().contains(&id)
+    }
+
+    /// What the store's reader of counts answers for `id` now: the handle
+    /// a side that books `id` here would keep. No entry tells it.
+    pub(in crate::store) fn asked_count(&self, id: WorkerId) -> Option<Arc<dyn HostCount>> {
+        self.counts().of(id)
+    }
+
     /// Whether no lock a journaled write takes is held at this instant:
     /// the membership lock, the turn of the leases' file and the load lock,
     /// each tried.
@@ -56,12 +68,6 @@ impl MemoryStore {
     pub(crate) fn spend_ids(&self, left: u32) {
         let mut leases = self.turn_of(0);
         leases.minted = self.blocks.spend(leases.term, left, 0);
-    }
-
-    /// The count at `slot`, as the store's counts read it.
-    #[cfg(feature = "controller")]
-    pub(crate) fn booked_at(&self, slot: WorkerSlot) -> u32 {
-        self.counts.of(&[slot]).sum()
     }
 
     /// The terms whose tables the blocks keep, the newest first: no door
@@ -253,7 +259,7 @@ fn the_lease_sweep_takes_only_a_file_with_a_due_lease() {
     };
     let _acting = DecisionSlot::new(173).enter();
     let issued = store
-        .issue_decided(record, None, |_| {})
+        .issue_decided(record, |_| {})
         .expect("the lease is filed");
     clear_takes();
     let ended = MemoryStore::expire(&store, record.dispatch_deadline);
@@ -293,7 +299,7 @@ fn a_file_is_asked_once_and_then_at_the_deadline_the_sweep_read() {
     MemoryStore::set_term(&store, 1);
     let _acting = DecisionSlot::new(173).enter();
     let file = |request: u64, millis: u64| {
-        let filed = store.issue_decided(waiting(now, request, after(millis)), None, |_| {});
+        let filed = store.issue_decided(waiting(now, request, after(millis)), |_| {});
         filed.expect("the lease is filed")
     };
     file(1, 1_000);
@@ -332,7 +338,7 @@ fn a_file_its_host_has_not_settled_is_asked_once_before_its_deadline() {
     let now = Instant::now();
     let after = |millis: u64| now + Duration::from_millis(millis);
     MemoryStore::set_term(&store, 1);
-    let filed = store.issue_decided(waiting(now, 1, after(1_000)), None, |_| {});
+    let filed = store.issue_decided(waiting(now, 1, after(1_000)), |_| {});
     filed.expect("the lease is filed");
     clear_takes();
     for millis in [100, 200, 300] {
@@ -355,7 +361,7 @@ fn the_sweep_takes_no_turn_of_a_file_whose_decider_works() {
     let now = Instant::now();
     let due = now + Duration::from_secs(1);
     MemoryStore::set_term(&store, 1);
-    let filed = store.issue_decided(waiting(now, 1, due), None, |_| {});
+    let filed = store.issue_decided(waiting(now, 1, due), |_| {});
     filed.expect("the lease is filed");
     let place = store.at_work();
     store.files[0].clear_takes();
@@ -409,7 +415,7 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
     let now = Instant::now();
     let due = now + Duration::from_secs(1);
     MemoryStore::set_term(&store, 1);
-    let filed = store.issue_decided(waiting(now, 1, due), None, |_| {});
+    let filed = store.issue_decided(waiting(now, 1, due), |_| {});
     filed.expect("the lease is filed");
     let file = &store.files[0];
     let held = file.take();

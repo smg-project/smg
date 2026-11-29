@@ -69,8 +69,8 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
     ("epoch", Read),
     // A count is of the replica's own worker object: no journal names it.
     (
-        "host_count",
-        Rebuilt("each replica's holder hands its own worker objects"),
+        "counted_by",
+        Rebuilt("each replica's holder answers for its own worker objects"),
     ),
     // A gateway's vetoes.
     ("gateway_veto", Rebuilt(HELLO)),

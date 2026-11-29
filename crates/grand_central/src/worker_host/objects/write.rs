@@ -17,24 +17,23 @@
 //!
 //! The store is told first, and the registry is written behind its yes.
 //! A row's object is built ahead of the store's word and put behind it:
-//! the store's write files the member's count slot, which a lease books
-//! the moment a decision picks the worker off the registry. A removal's
-//! object leaves the registry behind the store's word too, as the old
-//! object of a key's next life does. A build cannot fail, so the store is
-//! never told a change whose object was not built.
+//! the store's write files the member, and a lease is filed on a member
+//! alone, the moment a decision picks the worker off the registry. A
+//! removal's object leaves the registry behind the store's word too, as
+//! the old object of a key's next life does. A build cannot fail, so the
+//! store is never told a change whose object was not built.
 //!
 //! So an object that leaves outlives its row for a moment. The moment
 //! opens inside the store's write, where the row leaves the table. The
-//! same write then has the row's count give up the leases it held, and
-//! pays the removal's own build: the world it publishes holds the worker
-//! in no pool, and no veto of a gateway on it. The moment lasts until
-//! the registry's removal makes a ready worker not ready, which it does
-//! under the worker's own lock and ahead of taking the object out. A
-//! status call can hold that lock. In the moment the worker stands in the
-//! lists a decision is lent, in the status its object states. Behind the
-//! count's step the object counts no lease that stands on it, so a rule
-//! that places by the fewest requests reads none on it. A list lent ahead
-//! of the object's end holds the worker.
+//! same write pays the removal's own build: the world it publishes does
+//! not list the worker, and holds no veto of a gateway on it. The moment
+//! lasts until the registry's removal makes a ready worker not ready,
+//! which it does under the worker's own lock and ahead of taking the
+//! object out. A status call can hold that lock. In the moment the worker
+//! stands in the lists a decision is lent, in the status its object
+//! states. The object counts each lease that stands on it until that
+//! lease ends, so a rule that places by the fewest requests reads them on
+//! it. A list lent ahead of the object's end holds the worker.
 //!
 //! The holder counts the removal from ahead of the store's write to the
 //! object's end ([`Objects::leaving`]). It counts a key's next life and a
@@ -43,14 +42,14 @@
 //! world. Where it reads a write, it takes no worker of a list that is no
 //! member of the store. So under the world the removal published it
 //! names the leaving worker on no target. A decision under a world that
-//! lists the worker takes it under that world's vetoes, finds its slot
-//! there, and is filed as any member's is. What that lease files on the
-//! worker is on no host's count. A decision that reads no count, as a
-//! host's own does over the lists it is lent, can pick the worker in the
-//! moment.
+//! lists the worker takes it under that world's vetoes and is filed as
+//! any member's is. Its lease steps the object's count while the holder
+//! holds the object, and no count behind the object's end. A decision
+//! that reads no count, as a host's own does over the lists it is lent,
+//! can pick the worker in the moment.
 //!
 //! A controller's decision files no lease for a side it issues on a
-//! worker that neither its world nor the store's lookup names a slot for
+//! worker that neither its world nor the store's lookup lists
 //! ([`crate::store::LeaseRefused::NoMember`]). Where nothing else ended
 //! the decision, its request leaves as `Busy` with no reason.
 //!
@@ -318,7 +317,7 @@ impl<G: Generation> Objects<G> {
         }
         let told = store.follow_objects(change, Some(row.clone()), seen, left, term);
         if told {
-            self.put(store, row, built);
+            self.put(row, built);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);

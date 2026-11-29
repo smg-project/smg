@@ -728,16 +728,15 @@ fn later() -> Instant {
     Instant::now() + Duration::from_secs(READS.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
-/// The workers on file that the store's world names as members at `at`,
-/// by id: each holds a slot there. A world holds no row of a worker, and
-/// the rows of record are compared whole by the checkpoint.
+/// The workers on file that a world of the store lists at `at`, by id:
+/// none of them waits for a membership build. A world holds no row of a
+/// worker, and the rows of record are compared whole by the checkpoint.
 fn pool(store: &MemoryStore, at: Instant) -> Vec<WorkerId> {
     store.publish(at);
-    let world = store.snapshot();
     let on_file = store.checkpoint().rows;
     let mut ids: Vec<WorkerId> = on_file.iter().map(|row| row.id).collect();
     ids.sort_unstable();
-    ids.retain(|&id| world.booked_of(id).is_some());
+    ids.retain(|&id| !store.unlisted(id));
     ids
 }
 
