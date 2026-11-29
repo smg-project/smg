@@ -856,6 +856,7 @@ async fn the_openai_mode_loop_stops_a_turn_of_two_calls_at_an_allowance_of_one()
 /// not with an empty object.
 #[tokio::test]
 async fn a_call_closed_with_no_argument_delta_runs_with_its_closing_items_arguments() {
+    // No trigger text of the mock worker: its default turn, which streams the arguments.
     let streamed = openai_mode_tool_turn_events("stream the arguments of the call", None)
         .await
         .unwrap();
