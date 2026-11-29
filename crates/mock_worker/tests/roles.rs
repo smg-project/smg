@@ -1562,10 +1562,13 @@ async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
 
 #[tokio::test]
 async fn a_prefill_worker_refuses_a_rendezvous_naming_another_port() {
-    let bootstrap_port = free_port().expect("a free port");
-    let (client, _) = start(Role::Prefill, Some(bootstrap_port), None)
+    let (port, bootstrap_port, _server) =
+        start_handed(|port, bootstrap| worker_zero(port, Role::Prefill, Some(bootstrap)))
+            .await
+            .expect("the worker starts");
+    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
         .await
-        .expect("the worker starts");
+        .expect("connect to the mock worker");
     // Its decode partner would come to the named port for the handoff: a
     // port other than the one this worker bound is refused with both named.
     let elsewhere = client
@@ -1613,25 +1616,19 @@ async fn start_tokenspeed_encoder(
     String,
     String,
 )> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
-    let port = listener.local_addr().context("listener address")?.port();
-    let cfg = Config {
+    // The bootstrap listener is bound here and handed over as it stands: no
+    // other bind of this binary takes its number ahead of the worker.
+    let (port, _, _server) = start_handed(|port, bootstrap| Config {
         model_id: "roles-test".to_string(),
         grpc_base_port: port,
         grpc_count: 1,
         grpc_wire: SchedulerWire::TokenSpeed,
         realistic,
         role: Some(Role::Encode),
-        bootstrap_base_port: Some(free_port()?),
+        bootstrap_base_port: Some(bootstrap),
         ..Config::default()
-    };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
-    )]
-    let _server = tokio::spawn(serve_with_listener(Arc::new(cfg), listener));
+    })
+    .await?;
     let endpoint = format!("http://127.0.0.1:{port}");
     let scheduler = TokenSpeedSchedulerClient::connect(&endpoint)
         .await
