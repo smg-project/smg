@@ -85,8 +85,8 @@ use crate::{
 ///   the override's own assignment and times, its two requests of a key a
 ///   worker, and the configured headers then the request's own id under
 ///   `routing_key`. The rule runs under the single plan and under the
-///   pair's, in a gateway of one router and of many, and under no plan
-///   with an encode side.
+///   pair's, in a gateway of one router and of many. Under a plan with an
+///   encode side it places the pair's two sides and no item.
 /// - A number that means never lands as the largest its place holds: a
 ///   balance threshold past the document's width, and the sweep interval of
 ///   an index the configuration never sweeps. The gateway's own policy
@@ -130,12 +130,10 @@ use crate::{
 /// The encode side is left out of a gateway of many routers, outside the
 /// encode mode, where the plan of three sides has no document. The
 /// settings then say what they said before that plan, and an encode
-/// request meets no binding with an encode side. The sticky override's
-/// rule places a single request or the two sides of a pair, and no plan
-/// with an encode side. So where the override places a side of the pair,
-/// the pair's binding stands with the rule, ahead of the binding of every
-/// other request. A document of three sides the controller's check
-/// refuses is left out too.
+/// request meets no binding with an encode side. A document of three
+/// sides the controller's check refuses is left out too. The sticky
+/// override leaves no side out: its rule places the pair's two sides
+/// under that plan, and the binding of three sides holds it.
 ///
 /// # What is not read
 ///
@@ -685,11 +683,11 @@ impl RoutingSettings {
     /// document under that plan, or the controller's check refuses the
     /// plan's document, the settings say what they said before it: no
     /// gateway loses a document it has, and a refusal keeps its words.
-    /// Under the sticky override, where it places a side of the pair, the
-    /// pair's binding stands ahead of the binding of every other request,
-    /// each with the override's rule where the override places its
-    /// requests. Where the check refuses the document of three sides the
-    /// pair's plan stands. Under either an encode request meets no binding
+    /// Under the sticky override the binding of three sides holds the
+    /// override's rule where the override places a side of the pair, and
+    /// so does the binding of every other request where it places the
+    /// main policy. Where the check refuses the document of three sides
+    /// the pair's plan stands, and an encode request then meets no binding
     /// with an encode side. Where the override places the main policy or a
     /// side of the pair, the plan of two families is checked as well:
     /// where the check refuses its document the mode's own plan stands,

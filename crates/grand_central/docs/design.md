@@ -300,16 +300,19 @@ encode pool goes to it. So the first binding plans an encode side beside the pai
 that plan of three sides has no document, the settings say what they said before it, and an
 encode request meets no binding with an encode side.
 
-The sticky override is among the settings that do so, until it has a document under the `epd`
-plan. So is a value the document holds once for every side, as a cache block size, where a pair
-mode's main policy names another than the pair's sides. Under the sticky override, where the
-override places a side of the pair, the pair binding stands ahead of the binding of every other
-request, each with the override's rule where the override places its requests: the gateway's
-routers share one sticky map, which pins a key a role at a time. Where the controller's check
-refuses that document, the mode's own binding stands alone, and in a pair mode a single request
-is then refused. The override's rule reads no block: the document of both families keeps under
-it the one size it has without it. A document of three sides the controller's check refuses is
-not taken either, and the pair binding stands.
+A value the document holds once for every side is among the settings that do so, as a cache
+block size, where a pair mode's main policy names another than the pair's sides. The sticky
+override is not. Its rule stands on the binding of three sides, where it places the pair's two
+sides, each by its own session, and no item: the gateway's routers share one sticky map, which
+pins a key a role at a time and has no role for an encoder. The binding of every other request
+holds the rule too, where the override places its requests. The encode mode's own binding holds
+it the same way, so a gateway in that mode starts under the override.
+
+Where the controller's check refuses the document of three sides, the pair binding stands ahead
+of the binding of every other request, each with the rule. Where the check refuses that
+document too, the mode's own binding stands alone, and in a pair mode a single request is then
+refused. The override's rule reads no block: the document keeps under it the one size it has
+without it.
 
 The manual policy on a pair's two sides runs under the `epd` plan: its sessions rule places the
 pair, and an item goes to its encoder by its side's policy. On one side of the two it runs under

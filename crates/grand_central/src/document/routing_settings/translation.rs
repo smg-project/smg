@@ -933,7 +933,8 @@ struct Bound {
     /// that side where the pair's other side runs another policy.
     manual_side: Option<&'static str>,
     /// The plan has an encode side. No session rule places an item, so
-    /// the manual policy's rule places the plan's other sides alone.
+    /// the manual policy's rule and the sticky override's each place the
+    /// plan's other sides alone.
     encode_side: bool,
     /// The sides whose keyed requests the sticky override places
     /// ([`override_places`]), by name. With the override on, a side that
@@ -1036,6 +1037,10 @@ impl Bound {
     /// by its own profile, as the gateway's own routing places each side
     /// by its own policy. Beside a side the sticky override places, one
     /// manual side is refused: a binding holds one rule.
+    ///
+    /// The sticky override's rule places the sides the override places,
+    /// and never an encode side either: a single request's side, or a
+    /// pair's, with an encode side ahead of them or with none.
     fn write(
         self,
         config: &RoutingSettings,
@@ -1051,16 +1056,6 @@ impl Bound {
                 within_a_block(key, config)?;
             }
             if !self.overridden.is_empty() {
-                // The settings write the override's rule for a single
-                // request and for a pair. Under a plan with an encode side
-                // they write none yet.
-                if sides > 2 {
-                    return Err(unsupported(
-                        "routing_key_override.enabled",
-                        true,
-                        "the sticky sessions' rule places a single request or the two sides of a pair, and this plan has an encode side",
-                    ));
-                }
                 // The gateway's sticky map places a role at a time. It
                 // asks the role's policy, and leaves the role to one
                 // that keeps the key's handling to itself: `manual` and
@@ -1070,7 +1065,12 @@ impl Bound {
                 // with one such side is refused below. Beside a side
                 // under `consistent_hashing` the rule names the side
                 // the override places, and covers it alone.
-                let named = (self.overridden.len() < sides).then(|| {
+                //
+                // The map has no role for an encoder, so the rule
+                // places every side of the plan but an encode side, as
+                // the manual policy's does.
+                let placed = sides - usize::from(self.encode_side);
+                let named = (self.overridden.len() < placed).then(|| {
                     self.overridden
                         .iter()
                         .map(|&side| side.to_owned())
