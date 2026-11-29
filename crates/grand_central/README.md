@@ -75,7 +75,7 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 | `least-requests` | The fewest requests in flight. | None |
 | `fewest-sessions` | The fewest sessions with a request in flight. | None |
 | `session-affinity` | The worker the request's session is pinned to. | None |
-| `prefix-affinity` | The deepest holders of the prompt's prefix, within its spill and pressure rules. Under `temperature`, holders drawn by depth. | `threshold`, `temperature`, `source`, `spill` |
+| `prefix-affinity` | The deepest holders of the prompt's prefix, within its spill and pressure rules. Under `decay`, a backlog takes from a holder's depth. Under `temperature`, holders drawn by depth. | `threshold`, `decay`, `temperature`, `source`, `spill` |
 | `kv-pressure` | No worker. It sets the KV pressure limits that the affinity stages read. | `spread`, `ceiling` |
 | `warmup-slice` | Young or thin-cache workers, for a share of the cache misses. Some single requests warm nobody: see [`warmup-slice`](docs/stages.md#warmup-slice). | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | The worker that owns the prompt's size range, at prefill. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |

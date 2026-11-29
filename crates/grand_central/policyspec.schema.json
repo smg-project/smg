@@ -694,7 +694,7 @@
           "maximum": 1.0
         },
         "decay": {
-          "description": "The decay of the overlap by the candidate's waiting backlog; at or\nabove zero (default 0, off).",
+          "description": "The decay of a holder's match by its waiting backlog; at or above\nzero (default 0, off). The match is divided by `1 + decay * x`:\n`x` is the holder's waiting uncached tokens above the least among\nthe holders that report, in blocks, over the request's blocks.",
           "type": [
             "number",
             "null"

@@ -375,14 +375,24 @@ is the deepest match less the shallowest.
 
 The holder drawn names its match. Every holder of that match stands first under the spill gate,
 and the load settles among them with no draw. Holders of one match are one group, and a tree's
-match names one group, so nothing is drawn there. Once `decay` is built, `held` is the decayed
-match, as classic's effective score is.
+match names one group, so nothing is drawn there. Under a `decay`, `held` is the decayed match,
+as classic's effective score is.
 
 The stage draws from the request's seed and the holder's id, so a decision replays. Classic
 draws from a generator of its thread. Classic's recorded rows under a temperature replay through
 the stage share for share (`tests/classic/sheets/cache_aware.json`). The `best-with-temperature`
 picker is another rule: it tempers the combined score over every row the filters keep, so the
 load is drawn too (section 3.5).
+
+**`--overlap-decay`.** Where the flag is above zero, the settings write it as the `decay` of
+that stage. A holder's match is then divided by one plus the decay times its backlog. The
+backlog is the holder's waiting uncached tokens above the least among the holders that report,
+in blocks, over the request's blocks. It is classic's division, in its order of operations
+(`apply_overlap_decay`, `model_gateway/src/policies/cache_aware.rs`). The holders of the highest
+decayed match lead, and a holder with no report is not decayed. A decay weighs every holder, as
+classic decays each one: under it too the stage answers no row by row, and its profile takes no
+sample. Classic's recorded rows under a decay replay through the stage
+(`tests/classic/sheets/cache_aware.json`).
 
 **A worker's `policy` label [partly].** With the classic policies a registration can name its
 model's policy. Under the engine the gateway follows the label where its document is built from

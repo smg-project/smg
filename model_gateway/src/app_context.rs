@@ -1910,16 +1910,27 @@ mod tests {
     }
 
     /// Under Grand Central a `cache_aware` policy with a selection
-    /// temperature starts its engine and places its requests. The settings
-    /// write the temperature on the stage that reads a prompt's holders,
-    /// and that stage draws among them: a conversation's next turns go back
-    /// to the one worker its first turn was sent to, which is drawn among
-    /// nobody.
+    /// temperature, or with an overlap decay, starts its engine and places
+    /// its requests. The settings write each on the stage that reads a
+    /// prompt's holders. That stage draws among them, and decays each by
+    /// its backlog: a conversation's next turns go back to the one worker
+    /// its first turn was sent to, which is drawn among nobody and stands
+    /// at its own floor.
     ///
     /// The classic policy draws among the holders of a prefix the same way
-    /// (`model_gateway/src/policies/cost/default.rs`, `AffinityGroupPicker`).
+    /// (`model_gateway/src/policies/cost/default.rs`, `AffinityGroupPicker`)
+    /// and decays them so (`model_gateway/src/policies/cache_aware.rs`,
+    /// `apply_overlap_decay`).
     #[tokio::test]
-    async fn the_start_under_a_selection_temperature_runs_its_engine_and_places_requests() {
+    async fn the_start_under_a_temperature_or_a_decay_runs_its_engine_and_places_requests() {
+        for decay in [false, true] {
+            a_start_places_a_conversation(decay).await;
+        }
+    }
+
+    /// One start of the case above: under an overlap decay where `decay`,
+    /// else under a selection temperature.
+    async fn a_start_places_a_conversation(decay: bool) {
         use openai_protocol::worker::RuntimeType;
 
         use crate::routers::common::{
@@ -1930,16 +1941,21 @@ mod tests {
         let mut policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
         if let PolicyConfig::CacheAware {
             selection_temperature,
+            overlap_decay,
             ..
         } = &mut policy
         {
-            *selection_temperature = 0.05;
+            if decay {
+                *overlap_decay = 0.5;
+            } else {
+                *selection_temperature = 0.05;
+            }
         }
         let mut config = config_with_policy(policy);
         config.grand_central = true;
         config.health_check.disable_health_check = true;
         let context = AppContext::from_config(config, 30, None, None).await;
-        let context = context.expect("the gateway starts under a selection temperature");
+        let context = context.expect("the gateway starts under the setting");
         assert!(
             context.policy_registry.engine().is_some(),
             "the engine runs"
@@ -2482,8 +2498,12 @@ mod tests {
         // A setting the check refuses: the settings translate, and the start
         // ends by the refusal alone.
         let mut refused = hashed.clone();
-        if let PolicyConfig::CacheAware { overlap_decay, .. } = &mut refused.policy {
-            *overlap_decay = 0.5;
+        if let PolicyConfig::CacheAware {
+            selection_accounting_ttl_ms,
+            ..
+        } = &mut refused.policy
+        {
+            *selection_accounting_ttl_ms = 200;
         }
         assert!(
             refused.policy_document_in_force().is_ok(),
@@ -2491,7 +2511,7 @@ mod tests {
         );
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses an overlap decay"
+            "the check refuses an accounting time"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 

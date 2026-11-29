@@ -119,7 +119,16 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 - A predicted hit must exceed `threshold`.
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
-- The validator refuses a positive `decay`, a positive `accounting_ttl_ms` and `spill.uncached_credit: true`.
+- The validator refuses a positive `accounting_ttl_ms` and `spill.uncached_credit: true`.
+
+Under a `decay` above zero a holder's backlog takes from its match:
+
+- A holder stands at `match / (1 + decay * x)`. `x` is its waiting uncached tokens above the least among the holders that report, in blocks, over the request's blocks.
+- The holders of the highest standing lead, each within the spill rule at the price of its own match.
+- A holder with no report is not decayed and sets no floor. Where no holder reports, nobody is decayed.
+- The workers a tree's match names stand at 1 each before the decay.
+- A backlog is read in 32 bits, from a report no older than the profile reads. The classic policy holds it in 64 and reads its monitor's last snapshot.
+- A decay weighs every holder. A profile whose `prefix-affinity` decays takes no sample and reads its whole pool, as the classic policy decays each holder.
 
 Under a `temperature` above zero the stage draws which match leads, among the workers that hold a part of the prefix:
 
@@ -129,13 +138,14 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
 - Holders of one match are one group, so nothing is drawn. Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
 - The draw reads the request's seed and the holder's id, so a decision replays.
 - The draw weighs every holder. A profile whose `prefix-affinity` draws takes no sample and reads its whole pool, as the classic policy reads each holder under a temperature.
-- Once `decay` is built, `held` is the decayed match.
+- Under a `decay`, `held` is the decayed match.
 
-The classic `cache_aware` policy draws by the same rule under `--selection-temperature`, and the gateway's settings write that flag here. The classic policy draws from a generator of its thread, so its picks do not replay.
+The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. The gateway's settings write both flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
 
 | Parameter | Default | Bound or values |
 |---|---|---|
 | `threshold` | 0.3 | 0 to 1. |
+| `decay` | 0: no decay | Finite, 0 or above. |
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
@@ -336,7 +346,7 @@ The classic `cache_aware` policy weighs by the same formula. It tempers the over
 
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
 - A scorer works on a draw when it scores each drawn row from that row alone. These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`. So do `prefix-affinity` and `warmup-slice` while the KV gate is off. The scores are normalized over the drawn rows.
-- Under a `temperature` above zero `prefix-affinity` does not work on a draw: its draw weighs every holder.
+- Under a `temperature` or a `decay` above zero `prefix-affinity` does not work on a draw: each weighs every holder.
 - A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 - It runs at 16 or more rows and more than twice the sample size.
 - It makes at most twice the sample size in draws, to keep up to the sample size in distinct usable rows.
