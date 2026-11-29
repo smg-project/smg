@@ -486,6 +486,16 @@ impl EncodeLists<'_> {
             let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
+            // An encoder's limit of running requests, as its registration
+            // states it: the worker object's own, read in place where the
+            // pass holds an encoder of a prepared input to it, and for no
+            // other request.
+            let limit = |at: usize| {
+                let stated = encode_workers
+                    .get(at)
+                    .and_then(|worker| worker.max_running_requests());
+                stated.map_or(u32::MAX, u32::from)
+            };
             // A hard demand the request states is judged here for each side
             // of the pair that it holds, and the engine's pass is handed the
             // places that meet it. The encoders' part is the pass's to keep.
@@ -562,6 +572,7 @@ impl EncodeLists<'_> {
                     // What each encoder states for a demand, as its list
                     // keeps it: read where the encode side states one.
                     demands: records.demand_facts(),
+                    limit: Some(&limit),
                     ..EncodePool::default()
                 };
                 let mut placed = placed.borrow_mut();

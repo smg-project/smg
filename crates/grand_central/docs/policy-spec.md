@@ -650,6 +650,7 @@ Use this spec with `InProcess::decide_encode_at`. Pass the request's `EncodeItem
 
 - The encode profile can key each item by content hash.
 - A push handoff can place by one supplied key.
+- A prepared-input handoff places one item under a load bound that no field of a spec changes. A profile that places by the item's text keeps to the encoders under the bound. A request with several items is declined under `encode-items`.
 - Images and videos require a vision-capable encoder, and a request can require a vision-capable decode worker.
 - The decision writes the encoder choices to `EncodePlaced`. All choices are made before dispatch.
 

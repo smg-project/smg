@@ -16,8 +16,8 @@ A registration states the row's facts. One that states a fact past its bound bel
 | The row as a whole | 16,384 bytes |
 
 - A URL, a runtime and a model id hold no blank and no control character. A model id is not empty.
-- No count bounds a row's model ids, and no bound of its own holds an encode offer's connector: the row's size does.
-- An encode offer's connector is held to no rule of its words. A control call's is read past the blanks around it, and a blank one states none.
+- No count bounds a row's model ids, and no bound of its own holds an encode offer's connector or its contract: the row's size does.
+- An encode offer's connector and its contract are held to no rule of their words. A control call's is read past the blanks around it, and a blank one states none.
 - A control call's row is weighed as the wire frames it.
 - A row that a job's step writes at the controller's door is weighed by the store's own measure (`WorkerFacts::weight`). Its numbers weigh 160 bytes, and each text it counts weighs its bytes and 5 more.
 - Such a row weighs 22 bytes more where its worker states a fact for a request's hard demands, and 3 more where it takes images. It weighs 11 more where its encode offer states anything. A priority other than zero weighs 7 more, and a drain window 7.
@@ -53,7 +53,7 @@ A host's registration and removal steps write rows at a membership door, `worker
 
 **What the controller's door also refuses.**
 
-- A fact that its log does not carry to a standby. Those are a pairing descriptor, an empty zone, an encode offer's empty connector, and a zero where the row means none.
+- A fact that its log does not carry to a standby. Those are a pairing descriptor, an empty zone, an encode offer's empty connector or contract, and a zero where the row means none.
 - A worker of the host-local ZMQ wire whose row names no gateway, as it refuses a control call's registration of that wire.
 - One gateway holds that socket, and such a row would stand in every gateway's pool.
 

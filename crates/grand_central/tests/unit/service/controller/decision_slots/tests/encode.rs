@@ -117,6 +117,7 @@ pub(crate) fn member_stating(
             consumer: role == Role::Prefill,
             connector: Some("a".to_owned()),
             references: false,
+            contract: None,
         },
         _ => EncodeOffer::default(),
     };

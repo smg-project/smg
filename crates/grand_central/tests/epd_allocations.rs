@@ -30,6 +30,7 @@ use smg_grand_central::{
         PairPools, Phase, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
     },
     policies::consistent_hashing::LentRing,
+    store::EncodeHandoff,
 };
 
 #[global_allocator]
@@ -258,7 +259,7 @@ fn an_encode_pair_decision_allocates_nothing_after_its_first_32() {
                     .map(|i| {
                         let mut encoder = EncoderFacts::default();
                         encoder.class = 1 + i % 2;
-                        encoder.pushes = true;
+                        encoder.handoff = EncodeHandoff::Push;
                         encoder.references = false;
                         encoder
                     })

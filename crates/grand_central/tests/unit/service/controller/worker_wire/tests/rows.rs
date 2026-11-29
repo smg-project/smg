@@ -74,6 +74,7 @@ fn the_wires_row_tells_every_fact_of_the_stores_row() {
             consumer: false,
             connector: "connector-a".to_owned(),
             references: true,
+            contract: "contract-a".to_owned(),
         }),
         priority: -5,
         drain_settle_secs: Some(45),
@@ -240,13 +241,34 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
             "a connector of {connector} bytes"
         );
     }
+    // And the contract's, at each side of the same bytes.
+    for contract in [0, 1, 107, 108, 127, 128, NAME_BYTES] {
+        let with = WorkerFacts {
+            encode: EncodeOffer {
+                contract: (contract > 0).then(|| text(contract)),
+                ..offering.facts.encode.clone()
+            },
+            ..offering.facts.clone()
+        };
+        assert_eq!(
+            weight(&with) - weight(&silent.facts),
+            told(&with) - told(&silent.facts),
+            "a contract of {contract} bytes"
+        );
+    }
 
     // The writer tells each form by its own number, and the reader holds it:
-    // a rendezvous comes back a rendezvous. An offer that names no form and
-    // states references is no default one, so its block is told too.
+    // a rendezvous comes back a rendezvous, and a prepared input a prepared
+    // input with its contract. An offer that names no form and states
+    // references is no default one, so its block is told too.
     let offers = [
         EncodeOffer {
             handoff: EncodeHandoff::Rendezvous,
+            ..EncodeOffer::default()
+        },
+        EncodeOffer {
+            handoff: EncodeHandoff::PreparedInput,
+            contract: Some("contract-b".to_owned()),
             ..EncodeOffer::default()
         },
         EncodeOffer {
@@ -256,6 +278,7 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
     ];
     for (offer, form) in offers.into_iter().zip([
         proto::EncodeHandoff::Rendezvous,
+        proto::EncodeHandoff::PreparedInput,
         proto::EncodeHandoff::Unspecified,
     ]) {
         let stored = WorkerRow {
@@ -291,7 +314,7 @@ fn a_row_tells_its_workers_encode_offer_and_one_that_tells_none_reads_as_stating
         Ok(Some(text(NAME_BYTES + 1)))
     );
     assert_eq!(
-        told_as(|block| block.handoff = 3),
+        told_as(|block| block.handoff = 4),
         Err("row.encode.handoff")
     );
 }

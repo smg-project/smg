@@ -8905,21 +8905,24 @@ mod tests {
         assert_eq!(columns.facts.len(), 5);
         assert_eq!(columns.prefill_classes.len(), 5);
         assert!(columns.pushes);
+        // Whether an encoder's form, as the engine's facts state it, is a push.
+        let pushes = |form: store::EncodeHandoff| form == store::EncodeHandoff::Push;
 
         // The pushing encoders, each by its connector.
         let (first, second) = (encoder(8980), encoder(8981));
         assert!(first.class != 0 && second.class != 0 && first.class != second.class);
         assert_eq!((prefill(8986), prefill(8985)), (first.class, second.class));
-        assert!(first.pushes && first.references && second.pushes);
+        assert!(pushes(first.handoff) && first.references && pushes(second.handoff));
         // A pushing encoder with no producer role, and a prefill with no
         // connector, state no end.
         let no_role = encoder(8982);
-        assert_eq!((no_role.class, no_role.pushes, prefill(8987)), (0, true, 0));
+        let pushing = pushes(no_role.handoff);
+        assert_eq!((no_role.class, pushing, prefill(8987)), (0, true, 0));
         // The rendezvous runtime: one class, and no reference.
         let meets = encoder(8983);
         assert!(meets.class != 0 && meets.class != first.class && meets.class != second.class);
         assert_eq!(prefill(8988), meets.class);
-        assert!(!meets.pushes && !meets.references);
+        assert!(!pushes(meets.handoff) && !meets.references);
         // A runtime that hands a prepared input on states no end the engine reads.
         assert_eq!((encoder(8984).class, prefill(8989)), (0, 0));
 

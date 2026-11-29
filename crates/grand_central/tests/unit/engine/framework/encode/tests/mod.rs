@@ -29,6 +29,7 @@ mod lent_rings;
 mod masks;
 mod pins_and_claims;
 mod places;
+mod prepared_input;
 mod rotations;
 mod scratch;
 mod sheds_and_declines;
@@ -84,7 +85,16 @@ fn unready(row: Candidate) -> Candidate {
 fn pushing(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
-        pushes: true,
+        handoff: EncodeHandoff::Push,
+        references: false,
+    }
+}
+
+/// An encoder's facts: its class, taking a prepared input and no references.
+fn prepared(class: u32) -> EncoderFacts {
+    EncoderFacts {
+        class,
+        handoff: EncodeHandoff::PreparedInput,
         references: false,
     }
 }
@@ -122,6 +132,9 @@ struct Bed {
     /// encoder states for one; none until a case states them.
     demands: Demands,
     stated: Vec<DemandFacts>,
+    /// Each encoder's limit of running requests, by its place; empty
+    /// until a case states them, and the pool then states no limit.
+    limits: Vec<u32>,
 }
 
 impl Bed {
@@ -150,6 +163,7 @@ impl Bed {
             ring: None,
             demands: Demands::default(),
             stated: Vec::new(),
+            limits: Vec::new(),
         }
     }
 
@@ -229,6 +243,8 @@ impl Bed {
             decode_signal_cells: decode.as_ref(),
             ..self.pools()
         };
+        let limit = |at: usize| self.limits.get(at).copied().unwrap_or(u32::MAX);
+        let limit: &dyn Fn(usize) -> u32 = &limit;
         let encode = EncodePool {
             encoders: &self.encoders,
             facts: &self.facts,
@@ -236,6 +252,7 @@ impl Bed {
             affinity: &self.encode_affinity,
             signal_cells: encoders.as_ref(),
             demands: &self.stated,
+            limit: (!self.limits.is_empty()).then_some(limit),
         };
         let items = EncodeItems {
             keys: &self.keys,

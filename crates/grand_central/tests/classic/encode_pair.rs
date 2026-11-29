@@ -42,11 +42,12 @@
 //! prefill's form as it reads an encoder's, from the runtime, so a prefill
 //! here states the form its runtime's encoders state in the row.
 //!
-//! The recorder writes three forms, and this crate's encode rule reads two
-//! of them, a push and a rendezvous. A row with an encoder of the third, a
-//! prepared input, loads with its sheet and is not replayed: the replay
-//! names the row and its first such encoder as one defect, and goes on to
-//! the sheet's other rows.
+//! The recorder writes three forms, and a row states what this crate's
+//! encode rule reads of two of them, a push and a rendezvous. Of the third,
+//! a prepared input, a row states no contract yet. A row with an encoder of
+//! that form loads with its sheet and is not replayed: the replay names the
+//! row and its first such encoder as one defect, and goes on to the sheet's
+//! other rows.
 
 use std::{sync::Arc, time::Instant};
 
@@ -89,7 +90,7 @@ const PERMANENT: [&str; 3] = [
 enum Form {
     Push,
     Rendezvous,
-    /// `prepared_input` in a row. This crate has no word for the form
+    /// `prepared_input` in a row. A row states no contract for the form
     /// ([`handoff`]).
     PreparedInput,
 }
@@ -195,8 +196,8 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// A row's form in this crate's words: `None` for the one form this crate
-/// has no word for, a prepared input.
+/// A row's form in this crate's words: `None` for the one form a row
+/// states no contract for, a prepared input.
 fn handoff(form: Option<Form>) -> Option<EncodeHandoff> {
     match form {
         Some(Form::Push) => Some(EncodeHandoff::Push),
@@ -208,7 +209,7 @@ fn handoff(form: Option<Form>) -> Option<EncodeHandoff> {
 
 /// Each worker's end of the encode handoff in this crate's shape: the
 /// encoders', then the prefills'. A row has none, and the error says why,
-/// when an encoder states the form this crate has no word for, or when the
+/// when an encoder states the form a row holds no contract for, or when the
 /// encoders of a prefill's runtime state two forms, which leaves that
 /// prefill no one form.
 fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
@@ -216,7 +217,7 @@ fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
     for (at, encoder) in row.encoders.iter().enumerate() {
         let Some(form) = handoff(encoder.handoff) else {
             return Err(format!(
-                "encoder {at} states the prepared-input form, which this crate's encode rule does not read: the row is not replayed"
+                "encoder {at} states the prepared-input form, and the row holds no contract for it: the row is not replayed"
             ));
         };
         forms.push(form);

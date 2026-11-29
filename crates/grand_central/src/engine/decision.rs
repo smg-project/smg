@@ -1271,6 +1271,8 @@ pub(crate) const DECODE_LATER: &str = "decode-later";
 
 /// What a request that carries encode items over other lists than an
 /// encode request's three is declined under: no list of it holds an encoder.
+/// A request of several items whose pair's encoders take a prepared input
+/// is declined under it too: the encode pass places one item of that form.
 pub(crate) const ENCODE_ITEMS: &str = "encode-items";
 
 /// What a request is shed under where its route's rule takes no worker of
