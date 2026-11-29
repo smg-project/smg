@@ -1,23 +1,56 @@
 use std::net::{IpAddr, Ipv4Addr};
 
+use http::HeaderMap;
 use smg_grand_central::document::{AppliedSpec, PolicySpec};
+use smg_worker::test_support::ready_worker;
 
 use super::*;
 use crate::{
-    observability::metrics::test_support::{fault_kinds, shadow_kinds, shadowing_spec},
+    config::types::{ManualAssignmentMode, PolicyConfig, RoutingKeyOverrideConfig},
+    observability::metrics::test_support::{
+        fault_kinds, session_keys, shadow_kinds, shadowing_spec,
+    },
+    policies::PolicyRegistry,
+    routers::common::{
+        placement::{
+            select_single,
+            tests::{engine_on, MODEL},
+            PlacementInputs, Stated,
+        },
+        snapshot::{RoutingPool, WorkerRegistry},
+    },
     server::http_client,
 };
 
-/// One scrape of an endpoint started with `engine`, under a recorder of
-/// its own.
-async fn scraped(engine: Option<&'static InProcess>) -> String {
+/// The scrapes of one endpoint started with `engine`, under a recorder
+/// of its own: one ahead of each of `steps`, in turn, and one after the
+/// last. Each scrape is answered with success, or the case fails.
+async fn scraped_around(
+    engine: Option<&'static InProcess>,
+    steps: &mut [&mut dyn FnMut()],
+) -> Vec<String> {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let (handle, host) = (recorder.handle(), "127.0.0.1".to_string());
     let (addr, _server) = start_metrics_server(handle, host, 0, engine).await.unwrap();
     let url = format!("http://{addr}/metrics");
-    let scrape = http_client().get(url).send().await.unwrap();
-    scrape.text().await.unwrap()
+    let mut scrapes = Vec::new();
+    let mut steps = steps.iter_mut();
+    loop {
+        let scrape = http_client().get(&url).send().await.unwrap();
+        assert!(scrape.status().is_success(), "the endpoint answers");
+        scrapes.push(scrape.text().await.unwrap());
+        match steps.next() {
+            Some(step) => step(),
+            None => return scrapes,
+        }
+    }
+}
+
+/// One scrape of an endpoint started with `engine`, under a recorder of
+/// its own.
+async fn scraped(engine: Option<&'static InProcess>) -> String {
+    scraped_around(engine, &mut []).await.remove(0)
 }
 
 /// A scrape of a gateway that started Grand Central publishes that
@@ -56,6 +89,68 @@ async fn a_scrape_publishes_the_fault_counts_of_the_engine_it_was_started_with()
 
     let classic = scraped(None).await;
     assert!(!classic.contains("smg_policy_faults_total"), "{classic}");
+}
+
+/// A scrape of a gateway that started Grand Central shows the size of
+/// that engine's session table, under the gauge of the classic manual
+/// cache. After requests of three keys under a sessions rule it shows
+/// three, the table's own count. A fourth key enters between two scrapes
+/// of the one endpoint, and the second shows four: each scrape sets the
+/// gauge to what it read. The registry made for that engine made no
+/// classic policy, so the scrape is the gauge's one writer there.
+///
+/// An engine whose table has recorded no key shows zero: here one under
+/// a policy document with no sessions rule. A scrape of a gateway that
+/// started no engine writes nothing of the gauge. No manual policy wrote
+/// it here either, so that scrape holds no sample of it.
+#[tokio::test]
+async fn a_scrape_shows_the_size_of_the_session_table_of_the_engine_it_was_started_with() {
+    // The registry of a gateway under the manual policy's settings whose
+    // requests the engine places, and the engine of that policy's preset.
+    let settings = PolicyConfig::Manual {
+        eviction_interval_secs: 60,
+        max_idle_secs: 14_400,
+        assignment_mode: ManualAssignmentMode::Random,
+    };
+    let policies = PolicyRegistry::for_engine(settings, RoutingKeyOverrideConfig::default());
+    let spec = |name| {
+        let preset = PolicySpec::preset(name).expect("a stock preset");
+        AppliedSpec::validate(&preset).expect("a valid policy document")
+    };
+    engine_on(&policies, spec("manual"));
+    let ruled = policies.engine().expect("the engine the registry holds");
+    let registry = WorkerRegistry::new();
+    let worker = ready_worker("http://h:1", MODEL);
+    registry.register(worker).expect("the worker registers");
+    // A request of `key`, placed by the engine. The case keeps each
+    // placement to its own end: none is let go ahead of a scrape.
+    let place = |key: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-routing-key", key.parse().unwrap());
+        let inputs = PlacementInputs {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        let (pool, nothing) = (RoutingPool::HttpRegular, Stated::nothing);
+        let one = select_single(&registry, &policies, MODEL, pool, None, inputs, nothing);
+        one.expect("the engine places the request")
+    };
+    let mut placed = Vec::from(["session-1", "session-2", "session-3"].map(&place));
+    let held = ruled.spec().engine().sessions().len();
+    let mut fourth = || placed.push(place("session-4"));
+    let scrapes = scraped_around(Some(ruled), &mut [&mut fourth]).await;
+    let shown: Vec<_> = scrapes.iter().map(|scrape| session_keys(scrape)).collect();
+    assert_eq!(shown, [Some(3), Some(4)], "{scrapes:?}");
+    assert_eq!(held, 3, "the table's own count ahead of the first scrape");
+    assert_eq!(policies.classic_made_or_asked(), 0, "no classic policy");
+    drop(placed);
+
+    let unruled: &'static InProcess = Box::leak(Box::new(InProcess::new(spec("round_robin"))));
+    let scrape = scraped(Some(unruled)).await;
+    assert_eq!(session_keys(&scrape), Some(0), "{scrape}");
+
+    let classic = scraped(None).await;
+    assert_eq!(session_keys(&classic), None, "{classic}");
 }
 
 #[tokio::test]
