@@ -1923,4 +1923,4 @@ pub(super) fn index_matching<'a>(
 
 #[cfg(test)]
 #[path = "../../tests/unit/document/spec/tests.rs"]
-mod tests;
+pub(in crate::document) mod tests;

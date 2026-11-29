@@ -501,3 +501,7 @@ impl AppliedSpec {
         self.view_headers.iter().map(|name| &**name)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/document/applied/tests.rs"]
+mod tests;

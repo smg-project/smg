@@ -24,7 +24,8 @@ use crate::{
 ///
 /// A gateway's sticky map places each role of a pair under that role's
 /// own key, and hands its policy no request it placed
-/// (`model_gateway/src/policies/registry.rs:762-769`, `:794-797`).
+/// (`PolicyRegistry::select_sticky`, in
+/// `model_gateway/src/policies/registry.rs`).
 #[test]
 fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     let built = |plan: &str, profiles: &str, sessions: &str| {

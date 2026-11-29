@@ -1,9 +1,11 @@
 //! Validation of one profile's stages: the checks of a scorer stage's
 //! parameters ([`check_stage`]), the stages a scorer, a filter and a picker
-//! entry resolve to, and the profile [`check_profile`] builds of them. Of
-//! `least-cost`, [`check_stage`] checks the weight above zero alone, and
-//! [`least_cost_of`] makes the stage's other checks where it resolves, as
-//! [`has_room_of`] does for `has-room` and [`picker_of`] for a picker.
+//! entry resolve to, a consistent-hash stage's prefix depths against the
+//! view ([`check_prefix_depth`]), and the profile [`check_profile`] builds
+//! of them. Of `least-cost`, [`check_stage`] checks the weight above zero
+//! alone, and [`least_cost_of`] makes the stage's other checks where it
+//! resolves, as [`has_room_of`] does for `has-room` and [`picker_of`] for a
+//! picker.
 
 use std::sync::Arc;
 
