@@ -1084,9 +1084,9 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out";
 
 /// The sides of a pair a sessions rule covers (`sides`): both where the
-/// document names none. The field is the `pd-pair` plan's: a single request
-/// has one side, and under `epd` a rule covers the pair's two sides in this
-/// build. A list names `prefill`, `decode` or both, each once. The rule
+/// document names none. The field is a pair's: the `pd-pair` plan's, and
+/// the `epd` plan's for its pair. A single request has one side and takes
+/// no list. A list names `prefill`, `decode` or both, each once. The rule
 /// covers no encode side: a gateway's sticky map keeps no pin of one.
 fn session_sides(
     sessions: &SessionsSpec,
@@ -1104,11 +1104,6 @@ fn session_sides(
     if matches!(plan, Plan::Single) {
         return Err(refused(
             "left out under the single plan: a single request has one side",
-        ));
-    }
-    if matches!(plan, Plan::Epd { .. }) {
-        return Err(refused(
-            "left out under the epd plan in this build: a rule covers the pair's two sides there",
         ));
     }
     let mut covered = [false; 2];
@@ -1150,8 +1145,9 @@ fn session_sides(
 /// Under a cap each side's records carry the count of its key's requests
 /// in flight, as a single's do.
 ///
-/// Under the `epd` plan the rule runs on the pair's two sides, each by its
-/// own session, and places no item. An item goes by its side's policy.
+/// Under the `epd` plan the rule runs on the pair's two sides, or on the
+/// one its `sides` names, each by its own session. It places no item: an
+/// item goes by its side's policy.
 /// The rule is in both builds where it tells its stages, and under a cap
 /// each side's records carry the count as a pair's do. A rule that keeps
 /// what it places from the profile is refused as under `pd-pair`: by the

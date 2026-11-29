@@ -2120,6 +2120,7 @@ each side's under its own session (`Engine::decide_encode_pair` in `engine/frame
 The key's next request is placed again. Decision 13 records how classic differs there.
 
 A rule under `pd-pair` covers both sides, or the one side its `sides` names (`prefill` or `decode`).
+Under `epd` the field names the sides of the plan's pair the same way, and the rule covers no encode side.
 A side it leaves out is its profile's alone. The rule reads, claims and writes no pin of that
 side's session. A decision that places the side states the stages' word, a decode asked again
 apart (the next paragraph), and the side's shadow runs as under no rule. One test holds it, where a
@@ -2129,15 +2130,14 @@ Through the engine over worker lists, a decode asked again may name first the de
 holds, by id and rank. Its list then keeps that pair's word of the decode side, on its alternates
 too, under whichever document the pair's decision ran (`Targets::decode_placed_as`).
 
-The check refuses five shapes of the field, each by the field's path:
+The check refuses four shapes of the field, each by the field's path:
 
 - a list under the single plan;
-- a list under the `epd` plan, where a rule covers the pair's two sides in this build;
 - an empty list;
 - a side named twice;
 - a name other than `prefill` and `decode`.
 
-A sixth shape is a list that leaves out a side whose picker leaves the placement to the rule. It
+A fifth shape is a list that leaves out a side whose picker leaves the placement to the rule. It
 is not in this build, by the path of that side's profile: a binding holds one rule.
 
 The engine over worker lists keeps its session table across documents. A document that takes a
