@@ -183,7 +183,10 @@ use http::{header::AUTHORIZATION, HeaderMap};
 
 use super::*;
 use crate::{
-    connection::engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::{
+        engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+        http_client::LazyHttpClient,
+    },
     health::circuit_breaker::CircuitState,
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
@@ -1437,6 +1440,54 @@ async fn a_timeout_past_the_clock_leaves_the_other_workers_probed() {
         start + Duration::from_secs(5),
         "the first probe of the worker with the longest timeout did not read",
         || far_hits.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+    registry
+        .register(probed_worker_with(&near_url, ConnectionMode::Http, 1, 1))
+        .unwrap();
+
+    wait_until(
+        start + Duration::from_secs(10),
+        "the worker registered after it was not probed on its interval",
+        || near_hits.load(Ordering::SeqCst) >= 2,
+    )
+    .await;
+
+    manager.shutdown().await;
+}
+
+/// A worker its host built no client for does not stop the loop: its probe
+/// fails with the cause, which demotes it at its threshold as any failed
+/// probe does, and a worker registered after it is probed on its own
+/// interval.
+#[tokio::test]
+async fn a_worker_with_no_client_leaves_the_other_workers_probed() {
+    let serving = Arc::new(AtomicBool::new(true));
+    let near_hits = Arc::new(AtomicUsize::new(0));
+    let near_url = start_health_stub(serving.clone(), near_hits.clone()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut manager = manager_over(&registry);
+    let start = tokio::time::Instant::now();
+
+    let mut unasked = BasicWorkerBuilder::new("http://engine-a.invalid:8000")
+        .worker_type(WorkerType::Regular)
+        .health_config(HealthCheckConfig {
+            success_threshold: 1,
+            failure_threshold: 1,
+            timeout_secs: 1,
+            check_interval_secs: 1,
+            disable_health_check: false,
+            drain_settle_secs: 0,
+        })
+        .build();
+    unasked.http_client = Arc::new(LazyHttpClient::unbuildable());
+    let unasked: Arc<dyn Worker> = Arc::new(unasked);
+    unasked.set_status(WorkerStatus::Ready);
+    registry.register(unasked.clone()).unwrap();
+    wait_until(
+        start + Duration::from_secs(5),
+        "the failed probe of the worker with no client did not demote it",
+        || unasked.status() == WorkerStatus::NotReady,
     )
     .await;
     registry

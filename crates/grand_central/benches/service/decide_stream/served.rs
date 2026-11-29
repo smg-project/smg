@@ -157,9 +157,9 @@ fn bands(members: u32) -> Vec<u32> {
 /// `Hello` it reads later than its own bound on the wall clock: under an
 /// instruction counter the builds outlast that bound many times over.
 ///
-/// A build panics on a host with no root certificate. The fill takes the
-/// first such panic and leaves the builds to the monitor's task, where the
-/// same panic falls with no fill ahead of it: the row runs on.
+/// A worker's accessor panics where no client builds at all. The fill takes
+/// the first such panic and asks no further member. The monitor's read of
+/// such a worker brings no report, and the row runs on.
 fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let fleets: Vec<(String, Vec<String>)> = match shape.fleet {

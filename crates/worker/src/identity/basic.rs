@@ -1,5 +1,5 @@
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     collections::HashMap,
     fmt,
     sync::{
@@ -707,7 +707,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Get the resolved resilience config for this worker.
     fn resilience(&self) -> &ResolvedResilience;
 
-    /// Get the per-worker HTTP client.
+    /// Get the per-worker HTTP client. A [`BasicWorker`] built with none
+    /// builds its fallback client at the first ask: on a host with no root
+    /// certificate that client has no root store, and reaches plaintext
+    /// workers alone.
+    ///
+    /// # Panics
+    ///
+    /// A [`BasicWorker`]'s, where no fallback client builds at all
+    /// ([`LazyHttpClient::client`]).
     fn http_client(&self) -> &reqwest::Client;
 
     /// Strong handle to the worker's HTTP client, if one was materialized.
@@ -939,7 +947,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         match self.connection_mode() {
             ConnectionMode::Http => {
                 admin_http_post(
-                    self.http_client(),
+                    admin_http_client(self, "flush_cache")?,
                     self.endpoint_url("/flush_cache"),
                     self.api_key(),
                     None,
@@ -972,7 +980,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                     )
                 })?;
                 admin_http_post(
-                    self.http_client(),
+                    admin_http_client(self, "start_profile")?,
                     self.endpoint_url("/start_profile"),
                     self.api_key(),
                     Some(body),
@@ -999,7 +1007,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         match self.connection_mode() {
             ConnectionMode::Http => {
                 admin_http_post(
-                    self.http_client(),
+                    admin_http_client(self, "stop_profile")?,
                     self.endpoint_url("/stop_profile"),
                     self.api_key(),
                     None,
@@ -1019,6 +1027,38 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             }
         }
     }
+}
+
+/// A worker's HTTP client for an ask that can answer a failure: the client,
+/// or why the host built none for the worker. It is the slot's own ask
+/// ([`LazyHttpClient::try_client`], whose doc says who takes which) for a
+/// worker behind its trait, where [`Worker::http_client`] panics.
+///
+/// The slot is a [`BasicWorker`]'s. The object itself is asked for its
+/// type, as the trait's doc says, and its [`Worker::as_any`] only for the
+/// cast behind that test, so an ask pays at most two type tests: a wrapper
+/// may answer `as_any` with the worker it wraps and hand a client of its
+/// own.
+/// Any other implementation is asked by the trait, as before. One that
+/// forwards its accessor to a [`BasicWorker`] whose slot built no client
+/// still panics there.
+pub(crate) fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest::Client, &str> {
+    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten();
+    match own {
+        Some(basic) => basic.http_client.try_client(),
+        None => Ok(worker.http_client()),
+    }
+}
+
+/// The client of an HTTP worker's admin post, or the post's failure where
+/// the host built no client for the worker.
+fn admin_http_client<'a, W: Worker + ?Sized>(
+    worker: &'a W,
+    operation: &str,
+) -> WorkerResult<&'a reqwest::Client> {
+    try_http_client(worker).map_err(|cause| failed(worker.url(), operation, cause.to_string()))
 }
 
 /// Extension trait for model_gateway-specific ConnectionMode methods.
@@ -1491,7 +1531,17 @@ impl BasicWorker {
 
         let health_url = format!("{}{}", self.base_url(), self.metadata.health_endpoint);
 
-        let mut req = self.http_client.client().get(&health_url).timeout(timeout);
+        // A host that built no client for the worker cannot ask it: the
+        // probe fails with why, as the check does for a worker with no
+        // connector, and its loop goes on to the next worker.
+        let client =
+            self.http_client
+                .try_client()
+                .map_err(|cause| WorkerError::ConnectionFailed {
+                    url: self.metadata.spec.url.clone(),
+                    reason: cause.to_string(),
+                })?;
+        let mut req = client.get(&health_url).timeout(timeout);
         if let Some(api_key) = &self.metadata.spec.api_key {
             req = req.bearer_auth(api_key);
         }
