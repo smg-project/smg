@@ -687,7 +687,8 @@ message WatchWorkersRequest {
   // lease is not shared and where a shared lease's record was lost, and the
   // draw keeps a position of another run outside the positions this run
   // holds, under its first or ahead of its head, but for a chance of 4,097
-  // in 2^48 a resume.
+  // in 2^48 a resume; of 8,193 at a standby, which also holds the stream
+  // for a position among the 4,096 after its head.
   // membership_epoch moves only on a membership change and is no resume point.
   uint64 resume_seq = 2;
   // INVALID_ARGUMENT, by this field's name, where the controller tells no

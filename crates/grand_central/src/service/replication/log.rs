@@ -517,7 +517,9 @@ impl Log {
     /// another history's. A leader whose log let go a write after this
     /// head restores the standby from a snapshot, and the log restarts at
     /// another place. A place that names no term is no leader's
-    /// ([`Log::holds`]).
+    /// ([`Log::holds`]). A controller's watch asks it, and no other build
+    /// of the crate.
+    #[cfg(feature = "controller")]
     pub(crate) fn behind(&self, at: Position) -> bool {
         let head = self.ring.lock().head;
         at.term != 0
