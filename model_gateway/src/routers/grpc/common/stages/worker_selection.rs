@@ -3498,6 +3498,7 @@ impl SelectionBench {
 
 #[cfg(test)]
 mod tests {
+    mod hints;
     mod lora;
     mod rank;
 

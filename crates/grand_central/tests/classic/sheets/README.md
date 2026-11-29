@@ -353,6 +353,10 @@ pool, which is the pool's order and no rule of the policy.
   the row's list, or `refused`: the response's `status`, its `code`, whether it carries `retry_after`, and its
   `message`. Nothing draws: the recorder runs each row twenty times, each time from a fresh pool and a fresh
   policy, and stops if two runs differ.
+- **hinted request of `media_refs.json`:** a request states `hints` where its references carry per-item
+  hints, and `pixels` with them: a hint rides an image or a video reference. A worker records its
+  `mm_item_hints` label where it registers one, and `applies_hints`, what the gateway reads of the label and
+  the runtime.
 
 The rows of `sticky_override.json` are sequence rows and four drawn rows in the manual sheet's shape, taken through
 the routing-key override: the policy registry's own selection with the override on. A row names the policy under
@@ -388,7 +392,7 @@ directory. The sha256 is of the file as committed.
 | `minimum_tokens.json` | the minimum-tokens rank of one worker: a poll's answer, a rank it omits, an answer with no token capacity or no entry, a failed poll, an eviction, a worker that stands for one rank, used tokens beside context tokens | `615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc` | 18: 18 sequence, 0 drawn | `1ab41e023fa4f9b507860655a3d917aee68686479d09eaa3b1e9cf8e71d56139` | `classic_minimum_tokens_rows.rs` |
 | `sticky_rank.json` | the rank of a sticky key on one grouped worker under hash placement: a key's rank, a request with no key, a worker of one engine or of no count, the ranks a connection places a pin on, how the keys keep and spread | `615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc` | 8: 6 sequence, 2 drawn | `d8663087d143cb6d8f46777b2abf6b38e16153fb738c33240c8c7473c86805af` | `classic_sticky_rank_rows.rs` |
 | `retry_wire.json` | the wire of a retry: the runtime and the transport its retained plan was built for, a wire whose workers are down or over their thresholds, a wire no worker is on | `a4935a5acd15151641b1988e234016a95fd172da` | 8 demand rows | `5ab9e99211e10b2fd8e0d3fd8400fe207cfc9adc8e7b1603dd13c70177d7128c` | `classic_hard_demand_rows.rs` |
-| `media_refs.json` | media by reference and pixel media: the workers that process references, the pipeline a plan pins, the vision encoder, and each refusal where a demand leaves nobody | `a4935a5acd15151641b1988e234016a95fd172da` | 10 demand rows | `5c624c90b8b3195fa18b73390fb07e822b94876134c088aaccf359da6bdc7990` | `classic_hard_demand_rows.rs` |
+| `media_refs.json` | media by reference and pixel media: the workers that process references, the pipeline a plan pins, the workers that apply per-item hints, the vision encoder, and each refusal where a demand leaves nobody | `4b858cc724bf9ded3b911a4b39c83db0229b78ec` | 12 demand rows | `2ee017f01ab252b600bc7d4b2d43762aa47703cbbf2d55bf16e20163572c6c92` | `classic_hard_demand_rows.rs` |
 | `context_window.json` | the context window: the input and the completion budget each against the window, a scoring position, an unknown window, the widest window a refusal names | `a4935a5acd15151641b1988e234016a95fd172da` | 8 demand rows | `bf49bf479afab2621fa118ea07c35ff21cbbd0b06dcb499fa1d1318bd60e0f62` | `classic_hard_demand_rows.rs` |
 | `constraint_decider.json` | the constraint's decider on a retry: the workers that decide a constraint as the first attempt's worker did, and the pool's answer where none is left | `a4935a5acd15151641b1988e234016a95fd172da` | 5 demand rows | `5008922d28db1276f4a202de44b24935b8f10fe8d3581a0e9483d597358493c0` | `classic_hard_demand_rows.rs` |
 | `cache_aware.json` | cache aware in single placement, under each of its three matchers: a holder kept, the count gate and its spill, its factor under the command line's defaults, a margin under its floor, a miss, a match at the threshold, a holder tried or not usable, the two KV gates, a request that ends, the blocks a worker stores and removes | `bfe189b332349c44cf7e3b6e1102a9b5a2699d9d` | 28: 26 sequence, 2 drawn | `f13a642dc9252e0328f8092b3ff322a03f270d918311c3b5c5dd29979ab8f085` | `classic_cache_aware_rows.rs` |
@@ -582,6 +586,12 @@ fails once the reason no longer holds.
   name, and the replay keeps the gateway's words for each: a model no worker serves and a wire no worker is on
   are no model, a pool over its thresholds on every worker of the wire is overloaded where shedding is on, and
   any other pool left nobody is unavailable. The `message` and `retry_after` are no part of a decision.
-- `media_refs.json`, `context_window.json`: every row replays.
+- `media_refs.json`: every row replays. The engine keeps no demand for per-item hints. A request with `hints`
+  states them as its host's own rule for a worker: one that meets the request's demands and applies hints. A
+  shed under that rule is the gateway's 400 for hints.
+- `media_refs.json`, a request with `hints`: it replays over workers that are ready and under their
+  thresholds, as its two rows record them. The engine's first decision sheds for a worker's state before any
+  rule is asked. The gateway judges the hints ahead of a worker's state.
+- `context_window.json`: every row replays.
 - `constraint_decider.json`: owed whole. No module replays this sheet yet, and the replay names it as owed
   until the change that brings its module.
