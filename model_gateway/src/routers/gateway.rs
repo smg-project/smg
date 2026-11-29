@@ -688,7 +688,9 @@ impl Gateway {
     /// serve. If that changes the weights, each family that can serve gets
     /// its registered weight, as in a draw by registered workers: a stalled
     /// worker can serve, and the images carry no grids. If the spec cannot
-    /// tell, the images carry no grids, as before.
+    /// tell, the images carry no grids, as before. The draw asks the engine
+    /// and the media specs by the model's canonical id, as a router does,
+    /// because a request can name the model by an alias.
     ///
     /// A worker can serve if it is ready, permitted by the circuit breaker,
     /// and not stalled. If no family gets weight, a stalled worker can serve
@@ -709,6 +711,16 @@ impl Gateway {
         epd: EpdDemand,
         takes: impl Fn(RoutingPool, &dyn Worker) -> bool,
     ) -> Option<Arc<dyn RouterTrait>> {
+        // A router reads the model by its canonical id, not by the alias
+        // that the request can name. So the draw asks the engine and the
+        // media specs by that id too. It resolves the alias only if it asks.
+        let canonical = OnceCell::new();
+        let canonical_model_id = || {
+            canonical
+                .get_or_init(|| self.worker_registry.resolve_model_alias(model_id))
+                .as_deref()
+                .unwrap_or(model_id)
+        };
         // Under Grand Central the EPD router refuses a request with media if
         // the policy spec in force binds the model no encode plan.
         let engine = self
@@ -717,7 +729,9 @@ impl Gateway {
             .and_then(|policies| policies.engine());
         let epd = match epd {
             EpdDemand::PairAndEncoder { .. }
-                if engine.is_some_and(|engine| !engine_binds_encode_plan(engine, model_id)) =>
+                if engine.is_some_and(|engine| {
+                    !engine_binds_encode_plan(engine, canonical_model_id())
+                }) =>
             {
                 EpdDemand::Refused
             }
@@ -746,7 +760,7 @@ impl Gateway {
         // grids, read once and only for a decode worker that does not take
         // them.
         let grids = OnceCell::new();
-        let media_grids = || *grids.get_or_init(|| self.media_grids(model_id));
+        let media_grids = || *grids.get_or_init(|| self.media_grids(canonical_model_id()));
         // Whether the EPD router uses an overloaded encode worker when it
         // has no other.
         let overloaded = uses_overloaded_encoders(&self.worker_registry, self.policies.as_deref());
@@ -3295,7 +3309,8 @@ mod tests {
     }
 
     /// A gateway with the five family routers, each named for its family,
-    /// and one worker of model `m` for each entry. Each worker runs
+    /// and one worker of model `m`, with the alias `alias`, for each entry.
+    /// Each worker runs
     /// TokenSpeed, whose EPD form has an encode role, so an encode worker can
     /// encode for the prefill and decode workers.
     fn named_family_gateway(workers: &[(ConnectionMode, WorkerType, Serving)]) -> Arc<Gateway> {
@@ -3333,7 +3348,7 @@ mod tests {
                         .connection_mode(*mode)
                         .worker_type(*role)
                         .runtime_type(RuntimeType::TokenSpeed)
-                        .model(ModelCard::new("m"))
+                        .model(ModelCard::new("m").with_alias("alias"))
                         .status(status)
                         .build(),
                 ))
@@ -3377,12 +3392,23 @@ mod tests {
         fleet: impl Debug,
         expected: &[(&'static str, f64)],
     ) {
+        assert_drawn_for(gateway, "m", epd, fleet, expected);
+    }
+
+    /// [`assert_drawn`] for a request that names the model `model`.
+    fn assert_drawn_for(
+        gateway: &Gateway,
+        model: &str,
+        epd: EpdDemand,
+        fleet: impl Debug,
+        expected: &[(&'static str, f64)],
+    ) {
         const DRAWS: u32 = 10_000;
         const TOLERANCE: f64 = 0.05;
         let mut drawn = BTreeMap::<_, f64>::new();
         for _ in 0..DRAWS {
             let router = gateway
-                .select_router_for_demand(Some("m"), epd)
+                .select_router_for_demand(Some(model), epd)
                 .expect("a family serves the model");
             *drawn.entry(router.router_type()).or_default() += 1.0 / f64::from(DRAWS);
         }
@@ -3820,6 +3846,7 @@ mod tests {
     /// vLLM pair whose decode worker has no vision encoder. So does a
     /// `minimax_m3_vl` model's image: its processor emits grids, but its
     /// language model reads none. A `qwen2_vl` model's image goes to HTTP.
+    /// A request that names the model's alias reads the same spec.
     /// If the config cannot load, or the gateway has no media specs, the
     /// spec cannot tell, and the image goes to the vLLM pair, as before.
     #[tokio::test]
@@ -3847,6 +3874,7 @@ mod tests {
                 "{model_type:?} once its config load ended, vLLM EPD, decode supports_vision=false"
             );
             assert_drawn(&gateway, image_demand, &fleet, &[(image, 1.0)]);
+            assert_drawn_for(&gateway, "alias", image_demand, &fleet, &[(image, 1.0)]);
         }
         let gateway = named_family_gateway(&[(HTTP, WorkerType::Regular, Serving::Stalled)]);
         register_vllm_epd(&gateway, "false");
@@ -4109,8 +4137,9 @@ mod tests {
     /// with overload shedding off. It places none for SGLang, whose runtime
     /// hands on a prepared input. Where it places none, the EPD router
     /// refuses the request and the HTTP worker gets it. The TokenSpeed EPD
-    /// family takes it under an encode plan, and the SGLang one takes it
-    /// without Grand Central. Text goes to the EPD family.
+    /// family takes it under an encode plan, also under one that binds the
+    /// model by name to a request that names its alias. The SGLang one takes
+    /// it without Grand Central. Text goes to the EPD family.
     #[test]
     fn under_grand_central_an_epd_family_takes_media_only_if_the_engine_places_encode_workers() {
         use smg_grand_central::document::{AppliedSpec, PolicySpec};
@@ -4155,6 +4184,17 @@ mod tests {
             let gateway = named_families_over(under(document), &fleet);
             let tokenspeed = ("TokenSpeed under Grand Central", plan, fleet);
             assert_drawn(&gateway, image, tokenspeed, &[(media, 1.0)]);
+        }
+        // A binding names the model by its canonical id, and a request can
+        // name it by an alias.
+        let mut exact = encode_plan();
+        for binding in &mut exact.bindings {
+            binding.matcher.model = "m".into();
+        }
+        let gateway = named_families_over(under(exact), &fleet);
+        for model in ["m", "alias"] {
+            let tokenspeed = ("TokenSpeed, encode plan of m", fleet);
+            assert_drawn_for(&gateway, model, image, tokenspeed, &[("grpc_epd", 1.0)]);
         }
         let fleet = [
             (GRPC, Encode, Overloaded),
