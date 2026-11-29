@@ -29,6 +29,13 @@
 //! sends, whichever generation issued the lease, where the replica's
 //! worker objects still list the worker at the rank the dispatch names.
 //!
+//! A completion goes further too: it is recorded on the circuit breaker
+//! of the worker that served it, on the replica's worker object
+//! ([`ended`]). A controller serves no request, so a gateway's report is
+//! the one outcome that breaker hears. A decision reads the breaker in
+//! place, so a worker whose requests keep failing is held back for every
+//! gateway.
+//!
 //! A pair's lease stands under one id: its record is the prefill side,
 //! and its decode side is filed beside the record. A frame moves the
 //! side it names: the engine is told of that side alone,
@@ -109,7 +116,8 @@ pub(crate) fn released(
 /// Gives the store the word to the engine of a frame applied to a lease:
 /// whoever applies the frame tells with it. The word holds `objects`, the
 /// replica's worker objects, and asks them whether the worker a dispatch
-/// names stands at its rank ([`Objects::lists_rank`]).
+/// names stands at its rank ([`Objects::lists_rank`]). A completion is
+/// recorded on the served worker's object behind its word ([`ended`]).
 ///
 /// A replica gives it where its shared state is built, ahead of its
 /// deciders' start and so before a session or a `Decide` stream opens a
@@ -121,6 +129,71 @@ pub(crate) fn tells(store: &MemoryStore, objects: &Arc<Objects<Members>>) -> boo
         told(store, world, found, said, by, |id, rank| {
             objects.lists_rank(id, rank)
         });
+        if let Said::Completed(outcome) = said {
+            ended(&objects, found, &outcome);
+        }
+    })
+}
+
+/// The lowest HTTP status. A frame states the HTTP status or the gRPC code
+/// its request ended with, and every gRPC code is below it.
+const HTTP_STATUS_MIN: u16 = 100;
+
+/// Records a request's end on the circuit breaker of the worker that
+/// served it: the replica's worker object, which a decision reads in
+/// place. The record goes by the worker's own rule
+/// ([`record_outcome`](smg_worker::identity::basic::Worker::record_outcome)):
+/// a status the worker counts as capacity pushback records nothing, and
+/// its failures in a row open the breaker as they do on a host that sends
+/// its own requests.
+///
+/// The frame's class is read first ([`recorded_as`]): a failed connect and
+/// a cancel record nothing. And the worker the frame says served must be
+/// the one the lease books on the frame's side. A breaker closes its
+/// worker for every gateway, so one gateway's word of a worker its lease
+/// does not book moves none.
+///
+/// Its caller holds a turn of the leases' files. The holder's table is
+/// read for the lookup alone ([`Objects::object_of`]) and is let go before
+/// the breaker is written. That write takes no lock of the store. Where
+/// it opens or closes the breaker it takes the object's own locks for its
+/// published state, each a leaf.
+fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
+    let Some(status) = recorded_as(outcome) else {
+        return;
+    };
+    let booked = found.side(outcome.side).map(|(lease, _)| lease.booked);
+    if booked != Some(outcome.served) {
+        return;
+    }
+    if let Some(worker) = objects.object_of(outcome.served) {
+        worker.record_outcome(status);
+    }
+}
+
+/// The status a request's end is recorded under on its worker's breaker;
+/// `None` for an end that says nothing of the worker.
+///
+/// The class is read first. A failed connect is a fact of one gateway's
+/// path and a cancel is a fact of the client, whatever status the gateway
+/// answered its client: neither is recorded. The controller's own probe
+/// finds a worker that is down, and the gateway's veto holds a worker back
+/// for that gateway alone.
+///
+/// Any other end is recorded under its HTTP status. A frame that states
+/// none, or a gRPC code, is read by its class: a server's error as 500, a
+/// timeout as 504 and an end the worker answered as 200.
+fn recorded_as(outcome: &Outcome) -> Option<u16> {
+    let by_class = match outcome.class {
+        TransportClass::ConnectFailed | TransportClass::Cancelled => return None,
+        TransportClass::ServerError => 500,
+        TransportClass::Timeout => 504,
+        TransportClass::Ok | TransportClass::ClientError => 200,
+    };
+    Some(if outcome.status >= HTTP_STATUS_MIN {
+        outcome.status
+    } else {
+        by_class
     })
 }
 

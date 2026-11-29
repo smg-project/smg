@@ -314,6 +314,18 @@ A gateway you host can call the standalone service. Use the generated client or 
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
 - A request can be answered `Busy` with an unspecified reason, and its gateway then decides it. Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 
+**A request's end.** A `Completed` frame on `Session` ends the side of the lease it names. For a lease on file, the controller also records it on the circuit breaker of the worker that served it.
+
+- The worker the frame says served must be the one the lease books on that side. A frame that names another records nothing.
+- Five failures in a row open the breaker for 30 seconds. Each must come within 60 seconds of the one before, and any gateway's success starts the count again.
+- After the 30 seconds every request passes. Two successes in a row close the breaker, and one failure opens it again.
+- A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default. A 429 records nothing.
+- A frame with no HTTP status is read by its class: a server's error and a timeout are failures.
+- A failed connect and a cancel record nothing, whatever status the frame states. Neither does a release, nor a request the gateway decided itself.
+- An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
+- A standby's breakers start closed when it takes the lead.
+- The breaker's own series do not show on `/metrics`: the controller installs no recorder for them.
+
 **`WatchWorkers`.**
 
 - Resume from a term and sequence. A position outside the retained history can require a new snapshot.

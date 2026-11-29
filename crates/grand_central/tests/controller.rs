@@ -7,9 +7,10 @@
 //!
 //! One module a subject holds the cases, each a file under
 //! `controller_cases/`: `listeners.rs`, `sessions.rs`, `decisions.rs`,
-//! `readiness.rs`, `loads.rs` and `measurement.rs`. This file holds what
-//! two of them read: a listener and a start's configuration, the health
-//! calls, a call that states a name, and a worker made ready.
+//! `outcomes.rs`, `readiness.rs`, `loads.rs` and `measurement.rs`. This
+//! file holds what two of them read: a listener and a start's
+//! configuration, the health calls, a call that states a name, and a
+//! worker made ready.
 
 #[expect(
     dead_code,
@@ -42,6 +43,8 @@ mod listeners;
 mod loads;
 #[path = "controller_cases/measurement.rs"]
 mod measurement;
+#[path = "controller_cases/outcomes.rs"]
+mod outcomes;
 #[path = "controller_cases/readiness.rs"]
 mod readiness;
 #[path = "controller_cases/sessions.rs"]

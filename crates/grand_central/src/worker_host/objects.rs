@@ -898,6 +898,24 @@ impl<G: Generation> Objects<G> {
             .is_some_and(|(_, laid)| laid.remainder.dp_rank == rank)
     }
 
+    /// The object that stands for the row `row`, owned; `None` for a row
+    /// the holder holds no object for. Asked of the worker a request's end
+    /// names, which may have left since its decision. One read of the
+    /// entry under its read lock, one lookup by the row's id, a leaf: the
+    /// caller may hold a turn of the leases' files. The lock is let go
+    /// before the answer returns, so nothing is asked of the object under
+    /// it.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's word to its engine asks it")
+    )]
+    pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .map(|(_, laid)| Arc::clone(&laid.object))
+    }
+
     /// How many objects stand.
     pub fn len(&self) -> usize {
         self.held.read().objects.len()

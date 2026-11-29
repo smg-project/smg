@@ -1,3 +1,5 @@
+// A request's end on the served worker's circuit breaker.
+mod breaker;
 // What an applied document keeps of the stages, and who hears a lease
 // of the document before it.
 mod kept_stages;

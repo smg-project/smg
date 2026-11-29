@@ -706,7 +706,8 @@ pub struct WorkerRuntime {
 
 Who writes it: the health checker (status), the load monitor (overload, liveness), the request's
 load guard (the in-flight counters), request outcomes (the circuit breaker). A controller serves no
-request: the leases its store holds on file write the in-flight counter there (`HostCount`).
+request: the leases its store holds on file write the in-flight counter there (`HostCount`), and a
+gateway's report of such a lease's completion writes the circuit breaker (section 11).
 
 These are the main writers, not all of them. The status is also written at a drain, at a
 registration's activation, by the registry itself where a worker leaves or comes from a peer's
@@ -4257,7 +4258,9 @@ gateway                                           controller (leader)
   its release with a reason. For a request the controller placed, a completion or a release ends
   its lease, or the side of a pair's lease that it names. The leases on file are the controller's
   count of each worker's requests in flight, which every decision by load reads. A controller's
-  stages also learn of the requests they placed from these reports (section 6). A request that
+  stages also learn of the requests they placed from these reports (section 6). The completion
+  of such a request is recorded on the served worker's circuit breaker, on the controller's
+  worker object: failures in a row hold that worker back for every gateway. A request that
   the gateway placed by itself holds no lease on file, so it enters no count of requests in
   flight: its dispatch names no worker (decision 6). Its completion names the worker that served
   it. Nothing counts it toward that worker's health yet **[planned]**. In process these tell the
