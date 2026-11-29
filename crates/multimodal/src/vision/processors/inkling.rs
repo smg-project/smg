@@ -388,7 +388,9 @@ impl VisionPreProcessor for InklingImageProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        // The one pass is written for bfloat16; float16 keeps the two passes.
+        // Only bfloat16 has the one pass. The float16 levels are the norm's as
+        // well, so it could take the same pass; it takes the two passes,
+        // which give the same bytes.
         if dtype != EncoderDtype::BFloat16 {
             return None;
         }
@@ -786,5 +788,53 @@ mod tests {
                 "{width}x{height} bfloat16, one pass"
             );
         }
+    }
+
+    /// The reference processor's output with a mean and a std of one half
+    /// over `lcg_rgb_image(70, 100, 31)`, whose tensor holds byte 127 in
+    /// every channel: the sha256 of its float32 tensor and of that tensor
+    /// cast to float16 and to bfloat16.
+    const REFERENCE_DIGESTS_AT_ONE_HALF: [&str; 3] = [
+        "d6c9b9a8a50ffb14607143290d571abe3df0264daa8e669da504b2648fa9ec73",
+        "f0f9ad289075d5bc4c8d8203a9c3a02decb151bfa8ca3f8e95e8ab26e10b4bba",
+        "6a0f492cd18be0adaf07b6e5005396a5f7cc11250d713114ad230c7104adf8b0",
+    ];
+
+    #[test]
+    fn a_set_mean_and_std_gives_the_reference_processors_floats_to_the_bit() {
+        use sha2::{Digest, Sha256};
+
+        let halves = InklingImageProcessor {
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            ..InklingImageProcessor::new()
+        };
+        let image = crate::test_support::lcg_rgb_image(70, 100, 31);
+        let tensor = halves.preprocess(&[&image]).unwrap().encoder_input;
+        let [float32, float16, bfloat16] = REFERENCE_DIGESTS_AT_ONE_HALF;
+        for (dtype, digest) in [
+            (EncoderDtype::Float32, float32),
+            (EncoderDtype::Float16, float16),
+            (EncoderDtype::BFloat16, bfloat16),
+        ] {
+            let bytes = tensor.write_as(dtype);
+            assert_eq!(
+                crate::test_support::hex(&Sha256::digest(&bytes)),
+                digest,
+                "{dtype:?}, two passes"
+            );
+        }
+        let wire = halves
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        assert_eq!(
+            crate::test_support::hex(&Sha256::digest(&wire[..])),
+            bfloat16,
+            "bfloat16, one pass"
+        );
     }
 }
