@@ -511,8 +511,8 @@ fn batch<B>(
 
     // Pre-size the pooled batch buffer exactly (patch_features per patch =
     // 3 * patch_size^2; this is the data plane's hottest allocation). A size
-    // `usize` cannot count saturates, here and where the wire doubles it, and
-    // the take refuses it.
+    // `usize` cannot count saturates, here and where a wire widens it (two or
+    // four bytes an element), and the take refuses it.
     let patch_features = (3 * params.patch_size).saturating_mul(params.patch_size);
     let mut estimated_total = 0usize;
     for image in images {
