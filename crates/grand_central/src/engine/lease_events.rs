@@ -64,7 +64,8 @@ use crate::tracking::lease::{Lease, Said, Side};
 ///
 /// A controller asks where it files a pick's lease, and keeps the answer on
 /// the lease's record: the dispatch it tells off its file later follows it
-/// (`LeaseRecord::untold`).
+/// (`LeaseRecord::untold`). It asks of each side of a pair, and keeps the
+/// decode side's answer with that side (`DecodeSide::untold`).
 ///
 /// A pair's pick is read here a side at a time. Each side is placed by a
 /// decision of its own, under its own key, so the rule may place one side

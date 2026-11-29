@@ -1118,9 +1118,8 @@ pub struct SessionsSpec {
     /// plan each side of a pair follows the word on its own: a side the
     /// rule placed alone is kept from that side's profile, beside a side
     /// the stages placed, which is told. A controller keeps the word on
-    /// the lease it files for a single request, and tells such a request
-    /// off its file by it all the same. Its file keeps no word of a pair's
-    /// side: a controller takes `told` alone under the `pd-pair` plan.
+    /// the lease it files, a single request's and each side's of a pair,
+    /// and tells such a request off its file by it all the same.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rule_placed: RulePlaced,
     /// The sides of a pair the rule covers: `prefill` or `decode`, or both,

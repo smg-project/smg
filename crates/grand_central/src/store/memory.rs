@@ -2414,10 +2414,19 @@ type Replaced = (DecodeSide, Instant);
 /// ([`MemoryStore::held_pair`]). The held prefill's worker comes first,
 /// then the worker and the rank of the decode its first decision chose,
 /// then the claim that decision made for the decode side: its key, and the
-/// worker it claimed, `WorkerId(0)` where it claimed none. Last comes the
-/// instant the lease was issued at.
+/// worker it claimed, `WorkerId(0)` where it claimed none. Then comes the
+/// instant the lease was issued at. Last comes the side's own word of
+/// whether it is kept from its profile ([`DecodeSide::untold`]), as its
+/// first decision filed it: a decode decided again keeps that word where
+/// it names the same decode.
 #[cfg(feature = "controller")]
-pub(crate) type HeldPair = (WorkerId, Option<(WorkerId, u16)>, (Session, WorkerId), u64);
+pub(crate) type HeldPair = (
+    WorkerId,
+    Option<(WorkerId, u16)>,
+    (Session, WorkerId),
+    u64,
+    bool,
+);
 
 impl FiledDecode {
     /// `side` as a door files it with `booked`, the handle of its worker's
@@ -3325,13 +3334,12 @@ impl Leases {
 /// Marks `record` as a door files it, in place, and gives the handle it
 /// books: with `pair` the record takes the mark of a pair's lease, and a
 /// prefill side that ended books none; a
-/// record alone is a single's and carries no mark. A pair's record states
-/// no word of a request kept from its profile, whatever its caller wrote
-/// ([`LeaseRecord::untold`]): both sides of a pair are told. In place: the
-/// record is not copied on its way to the file.
+/// record alone is a single's and carries no mark. A pair's record keeps
+/// the word its caller wrote of a request kept from its profile
+/// ([`LeaseRecord::untold`]): the prefill side's, as the decode side keeps
+/// its own. In place: the record is not copied on its way to the file.
 fn marked(record: &mut LeaseRecord, booked: Option<Count>, pair: &Paired) -> Option<Count> {
     record.decode = pair.as_ref().map(|_| DecodeMark);
-    record.untold &= pair.is_none();
     booked.filter(|_| pair.is_none() || record.state.is_live())
 }
 
@@ -3586,6 +3594,7 @@ impl MemoryStore {
                     decode.taken_decode(),
                     decode.claimed(),
                     issued_micros,
+                    decode.side.untold,
                 )
             })
     }

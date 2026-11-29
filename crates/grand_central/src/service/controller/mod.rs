@@ -396,8 +396,9 @@ impl Controller {
     /// lease's issue, its dispatch, completion and release at its gateway's
     /// word, and its end at the dispatch deadline, where its answer does not
     /// leave here and where its gateway is let go. One whose sessions rule
-    /// keeps a pair's side from its profile is refused: the controller tells
-    /// a lease's words off its file, which keeps no word of a pair's side.
+    /// keeps a request from its profile is served too, a single request's
+    /// and each side's of a pair: the controller tells a lease's words off
+    /// its file, which keeps a word for each side.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -415,9 +416,10 @@ impl Controller {
         // completion or release, and the dispatch deadline, an answer that
         // does not leave or the gateway's own end of the lease's end: a
         // stage that needs the calls hears every one. Each word is told off
-        // the file of leases, which keeps no word of a pair's side: the
-        // catalog says so, and a sessions rule that keeps a pair's side
-        // from its profile stays refused by name.
+        // the file of leases, which keeps a word for each side of a pair.
+        // The catalog says that this host tells off a file, and the
+        // validator refuses by that word what needs the decision in a
+        // host's own hand: a canary.
         let catalog = Arc::new(catalog.without_lifecycle());
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {

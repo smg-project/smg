@@ -15,8 +15,8 @@ use self::profile::check_profile;
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
     IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
-    PolicySpec, ProfileSpec, RoutingKeySpec, RulePlaced, SessionsSpec, ShadowSpec, SignalSpec,
-    SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES,
+    PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec, SignalSpec, SpecError,
+    ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES,
     MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS,
     MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
@@ -1237,7 +1237,7 @@ fn check_binding(
         }
     }
     if let (Some(binding), Some(sessions)) = (built.as_mut(), &b.sessions) {
-        let rule = session_rule(sessions, cx.index, binding.plan, cx.lifecycle)?;
+        let rule = session_rule(sessions, cx.index, binding.plan)?;
         // A picker that leaves the placement to the rule places nothing
         // itself: on a side the rule's `sides` leaves out no rule would
         // place its requests. The built picker answers, as under the plan
@@ -1255,17 +1255,6 @@ fn check_binding(
     }
     Ok(built)
 }
-
-/// [`UNTOLD_ON_FILE`] under the `epd` plan, whose pair's two sides the same
-/// file keeps no word of: the refusal names the plan its rule stands under.
-const UNTOLD_ON_FILE_EPD: &str =
-    "`told` under the epd plan in this build: a file of leases keeps no side's word";
-
-/// Why a sessions rule that keeps what it places from the profile is refused
-/// under the `pd-pair` plan in the build of a host whose leases are on file
-/// ([`session_rule`]), as the refusal prints it behind "is not".
-const UNTOLD_ON_FILE: &str =
-    "`told` under the pd-pair plan in this build: a file of leases keeps no side's word";
 
 /// What the build lacks where a rule's `sides` leaves out a side whose
 /// picker leaves the placement to the rule. The binding holds one rule, and
@@ -1327,43 +1316,24 @@ fn session_sides(
 /// time for ever sweeps nothing). The rule runs under the `single` plan, and
 /// on the sides of a `pd-pair` plan it covers: each side of a pair's pick states
 /// its own word for whether its stages hear of it. A rule that keeps what
-/// it places from the profile is in the build of a host that holds its
-/// decisions (`lifecycle`), which tells each side by the pick in its
-/// hand. It is refused by the field's name in the build of a host that
-/// tells a lease's words off a file: its file keeps no word of a pair's
-/// side.
+/// it places from the profile runs in the build of either host. One that
+/// makes the lifecycle's calls tells each side by the pick in its hand.
+/// One that makes some only tells a lease's words off a file, and its file
+/// keeps a word for each side of a pair.
 /// Under a cap each side's records carry the count of its key's requests
 /// in flight, as a single's do.
 ///
 /// Under the `epd` plan the rule runs on the pair's two sides, or on the
 /// one its `sides` names, each by its own session. It places no item: an
 /// item goes by its side's policy.
-/// The rule is in both builds where it tells its stages, and under a cap
-/// each side's records carry the count as a pair's do. A rule that keeps
-/// what it places from the profile is refused as under `pd-pair`: by the
-/// field's name, in the build of a host whose leases are on file. Its
-/// reason names the plan it stands under.
+/// The rule is in both builds, whichever word it states of what it places:
+/// an encode request's pair is filed as a pair's is. Under a cap each
+/// side's records carry the count as a pair's do.
 fn session_rule(
     sessions: &SessionsSpec,
     index: usize,
     plan: Plan,
-    lifecycle: bool,
 ) -> Result<SessionRule, SpecError> {
-    // The word a file of leases keeps for no side of a pair, in the build
-    // of the host that tells a lease's words off that file.
-    let untold = sessions.rule_placed != RulePlaced::Told && !lifecycle;
-    let refused = match plan {
-        Plan::PdPair if untold => Some(UNTOLD_ON_FILE),
-        Plan::Epd { .. } if untold => Some(UNTOLD_ON_FILE_EPD),
-        Plan::Single | Plan::PdPair | Plan::Epd { .. } => None,
-    };
-    if let Some(reason) = refused {
-        return Err(SpecError::BadSessions {
-            index,
-            name: "rule_placed",
-            reason,
-        });
-    }
     let forever = |secs: u32| secs == u32::MAX;
     if forever(sessions.sweep_s) && !forever(sessions.ttl_s) {
         return Err(SpecError::BadSessions {

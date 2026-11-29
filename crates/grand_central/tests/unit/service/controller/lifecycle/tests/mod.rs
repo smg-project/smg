@@ -324,6 +324,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     let pair = |id: u64| LeaseRecord {
         lease: Lease {
@@ -421,6 +422,7 @@ fn issued_pair(
         state: stands,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     MemoryStore::issue_pair(store, record, side).expect("the key is free");
 }

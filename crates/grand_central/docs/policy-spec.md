@@ -420,7 +420,7 @@ A binding with no block says the defaults.
 - Under `pd-pair` and `epd` a rule's `sides` can name the one side of the pair it covers, `prefill` or `decode`. A side it leaves out is placed by its profile alone, and the rule reads, claims and writes no pin of that side's session.
 - Under `epd` it places no encode item.
 - A picker that places by session assignment runs on the pair's two sides of `epd`, and is refused on its encode side.
-- The stock controller refuses a rule that states `rule_placed: untold` under `pd-pair` and under `epd`.
+- `rule_placed: untold` runs in every host: on a single request, and on each side of a pair by that side's own word.
 
 | `sessions` field | Default | Meaning |
 |---|---|---|
