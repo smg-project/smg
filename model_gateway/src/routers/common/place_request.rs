@@ -17,13 +17,13 @@
 use std::sync::Arc;
 
 use smg_grand_central::engine::{
-    worker_id, Demands, FixedFacts, HashSeeds, HeaderRead, PlaceRequest, Prompt, PromptEntry,
-    TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
+    worker_id, FixedFacts, HashSeeds, HeaderRead, PlaceRequest, PromptEntry, TextKey, TokenKey,
+    WorkerId, WorkerLists, WorkerRule,
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
 
 use super::placement::{was_tried, PlacementInputs, Stated, WireConstraint};
-use crate::policies::CacheNamespace;
+use crate::{middleware::request_id, policies::CacheNamespace};
 
 /// The workers at the engines a request's failed attempts were sent to,
 /// each by the id the engine knows it by ([`tried_ids`]): every rank of a
@@ -130,10 +130,11 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 /// - The prompt's text and token ids, and the two seeds of its cache
 ///   partition. The engine hashes the prompt under them, where a classic
 ///   policy keys its trees under the partition's marker.
-/// - The prompt's entry in the tree the gateway lends the engine for it
-///   ([`PromptEntry`]): the inputs themselves, which name the classic
-///   policy's key, by the prompt's token ids or by its text. The engine
-///   asks for it where a decision reads that tree, and of no other request.
+/// - The prompt's entry in the tree or the placement map the gateway lends
+///   the engine for it ([`PromptEntry`]): the inputs themselves, which name
+///   the classic policy's key, by the prompt's token ids or by its text.
+///   The engine asks for it where a decision reads that tree or that map,
+///   and of no other request.
 /// - The headers, and the body's `rid` as the request states it
 ///   ([`PlacementInputs::rid`]). The engine derives the request's routing
 ///   value from the sources its document names, and takes the id's retry
@@ -142,6 +143,15 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   handed: it lost its suffixes once, and stands only under the sticky
 ///   override. The one exception is the HTTP pair route: its attempt holds
 ///   the derived key alone, and states it as the id.
+/// - The name of the header that holds the gateway's own id of the request
+///   ([`request_id::OWN_REQUEST_ID`]): the id the response's `x-request-id`
+///   header shows. The gateway restates it on the request under a policy
+///   spec that keeps a sample ([`request_id::restate`]), and under no other.
+///   The engine reads the id there, off the same headers, where the
+///   request states no id of its own: it finds a kept decision by the
+///   id, and reads it for nothing else. This function reads the header
+///   for no request. No route hands the id on by a word of its own, and a
+///   request whose route hands no headers holds none.
 /// - The route's own rule for a worker (the candidate filter). The engine
 ///   asks it of the worker it picked, where classic placement narrows the
 ///   list by it.
@@ -174,36 +184,33 @@ pub(crate) fn place_request<'a>(
         Some(headers) => headers,
         None => &(),
     };
-    PlaceRequest {
-        prompt: Prompt {
-            tokens: inputs.tokens,
-            text: inputs.text,
-            seeds: seeds(inputs.cache_namespace),
-            entry: Some(inputs),
-        },
-        headers,
-        request_id: inputs.rid,
-        attempt: u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX),
-        tried,
-        admits: inputs
-            .candidate_filter
-            .map(|rule| -> WorkerRule<'a> { rule }),
-        max_output_tokens: stated.max_output_tokens,
-        demands: Demands {
-            runtime: wire.map_or(0, |wire| wire_number(wire.runtime, wire.connection)),
-            ..Demands::default()
-        },
-        ..PlaceRequest::of(model_id, lists)
-    }
+    let mut request = PlaceRequest::of(model_id, lists);
+    request.prompt.tokens = inputs.tokens;
+    request.prompt.text = inputs.text;
+    request.prompt.seeds = seeds(inputs.cache_namespace);
+    request.prompt.entry = Some(inputs);
+    request.headers = headers;
+    request.request_id = inputs.rid;
+    request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    request.tried = tried;
+    request.admits = inputs
+        .candidate_filter
+        .map(|rule| -> WorkerRule<'a> { rule });
+    request.max_output_tokens = stated.max_output_tokens;
+    request.explain_id_header = Some(request_id::OWN_REQUEST_ID.as_str());
+    request.demands.runtime = wire.map_or(0, |wire| wire_number(wire.runtime, wire.connection));
+    request
 }
 
 /// The two seeds of a request's cache partition, and the plain ones for a
 /// request with none: the seed its workers hash the partition's blocks
 /// under, and the partition's whole identity.
 fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
-    namespace.map_or(HashSeeds::PLAIN, |namespace| HashSeeds {
-        event: namespace.event_seed(),
-        partition: namespace.partition_seed(),
+    namespace.map_or(HashSeeds::PLAIN, |namespace| {
+        let mut seeds = HashSeeds::PLAIN;
+        seeds.event = namespace.event_seed();
+        seeds.partition = namespace.partition_seed();
+        seeds
     })
 }
 
@@ -211,7 +218,7 @@ fn seeds(namespace: Option<CacheNamespace>) -> HashSeeds {
 mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use openai_protocol::common::CachePartition;
-    use smg_grand_central::engine::{LentList, ListCell};
+    use smg_grand_central::engine::{Demands, LentList, ListCell};
 
     use super::*;
     use crate::{
@@ -231,13 +238,16 @@ mod tests {
 
     /// Each input a placement function takes reaches the engine under the
     /// field that names it, over the list its caller hands, with the output
-    /// limit its route states for the engine alone, and the request states
-    /// nothing else.
+    /// limit its route states for the engine alone and the name of the
+    /// header that holds the gateway's own id of the request, and the
+    /// request states nothing else.
     #[test]
     fn a_request_states_what_its_placement_inputs_hold() {
         let tokens = [7_u32, 8, 9];
         let mut headers = HeaderMap::new();
         headers.insert("x-smg-routing-key", HeaderValue::from_static("conv"));
+        let own = HeaderValue::from_static("gnt-own");
+        headers.insert(&request_id::OWN_REQUEST_ID, own);
         let partition = CachePartition {
             cache_salt: Some("tenant"),
             extra_key: Some("k"),
@@ -246,11 +256,7 @@ mod tests {
         let namespace = CacheNamespace::derive(&partition).expect("a partition");
         let fleet: Arc<[Arc<dyn Worker>]> = Arc::from([worker("http://a:1"), worker("http://b:1")]);
         let cell = ListCell::default();
-        let lent = LentList {
-            workers: &fleet,
-            cell: &cell,
-            facts: None,
-        };
+        let lent = LentList::of(&fleet, &cell);
         let filter = |candidate: &dyn Worker| candidate.url() == "http://b:1";
         let engines = ["http://a:1".to_owned()];
         let mut ids = TriedIds::new();
@@ -288,10 +294,9 @@ mod tests {
         );
         assert_eq!(request.prompt.tokens, Some(&tokens[..]));
         assert_eq!(request.prompt.text, Some("a prompt"));
-        let seeds = HashSeeds {
-            event: namespace.event_seed(),
-            partition: namespace.partition_seed(),
-        };
+        let mut seeds = HashSeeds::PLAIN;
+        seeds.event = namespace.event_seed();
+        seeds.partition = namespace.partition_seed();
         assert_eq!(request.prompt.seeds, seeds);
         assert_eq!(
             request.headers.header("x-smg-routing-key"),
@@ -308,6 +313,30 @@ mod tests {
 
         // The body's output limit, as the route stated it for the engine.
         assert_eq!(request.max_output_tokens, 256);
+        // The gateway's own id of the request, by the name of the header
+        // that holds it and by no word: the engine reads the value off the
+        // request's headers, and finds none where the route hands no
+        // headers or they hold none.
+        let own = request_id::OWN_REQUEST_ID.as_str();
+        assert_eq!(request.explain_id, None);
+        assert_eq!(request.explain_id_header, Some(own));
+        assert_eq!(request.headers.header(own), Some(&b"gnt-own"[..]));
+        let bare = PlacementInputs {
+            headers: None,
+            ..inputs
+        };
+        let request_of_none = place_request(MODEL, WorkerLists::None, &bare, &ids, None, stated);
+        assert_eq!(request_of_none.explain_id_header, Some(own));
+        assert_eq!(request_of_none.headers.header(own), None);
+        let unnamed = HeaderMap::new();
+        let unstated = PlacementInputs {
+            headers: Some(&unnamed),
+            ..inputs
+        };
+        let request_of_none =
+            place_request(MODEL, WorkerLists::None, &unstated, &ids, None, stated);
+        assert_eq!(request_of_none.explain_id, None);
+        assert_eq!(request_of_none.headers.header(own), None);
 
         // What neither the inputs nor the route's statement hold is not
         // stated.
@@ -334,6 +363,7 @@ mod tests {
             connection: ConnectionMode::Grpc,
             requires_media_refs: true,
             pipeline: PipelinePin::Only,
+            hints: false,
         };
         let request = place_request(
             MODEL,
@@ -343,10 +373,8 @@ mod tests {
             Some(pinned),
             nothing,
         );
-        let demanded = Demands {
-            runtime: wire_number(RuntimeType::Vllm, ConnectionMode::Grpc),
-            ..Demands::default()
-        };
+        let mut demanded = Demands::default();
+        demanded.runtime = wire_number(RuntimeType::Vllm, ConnectionMode::Grpc);
         assert_eq!(request.demands, demanded);
         assert!(request.admits.is_some() && request.attempt == 1);
     }
@@ -417,6 +445,7 @@ mod tests {
                 connection,
                 requires_media_refs: false,
                 pipeline: PipelinePin::Any,
+                hints: false,
             });
             for (other, worker) in workers.iter().enumerate() {
                 let (theirs, their_connection) = wires[other];

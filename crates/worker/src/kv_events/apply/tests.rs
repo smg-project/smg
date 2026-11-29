@@ -666,6 +666,151 @@ fn clearing_forgets_copy_counts() {
     );
 }
 
+/// The children of the first block that fill the table behind its run: the
+/// first child lengthens the block's own run, and the table behind that run
+/// holds 196,608 more at the most.
+const CHILDREN: u32 = 196_609;
+
+/// The block hash of a child of the first block, after the child's number.
+fn child_hash(number: u32) -> i64 {
+    i64::from(number) + 2
+}
+
+/// A store of one child of the first block, named after its number.
+fn child(number: u32) -> KvBlocksStored {
+    KvBlocksStored {
+        blocks: vec![block(child_hash(number), &[number, 0, 0, 1])],
+        parent_block_hash: Some(1),
+        ..Default::default()
+    }
+}
+
+/// Store the first block and the children that fill the table behind its
+/// run, all on the device: the index refuses none of them.
+fn store_a_full_table(indexer: &KvIndex, worker: u32, wb: &mut WorkerIndexState<ChainBlockMap>) {
+    apply_stored(&stored_event(1, &TOKENS), worker, indexer, wb);
+    for number in 0..CHILDREN {
+        apply_stored(&child(number), worker, indexer, wb);
+    }
+    assert_eq!(wb.counters.cap_refused_stores, 0);
+}
+
+/// A store the index declines at a cap counts copies for the blocks the
+/// index took alone: the blocks it left out stand in no index and open no
+/// entry, under a parent the worker holds and on the retry from the root.
+#[test]
+fn a_store_the_index_declines_counts_no_copy_of_the_blocks_it_left_out() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    store_a_full_table(&indexer, w1, &mut wb);
+    assert!(wb.copies.is_empty());
+
+    // One child more on the host, under the parent the worker holds.
+    let mut over = child(CHILDREN);
+    over.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&over, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+    assert_eq!(wb.copies.len(), 0);
+
+    // On the retry from the root the first block is taken and its host
+    // copy counted; the child behind it is left out again.
+    let mut orphan = child(CHILDREN + 1);
+    orphan.blocks.insert(0, block(1, &TOKENS));
+    orphan.parent_block_hash = Some(-1);
+    orphan.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&orphan, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 2);
+    assert_eq!(wb.copies.len(), 1);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(1i64)],
+        Copies { device: 1, host: 1 }
+    );
+
+    // A host removal of the child the index left out finds no entry: it
+    // is counted as a copy nobody stored, and the entries stand.
+    let mut from_host = removed_event(child_hash(CHILDREN + 1));
+    from_host.tier = Some(KvCacheTier::Host as i32);
+    apply_removed(&from_host, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.unknown_copy, 1);
+    assert_eq!(wb.copies.len(), 1);
+}
+
+/// A block the worker holds from an earlier store keeps the copy a store
+/// announces where the index declines the block listed before it: the
+/// host copy keeps it in the index when its device copy goes.
+#[test]
+fn a_block_the_worker_holds_keeps_the_copy_a_declined_store_announces() {
+    const HELD: i64 = 900_000;
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    store_a_full_table(&indexer, w1, &mut wb);
+
+    // A block stored before its parent starts a chain of its own.
+    let held = block(HELD, &[7, 7, 7, 7]);
+    let early = KvBlocksStored {
+        blocks: vec![held.clone()],
+        parent_block_hash: Some(child_hash(CHILDREN)),
+        ..Default::default()
+    };
+    apply_stored(&early, w1, &indexer, &mut wb);
+    assert!(wb.blocks.contains_key(SequenceHash::from(HELD)));
+    assert!(wb.copies.is_empty());
+
+    // The host store of that parent and of the block: the index leaves the
+    // parent out, and the block listed behind it is one the worker holds.
+    let mut over = child(CHILDREN);
+    over.blocks.push(held);
+    over.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&over, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 2);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(HELD)],
+        Copies { device: 1, host: 1 }
+    );
+
+    // The device copy goes; the host copy keeps the block in the index.
+    apply_removed(&removed_event(HELD), w1, &indexer, &mut wb);
+    assert!(wb.blocks.contains_key(SequenceHash::from(HELD)));
+    assert_eq!(
+        wb.copies[&SequenceHash::from(HELD)],
+        Copies { device: 0, host: 1 }
+    );
+}
+
+/// A block the index left out of a host store, stored again on the device
+/// once a place under its parent is free, counts that device copy alone:
+/// the copy the declined store announced is forgotten, and the block leaves
+/// the index when its device copy goes.
+#[test]
+fn a_block_left_out_on_the_host_leaves_the_index_with_its_device_copy() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    store_a_full_table(&indexer, w1, &mut wb);
+    let left_out = SequenceHash::from(child_hash(CHILDREN));
+
+    // One child more on the host is left out.
+    let mut on_host = child(CHILDREN);
+    on_host.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&on_host, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+
+    // Another child goes and frees its place: the device store of the
+    // child that was left out is taken.
+    apply_removed(&removed_event(child_hash(1)), w1, &indexer, &mut wb);
+    apply_stored(&child(CHILDREN), w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+    assert!(wb.blocks.contains_key(left_out));
+
+    // The device copy goes, and the block with it: no entry stands.
+    apply_removed(&removed_event(child_hash(CHILDREN)), w1, &indexer, &mut wb);
+    assert!(!wb.blocks.contains_key(left_out));
+    assert!(wb.copies.is_empty());
+    assert_eq!(wb.counters.unknown_copy, 0);
+}
+
 #[test]
 fn copy_counts_are_capped() {
     let indexer = KvIndex::chain();
@@ -1307,4 +1452,110 @@ fn a_stores_width_is_its_first_blocks() {
     for (widths, width) in rows {
         assert_eq!(store_width(&store(widths)), width, "{widths:?}");
     }
+}
+
+/// A held map of a case's own: the marks pushed into it, in their order.
+/// The loan's cases tell the lent map from the state's own by what each
+/// holds, with no index beside them.
+#[derive(Debug, Default, PartialEq)]
+struct Marks(Vec<i64>);
+
+impl HeldBlocks for Marks {
+    fn contains_key(&self, hash: SequenceHash) -> bool {
+        self.0.iter().any(|&mark| SequenceHash::from(mark) == hash)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn hashes(&self) -> Vec<SequenceHash> {
+        self.0
+            .iter()
+            .map(|&mark| SequenceHash::from(mark))
+            .collect()
+    }
+}
+
+/// A lent map is the state's for one call: `apply` writes it there, the
+/// call counts it, and behind the call the lender has it again and the
+/// state its own map. This loan holds a mark already, and the count is of
+/// the whole map.
+#[test]
+fn a_lent_map_is_the_states_for_one_call() {
+    let mut wb = WorkerIndexState::<Marks>::default();
+    wb.blocks.0.push(9);
+    let mut lent = Marks(vec![1]);
+
+    let (inside, held) = wb.holding(&mut lent, |wb| {
+        wb.blocks.0.push(2);
+        wb.blocks.0.clone()
+    });
+    assert_eq!(inside, [1, 2], "`apply` wrote the lent map");
+    assert_eq!(held, 2, "the count is the lent map's at the call's end");
+    assert_eq!(lent, Marks(vec![1, 2]), "the lender has its map again");
+    assert_eq!(wb.blocks, Marks(vec![9]), "the state has its own map again");
+}
+
+/// An `apply` that unwinds leaves the two maps as a whole call does: the
+/// lender has its map with what `apply` wrote ahead of the unwinding, and
+/// the state its own. This loan begins empty.
+#[test]
+fn an_apply_that_unwinds_leaves_both_maps_where_they_were() {
+    let mut wb = WorkerIndexState::<Marks>::default();
+    wb.blocks.0.push(9);
+    let mut lent = Marks::default();
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: ((), usize) = wb.holding(&mut lent, |wb| {
+            wb.blocks.0.push(2);
+            panic!("the call unwinds")
+        });
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(lent, Marks(vec![2]), "the lender has its map again");
+    assert_eq!(wb.blocks, Marks(vec![9]), "the state has its own map again");
+}
+
+/// An index that emptied a worker's blocks may hold another view for the
+/// worker. A state that holds a view empties it and takes the index's view
+/// of its own worker. A state that holds none takes none and makes none.
+#[test]
+fn an_emptied_index_hands_its_view_to_a_state_that_holds_one() {
+    let indexer = KvIndex::chain();
+    let other = indexer.intern_worker("http://w0:8000").unwrap();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    wb.index_emptied_in(&indexer, w1);
+    assert!(wb.groups.is_none(), "a state without a view takes none");
+    assert!(indexer.groups().is_empty(), "and none is made");
+
+    apply_events(
+        &[
+            store_event(stored_event(1, &TOKENS)),
+            group_store(1, Some("sliding_window"), Some(5), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let before = wb.groups.clone().expect("the group's store makes the view");
+    assert_eq!(before.retained_blocks(), 1);
+    // The index makes the worker's view again, as where its entry for the
+    // worker is made again.
+    indexer.groups().remove(w1);
+    wb.index_emptied_in(&indexer, w1);
+    assert_eq!(before.retained_blocks(), 0, "the view before is emptied");
+    let after = wb.groups.clone().expect("the state holds a view still");
+    assert!(!Arc::ptr_eq(&before, &after), "and it is let go");
+    let index = indexer.groups().get(w1).expect("the index's view");
+    assert!(
+        Arc::ptr_eq(&after, &index),
+        "the state's view is the index's view of its worker"
+    );
+    assert!(
+        indexer.groups().get(other).is_none(),
+        "no view of another worker is made"
+    );
 }

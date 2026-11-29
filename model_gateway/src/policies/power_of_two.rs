@@ -137,6 +137,11 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
             .select_min_expected_wait(workers, candidates, info, self.name())
     }
 
+    /// As its scorer: least_load counts its picks until their requests end.
+    fn hears_request_complete(&self) -> bool {
+        self.scorer.hears_request_complete()
+    }
+
     fn name(&self) -> &'static str {
         "power_of_two"
     }

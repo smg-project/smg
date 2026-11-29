@@ -305,13 +305,23 @@ impl AppliedSpec {
     /// hold, for each profile whose name and text did not change
     /// ([`Engine::keep_from`]). A profile's build reads three blocks of its
     /// spec: its own, the spec's `view` and its `signals`. So a new spec
-    /// that changes `view` or `signals` builds every profile anew. The
-    /// engine keeps nothing across two stage tables that may build another
-    /// stage under one name.
+    /// that changes `signals` builds every profile anew, and so does one
+    /// that changes `view`, with one exception.
+    ///
+    /// The exception is a view that differs in its header list alone
+    /// ([`ViewSpec::same_but_for_headers`]). No stage is built from that
+    /// list: a factory is handed none, and the validator's own stages read
+    /// four other values of the view. A stage that reads a request's header
+    /// reads it by a place its host wrote, under the list of the spec its
+    /// decision runs under. So a kept stage reads what one built anew
+    /// would.
+    ///
+    /// The engine keeps nothing across two stage tables that may build
+    /// another stage under one name.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_from(&mut self, standing: &Self) {
         let (new, old) = (&self.built_from, &standing.built_from);
-        if new.view != old.view || new.signals != old.signals {
+        if !new.view.same_but_for_headers(&old.view) || new.signals != old.signals {
             return;
         }
         let same = |name: &str| {
@@ -334,6 +344,13 @@ impl AppliedSpec {
         index_matching(&self.index, model)
             .map(|(_, spec)| spec.clone())
             .unwrap_or_default()
+    }
+
+    /// The document's `view.boundaries`, in tokens and ascending: where a
+    /// hash index keys a request's head.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn boundaries(&self) -> &[u32] {
+        &self.built_from.view.boundaries
     }
 
     /// The most prefix block hashes of one request a decision under this
@@ -388,8 +405,11 @@ impl AppliedSpec {
     /// where no stage declares any.
     /// The engine's own call then hashes a prompt where that lookup reads
     /// the list, and not for a request it decides inside a lent token tree.
-    /// A request that call makes of a prompt's token ids with no block
-    /// hashed is sized as the one it makes with its list (`HashDepths`).
+    /// A lent placement map reads no list either, yet a prompt whose caller
+    /// states no entry for it (`Prompt::entry`) is hashed at its making all
+    /// the same: the call's `leaves_hashes` states the rule whole. A
+    /// request that call makes of a prompt's token ids with no block hashed
+    /// is sized as the one it makes with its list (`HashDepths`).
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
@@ -481,3 +501,7 @@ impl AppliedSpec {
         self.view_headers.iter().map(|name| &**name)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/document/applied/tests.rs"]
+mod tests;

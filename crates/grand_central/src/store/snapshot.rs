@@ -70,12 +70,13 @@ use crate::{
     store::{
         applied::Applied,
         workers::{WorkerFacts, WorkerRow},
-        GatewayId,
+        GatewayId, StaleGeneration,
     },
     tracking::in_flight::{InFlightCounts, WorkerSlot},
 };
 
 #[cfg(test)]
+#[path = "../../tests/unit/store/snapshot/tests/mod.rs"]
 mod tests;
 
 /// How long a build the membership writes left owed may wait for its
@@ -456,22 +457,14 @@ impl Vetoes {
     }
 }
 
-/// Why a generation was not applied: its number is not above the standing
-/// one. The store's number only rises.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("generation {offered} is not above the standing generation {standing}")]
-pub struct StaleGeneration {
-    /// The number of the generation the store holds.
-    pub standing: u64,
-    /// The number of the generation that was offered.
-    pub offered: u64,
-}
-
 /// How many members of the standing membership name an engine family or a
 /// zone that the standing generation's list, which holds entries, does not
-/// hold: each reads position 0 in that field. Counted wherever the members
-/// are read under the lists: at a membership build and at an apply that
-/// changes them.
+/// hold. A family is a member's runtime name by the reading the store was
+/// built with, and what the count says of a counted member's candidate is
+/// said where a host reads it
+/// ([`MemoryStore::outside_lists`](crate::store::MemoryStore::outside_lists)).
+/// Counted wherever the members are read under the lists: at a membership
+/// build and at an apply that changes them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OutsideLists {
     /// Members outside `view.engines`.
@@ -620,11 +613,22 @@ struct Held {
 
 impl Held {
     /// What `member` reads under `lists`: the two bits alone, so its labels
-    /// are not read ([`ViewLists::outside`]).
-    fn read(lists: &ViewLists, member: &WorkerRow) -> Self {
+    /// are not read ([`ViewLists::outside`]). The list of engine families
+    /// is asked for the member's runtime name as `runtime_name` reads it:
+    /// the writer hands the reading its store was built with
+    /// ([`Writer::runtime_name`]). Lists that name no family leave no
+    /// member outside them by its family, so no name is read under them:
+    /// lists of zones alone pay for no reading. Under lists that name one,
+    /// every member's name is handed to the reading, an empty one too:
+    /// what a name states is the reading's to say.
+    fn read(lists: &ViewLists, member: &WorkerRow, runtime_name: fn(&str) -> &str) -> Self {
         let facts = &member.facts;
-        let (engine_outside, zone_outside) =
-            lists.outside(&facts.engine_kind, facts.zone.as_deref());
+        let family = if lists.names_a_family() {
+            runtime_name(&facts.engine_kind)
+        } else {
+            ""
+        };
+        let (engine_outside, zone_outside) = lists.outside(family, facts.zone.as_deref());
         Self {
             id: member.id,
             revision: member.revision,
@@ -632,6 +636,12 @@ impl Held {
             zone_outside,
         }
     }
+}
+
+/// A member's runtime name as its row states it: how a store reads the name
+/// where its host handed it no reading of its own.
+fn as_stated(runtime: &str) -> &str {
+    runtime
 }
 
 /// The models `old` stands in a pool of and `new` does not, where both are
@@ -699,11 +709,16 @@ pub(super) struct Writer {
     retired: Option<Arc<Applied>>,
     /// The standing members outside the standing generation's lists.
     outside: OutsideLists,
+    /// How a member's runtime name is read before the list of engine
+    /// families is asked for it: as the row states it ([`as_stated`]),
+    /// unless the store was built with its host's own reading.
+    runtime_name: fn(&str) -> &str,
     /// What each member reads under the standing generation's lists, in id
     /// order, beside the revision of its row it was read at. A
     /// membership build reads a member again only where that revision
     /// moved, so it reads the members written since the last build and
-    /// carries every other's. Empty while the generation declares no list.
+    /// carries every other's. Empty while the generation's lists name no
+    /// engine family and no zone: no member stands outside such lists.
     listed: Vec<Held>,
     /// The build before's `listed`, kept for its room.
     listed_spare: Vec<Held>,
@@ -734,11 +749,22 @@ impl Writer {
             spec: Arc::new(Applied::unbound(origin)),
             retired: None,
             outside: OutsideLists::default(),
+            runtime_name: as_stated,
             listed: Vec::new(),
             listed_spare: Vec::new(),
             last_window: None,
             owed: None,
         }
+    }
+
+    /// Read a member's runtime name through `read` from here on, before the
+    /// list of engine families is asked for it. For a writer with no
+    /// member: what a member read before the call stands until the member
+    /// is read again ([`Self::relist`], [`Self::list`],
+    /// [`Self::clear_listed`]).
+    #[cfg(feature = "controller")]
+    pub(super) fn read_runtime_names_by(&mut self, read: fn(&str) -> &str) {
+        self.runtime_name = read;
     }
 
     /// The store's counts of the leases on file, for the leases' file to
@@ -813,25 +839,27 @@ impl Writer {
     /// Read every member under the standing generation's lists and count
     /// those outside them. For an apply whose lists differ: a membership
     /// build reads the members written since the last and carries every
-    /// other's ([`Writer::relist`]).
+    /// other's ([`Writer::relist`]). Lists that name no engine family and
+    /// no zone leave no member outside: no member is read under them.
     fn list<'a>(&mut self, members: impl Iterator<Item = (&'a WorkerRow, WorkerSlot)>) {
         let Self {
             spec,
             outside,
+            runtime_name,
             listed: held,
             ..
         } = self;
         let lists = spec.lists();
-        let listing = !lists.is_empty();
         *outside = OutsideLists::default();
         held.clear();
+        if !lists.names_a_family_or_zone() {
+            return;
+        }
         for (member, ..) in members {
-            let read = Held::read(lists, member);
+            let read = Held::read(lists, member, *runtime_name);
             outside.engines += u32::from(read.engine_outside);
             outside.zones += u32::from(read.zone_outside);
-            if listing {
-                held.push(read);
-            }
+            held.push(read);
         }
         held.sort_unstable_by_key(|held| held.id);
     }
@@ -852,8 +880,16 @@ impl Writer {
     /// from the last read where a member's row stands at the revision it
     /// was read at, read again where it moved or is new. A build so reads
     /// the members written since the last. `members` stand in id order.
+    ///
+    /// Lists that name no engine family and no zone leave no member outside
+    /// them. Under such lists the pass ends at its first test: nothing was
+    /// read under them, and the apply that brought them cleared what stood
+    /// ([`Self::list`]).
     fn relist(&mut self, members: &[(WorkerId, &WorkerRow, WorkerSlot)]) {
         let lists = self.spec.lists();
+        if !lists.names_a_family_or_zone() {
+            return;
+        }
         let outgoing = mem::take(&mut self.listed);
         let mut incoming = mem::take(&mut self.listed_spare);
         incoming.clear();
@@ -865,7 +901,7 @@ impl Writer {
             }
             let read = match outgoing.get(from) {
                 Some(held) if held.id == member.id && held.revision == member.revision => *held,
-                _ => Held::read(lists, member),
+                _ => Held::read(lists, member, self.runtime_name),
             };
             outside.engines += u32::from(read.engine_outside);
             outside.zones += u32::from(read.zone_outside);

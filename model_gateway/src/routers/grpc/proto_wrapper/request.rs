@@ -21,11 +21,13 @@ pub enum ProtoRequest {
 }
 
 impl ProtoRequest {
-    /// Serialized wire size, for the release metric.
-    pub fn wire_len(&self) -> usize {
+    /// Serialized wire size, for the release metric: the request's encoded
+    /// length to the byte, at a count of the prompt ids in place of prost's
+    /// walk of them (the wire's `counted_wire_len`).
+    pub(crate) fn counted_wire_len(&mut self) -> usize {
         match self {
-            Self::Generate(request) => request.wire_len(),
-            Self::Embed(request) => request.wire_len(),
+            Self::Generate(request) => request.counted_wire_len(),
+            Self::Embed(request) => request.counted_wire_len(),
         }
     }
 
@@ -173,7 +175,8 @@ impl ProtoGenerateRequest {
         }
     }
 
-    /// Serialized wire size, for the release metric.
+    /// Serialized wire size, by prost's read of every field: the reference
+    /// of [`Self::counted_wire_len`], which the release metric reads.
     pub fn wire_len(&self) -> usize {
         use prost::Message;
         match self {
@@ -182,6 +185,46 @@ impl ProtoGenerateRequest {
             Self::Trtllm(req) => req.encoded_len(),
             Self::Mlx(req) => req.encoded_len(),
             Self::TokenSpeed(req) => req.encoded_len(),
+        }
+    }
+
+    /// [`Self::wire_len`] to the byte, for the release metric, at a count of
+    /// the prompt ids in place of prost's walk of them ([`counted_len`]): the
+    /// ids leave the request for the read of its other fields and are back
+    /// in it on return.
+    pub(crate) fn counted_wire_len(&mut self) -> usize {
+        match self {
+            Self::Sglang(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_ids,
+            ),
+            Self::Vllm(req) => counted_len(
+                &mut **req,
+                |req| match &mut req.input {
+                    Some(vllm::generate_request::Input::Tokenized(input)) => Some(input),
+                    _ => None,
+                },
+                |input| &mut input.input_ids,
+            ),
+            Self::Trtllm(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_token_ids,
+            ),
+            Self::Mlx(req) => counted_len(
+                &mut **req,
+                |req| match &mut req.input {
+                    Some(mlx::generate_request::Input::Tokenized(input)) => Some(input),
+                    _ => None,
+                },
+                |input| &mut input.input_ids,
+            ),
+            Self::TokenSpeed(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_ids,
+            ),
         }
     }
 
@@ -403,7 +446,10 @@ impl ProtoGenerateRequest {
         self.token_ids().len()
     }
 
-    /// Attach media references for worker-side multimodal processing.
+    /// Attach media references for worker-side multimodal processing. The
+    /// vLLM wire carries a reference whole, its per-item hints included; the
+    /// SGLang wire carries its URL alone, so a hinted reference is refused
+    /// there instead of sent with the hints dropped.
     pub fn set_media_refs(&mut self, refs: vllm::MediaRefs) -> Result<(), String> {
         match self {
             Self::Vllm(req) => {
@@ -413,6 +459,11 @@ impl ProtoGenerateRequest {
             Self::Sglang(req) => {
                 let mut mm = sglang::MultimodalInputs::default();
                 for item in refs.items {
+                    if item.has_item_hints() {
+                        return Err("SGLang media references carry no per-item hints \
+                                    (max_long_side_pixel, fps)"
+                            .into());
+                    }
                     match smg_grpc_client::common_proto::Modality::try_from(item.modality) {
                         Ok(smg_grpc_client::common_proto::Modality::Image) => {
                             mm.image_urls.push(item.url);
@@ -435,6 +486,24 @@ impl ProtoGenerateRequest {
     /// Whether this vLLM request carries media references.
     pub fn has_vllm_media_refs(&self) -> bool {
         matches!(self, Self::Vllm(req) if req.media_refs.is_some())
+    }
+
+    /// Strip this vLLM request in place to the media content hashes it
+    /// carries: no references, and each batch cut to its hashes and modality
+    /// (no pixels, grids or placeholders), the side a language-model-only
+    /// decode worker takes. The same cut as [`Self::clone_without_mm`]'s, on
+    /// the request itself. Another engine's request carries no media
+    /// identity and is left as it is.
+    pub fn strip_mm_to_hashes(&mut self) {
+        if let Self::Vllm(req) = self {
+            req.media_refs = None;
+            req.mm_inputs = req.mm_inputs.as_ref().and_then(vllm_mm_hash_identity);
+            req.extra_mm_inputs = req
+                .extra_mm_inputs
+                .iter()
+                .filter_map(vllm_mm_hash_identity)
+                .collect();
+        }
     }
 
     /// Replace this vLLM request's media references with the identity the
@@ -876,7 +945,8 @@ impl ProtoGenerateRequest {
                 .encode_bootstrap_info
                 .as_ref()
                 .is_some_and(|info| !info.items.is_empty()),
-            Self::Sglang(_) | Self::Vllm(_) | Self::Trtllm(_) | Self::Mlx(_) => false,
+            Self::Sglang(req) => !req.prepared_control.is_empty(),
+            Self::Vllm(_) | Self::Trtllm(_) | Self::Mlx(_) => false,
         }
     }
 
@@ -945,39 +1015,73 @@ impl ProtoGenerateRequest {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The prefill side's request says its embeddings come from an encode
-    /// worker while it carries encode rendezvous rooms; its pixel-free decode
-    /// clone, whose rooms are cleared, waits on the prefill's handoff instead,
-    /// and a request with no rooms never did.
-    #[test]
-    fn a_request_awaits_encode_only_while_it_carries_encode_rooms() {
-        let mut request = ProtoGenerateRequest::TokenSpeed(Box::default());
-        assert!(!request.awaits_encode(), "no rooms, no encode wait");
-        request.set_encode_bootstrap_info(Vec::new());
-        assert!(
-            !request.awaits_encode(),
-            "an empty room list is no encode wait"
-        );
-        request.set_encode_bootstrap_info(vec![EncodeItemBootstrapInfo {
-            item_index: 0,
-            bootstrap_host: "encode-worker".to_string(),
-            bootstrap_port: 9000,
-            bootstrap_room: 41,
-        }]);
-        assert!(
-            request.awaits_encode(),
-            "the prefill side waits on the encoder"
-        );
-        let mut decode = request.clone_without_mm_pixels();
-        decode.clear_encode_bootstrap_info();
-        assert!(
-            !decode.awaits_encode(),
-            "the decode side waits on the prefill's handoff, not on the encoder"
-        );
-        assert!(request.awaits_encode(), "the prefill side still does");
+/// A request's `encoded_len` to the byte without prost's walk of the prompt
+/// ids, which reads one length an id: the ids are taken out, prost reads the
+/// request and its prompt message without them, the ids are put back, and
+/// their field is added by a count ([`packed_ids_len`]) with what the prompt
+/// message's length prefix grows by. A request with no tokenized prompt is
+/// prost's read as it stands. `prompt` names the request's prompt message
+/// and `ids` that message's ids.
+pub(super) fn counted_len<R: prost::Message, P: prost::Message>(
+    request: &mut R,
+    prompt: impl Fn(&mut R) -> Option<&mut P>,
+    ids: impl Fn(&mut P) -> &mut Vec<u32>,
+) -> usize {
+    use prost::encoding::encoded_len_varint;
+    let Some(input) = prompt(request) else {
+        return request.encoded_len();
+    };
+    let taken = std::mem::take(ids(input));
+    let bare_prompt = input.encoded_len();
+    let bare = request.encoded_len();
+    let field = packed_ids_field_len(&taken);
+    if let Some(input) = prompt(request) {
+        *ids(input) = taken;
+    } else {
+        debug_assert!(false, "the prompt message left its request");
     }
+    bare + field + encoded_len_varint((bare_prompt + field) as u64)
+        - encoded_len_varint(bare_prompt as u64)
 }
+
+/// The prompt ids' field as prost writes it: nothing where there are none,
+/// else its key (one byte: the field's tag is under 16 on every wire), the
+/// length of the packed ids and the packed ids.
+fn packed_ids_field_len(ids: &[u32]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let packed = packed_ids_len(ids);
+    1 + prost::encoding::encoded_len_varint(packed as u64) + packed
+}
+
+/// The bytes `ids` take as varints, by a count in place of a length an id.
+/// An id under 2^21 (every id of a vocabulary of two million) is one byte,
+/// one more from 2^7 and one more from 2^14: two compares an id, which the
+/// compiler runs several ids at a time. A run with a wider id in it is read
+/// an id at a time, as prost reads it.
+fn packed_ids_len(ids: &[u32]) -> usize {
+    /// Ids a run: the counts of a run fit 32 bits.
+    const RUN: usize = 1 << 16;
+    ids.chunks(RUN)
+        .map(|run| {
+            let (mut any, mut second, mut third) = (0_u32, 0_u32, 0_u32);
+            for &id in run {
+                any |= id;
+                second += u32::from(id >= 1 << 7);
+                third += u32::from(id >= 1 << 14);
+            }
+            if any < 1 << 21 {
+                run.len() + (second + third) as usize
+            } else {
+                run.iter()
+                    .map(|&id| prost::encoding::encoded_len_varint(u64::from(id)))
+                    .sum()
+            }
+        })
+        .sum()
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/proto_wrapper/request/tests.rs"]
+mod tests;

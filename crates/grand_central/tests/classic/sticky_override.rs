@@ -436,9 +436,9 @@ fn a_key_goes_where_its_policy_sends_it_and_then_follows_its_pin() {
     }
 }
 
-/// `bucket` under the override, where the rule plans single requests alone.
+/// `bucket` under the override, for a single request.
 /// The gateway's policy holds a bucket of sizes for the prefill workers of
-/// a pair alone (`model_gateway/src/policies/registry.rs:1564-1575`), and
+/// a pair alone (`model_gateway/src/policies/registry.rs:1716-1727`), and
 /// draws a healthy worker among single ones
 /// (`model_gateway/src/policies/bucket.rs:186-191`). This crate's stage
 /// places a prefill decision alone and draws for every other. So a single
@@ -719,7 +719,7 @@ mod sends {
     use smg_grand_central::{
         document::{AppliedSpec, Assignment},
         engine::{
-            Constraints, DecisionEngine, HashSeeds, Identity, InProcess, LentList, ListCell,
+            DecisionEngine, HashSeeds, Identity, InProcess, LendsLists, LentList, ListCell,
             PlacedBy, PromptHashes, Request, RequestFacts, RequestMaker, SessionVerdict,
             WorkerLists,
         },
@@ -770,12 +770,14 @@ mod sends {
             self.request
         }
 
-        fn workers(&self) -> WorkerLists<'_> {
-            WorkerLists::Single(self.members)
-        }
-
         fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
             Some(self.loads)
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members)
         }
     }
 
@@ -790,11 +792,7 @@ mod sends {
     /// `list` lent with `cell`, the cell its host keeps beside it: the host
     /// states nothing of its workers.
     fn lent<'a>(list: &'a Arc<[Arc<dyn Worker>]>, cell: &'a ListCell) -> LentList<'a> {
-        LentList {
-            workers: list,
-            cell,
-            facts: None,
-        }
+        LentList::of(list, cell)
     }
 
     /// A gateway's side of its engines: one list of worker objects, the
@@ -893,11 +891,7 @@ mod sends {
                 prompt.write_to(&mut facts);
             }
             let asks = Asks {
-                request: Request {
-                    id: b"request",
-                    facts,
-                    constraints: Constraints::default(),
-                },
+                request: Request::of(b"request", facts),
                 members,
                 loads: &self.loads,
             };

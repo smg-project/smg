@@ -1403,10 +1403,13 @@ impl Router {
         };
 
         // `backend` normally only steers the routing mode. Over ZMQ an engine
-        // backend additionally pins the startup workers' runtime. HTTP/gRPC,
-        // and ZMQ without a backend, keep auto-detection (None). Mirrors
+        // backend additionally pins the startup workers' runtime. Explicit SGLang
+        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
+        // and ZMQ without a backend keep auto-detection (None). Mirrors
         // `to_router_config` in model_gateway/src/cli/configure.rs.
-        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq) {
+        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
+            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
+        {
             self.backend
                 .as_ref()
                 .and_then(BackendType::startup_worker_runtime)
@@ -2128,7 +2131,12 @@ impl Router {
             all_urls.extend(decode_urls.clone());
         }
 
-        let connection_mode = Self::determine_connection_mode(&all_urls);
+        let connection_mode = if epd_disaggregation && matches!(backend, Some(BackendType::Sglang))
+        {
+            ConnectionMode::Grpc
+        } else {
+            Self::determine_connection_mode(&all_urls)
+        };
 
         Ok(Router {
             worker_urls,
@@ -2635,10 +2643,10 @@ fn get_available_tool_call_parsers() -> Vec<String> {
 
 /// The choices of one parser flag: the names `legacy` picks from the two legacy registries (the
 /// flag's own kind), Symphony's tables' (`symphony::formats::Table::name`), which `--parser
-/// symphony` reads with when both flags name one, the names a table answers to that no legacy
-/// parser of either kind has (the gateway's `utils::ALIASES`: an engine's exact parser name for a
-/// family, or a launcher's name for one whose table has no older parser, which the gateway takes
-/// in either flag), and `hf`,
+/// symphony` reads with when both flags name one, the names a table answers to (the gateway's
+/// `utils::ALIASES`: a legacy parser's name of either kind, an engine's exact parser name for a
+/// family, or a launcher's name for one whose table has no older parser, each of which the
+/// gateway takes in either flag), and `hf`,
 /// the table a model's response template compiles into, sorted, each once.
 fn parser_choices(
     legacy: impl FnOnce(&tool_parser::ParserFactory, &reasoning_parser::ParserFactory) -> Vec<String>,
@@ -2654,9 +2662,7 @@ fn parser_choices(
     names.extend(
         routers::grpc::utils::ALIASES
             .iter()
-            .map(|(alias, _)| *alias)
-            .filter(|alias| !tools.has_parser(alias) && !reasoning.registry().has_parser(alias))
-            .map(str::to_string),
+            .map(|(alias, _)| (*alias).to_string()),
     );
     names.push(config::TEMPLATE_PARSER.to_string());
     names.sort();
@@ -2694,6 +2700,7 @@ fn smg_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVllmGrpcServer>()?;
     m.add_class::<PyTokenSpeedGrpcServer>()?;
     m.add_class::<PySglangGrpcServer>()?;
+    m.add_class::<servicer::PyManagedEncoderServer>()?;
     m.add_class::<PyTrtllmGrpcServer>()?;
     m.add_class::<PyTokenizer>()?;
     m.add_function(wrap_pyfunction!(get_version_string, m)?)?;

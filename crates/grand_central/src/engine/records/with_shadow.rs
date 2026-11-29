@@ -22,8 +22,8 @@ use super::{with_buffers, Buffers, Live, PoolRecords};
 use crate::{
     engine::{
         decision::{Decision, ShadowKind},
+        explain::shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
         framework::{release, Engine, ShadowRows},
-        shadow::{budget_left, Shadow, Shadowed, SHADOW_FLOOR},
         view::{Constraints, RequestFacts},
     },
     policies::consistent_hashing::LentRing,
@@ -57,8 +57,12 @@ pub(crate) type Lends<'a> = &'a dyn Fn(u16) -> Option<(&'a dyn LentRing, &'a [u6
 /// profile's where that profile would be handed others: rows of another
 /// warm-up ruling or another record ([`ShadowRows::Apart`]), or rows of
 /// its own ([`ShadowRows::Own`]), which no caller builds for a shadow
-/// here. A shadow profile that reads no affinity column runs without the
-/// rows named for the live one ([`ShadowRows::Unnamed`]).
+/// here. A caller states the last for one request too: a head of a lent
+/// placement map stands by the live profile's test, and a shadow profile
+/// not known to be held to that test would be named rows of its own
+/// (`in_process::with_shadow`). A shadow profile that reads no affinity
+/// column runs without the rows named for the live one
+/// ([`ShadowRows::Unnamed`]).
 ///
 /// A shadow profile that reads a ring beside a live profile that reads
 /// none is stated its own place on the ring the request is lent
@@ -69,7 +73,8 @@ pub(crate) type Lends<'a> = &'a dyn Fn(u16) -> Option<(&'a dyn LentRing, &'a [u6
 /// A shadow profile that panics is caught here: the live decision stands
 /// as decided. The thread's buffers are kept, as behind a live decision
 /// that panics: each entry writes the scratch it reads, and the keeping
-/// entry forgets the kept session reading first.
+/// entry forgets the kept session reading first. The word on a trace's
+/// best rows alone is shared: the live decision's stands for its shadow.
 pub(crate) fn decide(
     engine: &Engine,
     pool: &PoolRecords,
@@ -90,6 +95,9 @@ pub(crate) fn decide(
         })
     };
     with_buffers(|buffers: &mut Buffers| {
+        if live.unread {
+            buffers.scratch.unread(true);
+        }
         let Buffers {
             whole,
             stands,
@@ -97,6 +105,9 @@ pub(crate) fn decide(
             ..
         } = buffers;
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        if engine.turns_a_set() {
+            scratch.whole(pool.whole_rows(rows));
+        }
         let written;
         let cx = if cx.stalled.is_empty() {
             cx

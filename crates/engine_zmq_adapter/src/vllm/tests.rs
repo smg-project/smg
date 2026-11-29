@@ -1392,8 +1392,10 @@ fn a_schema_xgrammar_cannot_enforce_is_refused_wherever_xgrammar_is_the_backend(
     // parser with structural tags sends them (one `tag` per tool, the
     // parameters its `json_schema` content): refused under `auto` and a
     // pinned xgrammar, the message naming the keyword and where it
-    // stands in the tag; a pinned guidance takes the tag as it is; a tag
-    // whose schemas xgrammar compiles whole passes, stamped xgrammar.
+    // stands in the tag; a pinned guidance takes a tag by its
+    // `structures` and `triggers`, the one it reads, as it is, keyword
+    // and all; a tag whose schemas xgrammar compiles whole passes,
+    // stamped xgrammar.
     let tag = |parameters: serde_json::Value| {
         let tag = serde_json::json!({"format": {"type": "triggered_tags",
             "triggers": ["<tool_call>"], "tags": [
@@ -1426,7 +1428,15 @@ fn a_schema_xgrammar_cannot_enforce_is_refused_wherever_xgrammar_is_the_backend(
             "{config:?}: {refused}"
         );
     }
-    let params = translate(tag(unique_items), Pinned(StructuredOutputBackend::Guidance))
+    let by_structures = tokenized_req(vllm::SamplingParams {
+        constraint: Some(vllm::sampling_params::Constraint::StructuralTag(
+            serde_json::json!({"structures": [{"begin": "<tool_call>", "schema": unique_items,
+                "end": "</tool_call>"}], "triggers": ["<tool_call>"]})
+            .to_string(),
+        )),
+        ..Default::default()
+    });
+    let params = translate(by_structures, Pinned(StructuredOutputBackend::Guidance))
         .expect("translated")
         .sampling_params
         .and_then(|sp| sp.structured_outputs)
@@ -1712,6 +1722,7 @@ fn fan_out_splits_n_into_single_sample_requests() {
         ..Default::default()
     });
     req.request_id = "r1".to_string();
+    req.cache_salt = Some("tenant-a".to_string());
 
     let subs = fan_out_requests(req);
     assert_eq!(subs.len(), 3);
@@ -1722,6 +1733,7 @@ fn fan_out_splits_n_into_single_sample_requests() {
         assert_eq!(sp.n, 1);
         assert_eq!(sp.seed, Some(7 + i as i32));
         // Everything else is shared verbatim.
+        assert_eq!(sub.cache_salt.as_deref(), Some("tenant-a"));
         assert_eq!(
             sub.input,
             Some(vllm::generate_request::Input::Tokenized(
@@ -2269,6 +2281,56 @@ fn malformed_reasoning_template_kwargs_are_rejected() {
     }
 }
 
+/// Only a tensor-less identity payload changes the request salt. A side with
+/// pixels or a grid has its identity in `mm_features`.
+#[test]
+fn the_engine_keeps_the_request_salt_beside_the_media_identity() {
+    let tensor = |shape: &[u32], dtype: &str| vllm::TensorData {
+        shape: shape.to_vec(),
+        dtype: dtype.to_string(),
+        payload: Some(vllm::tensor_data::Payload::Inline(Bytes::from(vec![0; 24]))),
+    };
+    let no_hashes = vllm::MultimodalInputs::default();
+    let identity = vllm::MultimodalInputs {
+        mm_hashes: vec!["h1".to_string()],
+        ..Default::default()
+    };
+    let grid = vllm::MultimodalInputs {
+        mm_placeholders: vec![vllm::PlaceholderRange {
+            offset: 1,
+            length: 2,
+        }],
+        model_specific_tensors: HashMap::from([(
+            "image_grid_thw".to_string(),
+            tensor(&[1, 3], "int64"),
+        )]),
+        ..identity.clone()
+    };
+    let pixels = vllm::MultimodalInputs {
+        pixel_values: Some(tensor(&[1, 6], "float32")),
+        ..grid.clone()
+    };
+    for salt in [None, Some("tenant-a".to_string())] {
+        let composed = engine_cache_salt(salt.clone(), &identity.mm_hashes).expect("a salt");
+        assert_ne!(composed, salt);
+        for (media, expected) in [
+            (&no_hashes, &salt),
+            (&identity, &composed),
+            (&grid, &salt),
+            (&pixels, &salt),
+        ] {
+            let mut req = tokenized_req(vllm::SamplingParams::default());
+            req.cache_salt.clone_from(&salt);
+            req.mm_inputs = Some(media.clone());
+            req.kv_transfer_params_json = Some("{}".to_string());
+            let request =
+                translate_request(req, 4096, ModelDtype::BFloat16, &EosTokenIds::default())
+                    .expect("translated");
+            assert_eq!(&request.cache_salt, expected, "{salt:?} {media:?}");
+        }
+    }
+}
+
 /// The prompt count the usage reports is the request's own until the engine's
 /// prefill stats report one: an engine whose first output carries none bills
 /// the prompt the gateway sent, not zero; one that reports a count has the
@@ -2329,5 +2391,64 @@ async fn usage_prompt_count_is_the_requests_until_the_engine_reports_one() {
             expected,
             "the complete with prefill stats {reported:?}"
         );
+    }
+}
+
+/// A structural tag that is a JSON answer's schema alone reaches an engine
+/// whose backend is pinned to another name than the tags are spelled for as
+/// that schema, its keys in the order written; a call's tag by its
+/// `structures` and `triggers`, the spelling that backend reads, reaches it
+/// as it came.
+#[tokio::test]
+async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
+    use engine_zmq_client::protocol::vllm::structured_outputs::StructuredOutputConstraint;
+    use vllm::sampling_params::Constraint;
+
+    use crate::test_support::{
+        answer_tag, pinned_other_backend, structures_call_tag, ANSWER_SCHEMA,
+    };
+
+    let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+    client.set_structured_outputs_support(pinned_other_backend());
+    let (mut input, _output) = engine.split();
+    let mut streams = Vec::new();
+    for (id, tag, schema) in [
+        ("answer", answer_tag(), Some(ANSWER_SCHEMA)),
+        ("call", structures_call_tag(), None),
+    ] {
+        let req = vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(8),
+                constraint: Some(Constraint::StructuralTag(tag.clone())),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        streams.push(client.generate_vllm_streams(req).await.expect(id));
+        let EngineInbound::Add(sent) = input.recv().await.unwrap() else {
+            panic!("{id}: expected an add request");
+        };
+        let constraint = sent
+            .sampling_params
+            .and_then(|sp| sp.structured_outputs)
+            .expect("structured outputs")
+            .constraint;
+        // The text, not the value: two JSON objects compare equal whatever
+        // the order of their keys.
+        match (constraint, schema) {
+            (StructuredOutputConstraint::Json(sent), Some(schema)) => {
+                assert_eq!(sent.to_string(), schema, "{id}");
+            }
+            (StructuredOutputConstraint::StructuralTag(sent), None) => assert_eq!(sent, tag),
+            (other, _) => panic!("{id}: the engine got {other:?}"),
+        }
     }
 }

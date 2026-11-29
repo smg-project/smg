@@ -116,6 +116,7 @@ pub(crate) enum Endpoint {
 /// embeddings/classify build none.
 #[derive(Clone)]
 pub(crate) struct PipelineDeps {
+    prepared_input: bool,
     worker_registry: Arc<WorkerRegistry>,
     policy_registry: Arc<PolicyRegistry>,
     prefill_admission: Option<Arc<PrefillAdmission>>,
@@ -157,6 +158,7 @@ impl PipelineDeps {
         queue_timeout: Duration,
     ) -> Self {
         Self {
+            prepared_input: false,
             worker_registry,
             policy_registry,
             prefill_admission,
@@ -181,6 +183,7 @@ impl PipelineDeps {
         queue_timeout: Duration,
     ) -> Self {
         Self {
+            prepared_input: false,
             worker_registry,
             policy_registry,
             prefill_admission,
@@ -193,6 +196,13 @@ impl PipelineDeps {
             request_timeout: None,
             grouped_dp_sticky: GroupedDpSticky::Off,
         }
+    }
+
+    /// Use the prepared-input handoff without replacing shared P/D routing.
+    #[must_use]
+    pub(crate) fn with_prepared_input(mut self, enabled: bool) -> Self {
+        self.prepared_input = enabled;
+        self
     }
 
     /// Bound each attempt's calls to its workers, and the streams they open,
@@ -270,6 +280,7 @@ impl PipelineDeps {
     fn test_default() -> Self {
         use crate::config::types::PolicyConfig;
         Self {
+            prepared_input: false,
             worker_registry: Arc::new(WorkerRegistry::new()),
             policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
             prefill_admission: None,
@@ -303,6 +314,7 @@ struct PipelineStages {
 /// Generic request pipeline for all request types.
 #[derive(Clone)]
 pub(crate) struct RequestPipeline {
+    prepared_input: bool,
     stages: Arc<PipelineStages>,
     /// Backend type for metrics labeling
     backend_type: &'static str,
@@ -353,8 +365,12 @@ impl RequestPipeline {
             deps.prefill_admission.clone(),
         )
         .with_queue_timeout(deps.queue_timeout);
-        let plan_settings = mode.plan_settings();
-        let encode = matches!(mode, Mode::EncodePrefillDecode).then(EncodeStage::new);
+        let mut plan_settings = mode.plan_settings();
+        // Text-only requests on a prepared-input pool use ordinary PD dispatch.
+        // Media requests keep their instance-bound bootstrap in the adapter.
+        plan_settings.inject_pd_metadata |= deps.prepared_input;
+        let encode = (matches!(mode, Mode::EncodePrefillDecode) && !deps.prepared_input)
+            .then(EncodeStage::new);
         let rate_limit = RateLimitReserveStage::new(deps.rate_limit_manager.clone());
 
         let stages = match endpoint {
@@ -488,6 +504,7 @@ impl RequestPipeline {
         };
 
         Some(Self {
+            prepared_input: deps.prepared_input,
             stages: Arc::new(stages),
             backend_type: backend,
             mode,
@@ -546,6 +563,15 @@ impl RequestPipeline {
             };
         }
 
+        if self.prepared_input {
+            let prepared = super::sglang_epd::prepare(ctx)
+                .map_err(super::sglang_epd::PrepareError::into_response)?;
+            // Text-only requests use the existing PD dispatch, admission and cleanup.
+            // The prepared-input protocol is needed only for encoder output.
+            if let Some(prepared) = prepared {
+                ctx.state.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(prepared)));
+            }
+        }
         let stages = &self.stages;
         step!(
             stages.preparation.name(),
@@ -734,7 +760,11 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
-            let BuildOutput { plan, spec, stamp } = build;
+            let BuildOutput {
+                mut plan,
+                spec,
+                stamp,
+            } = build;
 
             // Build boundary: the parsed request drops inside into_dispatch —
             // the dispatch phase has no field that could carry it. The built
@@ -753,8 +783,12 @@ impl RequestPipeline {
             // retry that cannot safely replay an encoder's replica-bound
             // handoff (the selected runtime's encode handoff decides).
             let encode_handoff = PdProtocol::encode_handoff(dctx.wire.runtime);
-            let retry_config =
-                retry_config.filter(|_| !plan.replays_replica_bound_handoff(encode_handoff));
+            let retry_config = retry_config.filter(|_| {
+                // Only this request's prepared operation is not replayable;
+                // installing the adapter must not change ordinary text retries.
+                !matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)))
+                    && !plan.replays_replica_bound_handoff(encode_handoff)
+            });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
             let mut plan = Some(plan);
             let mut spec = Some(spec);
@@ -848,16 +882,8 @@ impl RequestPipeline {
 
                 // The retry re-selects away from the engines this attempt used,
                 // while another available worker is left to take the request.
-                let engines: Vec<String> = dctx
-                    .workers
-                    .iter()
-                    .flat_map(WorkerSelection::engines)
-                    .map(str::to_string)
-                    .collect();
-                for engine in engines {
-                    if !dctx.tried.contains(&engine) {
-                        dctx.tried.push(engine);
-                    }
+                for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
+                    placement::note_tried(&mut dctx.tried, engine);
                 }
 
                 let next_attempt = attempt + 1;
@@ -1054,8 +1080,8 @@ impl RequestPipeline {
     }
 
     /// The settlement of a non-streamed legacy completion: its usage object
-    /// is the engine's counters unchanged (no unbilled prompt tokens, no
-    /// parser), summed over the prompts of a batch.
+    /// carries the counters as `TokenCounts::settlement` takes them (no
+    /// unbilled prompt tokens, no parser), summed over the prompts of a batch.
     pub(in crate::routers::grpc) fn completion_settlement(
         usage: Option<&Usage>,
     ) -> UsageSettlement {
@@ -1472,6 +1498,7 @@ impl RequestPipeline {
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
         rate_limit_cell: Option<Arc<RateLimitCell>>,
+        retry_config: Option<&RetryConfig>,
     ) -> Response {
         // Same label the HTTP layer records for /v1/audio/transcriptions, so
         // the endpoint's metrics don't split across backends.
@@ -1482,7 +1509,7 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            self.run(ctx, Some(ENDPOINT), None)
+            self.run(ctx, Some(ENDPOINT), retry_config)
         };
         match run.await {
             Ok(RunOutcome::Early(response)) => response,

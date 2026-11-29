@@ -9,7 +9,7 @@
 //! gives that pass its pick:
 //!
 //! - **Once a membership.** The gateway publishes each list with an empty
-//!   cell beside it ([`ListCell`](super::list_cell::ListCell)) and lends
+//!   cell beside it ([`ListCell`](lists::ListCell)) and lends
 //!   the two together ([`LentList`]). The engine makes its value of the
 //!   list into the cell at the list's first ask: the list's handle, the
 //!   pool's own word and the list's records. The value stands for as long
@@ -29,9 +29,9 @@
 //!   ([`InProcess::pick_among`]).
 //!
 //! **A whole decision.** A gateway whose routers ask the engine for the
-//! whole decision asks through [`DecisionEngine`], as it asks a controller's
+//! whole decision asks through [`Decides`], as it asks a controller's
 //! engine: the binding, its rules and the profile, over the list its
-//! request's maker hands ([`RequestMaker::workers`]), with a lease the
+//! request's maker hands ([`LendsLists::workers`]), with a lease the
 //! request's guard holds to its end. The engine files no lease and keeps no
 //! note of a request: the guard lends back what a later word needs
 //! ([`HeldDecision`]). A single request is decided in [`single`], and a pair
@@ -56,6 +56,7 @@ mod document;
 pub(super) mod encode;
 mod keys;
 mod labels;
+pub(crate) mod lists;
 pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
@@ -95,28 +96,30 @@ pub(crate) use self::place::target as named_worker;
 use self::{
     document::InForce,
     encode::EncodeLists,
+    lists::{HandedLists, LentList},
     overlap::{Affinity, PoolAffinity},
     place::Made,
 };
 use super::{
     decision_engine::{
-        AlonePick, DecideOutcome, Decided, DecisionEngine, DecisionRefused, HeldDecision, Request,
-        RequestMaker, WorkerLists,
+        AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
+        Request, RequestMaker,
     },
-    framework::{release, AloneProfile, Engine, NotAlone, Picker, Place, PoolWord, ShadowRows},
+    explain::shadow::Shadowed,
+    framework::{
+        release, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord, ShadowRows,
+    },
     lease_events,
-    list_cell::{HandedLists, LentList},
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    shadow::Shadowed,
-    sticky_sessions::{shards_for_this_host, SessionTable},
+    sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
     document::spec::AppliedSpec,
     stages::Lifecycle,
     store::GatewayId,
-    tracking::lease::{EventKind, EventSet, Membership, Said, Side},
+    tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
 };
 
 /// How many documents the engines of this process took so far.
@@ -211,9 +214,12 @@ pub struct InProcess {
     /// of the registry's follow, or a telling of load reports
     /// ([`Self::upkeep_faults`]). The engine's own, for its life.
     held: HeldFaults,
-    /// The last lease id handed out. A pair's lease writes it, and a thread
+    /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
-    /// one atomic step, on cache lines of its own.
+    /// one atomic step, on cache lines of its own. It starts at the bit of
+    /// a gateway's own ids ([`LeaseId::OWN`]), so an id the engine mints
+    /// carries that bit until the word has stepped 2^63 past it: 2^57 runs
+    /// of a thread's 64 ids at the least.
     leases: OwnWord,
     /// The session table, one for the engine's life: the pins of every key
     /// a sessions rule placed. The document's engine reads and writes it
@@ -234,8 +240,61 @@ pub struct InProcess {
     members: membership::Handed,
     /// The host's worker lists, once it handed them ([`Self::set_lists`]):
     /// the engine's own task fills their cells ahead of their requests.
-    pub(super) lists: HandedLists,
+    lists: HandedLists,
 }
+
+/// The workers a request may be sent to, as its host lends them for one
+/// decision: each list with the cell the host keeps beside it
+/// ([`LentList`]). The engine asks a cell for
+/// its own value of the list inside the decision, where it decides over
+/// the list, under the document it decides under: a host holds no value of
+/// a list and asks the engine for none. A plain single request that one
+/// pick does not decide lends its list again behind its making, since a
+/// maker may name its list while it makes the request: a cell the pick
+/// asked is not asked again.
+/// A list is the host's own: the host finds a target's worker at the
+/// target's position in the list it lent, with no lookup by id.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub enum WorkerLists<'a> {
+    /// The host hands no list.
+    #[default]
+    None,
+    /// A single request's list, and the one list of a request of another
+    /// phase that stands alone.
+    Single(LentList<'a>),
+    /// A pair's two lists, its prefills and its decodes, with the pair
+    /// classes of their workers and the host's reads of its admission.
+    Pair(pair::PairLists<'a>),
+    /// An encode request's three lists: its pair's two and its encoders,
+    /// with what the encode side reads of the workers beside their records
+    /// ([`InProcess::decide_encode_at`]).
+    /// The engine's other entries take no items: through them the three
+    /// are the pair's two, for a request with no item and for a decode
+    /// asked again. Such a decision does not read whether a decode takes
+    /// images, so the encode entry declines a request that states the
+    /// later decode where its decode is held to the ones that take images:
+    /// by its demand, or by the preference of references beside an image
+    /// or a video.
+    Encode(EncodeLists<'a>),
+}
+
+/// A request's maker that lends the engine its host's lists. The crate
+/// implements [`Decides`] on the engine for such a maker.
+pub trait LendsLists: RequestMaker {
+    /// The workers the request may be sent to, where its host holds them:
+    /// the lists the decision's targets name by position
+    /// ([`Target::position`](super::decision::Target::position),
+    /// [`Pair::decode_position`](super::decision::Pair::decode_position)).
+    /// The engine decides over these and refuses a request that hands
+    /// none.
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::None
+    }
+}
+
+/// A request its host stated ahead lends no list.
+impl LendsLists for Request<'_> {}
 
 /// The document's word of a binding's shadow: the binding's position, and
 /// how its shadow profile reads the live decision's affinity rows.
@@ -328,7 +387,7 @@ impl PoolMembers {
     /// registrations state it: read once a list, at the first call. A
     /// request that dials each of them may be sent to any worker of the
     /// list. A host hands a whole decision such a list
-    /// ([`RequestMaker::workers`]): the pool of its request's route, or a
+    /// ([`LendsLists::workers`]): the pool of its request's route, or a
     /// list of its own for a request held to one wire.
     #[must_use]
     pub fn wires(&self) -> WireModes {
@@ -408,7 +467,7 @@ impl InProcess {
             epochs: AtomicU64::new(0),
             clock: DecisionClock::new(),
             held: HeldFaults::default(),
-            leases: OwnWord(AtomicU64::new(0)),
+            leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
             loads: task::Loads::default(),
@@ -544,6 +603,42 @@ impl InProcess {
         }
     }
 
+    /// One word of a lease, `said` of the decision `held`, told to those
+    /// who hear it under a catch of its own ([`Self::word_caught`]).
+    /// `issuing` is what hears at the engine that issued the lease: the
+    /// engine in force for a lease of its own generation, and for an older
+    /// one what the document kept of the stages that stood by then
+    /// ([`InForce::stood_at`]). `sends` is the engine in force, whose
+    /// counts of sends take a dispatch.
+    #[inline(always)]
+    fn told_of<I: Issuing>(&self, issuing: I, sends: &Engine, held: &HeldDecision<'_>, said: Said) {
+        let micros = |at| self.clock.micros(at);
+        let tell = || match held.lease.side {
+            Side::Single => {
+                lease_events::single(&lease_events::of_host(issuing, sends), held, said);
+            }
+            // A pair's guard holds its prefill side's lease.
+            Side::Prefill => {
+                lease_events::pair(&lease_events::of_host(issuing, sends), held, said, micros);
+            }
+            // No lease is issued for a side on its own.
+            Side::Decode | Side::Encode => {}
+        };
+        self.word_caught(tell);
+    }
+
+    /// [`Self::told_of`] for a lease an earlier document than `document`
+    /// issued: the stages that stood by the lease's generation hear its
+    /// word ([`InForce::stood_at`]). Out of line: such a word is told for
+    /// the requests an apply finds in flight, and a word of the document
+    /// in force keeps one telling in its caller.
+    #[cold]
+    #[inline(never)]
+    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let stood = document.stood_at(held.lease.generation);
+        self.told_of(stood, document.spec.engine(), held, said);
+    }
+
     /// One word of a store's membership, said under the store's lock of its
     /// workers ([`Self::hears`]): the document's engine hears it whole, its
     /// session table and then its stages ([`Lifecycle::on_membership`]). A
@@ -627,8 +722,8 @@ impl InProcess {
     ///
     /// A lease's issue is such a word at a first decision and at a decode's
     /// own call alike: the call answers its pick and the lease all the same
-    /// ([`DecisionEngine::decide_under`],
-    /// [`DecisionEngine::decide_decode_under`]).
+    /// ([`Decides::decide_under`],
+    /// [`Decides::decide_decode_under`]).
     #[must_use]
     pub fn unheard(&self) -> u64 {
         self.held.words.load(Ordering::Relaxed)
@@ -834,8 +929,7 @@ impl<'d> Loaded<'_, 'd> {
     /// The picker of `profile`.
     #[inline]
     fn picker_of(self, profile: AloneProfile) -> Option<&'d dyn Picker> {
-        let profiles = self.document.spec.engine().profiles();
-        Some(profiles.get(usize::from(profile.0))?.picker.as_ref())
+        self.document.spec.engine().alone_picker(profile)
     }
 
     /// The request `maker` makes, as this engine decides it. A request that
@@ -870,7 +964,7 @@ impl InProcess {
         }
     }
 
-    /// The one entry ([`DecisionEngine::decide_under`]) for a host that
+    /// The one entry ([`Decides::decide_under`]) for a host that
     /// hands a clock and no instant: `clock` is read once, where the
     /// decision is dated. A place ([`Decided::Alone`]) dates nothing, so it
     /// is answered with no read of a clock, and with no copy of a decision:
@@ -883,7 +977,7 @@ impl InProcess {
     /// [`DecisionRefused`]: the engine made no decision for the request.
     pub fn decide_at(
         &self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         clock: impl FnOnce() -> Instant,
     ) -> Result<Decided, DecisionRefused> {
         let mut whole = None;
@@ -920,7 +1014,7 @@ impl Loaded<'_, '_> {
     /// its request itself and hands none.
     fn decide_into(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
@@ -981,7 +1075,7 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         now: Instant,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
         let own = self;
@@ -1036,8 +1130,19 @@ impl Loaded<'_, '_> {
     /// target its host holds of the pair's first decision, and nothing its
     /// host hears of later ([`Self::decide_without_lease`]). The decision
     /// is the one the leasing entry makes for a guard's decode call
-    /// ([`DecisionEngine::decide_decode_under`]). The host files the decode
+    /// ([`Decides::decide_decode_under`]). The host files the decode
     /// side's issue and tells the stages of it.
+    ///
+    /// `issued_micros` is the instant the pair's lease was issued at, as
+    /// the host's record of that lease states it, `0` where it states none.
+    /// A claim the call makes for its key takes that date
+    /// ([`pair::date_decode_claim`]): the host tells each word of the side
+    /// under that lease's date.
+    ///
+    /// `claimed` is the claim the lease's first decision made for its
+    /// decode side, as the host's record states it: the key, and the
+    /// worker, `WorkerId(0)` where it claimed none. A call that claims
+    /// another worker under that key hands it on with its date.
     ///
     /// A call that hands no pair's lists is decided over no worker.
     ///
@@ -1050,14 +1155,16 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_decode_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         held: &super::decision::Target,
+        claimed: (super::view::Session, WorkerId),
+        issued_micros: u64,
         now: Instant,
     ) -> Result<super::decision::Decision, DecisionRefused> {
         let own = self;
         self.caught(|| {
             let mut request = own.made(maker);
-            Ok(match maker.workers() {
+            let decided = Ok(match maker.workers() {
                 WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
                     let read = own.loads_read(maker);
                     let loads = read.snapshot();
@@ -1076,7 +1183,18 @@ impl Loaded<'_, '_> {
                     )
                 }
                 _ => single::over_none(own, &request),
-            })
+            });
+            // A claim the call made takes the date of the pair's lease. The
+            // decision is read where the answer stands, as a guard's call
+            // reads it ([`pair::issued`]).
+            // No side is issued here, so the key is made from the request.
+            if let Ok(decision) = &decided {
+                let facts = &request.facts;
+                let key = || pair::decode_session(facts);
+                let at = facts.now_micros;
+                pair::date_decode_claim(own, decision, key, at, || claimed, issued_micros);
+            }
+            decided
         })
     }
 }
@@ -1129,10 +1247,11 @@ impl Loaded<'_, '_> {
     /// too, as the copy that carries them ([`signals::decide`]).
     ///
     /// `maker` is the request's own, handed on for its entry in a token
-    /// tree its host lends. A copy that carries signal cells is decided
-    /// inside that tree like the request it was made of, and hands its
-    /// maker as a trait object ([`signals::decide`]). `late` is handed on
-    /// with it ([`Self::decide_into`]).
+    /// tree or a placement map its host lends. A copy that carries signal
+    /// cells is decided inside that tree or map like the request it was
+    /// made of, and hands its maker as a trait object
+    /// ([`signals::decide`]). `late` is handed on with it
+    /// ([`Self::decide_into`]).
     #[inline]
     #[expect(
         clippy::too_many_arguments,
@@ -1176,7 +1295,7 @@ impl Loaded<'_, '_> {
     /// decode.
     fn placed_or(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
@@ -1203,7 +1322,7 @@ impl Loaded<'_, '_> {
                     // A document that keeps a sample and takes no word: the
                     // place is the whole answer all the same, counted
                     // toward the thread's next sample behind the pick.
-                    if !document.hears.intersects(EventSet::LEASE) {
+                    if !document.hears_leases() {
                         sample::place(self, maker, pick, members, clock);
                         return Ok(Some(pick));
                     }
@@ -1213,7 +1332,7 @@ impl Loaded<'_, '_> {
                     // reads ready a second time, as a noted pick's target
                     // is read at its walk. A worker that turned not ready
                     // behind the pick is noted.
-                    if !document.hears_beside_table.intersects(EventSet::LEASE)
+                    if !document.hears_leases_of(SessionVerdict::None)
                         && single::still_ready(pick, members)
                     {
                         if document.samples {
@@ -1272,6 +1391,8 @@ impl Loaded<'_, '_> {
                 let loads = read.snapshot();
                 let sends_to = |target: &_| maker.sends_to(target);
                 let counted = || maker.session_counted_under();
+                let spec = &self.document.spec;
+                let lends = |shadow| maker.shadow_ring(spec, shadow);
                 let decided = pair::decided(
                     self,
                     &lists,
@@ -1281,6 +1402,7 @@ impl Loaded<'_, '_> {
                     now,
                     sends_to,
                     counted,
+                    &lends,
                 );
                 *whole = Some((decided, later));
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
@@ -1320,15 +1442,16 @@ impl Loaded<'_, '_> {
 /// and is counted with them. A panic in a stage that hears a word is held
 /// here too and counted ([`InProcess::unheard`]): the request goes on.
 ///
-/// A word of a lease is told to the stages of the document in force, where
-/// that document issued the lease. A lease issued under a document that a
-/// new one replaced since is told to nobody ([`InProcess::apply`]). The
+/// The engine tells a word of a lease to stages that take it and to no
+/// other. Such a stage is the document in force's where that document
+/// issued the lease. For a lease an earlier document issued it is one the
+/// document in force kept that stood then ([`InProcess::apply`]). The
 /// shadow counts are those of the document in force.
-impl DecisionEngine for InProcess {
+impl<M: LendsLists> Decides<M> for InProcess {
     fn decide_under(
         &self,
         _: GatewayId,
-        maker: &impl RequestMaker,
+        maker: &M,
         now: Instant,
     ) -> Result<Decided, DecisionRefused> {
         self.decide_at(maker, move || now)
@@ -1340,7 +1463,7 @@ impl DecisionEngine for InProcess {
     fn decide_decode_under(
         &self,
         _: GatewayId,
-        maker: &impl RequestMaker,
+        maker: &M,
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
@@ -1357,6 +1480,8 @@ impl DecisionEngine for InProcess {
                     // The decode asked again is asked which decode it is sent to.
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
+                    let spec = &own.document.spec;
+                    let lends = |shadow| maker.shadow_ring(spec, shadow);
                     pair::decided(
                         own,
                         &lists,
@@ -1366,16 +1491,25 @@ impl DecisionEngine for InProcess {
                         now,
                         sends_to,
                         counted,
+                        &lends,
                     )
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),
             })
         })
     }
+}
 
+/// What the engine hears of a lease, its upkeep and its reads of the
+/// document in force.
+impl DecisionEngine for InProcess {
     fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
         // A single's word no stage takes is told to nobody. A pair's
-        // dispatch may carry its decode's issue: every word of one is told.
+        // dispatch may carry its decode's issue: where the document hears
+        // any word of a lease, every word of a pair goes to the rule of a
+        // lease's words, which says what its stages hear. Where it hears
+        // none of them, a pair's word is told to nobody either. Both rules
+        // are of a lease the document in force issued.
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -1387,24 +1521,15 @@ impl DecisionEngine for InProcess {
         // force: a send is a fact of its worker, whatever document decided
         // it.
         let document = self.in_force();
-        let sends = document.spec.engine();
-        let mut engine = sends;
         if held.lease.generation != document.spec.generation() {
-            engine = document.stood_at(held.lease.generation);
-        } else if held.lease.side == Side::Single && !document.hears.contains(kind) {
-            return;
+            self.told_older(&document, held, said);
+        } else if match held.lease.side {
+            Side::Single => document.takes(kind),
+            _ => document.hears_leases(),
+        } {
+            let sends = document.spec.engine();
+            self.told_of(sends, sends, held, said);
         }
-        let micros = |at| self.clock.micros(at);
-        let tell = || match held.lease.side {
-            Side::Single => lease_events::single(&lease_events::of_host(engine, sends), held, said),
-            // A pair's guard holds its prefill side's lease.
-            Side::Prefill => {
-                lease_events::pair(&lease_events::of_host(engine, sends), held, said, micros);
-            }
-            // No lease is issued for a side on its own.
-            Side::Decode | Side::Encode => {}
-        };
-        self.word_caught(tell);
     }
 
     // No lease is filed, so no pass ends one: a lease ends at its guard's
@@ -1522,692 +1647,5 @@ const fn mixed(count: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{cell::Cell, collections::BTreeSet};
-
-    use openai_protocol::worker::WorkerStatus;
-    use smg_worker::{runtime::StallReason, test_support::ready_worker};
-
-    use super::*;
-    use crate::{
-        document::spec::{Needs, PolicySpec},
-        engine::{framework::InTheWay, list_cell::PublishedList},
-    };
-
-    const MODEL: &str = "model-a";
-
-    fn engine_of(document: &PolicySpec) -> InProcess {
-        InProcess::new(AppliedSpec::validate(document).expect("the document validates"))
-    }
-
-    fn preset(name: &str) -> InProcess {
-        let mut document = PolicySpec::preset(name).expect("a built-in preset");
-        document.generation = 1;
-        engine_of(&document)
-    }
-
-    fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
-        (0..workers)
-            .map(|at| ready_worker(&format!("http://worker-{at}:8000"), MODEL))
-            .collect()
-    }
-
-    /// The profile of the model's single placements, which the engine picks
-    /// alone.
-    fn alone(engine: &InProcess) -> AloneProfile {
-        match engine.spec().place_for(MODEL, Phase::Single) {
-            Place::Alone(profile) => profile,
-            other => panic!("not picked alone: {other:?}"),
-        }
-    }
-
-    /// Round robin's preset with `filter` added to its profile's filters.
-    fn round_robin_with(filter: &str) -> InProcess {
-        let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
-        let profile = document
-            .profiles
-            .get_mut("round_robin")
-            .expect("the preset's profile");
-        profile.filter.push(filter.into());
-        engine_of(&document)
-    }
-
-    /// What a host says of its workers when it hands their list is in the
-    /// list's records, each worker's at its place: the worker it named
-    /// takes images and no other does. The host is asked once a worker, in
-    /// the list's order, at the call. A list handed with nothing said says
-    /// of no worker that it takes images.
-    #[test]
-    fn a_lists_records_take_the_image_bit_its_host_says() {
-        let engine = preset("round_robin");
-        let (list, asked) = (pool(4), Cell::new(0));
-        let members = engine
-            .loaded()
-            .pool_members_with_fixed_facts(&list, |worker| {
-                asked.set(asked.get() + 1);
-                FixedFacts {
-                    vision: Arc::ptr_eq(worker, &list[1]),
-                    ..FixedFacts::default()
-                }
-            });
-        assert_eq!(asked.get(), 4, "asked at the call, once a worker");
-        let sees = |members: &PoolMembers| {
-            let fixed = members
-                .records(engine.standing_spec(), &engine.clock)
-                .fixed();
-            fixed.iter().map(|row| row.vision).collect::<Vec<_>>()
-        };
-        assert_eq!(sees(&members), [false, true, false, false]);
-        assert_eq!(asked.get(), 4, "and not again where the records are read");
-        assert_eq!(sees(&engine.pool_members(&list)), [false; 4]);
-    }
-
-    /// The value made of a pool holds the shared list itself, and making it
-    /// reads no worker: a pool of workers that are not ready is made as any
-    /// other, and each pool made draws a start of its own.
-    #[test]
-    fn the_members_hold_the_shared_list() {
-        let engine = preset("round_robin");
-        let list = pool(5);
-        for worker in list.iter() {
-            worker.set_status(WorkerStatus::NotReady);
-        }
-        let members = engine.pool_members(&list);
-        assert!(Arc::ptr_eq(members.workers(), &list));
-        let again = engine.pool_members(&list);
-        assert!(Arc::ptr_eq(again.workers(), &list));
-        assert_ne!(
-            members.rotation.0.load(Ordering::Relaxed),
-            again.rotation.0.load(Ordering::Relaxed),
-            "each pool made draws the place its turns start at"
-        );
-    }
-
-    /// A place is found by the document's bindings, a model and a phase. A
-    /// profile's name finds nothing: a document that names its profile
-    /// anything is answered as the preset is. A model no binding names is
-    /// unbound, and so is a policy that serves every model (the empty id)
-    /// under a document that binds some models only.
-    #[test]
-    fn a_place_is_found_by_its_model_and_phase() {
-        let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
-        let profile = document
-            .profiles
-            .remove("round_robin")
-            .expect("the preset's profile");
-        document.profiles.insert("anything".to_string(), profile);
-        document.bindings[0].profile = Some("anything".to_string());
-        document.bindings[0].matcher.model = "served-*".to_string();
-        let engine = engine_of(&document);
-        assert!(matches!(
-            engine.spec().place_for("served-a", Phase::Single),
-            Place::Alone(_)
-        ));
-        assert_eq!(
-            engine.spec().place_for("other", Phase::Single),
-            Place::Unbound
-        );
-        assert_eq!(engine.spec().place_for("", Phase::Single), Place::Unbound);
-        // The preset binds every model, the empty id among them.
-        let every = preset("round_robin");
-        assert_eq!(
-            every.spec().place_for("", Phase::Single),
-            every.spec().place_for(MODEL, Phase::Single)
-        );
-        assert!(matches!(
-            every.spec().place_for("", Phase::Single),
-            Place::Alone(_)
-        ));
-    }
-
-    /// The places one pick decides: the picker places by itself, no stage
-    /// scores, and the filters are the two tests of a worker's health.
-    /// Round robin's preset is one, random's and passthrough's. No other preset
-    /// is one, and each names its own profile and the stage of it that asks more.
-    #[test]
-    fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
-        for name in ["round_robin", "random", "passthrough"] {
-            let engine = preset(name);
-            let document = engine.spec();
-            let place = document.place_for(MODEL, Phase::Single);
-            assert!(matches!(place, Place::Alone(_)), "{place:?}");
-        }
-        for name in [
-            "power_of_two",
-            "least_load",
-            "consistent_hashing",
-            "prefix_hash",
-            "manual",
-            "cache_aware",
-            "bucket",
-        ] {
-            let engine = preset(name);
-            let document = engine.spec();
-            let Place::NotAlone {
-                profile,
-                in_the_way: stage,
-            } = document.place_for(MODEL, Phase::Single)
-            else {
-                panic!("{name} is picked alone");
-            };
-            assert_eq!(profile, name);
-            assert!(!stage.to_string().is_empty(), "{name}: {stage}");
-        }
-        assert_eq!(
-            preset("manual").spec().place_for(MODEL, Phase::Single),
-            Place::NotAlone {
-                profile: "manual",
-                in_the_way: InTheWay::Picker("manual"),
-            }
-        );
-        assert!(matches!(
-            preset("least_load").spec().place_for(MODEL, Phase::Single),
-            Place::NotAlone {
-                in_the_way: InTheWay::Scorer(_),
-                ..
-            }
-        ));
-    }
-
-    /// A side of a pair holds one test beyond a worker's health: the prefill
-    /// side its window's slot, the decode side its room. A gateway's pass
-    /// holds each at its own side's place and at no other. So each side's
-    /// profile is picked alone at its own place, and the same filter stands
-    /// in the way at every other place.
-    #[test]
-    fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
-        let mut document =
-            PolicySpec::pair_presets("round_robin", "round_robin").expect("built-in presets");
-        document.generation = 1;
-        let engine = engine_of(&document);
-        assert!(matches!(
-            engine.spec().place_for(MODEL, Phase::Prefill),
-            Place::Alone(_)
-        ));
-        assert!(matches!(
-            engine.spec().place_for(MODEL, Phase::Decode),
-            Place::Alone(_)
-        ));
-        // The pair plan has no side for a single request, and none for an
-        // encode one: a binding names the model, so the place is not
-        // unbound.
-        assert_eq!(engine.spec().place_for(MODEL, Phase::Single), Place::NoSide);
-        assert_eq!(engine.spec().place_for(MODEL, Phase::Encode), Place::NoSide);
-
-        for (filter, own) in [
-            ("has-capacity", Phase::Prefill),
-            ("has-room", Phase::Decode),
-        ] {
-            let engine = round_robin_with(filter);
-            for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
-                let document = engine.spec();
-                let place = document.place_for(MODEL, phase);
-                if phase == own {
-                    assert!(matches!(place, Place::Alone(_)), "{filter} at {phase:?}");
-                } else {
-                    let stage = InTheWay::Filter(filter);
-                    let profile = "round_robin";
-                    let named = Place::NotAlone {
-                        profile,
-                        in_the_way: stage,
-                    };
-                    assert_eq!(place, named, "{phase:?}");
-                }
-            }
-        }
-    }
-
-    /// Every request of a document is decided whole where each of its
-    /// places is picked alone or its stages read nothing the host does not
-    /// feed. Round robin asks nothing of a host. Random and passthrough
-    /// read a worker's record and no more. Least load reads the workers'
-    /// reports, and the default policy who holds the prompt beside them.
-    /// A host that feeds less than a profile declares, a profile that
-    /// reads a hash ring, one under a sessions rule and a pair's plan are
-    /// not decided so.
-    #[test]
-    fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
-        let whole = |engine: &InProcess, fed: Needs| engine.spec().engine().single_and_fed(fed);
-        let nothing = Needs::default();
-        for name in ["round_robin", "random", "passthrough"] {
-            assert!(whole(&preset(name), nothing), "{name}");
-        }
-        for name in ["power_of_two", "least_load", "bucket"] {
-            let engine = preset(name);
-            let declared = engine.spec().engine().needs_for(MODEL, Phase::Single);
-            assert!(!declared.affinity && !declared.ring, "{name}");
-            assert!(whole(&engine, declared), "{name}");
-        }
-        assert!(
-            !whole(&preset("least_load"), nothing),
-            "its scorer reads reports"
-        );
-        let default = preset("cache_aware");
-        let declared = default.spec().engine().needs_for(MODEL, Phase::Single);
-        assert!(declared.affinity && declared.loads && declared.sent_prefixes);
-        assert!(whole(&default, declared));
-        assert!(!whole(&default, nothing));
-        let unfed = Needs {
-            loads: false,
-            ..declared
-        };
-        assert!(!whole(&default, unfed), "its load stages read reports");
-        // A ring is no part of what the default policy's host feeds, and a
-        // sessions rule is decided by no whole pass here yet.
-        for name in ["consistent_hashing", "prefix_hash", "manual"] {
-            assert!(!whole(&preset(name), declared), "{name}");
-        }
-        let mut pair =
-            PolicySpec::pair_presets("round_robin", "round_robin").expect("built-in presets");
-        pair.generation = 1;
-        assert!(!whole(&engine_of(&pair), declared));
-    }
-
-    /// A pick tests a worker's health whole, as the pass does. A profile
-    /// that leaves one of the two health tests out would gain it by the
-    /// pick, so it is not picked alone, and the answer names the test.
-    #[test]
-    fn a_profile_without_a_health_test_is_not_picked_alone() {
-        for (at, left_out) in [(0, "healthy"), (1, "not-overloaded")] {
-            let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
-            let profile = document
-                .profiles
-                .get_mut("round_robin")
-                .expect("the preset's profile");
-            assert_eq!(profile.filter[at].name(), left_out);
-            profile.filter.remove(at);
-            let stage = InTheWay::NoFilter(left_out);
-            let profile = "round_robin";
-            assert_eq!(
-                engine_of(&document).spec().place_for(MODEL, Phase::Single),
-                Place::NotAlone {
-                    profile,
-                    in_the_way: stage
-                }
-            );
-        }
-    }
-
-    /// With every worker ready a pick is the pool's own turn: one strict
-    /// rotation at every pool size, from the position the pool drew.
-    #[test]
-    fn a_pick_turns_the_pools_own_rotation() {
-        for workers in [1, 2, 3, 8, 16, 64] {
-            let engine = preset("round_robin");
-            let profile = alone(&engine);
-            let members = PublishedList::new(pool(workers));
-            let first = engine
-                .pick(
-                    &engine.spec(),
-                    profile,
-                    members.lent(),
-                    RoutingState::eligible,
-                )
-                .expect("a worker");
-            for step in 1..2 * workers {
-                let at = engine.pick(
-                    &engine.spec(),
-                    profile,
-                    members.lent(),
-                    RoutingState::eligible,
-                );
-                assert_eq!(at, Some((first + step) % workers), "{workers} workers");
-            }
-        }
-    }
-
-    /// The `random` preset's pick is one draw of its picker over the pool:
-    /// every ready worker takes a near even share and a worker that is not
-    /// ready takes none, by the pool's own draws and by a pass over a list
-    /// alike. A pool whose draws miss is passed over, and the pass names
-    /// its ready worker.
-    #[test]
-    fn a_random_pick_is_one_draw_over_the_ready_workers() {
-        let engine = preset("random");
-        let document = engine.spec();
-        let profile = alone(&engine);
-        let list = pool(8);
-        list[3].set_status(WorkerStatus::NotReady);
-        let members = PublishedList::new(Arc::clone(&list));
-        let (mut picks, mut passes) = ([0u32; 8], [0u32; 8]);
-        for _ in 0..4_000 {
-            let at = engine.pick(&document, profile, members.lent(), RoutingState::eligible);
-            picks[at.expect("a ready worker")] += 1;
-            let at = engine.pick_among(&document, profile, &list, RoutingState::eligible);
-            passes[at.expect("a ready worker")] += 1;
-        }
-        for shares in [picks, passes] {
-            assert_eq!(shares[3], 0, "{shares:?}");
-            let even = |&share: &u32| (350..800).contains(&share);
-            assert_eq!(
-                shares.iter().filter(|share| even(share)).count(),
-                7,
-                "{shares:?}"
-            );
-        }
-
-        // One ready worker of 64: eight draws miss it nearly nine times in
-        // ten, and the pass over the pool then names it.
-        let wide = pool(64);
-        for worker in wide.iter().skip(1) {
-            worker.set_status(WorkerStatus::NotReady);
-        }
-        let members = PublishedList::new(wide);
-        for _ in 0..200 {
-            let at = engine.pick(&document, profile, members.lent(), RoutingState::eligible);
-            assert_eq!(at, Some(0));
-        }
-    }
-
-    /// A pick runs under the handle its profile was asked of, whatever
-    /// document the engine holds in force by then: a rotation's profile
-    /// keeps turning its pool while a document that draws is in force.
-    #[test]
-    fn a_pick_runs_under_the_handle_its_profile_was_asked_of() {
-        let engine = preset("round_robin");
-        let handle = engine.spec();
-        let profile = alone(&engine);
-        let mut next = PolicySpec::preset("random").expect("a built-in preset");
-        next.generation = 2;
-        let next = AppliedSpec::validate(&next).expect("the document validates");
-        engine.apply(next).expect("a number above the standing one");
-
-        let members = PublishedList::new(pool(8));
-        let pick = || engine.pick(&handle, profile, members.lent(), RoutingState::eligible);
-        let first = pick().expect("a worker");
-        for step in 1..16 {
-            assert_eq!(pick(), Some((first + step) % 8), "the handle's rotation");
-        }
-    }
-
-    /// The rotation is the pool's own word: two pools of one engine turn a
-    /// rotation each, and a turn of one moves no turn of the other.
-    #[test]
-    fn each_pool_turns_its_own_word() {
-        let engine = preset("round_robin");
-        let profile = alone(&engine);
-        let (one, other) = (pool(5), pool(5));
-        let (one, other) = (
-            PublishedList::new(Arc::clone(&one)),
-            PublishedList::new(Arc::clone(&other)),
-        );
-        let first = engine
-            .pick(&engine.spec(), profile, one.lent(), RoutingState::eligible)
-            .expect("a worker");
-        let apart = engine
-            .pick(
-                &engine.spec(),
-                profile,
-                other.lent(),
-                RoutingState::eligible,
-            )
-            .expect("a worker");
-        for step in 1..=10 {
-            assert_eq!(
-                engine.pick(&engine.spec(), profile, one.lent(), RoutingState::eligible),
-                Some((first + step) % 5)
-            );
-            assert_eq!(
-                engine.pick(
-                    &engine.spec(),
-                    profile,
-                    other.lent(),
-                    RoutingState::eligible
-                ),
-                Some((apart + step) % 5)
-            );
-        }
-    }
-
-    /// Workers that are not ready take no request, and the ready ones take
-    /// exact shares. At every size a turn on such a worker goes to the
-    /// pass, and the ready workers' own rotation places the request, as
-    /// the classic router's turn does
-    /// (`model_gateway/src/policies/round_robin.rs:151-153`, `:164-167`):
-    /// the turn is not handed to the list's next worker. Its own case of
-    /// four workers holds the shares
-    /// (`model_gateway/src/policies/round_robin.rs:430-441`).
-    #[test]
-    fn a_pick_keeps_exact_shares_past_workers_not_ready() {
-        let engine = preset("round_robin");
-        let profile = alone(&engine);
-        let shares = |members: &PublishedList, picks: usize| {
-            let mut times = vec![0usize; members.workers().len()];
-            for _ in 0..picks {
-                times[engine
-                    .pick(
-                        &engine.spec(),
-                        profile,
-                        members.lent(),
-                        RoutingState::eligible,
-                    )
-                    .expect("a worker")] += 1;
-            }
-            times
-        };
-        let leave = |list: &[Arc<dyn Worker>], ready: &dyn Fn(usize) -> bool| {
-            for (at, worker) in list.iter().enumerate() {
-                if !ready(at) {
-                    worker.set_status(WorkerStatus::NotReady);
-                }
-            }
-        };
-
-        // Eight workers, one not ready: seven turns of eight place by the
-        // pool's turn and one by the seven ready workers' own rotation.
-        let list = pool(8);
-        leave(&list, &|at| at != 5);
-        let members = PublishedList::new(Arc::clone(&list));
-        let times = shares(&members, 8 * 7 * 3);
-        for (at, &times) in times.iter().enumerate() {
-            assert_eq!(times, if at == 5 { 0 } else { 24 }, "worker {at} of 8");
-        }
-
-        // Sixty-four workers, one in four not ready, none beside another.
-        // Over three turns of the pool each ready worker takes three by
-        // the pool's turn, and the 48 turns on a worker not ready go once
-        // round the ready workers' own rotation.
-        let list = pool(64);
-        leave(&list, &|at| at % 4 != 1);
-        let members = PublishedList::new(Arc::clone(&list));
-        let times = shares(&members, 64 * 3);
-        for (at, &times) in times.iter().enumerate() {
-            assert_eq!(times, if at % 4 == 1 { 0 } else { 4 }, "worker {at} of 64");
-        }
-
-        // Sixty-four workers, sixteen in a row not ready, from the pool's
-        // turn on the first of the run: the same shares. The worker behind
-        // the run takes no more than its peers.
-        let list = pool(64);
-        leave(&list, &|at| !(20..36).contains(&at));
-        let members = PublishedList::new(Arc::clone(&list));
-        let made = engine.members_of(members.lent());
-        made.rotation.0.store(20, Ordering::Relaxed);
-        let times = shares(&members, 64 * 3);
-        for (at, &times) in times.iter().enumerate() {
-            let expected = if (20..36).contains(&at) { 0 } else { 4 };
-            assert_eq!(times, expected, "worker {at} of 64, a run not ready");
-        }
-    }
-
-    /// A worker over its overload thresholds takes a request only where the
-    /// caller lifted that veto, and a worker that is not ready, doubted or
-    /// behind an open breaker under neither word. A pool no worker of which
-    /// passes names nobody: its caller decides such a pool.
-    #[test]
-    fn a_pick_tests_a_worker_as_the_worker_tests_itself() {
-        let engine = preset("round_robin");
-        let profile = alone(&engine);
-        let list = pool(4);
-        list[0].set_status(WorkerStatus::NotReady);
-        list[1].set_overloaded(true);
-        list[2].set_stall(Some(StallReason::Wedged));
-        let members = PublishedList::new(Arc::clone(&list));
-        for _ in 0..8 {
-            assert_eq!(
-                engine.pick(
-                    &engine.spec(),
-                    profile,
-                    members.lent(),
-                    RoutingState::eligible
-                ),
-                Some(3)
-            );
-        }
-        let lifted: BTreeSet<usize> = (0..8)
-            .filter_map(|_| {
-                engine.pick(
-                    &engine.spec(),
-                    profile,
-                    members.lent(),
-                    RoutingState::eligible_ignoring_overload,
-                )
-            })
-            .collect();
-        assert_eq!(lifted, BTreeSet::from([1, 3]));
-
-        list[3].set_overloaded(true);
-        assert_eq!(
-            engine.pick(
-                &engine.spec(),
-                profile,
-                members.lent(),
-                RoutingState::eligible
-            ),
-            None
-        );
-        assert_eq!(
-            engine.pick_among(&engine.spec(), profile, &list, RoutingState::eligible),
-            None
-        );
-        assert!(engine
-            .pick(
-                &engine.spec(),
-                profile,
-                members.lent(),
-                RoutingState::eligible_ignoring_overload
-            )
-            .is_some());
-        // A pool that holds no worker.
-        let empty = PublishedList::new(pool(0));
-        assert_eq!(
-            engine.pick(
-                &engine.spec(),
-                profile,
-                empty.lent(),
-                RoutingState::eligible
-            ),
-            None
-        );
-        assert_eq!(
-            engine.pick_among(&engine.spec(), profile, &[], RoutingState::eligible),
-            None
-        );
-    }
-
-    /// A pick that asked every worker of a pool and kept none has the pool's
-    /// answer: a scan reads each worker once and no pass reads them again.
-    /// A rotation's one turn stops short of the pool, which is then passed
-    /// over.
-    #[test]
-    fn a_pick_that_asked_every_worker_is_not_followed_by_a_pass() {
-        for workers in [1, 2, 8, 64] {
-            let list = pool(workers);
-            for worker in list.iter() {
-                worker.set_overloaded(true);
-            }
-            let reads_under = |name: &str| {
-                let engine = preset(name);
-                let members = PublishedList::new(Arc::clone(&list));
-                let reads = Cell::new(0);
-                let counted = |state: RoutingState| {
-                    reads.set(reads.get() + 1);
-                    state.eligible()
-                };
-                assert_eq!(
-                    engine.pick(&engine.spec(), alone(&engine), members.lent(), counted),
-                    None
-                );
-                reads.get()
-            };
-            assert_eq!(reads_under("passthrough"), workers, "each worker once");
-            assert!(reads_under("round_robin") > workers, "turns, then a pass");
-        }
-    }
-
-    /// A list the engine keeps nothing of is passed over once, and the
-    /// workers that pass take turns by their set's own rotation: exact
-    /// shares, named by their place in the list handed.
-    #[test]
-    fn a_pick_among_a_list_turns_the_rotation_of_the_workers_that_pass() {
-        let engine = preset("round_robin");
-        let profile = alone(&engine);
-        let list = pool(9);
-        // A part of the pool, as a caller narrows it: every third worker
-        // left out, and one of the others not ready.
-        let part: Vec<Arc<dyn Worker>> = (0..9)
-            .filter(|at| at % 3 != 0)
-            .map(|at| Arc::clone(&list[at]))
-            .collect();
-        part[2].set_status(WorkerStatus::NotReady);
-        let mut times = [0usize; 6];
-        for _ in 0..5 * 7 {
-            times[engine
-                .pick_among(&engine.spec(), profile, &part, RoutingState::eligible)
-                .expect("a worker")] += 1;
-        }
-        assert_eq!(times, [7, 7, 0, 7, 7, 7]);
-    }
-
-    /// The maker receives the document that governs the single request.
-    /// The pick records the generation the maker reads.
-    #[test]
-    fn a_request_is_made_from_the_document_its_decision_is_made_under() {
-        use super::single::tests::{request, Asks};
-
-        struct ReadsDocument<'a> {
-            asks: Asks<'a>,
-            expected: &'a AppliedSpec,
-            generation: Cell<Option<u64>>,
-        }
-
-        impl RequestMaker for ReadsDocument<'_> {
-            fn model(&self) -> &str {
-                self.asks.model()
-            }
-
-            fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
-                assert!(
-                    ptr::eq(spec, self.expected),
-                    "the maker receives the engine's own document"
-                );
-                self.generation.set(Some(spec.generation()));
-                self.asks.make(spec)
-            }
-
-            fn workers(&self) -> WorkerLists<'_> {
-                self.asks.workers()
-            }
-        }
-
-        let mut document = PolicySpec::preset("random").expect("a built-in preset");
-        document.generation = 17;
-        let engine = engine_of(&document);
-        let members = PublishedList::new(pool(3));
-        let maker = ReadsDocument {
-            asks: Asks::of(request(), Some(&members)),
-            expected: engine.standing_spec(),
-            generation: Cell::new(None),
-        };
-
-        let (outcome, _) = engine
-            .decide_at(&maker, Instant::now)
-            .expect("a decision")
-            .whole()
-            .expect("a whole decision");
-        let pick = outcome.decision.pick().expect("a pick");
-        let generation = maker.generation.get().expect("the maker ran");
-        assert_eq!(generation, document.generation);
-        assert_eq!(pick.trace.generation, generation);
-    }
-}
+#[path = "../../tests/unit/engine/in_process/tests.rs"]
+mod tests;

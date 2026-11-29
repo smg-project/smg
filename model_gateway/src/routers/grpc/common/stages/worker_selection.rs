@@ -13,9 +13,12 @@ use axum::{
 use futures::{future::Either, FutureExt};
 use openai_protocol::common::CachePartition;
 use parking_lot::Mutex;
-use smg_worker::identity::{
-    basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
-    sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
+use smg_worker::{
+    health::overload::{BRANCH_ALL_OVERLOADED_FALLBACK, STAGE_SELECTION},
+    identity::{
+        basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
+        sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
+    },
 };
 use tracing::{debug, error, warn};
 
@@ -39,6 +42,7 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             kv_transfer::is_moriio_worker,
+            overload,
             pair_index::{PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
             placement::{
@@ -56,11 +60,12 @@ use crate::{
         grpc::{
             backend_client::{connected_backend_client, BackendClient},
             context::{
-                stage_output, DispatchContext, EncodeWorkerAssignment, ExecutionPlan,
-                PreparationOutput, RequestContext, RequestInput, RequestType, RoutingSnapshot,
-                WireConstraint, WorkerSelection,
+                stage_output, DispatchContext, EncodeOutputs, EncodeWorkerAssignment,
+                ExecutionPlan, PreparationOutput, RequestContext, RequestInput, RequestType,
+                RoutingSnapshot, WireConstraint, WorkerSelection,
             },
-            multimodal,
+            multimodal::{self, pipeline_admits},
+            sglang_epd as prepared_input,
         },
         prefill_queue_full, prefill_queue_timeout,
     },
@@ -98,6 +103,9 @@ enum EpdSelectionFailure {
     DecodeVisionUnsupported,
     EncodeNotSupported,
     EncodeVisionUnsupported,
+    /// The references carry per-item hints and no push encoder that would
+    /// take them applies hints.
+    HintsNotApplied,
     /// Grand Central places the gateway's requests, and it places no
     /// encoder: a request that carries an encode item is not served.
     EncodeUnderGrandCentral,
@@ -396,6 +404,10 @@ struct SelectionInputs<'a> {
     /// vision input: regular mode's single worker takes the whole request,
     /// and the disaggregated sides their shares of it (see `PairDemands`).
     needs_vision: bool,
+    /// The model's answer to whether its language model reads the grid
+    /// tensors, kept in the routing snapshot for the dispatch
+    /// (`RoutingSnapshot::language_model_reads_grids`).
+    language_model_reads_grids: bool,
     context_requirements: ContextRequirements,
     demand: PairDemands,
     text: Option<&'a str>,
@@ -431,6 +443,7 @@ impl<'a> SelectionInputs<'a> {
         intermediate: Option<&'a multimodal::MultimodalIntermediate>,
         refs: Option<&'a multimodal::MediaPlan>,
         media_refs_pipeline: PipelinePin,
+        media_refs_hints: bool,
     ) -> Self {
         let media_refs = refs.is_some();
         let needs_vision = multimodal::request_needs_vision(intermediate, refs);
@@ -439,11 +452,33 @@ impl<'a> SelectionInputs<'a> {
         } else {
             ContextRequirements::new(prep, &input.request_type)
         };
+        // The preprocessed media's answer, or a references plan's for a
+        // single sample in prefill/decode mode: there alone a
+        // language-model-only decode worker may take the stripped side of
+        // such a plan. Every other request keeps `true`, the answer that
+        // keeps the refusal.
+        let language_model_reads_grids = match (intermediate, refs) {
+            (Some(intermediate), _) => intermediate.language_model_reads_grids(),
+            (None, Some(plan))
+                if stage.mode == WorkerSelectionMode::PrefillDecode
+                    && input.request_type.sampling_n() <= 1 =>
+            {
+                plan.language_model_reads_grids()
+            }
+            _ => true,
+        };
+        // A references request whose decode side can be stripped may fall
+        // back to a language-model-only decode worker: no reference reaches
+        // that side. A decode worker with the encoder stays preferred
+        // (`decode_side_needs_vision`).
+        let refs_stripped_decode =
+            stage.refs_stripped_decode(media_refs, language_model_reads_grids);
         let demand = PairDemands::new(
             stage.prefill_side_needs_vision(needs_vision),
             stage.decode_side_needs_vision(&input.request_type, intermediate, media_refs),
         )
-        .with_media_refs(media_refs, media_refs_pipeline)
+        .with_media_refs(media_refs, media_refs_pipeline, media_refs_hints)
+        .with_refs_stripped_decode(refs_stripped_decode)
         .with_context(context_requirements);
 
         let text = prep.routing_text();
@@ -481,24 +516,26 @@ impl<'a> SelectionInputs<'a> {
             } else {
                 PipelinePin::Any
             },
+            refs_stripped_decode,
+            hints: media_refs && media_refs_hints,
         };
 
         let model_id = input.model_id.as_str();
         // Selected-token scoring and LoRA selection are currently supported
         // only by SGLang gRPC. Pin initial selection as well as retries so a
         // mixed-runtime pool cannot silently run a LoRA request on the base model.
-        let wire = (matches!(input.request_type, RequestType::Decisions(_))
-            || lora_adapter.is_some())
-        .then_some(WireConstraint {
+        let wire = input.request_type.pins_sglang().then_some(WireConstraint {
             runtime: RuntimeType::Sglang,
             connection: ConnectionMode::Grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         });
         Self {
             intermediate,
             media_refs,
             needs_vision,
+            language_model_reads_grids,
             context_requirements,
             demand,
             text,
@@ -540,6 +577,7 @@ impl<'a> SelectionInputs<'a> {
             cache_namespace: self.cache_namespace,
             needs_vision: self.needs_vision,
             decode_needs_vision: self.demand.decode,
+            language_model_reads_grids: self.language_model_reads_grids,
         }
     }
 
@@ -587,6 +625,7 @@ impl WorkerSelectionStage {
             ctx.state.multimodal_intermediate.as_ref(),
             ctx.state.multimodal_refs.as_ref(),
             ctx.state.media_refs_pipeline,
+            ctx.state.media_refs_hints,
         );
         ctx.state.sticky_key = self
             .policy_registry
@@ -619,13 +658,14 @@ impl WorkerSelectionStage {
                     wire,
                     &[],
                 ) {
-                    Some(w) => (WorkerSelection::Single { worker: w }, None),
-                    None => {
+                    Ok(w) => (WorkerSelection::Single { worker: w }, None),
+                    Err(miss) => {
                         return Err(self.context_selection_failure(
                             model_id,
                             wire,
                             media,
                             context_requirements,
+                            miss,
                         ));
                     }
                 }
@@ -651,19 +691,14 @@ impl WorkerSelectionStage {
                 (disaggregated(pair), Some(guard))
             }
             WorkerSelectionMode::EncodePrefillDecode => {
-                let hashes = if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
+                let hashes = if let Some(EncodeOutputs::PreparedInput(input)) =
+                    ctx.state.encode_outputs.as_ref()
+                {
+                    Ok(input.hashes())
+                } else if let Some(plan) = ctx.state.multimodal_refs.as_ref() {
                     let refs = multimodal::assemble_media_refs(plan)
                         .map_err(multimodal::MmRefsError::into_response)?;
-                    Ok(refs
-                        .items
-                        .iter()
-                        .map(|item| {
-                            let mut hash = blake3::Hasher::new();
-                            hash.update(&item.modality.to_le_bytes());
-                            hash.update(item.url.as_bytes());
-                            hash.finalize().as_bytes().to_vec()
-                        })
-                        .collect())
+                    Ok(refs.items.iter().map(media_ref_routing_hash).collect())
                 } else {
                     encode_item_hashes(inputs.intermediate)
                 };
@@ -722,11 +757,14 @@ impl WorkerSelectionStage {
         if let Some(guard) = prefill_guard {
             ctx.state.pd_prefill_guard = Some(guard);
         }
-        // Only an encoder that processes the media itself (a push handoff)
-        // takes references; a rendezvous encoder takes router-processed items.
+        // Push and prepared-input encoders process media references themselves;
+        // rendezvous encoders require router-processed items.
         if self.mode == WorkerSelectionMode::EncodePrefillDecode
             && inputs.media_refs
-            && workers.encode_handoff() != Some(EncodeHandoff::Push)
+            && !matches!(
+                workers.encode_handoff(),
+                Some(EncodeHandoff::Push | EncodeHandoff::PreparedInput)
+            )
         {
             return Err(multimodal::MmRefsError::EncodeNotSupported.into_response());
         }
@@ -756,6 +794,7 @@ impl WorkerSelectionStage {
                 &workers,
                 plan,
                 ctx.state.media_refs_pipeline,
+                inputs.demand.refs_stripped_decode,
             ) {
                 return Err(err.into_response());
             }
@@ -828,7 +867,12 @@ impl WorkerSelectionStage {
         // fact.
         let wire = Some(ctx.wire);
         let media_refs = ctx.wire.requires_media_refs;
-        let media = retry_media(ctx);
+        // The first selection's reading of the decode side, replayed from
+        // the snapshot: a stripped-side request keeps the language-model-only
+        // decode exemption on the retry.
+        let media = retry_media(ctx).with_refs_stripped_decode(
+            self.refs_stripped_decode(media_refs, ctx.routing.language_model_reads_grids),
+        );
         // A retry skips the workers that already answered this request
         // definitively (see `routers::common::attempt_ledger`), and stays on
         // the workers that decide its constraint as the first attempt's did
@@ -857,13 +901,14 @@ impl WorkerSelectionStage {
                     wire,
                     &ctx.tried,
                 ) {
-                    Some(w) => WorkerSelection::Single { worker: w },
-                    None => {
+                    Ok(w) => WorkerSelection::Single { worker: w },
+                    Err(miss) => {
                         return Err(self.context_selection_failure(
                             model_id,
                             wire,
                             media,
                             context_requirements,
+                            miss,
                         ))
                     }
                 }
@@ -910,7 +955,8 @@ impl WorkerSelectionStage {
                                     || PdProtocol::encode_handoff(ctx.wire.runtime)
                                         == Some(EncodeHandoff::Push)),
                         )
-                        .with_media_refs(media_refs, ctx.wire.pipeline)
+                        .with_media_refs(media_refs, ctx.wire.pipeline, ctx.wire.hints)
+                        .with_refs_stripped_decode(media.refs_stripped_decode)
                         .with_context(context_requirements),
                         restated,
                     )
@@ -943,9 +989,10 @@ impl WorkerSelectionStage {
     /// prefill's answer could fail a request the first decode would have
     /// served; and its admission gate takes the request now, by one try
     /// with no wait ([`pd_admission::try_admit_decode`]). The first decode
-    /// holds with no try: its client and its claim stand. A claim tried for
-    /// a decode the engine then passes over is given back at the next try,
-    /// and at the call's end.
+    /// holds with no try: its client and its claim stand, and the engine
+    /// reads it with the room that claim holds ([`RequestAgain::claimed`]).
+    /// A claim tried for a decode the engine then passes over is given back
+    /// at the next try, and at the call's end.
     ///
     /// Answers the guard to keep, and the decode the request moved to where
     /// it moved, with its client and its gate's claim.
@@ -969,10 +1016,20 @@ impl WorkerSelectionStage {
         // first it says yes to that is ready: that last yes is the decode
         // the request moves to.
         let brought: Mutex<Option<Brought>> = Mutex::new(None);
+        let refs_stripped_decode = self.refs_stripped_decode(
+            request.wire.requires_media_refs,
+            request.routing.language_model_reads_grids,
+        );
         let takes_the_request = |worker: &dyn Worker| {
             let mut brought = brought.lock();
             *brought = None;
-            let alike = takes_the_built_request(&**first, worker, model_id, request.wire);
+            let alike = takes_the_built_request(
+                &**first,
+                worker,
+                model_id,
+                request.wire,
+                refs_stripped_decode,
+            );
             if !alike || !request.ledger.admits(worker) {
                 return false;
             }
@@ -1021,6 +1078,7 @@ impl WorkerSelectionStage {
             inputs,
             first,
             ahead,
+            request.claimed,
         );
         let brought = brought.into_inner();
         let moved = moved.and_then(|decode| {
@@ -1040,7 +1098,9 @@ impl WorkerSelectionStage {
         (moved, guard)
     }
 
-    /// Keep known grid-bearing decode identities on vision-capable workers.
+    /// Keep known grid-bearing decode identities on vision-capable workers:
+    /// those whose model's language model reads the grids
+    /// ([`multimodal::MultimodalIntermediate::decode_side_needs_grids`]).
     /// EPD references are unresolved: prefer vision when available, but let
     /// dispatch validate the resulting identity before using a stripped decode request.
     fn decode_side_needs_vision(
@@ -1053,11 +1113,23 @@ impl WorkerSelectionStage {
             WorkerSelectionMode::PrefillDecode => {
                 decode_needs_vision(request, intermediate, media_refs)
             }
-            WorkerSelectionMode::EncodePrefillDecode => {
-                intermediate.is_some_and(|mm| mm.has_mrope_grids())
-            }
+            WorkerSelectionMode::EncodePrefillDecode => intermediate
+                .is_some_and(multimodal::MultimodalIntermediate::decode_side_needs_grids),
             WorkerSelectionMode::Regular => false,
         }
+    }
+
+    /// Whether a media-references request's decode side may be served
+    /// stripped to text and content hashes, so that a language-model-only
+    /// decode worker may take it without processing references itself: in
+    /// prefill/decode mode, for a single-sample request whose model's
+    /// language model reads no grid tensors (`language_model_reads_grids`,
+    /// the answer the routing snapshot keeps, which is `true` otherwise).
+    /// The first selection, a retry and a second ask for the decode read it
+    /// alike. Encode/prefill/decode mode never strips a references side this
+    /// way: every worker the references reach has to take them.
+    fn refs_stripped_decode(&self, media_refs: bool, language_model_reads_grids: bool) -> bool {
+        self.mode == WorkerSelectionMode::PrefillDecode && media_refs && !language_model_reads_grids
     }
 
     /// Whether this stage's prefill side needs a vision encoder for a request
@@ -1167,6 +1239,10 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::EncodeVisionUnsupported => {
                         return self.vision_refusal(model_id, "encode workers")
                     }
+                    EpdSelectionFailure::HintsNotApplied => {
+                        return multimodal::MmRefsError::HintsNotAppliedBySelection
+                            .into_response()
+                    }
                     EpdSelectionFailure::Placement(failure) => {
                         return self.pair_failure(model_id, *failure)
                     }
@@ -1234,6 +1310,9 @@ pub(crate) struct RequestAgain<'a> {
     /// The engines the request's failed attempts were sent to.
     pub tried: &'a [String],
     pub ledger: &'a AttemptLedger,
+    /// Whether the dispatch holds a claim at the first decode's admission
+    /// gate, as its load guards say.
+    pub claimed: bool,
 }
 
 /// A decode a request moved to behind its prefill: its placement's answer,
@@ -1264,20 +1343,24 @@ fn same_worker(held: &Arc<dyn Worker>, worker: &dyn Worker) -> bool {
 /// place: `worker` reads it as `first` does ([`reads_the_request_alike`]),
 /// in a window no narrower ([`holds_what_the_first_holds`]), and takes the
 /// media references the retained plan's wire forwards, on the side of its
-/// pipeline pin, as every selection asks of a candidate
-/// ([`MediaDemands::accepts_refs`]). A decode request can keep its
+/// pipeline pin and applying their per-item hints, as every selection asks of
+/// a candidate ([`MediaDemands::accepts_refs`]). A decode request can keep its
 /// references: a request of more than one sample works its prompt out again
-/// on its decode, and a decode that processes none would refuse it.
+/// on its decode, and a decode that processes none would refuse it. A side
+/// the dispatch strips (`refs_stripped_decode`) takes the exemption every
+/// selection gives it.
 fn takes_the_built_request(
     first: &dyn Worker,
     worker: &dyn Worker,
     model: &str,
     wire: WireConstraint,
+    refs_stripped_decode: bool,
 ) -> bool {
     reads_the_request_alike(first, worker)
         && holds_what_the_first_holds(first, worker, model)
         && MediaDemands::NONE
             .with_wire(Some(wire))
+            .with_refs_stripped_decode(refs_stripped_decode)
             .accepts_refs(worker)
 }
 
@@ -1334,18 +1417,33 @@ fn vision_capable(worker: &dyn Worker) -> bool {
 /// worker that accepts no vision input: the shapes dispatch refuses with a
 /// non-retryable 400 once such a worker is selected (media references, which
 /// each side expands itself; a multimodal request with `n > 1`, whose decode
-/// side recomputes the prompt locally; grid tensors, which the side derives
-/// its positions from). A text request of any `n` and a single-sample image
-/// request without grids take such a worker's stripped side, so they are not
-/// steered away from it.
+/// side recomputes the prompt locally; grid tensors the model's language
+/// model derives the side's positions from). A text request of any `n` and a
+/// single-sample image request without such grids take such a worker's
+/// stripped side, so they are not steered away from it. Media references
+/// stay a demand even where the decode side can be stripped
+/// ([`WorkerSelectionStage::refs_stripped_decode`]): a decode worker with
+/// the encoder is preferred, and a language-model-only one is the fallback.
 fn decode_needs_vision(
     request: &RequestType,
     intermediate: Option<&multimodal::MultimodalIntermediate>,
     media_refs: bool,
 ) -> bool {
     media_refs
-        || intermediate
-            .is_some_and(|intermediate| request.sampling_n() > 1 || intermediate.has_mrope_grids())
+        || intermediate.is_some_and(|intermediate| {
+            request.sampling_n() > 1 || intermediate.decode_side_needs_grids()
+        })
+}
+
+/// Whether `worker` is a decode worker a request's stripped references side
+/// lets take the references it never sees: a vLLM language-model-only one
+/// ([`multimodal::worker_takes_stripped_refs_side`]), the prefill side's
+/// media identity replacing them before dispatch. Every references
+/// predicate of selection reads it here.
+fn stripped_side_exempts(refs_stripped_decode: bool, worker: &dyn Worker) -> bool {
+    refs_stripped_decode
+        && matches!(worker.worker_type(), WorkerType::Decode)
+        && multimodal::worker_takes_stripped_refs_side(worker)
 }
 
 /// Context bounds for both token-processing sides, and which sides need a vision
@@ -1370,6 +1468,14 @@ struct PairDemands {
     /// ([`pipeline_admits`]); the probes count only the pairs on that side,
     /// so a pair the pin excludes never stands in for one it admits.
     pipeline: PipelinePin,
+    /// With `refs`: a language-model-only decode worker takes the decode
+    /// side stripped to text and content hashes (the prefill side's media
+    /// identity), so it is exempt from the references predicate.
+    refs_stripped_decode: bool,
+    /// With `refs`: the references carry per-item hints, so the probes count
+    /// only the pairs whose workers apply them
+    /// ([`multimodal::worker_applies_hints`]), as they count the pin's.
+    hints: bool,
 }
 
 impl PairDemands {
@@ -1383,19 +1489,46 @@ impl PairDemands {
             decode,
             refs: false,
             pipeline: PipelinePin::Any,
+            refs_stripped_decode: false,
+            hints: false,
         }
     }
 
     /// The same demand for a request that forwards media references (`refs`,
-    /// the caller's references predicate) on the side of `pipeline`: the
-    /// prefill side's refusal and the capacity refusal are judged among the
-    /// workers that take them there.
-    fn with_media_refs(self, refs: bool, pipeline: PipelinePin) -> Self {
+    /// the caller's references predicate) on the side of `pipeline`, carrying
+    /// per-item hints when `hints`: the prefill side's refusal and the
+    /// capacity refusal are judged among the workers that take them there.
+    fn with_media_refs(self, refs: bool, pipeline: PipelinePin, hints: bool) -> Self {
         Self {
             refs,
             pipeline: if refs { pipeline } else { PipelinePin::Any },
+            hints: refs && hints,
             ..self
         }
+    }
+
+    /// The same demand with the decode side's references exemption: set when
+    /// a language-model-only decode worker would take the side stripped of
+    /// everything but the expanded ids and the content hashes.
+    fn with_refs_stripped_decode(self, refs_stripped_decode: bool) -> Self {
+        Self {
+            refs_stripped_decode,
+            ..self
+        }
+    }
+
+    /// Whether `worker` takes the request's references: it processes them,
+    /// on the side of the pin, applying their hints when they carry some, or
+    /// the request's stripped decode side exempts it
+    /// ([`stripped_side_exempts`]): no reference reaches it, hinted or not,
+    /// as the prefill side processes them and the decode side is served its
+    /// media identity.
+    fn takes_refs(self, worker: &dyn Worker) -> bool {
+        !self.refs
+            || stripped_side_exempts(self.refs_stripped_decode, worker)
+            || (accepts_media_refs(worker)
+                && pipeline_admits(self.pipeline, worker)
+                && (!self.hints || multimodal::worker_applies_hints(worker)))
     }
 
     /// Context bounds shared by both token-processing sides, never the encoder.
@@ -1440,8 +1573,9 @@ fn unheld_by(
 }
 
 /// The 400 for a context demand no pair of `pairs` holds, among the pairs
-/// on `wire` whose sides `takes_media` admits. `Ok` where a pair holds the
-/// demand, where it binds nobody, and where no window is known.
+/// on `wire` that `takes_media` admits (a prefill, then its partner). `Ok`
+/// where a pair holds the demand, where it binds nobody, and where no window
+/// is known.
 ///
 /// Membership, not health, decides whether a request can ever fit. The
 /// actual partners are read: independently large pools need not pair.
@@ -1450,26 +1584,28 @@ fn pair_unheld_by(
     wire: Option<WireConstraint>,
     context: ContextRequirements,
     model_id: &str,
-    takes_media: &dyn Fn(&dyn Worker) -> bool,
+    takes_media: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
 ) -> Result<(), Response> {
-    if context.binds_nobody()
-        || pair_admitted_by(pairs, wire, &|worker: &dyn Worker| {
-            takes_media(worker) && context.admits(worker, model_id)
-        })
-    {
+    if context.binds_nobody() {
         return Ok(());
     }
     let mut largest = None;
     let mut widest_decode = None;
     for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-        if !WireConstraint::admits(wire, prefill.as_ref()) || !takes_media(prefill.as_ref()) {
+        if !WireConstraint::admits(wire, prefill.as_ref()) {
             continue;
         }
+        let runtime = prefill.metadata().spec.runtime_type;
         for decode in partners.iter().filter(|decode| {
             WireConstraint::admits(wire, decode.as_ref())
-                && takes_media(decode.as_ref())
-                && decode.metadata().spec.runtime_type == prefill.metadata().spec.runtime_type
+                && decode.metadata().spec.runtime_type == runtime
+                && takes_media(prefill.as_ref(), decode.as_ref())
         }) {
+            if context.admits(prefill.as_ref(), model_id)
+                && context.admits(decode.as_ref(), model_id)
+            {
+                return Ok(());
+            }
             let limit = pair_context_length(prefill.as_ref(), decode.as_ref(), model_id);
             largest = largest.max(limit);
             // The budget is judged among the pairs that hold the input: two
@@ -1513,13 +1649,17 @@ fn pair_admitted_by(
 }
 
 /// What a retry's media demands of a candidate. The retained wire carries
-/// the media-refs pin and the pipeline pin, the routing snapshot the
-/// pixel-media fact.
+/// the media-refs pin, the pipeline pin and the hint demand, the routing
+/// snapshot the pixel-media fact.
 fn retry_media(ctx: &DispatchContext) -> MediaDemands {
     MediaDemands {
         media_refs: ctx.wire.requires_media_refs,
         vision: ctx.routing.needs_vision,
         pipeline: ctx.wire.pipeline,
+        // The stage adds the decode side's exemption for its mode
+        // (`WorkerSelectionStage::refs_stripped_decode`).
+        refs_stripped_decode: false,
+        hints: ctx.wire.hints,
     }
 }
 
@@ -1538,6 +1678,17 @@ struct MediaDemands {
     /// With forwarded references: which of the workers that process them the
     /// plan may use ([`pipeline_admits`]).
     pipeline: PipelinePin,
+    /// With forwarded references: a language-model-only decode worker takes
+    /// the side stripped to text and content hashes (the prefill side's
+    /// media identity), so no reference ever reaches it and it needs no
+    /// media processing of its own. Set in prefill/decode mode when the
+    /// request is single-sample and its model's language model reads no
+    /// grids (see `WorkerSelectionStage::refs_stripped_decode`).
+    refs_stripped_decode: bool,
+    /// With forwarded references: they carry per-item hints, so only a
+    /// worker that applies them ([`multimodal::worker_applies_hints`]); one
+    /// that does not would serve the media unsized.
+    hints: bool,
 }
 
 impl MediaDemands {
@@ -1546,6 +1697,8 @@ impl MediaDemands {
         media_refs: false,
         vision: false,
         pipeline: PipelinePin::Any,
+        refs_stripped_decode: false,
+        hints: false,
     };
 
     /// These demands plus the retained plan's pins on a retry.
@@ -1557,14 +1710,41 @@ impl MediaDemands {
                 PipelinePin::Any => wire.map_or(PipelinePin::Any, |w| w.pipeline),
                 pin => pin,
             },
+            refs_stripped_decode: self.refs_stripped_decode,
+            hints: self.hints || wire.is_some_and(|w| w.hints),
         }
     }
 
+    /// The same demands with the decode side's references exemption (see
+    /// [`Self::refs_stripped_decode`]).
+    fn with_refs_stripped_decode(self, refs_stripped_decode: bool) -> Self {
+        Self {
+            refs_stripped_decode,
+            ..self
+        }
+    }
+
+    /// Whether `worker` is a language-model-only decode worker that the
+    /// request's stripped decode side exempts from the references predicate
+    /// ([`Self::refs_stripped_decode`]): the references go to the prefill
+    /// side alone, so it needs neither to process them nor to sit on the
+    /// side of the pipeline pin. A vLLM worker only: no other runtime's
+    /// dispatch strips the side
+    /// ([`multimodal::worker_takes_stripped_refs_side`]).
+    fn exempts(self, worker: &dyn Worker) -> bool {
+        self.media_refs && stripped_side_exempts(self.refs_stripped_decode, worker)
+    }
+
     /// Whether `worker` may take the request's references: it processes
-    /// them, on the side of the pipeline pin the plan carries. The vision
-    /// demand is the side's own (see [`Self::accepts`]).
+    /// them, on the side of the pipeline pin the plan carries, applying their
+    /// per-item hints when they carry some, or the request's stripped decode
+    /// side exempts it ([`Self::exempts`]). The vision demand is the side's
+    /// own (see [`Self::accepts`]).
     fn accepts_refs(self, worker: &dyn Worker) -> bool {
-        (!self.media_refs || accepts_media_refs(worker)) && pipeline_admits(self.pipeline, worker)
+        self.exempts(worker)
+            || ((!self.media_refs || accepts_media_refs(worker))
+                && pipeline_admits(self.pipeline, worker)
+                && (!self.hints || multimodal::worker_applies_hints(worker)))
     }
 
     fn any(self) -> bool {
@@ -1574,17 +1754,6 @@ impl MediaDemands {
     /// Whether `worker` meets every demand.
     fn accepts(self, worker: &dyn Worker) -> bool {
         self.accepts_refs(worker) && (!self.vision || vision_capable(worker))
-    }
-}
-
-/// Whether `worker` is on the side of `pin`: running the gateway's own
-/// pipeline for [`PipelinePin::Only`], not running it for
-/// [`PipelinePin::Never`], anything for [`PipelinePin::Any`].
-fn pipeline_admits(pin: PipelinePin, worker: &dyn Worker) -> bool {
-    match pin {
-        PipelinePin::Any => true,
-        PipelinePin::Only => multimodal::worker_runs_gateway_pipeline(worker),
-        PipelinePin::Never => !multimodal::worker_runs_gateway_pipeline(worker),
     }
 }
 
@@ -1665,13 +1834,17 @@ impl WorkerSelectionStage {
     }
 
     /// Judge capacity over the same wire and media candidates, before health.
-    /// A sufficiently large but unavailable worker yields 503, never a false 400.
+    /// A sufficiently large but unavailable worker never yields a false 400.
+    /// A request's own 400, for its media or its context, keeps its rank
+    /// ahead of what the placement said of the miss (`miss`), which is
+    /// judged with the fitting workers ([`placement::miss_failure`]).
     fn context_selection_failure(
         &self,
         model_id: &str,
         wire: Option<WireConstraint>,
         media: MediaDemands,
         context: ContextRequirements,
+        miss: placement::SingleMiss,
     ) -> Response {
         let media = media.with_wire(wire);
         let capable = self.capable_regular(model_id, wire, media);
@@ -1686,12 +1859,19 @@ impl WorkerSelectionStage {
             .filter(|worker| context.admits(worker.as_ref(), model_id))
             .cloned()
             .collect();
-        match placement::failure_from(
+        match placement::miss_failure(
+            miss,
             &fitting,
             model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
-            PlacementFailure::AllOverloaded(shed) => shed,
+            PlacementFailure::AllOverloaded(refusal)
+            | PlacementFailure::NoPlanBound(refusal)
+            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            // The client's words stay, and the line names the engine's word.
+            PlacementFailure::ShedUnder(name) => {
+                Self::workers_unavailable_because(model_id, placement::shed_under(name, None))
+            }
             _ => Self::workers_unavailable(model_id),
         }
     }
@@ -1725,20 +1905,27 @@ impl WorkerSelectionStage {
         for role in roles {
             let verdict = match role {
                 // The regular role is judged from exactly the pool the shared
-                // placement drew from.
+                // placement drew from. What a placement said of its miss is
+                // judged where the regular mode answers it
+                // (`context_selection_failure`): this verdict is of a pool
+                // nobody capable is in.
                 WorkerType::Regular => placement::single_failure(
                     &self.worker_registry,
                     model_id,
                     role_pool(WorkerType::Regular),
                     wire,
+                    placement::SingleMiss::UNSAID,
                 ),
                 WorkerType::Prefill | WorkerType::Decode | WorkerType::Encode => {
                     self.disaggregated_role_verdict(model_id, role_pool(*role), wire)
                 }
             };
             match verdict {
-                PlacementFailure::AllOverloaded(shed) => return shed,
+                PlacementFailure::AllOverloaded(refusal)
+                | PlacementFailure::NoPlanBound(refusal)
+                | PlacementFailure::DecisionFailed(refusal) => return refusal,
                 PlacementFailure::Unavailable
+                | PlacementFailure::ShedUnder(_)
                 | PlacementFailure::PolicyDeclined(_)
                 | PlacementFailure::NoCompatiblePair { .. }
                 | PlacementFailure::PrefillAtCapacity => {
@@ -1819,13 +2006,23 @@ impl WorkerSelectionStage {
                     PipelinePin::Any => Self::media_refs_shed(model_id),
                 };
             }
+            let capable: Vec<Arc<dyn Worker>> = capable
+                .into_iter()
+                .filter(|w| !media.hints || multimodal::worker_applies_hints(w.as_ref()))
+                .collect();
+            if capable.is_empty() {
+                return multimodal::MmRefsError::HintsNotAppliedBySelection.into_response();
+            }
             match placement::failure_from(
                 &capable,
                 model_id,
                 self.worker_registry.overload_shed_enabled(),
             ) {
-                PlacementFailure::AllOverloaded(shed) => return shed,
+                PlacementFailure::AllOverloaded(refusal)
+                | PlacementFailure::NoPlanBound(refusal)
+                | PlacementFailure::DecisionFailed(refusal) => return refusal,
                 PlacementFailure::Unavailable
+                | PlacementFailure::ShedUnder(_)
                 | PlacementFailure::PolicyDeclined(_)
                 | PlacementFailure::NoCompatiblePair { .. }
                 | PlacementFailure::PrefillAtCapacity => unavailable = true,
@@ -1878,7 +2075,7 @@ impl WorkerSelectionStage {
 
     /// Workers serve the model but none of the pool's workers processes media
     /// references. Preparation answers this verdict for the pool as
-    /// registered (`multimodal::resolve_mm_processing`); here it is the
+    /// registered (`multimodal::resolve_mm_processing_for`); here it is the
     /// backstop for a pool that changed in between, or a disaggregated side
     /// none of whose workers does. Terminal: capability cannot change within
     /// a retry window. Its one rate-limited line is written by
@@ -2062,16 +2259,32 @@ impl WorkerSelectionStage {
     /// the missing role), and a role whose workers are all unavailable is the
     /// 503 the HTTP router gives.
     fn pair_failure(&self, model_id: &str, failure: PairFailure) -> Response {
-        let role = pair_role(failure.role).map_or("worker", role_name);
+        let side = pair_role(failure.role).map(role_name);
+        let role = side.unwrap_or("worker");
         match failure.verdict {
-            PlacementFailure::AllOverloaded(shed) => shed,
+            // Each was built where it was judged.
+            PlacementFailure::AllOverloaded(refusal)
+            | PlacementFailure::NoPlanBound(refusal)
+            | PlacementFailure::DecisionFailed(refusal) => refusal,
             PlacementFailure::Unavailable => Self::workers_unavailable(model_id),
             // The client reads the 503's usual message; the line names the
-            // policy and the role, as the HTTP PD router's does.
-            PlacementFailure::PolicyDeclined(policy) => Self::workers_unavailable_because(
-                model_id,
-                format!("Policy {policy} failed to select a {role} worker"),
-            ),
+            // engine's word, and the side the answer is for.
+            PlacementFailure::ShedUnder(name) => {
+                Self::workers_unavailable_because(model_id, placement::shed_under(name, side))
+            }
+            // The client reads the 503's usual message; the line names the
+            // policy and the role, as the HTTP PD router's does. Under Grand
+            // Central the name is the engine's, and a decline that names no
+            // side is the pair's whole.
+            PlacementFailure::PolicyDeclined(policy) => {
+                let reason = match failure.role {
+                    WorkerRole::Single => format!("Policy {policy} failed to select a pair"),
+                    WorkerRole::Prefill | WorkerRole::Decode => {
+                        format!("Policy {policy} failed to select a {role} worker")
+                    }
+                };
+                Self::workers_unavailable_because(model_id, reason)
+            }
             // Admission turns a capacity verdict into a wait before it gets here.
             PlacementFailure::PrefillAtCapacity => Self::workers_unavailable_because(
                 model_id,
@@ -2170,7 +2383,7 @@ impl WorkerSelectionStage {
         cache_namespace: Option<CacheNamespace>,
         wire: Option<WireConstraint>,
         tried: &[String],
-    ) -> Option<Placed> {
+    ) -> Result<Placed, placement::SingleMiss> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         // What the pool's windows leave of the demand narrows the candidates.
         // The demand as the request states it keeps the budget Grand
@@ -2235,6 +2448,7 @@ impl WorkerSelectionStage {
             &[],
             placement::Stated::nothing,
         )
+        .ok()
         .map(Placed::into_worker)
     }
 
@@ -2263,14 +2477,13 @@ impl WorkerSelectionStage {
         candidate_filter: Option<CandidateFilter<'_>>,
         tried: &[String],
         stated: impl FnOnce() -> placement::Stated,
-    ) -> Option<Placed> {
-        // A retry pins the retained wire, and with it the media pin and the
-        // pipeline pin, on top of whatever the caller excludes.
-        let pipeline = wire.map_or(PipelinePin::Any, |w| w.pipeline);
+    ) -> Result<Placed, placement::SingleMiss> {
+        // A retry pins the retained wire, and with it the media pin, the
+        // pipeline pin and the hint demand, on top of whatever the caller
+        // excludes.
+        let media = MediaDemands::NONE.with_wire(wire);
         let pinned = |worker: &dyn Worker| {
-            accepts_media_refs(worker)
-                && pipeline_admits(pipeline, worker)
-                && candidate_filter.is_none_or(|accepts| accepts(worker))
+            media.accepts_refs(worker) && candidate_filter.is_none_or(|accepts| accepts(worker))
         };
         let candidate_filter: Option<CandidateFilter<'_>> =
             if wire.is_some_and(|w| w.requires_media_refs) {
@@ -2318,17 +2531,25 @@ impl WorkerSelectionStage {
     }
 
     /// The placement's verdict for a failed pair, unless the failing role's
-    /// pool explains it by the request's media: no worker of the role
-    /// processes references, or none of those that do is on the side of
-    /// the plan's pipeline pin. Both are the request's own 400, as the
-    /// regular path answers them, not a retryable 503 over healthy workers.
+    /// pool explains it by the request's media, narrowed as
+    /// [`Self::media_failure`] narrows a pool: no worker of the role
+    /// processes references, none of those that do is on the side of the
+    /// plan's pipeline pin, or none of those applies the per-item hints the
+    /// references carry. Each is the request's own 400, as the regular path
+    /// answers them, not a retryable 503 over healthy workers. A decode
+    /// worker the request's stripped decode side exempts
+    /// ([`MediaDemands::exempts`]) counts as taking the references: a pool of
+    /// such workers none of which is available is answered as a text
+    /// request's would be. A verdict for the pair's whole, as an unbound
+    /// plan's, was judged from no pool: no pool's media explains it, and it
+    /// is answered as it is.
     fn pd_pair_failure(
         &self,
         model_id: &str,
         failure: PairFailure,
         media: MediaDemands,
     ) -> Response {
-        if media.media_refs {
+        if media.media_refs && failure.role != WorkerRole::Single {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
             let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
             let pool = match failure.role {
@@ -2338,20 +2559,29 @@ impl WorkerSelectionStage {
             if !pool.is_empty() {
                 let processing: Vec<&Arc<dyn Worker>> = pool
                     .iter()
-                    .filter(|w| accepts_media_refs(w.as_ref()))
+                    .filter(|w| accepts_media_refs(w.as_ref()) || media.exempts(w.as_ref()))
                     .collect();
                 if processing.is_empty() {
                     return Self::media_refs_shed(model_id);
                 }
-                if !processing
-                    .iter()
-                    .any(|w| pipeline_admits(media.pipeline, w.as_ref()))
-                {
+                let pinned: Vec<&Arc<dyn Worker>> = processing
+                    .into_iter()
+                    .filter(|w| {
+                        media.exempts(w.as_ref()) || pipeline_admits(media.pipeline, w.as_ref())
+                    })
+                    .collect();
+                if pinned.is_empty() {
                     match media.pipeline {
                         PipelinePin::Only => return Self::pipeline_worker_required(model_id),
                         PipelinePin::Never => return Self::pipeline_takes_no_audio(model_id),
                         PipelinePin::Any => {}
                     }
+                } else if media.hints
+                    && !pinned.iter().any(|w| {
+                        media.exempts(w.as_ref()) || multimodal::worker_applies_hints(w.as_ref())
+                    })
+                {
+                    return multimodal::MmRefsError::HintsNotAppliedBySelection.into_response();
                 }
             }
         }
@@ -2473,9 +2703,9 @@ impl WorkerSelectionStage {
         // workers. A pool with no pair that takes the references at all is
         // not this refusal: the placement's media-references verdict names
         // that gap, and the fix that applies to it.
-        let takes_refs = |worker: &dyn Worker| {
-            !demand.refs || (accepts_media_refs(worker) && pipeline_admits(demand.pipeline, worker))
-        };
+        // A decode worker the request's stripped decode side exempts
+        // ([`stripped_side_exempts`]) never sees a reference.
+        let takes_refs = |worker: &dyn Worker| demand.takes_refs(worker);
         if demand.prefill
             && !pairs.prefill_pool.is_empty()
             && !pairs.decode_pool.is_empty()
@@ -2494,9 +2724,75 @@ impl WorkerSelectionStage {
         };
         let prefill_with_vision =
             move |worker: &dyn Worker| prefill_vision_capable(worker) && admitted(worker);
-        let require_decode_vision = demand.decode && pair_admitted_by(pairs, wire, &with_vision);
+        // A stripped references side may fall back to a decode without the
+        // encoder that takes the references (`takes_refs`), whose side is
+        // made of the prefill's media identity
+        // (`multimodal::decode_takes_media_identity`): only a prefill the
+        // dispatch asks for it returns it (NIXL, or Mooncake with an engine
+        // id), and lenient pairing also pairs such a decode with a prefill
+        // on no connector, whose dispatch refuses the request. The
+        // fallback's pairs are those of such a decode with a prefill that
+        // returns it.
+        let stripped = demand.refs_stripped_decode;
+        let returns_identity = |worker: &dyn Worker| {
+            !matches!(worker.worker_type(), WorkerType::Prefill)
+                || multimodal::prefill_returns_media_identity(worker)
+        };
+        // The fallback's candidates: a prefill that returns the identity, and
+        // any decode but a MoRI-IO one, which the dispatch refuses.
+        let fallback_candidate = move |worker: &dyn Worker| {
+            prefill_with_vision(worker)
+                && match worker.worker_type() {
+                    WorkerType::Prefill => returns_identity(worker),
+                    _ => !is_moriio_worker(worker),
+                }
+        };
+        // Membership's answer and the media demand's, never the attempt's
+        // exclusions (the ledger): a tried fallback pair still counts, as the
+        // context refusal judges by it too. A MoRI-IO decode is no fallback:
+        // the dispatch refuses it.
+        let fallback_side = |worker: &dyn Worker| {
+            takes_refs(worker)
+                && match worker.worker_type() {
+                    WorkerType::Prefill => {
+                        prefill_vision_capable(worker) && returns_identity(worker)
+                    }
+                    _ => {
+                        multimodal::decode_takes_media_identity(worker) && !is_moriio_worker(worker)
+                    }
+                }
+        };
+        let fallback_paired = stripped && pair_admitted_by(pairs, wire, &fallback_side);
+        // A worker that could take the request now: ready (one over the
+        // overload thresholds alone still counts, as the placement steers
+        // such a pool by load), in a window that holds the request.
+        let takes_it_now = |worker: &dyn Worker| {
+            worker.routing_state().eligible_ignoring_overload()
+                && demand.context.admits(worker, model_id)
+        };
+        // While a fallback pair could take the request now (admitted for
+        // this attempt too), the preference counts only the pairs with the
+        // encoder that could as well; a decode with the encoder that is
+        // down or too narrow leaves the request to the fallback. With no
+        // such fallback the preference is membership's, as for every other
+        // request: the request waits for such a decode, is placed on a
+        // stalled one by the placement's liveness fallback, or is refused by
+        // its window.
+        let fallback_ready = fallback_paired
+            && pair_admitted_by(pairs, wire, &|worker: &dyn Worker| {
+                fallback_side(worker) && admitted(worker) && takes_it_now(worker)
+            });
+        let preferred =
+            |worker: &dyn Worker| with_vision(worker) && (!fallback_ready || takes_it_now(worker));
+        let require_decode_vision = demand.decode && pair_admitted_by(pairs, wire, &preferred);
+        // On the fallback, the prefills that return no identity are kept
+        // out; with no fallback paired the pool is used as it is, and the
+        // dispatch names the gap.
+        let identity_pinned = fallback_paired && !require_decode_vision;
         let candidate_filter: Option<CandidateFilter<'_>> = if require_decode_vision {
             Some(&with_vision)
+        } else if identity_pinned {
+            Some(&fallback_candidate)
         } else if demand.prefill {
             Some(&prefill_with_vision)
         } else {
@@ -2504,10 +2800,31 @@ impl WorkerSelectionStage {
         };
         // Capacity refusal ignores attempt-local exclusions (the ledger):
         // a failed large worker does not make the client's prompt oversized.
-        let takes_media = |worker: &dyn Worker| {
+        // While a fallback pair is a member, it judges the pairs by what
+        // they are, whatever the placement prefers now: the fallback's
+        // pairs and those with the encoder alike.
+        let side_takes_media = |worker: &dyn Worker| {
             takes_refs(worker)
                 && (!demand.prefill || prefill_vision_capable(worker))
-                && (!require_decode_vision || !demand.on(worker) || vision_capable(worker))
+                && (fallback_paired
+                    || !require_decode_vision
+                    || !demand.on(worker)
+                    || vision_capable(worker))
+        };
+        // With a fallback pair a member, a pair holds the request for the
+        // refusal by what it is, whatever its readiness or the ledger: a
+        // decode whose side is the identity on a prefill that returns it (a
+        // prompt no such pair holds is the context 400 of their windows), or
+        // a decode with the encoder, on any prefill. A MoRI-IO decode holds
+        // nothing: the fallback's candidates leave it out, and the dispatch
+        // refuses it.
+        let takes_media = |prefill: &dyn Worker, decode: &dyn Worker| {
+            side_takes_media(prefill)
+                && side_takes_media(decode)
+                && (!fallback_paired
+                    || (!is_moriio_worker(decode)
+                        && (!multimodal::decode_takes_media_identity(decode)
+                            || returns_identity(prefill))))
         };
         let fits = |worker: &dyn Worker| {
             candidate_filter.is_none_or(|accepts| accepts(worker))
@@ -2567,7 +2884,11 @@ impl WorkerSelectionStage {
         if needs_encode && self.policy_registry.engine().is_some() {
             return Err(EpdSelectionFailure::EncodeUnderGrandCentral);
         }
-        let mut available_encode = Self::available_workers(&snapshot, RoutingPool::GrpcEncode);
+        let mut available_encode = if needs_encode {
+            Self::available_workers(&snapshot, RoutingPool::GrpcEncode)
+        } else {
+            Vec::new()
+        };
         // An encoder serves the request by its runtime's encode handoff: a
         // push encoder must advertise the producer role of a connector and
         // may take references (it processes the media itself); a rendezvous
@@ -2576,14 +2897,34 @@ impl WorkerSelectionStage {
             WireConstraint::admits(demand.wire, worker.as_ref())
                 && media.accepts(worker.as_ref())
                 && match PdProtocol::encode_handoff(worker.metadata().spec.runtime_type) {
+                    Some(EncodeHandoff::PreparedInput) => {
+                        prepared_input::capability(worker.as_ref()).is_some()
+                    }
                     Some(EncodeHandoff::Push) => ec_role(worker.as_ref(), "ec_producer"),
                     Some(EncodeHandoff::Rendezvous) => !media.media_refs,
                     None => false,
                 }
         };
         let capable = |worker: &Arc<dyn Worker>| capable_for(worker, demand.encode);
-        available_encode.retain(capable);
+        if needs_encode {
+            available_encode.retain(capable);
+        }
         let registered_encode = snapshot.pool(RoutingPool::GrpcEncode);
+        let shedding = self.worker_registry.overload_shed_enabled();
+        let mut encode_overload_lifted = false;
+        if needs_encode && available_encode.is_empty() && !shedding {
+            // Mirror placement.rs: without `--worker-overload-shed`, overload
+            // is steering-only, so an all-overloaded capable encode pool falls
+            // back to its overloaded workers instead of returning 503.
+            available_encode = registered_encode
+                .iter()
+                .filter(|worker| {
+                    capable(worker) && overload::vetoed_by_overload_alone(worker.as_ref())
+                })
+                .cloned()
+                .collect();
+            encode_overload_lifted = !available_encode.is_empty();
+        }
         if needs_encode && available_encode.is_empty() {
             // Only membership can prove a permanent configuration gap.
             return Err(if registered_encode.iter().any(capable) {
@@ -2600,6 +2941,18 @@ impl WorkerSelectionStage {
                 })
             {
                 EpdSelectionFailure::EncodeVisionUnsupported
+            } else if demand.encode.hints
+                && registered_encode.iter().any(|worker| {
+                    capable_for(
+                        worker,
+                        MediaDemands {
+                            hints: false,
+                            ..demand.encode
+                        },
+                    )
+                })
+            {
+                EpdSelectionFailure::HintsNotApplied
             } else if registered_encode.iter().any(|worker| {
                 PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
                     == Some(EncodeHandoff::Push)
@@ -2617,6 +2970,8 @@ impl WorkerSelectionStage {
         let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
             let runtime = worker.metadata().spec.runtime_type;
             encoder.metadata().spec.runtime_type == runtime
+                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
+                    || prepared_input::compatible(encoder.as_ref(), worker))
                 && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
                     || worker.worker_type() != &WorkerType::Prefill
                     || ec_pair(encoder.as_ref(), worker))
@@ -2635,6 +2990,22 @@ impl WorkerSelectionStage {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let ec_pair_exists = pair_admitted_by(&pairs, demand.wire, &registered_ec);
         if !ec_pair_exists && pair_admitted_by(&pairs, demand.wire, &|_| true) {
+            // A route the hint demand alone rules out is the hint's refusal:
+            // an encoder that would pair takes the references but applies no
+            // hints, and the connector advice would not apply.
+            let unhinted = MediaDemands {
+                hints: false,
+                ..demand.encode
+            };
+            if demand.encode.hints
+                && pair_admitted_by(&pairs, demand.wire, &|worker| {
+                    registered_encode
+                        .iter()
+                        .any(|e| capable_for(e, unhinted) && compatible(e, worker))
+                })
+            {
+                return Err(EpdSelectionFailure::HintsNotApplied);
+            }
             return Err(EpdSelectionFailure::EcIncompatible);
         }
         let vision_pair_exists = pair_admitted_by(&pairs, demand.wire, &|worker| {
@@ -2648,9 +3019,33 @@ impl WorkerSelectionStage {
         // post-encode dispatch check rejects actual grids before sending P/D.
         let prefer_vision = demand.decode_vision
             || (demand.encode.media_refs && demand.encode.vision && vision_pair_exists);
-        let eligible = |worker: &dyn Worker| {
+        let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
             (!prefer_vision || decode_vision(worker))
-                && (!needs_encode || available_encode.iter().any(|e| compatible(e, worker)))
+                && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
+        };
+        let mut fallback_encode = Vec::new();
+        if needs_encode
+            && !shedding
+            && !encode_overload_lifted
+            && !pair_admitted_by(&pairs, demand.wire, &|worker| {
+                (worker.is_available() || overload::vetoed_by_overload_alone(worker))
+                    && eligible_for(&available_encode, worker)
+            })
+        {
+            // Keep healthy encoders intact (a liveness-stalled P/D pair can still pair
+            // with them via `relaxed_pair`), while allowing `select_pair` to also see
+            // overloaded compatible encoders if no healthy encoder pairs with the chosen pair.
+            fallback_encode = registered_encode
+                .iter()
+                .filter(|worker| {
+                    capable(worker) && overload::vetoed_by_overload_alone(worker.as_ref())
+                })
+                .cloned()
+                .collect();
+        }
+        let eligible = |worker: &dyn Worker| {
+            eligible_for(&available_encode, worker)
+                || (!fallback_encode.is_empty() && eligible_for(&fallback_encode, worker))
         };
         let pair = placement::select_pair(
             &self.worker_registry,
@@ -2670,13 +3065,9 @@ impl WorkerSelectionStage {
         )
         .map_err(EpdSelectionFailure::Placement)?;
         let handoff = PdProtocol::encode_handoff(pair.runtime);
-        // The encoders that pair with the chosen prefill side: its runtime
-        // and, under a push handoff, its EC roles and connector.
-        let pairs_with_prefill = |worker: &Arc<dyn Worker>| {
-            worker.metadata().spec.runtime_type == pair.runtime
-                && (handoff != Some(EncodeHandoff::Push)
-                    || ec_pair(worker.as_ref(), &*pair.prefill))
-        };
+        // The encoders that pair with the chosen prefill side: its runtime,
+        // EC roles/connector under Push, and compatible prepared contract under PreparedInput.
+        let pairs_with_prefill = |worker: &Arc<dyn Worker>| compatible(worker, &*pair.prefill);
         // Only image-only reference requests can merge a push encoder's prompt updates.
         let prompt_hash;
         let hashes = if handoff == Some(EncodeHandoff::Push) && needs_encode && !demand.image_fanout
@@ -2692,6 +3083,13 @@ impl WorkerSelectionStage {
             encode_item_hashes
         };
         available_encode.retain(pairs_with_prefill);
+        if needs_encode && available_encode.is_empty() && !fallback_encode.is_empty() {
+            fallback_encode.retain(pairs_with_prefill);
+            if !fallback_encode.is_empty() {
+                available_encode = fallback_encode;
+                encode_overload_lifted = true;
+            }
+        }
         // The ring is read where an item is placed by a policy that walks it.
         let encode_policy = self.policy_registry.get_encode_policy();
         let hash_ring = (!hashes.is_empty() && policy_reads_hash_ring(encode_policy.as_ref()))
@@ -2703,8 +3101,16 @@ impl WorkerSelectionStage {
             model_id,
             encode_policy.as_ref(),
             hash_ring,
+            encode_overload_lifted,
         )
         .ok_or(EpdSelectionFailure::Unavailable)?;
+        if encode_overload_lifted {
+            Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+            debug!(
+                branch = BRANCH_ALL_OVERLOADED_FALLBACK,
+                model_id, "Veto fallback: encode pool over overload thresholds"
+            );
+        }
         Ok((assignments, pair.prefill, pair.decode, pair.runtime))
     }
 
@@ -2777,12 +3183,34 @@ fn encode_item_hashes(
     multimodal::encode_routing_hashes(intermediate)
 }
 
+/// The encode routing key of one forwarded media reference: its modality,
+/// its URL and the per-item hints it carries. An encoder makes different
+/// output of one URL under different hints, so a hinted and an unhinted copy
+/// of it never share a key; a reference without hints keys as before the
+/// hints were part of it.
+fn media_ref_routing_hash(item: &smg_grpc_client::vllm_proto::MediaRef) -> Vec<u8> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&item.modality.to_le_bytes());
+    hash.update(item.url.as_bytes());
+    let hints = item.item_hints();
+    if let Some(cap) = hints.max_long_side_pixel {
+        hash.update(b"\0max_long_side_pixel");
+        hash.update(&cap.to_le_bytes());
+    }
+    if let Some(fps) = hints.fps {
+        hash.update(b"\0fps");
+        hash.update(&fps.to_bits().to_le_bytes());
+    }
+    hash.finalize().as_bytes().to_vec()
+}
+
 fn assign_encode_workers(
     encode_workers: &[Arc<dyn Worker>],
     item_hashes: &[Vec<u8>],
     model_id: &str,
     policy: &dyn LoadBalancingPolicy,
     hash_ring: Option<Arc<HashRing>>,
+    overload_lifted: bool,
 ) -> Option<Vec<EncodeWorkerAssignment>> {
     if item_hashes.is_empty() {
         return Some(Vec::new());
@@ -2804,7 +3232,7 @@ fn assign_encode_workers(
                 cache_namespace: None,
                 hash_ring: hash_ring.clone(),
                 role: WorkerRole::Single,
-                overload_lifted: false,
+                overload_lifted,
                 named: None,
             };
             let worker_idx = policy.select_worker(encode_workers, &info)?;
@@ -2922,6 +3350,7 @@ impl SelectionBench {
                 None,
                 &[],
             )
+            .ok()
             .map(Placed::into_worker)
     }
 
@@ -2958,7 +3387,7 @@ mod tests {
     };
     use smg_grpc_client::vllm_proto as vllm;
     use smg_worker::{
-        identity::basic::{ConnectionMode, WorkerLoadGuard},
+        identity::basic::{ConnectionMode, WorkerLoadGuard, MOONCAKE_CONNECTOR, NIXL_CONNECTOR},
         test_support::no_health_check,
     };
 
@@ -2972,6 +3401,7 @@ mod tests {
         routers::{
             common::{
                 attempt_ledger::{mark_upstream_answer, AttemptLedger},
+                placement::tests::Refusing,
                 prefill_admission::{
                     test_support::select_worker, PrefillLoadGuard, PrefillReservation,
                 },
@@ -4212,13 +4642,9 @@ mod tests {
         let model_id = "test-model-engine-rid";
         let (stage, policies) = stage_and_policies(model_id, 3);
         let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
-            sources: vec![KeySourceSpec {
-                rid: true,
-                ..KeySourceSpec::default()
-            }],
-            strip_lineage: false,
-        });
+        let mut source = KeySourceSpec::default();
+        source.rid = true;
+        document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
         let spec = AppliedSpec::validate(&document);
         engine_on(&policies, spec.expect("a valid document"));
 
@@ -4455,6 +4881,7 @@ mod tests {
             connection: ConnectionMode::Grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         }
     }
 
@@ -4481,6 +4908,7 @@ mod tests {
                 cache_namespace: None,
                 needs_vision: false,
                 decode_needs_vision: false,
+                language_model_reads_grids: true,
             },
             wire,
             constraint_decided_on: None,
@@ -5378,6 +5806,8 @@ mod tests {
                             media_refs: false,
                             vision: true,
                             pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
                         },
                         decode_vision: false,
                         image_fanout: true,
@@ -5414,7 +5844,8 @@ mod tests {
         };
 
         /// The encode policy behind a count of the items it is asked to
-        /// place.
+        /// place. The stage reads a policy's type to choose what it hands
+        /// it, so the wrapper answers with the type of the policy inside.
         #[derive(Debug)]
         struct Counted {
             inner: Arc<dyn LoadBalancingPolicy>,
@@ -5436,7 +5867,7 @@ mod tests {
             }
 
             fn as_any(&self) -> &dyn std::any::Any {
-                self
+                self.inner.as_any()
             }
         }
 
@@ -5463,6 +5894,8 @@ mod tests {
                 media_refs: false,
                 vision: items,
                 pipeline: PipelinePin::Any,
+                refs_stripped_decode: false,
+                hints: false,
             },
             decode_vision: false,
             image_fanout: items,
@@ -5682,6 +6115,8 @@ mod tests {
                             media_refs: false,
                             vision: true,
                             pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
                         },
                         decode_vision: false,
                         image_fanout: true,
@@ -5701,6 +6136,126 @@ mod tests {
             fills_the_ring(&PolicyConfig::ConsistentHashing),
             "the encode policy walks the ring"
         );
+    }
+
+    /// A mismatched P must not hide a usable E/P/D pipeline, even with pairing disabled.
+    #[tokio::test]
+    async fn prepared_epd_filters_encoder_contract_before_pair_selection() {
+        use crate::routers::grpc::sglang_epd::test_capability;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        for (port, role, backend) in [
+            (8960, WorkerType::Encode, "mooncake"),
+            (8961, WorkerType::Prefill, "zmq_to_scheduler"),
+            (8962, WorkerType::Prefill, "mooncake"),
+            (8963, WorkerType::Decode, "mooncake"),
+        ] {
+            let mut capability = test_capability(role, 2);
+            capability.embedding_backend = backend.into();
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                        .model(ModelCard::new("served-name"))
+                        .worker_type(role)
+                        .runtime_type(RuntimeType::Sglang)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .label("supports_vision", "true")
+                        .label(
+                            "sglang_prepared",
+                            serde_json::to_string(&capability).unwrap(),
+                        )
+                        .label("sglang_prepared_key", "same-pd-contract")
+                        .label(
+                            "mm_processor",
+                            if role == WorkerType::Encode {
+                                "smg"
+                            } else {
+                                ""
+                            },
+                        )
+                        .label("mm_media_ref_schemes", "http,https,data")
+                        .build(),
+                ))
+                .unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        for _ in 0..4 {
+            let (encoders, prefill, _, _) = stage
+                .select_encode_prefill_decode_workers(
+                    "served-name",
+                    PlacementInputs::default(),
+                    &[vec![1]],
+                    EpdDemands {
+                        wire: None,
+                        encode: MediaDemands {
+                            media_refs: false,
+                            vision: true,
+                            pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
+                        },
+                        decode_vision: false,
+                        image_fanout: false,
+                    },
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("compatible native pipeline is available"));
+            assert_eq!(prefill.url(), "grpc://127.0.0.1:8962");
+            assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:8960");
+        }
+        // Exercise the shared post-selection gate as well as the pool picker.
+        // Only E consumes media; P/D keep their prepared-input contract.
+        for (url, accepted) in [
+            ("https://example.test/image.png", true),
+            ("file:///image.png", false),
+        ] {
+            let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+            ctx.input.model_id = "served-name".into();
+            ctx.state.multimodal_refs = Some(multimodal::MediaPlan::new([
+                llm_multimodal::MediaContentPart::ImageUrl {
+                    url: url.to_string().into(),
+                    detail: None,
+                    max_long_side_pixel: None,
+                    uuid: None,
+                },
+            ]));
+            let result = stage.execute(&mut ctx).await;
+            if accepted {
+                result.expect("prepared-input EPD must accept supported media references");
+                assert_eq!(
+                    ctx.state.workers.as_ref().unwrap().encode_handoff(),
+                    Some(EncodeHandoff::PreparedInput)
+                );
+            } else {
+                assert_eq!(
+                    result
+                        .expect_err("E scheme validation remains enforced")
+                        .status(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
+        let workers = registry.get_all();
+        assert!(prepared_input::pipeline_ready(
+            &workers,
+            Default::default(),
+            false
+        ));
+        let mismatched: Vec<_> = workers
+            .into_iter()
+            .filter(|w| !w.url().ends_with(":8962"))
+            .collect();
+        assert!(!prepared_input::pipeline_ready(
+            &mismatched,
+            Default::default(),
+            false
+        ));
     }
 
     /// EPD selects a compatible EC consumer even with mixed runtimes and connectors.
@@ -5802,6 +6357,8 @@ mod tests {
                                 media_refs,
                                 vision: true,
                                 pipeline: PipelinePin::Any,
+                                refs_stripped_decode: false,
+                                hints: false,
                             },
                             decode_vision: true,
                             image_fanout,
@@ -5851,6 +6408,8 @@ mod tests {
                             media_refs,
                             vision: true,
                             pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
                         },
                         decode_vision: true,
                         image_fanout: false,
@@ -6047,6 +6606,8 @@ mod tests {
                             media_refs: false,
                             vision: needs_vision,
                             pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
                         },
                         decode_vision: grids,
                         image_fanout: false,
@@ -6086,7 +6647,9 @@ mod tests {
                                 encode: MediaDemands {
                                     media_refs: false,
                                     vision: true,
-                                    pipeline: PipelinePin::Any
+                                    pipeline: PipelinePin::Any,
+                                    refs_stripped_decode: false,
+                                    hints: false,
                                 },
                                 decode_vision: grids,
                                 image_fanout: false,
@@ -6103,6 +6666,8 @@ mod tests {
                             media_refs: true,
                             vision: needs_vision,
                             pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
                         },
                         decode_vision: false,
                         image_fanout: false,
@@ -6273,23 +6838,31 @@ mod tests {
         media_refs: true,
         vision: false,
         pipeline: PipelinePin::Any,
+        refs_stripped_decode: false,
+        hints: false,
     };
     const VISION: MediaDemands = MediaDemands {
         media_refs: false,
         vision: true,
         pipeline: PipelinePin::Any,
+        refs_stripped_decode: false,
+        hints: false,
     };
     /// References of a family only the gateway's own pipeline expands.
     const PIPELINE_REFS: MediaDemands = MediaDemands {
         media_refs: true,
         vision: false,
         pipeline: PipelinePin::Only,
+        refs_stripped_decode: false,
+        hints: false,
     };
     /// Audio references, which the gateway's own pipeline does not take.
     const AUDIO_REFS: MediaDemands = MediaDemands {
         media_refs: true,
         vision: false,
         pipeline: PipelinePin::Never,
+        refs_stripped_decode: false,
+        hints: false,
     };
 
     /// A regular worker with `labels`, built as [`labeled_worker`] builds every
@@ -6439,6 +7012,501 @@ mod tests {
         }
     }
 
+    /// References carrying per-item hints.
+    const HINTED_REFS: MediaDemands = MediaDemands {
+        hints: true,
+        ..REFS
+    };
+    /// A worker that processes references and applies their hints, and one
+    /// that processes references and does not.
+    const APPLIES_HINTS: &[(&str, &str)] = &[
+        ("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR),
+        ("mm_media_ref_schemes", "http,https,data"),
+        ("mm_item_hints", "true"),
+    ];
+    const APPLIES_NO_HINTS: &[(&str, &str)] = &[
+        ("mm_processor", "inprocess"),
+        ("mm_media_ref_schemes", "http,https,data"),
+        ("mm_item_hints", "false"),
+    ];
+
+    /// A retained wire that forwards media references, carrying hints when
+    /// `hints`.
+    fn references_wire(hints: bool) -> WireConstraint {
+        WireConstraint {
+            requires_media_refs: true,
+            hints,
+            ..grpc_wire(RuntimeType::Vllm)
+        }
+    }
+
+    /// The urls a regular stage's first selection lands on for `media`, as
+    /// [`WorkerSelectionStage::select`] makes it.
+    fn first_picks(
+        stage: &WorkerSelectionStage,
+        model_id: &str,
+        media: MediaDemands,
+    ) -> Vec<String> {
+        let mut seen: Vec<String> = (0..6)
+            .map(|_| {
+                stage
+                    .select_regular(
+                        model_id,
+                        ContextRequirements::default(),
+                        media,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &[],
+                    )
+                    .expect("a worker is selectable")
+                    .into_worker()
+                    .url()
+                    .to_string()
+            })
+            .collect();
+        seen.sort();
+        seen.dedup();
+        seen
+    }
+
+    /// References that carry per-item hints go only to a worker that applies
+    /// them, on the first selection and on a retry, which reads the demand
+    /// off the retained wire as it reads the pipeline pin; plain references
+    /// go to either worker. A pool with no worker that applies them refuses
+    /// the hinted request with its own 400, never a retryable shed.
+    #[tokio::test]
+    async fn hinted_references_select_only_workers_that_apply_hints() {
+        let model_id = "hinted-refs-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, labels) in [
+            ("grpc://127.0.0.1:9350", APPLIES_HINTS),
+            ("grpc://127.0.0.1:9351", APPLIES_NO_HINTS),
+        ] {
+            worker_registry
+                .register(regular_worker(url, model_id, labels))
+                .unwrap();
+        }
+        let stage = regular_stage(Arc::clone(&worker_registry));
+        assert_eq!(
+            first_picks(&stage, model_id, HINTED_REFS),
+            ["grpc://127.0.0.1:9350"]
+        );
+        assert_eq!(
+            first_picks(&stage, model_id, REFS),
+            ["grpc://127.0.0.1:9350", "grpc://127.0.0.1:9351"]
+        );
+
+        for (hinted, expected) in [
+            (true, &["grpc://127.0.0.1:9350"][..]),
+            (
+                false,
+                &["grpc://127.0.0.1:9350", "grpc://127.0.0.1:9351"][..],
+            ),
+        ] {
+            let mut ctx = dispatch_ctx(model_id, references_wire(hinted));
+            let mut seen = Vec::new();
+            for _ in 0..6 {
+                stage
+                    .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                    .await
+                    .expect("re-selection succeeds");
+                match ctx.workers.as_ref().unwrap() {
+                    WorkerSelection::Single { worker } => seen.push(worker.url().to_string()),
+                    WorkerSelection::Disaggregated { .. } => panic!("expected single selection"),
+                }
+            }
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen, expected, "hinted: {hinted}");
+        }
+
+        let unhinted_only = "hinted-refs-model-without-the-capability";
+        worker_registry
+            .register(regular_worker(
+                "grpc://127.0.0.1:9352",
+                unhinted_only,
+                APPLIES_NO_HINTS,
+            ))
+            .unwrap();
+        let response =
+            stage.selection_failure(unhinted_only, &[WorkerType::Regular], None, HINTED_REFS);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "multimodal_hint_unsupported_in_worker_mode"
+        );
+        let response = stage.selection_failure(
+            unhinted_only,
+            &[WorkerType::Regular],
+            Some(references_wire(true)),
+            TEXT,
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "the retained wire alone carries the hint demand on a retry"
+        );
+    }
+
+    /// On a pair both sides take the references, so both are held to workers
+    /// that apply the hints, on the first selection and on a retry; a pair
+    /// pool with no such worker answers the hinted request's 400.
+    #[tokio::test]
+    async fn a_pairs_hinted_references_stay_on_workers_that_apply_hints() {
+        let model_id = "hinted-refs-pair-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type, labels) in [
+            ("grpc://127.0.0.1:9360", WorkerType::Prefill, APPLIES_HINTS),
+            (
+                "grpc://127.0.0.1:9361",
+                WorkerType::Prefill,
+                APPLIES_NO_HINTS,
+            ),
+            ("grpc://127.0.0.1:9362", WorkerType::Decode, APPLIES_HINTS),
+            (
+                "grpc://127.0.0.1:9363",
+                WorkerType::Decode,
+                APPLIES_NO_HINTS,
+            ),
+        ] {
+            worker_registry
+                .register(labeled_worker(url, model_id, worker_type, labels))
+                .unwrap();
+        }
+        let stage = round_robin_pd_stage(Arc::clone(&worker_registry));
+        let only_appliers = ["grpc://127.0.0.1:9360", "grpc://127.0.0.1:9362"];
+        let accepts_refs = |worker: &dyn Worker| HINTED_REFS.accepts_refs(worker);
+        let mut first = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let (prefill, decode, _) = stage
+                .select_pd_pair(
+                    model_id,
+                    PlacementInputs {
+                        candidate_filter: Some(&accepts_refs),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    PairDemands::new(false, true).with_media_refs(true, PipelinePin::Any, true),
+                )
+                .expect("a pair that applies the hints");
+            first.insert(prefill.url().to_string());
+            first.insert(decode.url().to_string());
+        }
+        assert_eq!(first.into_iter().collect::<Vec<_>>(), only_appliers);
+
+        for hinted in [true, false] {
+            let mut sides = std::collections::BTreeSet::new();
+            for _ in 0..8 {
+                let mut ctx = dispatch_ctx(model_id, references_wire(hinted));
+                stage
+                    .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                    .await
+                    .expect("re-selection succeeds");
+                match ctx.workers.expect("a pair is selected") {
+                    WorkerSelection::Disaggregated {
+                        prefill, decode, ..
+                    } => {
+                        sides.insert(prefill.url().to_string());
+                        sides.insert(decode.url().to_string());
+                    }
+                    WorkerSelection::Single { .. } => panic!("expected a PD selection"),
+                }
+            }
+            if hinted {
+                assert_eq!(sides.into_iter().collect::<Vec<_>>(), only_appliers);
+            } else {
+                assert_eq!(sides.len(), 4, "plain references pair on every worker");
+            }
+        }
+
+        let unhinted_only = "hinted-refs-pair-model-without-the-capability";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type) in [
+            ("grpc://127.0.0.1:9364", WorkerType::Prefill),
+            ("grpc://127.0.0.1:9365", WorkerType::Decode),
+        ] {
+            worker_registry
+                .register(labeled_worker(
+                    url,
+                    unhinted_only,
+                    worker_type,
+                    APPLIES_NO_HINTS,
+                ))
+                .unwrap();
+        }
+        let stage = round_robin_pd_stage(Arc::clone(&worker_registry));
+        let response = stage
+            .select_pd_pair(
+                unhinted_only,
+                PlacementInputs {
+                    candidate_filter: Some(&accepts_refs),
+                    ..Default::default()
+                },
+                None,
+                None,
+                PairDemands::new(false, true).with_media_refs(true, PipelinePin::Any, true),
+            )
+            .map_err(|failure| stage.pd_selection_failure(unhinted_only, failure, HINTED_REFS))
+            .expect_err("no worker applies the hints");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "multimodal_hint_unsupported_in_worker_mode"
+        );
+    }
+
+    /// The prefill side's probes count only the pairs whose workers apply
+    /// the hints a request's references carry: a prefill worker with the
+    /// vision encoder that applies none does not stand in for the one that
+    /// applies them and has no encoder, so the request gets the vision
+    /// refusal, not a retryable 503; without hints the same pool serves it.
+    #[test]
+    fn the_pd_probes_count_only_the_pairs_that_apply_the_hints() {
+        let model_id = "hinted-refs-pair-probe";
+        let with = |labels: &[(&'static str, &'static str)], vision: &'static str| {
+            let mut labels = labels.to_vec();
+            labels.push((smg_worker::labels::SUPPORTS_VISION_LABEL, vision));
+            labels
+        };
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type, labels) in [
+            (
+                "grpc://127.0.0.1:9370",
+                WorkerType::Prefill,
+                with(APPLIES_HINTS, "false"),
+            ),
+            (
+                "grpc://127.0.0.1:9371",
+                WorkerType::Prefill,
+                with(APPLIES_NO_HINTS, "true"),
+            ),
+            (
+                "grpc://127.0.0.1:9372",
+                WorkerType::Decode,
+                with(APPLIES_HINTS, "true"),
+            ),
+        ] {
+            worker_registry
+                .register(labeled_worker(url, model_id, worker_type, &labels))
+                .unwrap();
+        }
+        let stage = round_robin_pd_stage(Arc::clone(&worker_registry));
+        let select = |media: MediaDemands| {
+            let accepts_refs = |worker: &dyn Worker| media.accepts_refs(worker);
+            stage.select_pd_pair(
+                model_id,
+                PlacementInputs {
+                    candidate_filter: Some(&accepts_refs),
+                    ..Default::default()
+                },
+                None,
+                None,
+                PairDemands::new(true, false).with_media_refs(true, PipelinePin::Any, media.hints),
+            )
+        };
+        assert!(matches!(
+            select(HINTED_REFS),
+            Err(PdSelectionFailure::NoVisionCapablePrefill)
+        ));
+        let (prefill, _, _) = select(REFS).expect("plain references pair");
+        assert_eq!(prefill.url(), "grpc://127.0.0.1:9371");
+    }
+
+    /// An encoder's routing key covers a reference's hints: a hinted and an
+    /// unhinted copy of one URL key apart, as do two caps, while a reference
+    /// without hints keys by its modality and URL alone, as it always has.
+    #[test]
+    fn a_hinted_reference_keys_its_encoder_apart_from_the_unhinted_copy() {
+        let reference = |max_long_side_pixel, fps| {
+            let mut reference = vllm::MediaRef {
+                modality: smg_grpc_client::common_proto::Modality::Video as i32,
+                url: "https://a/1.mp4".to_string(),
+                ..Default::default()
+            };
+            reference.set_item_hints(smg_grpc_client::MediaItemHints {
+                max_long_side_pixel,
+                fps,
+            });
+            reference
+        };
+        let plain = media_ref_routing_hash(&reference(None, None));
+        let mut legacy = blake3::Hasher::new();
+        legacy.update(&(smg_grpc_client::common_proto::Modality::Video as i32).to_le_bytes());
+        legacy.update(b"https://a/1.mp4");
+        assert_eq!(plain, legacy.finalize().as_bytes().to_vec());
+        let keys = [
+            plain,
+            media_ref_routing_hash(&reference(Some(504), None)),
+            media_ref_routing_hash(&reference(Some(1008), None)),
+            media_ref_routing_hash(&reference(None, Some(2.0))),
+            media_ref_routing_hash(&reference(Some(504), Some(2.0))),
+        ];
+        let distinct: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "every hint set keys apart");
+    }
+
+    /// Hinted references on the encode-prefill-decode pipeline go to a push
+    /// encoder that applies the hints; a pool whose push encoder applies none
+    /// is the hint's refusal, not the encode refusal, whose advice (run
+    /// another placement) would not apply.
+    #[test]
+    fn hinted_references_reach_only_an_encoder_that_applies_hints() {
+        for applies in [true, false] {
+            let model = if applies {
+                "hinted-refs-epd"
+            } else {
+                "hinted-refs-epd-without-the-capability"
+            };
+            let registry = Arc::new(WorkerRegistry::new());
+            for (port, role) in [
+                (9380, WorkerType::Encode),
+                (9381, WorkerType::Prefill),
+                (9382, WorkerType::Decode),
+            ] {
+                let mut worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .model(ModelCard::new(model))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .label("kv_connector", "NixlConnector");
+                if role != WorkerType::Decode {
+                    worker = worker
+                        .label("supports_ec_transfer", "true")
+                        .label("ec_connector", "ECCPUConnector")
+                        .label(
+                            "ec_role",
+                            if role == WorkerType::Encode {
+                                "ec_producer"
+                            } else {
+                                "ec_consumer"
+                            },
+                        );
+                }
+                if role == WorkerType::Encode {
+                    worker = worker
+                        .label("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR)
+                        .label("mm_media_ref_schemes", "http,https,data")
+                        .label("mm_item_hints", if applies { "true" } else { "false" });
+                }
+                registry.register(Arc::new(worker.build())).unwrap();
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let picked = stage.select_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                &[vec![1]],
+                EpdDemands {
+                    wire: None,
+                    encode: HINTED_REFS,
+                    decode_vision: false,
+                    image_fanout: false,
+                },
+                None,
+            );
+            if applies {
+                let (encoders, ..) = picked.unwrap_or_else(|_| panic!("the encoder applies hints"));
+                assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:9380");
+            } else {
+                assert!(matches!(picked, Err(EpdSelectionFailure::HintsNotApplied)));
+            }
+        }
+    }
+
+    /// Where only the hint demand keeps a route from pairing, the refusal is
+    /// the hint's: the encoder that applies hints shares no EC connector with
+    /// the prefill, and the one that does applies none. With an encoder that
+    /// applies hints on the prefill's connector, the request is placed on it.
+    #[test]
+    fn a_route_only_the_hints_rule_out_is_refused_for_the_hints() {
+        for (model, plain_applies) in [
+            ("hinted-refs-epd-split", false),
+            ("hinted-refs-epd-ok", true),
+        ] {
+            let registry = Arc::new(WorkerRegistry::new());
+            for (port, role, ec_connector, hints) in [
+                (9390, WorkerType::Encode, "ECConnectorA", "true"),
+                (
+                    9393,
+                    WorkerType::Encode,
+                    "ECConnectorB",
+                    if plain_applies { "true" } else { "false" },
+                ),
+                (9391, WorkerType::Prefill, "ECConnectorB", ""),
+                (9392, WorkerType::Decode, "", ""),
+            ] {
+                let mut worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .model(ModelCard::new(model))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .label("kv_connector", "NixlConnector");
+                if role != WorkerType::Decode {
+                    worker = worker
+                        .label("supports_ec_transfer", "true")
+                        .label("ec_connector", ec_connector)
+                        .label(
+                            "ec_role",
+                            if role == WorkerType::Encode {
+                                "ec_producer"
+                            } else {
+                                "ec_consumer"
+                            },
+                        );
+                }
+                if role == WorkerType::Encode {
+                    worker = worker
+                        .label("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR)
+                        .label("mm_media_ref_schemes", "http,https,data")
+                        .label("mm_item_hints", hints);
+                }
+                registry.register(Arc::new(worker.build())).unwrap();
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let picked = stage.select_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                &[vec![1]],
+                EpdDemands {
+                    wire: None,
+                    encode: HINTED_REFS,
+                    decode_vision: false,
+                    image_fanout: false,
+                },
+                None,
+            );
+            if plain_applies {
+                let (encoders, ..) = picked.unwrap_or_else(|_| {
+                    panic!("the encoder on the prefill's connector applies hints")
+                });
+                assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:9393");
+            } else {
+                assert!(
+                    matches!(picked, Err(EpdSelectionFailure::HintsNotApplied)),
+                    "the hints, not the connector, rule the route out"
+                );
+            }
+        }
+    }
+
     /// Pixel media never reaches a worker labeled without a vision encoder:
     /// in a mixed pool every image request lands on a worker with one or
     /// without a verdict, while a text request still uses the whole pool.
@@ -6576,6 +7644,8 @@ mod tests {
             media_refs: true,
             vision: true,
             pipeline: PipelinePin::Any,
+            refs_stripped_decode: false,
+            hints: false,
         };
         let refs_with_vision = [
             ("mm_processor", "inprocess"),
@@ -6752,6 +7822,73 @@ mod tests {
         );
     }
 
+    /// The stage reads the hint demand off preparation's state: a hinted
+    /// request forwarded as references selects a worker that applies the
+    /// hints, and the dispatch context's retained wire keeps the demand, so
+    /// its retry does too; the same references without hints use either
+    /// worker.
+    #[tokio::test]
+    async fn execute_keeps_a_hinted_request_on_workers_that_apply_hints_through_its_retry() {
+        use llm_multimodal::MediaContentPart;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        for (url, labels) in [
+            ("grpc://127.0.0.1:9390", APPLIES_HINTS),
+            ("grpc://127.0.0.1:9391", APPLIES_NO_HINTS),
+        ] {
+            registry
+                .register(regular_worker(url, "test-model", labels))
+                .unwrap();
+        }
+        let stage = regular_stage(Arc::clone(&registry));
+        let image = |max_long_side_pixel| {
+            multimodal::MediaPlan::new([MediaContentPart::ImageUrl {
+                url: "data:image/png;base64,AAAA".to_string().into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel,
+            }])
+        };
+        let picked = |ctx: &Option<WorkerSelection>| match ctx.as_ref().expect("a worker") {
+            WorkerSelection::Single { worker } => worker.url().to_string(),
+            WorkerSelection::Disaggregated { .. } => panic!("regular mode selects one"),
+        };
+
+        for (hinted, expected) in [
+            (true, &["grpc://127.0.0.1:9390"][..]),
+            (
+                false,
+                &["grpc://127.0.0.1:9390", "grpc://127.0.0.1:9391"][..],
+            ),
+        ] {
+            let mut first = Vec::new();
+            let mut retried = Vec::new();
+            for _ in 0..4 {
+                let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+                let plan = image(hinted.then_some(504));
+                ctx.state.media_refs_hints = multimodal::plan_has_hints(&plan);
+                ctx.state.multimodal_refs = Some(plan);
+                stage.execute(&mut ctx).await.expect("the request selects");
+                first.push(picked(&ctx.state.workers));
+                // Request building attaches the references.
+                ctx.state.multimodal_refs = None;
+                ctx.state.media_refs_forwarded = true;
+                let mut dispatch = Box::new(ctx).into_dispatch().unwrap();
+                assert_eq!(dispatch.wire.hints, hinted);
+                stage
+                    .reselect(&mut dispatch, &retained_plan(&[1, 2, 3]))
+                    .await
+                    .expect("the retry selects");
+                retried.push(picked(&dispatch.workers));
+            }
+            for seen in [&mut first, &mut retried] {
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.as_slice(), expected, "hinted: {hinted}");
+            }
+        }
+    }
+
     /// The steering default: with every worker over the thresholds the gRPC
     /// path routes to the least-loaded one instead of refusing, on the single
     /// path and on both PD pools.
@@ -6912,6 +8049,59 @@ mod tests {
         );
     }
 
+    /// A pair that the policy spec in force binds no pair plan for is
+    /// refused as that for a request with media references too, whatever
+    /// its pools process: the verdict is the pair's whole, judged from no
+    /// pool. Here the one decode advertises no reference processing. Read
+    /// as the decode's role, the request was answered that no worker
+    /// processes its references, which an unbound plan is not about.
+    #[test]
+    fn an_unbound_pair_with_media_references_is_refused_as_unbound() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let model_id = "test-model-media-refs-unbound";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type, advertise_refs) in [
+            ("grpc://127.0.0.1:8750", WorkerType::Prefill, true),
+            ("grpc://127.0.0.1:8751", WorkerType::Decode, false),
+        ] {
+            worker_registry
+                .register(vllm_grpc_worker(url, model_id, worker_type, advertise_refs))
+                .unwrap();
+        }
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        // A stock preset binds single requests alone.
+        let document = PolicySpec::preset("round_robin").expect("a stock preset");
+        let spec = AppliedSpec::validate(&document);
+        engine_on(&policies, spec.expect("a valid document"));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&worker_registry),
+            Arc::new(policies),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let response = stage
+            .select_pd_pair(
+                model_id,
+                PlacementInputs {
+                    candidate_filter: Some(ACCEPTS_MEDIA_REFS),
+                    ..Default::default()
+                },
+                None,
+                None,
+                PairDemands::default(),
+            )
+            .map_err(|failure| stage.pd_selection_failure(model_id, failure, REFS))
+            .expect_err("no pair plan binds the model");
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            placement::NO_PLAN_BOUND_CODE
+        );
+    }
+
     /// A prefill/decode pool whose reference-processing workers the plan's
     /// pipeline pin excludes answers the request's own 400, the verdict the
     /// regular path gives, not a retryable 503 over healthy workers: an
@@ -7029,6 +8219,8 @@ mod tests {
                 media_refs: true,
                 vision: true,
                 pipeline: pin,
+                refs_stripped_decode: false,
+                hints: false,
             };
             let accepts_refs = |worker: &dyn Worker| demands.accepts_refs(worker);
             let selected = stage.select_pd_pair(
@@ -7039,7 +8231,7 @@ mod tests {
                 },
                 None,
                 None,
-                PairDemands::new(true, false).with_media_refs(true, pin),
+                PairDemands::new(true, false).with_media_refs(true, pin, false),
             );
             if pairs {
                 assert!(
@@ -7083,7 +8275,7 @@ mod tests {
                 },
                 None,
                 None,
-                PairDemands::new(true, true).with_media_refs(true, PipelinePin::Any),
+                PairDemands::new(true, true).with_media_refs(true, PipelinePin::Any, false),
             )
             .map_err(|failure| stage.pd_selection_failure(model_id, failure, REFS))
             .expect_err("no pair takes the references");
@@ -7225,6 +8417,8 @@ mod tests {
                 refs: false,
                 context: ContextRequirements::default(),
                 pipeline: PipelinePin::Any,
+                refs_stripped_decode: false,
+                hints: false,
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
         );
@@ -7236,6 +8430,8 @@ mod tests {
                 refs: false,
                 context: ContextRequirements::default(),
                 pipeline: PipelinePin::Any,
+                refs_stripped_decode: false,
+                hints: false,
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
         );
@@ -7482,7 +8678,7 @@ mod tests {
                 },
                 None,
                 None,
-                PairDemands::new(true, true).with_media_refs(true, PipelinePin::Any),
+                PairDemands::new(true, true).with_media_refs(true, PipelinePin::Any, false),
             )
             .expect_err("no prefill worker that takes references has the encoder");
         assert!(
@@ -8015,12 +9211,44 @@ mod tests {
         worker_type: WorkerType,
         labels: &[(&str, &str)],
     ) -> Arc<dyn Worker> {
+        labeled_worker_on(url, model_id, worker_type, labels, None)
+    }
+
+    /// [`labeled_worker`] on the KV connector `connector`, none when `None`.
+    fn labeled_worker_on(
+        url: &str,
+        model_id: &str,
+        worker_type: WorkerType,
+        labels: &[(&str, &str)],
+        connector: Option<&str>,
+    ) -> Arc<dyn Worker> {
+        windowed_worker_on(url, model_id, worker_type, labels, connector, None)
+    }
+
+    /// [`labeled_worker_on`] with the context window `window` for
+    /// `model_id`, none stated when `None`.
+    fn windowed_worker_on(
+        url: &str,
+        model_id: &str,
+        worker_type: WorkerType,
+        labels: &[(&str, &str)],
+        connector: Option<&str>,
+        window: Option<u32>,
+    ) -> Arc<dyn Worker> {
+        let card = ModelCard::new(model_id);
+        let card = match window {
+            Some(window) => card.with_context_length(window),
+            None => card,
+        };
         let mut builder = BasicWorkerBuilder::new(url)
-            .model(ModelCard::new(model_id))
+            .model(card)
             .worker_type(worker_type)
             .runtime_type(RuntimeType::Vllm)
             .connection_mode(ConnectionMode::Grpc)
             .health_config(no_health_check());
+        if let Some(connector) = connector {
+            builder = builder.kv_connector(connector);
+        }
         for (key, value) in labels {
             builder = builder.label(*key, *value);
         }
@@ -8167,6 +9395,16 @@ mod tests {
             decode_needs_vision(&chat(None), Some(&gridded), false),
             "grid tensors are read by the decode side"
         );
+        let plain_rope =
+            image_intermediate(Some("image_grid_thw")).with_language_model_reads_grids(false);
+        assert!(
+            !decode_needs_vision(&chat(None), Some(&plain_rope), false),
+            "grid tensors the language model does not read leave the stripped side"
+        );
+        assert!(
+            decode_needs_vision(&chat(Some(2)), Some(&plain_rope), false),
+            "n > 1 still recomputes the prompt on the decode side"
+        );
     }
 
     /// Both disaggregated modes retain grid-dependent decode requirements;
@@ -8201,11 +9439,1376 @@ mod tests {
             epd.decode_side_needs_vision(&request, Some(&gridded), false),
             "grid metadata still needs the vision model on decode"
         );
+        let plain_rope =
+            image_intermediate(Some("image_grid_thw")).with_language_model_reads_grids(false);
+        assert!(
+            !epd.decode_side_needs_vision(&request, Some(&plain_rope), false),
+            "grids the language model does not read need no vision model on decode"
+        );
         assert!(!epd.decode_side_needs_vision(&request, None, true));
         assert!(!epd.decode_side_needs_vision(&request, None, false));
 
         let regular = stage(WorkerSelectionMode::Regular);
         assert!(!regular.decode_side_needs_vision(&request, Some(&gridded), false));
+    }
+
+    /// A one-image media-references plan whose model's language model reads
+    /// the grid tensors (`reads_grids`) or reads none of them.
+    fn refs_plan(reads_grids: bool) -> multimodal::MediaPlan {
+        let mut plan = multimodal::MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        }]);
+        plan.set_language_model_reads_grids(reads_grids);
+        plan
+    }
+
+    /// The labels of a worker that processes media references itself.
+    const PROCESSES_REFS: [(&str, &str); 2] = [
+        ("mm_processor", "inprocess"),
+        ("mm_media_ref_schemes", "http,https,data"),
+    ];
+
+    /// `labels` plus the labels of a worker that processes media references.
+    fn with_refs(labels: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        let mut labels = labels.to_vec();
+        labels.extend(PROCESSES_REFS);
+        labels
+    }
+
+    /// A registry of `model_id` with a prefill worker that processes
+    /// references (port 9020), a language-model-only decode worker that
+    /// processes none (9022), and, with `vision_decode`, a decode worker that
+    /// processes them and has the encoder (9021), every worker on the KV
+    /// connector `connector`.
+    fn stripped_refs_registry(
+        model_id: &str,
+        vision_decode: bool,
+        connector: Option<&str>,
+    ) -> Arc<WorkerRegistry> {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut workers = vec![
+            (
+                "grpc://127.0.0.1:9020",
+                WorkerType::Prefill,
+                with_refs(VISION_ENCODER),
+            ),
+            (
+                "grpc://127.0.0.1:9022",
+                WorkerType::Decode,
+                NO_VISION_ENCODER.to_vec(),
+            ),
+        ];
+        if vision_decode {
+            workers.push((
+                "grpc://127.0.0.1:9021",
+                WorkerType::Decode,
+                with_refs(VISION_ENCODER),
+            ));
+        }
+        for (url, worker_type, labels) in workers {
+            registry
+                .register(labeled_worker_on(
+                    url,
+                    model_id,
+                    worker_type,
+                    &labels,
+                    connector,
+                ))
+                .unwrap();
+        }
+        registry
+    }
+
+    /// The decode workers six first selections of a one-image references
+    /// request pick, sorted, with the snapshot each leaves; `n` is the
+    /// request's sample count.
+    async fn selected_refs_decode_workers(
+        registry: &Arc<WorkerRegistry>,
+        plan: &multimodal::MediaPlan,
+        n: u32,
+    ) -> Result<(Vec<String>, bool, bool), Response> {
+        let sampling = serde_json::json!({"n": n});
+        let (pairs, decode_needs_vision, reads_grids) =
+            selected_refs_pairs(registry, plan, sampling).await?;
+        let mut urls: Vec<String> = pairs.into_iter().map(|(_, decode)| decode).collect();
+        urls.sort();
+        urls.dedup();
+        Ok((urls, decode_needs_vision, reads_grids))
+    }
+
+    /// The prefill and decode workers six first selections of a one-image
+    /// references request with the sampling parameters `sampling` pick, as
+    /// sorted pairs of URLs, with the snapshot each leaves. The prompt is
+    /// three tokens long.
+    async fn selected_refs_pairs(
+        registry: &Arc<WorkerRegistry>,
+        plan: &multimodal::MediaPlan,
+        sampling: serde_json::Value,
+    ) -> Result<(Vec<(String, String)>, bool, bool), Response> {
+        selected_refs_pairs_of(registry, plan, sampling, 3).await
+    }
+
+    /// [`selected_refs_pairs`] for a prompt of `prompt_tokens` tokens.
+    async fn selected_refs_pairs_of(
+        registry: &Arc<WorkerRegistry>,
+        plan: &multimodal::MediaPlan,
+        sampling: serde_json::Value,
+        prompt_tokens: usize,
+    ) -> Result<(Vec<(String, String)>, bool, bool), Response> {
+        let stage = round_robin_pd_stage(Arc::clone(registry));
+        selected_refs_pairs_on(&stage, registry, plan, sampling, prompt_tokens).await
+    }
+
+    /// [`selected_refs_pairs_of`] on `stage`, whose registry is `registry`.
+    async fn selected_refs_pairs_on(
+        stage: &WorkerSelectionStage,
+        registry: &Arc<WorkerRegistry>,
+        plan: &multimodal::MediaPlan,
+        sampling: serde_json::Value,
+        prompt_tokens: usize,
+    ) -> Result<(Vec<(String, String)>, bool, bool), Response> {
+        let mut seen = HashMap::new();
+        let mut answers = (true, true);
+        for _ in 0..6 {
+            let body = serde_json::json!({
+                "model": "test-model",
+                "text": "Hello",
+                "sampling_params": sampling
+            });
+            let mut ctx = prepared_ctx_of(Arc::clone(registry), None, body);
+            ctx.state.preparation = Some(PreparationOutput::Generate {
+                original_text: None,
+                token_ids: vec![7; prompt_tokens],
+            });
+            ctx.state.multimodal_refs = Some(plan.clone());
+            stage.execute(&mut ctx).await?;
+            match ctx.state.workers.as_ref().expect("a pair is selected") {
+                WorkerSelection::Disaggregated {
+                    prefill, decode, ..
+                } => {
+                    let pair = (prefill.url().to_string(), decode.url().to_string());
+                    *seen.entry(pair).or_insert(0) += 1;
+                }
+                WorkerSelection::Single { .. } => panic!("expected a PD selection"),
+            }
+            let snapshot = ctx.state.routing_snapshot.as_ref().expect("snapshot");
+            answers = (
+                snapshot.decode_needs_vision,
+                snapshot.language_model_reads_grids,
+            );
+        }
+        let mut pairs: Vec<(String, String)> = seen.into_keys().collect();
+        pairs.sort();
+        Ok((pairs, answers.0, answers.1))
+    }
+
+    /// One worker of [`refs_pool`]: a port on 127.0.0.1, a role, labels, a
+    /// KV connector and a context window.
+    type PoolWorker<'a> = (
+        u16,
+        WorkerType,
+        Vec<(&'static str, &'static str)>,
+        Option<&'a str>,
+        Option<u32>,
+    );
+
+    /// A registry of `model_id` with `workers` ([`PoolWorker`]).
+    fn refs_pool(model_id: &str, workers: &[PoolWorker<'_>]) -> Arc<WorkerRegistry> {
+        let registry = Arc::new(WorkerRegistry::new());
+        for (port, worker_type, labels, connector, window) in workers {
+            registry
+                .register(windowed_worker_on(
+                    &format!("grpc://127.0.0.1:{port}"),
+                    model_id,
+                    *worker_type,
+                    labels,
+                    *connector,
+                    *window,
+                ))
+                .unwrap();
+        }
+        registry
+    }
+
+    /// The URLs of the pair at `prefill` and `decode` on 127.0.0.1.
+    fn pair_at(prefill: u16, decode: u16) -> (String, String) {
+        (
+            format!("grpc://127.0.0.1:{prefill}"),
+            format!("grpc://127.0.0.1:{decode}"),
+        )
+    }
+
+    /// Lenient pairing, the default, also pairs the language-model-only
+    /// decode worker with a prefill worker on no connector, whose dispatch
+    /// asks it for no media identity and refuses the request. The fallback
+    /// keeps such a prefill out while one on NIXL is paired with the decode;
+    /// with none, the pool is used as it is and the dispatch names the gap.
+    #[tokio::test]
+    async fn a_stripped_refs_fallback_pairs_with_a_prefill_that_returns_the_identity() {
+        let nixl = Some(NIXL_CONNECTOR);
+        let prefill = |port, connector| {
+            (
+                port,
+                WorkerType::Prefill,
+                with_refs(VISION_ENCODER),
+                connector,
+                None,
+            )
+        };
+        let lm_only = (
+            9022,
+            WorkerType::Decode,
+            NO_VISION_ENCODER.to_vec(),
+            nixl,
+            None,
+        );
+        let mixed = refs_pool(
+            "test-model",
+            &[prefill(9020, nixl), prefill(9023, None), lm_only.clone()],
+        );
+        let unconnected = refs_pool("test-model", &[prefill(9023, None), lm_only]);
+        let plan = refs_plan(false);
+        let single = || serde_json::json!({"n": 1});
+
+        assert_eq!(
+            selected_refs_pairs(&mixed, &plan, single())
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9020, 9022)]),
+            "the fallback pairs with the prefill on NIXL alone"
+        );
+        assert_eq!(
+            selected_refs_pairs(&unconnected, &plan, single())
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9023, 9022)]),
+            "with no prefill on NIXL the pool is used as it is"
+        );
+
+        // A prompt no NIXL pair holds is the context 400 of their windows,
+        // never a placement 503, though the pairs with the prefill on no
+        // connector would hold it: the dispatch serves each of their
+        // language-model-only decodes the prefill's identity, the one on no
+        // connector that processes references too.
+        let windowed = |port, connector, window| {
+            (
+                port,
+                WorkerType::Prefill,
+                with_refs(VISION_ENCODER),
+                connector,
+                Some(window),
+            )
+        };
+        let narrow_nixl = refs_pool(
+            "test-model",
+            &[
+                windowed(9020, nixl, 64),
+                windowed(9023, None, 4096),
+                (
+                    9022,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER.to_vec(),
+                    nixl,
+                    Some(4096),
+                ),
+                (
+                    9024,
+                    WorkerType::Decode,
+                    with_refs(NO_VISION_ENCODER),
+                    None,
+                    Some(4096),
+                ),
+            ],
+        );
+        let Err(refusal) = selected_refs_pairs_of(&narrow_nixl, &plan, single(), 1000).await else {
+            panic!("no NIXL pair holds the request");
+        };
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "context_length_exceeded"
+        );
+
+        // A Mooncake prefill with an engine id returns the identity too, as
+        // the dispatch asks it for one: its pair serves the prompt the
+        // narrow NIXL prefill cannot hold.
+        let mooncake = |port: u16, worker_type, labels: Vec<(&'static str, &'static str)>| {
+            let mut builder = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .model(ModelCard::new("test-model").with_context_length(4096))
+                .worker_type(worker_type)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .kv_connector(MOONCAKE_CONNECTOR);
+            if matches!(worker_type, WorkerType::Prefill) {
+                builder = builder.kv_engine_id("engine-a");
+            }
+            for (key, value) in labels {
+                builder = builder.label(key, value);
+            }
+            let worker: Arc<dyn Worker> = Arc::new(builder.build());
+            worker
+        };
+        let with_mooncake = refs_pool(
+            "test-model",
+            &[
+                windowed(9020, nixl, 64),
+                (
+                    9022,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER.to_vec(),
+                    nixl,
+                    Some(4096),
+                ),
+            ],
+        );
+        for worker in [
+            mooncake(9025, WorkerType::Prefill, with_refs(VISION_ENCODER)),
+            mooncake(9026, WorkerType::Decode, with_refs(NO_VISION_ENCODER)),
+        ] {
+            with_mooncake.register(worker).unwrap();
+        }
+        assert_eq!(
+            selected_refs_pairs_of(&with_mooncake, &plan, single(), 1000)
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9025, 9026)]),
+            "the Mooncake pair serves the prompt"
+        );
+
+        // The same prompt with a vision decode that is down: its pair with
+        // the wide prefill on no connector holds the prompt and needs no
+        // identity, so the request waits for it (a retryable 503) instead of
+        // being refused for its length.
+        let outage = refs_pool(
+            "test-model",
+            &[
+                windowed(9020, nixl, 64),
+                windowed(9023, None, 4096),
+                (
+                    9021,
+                    WorkerType::Decode,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    Some(4096),
+                ),
+                (
+                    9022,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER.to_vec(),
+                    nixl,
+                    Some(4096),
+                ),
+            ],
+        );
+        outage
+            .get_by_url("grpc://127.0.0.1:9021")
+            .expect("registered")
+            .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let Err(refusal) = selected_refs_pairs_of(&outage, &plan, single(), 1000).await else {
+            panic!("no ready pair serves the request");
+        };
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "no_available_workers"
+        );
+
+        // With no prefill that returns the identity there is no fallback: a
+        // vision decode that is down keeps the preference, and the request
+        // waits for it (a retryable 503) instead of reaching the
+        // language-model-only decode, whose dispatch would refuse it.
+        let no_fallback = refs_pool(
+            "test-model",
+            &[
+                prefill(9023, None),
+                (
+                    9021,
+                    WorkerType::Decode,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    None,
+                ),
+                (
+                    9022,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER.to_vec(),
+                    nixl,
+                    None,
+                ),
+            ],
+        );
+        no_fallback
+            .get_by_url("grpc://127.0.0.1:9021")
+            .expect("registered")
+            .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let Err(refusal) = selected_refs_pairs(&no_fallback, &plan, single()).await else {
+            panic!("the vision decode is down and no fallback is paired");
+        };
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "no_available_workers"
+        );
+    }
+
+    /// A MoRI-IO decode is no fallback, as the dispatch refuses it: under
+    /// `PdPairingMode::Off`, which pairs it with a NIXL prefill, a vision
+    /// decode that is down keeps the preference, and the request waits for
+    /// it (a retryable 503) instead of being placed on the MoRI-IO decode.
+    /// With a NIXL fallback decode beside it, the fallback is placed on that
+    /// decode alone.
+    #[tokio::test]
+    async fn a_moriio_decode_is_no_fallback_for_a_stripped_refs_side() {
+        use smg_worker::identity::basic::MORIIO_CONNECTOR;
+
+        let nixl = Some(NIXL_CONNECTOR);
+        let registry = refs_pool(
+            "test-model",
+            &[
+                (
+                    9020,
+                    WorkerType::Prefill,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    None,
+                ),
+                (
+                    9021,
+                    WorkerType::Decode,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    None,
+                ),
+                (
+                    9027,
+                    WorkerType::Decode,
+                    with_refs(NO_VISION_ENCODER),
+                    Some(MORIIO_CONNECTOR),
+                    None,
+                ),
+            ],
+        );
+        registry
+            .get_by_url("grpc://127.0.0.1:9021")
+            .expect("registered")
+            .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let stage = off_pairing_pd_stage(Arc::clone(&registry));
+        let sampling = serde_json::json!({"n": 1});
+        let Err(refusal) =
+            selected_refs_pairs_on(&stage, &registry, &refs_plan(false), sampling.clone(), 3).await
+        else {
+            panic!("no decode the dispatch accepts is ready");
+        };
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "no_available_workers"
+        );
+
+        // With a NIXL fallback decode beside it, the fallback serves the
+        // request, and never on the MoRI-IO decode.
+        registry
+            .register(labeled_worker_on(
+                "grpc://127.0.0.1:9022",
+                "test-model",
+                WorkerType::Decode,
+                NO_VISION_ENCODER,
+                nixl,
+            ))
+            .unwrap();
+        assert_eq!(
+            selected_refs_pairs_on(&stage, &registry, &refs_plan(false), sampling, 3)
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9020, 9022)]),
+            "the fallback is placed on the NIXL decode alone"
+        );
+
+        // A prompt only a MoRI-IO pair holds is the context 400 of the
+        // fallback's windows: no candidate the fallback may use holds it.
+        let narrow = refs_pool(
+            "test-model",
+            &[
+                (
+                    9020,
+                    WorkerType::Prefill,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    Some(4096),
+                ),
+                (
+                    9022,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER.to_vec(),
+                    nixl,
+                    Some(64),
+                ),
+                (
+                    9027,
+                    WorkerType::Decode,
+                    with_refs(NO_VISION_ENCODER),
+                    Some(MORIIO_CONNECTOR),
+                    Some(4096),
+                ),
+            ],
+        );
+        let narrow_stage = off_pairing_pd_stage(Arc::clone(&narrow));
+        let Err(refusal) = selected_refs_pairs_on(
+            &narrow_stage,
+            &narrow,
+            &refs_plan(false),
+            serde_json::json!({"n": 1}),
+            1000,
+        )
+        .await
+        else {
+            panic!("no pair the fallback may use holds the prompt");
+        };
+        assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "context_length_exceeded"
+        );
+    }
+
+    /// A prefill/decode stage over `worker_registry` whose pairing compares
+    /// nothing of the KV handoff (`PdPairingMode::Off`), round robin on
+    /// both sides.
+    fn off_pairing_pd_stage(worker_registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
+        let policy_registry = Arc::new(
+            PolicyRegistry::new(PolicyConfig::RoundRobin)
+                .with_pd_pairing_mode(smg_worker::settings::PdPairingMode::Off),
+        );
+        policy_registry
+            .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        policy_registry
+            .set_decode_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
+        WorkerSelectionStage::new(
+            worker_registry,
+            policy_registry,
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        )
+    }
+
+    /// A stalled vision decode keeps the preference while no fallback pair
+    /// could take the request now (none holds it, or the one that does is
+    /// down): the placement's liveness fallback places the request on it,
+    /// with the wide prefill on no connector, as it would without the
+    /// fallback. A fallback pair that could take the request takes it over
+    /// the stalled decode.
+    #[tokio::test]
+    async fn a_stalled_vision_decode_keeps_the_preference_while_no_fallback_holds_the_request() {
+        use smg_worker::runtime::StallReason;
+
+        let nixl = Some(NIXL_CONNECTOR);
+        let pool = |nixl_prefill_window| {
+            let registry = refs_pool(
+                "test-model",
+                &[
+                    (
+                        9020,
+                        WorkerType::Prefill,
+                        with_refs(VISION_ENCODER),
+                        nixl,
+                        Some(nixl_prefill_window),
+                    ),
+                    (
+                        9023,
+                        WorkerType::Prefill,
+                        with_refs(VISION_ENCODER),
+                        None,
+                        Some(4096),
+                    ),
+                    (
+                        9021,
+                        WorkerType::Decode,
+                        with_refs(VISION_ENCODER),
+                        nixl,
+                        Some(4096),
+                    ),
+                    (
+                        9022,
+                        WorkerType::Decode,
+                        NO_VISION_ENCODER.to_vec(),
+                        nixl,
+                        Some(4096),
+                    ),
+                ],
+            );
+            registry
+                .get_by_url("grpc://127.0.0.1:9021")
+                .expect("registered")
+                .set_stall(Some(StallReason::Wedged));
+            registry
+        };
+        let plan = refs_plan(false);
+        let single = || serde_json::json!({"n": 1});
+
+        assert_eq!(
+            selected_refs_pairs_of(&pool(64), &plan, single(), 1000)
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9023, 9021)]),
+            "the fallback's NIXL prefill is too narrow: the stalled vision decode serves"
+        );
+        assert_eq!(
+            selected_refs_pairs_of(&pool(4096), &plan, single(), 1000)
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9020, 9022)]),
+            "a fallback that holds the request takes it over the stalled decode"
+        );
+        // A fallback that holds the request but cannot take it now (its NIXL
+        // prefill is not ready) leaves the preference membership's too.
+        let down = pool(4096);
+        down.get_by_url("grpc://127.0.0.1:9020")
+            .expect("registered")
+            .set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        assert_eq!(
+            selected_refs_pairs_of(&down, &plan, single(), 1000)
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9023, 9021)]),
+            "the fallback's prefill is down: the stalled vision decode serves"
+        );
+    }
+
+    /// A retry whose ledger excludes the fallback's decode still judges the
+    /// request's length by membership: the excluded pair holds the prompt,
+    /// so the retry waits (a 503) instead of being refused for its length
+    /// by the narrow vision decode left to it.
+    #[tokio::test]
+    async fn a_retry_judges_a_stripped_refs_prompt_by_membership_not_its_ledger() {
+        use crate::routers::grpc::context::{PreparationOutput, RequestType};
+
+        let model_id = "test-model-stripped-refs-ledger";
+        let nixl = Some(NIXL_CONNECTOR);
+        let registry = refs_pool(
+            model_id,
+            &[
+                (
+                    9020,
+                    WorkerType::Prefill,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    Some(4096),
+                ),
+                (
+                    9028,
+                    WorkerType::Prefill,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    Some(4096),
+                ),
+                (
+                    9021,
+                    WorkerType::Decode,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    Some(64),
+                ),
+                (
+                    9022,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER.to_vec(),
+                    nixl,
+                    Some(4096),
+                ),
+            ],
+        );
+        let stage = round_robin_pd_stage(Arc::clone(&registry));
+        let mut ctx = dispatch_ctx(
+            model_id,
+            WireConstraint {
+                requires_media_refs: true,
+                ..grpc_wire(RuntimeType::Vllm)
+            },
+        );
+        ctx.routing.needs_vision = true;
+        ctx.routing.decode_needs_vision = true;
+        ctx.routing.language_model_reads_grids = false;
+        ctx.routing.context_requirements = ContextRequirements::new(
+            &PreparationOutput::Generate {
+                original_text: None,
+                token_ids: vec![7; 1000],
+            },
+            &RequestType::Completion(Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "model": model_id,
+                    "prompt": "hi",
+                    "max_tokens": 1,
+                }))
+                .expect("a completion request"),
+            )),
+        );
+        stage
+            .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+            .await
+            .expect("the fallback holds the prompt");
+        let fallback = match ctx.workers.as_ref().expect("a pair is selected") {
+            WorkerSelection::Disaggregated { decode, .. } => {
+                assert_eq!(decode.url(), "grpc://127.0.0.1:9022");
+                Arc::clone(decode.worker())
+            }
+            WorkerSelection::Single { .. } => panic!("expected a PD selection"),
+        };
+        let mut failure = error::internal_error("engine_failure", "engine failure");
+        mark_upstream_answer(&mut failure);
+        let pool = registry.get_by_model(model_id);
+        ctx.ledger
+            .settle(&mut failure, std::iter::once(&fallback), pool.iter());
+
+        let refusal = stage
+            .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+            .await
+            .expect_err("the fallback decode is tried and the vision decode too narrow");
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A decode worker with the encoder holds a stripped references side's
+    /// fallback back only while it can take the request now: one that is not
+    /// ready leaves the request to the language-model-only decode worker,
+    /// and one over the overload thresholds alone keeps it, the placement
+    /// steering the pool by load as it steers any.
+    #[tokio::test]
+    async fn a_vision_decode_holds_the_fallback_back_only_while_it_is_ready() {
+        let registry = stripped_refs_registry("test-model", true, Some(NIXL_CONNECTOR));
+        let vision = registry
+            .get_by_url("grpc://127.0.0.1:9021")
+            .expect("registered");
+        let plan = refs_plan(false);
+
+        registry.set_worker_overloaded(&vision, true);
+        let Ok(overloaded) = selected_refs_decode_workers(&registry, &plan, 1).await else {
+            panic!("an overloaded vision decode serves the request");
+        };
+        assert_eq!(
+            overloaded.0,
+            vec!["grpc://127.0.0.1:9021".to_string()],
+            "an overloaded but ready vision decode stays preferred"
+        );
+
+        registry.set_worker_overloaded(&vision, false);
+        vision.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        let Ok(down) = selected_refs_decode_workers(&registry, &plan, 1).await else {
+            panic!("the fallback serves the request");
+        };
+        assert_eq!(
+            down.0,
+            vec!["grpc://127.0.0.1:9022".to_string()],
+            "a vision decode that is not ready leaves the request to the fallback"
+        );
+    }
+
+    /// A decode worker with the encoder holds a stripped references side's
+    /// fallback back only for a request its window holds: a longer one goes
+    /// to the wider language-model-only decode worker, never to a context
+    /// refusal, and a short one keeps the preference.
+    #[tokio::test]
+    async fn a_vision_decode_holds_the_fallback_back_only_for_a_request_it_holds() {
+        let nixl = Some(NIXL_CONNECTOR);
+        let registry = refs_pool(
+            "test-model",
+            &[
+                (
+                    9020,
+                    WorkerType::Prefill,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    Some(4096),
+                ),
+                (
+                    9021,
+                    WorkerType::Decode,
+                    with_refs(VISION_ENCODER),
+                    nixl,
+                    Some(64),
+                ),
+                (
+                    9022,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER.to_vec(),
+                    nixl,
+                    Some(4096),
+                ),
+            ],
+        );
+        let plan = refs_plan(false);
+        let budget = |tokens: u32| serde_json::json!({"n": 1, "max_new_tokens": tokens});
+
+        assert_eq!(
+            selected_refs_pairs(&registry, &plan, budget(1))
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9020, 9021)]),
+            "a request the vision decode holds keeps the preference"
+        );
+        assert_eq!(
+            selected_refs_pairs(&registry, &plan, budget(1000))
+                .await
+                .ok()
+                .map(|answer| answer.0),
+            Some(vec![pair_at(9020, 9022)]),
+            "a request too long for the vision decode goes to the wider fallback"
+        );
+    }
+
+    /// A single-sample media-references request whose model's language
+    /// model reads no grids keeps preferring a decode worker with the encoder
+    /// that takes the references, and falls back to a language-model-only
+    /// decode worker only where the model has no such worker: the references
+    /// then go to the prefill side alone, and the decode side is served the
+    /// prefill's media identity stripped to text and hashes. A request the
+    /// stripped side cannot serve (a model whose language model reads the
+    /// grids, more than one sample, or a pool on a connector that returns no
+    /// identity) takes no such fallback.
+    #[tokio::test]
+    async fn a_stripped_refs_decode_side_falls_back_to_a_language_model_only_worker() {
+        let nixl = Some(NIXL_CONNECTOR);
+        let mixed = stripped_refs_registry("test-model", true, nixl);
+        let lm_only = stripped_refs_registry("test-model", false, nixl);
+        // No connector: the handoff asks the prefill for no identity, so the
+        // dispatch could not strip the side.
+        let unconnected = stripped_refs_registry("test-model", false, None);
+        let unread = refs_plan(false);
+        let read = refs_plan(true);
+
+        let Ok(mixed_pick) = selected_refs_decode_workers(&mixed, &unread, 1).await else {
+            panic!("a mixed decode pool serves the request");
+        };
+        assert_eq!(
+            mixed_pick,
+            (vec!["grpc://127.0.0.1:9021".to_string()], true, false),
+            "the decode worker with the encoder stays preferred"
+        );
+        let Ok(fallback) = selected_refs_decode_workers(&lm_only, &unread, 1).await else {
+            panic!("a pool of language-model-only decode workers serves the request");
+        };
+        assert_eq!(
+            fallback,
+            (vec!["grpc://127.0.0.1:9022".to_string()], true, false),
+            "the language-model-only decode worker is the fallback"
+        );
+
+        for (name, registry, plan, n) in [
+            ("the language model reads the grids", &lm_only, &read, 1),
+            ("two samples", &lm_only, &unread, 2),
+            (
+                "a connector that returns no identity",
+                &unconnected,
+                &unread,
+                1,
+            ),
+        ] {
+            let Err(refusal) = selected_refs_decode_workers(registry, plan, n).await else {
+                panic!("{name}: no decode worker takes the references");
+            };
+            assert_eq!(
+                error::extract_error_code_from_response(&refusal),
+                "no_media_ref_capable_worker",
+                "{name}"
+            );
+        }
+    }
+
+    /// The decode workers a retry of a media-references request re-selects
+    /// on `stage` over eight attempts, sorted, from the snapshot's answer on
+    /// the grids; a references request's decode side always demands the
+    /// encoder there, as the first selection notes it.
+    async fn reselected_refs_decode_workers(
+        stage: &WorkerSelectionStage,
+        model_id: &str,
+        language_model_reads_grids: bool,
+    ) -> Result<Vec<String>, Response> {
+        let mut seen = HashMap::new();
+        for _ in 0..8 {
+            let mut ctx = dispatch_ctx(
+                model_id,
+                WireConstraint {
+                    requires_media_refs: true,
+                    ..grpc_wire(RuntimeType::Vllm)
+                },
+            );
+            ctx.routing.needs_vision = true;
+            ctx.routing.decode_needs_vision = true;
+            ctx.routing.language_model_reads_grids = language_model_reads_grids;
+            stage.reselect(&mut ctx, &retained_plan(&[1, 2, 3])).await?;
+            match ctx.workers.expect("a pair is selected") {
+                WorkerSelection::Disaggregated { decode, .. } => {
+                    *seen.entry(decode.url().to_string()).or_insert(0) += 1;
+                }
+                WorkerSelection::Single { .. } => panic!("expected a PD selection"),
+            }
+        }
+        let mut urls: Vec<String> = seen.into_keys().collect();
+        urls.sort();
+        Ok(urls)
+    }
+
+    /// A retry keeps the first selection's reading of a references request's
+    /// decode side: one that can be stripped prefers the decode worker with
+    /// the encoder and falls back to the language-model-only one, and one
+    /// that cannot takes no such fallback.
+    #[tokio::test]
+    async fn reselect_keeps_the_fallback_of_a_stripped_refs_decode_side() {
+        let model_id = "test-model-stripped-refs-reselect";
+        let nixl = Some(NIXL_CONNECTOR);
+        let mixed = round_robin_pd_stage(stripped_refs_registry(model_id, true, nixl));
+        let lm_only = round_robin_pd_stage(stripped_refs_registry(model_id, false, nixl));
+        let unconnected = round_robin_pd_stage(stripped_refs_registry(model_id, false, None));
+
+        assert_eq!(
+            reselected_refs_decode_workers(&mixed, model_id, false)
+                .await
+                .ok(),
+            Some(vec!["grpc://127.0.0.1:9021".to_string()]),
+            "the decode worker with the encoder stays preferred"
+        );
+        assert_eq!(
+            reselected_refs_decode_workers(&lm_only, model_id, false)
+                .await
+                .ok(),
+            Some(vec!["grpc://127.0.0.1:9022".to_string()]),
+            "the language-model-only decode worker is the fallback"
+        );
+        for (name, stage, reads) in [
+            ("a side whose model reads the grids", &lm_only, true),
+            (
+                "a pool on a connector that returns no identity",
+                &unconnected,
+                false,
+            ),
+        ] {
+            let Err(refusal) = reselected_refs_decode_workers(stage, model_id, reads).await else {
+                panic!("{name}: no fallback");
+            };
+            assert_eq!(
+                error::extract_error_code_from_response(&refusal),
+                "no_media_ref_capable_worker",
+                "{name}: a retryable 503, as before the fallback existed"
+            );
+        }
+    }
+
+    /// A hinted request whose decode side is stripped pairs a prefill that
+    /// applies the hints with a language-model-only decode that applies
+    /// none: the references, hints included, reach the prefill alone, and
+    /// the decode is served the prefill's media identity. Every check that
+    /// weighs a candidate against the references keeps the exemption beside
+    /// the hint demand: the candidate predicates, the post-selection
+    /// backstop and a second ask for the decode.
+    #[test]
+    fn a_stripped_decode_side_takes_a_hinted_request_its_prefill_applies() {
+        let model_id = "test-model-hinted-stripped";
+        let nixl = Some(NIXL_CONNECTOR);
+        let mut prefill_labels = VISION_ENCODER.to_vec();
+        prefill_labels.extend([
+            ("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR),
+            ("mm_media_ref_schemes", "http,https,data"),
+            ("mm_item_hints", "true"),
+        ]);
+        let prefill = labeled_worker_on(
+            "grpc://127.0.0.1:9950",
+            model_id,
+            WorkerType::Prefill,
+            &prefill_labels,
+            nixl,
+        );
+        let decode_at = |url: &str| {
+            labeled_worker_on(url, model_id, WorkerType::Decode, NO_VISION_ENCODER, nixl)
+        };
+        let decode = decode_at("grpc://127.0.0.1:9951");
+
+        let media = MediaDemands {
+            media_refs: true,
+            vision: true,
+            pipeline: PipelinePin::Any,
+            refs_stripped_decode: true,
+            hints: true,
+        };
+        assert!(
+            media.accepts_refs(prefill.as_ref()),
+            "the prefill applies the hints"
+        );
+        assert!(
+            media.accepts_refs(decode.as_ref()),
+            "the stripped decode takes hinted references it never sees"
+        );
+        assert!(
+            !media
+                .with_refs_stripped_decode(false)
+                .accepts_refs(decode.as_ref()),
+            "a decode side that is not stripped must apply the hints itself"
+        );
+        let pair = PairDemands::new(true, true)
+            .with_media_refs(true, PipelinePin::Any, true)
+            .with_refs_stripped_decode(true);
+        assert!(pair.takes_refs(prefill.as_ref()));
+        assert!(pair.takes_refs(decode.as_ref()));
+
+        let hinted = multimodal::MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: Some(504),
+        }]);
+        let selection = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: Arc::clone(&prefill),
+            decode: Arc::clone(&decode).into(),
+            runtime_type: RuntimeType::Vllm,
+        };
+        assert!(
+            multimodal::ensure_selection_supports_media_refs(
+                &selection,
+                &hinted,
+                PipelinePin::Any,
+                true
+            )
+            .is_ok(),
+            "the backstop judges the prefill alone"
+        );
+
+        let wire = WireConstraint {
+            requires_media_refs: true,
+            hints: true,
+            ..grpc_wire(RuntimeType::Vllm)
+        };
+        let other = decode_at("grpc://127.0.0.1:9952");
+        assert!(
+            takes_the_built_request(decode.as_ref(), other.as_ref(), model_id, wire, true),
+            "a second ask moves the stripped side to another language-model-only decode"
+        );
+    }
+
+    /// The exemption of a stripped references side is a vLLM
+    /// language-model-only decode worker's alone, on NIXL, whose handoff
+    /// always returns the prefill's media identity. Only the vLLM dispatch
+    /// strips the side: an SGLang pair sends its decode worker the
+    /// references, so a decode worker of that runtime that processes none
+    /// stays out, as do a prefill worker and a decode worker with the
+    /// encoder.
+    #[test]
+    fn the_stripped_side_exempts_a_vllm_language_model_only_decode_worker_alone() {
+        let model_id = "test-model-stripped-refs-exemption";
+        let demands = MediaDemands {
+            media_refs: true,
+            vision: true,
+            pipeline: PipelinePin::Any,
+            refs_stripped_decode: true,
+            hints: false,
+        };
+        let on = |runtime: RuntimeType,
+                  worker_type: WorkerType,
+                  labels: &[(&str, &str)],
+                  connector: Option<&str>| {
+            let mut builder = BasicWorkerBuilder::new("grpc://127.0.0.1:9060")
+                .model(ModelCard::new(model_id))
+                .worker_type(worker_type)
+                .runtime_type(runtime)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check());
+            if let Some(connector) = connector {
+                builder = builder.kv_connector(connector);
+            }
+            for (key, value) in labels {
+                builder = builder.label(*key, *value);
+            }
+            let worker: Arc<dyn Worker> = Arc::new(builder.build());
+            worker
+        };
+        let of = |runtime, worker_type, labels: &[(&str, &str)]| {
+            on(runtime, worker_type, labels, Some(NIXL_CONNECTOR))
+        };
+        let vllm_decode = of(RuntimeType::Vllm, WorkerType::Decode, NO_VISION_ENCODER);
+        assert!(
+            demands.exempts(vllm_decode.as_ref()),
+            "a vLLM language-model-only decode worker is exempt"
+        );
+        assert!(
+            demands.accepts_refs(vllm_decode.as_ref()),
+            "and so takes the references it never sees"
+        );
+        assert!(
+            !demands
+                .with_refs_stripped_decode(false)
+                .accepts_refs(vllm_decode.as_ref()),
+            "a side that is not stripped sends the worker the references"
+        );
+        for (name, worker) in [
+            (
+                "an SGLang decode worker",
+                of(RuntimeType::Sglang, WorkerType::Decode, NO_VISION_ENCODER),
+            ),
+            (
+                "a prefill worker",
+                of(RuntimeType::Vllm, WorkerType::Prefill, NO_VISION_ENCODER),
+            ),
+            (
+                "a decode worker with the encoder",
+                of(RuntimeType::Vllm, WorkerType::Decode, VISION_ENCODER),
+            ),
+            (
+                "a decode worker on a connector that returns no identity",
+                on(
+                    RuntimeType::Vllm,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER,
+                    None,
+                ),
+            ),
+            (
+                "a decode worker on Mooncake, whose prefill may have no engine id",
+                on(
+                    RuntimeType::Vllm,
+                    WorkerType::Decode,
+                    NO_VISION_ENCODER,
+                    Some(MOONCAKE_CONNECTOR),
+                ),
+            ),
+        ] {
+            assert!(!demands.exempts(worker.as_ref()), "{name}");
+            assert!(!demands.accepts_refs(worker.as_ref()), "{name}");
+        }
+    }
+
+    /// An SGLang pair serves no stripped references side: a single-sample
+    /// references request of a model that reads no grids, on a pool whose only decode worker
+    /// runs as a language model and processes no references is refused at
+    /// selection, as it was before the stripped side existed, and no
+    /// reference reaches that worker.
+    #[tokio::test]
+    async fn execute_keeps_references_off_a_language_model_only_decode_worker_of_another_runtime() {
+        let registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type, labels) in [
+            (
+                "grpc://127.0.0.1:9070",
+                WorkerType::Prefill,
+                vec![
+                    ("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR),
+                    ("mm_media_ref_schemes", "http,https,data"),
+                    (smg_worker::labels::SUPPORTS_VISION_LABEL, "true"),
+                ],
+            ),
+            (
+                "grpc://127.0.0.1:9071",
+                WorkerType::Decode,
+                NO_VISION_ENCODER.to_vec(),
+            ),
+        ] {
+            let mut builder = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("test-model"))
+                .worker_type(worker_type)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check());
+            for (key, value) in labels {
+                builder = builder.label(key, value);
+            }
+            registry.register(Arc::new(builder.build())).unwrap();
+        }
+        let stage = round_robin_pd_stage(Arc::clone(&registry));
+        let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+        ctx.state.multimodal_refs = Some(refs_plan(false));
+        let Err(refusal) = stage.execute(&mut ctx).await else {
+            panic!("the decode worker takes no references");
+        };
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            "no_media_ref_capable_worker"
+        );
+        assert!(ctx.state.workers.is_none());
+    }
+
+    /// A failed pair's verdict counts a decode worker the request's stripped
+    /// references side exempts as taking the references: a pool of
+    /// language-model-only decode workers none of which is available answers
+    /// as it would a text request, and a side that is not stripped is told
+    /// that no decode worker processes references.
+    #[test]
+    fn a_stripped_refs_side_whose_decode_pool_is_down_is_answered_as_a_text_request() {
+        let model_id = "test-model-stripped-refs-decode-down";
+        let registry = Arc::new(WorkerRegistry::new());
+        for (url, worker_type, labels) in [
+            (
+                "grpc://127.0.0.1:9030",
+                WorkerType::Prefill,
+                // A prefill that applies hints, so a hinted request's verdict
+                // is the decode side's.
+                {
+                    let mut labels = with_refs(VISION_ENCODER);
+                    labels.push(("mm_item_hints", "true"));
+                    labels
+                },
+            ),
+            (
+                "grpc://127.0.0.1:9031",
+                WorkerType::Decode,
+                NO_VISION_ENCODER.to_vec(),
+            ),
+        ] {
+            registry
+                .register(labeled_worker_on(
+                    url,
+                    model_id,
+                    worker_type,
+                    &labels,
+                    Some(NIXL_CONNECTOR),
+                ))
+                .unwrap();
+        }
+        let stage = round_robin_pd_stage(Arc::clone(&registry));
+        let verdict = |refs_stripped_decode: bool, hints: bool| {
+            let demands = MediaDemands {
+                media_refs: true,
+                vision: true,
+                pipeline: PipelinePin::Any,
+                refs_stripped_decode,
+                hints,
+            };
+            // The decode worker is kept out, as a failed attempt's is.
+            let admitted = |worker: &dyn Worker| {
+                demands.accepts_refs(worker) && worker.url() != "grpc://127.0.0.1:9031"
+            };
+            let response = stage
+                .select_pd_pair(
+                    model_id,
+                    PlacementInputs {
+                        candidate_filter: Some(&admitted),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    PairDemands::new(true, false)
+                        .with_media_refs(true, PipelinePin::Any, hints)
+                        .with_refs_stripped_decode(refs_stripped_decode),
+                )
+                .map_err(|failure| stage.pd_selection_failure(model_id, failure, demands))
+                .expect_err("no decode worker is left");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            error::extract_error_code_from_response(&response).to_string()
+        };
+        assert_eq!(
+            verdict(true, false),
+            "no_available_workers",
+            "an exempt decode worker counts as taking the references"
+        );
+        assert_eq!(
+            verdict(true, true),
+            "no_available_workers",
+            "and as applying their hints, which reach the prefill alone"
+        );
+        assert_eq!(
+            verdict(false, false),
+            "no_media_ref_capable_worker",
+            "a side that is not stripped needs a decode worker that processes them"
+        );
+    }
+
+    /// Encode/prefill/decode mode never serves a references request's decode
+    /// side stripped to the prefill's media identity: whatever the model's
+    /// spec says, its selection asks every worker the references reach to
+    /// take them, first and on a retry, as it did before the spec's answer
+    /// existed. Regular mode has no decode side to strip.
+    #[tokio::test]
+    async fn encode_prefill_decode_mode_keeps_the_references_predicate_on_its_decode_side() {
+        let model_id = "test-model";
+        let registry = stripped_refs_registry(model_id, true, Some(NIXL_CONNECTOR));
+        let stage = |mode| {
+            WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                mode,
+                None,
+            )
+        };
+        let pd = stage(WorkerSelectionMode::PrefillDecode);
+        let epd = stage(WorkerSelectionMode::EncodePrefillDecode);
+        let regular = stage(WorkerSelectionMode::Regular);
+        assert!(
+            pd.refs_stripped_decode(true, false),
+            "prefill/decode mode strips the side"
+        );
+        assert!(
+            !epd.refs_stripped_decode(true, false),
+            "encode/prefill/decode mode does not"
+        );
+        assert!(
+            !regular.refs_stripped_decode(true, false),
+            "regular mode has no decode side"
+        );
+
+        // The first selection's inputs: a single-sample references request
+        // of a model that reads no grids sets the exemption, and the
+        // snapshot's answer the dispatch reads, in prefill/decode mode only.
+        let ctx = prepared_ctx(Arc::clone(&registry), None);
+        let prep = ctx.state.preparation.as_ref().expect("prepared");
+        let plan = refs_plan(false);
+        let gathered = |stage: &WorkerSelectionStage| {
+            let inputs = SelectionInputs::gather(
+                stage,
+                &ctx.input,
+                prep,
+                None,
+                Some(&plan),
+                PipelinePin::Any,
+                false,
+            );
+            (
+                inputs.demand.refs_stripped_decode,
+                inputs.media.refs_stripped_decode,
+                inputs.snapshot().language_model_reads_grids,
+            )
+        };
+        assert_eq!(gathered(&pd), (true, true, false));
+        assert_eq!(
+            gathered(&epd),
+            (false, false, true),
+            "outside prefill/decode mode the snapshot keeps the answer that keeps the refusal"
+        );
+        assert_eq!(gathered(&regular), (false, false, true));
+        let lmo_decode = labeled_worker(
+            "grpc://127.0.0.1:9022",
+            model_id,
+            WorkerType::Decode,
+            NO_VISION_ENCODER,
+        );
+        let inputs = SelectionInputs::gather(
+            &epd,
+            &ctx.input,
+            prep,
+            None,
+            Some(&plan),
+            PipelinePin::Any,
+            false,
+        );
+        assert!(
+            !inputs.media.accepts_refs(lmo_decode.as_ref()),
+            "a decode worker that processes no references is no candidate"
+        );
+
+        // A retry of the mode reads the same snapshot and keeps the decode
+        // side on the worker that takes the references.
+        assert_eq!(
+            reselected_refs_decode_workers(&epd, model_id, false)
+                .await
+                .ok(),
+            Some(vec!["grpc://127.0.0.1:9021".to_string()])
+        );
     }
 
     /// A request whose decode side needs a vision encoder pairs with a decode
@@ -8419,10 +11022,38 @@ mod tests {
             }
             let snapshot = ctx.state.routing_snapshot.as_ref().expect("snapshot");
             assert!(snapshot.decode_needs_vision);
+            assert!(snapshot.language_model_reads_grids);
         }
         assert_eq!(
             seen.into_keys().collect::<Vec<_>>(),
             ["grpc://127.0.0.1:8990"]
+        );
+
+        // The same grids of a model whose language model reads none of them
+        // (the spec's answer the intermediate carries): the whole decode
+        // pool, and the answer kept for the dispatch.
+        let mut seen = HashMap::new();
+        for _ in 0..4 {
+            let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+            ctx.state.multimodal_intermediate = Some(
+                image_intermediate(Some("image_grid_thw")).with_language_model_reads_grids(false),
+            );
+            stage
+                .execute(&mut ctx)
+                .await
+                .expect("an image request with plain-RoPE grids selects");
+            if let Some(WorkerSelection::Disaggregated { decode, .. }) = ctx.state.workers.as_ref()
+            {
+                *seen.entry(decode.url().to_string()).or_insert(0) += 1;
+            }
+            let snapshot = ctx.state.routing_snapshot.as_ref().expect("snapshot");
+            assert!(!snapshot.decode_needs_vision);
+            assert!(!snapshot.language_model_reads_grids);
+        }
+        assert_eq!(
+            seen.len(),
+            2,
+            "plain-RoPE grids use the whole decode pool: {seen:?}"
         );
 
         let mut seen = HashMap::new();
@@ -8779,6 +11410,287 @@ mod tests {
         );
     }
 
+    /// A pair of a model that the policy spec in force binds no pair plan
+    /// for is refused by the stage's entry point with a 501 under the
+    /// cause's own code, with no retry hint, in words that name the cause,
+    /// on a fleet whose every worker is open. It is marked as reported and
+    /// written at WARN within the allowance, never at ERROR. Judged from the
+    /// pools, the client read that every worker was unavailable and was told
+    /// to come back in a second.
+    #[tokio::test]
+    async fn a_pair_the_spec_binds_no_plan_for_is_refused_501_and_written_within_the_allowance() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let errors = Arc::new(AtomicUsize::new(0));
+        let refusal_lines = Arc::new(AtomicUsize::new(0));
+        let _subscriber = test_subscriber(RefusalLineCounter {
+            errors: Arc::clone(&errors),
+            refusal_lines: Arc::clone(&refusal_lines),
+        });
+        let registry = Arc::new(WorkerRegistry::new());
+        register_pd_workers(&registry, "test-model", 1);
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        // A stock preset binds single requests alone.
+        let document = PolicySpec::preset("round_robin").expect("a stock preset");
+        let spec = AppliedSpec::validate(&document);
+        engine_on(&policies, spec.expect("a valid document"));
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(policies),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+
+        let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+        let refused = stage
+            .execute(&mut ctx)
+            .await
+            .expect_err("no pair plan binds the model");
+        assert_eq!(refused.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            error::extract_error_code_from_response(&refused),
+            placement::NO_PLAN_BOUND_CODE
+        );
+        assert_eq!(retry_after(&refused), None);
+        assert!(!is_retryable_response(&refused));
+        assert_eq!(
+            placement::refusal_reason(&refused),
+            Some("the policy spec in force binds no pair plan for model 'test-model'")
+        );
+        assert!(
+            refused.extensions().get::<ReportedRefusal>().is_some(),
+            "the refusal is marked as reported, so the pipeline and the access log keep quiet"
+        );
+
+        let allowance = usize::try_from(placement::REFUSAL_LINES_PER_SECOND).unwrap();
+        let throttle = KeyedLogThrottle::new(
+            placement::REFUSAL_LINES_PER_SECOND,
+            Duration::from_secs(60),
+            placement::REFUSAL_LOG_MODELS,
+        );
+        refusal_lines.store(0, Ordering::Relaxed);
+        for _ in 0..5 * allowance {
+            let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+            let refused = stage
+                .select(&mut ctx)
+                .await
+                .expect_err("no pair plan binds the model");
+            stage.report_refusal_with(
+                &throttle,
+                "WorkerSelectionStage::execute",
+                None,
+                "test-model",
+                refused,
+            );
+        }
+        assert_eq!(refusal_lines.load(Ordering::Relaxed), allowance);
+        assert_eq!(
+            errors.load(Ordering::Relaxed),
+            0,
+            "a refusal is not an error of the gateway"
+        );
+    }
+
+    /// The refusal of one generate request for `test-model` by a stage in
+    /// `mode` over `workers`, with the engine on under a policy spec that
+    /// refuses so: a single request in the regular mode, a pair in the
+    /// pair's.
+    async fn refused_by_the_engine(
+        mode: WorkerSelectionMode,
+        refusing: Refusing,
+        workers: &[Arc<dyn Worker>],
+    ) -> Response {
+        let registry = Arc::new(WorkerRegistry::new());
+        for worker in workers {
+            registry.register(Arc::clone(worker)).unwrap();
+        }
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        match mode {
+            WorkerSelectionMode::Regular => refusing.single_on(&policies),
+            WorkerSelectionMode::PrefillDecode | WorkerSelectionMode::EncodePrefillDecode => {
+                refusing.pair_on(&policies);
+            }
+        }
+        let policies = Arc::new(policies);
+        let stage = WorkerSelectionStage::new(Arc::clone(&registry), policies, mode, None);
+        let mut ctx = prepared_ctx(registry, None);
+        stage
+            .execute(&mut ctx)
+            .await
+            .expect_err("the engine places nobody")
+    }
+
+    /// What the stage's entry point answers a single request by the
+    /// engine's word, on a pool whose one worker is open. A model that the
+    /// policy spec in force binds no single-request plan for is refused
+    /// with a 501 under the cause's own code. A decision the engine refuses
+    /// is a 500 under its own code. Neither carries a retry hint, and the
+    /// retry layer replays neither. Judged from the pool, each read as
+    /// every worker unavailable, with a retry hint. A filter of the spec
+    /// that keeps nobody still reads so, and the refusal's line names the
+    /// filter. A model nobody serves keeps its 404 under each spec, as the
+    /// gateway's own selection answers it (`failure_from`, in
+    /// `model_gateway/src/routers/common/placement.rs`). So does the 400
+    /// of a request that no worker's window holds (`unheld_by`, in this
+    /// file). For the 501 and the 500 the gateway's own selection has no
+    /// like case: it reads no spec, and it has no engine to refuse. A
+    /// policy of its own that picks nobody reads as unavailable on this
+    /// route (`context_selection_failure`, in this file), and names
+    /// nothing.
+    #[tokio::test]
+    async fn the_stage_answers_a_single_request_by_the_engines_word() {
+        let regular = WorkerSelectionMode::Regular;
+        let open = [regular_worker(
+            "grpc://127.0.0.1:8770",
+            "test-model",
+            UNLABELED,
+        )];
+
+        let unbound = refused_by_the_engine(regular, Refusing::Unbound, &open).await;
+        assert_eq!(unbound.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            error::extract_error_code_from_response(&unbound),
+            placement::NO_PLAN_BOUND_CODE
+        );
+        assert_eq!(
+            placement::refusal_reason(&unbound),
+            Some("the policy spec in force binds no single-request plan for model 'test-model'")
+        );
+        assert!(
+            unbound.extensions().get::<ReportedRefusal>().is_some(),
+            "written under the allowance, as a pair's is"
+        );
+
+        let faulted = refused_by_the_engine(regular, Refusing::Faulted, &open).await;
+        assert_eq!(faulted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            error::extract_error_code_from_response(&faulted),
+            placement::DECISION_FAILED_CODE
+        );
+        for refused in [&unbound, &faulted] {
+            assert_eq!(retry_after(refused), None);
+            assert!(!is_retryable_response(refused));
+        }
+
+        let nobody = refused_by_the_engine(regular, Refusing::Nobody, &open).await;
+        assert_eq!(nobody.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&nobody),
+            placement::NO_AVAILABLE_WORKERS_CODE
+        );
+        assert_eq!(retry_after(&nobody), Some("1"));
+        assert_eq!(
+            placement::refusal_reason(&nobody),
+            Some("Grand Central shed the request under nobody")
+        );
+
+        // A request's own 400 keeps its rank ahead of the engine's word: the
+        // one worker's window holds no request of three tokens.
+        let narrow: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:8771")
+                .models(vec![ModelCard::new("test-model").with_context_length(1)])
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        for refusing in [Refusing::Unbound, Refusing::Faulted, Refusing::Nobody] {
+            let unserved = refused_by_the_engine(regular, refusing, &[]).await;
+            assert_eq!(unserved.status(), StatusCode::NOT_FOUND, "{refusing:?}");
+            let unheld = refused_by_the_engine(regular, refusing, &[Arc::clone(&narrow)]).await;
+            assert_eq!(unheld.status(), StatusCode::BAD_REQUEST, "{refusing:?}");
+            assert_eq!(
+                error::extract_error_code_from_response(&unheld),
+                "context_length_exceeded"
+            );
+        }
+    }
+
+    /// A retry's re-selection answers by the engine's word as the entry
+    /// point does, by an argument of its own: a decision the engine refuses
+    /// there is the 500, and a model no single-request plan binds is the
+    /// 501. Judged from the pool, each read as every worker unavailable.
+    /// The gateway's own selection has no like case for either.
+    #[tokio::test]
+    async fn a_retrys_reselection_answers_by_the_engines_word() {
+        let model_id = "reselected-model";
+        let refused = |refusing: Refusing| async move {
+            let registry = Arc::new(WorkerRegistry::new());
+            let open = BasicWorkerBuilder::new("grpc://127.0.0.1:9320")
+                .model(ModelCard::new(model_id))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .build();
+            registry.register(Arc::new(open)).unwrap();
+            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            refusing.single_on(&policies);
+            let regular = WorkerSelectionMode::Regular;
+            let stage = WorkerSelectionStage::new(registry, Arc::new(policies), regular, None);
+            let mut ctx = dispatch_ctx(model_id, grpc_wire(RuntimeType::Vllm));
+            stage
+                .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                .await
+                .expect_err("the engine places nobody")
+        };
+
+        let faulted = refused(Refusing::Faulted).await;
+        assert_eq!(faulted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            error::extract_error_code_from_response(&faulted),
+            placement::DECISION_FAILED_CODE
+        );
+        let unbound = refused(Refusing::Unbound).await;
+        assert_eq!(unbound.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            error::extract_error_code_from_response(&unbound),
+            placement::NO_PLAN_BOUND_CODE
+        );
+    }
+
+    /// What the stage's entry point answers a pair by the engine's word,
+    /// on a fleet whose every worker is open. A pair's decision the engine
+    /// refuses is the 500 a single request's is, with no retry hint, and
+    /// the retry layer does not replay it: judged from the pools, the
+    /// decode's role read as unavailable, with a retry hint. A filter that
+    /// keeps no prefill reads as unavailable, and the refusal's line names
+    /// the filter and the side. The gateway's own pair selection has no
+    /// like case for the first: it has no engine to refuse. For the second
+    /// it names a policy that picked nobody (`pair_pass`, in
+    /// `model_gateway/src/routers/common/placement.rs`), and no stage: it
+    /// has none.
+    #[tokio::test]
+    async fn the_stage_answers_a_pair_by_the_engines_word() {
+        let mode = WorkerSelectionMode::PrefillDecode;
+        let pair = [
+            worker("grpc://127.0.0.1:8000", WorkerType::Prefill),
+            worker("grpc://127.0.0.1:8100", WorkerType::Decode),
+        ];
+
+        let faulted = refused_by_the_engine(mode, Refusing::Faulted, &pair).await;
+        assert_eq!(faulted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            error::extract_error_code_from_response(&faulted),
+            placement::DECISION_FAILED_CODE
+        );
+        assert_eq!(retry_after(&faulted), None);
+        assert!(!is_retryable_response(&faulted));
+
+        let nobody = refused_by_the_engine(mode, Refusing::Nobody, &pair).await;
+        assert_eq!(nobody.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&nobody),
+            placement::NO_AVAILABLE_WORKERS_CODE
+        );
+        assert_eq!(
+            placement::refusal_reason(&nobody),
+            Some("Grand Central shed the pair under nobody, answered for its prefill side")
+        );
+    }
+
     /// A model nobody serves is refused with the `model_not_found` 404,
     /// marked as reported for the loggers downstream, and written at WARN
     /// within the per-second allowance, never at ERROR: a client retrying a
@@ -8940,6 +11852,20 @@ mod tests {
             Some("Policy cache_aware failed to select a prefill worker")
         );
 
+        // Under Grand Central a decline may name no side: the line then
+        // says the pair.
+        let whole = stage.pair_failure(
+            "test-model",
+            PairFailure {
+                role: WorkerRole::Single,
+                verdict: PlacementFailure::PolicyDeclined("a-stage"),
+            },
+        );
+        assert_eq!(
+            placement::refusal_reason(&whole),
+            Some("Policy a-stage failed to select a pair")
+        );
+
         let at_capacity = stage.pair_failure(
             "test-model",
             PairFailure {
@@ -9022,6 +11948,285 @@ mod tests {
         assert!(future <= 2048, "the dispatch future is {future} bytes");
     }
 
+    /// A pair Grand Central placed, held as a pair route holds it ahead of
+    /// its prefill's send: one prefill and one decode on the KV transport
+    /// `connector`, what the hearing stage heard, the selection under the
+    /// runtime `runtime_type`, which the dispatch reads its shape from, and
+    /// the prefill's load not yet sent. `decode_vision` is the decode
+    /// worker's `supports_vision` label, none when `None`.
+    fn a_pair_ahead_of_its_send(
+        connector: &str,
+        runtime_type: RuntimeType,
+        decode_vision: Option<&str>,
+    ) -> (placement::tests::Heard, WorkerSelection, PrefillAhead) {
+        use crate::routers::common::{
+            placement::{
+                select_pair,
+                tests::{hearing_pairs_on, pairs_of, MODEL},
+                PlacedPair, PlacementInputs, Stated,
+            },
+            prefill_admission::hold_unbounded,
+        };
+
+        let registry = WorkerRegistry::new();
+        for (url, worker_type) in [
+            ("grpc://p:1", WorkerType::Prefill),
+            ("grpc://d:1", WorkerType::Decode),
+        ] {
+            let mut worker = BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(MODEL))
+                .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .kv_connector(connector);
+            if let (WorkerType::Decode, Some(vision)) = (worker_type, decode_vision) {
+                worker = worker.label(smg_worker::labels::SUPPORTS_VISION_LABEL, vision);
+            }
+            registry
+                .register(Arc::new(worker.build()))
+                .expect("worker registers");
+        }
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let heard = hearing_pairs_on(&policies, false);
+        let pairs = pairs_of(&registry, &policies);
+        let inputs = PlacementInputs::default();
+        let pair = select_pair(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            inputs,
+            Stated::nothing,
+        );
+        let Ok(pair) = pair else {
+            panic!("the engine places the pair");
+        };
+        let ((prefill, decode), ahead) = hold_unbounded(
+            pair,
+            Some("key"),
+            |pair: &PlacedPair| &pair.prefill,
+            |pair: PlacedPair| {
+                let (prefill, unsent) = pair.prefill.unsent();
+                ((prefill, pair.decode), unsent)
+            },
+        );
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill,
+            decode,
+            runtime_type,
+        };
+        (heard, workers, ahead)
+    }
+
+    /// The dispatch context of one attempt over `workers`, a pair held with
+    /// its prefill's load `ahead` of its send, with `client` for both sides.
+    fn an_attempt_over(
+        workers: WorkerSelection,
+        ahead: PrefillAhead,
+        client: &BackendClient,
+        runtime_type: RuntimeType,
+    ) -> DispatchContext {
+        use crate::routers::grpc::context::{ClientSelection, DispatchMetadata};
+
+        let mut ctx = dispatch_ctx("m", grpc_wire(runtime_type));
+        ctx.workers = Some(workers);
+        ctx.pd_prefill_guard = Some(ahead);
+        ctx.clients = Some(ClientSelection::Disaggregated {
+            prefill: client.clone(),
+            decode: client.clone(),
+        });
+        ctx.dispatch = Some(DispatchMetadata {
+            request_id: "r".to_string(),
+            model: "m".to_string(),
+            created: 0,
+            weight_version: None,
+        });
+        ctx
+    }
+
+    /// A pair's request that is refused ahead of any send is heard as a
+    /// release of both sides, with no dispatch and no end: the runtime's
+    /// refusal and the sequential plan's, for one request and for a batch.
+    /// Grand Central placed the pair, so the plan makes the decode's guards
+    /// ahead of its send, one for each sub-request, and the dispatch that
+    /// refuses the request has said neither side's send.
+    #[tokio::test]
+    async fn a_pair_refused_ahead_of_its_send_is_heard_as_a_release() {
+        use smg_worker::identity::basic::MORIIO_CONNECTOR;
+
+        use crate::routers::grpc::regular::stages::testing::mock_backend_client;
+
+        let (client, engine) = mock_backend_client("m").await;
+        let stage = regular_stage(Arc::new(WorkerRegistry::new()));
+        // Each refusal by a pair that meets it: a runtime with no pair
+        // protocol, and a decode whose connector the sequential plan refuses.
+        let refusals = [
+            (
+                RuntimeType::Mlx,
+                "NixlConnector",
+                "runtime_pd_not_supported",
+            ),
+            (
+                RuntimeType::Vllm,
+                MORIIO_CONNECTOR,
+                "moriio_grpc_pd_unsupported",
+            ),
+        ];
+        for (runtime_type, connector, code) in refusals {
+            for batched in [false, true] {
+                let (heard, workers, ahead) =
+                    a_pair_ahead_of_its_send(connector, runtime_type, None);
+                let said = || heard.lock().expect("the stage heard").clone();
+                assert_eq!(said(), ["issued", "issued"]);
+                let decode = Arc::clone(workers.decode_worker().expect("a pair's decode"));
+                let mut ctx = an_attempt_over(workers, ahead, &client, runtime_type);
+                let request = || ProtoGenerateRequest::Vllm(Box::default());
+                let plan = if batched {
+                    ExecutionPlan::Batch {
+                        kind: ExecutionPlanKind::PrefillDecode,
+                        shared_request_id: "r".to_string(),
+                        requests: vec![request(), request()],
+                    }
+                } else {
+                    ExecutionPlan::PrefillDecode(request())
+                };
+                let refused =
+                    execute_plan(&mut ctx, plan, true, None, GroupedDpSticky::Off, &stage).await;
+                let Err(refused) = refused else {
+                    panic!("{code}, batched {batched}: the plan is refused");
+                };
+                assert_eq!(
+                    refused
+                        .headers()
+                        .get(error::HEADER_X_SMG_ERROR_CODE)
+                        .unwrap(),
+                    code
+                );
+                assert_eq!(
+                    decode.load(),
+                    if batched { 2 } else { 1 },
+                    "{code}, batched {batched}: each sub-request counts on the decode"
+                );
+                drop(ctx);
+                assert_eq!(decode.load(), 0);
+                assert_eq!(
+                    said()[2..],
+                    ["released Abandoned", "released Abandoned"],
+                    "{code}, batched {batched}: both sides, with no dispatch and no end"
+                );
+            }
+        }
+        engine.abort();
+    }
+
+    /// The dispatch decides a pair's decode side by the answer the routing
+    /// snapshot keeps: a request with grid tensors, or with media
+    /// references, for a language-model-only decode is refused ahead of any
+    /// send while the snapshot says the model's language model reads the
+    /// grids, and goes out, its prefill sent, when the snapshot says it reads
+    /// none of them.
+    #[tokio::test]
+    async fn the_dispatch_decides_the_decode_side_by_the_snapshots_grid_answer() {
+        use smg_grpc_client::vllm_proto as vllm;
+
+        use crate::routers::grpc::{
+            common::stages::request_execution::tests::media_refs_request,
+            regular::stages::testing::mock_backend_client,
+        };
+
+        let (client, engine) = mock_backend_client("m").await;
+        let stage = regular_stage(Arc::new(WorkerRegistry::new()));
+        let gridded = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            mm_inputs: Some(vllm::MultimodalInputs {
+                mm_hashes: vec!["h".to_string()],
+                model_specific_tensors: HashMap::from([(
+                    "image_grid_thw".to_string(),
+                    vllm::TensorData::default(),
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        for (request, refused) in [
+            (gridded, "pd_decode_language_model_only_mrope"),
+            (
+                media_refs_request("r", 1),
+                "pd_decode_language_model_only_media_refs",
+            ),
+        ] {
+            for reads in [true, false] {
+                let (heard, workers, ahead) =
+                    a_pair_ahead_of_its_send("NixlConnector", RuntimeType::Vllm, Some("false"));
+                let mut ctx = an_attempt_over(workers, ahead, &client, RuntimeType::Vllm);
+                ctx.routing.language_model_reads_grids = reads;
+                let plan = ExecutionPlan::PrefillDecode(request.clone());
+                let bound = Some(Duration::from_secs(5));
+                let answered =
+                    execute_plan(&mut ctx, plan, true, bound, GroupedDpSticky::Off, &stage).await;
+                let code = answered.err().and_then(|refused| {
+                    refused
+                        .headers()
+                        .get(error::HEADER_X_SMG_ERROR_CODE)
+                        .and_then(|code| code.to_str().ok())
+                        .map(str::to_owned)
+                });
+                let sent = heard
+                    .lock()
+                    .expect("the stage heard")
+                    .iter()
+                    .any(|word| word == "dispatched Prefill");
+                if reads {
+                    assert_eq!(code.as_deref(), Some(refused));
+                    assert!(!sent, "{refused}: refused ahead of the prefill's send");
+                } else {
+                    assert_ne!(code.as_deref(), Some(refused));
+                    assert!(sent, "{refused}: the stripped side's pair goes out");
+                }
+                drop(ctx);
+            }
+        }
+        engine.abort();
+    }
+
+    /// A batch of a pair Grand Central placed that goes out says each side's
+    /// send once, behind its refusals: the decode's first, on the first of
+    /// its guards, which the plan made ahead of that send, and then the
+    /// prefill's. What the mock engine answers the sub-requests is no part
+    /// of this: both words are said ahead of them.
+    #[tokio::test]
+    async fn a_pairs_batch_that_goes_out_says_each_send_once() {
+        use crate::routers::grpc::regular::stages::testing::mock_backend_client;
+
+        let (client, engine) = mock_backend_client("m").await;
+        let stage = regular_stage(Arc::new(WorkerRegistry::new()));
+        let (heard, workers, ahead) =
+            a_pair_ahead_of_its_send("NixlConnector", RuntimeType::Vllm, None);
+        let mut ctx = an_attempt_over(workers, ahead, &client, RuntimeType::Vllm);
+        let request = || ProtoGenerateRequest::Vllm(Box::default());
+        let plan = ExecutionPlan::Batch {
+            kind: ExecutionPlanKind::PrefillDecode,
+            shared_request_id: "r".to_string(),
+            requests: vec![request(), request()],
+        };
+        let bound = Some(Duration::from_secs(5));
+        let _answered =
+            execute_plan(&mut ctx, plan, true, bound, GroupedDpSticky::Off, &stage).await;
+        let sends: Vec<String> = heard
+            .lock()
+            .expect("the stage heard")
+            .iter()
+            .filter(|word| word.starts_with("dispatched"))
+            .cloned()
+            .collect();
+        assert_eq!(sends, ["dispatched Decode", "dispatched Prefill"]);
+        drop(ctx);
+        engine.abort();
+    }
+
     /// A decode request is built for the decode the first decision named.
     /// A second ask moves the pair to a decode that reads it alike alone:
     /// each difference here refuses the move.
@@ -9091,6 +12296,39 @@ mod tests {
         assert!(!holds(None, Some(4_096)), "the first stated none");
     }
 
+    /// A decode request the dispatch strips of its references may move to
+    /// another vLLM language-model-only decode worker, which processes none:
+    /// the side takes the exemption every selection gives it. Without the
+    /// exemption such a worker is no place for a request that keeps its
+    /// references.
+    #[test]
+    fn a_stripped_refs_decode_request_moves_to_another_language_model_only_decode() {
+        let decode = |url: &str| {
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector(NIXL_CONNECTOR)
+                .label(smg_worker::labels::SUPPORTS_VISION_LABEL, "false")
+                .build()
+        };
+        let first = decode("grpc://decode-a:30000");
+        let other = decode("grpc://decode-b:30000");
+        assert!(reads_the_request_alike(&first, &other));
+        let wire = WireConstraint {
+            requires_media_refs: true,
+            ..grpc_wire(RuntimeType::Vllm)
+        };
+        assert!(
+            takes_the_built_request(&first, &other, "m", wire, true),
+            "a stripped side moves"
+        );
+        assert!(
+            !takes_the_built_request(&first, &other, "m", wire, false),
+            "a side that keeps its references does not"
+        );
+    }
+
     /// A decode request can keep the media references its plan forwards. A
     /// decode the pair moves to takes them as every selection asks of a
     /// candidate: it processes references, on the side of the wire's
@@ -9116,7 +12354,7 @@ mod tests {
         let takes = |processor: Option<&str>, wire: WireConstraint| {
             let other = decode(processor);
             assert!(reads_the_request_alike(&first, &other));
-            takes_the_built_request(&first, &other, "m", wire)
+            takes_the_built_request(&first, &other, "m", wire, false)
         };
         let gateways = Some(multimodal::GATEWAY_PIPELINE_PROCESSOR);
 
@@ -9138,6 +12376,333 @@ mod tests {
             !takes(gateways, forwards(PipelinePin::Never)),
             "the gateway's pipeline, where the engine's processor is pinned"
         );
+    }
+
+    /// The decode a pair moves to behind its prefill's answer takes the
+    /// references' per-item hints as every selection asks of a candidate: a
+    /// first decode that applies them never moves to one that does not.
+    #[test]
+    fn a_moved_decode_applies_the_hints_its_wire_forwards() {
+        let decode = |applies: bool| {
+            BasicWorkerBuilder::new("grpc://decode:30000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .label("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR)
+                .label("mm_item_hints", if applies { "true" } else { "false" })
+                .build()
+        };
+        let first = decode(true);
+        let hinted = WireConstraint {
+            requires_media_refs: true,
+            hints: true,
+            ..grpc_wire(RuntimeType::Vllm)
+        };
+        let plain = WireConstraint {
+            hints: false,
+            ..hinted
+        };
+        assert!(takes_the_built_request(
+            &first,
+            &decode(true),
+            "m",
+            hinted,
+            false
+        ));
+        assert!(
+            !takes_the_built_request(&first, &decode(false), "m", hinted, false),
+            "a decode that applies no hints"
+        );
+        assert!(takes_the_built_request(
+            &first,
+            &decode(false),
+            "m",
+            plain,
+            false
+        ));
+    }
+
+    /// Build a 2E+1P+1D SGLang managed EPD registry for encode-pool overload tests.
+    fn prepared_epd_overload_fixture(
+        overload_shed: bool,
+    ) -> (
+        Arc<WorkerRegistry>,
+        WorkerSelectionStage,
+        Vec<Arc<dyn Worker>>,
+    ) {
+        use crate::routers::grpc::sglang_epd::test_capability;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.set_overload_shed(overload_shed);
+        let mut encoders: Vec<Arc<dyn Worker>> = Vec::new();
+        for (port, role) in [
+            (8970, WorkerType::Encode),
+            (8971, WorkerType::Encode),
+            (8972, WorkerType::Prefill),
+            (8973, WorkerType::Decode),
+        ] {
+            let capability = test_capability(role, 2);
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .model(ModelCard::new("epd-overload-model"))
+                    .worker_type(role)
+                    .runtime_type(RuntimeType::Sglang)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .label("supports_vision", "true")
+                    .label(
+                        "sglang_prepared",
+                        serde_json::to_string(&capability).unwrap(),
+                    )
+                    .label("sglang_prepared_key", "same-pd-contract")
+                    .label(
+                        "mm_processor",
+                        if role == WorkerType::Encode {
+                            "smg"
+                        } else {
+                            ""
+                        },
+                    )
+                    .label("mm_media_ref_schemes", "http,https,data")
+                    .build(),
+            );
+            registry.register(Arc::clone(&worker)).unwrap();
+            if role == WorkerType::Encode {
+                encoders.push(worker);
+            }
+        }
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        (registry, stage, encoders)
+    }
+
+    #[test]
+    fn epd_encode_overload_falls_back_when_shed_disabled() {
+        let (registry, stage, encoders) = prepared_epd_overload_fixture(false);
+        for encoder in &encoders {
+            registry.set_worker_overloaded(encoder, true);
+        }
+        let result = stage.select_encode_prefill_decode_workers(
+            "epd-overload-model",
+            PlacementInputs::default(),
+            &[vec![0xaa, 0xbb]],
+            EpdDemands {
+                wire: None,
+                encode: MediaDemands {
+                    media_refs: false,
+                    vision: true,
+                    pipeline: PipelinePin::Any,
+                    refs_stripped_decode: false,
+                    hints: false,
+                },
+                decode_vision: false,
+                image_fanout: false,
+            },
+            None,
+        );
+        let (assigned, prefill, decode, runtime) = result.unwrap_or_else(|_| {
+            panic!("all-overloaded encode pool must fall back when shed is disabled")
+        });
+        assert_eq!(runtime, RuntimeType::Sglang);
+        assert_eq!(assigned.len(), 1);
+        assert!(
+            assigned[0].worker.url() == "grpc://127.0.0.1:8970"
+                || assigned[0].worker.url() == "grpc://127.0.0.1:8971"
+        );
+        assert_eq!(prefill.url(), "grpc://127.0.0.1:8972");
+        assert_eq!(decode.url(), "grpc://127.0.0.1:8973");
+    }
+
+    #[test]
+    fn epd_encode_overload_sheds_when_shed_enabled() {
+        let (registry, stage, encoders) = prepared_epd_overload_fixture(true);
+        for encoder in &encoders {
+            registry.set_worker_overloaded(encoder, true);
+        }
+        let err = stage.select_encode_prefill_decode_workers(
+            "epd-overload-model",
+            PlacementInputs::default(),
+            &[vec![0xaa, 0xbb]],
+            EpdDemands {
+                wire: None,
+                encode: MediaDemands {
+                    media_refs: false,
+                    vision: true,
+                    pipeline: PipelinePin::Any,
+                    refs_stripped_decode: false,
+                    hints: false,
+                },
+                decode_vision: false,
+                image_fanout: false,
+            },
+            None,
+        );
+        assert!(matches!(err, Err(EpdSelectionFailure::Unavailable)));
+        let response = stage.selection_failure(
+            "epd-overload-model",
+            &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode],
+            None,
+            MediaDemands::NONE,
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn epd_encode_overload_fallback_ignores_incompatible_healthy_encoder() {
+        let (registry, stage, encoders) = prepared_epd_overload_fixture(false);
+        for encoder in &encoders {
+            registry.set_worker_overloaded(encoder, true);
+        }
+        // Register a healthy vLLM push encoder that is capable of vision media but
+        // incompatible with the SGLang P/D pair.
+        let vllm_encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:8999")
+                .model(ModelCard::new("epd-overload-model"))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .label("supports_vision", "true")
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_producer")
+                .label("ec_connector", "ECCPUConnector")
+                .build(),
+        );
+        registry.register(Arc::clone(&vllm_encoder)).unwrap();
+        assert!(vllm_encoder.is_available());
+        assert!(ec_role(vllm_encoder.as_ref(), "ec_producer"));
+
+        let (assigned, prefill, decode, runtime) = stage
+            .select_encode_prefill_decode_workers(
+                "epd-overload-model",
+                PlacementInputs::default(),
+                &[vec![0xaa, 0xbb]],
+                EpdDemands {
+                    wire: None,
+                    encode: MediaDemands {
+                        media_refs: false,
+                        vision: true,
+                        pipeline: PipelinePin::Any,
+                        refs_stripped_decode: false,
+                        hints: false,
+                    },
+                    decode_vision: false,
+                    image_fanout: false,
+                },
+                None,
+            )
+            .unwrap_or_else(|_| {
+                panic!("healthy incompatible encoder must not block overloaded compatible fallback")
+            });
+        assert_eq!(runtime, RuntimeType::Sglang);
+        assert_eq!(assigned.len(), 1);
+        assert!(
+            assigned[0].worker.url() == "grpc://127.0.0.1:8970"
+                || assigned[0].worker.url() == "grpc://127.0.0.1:8971"
+        );
+        assert_eq!(prefill.url(), "grpc://127.0.0.1:8972");
+        assert_eq!(decode.url(), "grpc://127.0.0.1:8973");
+    }
+
+    #[test]
+    fn epd_encode_overload_fallback_preserves_healthy_encoder_with_stalled_prefill() {
+        use smg_worker::identity::basic::StallReason;
+
+        // Case A: healthy compatible encoder + liveness-stalled prefill + incompatible
+        // overloaded encoder must still succeed via `relaxed_pair` using the healthy encoder.
+        let (registry, stage, _encoders) = prepared_epd_overload_fixture(false);
+        let prefill_worker = registry.get_by_url("grpc://127.0.0.1:8972").unwrap();
+        prefill_worker.set_stall(Some(StallReason::Wedged));
+        let vllm_encoder: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:8999")
+                .model(ModelCard::new("epd-overload-model"))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .label("supports_vision", "true")
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_producer")
+                .label("ec_connector", "ECCPUConnector")
+                .build(),
+        );
+        registry.register(Arc::clone(&vllm_encoder)).unwrap();
+        assert!(vllm_encoder.is_available());
+        assert!(ec_role(vllm_encoder.as_ref(), "ec_producer"));
+        registry.set_worker_overloaded(&vllm_encoder, true);
+
+        let (assigned, prefill, decode, runtime) = stage
+            .select_encode_prefill_decode_workers(
+                "epd-overload-model",
+                PlacementInputs::default(),
+                &[vec![0xaa, 0xbb]],
+                EpdDemands {
+                    wire: None,
+                    encode: MediaDemands {
+                        media_refs: false,
+                        vision: true,
+                        pipeline: PipelinePin::Any,
+                        refs_stripped_decode: false,
+                        hints: false,
+                    },
+                    decode_vision: false,
+                    image_fanout: false,
+                },
+                None,
+            )
+            .unwrap_or_else(|_| {
+                panic!("stalled prefill must still pair with healthy compatible encoder")
+            });
+        assert_eq!(runtime, RuntimeType::Sglang);
+        assert_eq!(assigned.len(), 1);
+        assert!(
+            assigned[0].worker.url() == "grpc://127.0.0.1:8970"
+                || assigned[0].worker.url() == "grpc://127.0.0.1:8971"
+        );
+        assert_eq!(prefill.url(), "grpc://127.0.0.1:8972");
+        assert_eq!(decode.url(), "grpc://127.0.0.1:8973");
+
+        // Case B: healthy compatible encoder (8970) + overloaded compatible encoder (8971)
+        // + liveness-stalled prefill must select ONLY the healthy compatible encoder (8970),
+        // never spilling to the overloaded one.
+        let (registry_b, stage_b, encoders_b) = prepared_epd_overload_fixture(false);
+        let prefill_b = registry_b.get_by_url("grpc://127.0.0.1:8972").unwrap();
+        prefill_b.set_stall(Some(StallReason::Wedged));
+        registry_b.set_worker_overloaded(&encoders_b[1], true);
+
+        for seed in 0u8..8 {
+            let (assigned_b, prefill_sel, decode_sel, runtime_b) = stage_b
+                .select_encode_prefill_decode_workers(
+                    "epd-overload-model",
+                    PlacementInputs::default(),
+                    &[vec![seed, 0xbb]],
+                    EpdDemands {
+                        wire: None,
+                        encode: MediaDemands {
+                            media_refs: false,
+                            vision: true,
+                            pipeline: PipelinePin::Any,
+                            refs_stripped_decode: false,
+                            hints: false,
+                        },
+                        decode_vision: false,
+                        image_fanout: false,
+                    },
+                    None,
+                )
+                .unwrap_or_else(|_| {
+                    panic!("stalled prefill must select healthy compatible encoder")
+                });
+            assert_eq!(runtime_b, RuntimeType::Sglang);
+            assert_eq!(assigned_b.len(), 1);
+            assert_eq!(assigned_b[0].worker.url(), "grpc://127.0.0.1:8970");
+            assert_eq!(prefill_sel.url(), "grpc://127.0.0.1:8972");
+            assert_eq!(decode_sel.url(), "grpc://127.0.0.1:8973");
+        }
     }
 }
 

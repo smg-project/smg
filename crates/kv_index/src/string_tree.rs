@@ -2482,4 +2482,5 @@ impl RadixTree for Tree {
 //  Unit tests
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "test diagnostics")]
+#[path = "../tests/unit/string_tree/tests.rs"]
 mod tests;

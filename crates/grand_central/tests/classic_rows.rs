@@ -24,10 +24,14 @@
 //! worker the recorded share within the spread of two samples of that size,
 //! and a worker never picked on one side must never be picked on the other.
 //! A pair-index row picks nothing: it holds what the gateway's pair index
-//! made of a prefill pool and a decode pool, and must replay whole.
+//! made of a prefill pool and a decode pool. Its keys, verdicts and partner
+//! lists must replay, and its refusal must be the one its own keys and
+//! verdicts state.
 //! An encode-pair row holds the gateway's answers to requests that carry
 //! encode items. The encode rule's part of each answer replays: the
-//! encoders a prefill is handed items by.
+//! encoders a prefill is handed items by. A row with an encoder of the
+//! form that rule does not read, a prepared input, is not replayed: it is
+//! a defect by its name, and the replay goes on to its sheet's other rows.
 //! A sticky rank row holds the rank each request of one grouped worker was
 //! pinned to by its key. Two hashes place no key alike, so it must replay
 //! with the requests of one key on one rank, and a counted row count for
@@ -45,10 +49,9 @@
 //! them: the workers the request may be placed on, or its refusal. Each
 //! must replay answer for answer, a refusal by its status and its code.
 //! A pair-select row holds the gateway's answers to the requests of a
-//! prefill pool and a decode pool: the pair, or no pair and why. It must
-//! replay answer for answer, and a drawn row pair for pair and share for
-//! share. The pair-select module holds five recorded rows the pair's
-//! decision answers apart to the answer each entry gives.
+//! prefill pool and a decode pool: the pair, or no pair, for which role
+//! and why. It must replay answer for answer, a refusal by its reason and
+//! its role, and a drawn row pair for pair and share for share.
 //! A pair-bound row is a pair-select row behind the prefill admission,
 //! where a prefill that holds the admission's bound has an open partner or
 //! has none. Its sheet is its own and its replay the pair-select module's,
@@ -61,6 +64,13 @@
 //! under `x-smg-target-worker`. Its sheet is its own, and so is its
 //! replay: through the engine's one call for a host in process, answer
 //! for answer.
+//! A pair-sticky row holds the gateway's answers to the requests of a
+//! prefill pool and a decode pool under the sticky routing-key override,
+//! between steps that write what the router holds of a worker. Its replay
+//! is its own too: through that one call, under the document the routing
+//! settings give for the row, answer for answer, and a drawn row pair for
+//! pair and share for share. Its module names the recorded rows the
+//! settings write no document for.
 //! No row is decided differently but where its module names it. The prefix
 //! hash module holds a recorded row that a key of whole blocks cannot
 //! decide as recorded to the outcome its entry gives. The sticky rank
@@ -104,6 +114,7 @@ mod classic {
     pub mod pair_named;
     pub mod pair_runtime;
     pub mod pair_select;
+    pub mod pair_sticky;
     pub mod power_of_two;
     pub mod prefix_hash;
     pub mod retry_wire;
@@ -305,7 +316,10 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// A pair-named row has that shape and two words more: its module brings
 /// its own replay, through the engine's one call, and holds a copied row
 /// whole.
-const MODULES: [Module; 19] = [
+/// A pair-sticky row is a list of steps: its module brings its own replay,
+/// through that call under the settings' own document, and holds a copied
+/// row whole.
+const MODULES: [Module; 20] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
     module::<classic::bucket::Row>(classic::bucket::INLINE),
     module::<classic::cache_aware::Row>(classic::cache_aware::INLINE),
@@ -368,6 +382,12 @@ const MODULES: [Module; 19] = [
         policy: classic::pair_select::POLICY,
         inline: classic::pair_select::INLINE,
         replay: classic::pair_select::replay_rows,
+        copied: whole_row_defects,
+    },
+    Module {
+        policy: classic::pair_sticky::POLICY,
+        inline: classic::pair_sticky::INLINE,
+        replay: classic::pair_sticky::replay_rows,
         copied: whole_row_defects,
     },
     module::<classic::power_of_two::Row>(classic::power_of_two::INLINE),
@@ -876,6 +896,126 @@ fn the_classic_pair_index_rows_replay_verdict_for_verdict_and_list_for_list() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+/// A pair row's refusal is held to the row's own keys and verdicts, which
+/// replay against this crate. One defect each, by the row's name, its wire
+/// and its mode: a refusal that names a component no verdict of its outcome
+/// names, one that names a key no worker of its pool has, none where the two
+/// columns state one, and one where they state none. A pool that holds two
+/// workers of one key names the key once, and a refusal that names it twice
+/// is such a defect. Verdicts that do not replay are their outcome's one
+/// defect, and nothing is asked of its refusal. Partner lists that do not
+/// replay are a defect of their own, and the refusal is asked beside it.
+#[test]
+fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
+    let refused = "pair-no-shared-transport-is-refused";
+    let defects_of = |change: &dyn Fn(&mut Value)| {
+        let inline = classic::pair_index::INLINE;
+        let mut sheet: Value = serde_json::from_str(inline).expect("the inline sheet");
+        let rows = sheet.get_mut("rows").and_then(Value::as_array_mut);
+        let row = rows
+            .expect("its rows")
+            .iter_mut()
+            .find(|row| row.get("name").and_then(Value::as_str) == Some(refused));
+        change(row.expect("the row of that name"));
+        let (_, defects) = replay_sheet(&sheet.to_string(), "sheet");
+        defects
+    };
+    // Exactly these defects, in this order, each by the row's name and its
+    // place.
+    let fails = |places: &[&str], defects: Vec<String>| {
+        let named = |found: &String, place: &str| found.contains(refused) && found.contains(place);
+        let mut each = defects.iter().zip(places);
+        assert!(
+            defects.len() == places.len() && each.all(|(found, place)| named(found, place)),
+            "{places:?}: {defects:#?}"
+        );
+    };
+    // A place of the row set to a value; a list of the row with one entry
+    // more; a list of the row with its first entry twice.
+    let set = |row: &mut Value, at: &str, to: Value| {
+        *row.pointer_mut(at).expect("a place of the row") = to;
+    };
+    let push = |row: &mut Value, at: &str, entry: &str| {
+        let list = row.pointer_mut(at).and_then(Value::as_array_mut);
+        list.expect("a list of the row").push(Value::from(entry));
+    };
+    let twice = |row: &mut Value, at: &str| {
+        let list = row.pointer_mut(at).and_then(Value::as_array_mut);
+        let list = list.expect("a list of the row");
+        let first = list.first().cloned().expect("its first entry");
+        list.push(first);
+    };
+    let (strict, off) = ("/outcome/grpc/strict", "/outcome/grpc/off");
+    let strict_replay = "grpc/strict: recorded Outcome";
+    let strict_refusal = "grpc/strict: the refusal recorded is";
+    let off_replay = "grpc/off: recorded Outcome";
+    let off_refusal = "grpc/off: the refusal recorded is";
+    // It says more: a component no verdict of the outcome names.
+    let words = format!("{strict}/refusal/mismatches");
+    let wordier = defects_of(&|row| push(row, &words, "version"));
+    fails(&[strict_refusal], wordier);
+    // It says more: a key no worker of the decode pool has.
+    let keys = format!("{strict}/refusal/decode");
+    let keyed = defects_of(&|row| push(row, &keys, "zeta/tx-c/?"));
+    fails(&[strict_refusal], keyed);
+    // It says nothing where the keys and the verdicts state one.
+    let refusal = format!("{strict}/refusal");
+    let silent = defects_of(&|row| set(row, &refusal, Value::Null));
+    fails(&[strict_refusal], silent);
+    // It says one where they state none: the pair that off makes.
+    let unrefused = format!("{off}/refusal");
+    let spurious = defects_of(&|row| {
+        let stated = row.pointer(&refusal).cloned();
+        set(row, &unrefused, stated.expect("the strict refusal"));
+    });
+    fails(&[off_refusal], spurious);
+    // Verdicts that do not replay are the one defect, whatever they would
+    // state of the refusal: strict's one verdict with another word, then
+    // off's matrix with no row.
+    let verdict = format!("{strict}/verdicts/0/0");
+    let misread = defects_of(&|row| set(row, &verdict, Value::from("version")));
+    fails(&[strict_replay], misread);
+    let matrix = format!("{off}/verdicts");
+    let unread = defects_of(&|row| set(row, &matrix, Value::Array(Vec::new())));
+    fails(&[off_replay], unread);
+    // Partner lists that do not replay are a defect of their own: off's one
+    // list with another decode. The refusal is asked beside it: strict's
+    // list with a decode in it and no refusal are two defects.
+    let partner = format!("{off}/partners/0/0");
+    let relisted = defects_of(&|row| set(row, &partner, Value::from(1)));
+    fails(&[off_replay], relisted);
+    let list = format!("{strict}/partners/0");
+    let mislisted = defects_of(&|row| {
+        set(row, &list, Value::from(vec![0]));
+        set(row, &refusal, Value::Null);
+    });
+    fails(&[strict_replay, strict_refusal], mislisted);
+    // Two prefills of one key: the pool and each outcome's verdicts and
+    // partner lists hold the first's entry twice, and then one thing more.
+    let doubled = |then: &dyn Fn(&mut Value)| {
+        defects_of(&|row| {
+            twice(row, "/prefills");
+            for wire in ["grpc", "http"] {
+                for mode in ["strict", "lenient", "off"] {
+                    twice(row, &format!("/outcome/{wire}/{mode}/verdicts"));
+                    twice(row, &format!("/outcome/{wire}/{mode}/partners"));
+                }
+            }
+            then(row);
+        })
+    };
+    // The refusal names the key once, and one that names it twice is a
+    // defect.
+    assert_eq!(doubled(&|_| ()), Vec::<String>::new());
+    let key = format!("{strict}/refusal/prefill");
+    let renamed = doubled(&|row| twice(row, &key));
+    fails(&[strict_refusal], renamed);
+    // The second prefill's verdict with another word is the one defect.
+    let cell = format!("{strict}/verdicts/1/0");
+    let reworded = doubled(&|row| set(row, &cell, Value::from("version")));
+    fails(&[strict_replay], reworded);
+}
+
 /// Every entry of the owed sheets has its one sheet in the directory, of
 /// the rows the entry counts: an entry whose sheet is gone is a defect, and
 /// so are a second sheet of its policy and a sheet of another count.
@@ -1178,7 +1318,9 @@ fn a_sheet_of_a_policy_no_module_replays_is_a_defect() {
 /// class's ready encoders out is a defect of the rule's part, and so is an
 /// encoder offered to a request that carries no item. An offered encoder
 /// that is not ready, and a permanent gap's refusal beside a class that
-/// serves the request, are a defect of each part. A copied row is its
+/// serves the request, are a defect of each part. A row in which the
+/// encoders of a prefill's runtime state two forms is one defect of its
+/// own, and none of its requests is replayed. A copied row is its
 /// sheet's row under one renaming of its runtimes: other names in the same
 /// order are no defect, two names made one are.
 #[test]
@@ -1235,6 +1377,18 @@ fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
         matches!(read.as_slice(), [one] if one.contains("carries no item")),
         "{read:#?}"
     );
+    // The second encoder of the first prefill's runtime, a push like the
+    // first, records a rendezvous.
+    let two_forms = defects_of(placed, &|row| {
+        let form = row.pointer_mut("/encoders/1/handoff");
+        *form.expect("the second encoder's form") = Value::from("rendezvous");
+    });
+    assert_eq!(
+        two_forms,
+        [format!(
+            "sheet: {placed}: the encoders of one runtime state two forms"
+        )]
+    );
 
     let held = classic::pair_index::copied_row_defects;
     assert_eq!(held(inline, inline, "sheet"), Vec::<String>::new());
@@ -1247,6 +1401,64 @@ fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
     assert!(defects
         .iter()
         .all(|defect| defect.contains("under one renaming")));
+}
+
+/// A sheet with an encoder of the recorder's third form, a prepared input,
+/// is a sheet of these rows all the same: it loads, and each of its rows
+/// counts. A row with such an encoder is not replayed: it is one defect, by
+/// the row's name and the place of its first such encoder, be that the
+/// row's last. The replay goes on behind such a row: a defect of a later
+/// row is found.
+#[test]
+fn an_encode_pair_sheet_with_a_prepared_input_encoder_loads_and_names_its_row() {
+    let inline = classic::encode_pair::INLINE;
+    let (rows, defects) = replay_sheet(inline, "sheet");
+    assert_eq!(defects, Vec::<String>::new(), "the copied rows replay");
+    let mut sheet: Value = serde_json::from_str(inline).expect("the inline sheet");
+    let all = sheet.get_mut("rows").and_then(Value::as_array_mut);
+    let all = all.expect("its rows");
+    // Of the first row's four encoders, the second and the third record the
+    // third form. Of the third row's three encoders, the last alone does.
+    let placed = "two-runtimes-the-items-go-to-the-encoders-of-the-pushing-pair";
+    let fewer = "push-a-prefill-takes-the-encoders-of-its-connector-the-one-that-holds-fewer";
+    let mut record = |at: usize, name: &str, encoders: usize, places: &[usize]| {
+        let row = all.get_mut(at).expect("the row");
+        assert_eq!(row.get("name").and_then(Value::as_str), Some(name));
+        let count = row.get("encoders").and_then(Value::as_array).map(Vec::len);
+        assert_eq!(count, Some(encoders));
+        for place in places {
+            let form = row.pointer_mut(&format!("/encoders/{place}/handoff"));
+            *form.expect("the encoder's form") = Value::from("prepared_input");
+        }
+    };
+    record(0, placed, 4, &[1, 2]);
+    record(2, fewer, 3, &[2]);
+    // The last row: an encoder is offered to its request that carries no
+    // item, a defect the replay finds only where it goes on behind the two
+    // rows.
+    let bare = "an-encoder-whose-runtime-states-no-handoff-serves-no-item";
+    let last = all.last_mut().expect("a last row");
+    assert_eq!(last.get("name").and_then(Value::as_str), Some(bare));
+    let offered = last.pointer_mut("/outcome/sequence/2/placed/offered");
+    *offered.expect("the offered encoders") = Value::from(vec![0]);
+    let (with_them, defects) = replay_sheet(&sheet.to_string(), "sheet");
+    assert_eq!(
+        with_them, rows,
+        "the sheet loads and each of its rows counts"
+    );
+    let skipped = |name: &str, place: usize| {
+        format!(
+            "sheet: {name}: encoder {place} states the prepared-input form, which this crate's encode rule does not read: the row is not replayed"
+        )
+    };
+    assert!(
+        matches!(defects.as_slice(), [first, third, later]
+            if *first == skipped(placed, 1)
+                && *third == skipped(fewer, 2)
+                && later.starts_with(&format!("sheet: {bare}: "))
+                && later.contains("carries no item")),
+        "{defects:#?}"
+    );
 }
 
 /// A sheet whose head names no commit it was recorded from is a defect by
@@ -1318,6 +1530,7 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
             "pair-named.json",
             "pair-runtime.json",
             "pair-select.json",
+            "pair-sticky.json",
             "power_of_two.json",
             "prefix_hash.json",
             "retry-wire.json",
