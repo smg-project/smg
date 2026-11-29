@@ -1279,16 +1279,23 @@ impl Engine {
         out: &mut Events,
     ) {
         let terminal = self.format.terminal_text(index).to_string();
-        // A shown marker is text the client sees: a lead held before it is the text's. Any other
-        // row ends the stay without text after the held run, which is the template's.
-        if self.format.shown(index) && !self.format.is_trimmed(self.state) {
+        // A shown marker is text the client sees, but for a marker of the message frame that
+        // keeps the engine inside a thought: that one is framing of the thought and goes with
+        // it, as a marker not shown.
+        let shows = self.format.shown(index)
+            && !(self.format.frames_messages(index)
+                && self.emits() == Emits::Reasoning
+                && self.format.emits(next) == Emits::Reasoning);
+        // A lead held before a shown marker is the text's. Any other row ends the stay without
+        // text after the held run, which is the template's.
+        if shows && !self.format.is_trimmed(self.state) {
             self.release_stay(out);
         } else {
             self.end_stay(out);
         }
         let taken =
             self.emits() == Emits::Arguments && self.close_call(Closed::Marker, &terminal, out);
-        let shown = !taken && self.format.shown(index);
+        let shown = !taken && shows;
         if !taken {
             let text = self.tokens.text(terminal);
             if shown {
