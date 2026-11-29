@@ -47,6 +47,37 @@ fn encode_request(id: &str) -> EncodeRequest {
     }
 }
 
+/// A processor that counts its calls and answers one compact batch for the items it is handed.
+fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
+    Arc::new(move |_modality, items| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let count = items.len();
+        Box::pin(async move {
+            let hashes = (0..count).map(|i| format!("{i:064x}")).collect();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        item_hashes: hashes,
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    })
+}
+
 async fn recv_cmd(pull: &mut PullSocket) -> Value {
     let message = tokio::time::timeout(Duration::from_secs(2), pull.recv())
         .await
@@ -491,34 +522,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
 #[tokio::test]
 async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let calls_proc = calls.clone();
-    let processor: EncoderProcessor = Arc::new(move |_modality, items| {
-        calls_proc.fetch_add(1, Ordering::SeqCst);
-        let count = items.len();
-        Box::pin(async move {
-            let hashes = (0..count).map(|i| format!("{i:064x}")).collect();
-            Ok(EncoderArtifact {
-                payload: EncoderPayload::Compact {
-                    batches: vec![NativeBatchMeta {
-                        pixel_dtype: "bfloat16".into(),
-                        pixel_shape: vec![4 * count as u32, 1],
-                        pixel_offset: 0,
-                        pixel_nbytes: 8 * count,
-                        grid_thw: vec![[1, 2, 2]; count],
-                        placeholder_lengths: vec![4; count],
-                        second_per_grid_ts: None,
-                        second_per_grid_shape: Vec::new(),
-                        item_hashes: hashes,
-                    }],
-                    shm_name: None,
-                    shm_nbytes: 0,
-                    shm_guard: None,
-                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
-                },
-                embedding_tokens: 4 * count as u64,
-            })
-        })
-    });
+    let processor = counting_compact_processor(calls.clone());
     let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
     h.mark_ready().await;
 
@@ -608,34 +612,7 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
 #[tokio::test]
 async fn a_host_whose_item_cache_is_off_keeps_no_pre_decode_entry() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let calls_proc = calls.clone();
-    let processor: EncoderProcessor = Arc::new(move |_modality, items| {
-        calls_proc.fetch_add(1, Ordering::SeqCst);
-        let count = items.len();
-        Box::pin(async move {
-            let hashes = (0..count).map(|i| format!("{i:064x}")).collect();
-            Ok(EncoderArtifact {
-                payload: EncoderPayload::Compact {
-                    batches: vec![NativeBatchMeta {
-                        pixel_dtype: "bfloat16".into(),
-                        pixel_shape: vec![4 * count as u32, 1],
-                        pixel_offset: 0,
-                        pixel_nbytes: 8 * count,
-                        grid_thw: vec![[1, 2, 2]; count],
-                        placeholder_lengths: vec![4; count],
-                        second_per_grid_ts: None,
-                        second_per_grid_shape: Vec::new(),
-                        item_hashes: hashes,
-                    }],
-                    shm_name: None,
-                    shm_nbytes: 0,
-                    shm_guard: None,
-                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
-                },
-                embedding_tokens: 4 * count as u64,
-            })
-        })
-    });
+    let processor = counting_compact_processor(calls.clone());
     let mut config = test_config();
     config.item_cache_bytes = Some(0);
     let mut h =
@@ -659,6 +636,33 @@ async fn a_host_whose_item_cache_is_off_keeps_no_pre_decode_entry() {
         }))
         .await;
         task.await.unwrap().unwrap();
+    }
+}
+
+#[test]
+fn item_cache_bytes_reads_a_whole_number_or_null_and_refuses_the_rest() {
+    // The text is parsed as a start parses it. The launcher writes a whole number of bytes.
+    let read = |key: Option<Value>| {
+        let mut text = json!({
+            "max_active": 4, "max_cpu": 2, "execution_capacity": 1, "max_images": 4,
+            "max_control_bytes": 1024,
+        });
+        if let Some(value) = key {
+            text["item_cache_bytes"] = value;
+        }
+        serde_json::from_str::<EncoderConfig>(&text.to_string())
+            .map(|config| config.item_cache_bytes)
+    };
+    assert_eq!(read(None).unwrap(), None);
+    assert_eq!(read(Some(Value::Null)).unwrap(), None);
+    assert_eq!(read(Some(json!(0))).unwrap(), Some(0));
+    assert_eq!(read(Some(json!(16_777_216))).unwrap(), Some(16_777_216));
+    for refused in [json!(-1), json!(1.5), json!("x"), json!(true)] {
+        let shown = refused.to_string();
+        assert!(
+            read(Some(refused)).is_err(),
+            "{shown} is refused at the parse"
+        );
     }
 }
 
