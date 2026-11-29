@@ -512,11 +512,23 @@ fn resync() -> proto::ReplicationBatch {
     }
 }
 
-/// `part` in a batch that says the word too: no leader's code makes one.
-fn worded(part: &proto::ReplicationBatch) -> proto::ReplicationBatch {
+/// What `carries` holds, a part or events, in a batch that says the word
+/// too: no leader's code makes one.
+fn worded(carries: &proto::ReplicationBatch) -> proto::ReplicationBatch {
     proto::ReplicationBatch {
         resync_required: true,
-        ..part.clone()
+        ..carries.clone()
+    }
+}
+
+/// A leader's heartbeat to a standby that stands at `place`, the leader's
+/// head: the position after it, its term, and the head.
+fn heartbeat(place: Position) -> proto::ReplicationBatch {
+    proto::ReplicationBatch {
+        first_seq: place.seq + 1,
+        term: place.term,
+        head_seq: place.seq,
+        ..proto::ReplicationBatch::default()
     }
 }
 
@@ -861,7 +873,8 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     let again_beside = worded(&again);
     // After the first part: the stream's end, the same part again, a
     // part at another place, a batch of events, a part that states a
-    // generation, and that part beside a second word. Each with the words
+    // generation, that part beside a second word, the plain next part
+    // beside one, and the batch of events beside one. Each with the words
     // the stream's reason holds: a stream left for its silence says none
     // of them.
     let cut_short = [
@@ -890,6 +903,16 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
             "a generation past the first part, beside the word",
             Ok(again_beside),
             "a part in a batch that says resync_required",
+        ),
+        (
+            "the next part, beside the word",
+            Ok(worded(&parts[1])),
+            "a part in a batch that says resync_required",
+        ),
+        (
+            "a batch of events, beside the word",
+            Ok(worded(&batch(&event))),
+            "an event in a batch that says resync_required",
         ),
     ];
     standing.send_replace(bed.holds("leader-1", 1));
@@ -937,17 +960,18 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     );
 }
 
-/// A part in a batch that says the word is refused by its path, wherever
-/// the batch comes: as a stream's first, behind an applied frame, and
-/// inside a snapshot. The leader's snapshot follows its word, a part a
-/// batch. Of a batch that says the word a standby read the word alone: the
-/// part beside it was staged by nothing and refused by nothing.
+/// A part or an event in a batch that says the word is refused by its
+/// path, wherever the batch comes: as a stream's first, behind an applied
+/// frame, and inside a snapshot. The leader's snapshot follows its word, a
+/// part a batch, and its log follows the snapshot: nothing stages a part
+/// or applies an event that rides the word's own batch.
 #[tokio::test]
-async fn a_part_in_a_batch_that_says_the_word_is_refused_by_its_path() {
+async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
     // The standby follows a leader's first writes, and the leader moves
-    // on: its snapshot is two parts.
+    // on: its snapshot is two parts, and the first two events its log
+    // holds past the standby's place are ones that land there.
     let leader = led();
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
@@ -956,41 +980,87 @@ async fn a_part_in_a_batch_that_says_the_word_is_refused_by_its_path() {
     a_page_and_one(&leader.0);
     let parts = snapshot(&leader, now);
     assert_eq!(parts.len(), 2);
-    // What the leader says ahead of the batch, the batch, and whether a
-    // frame of the stream was applied by then: a heartbeat is one.
+    let tail = entries(&leader.1, place);
+    let next = batch_of(&tail[..2], tail[1].at.seq);
+    // The first part with those events beside it: the part's refusal is
+    // the one said.
+    let both = proto::ReplicationBatch {
+        events: next.events.clone(),
+        ..parts[0].clone()
+    };
+    // Each refusal as the stream's reason says it, whole.
+    let part = "the leader's batch.snapshot is a part in a batch that says resync_required: \
+                this build does not follow that leader";
+    let events = "the leader's batch.events is an event in a batch that says resync_required: \
+                  this build does not follow that leader";
+    // What the leader says ahead of the batch, the batch, its refusal, and
+    // whether a frame of the stream was applied by then: a heartbeat is one.
     let streams = [
-        ("a stream's first batch", vec![], worded(&parts[0]), false),
         (
-            "behind a heartbeat",
-            vec![proto::ReplicationBatch::default()],
+            "a part, a stream's first batch",
+            vec![],
             worded(&parts[0]),
+            part,
+            false,
+        ),
+        (
+            "a part behind a heartbeat",
+            vec![heartbeat(place)],
+            worded(&parts[0]),
+            part,
             true,
         ),
         (
-            "behind the word and the first part",
+            "a part behind the word and the first part",
             vec![resync(), parts[0].clone()],
             worded(&parts[1]),
+            part,
+            false,
+        ),
+        (
+            "events, a stream's first batch",
+            vec![],
+            worded(&next),
+            events,
+            false,
+        ),
+        (
+            "events behind a heartbeat",
+            vec![heartbeat(place)],
+            worded(&next),
+            events,
+            true,
+        ),
+        (
+            "events behind the word and the first part",
+            vec![resync(), parts[0].clone()],
+            worded(&next),
+            events,
+            false,
+        ),
+        (
+            "a part and events, a stream's first batch",
+            vec![],
+            worded(&both),
+            part,
             false,
         ),
     ];
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
-    for (what, ahead, beside, landed) in streams {
+    for (what, ahead, beside, said, landed) in streams {
         let applied = AtomicBool::new(false);
         let script = async {
             let opened = bed.opened().await;
-            for said in ahead {
-                opened.says(said).await;
+            for earlier in ahead {
+                opened.says(earlier).await;
             }
             opened.says(beside).await;
             opened
         };
         let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
         assert_eq!((ended.next, ended.applied), (Next::Wait, landed), "{what}");
-        // The path and the reason, as the stream's reason says them.
-        let said = "batch.snapshot is a part in a batch that says resync_required";
-        let why = ended.why.unwrap_or_default();
-        assert!(why.contains(said), "{what}: {why}");
+        assert_eq!(ended.why.as_deref(), Some(said), "{what}");
         assert_eq!(standby.follower.place(), place, "{what}");
         assert_eq!(held(&own.0), before, "{what}");
     }

@@ -79,6 +79,13 @@ const PART_BESIDE_THE_WORD: Refused = Refused {
     why: "a part in a batch that says resync_required",
 };
 
+/// An event's refusal where its batch says the leader's word: the log
+/// follows the snapshot the word announces.
+const EVENTS_BESIDE_THE_WORD: Refused = Refused {
+    path: "batch.events",
+    why: "an event in a batch that says resync_required",
+};
+
 /// The standby's applier over one store, the log it journals to and the
 /// holder of the replica's worker objects.
 pub(crate) struct Follower {
@@ -881,20 +888,25 @@ impl Ended {
 
 impl Standby {
     /// One stream's life against `leader`: the dial, the hello at the log's
-    /// head, then every batch applied and acknowledged until the stream
-    /// ends. Where the leader's log does not continue this one the leader
-    /// says so (`resync_required`) and sends its snapshot on the same
-    /// stream, in parts: they are staged, the store is restored at the last
-    /// one, whole, and the stream goes on from the snapshot's place. The
-    /// parts follow the word, a part a batch: one that rides the word's own
-    /// batch is refused by its path. A stream that ends inside a snapshot
-    /// leaves the store as it was.
+    /// head, then the leader's batches until the stream ends. A batch of
+    /// events that lands draws an acknowledgement of the place reached,
+    /// sent where the frames' channel has room; a heartbeat, the word and
+    /// a part of a snapshot draw none. Where the leader's log does not
+    /// continue this one the leader says so (`resync_required`) and sends
+    /// its snapshot on the same stream, in parts: they are staged, the
+    /// store is restored at the last one, whole, and the stream goes on
+    /// from the snapshot's place. The parts follow the word, a part a
+    /// batch, and the log follows the snapshot: a part or an event that
+    /// rides the word's own batch is refused by its path. A stream that
+    /// ends inside a snapshot leaves the store as it was.
     ///
-    /// An event that does not land ends the stream, and the next one asks
-    /// to be restored ([`Standby::lost`]). `applied` is set once a frame of
-    /// the stream landed: the loop reads it where it leaves the stream
-    /// itself. A leader that opens no stream, or sends no frame, within the
-    /// quiet bound is left and asked again.
+    /// An event that does not land, refused by the standby's log or its
+    /// tables, ends the stream, and the next one asks to be restored
+    /// ([`Standby::lost`]). A value this build cannot read ends the stream
+    /// for a wait and raises no ask of its own. `applied` is set once a
+    /// frame of the stream landed: the loop reads it where it leaves the
+    /// stream itself. A leader that opens no stream, or sends no frame,
+    /// within the quiet bound is left and asked again.
     async fn stream(&self, leader: &Leader, applied: &AtomicBool) -> Ended {
         let asks = self.asks.load(Ordering::Relaxed);
         if asks {
@@ -955,11 +967,16 @@ impl Standby {
             };
             let now = Instant::now();
             if batch.resync_required {
-                // The leader's snapshot follows its word, a part a batch. No
-                // leader of this build sends a part beside the word, where
-                // nothing would stage it: the wire's guard alone.
+                // The leader's snapshot follows its word, a part a batch,
+                // and its log follows the snapshot. No leader of this build
+                // sends a part or an event beside the word, where nothing
+                // would stage the one or apply the other: the wire's guards
+                // alone.
                 if batch.snapshot.is_some() {
                     return Ended::waits(landed, unread(PART_BESIDE_THE_WORD));
+                }
+                if !batch.events.is_empty() {
+                    return Ended::waits(landed, unread(EVENTS_BESIDE_THE_WORD));
                 }
                 // A second word starts its staging over.
                 staged = Some(Staged::default());
