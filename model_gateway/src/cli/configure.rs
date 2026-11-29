@@ -1357,6 +1357,7 @@ impl CliArgs {
             })
             .log_level(&self.serving.log_level)
             .access_log_fields(self.serving.access_log_fields.clone())
+            .debug_headers(self.serving.debug_headers)
             .maybe_api_key(self.integrations.api_key.as_ref())
             .tenant_api_keys(tenant_api_keys)
             .maybe_metrics(metrics)

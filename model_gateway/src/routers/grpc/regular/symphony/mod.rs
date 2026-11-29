@@ -34,7 +34,8 @@
 //! ([`set_aside_by_the_registry`]).
 //! Every request read with `legacy` keeps the older parsers. The response names
 //! the parser that read it in `x-smg-parser`, legacy when the choice was Symphony but no table
-//! took the request, so a client comparing the two can tell which one read each answer, and the
+//! took the request, so a client comparing the two can tell which one read each answer (the
+//! gateway sends that header only under `--debug-headers`; the edge removes it otherwise), and the
 //! gateway counts such a request once by the reason (`smg_symphony_fallback_total`,
 //! [`telemetry`]), so an operator can tell how often, and why, before and after the default
 //! changes. What a
