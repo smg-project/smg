@@ -82,7 +82,8 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 
 ## What is not built yet
 
-- A client that asks a served controller for a pair's later decode or for its decode call. The controller serves both. The crate's own client states neither yet.
+- A client that asks a served controller for a pair's decode call. The controller serves it. The crate's placing call states a pair's later decode, and makes no decode call yet.
+- A later decode stated by a guard asked over a link (`DecisionGuard::asked`). Such a guard's frame drops the word, and its controller issues both sides.
 - A choice by the media a worker can process, outside `epd`. No built-in filter reads it.
 - A binding that matches on a tenant, a priority, a header or labels. The fields are in the schema. A document that sets one is refused. An empty `labels` list sets none.
 - A binding that matches on a prompt size (`match.prompt_tokens`), beside five things. A document that states the field is refused where a binding of it states a plan of several sides, a sessions rule, a routing key or a shadow. It is refused too where a profile of it holds a stage that reads who holds a prompt, or a hash ring: `prefix-affinity`, `warmup-slice` or `consistent-hash`. Each refusal names the path of what stands beside the field.

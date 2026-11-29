@@ -12,7 +12,11 @@ use tokio_stream::StreamExt as _;
 
 use super::*;
 use crate::{
-    engine::{decision_engine::TokenKey, view::WireModes, EncoderFacts},
+    engine::{
+        decision_engine::{DecisionRefused, DecodeRefused, TokenKey},
+        view::WireModes,
+        EncoderFacts,
+    },
     service::{
         client::{
             tests::{poll, Peer},
@@ -775,6 +779,12 @@ impl PairHost {
 /// A pick of the pairs `rows` name, a prefill's row and a decode's, best
 /// first, under one lease of two sides.
 fn pairs_of(rows: &[(WorkerId, WorkerId)]) -> Answer {
+    pairs_under(rows, &[proto::Side::Prefill, proto::Side::Decode])
+}
+
+/// [`pairs_of`] under the one lease's `sides` alone: the prefill's, of a
+/// pair whose decode is sent later.
+fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
     let target = |(prefill, decode): &(WorkerId, WorkerId)| proto::Target {
         id: prefill.0,
         dp_rank: 0,
@@ -791,7 +801,7 @@ fn pairs_of(rows: &[(WorkerId, WorkerId)]) -> Answer {
         ..proto::Lease::default()
     };
     Answer::Decision(proto::Decision {
-        leases: vec![lease(proto::Side::Prefill), lease(proto::Side::Decode)],
+        leases: sides.iter().copied().map(lease).collect(),
         outcome: Some(Told::Pick(proto::Pick {
             targets: rows.iter().map(target).collect(),
         })),
@@ -1328,4 +1338,163 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     };
     let sent = host.frame(&mut peer, &no_item);
     assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
+}
+
+/// The request of `pair` that asks its decode again.
+fn again(pair: &PairHost) -> PlaceRequest<'_> {
+    PlaceRequest {
+        decode_again: true,
+        ..PairHost::request(ID, pair.lists(&Open))
+    }
+}
+
+/// A host's engine whose document picks a pair's decode behind its prefill.
+fn later() -> InProcess {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    engine_of(&document)
+}
+
+/// A pair that asks its decode again, under a document that picks the
+/// decode behind the prefill, states the later decode over a session of
+/// protocol 2 or later. Its answer comes under the prefill's lease alone,
+/// and the decode it names is booked at its send. No decode call goes over
+/// a link, so the decode never stands chosen. A controller of protocol 1
+/// may predate the word, and is asked for both sides at once.
+#[tokio::test(start_paused = true)]
+async fn a_pair_states_its_later_decode_and_books_it_at_its_send() {
+    let mut peer = Peer::speaking(1, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer);
+    let (host, request) = (&pair.host, again(&pair));
+    let told = pairs_under(&[pair.rows(1)], &[proto::Side::Prefill]);
+    let (sent, asked) = host.asked_beside(&mut peer, &request, told, None).await;
+    assert!(sent.decode_later, "the frame states the later decode");
+    let mut placement = asked.place(&request).expect("a placement");
+    let (worker, decode) = pair.workers(1);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    let placed = placement.decode.as_ref().expect("a pair's decode");
+    assert!(Arc::ptr_eq(placed, decode));
+    assert!(!placement.decode_chosen(), "no decode call over a link");
+    let refused = Unplaced::Refused(DecisionRefused::Decode(DecodeRefused::NotChosen));
+    assert_eq!(placement.decode_again(&request), Err(refused));
+    assert!(silent(&mut peer), "nothing is booked for the decode yet");
+
+    placement.sent(Side::Prefill);
+    placement.sent(Side::Decode);
+    placement.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+    placement.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    let mut said = Vec::new();
+    for _ in 0..4 {
+        said.push(match report(&mut peer).await {
+            Frame::Dispatched(sent) => ("sent", sent.side, u64::from(sent.target_index)),
+            Frame::Completed(end) => ("ended", end.side, end.served),
+            other => panic!("a word of neither kind: {other:?}"),
+        });
+    }
+    let (first, second) = (proto::Side::Prefill.into(), proto::Side::Decode.into());
+    let (prefill, decode) = pair.rows(1);
+    let heard = [
+        ("sent", first, 0),
+        ("sent", second, 0),
+        ("ended", second, decode.0),
+        ("ended", first, prefill.0),
+    ];
+    assert_eq!(said, heard);
+    assert!(silent(&mut peer));
+
+    let mut old = Peer::speaking(1, 1);
+    old.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &old);
+    let sent = pair.host.frame(&mut old, &again(&pair));
+    assert!(!sent.decode_later, "protocol 1 may predate the word");
+}
+
+/// A host's engine whose document binds an encode request's plan and picks
+/// its pair's decode behind the prefill.
+fn encoding_later() -> InProcess {
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let mut document = presets.expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    engine_of(&document)
+}
+
+/// An encode request states its later decode as its pair does. The word
+/// rides the encode frame, the answer comes under the prefill's lease
+/// alone with the items' encoder beside it, and the decode it names is
+/// booked at its send. Items that hold the decode to the workers that take
+/// images state no later decode: such a request is asked for both sides at
+/// once.
+#[tokio::test(start_paused = true)]
+async fn an_encode_request_states_its_later_decode_as_its_pair_does() {
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(encoding_later(), 2, 2, &peer);
+    let host = &pair.host;
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let stated = |id, items| PlaceRequest {
+        request_id: Some(id),
+        decode_again: true,
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let request = stated(ID, items);
+    let told = pairs_under(&[pair.rows(1)], &[proto::Side::Prefill]);
+    let beside = Some(placed_on(&[pair.encoder(0).0], false));
+    let (sent, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
+    assert!(
+        sent.decode_later,
+        "the encode frame states the later decode"
+    );
+    assert!(sent.encode.is_some(), "an encode request's frame");
+    let mut placement = asked.place(&request).expect("a placement");
+    let (worker, decode) = pair.workers(1);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    let placed = placement.decode.as_ref().expect("a pair's decode");
+    assert!(Arc::ptr_eq(placed, decode));
+    let encoders = placement.encoders.workers();
+    assert_eq!(encoders.len(), 1);
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
+    assert!(silent(&mut peer), "nothing is booked for the decode yet");
+
+    placement.sent(Side::Prefill);
+    placement.sent(Side::Decode);
+    placement.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+    placement.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    let mut said = Vec::new();
+    for _ in 0..4 {
+        said.push(match report(&mut peer).await {
+            Frame::Dispatched(sent) => ("sent", sent.side),
+            Frame::Completed(end) => ("ended", end.side),
+            other => panic!("a word of neither kind: {other:?}"),
+        });
+    }
+    let (first, second) = (proto::Side::Prefill.into(), proto::Side::Decode.into());
+    let heard = [
+        ("sent", first),
+        ("sent", second),
+        ("ended", second),
+        ("ended", first),
+    ];
+    assert_eq!(said, heard);
+    assert!(silent(&mut peer));
+
+    let images = EncodeItems {
+        decode_images: true,
+        ..items
+    };
+    let sent = host.frame(&mut peer, &stated("\u{2}", images));
+    assert!(sent.encode.is_some(), "an encode request's frame");
+    assert!(
+        !sent.decode_later,
+        "a decode held to images is asked with its prefill"
+    );
 }

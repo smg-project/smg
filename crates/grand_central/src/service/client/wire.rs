@@ -111,7 +111,8 @@ pub(crate) fn request(
             subset_hint: constraints.subset_hint,
         }),
         again: false,
-        // No link asks its decode later: the controller issues both sides.
+        // A frame made here alone asks both sides at once. The placing call
+        // states a later decode over it, where its request does.
         decode_later: false,
         decode_of: None,
         // An encode request's frame states its items ([`encode_request`]).
@@ -264,10 +265,31 @@ const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
     }
 }
 
+/// What the frame an answer is read for asked of a pair's decode. The
+/// leases a pick carries follow from it, so the answer is read with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asks {
+    /// Both sides at once: a pair's pick carries its two leases.
+    Whole,
+    /// The decode later (`DecideRequest.decode_later`): a pair's pick may
+    /// carry the prefill's lease alone, and its decode then stands chosen.
+    /// A controller that predates the word issues both sides.
+    Later,
+}
+
 /// The controller's decision as the door's own record, told at `now`.
 /// A pair gives the handle a prefill and a decode to report, under the
 /// one id and dispatch span the door keeps in its prefill lease.
-pub(crate) fn decided(told: &proto::Decision, now: Instant) -> Result<DecideOutcome, Unread> {
+///
+/// The answer is read for a frame that asked `asks` of its pair's decode,
+/// with whether that decode stands chosen: the pick came under the
+/// prefill's lease alone. A pick under any other count of leases than its
+/// frame asked for cannot be read.
+pub(crate) fn decided_asking(
+    told: &proto::Decision,
+    now: Instant,
+    asks: Asks,
+) -> Result<(DecideOutcome, bool), Unread> {
     let trace = told
         .trace
         .as_ref()
@@ -299,17 +321,18 @@ pub(crate) fn decided(told: &proto::Decision, now: Instant) -> Result<DecideOutc
             trace,
         }),
     };
-    let lease = match decision.pick() {
-        Some(pick) => pick_lease(&told.leases, &pick.targets, now)?,
-        None if told.leases.is_empty() => None,
+    let (lease, later) = match decision.pick() {
+        Some(pick) => pick_lease(&told.leases, &pick.targets, now, asks)?,
+        None if told.leases.is_empty() => (None, false),
         None => return Err(unread("leases", "only a pick carries a lease")),
     };
     // A controller's file of leases holds the decode side whole.
-    Ok(DecideOutcome {
+    let decided = DecideOutcome {
         decision,
         lease,
         decode_session: Session::NONE,
-    })
+    };
+    Ok((decided, later))
 }
 
 /// Where an encode request's answer puts its items, read onto `placed`,
@@ -402,19 +425,28 @@ fn targets(told: &[proto::Target]) -> Result<Targets, Unread> {
     Ok(targets)
 }
 
-/// Checks the leases a pick carries before keeping its own side's record.
+/// Checks the leases a pick carries before keeping its own side's record,
+/// with whether a pair's decode stands chosen.
 fn pick_lease(
     told: &[proto::Lease],
     targets: &Targets,
     now: Instant,
-) -> Result<Option<Leased>, Unread> {
+    asks: Asks,
+) -> Result<(Option<Leased>, bool), Unread> {
     let paired = targets.first().is_some_and(|target| target.pair.is_some());
     if targets.iter().any(|target| target.pair.is_some() != paired) {
         return Err(unread("pick.targets.pair", "mixed single and pair targets"));
     }
     match (paired, told) {
-        (false, []) => Ok(None),
-        (false, [single]) => leased(single, Side::Single, targets, now).map(Some),
+        (false, []) => Ok((None, false)),
+        (false, [single]) => {
+            let single = leased(single, Side::Single, targets, now)?;
+            Ok((Some(single), false))
+        }
+        (true, [prefill]) if asks == Asks::Later => {
+            let prefill = leased(prefill, Side::Prefill, targets, now)?;
+            Ok((Some(prefill), true))
+        }
         (true, [prefill, decode]) => {
             let prefill = leased(prefill, Side::Prefill, targets, now)?;
             let decode = leased(decode, Side::Decode, targets, now)?;
@@ -427,7 +459,7 @@ fn pick_lease(
                     "pair sides must share a deadline",
                 ));
             }
-            Ok(Some(prefill))
+            Ok((Some(prefill), false))
         }
         _ => Err(unread("leases", "wrong number of leases for the pick")),
     }

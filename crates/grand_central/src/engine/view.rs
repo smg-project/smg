@@ -1531,10 +1531,13 @@ pub struct Constraints<'a> {
     /// not: its host says so here.
     pub overload_lifted: bool,
     /// This pair's decode is sent after its prefill has run. Default: false.
-    /// A door in process reads it. A link does not carry it yet: it sends
-    /// the field as false, the controller issues both sides at the first
-    /// ask, and a decode call over the link answers that the side was not
-    /// chosen.
+    /// A door in process reads it. Over a link the placing call's frame
+    /// carries it, over a session of protocol 2 or later
+    /// (`InProcess::place_asked`): the controller issues the prefill alone.
+    /// A handle asked over a link sends the field as false, and the
+    /// controller issues both sides at the first ask. No decode call goes
+    /// over a link yet: one on a linked handle answers that the side was
+    /// not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that

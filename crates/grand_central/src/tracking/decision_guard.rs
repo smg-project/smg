@@ -58,9 +58,12 @@
 //! After reporting the prefill dispatch and before reporting its end,
 //! the host can call [`DecisionGuard::decide_decode`] for a fresh pick or send
 //! a decode from the first pick. A decode still chosen leaves with its prefill.
-//! That holds for a handle over a door in process. A handle over a link sends
-//! the field as false: the controller issues both sides at the first ask, and
-//! [`DecisionGuard::decide_decode`] answers that the side was not chosen.
+//! That holds for a handle over a door in process. A handle asked over a link
+//! sends the field as false, and the controller issues both sides at the
+//! first ask. The placing call's own frame states the field over a link
+//! (`InProcess::place_asked`), and the decode is booked at its send. No
+//! decode call goes over a link: [`DecisionGuard::decide_decode`] answers a
+//! handle over one that the side was not chosen.
 
 #[cfg(feature = "in-process")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -378,7 +381,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// ([`Self::released_decode`]) (the decode stands), a prefill not yet
     /// dispatched (the prefill is not held), and a pair whose two sides
     /// are owed nothing (a lease that is gone). A handle over a link is
-    /// refused as not chosen: no link asks a decode later.
+    /// refused as not chosen, whatever its decode stands as: no decode
+    /// call goes over a link.
     pub fn decide_decode<'r>(
         &mut self,
         request: &Request<'r>,
@@ -476,7 +480,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
         let answer = match (&self.arm, self.held()) {
             (Arm::Engine { door, gateway }, Some(held)) => call(door, *gateway, &held)?,
-            // A controller over a link issued both sides at the first ask.
+            // The engine's own call is no link's: a handle over a link is
+            // refused here by name, whatever its decode stands as.
             #[cfg(feature = "client")]
             (Arm::Link(_), _) => return refused(DecodeRefused::NotChosen),
             (_, None) => return refused(DecodeRefused::NoLease),
@@ -569,8 +574,20 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// [`Self::decide_decode`] may pick it again. `false` from that call's
     /// pick, from the side's dispatch, from the end of its prefill, and
     /// for every other handle.
+    ///
+    /// `false` too for a handle over a link, whatever its decode stands
+    /// as: no decode call goes over a link. Behind a frame that stated a
+    /// later decode, that handle's decode is filed chosen at its
+    /// controller and booked at its send. Its send is said before the
+    /// prefill's end, as for a decode that stands chosen in process.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
+        // No decode call goes over a link: a linked handle's decode is its
+        // first decision's, booked at its send.
+        #[cfg(feature = "client")]
+        if matches!(self.arm, Arm::Link(_)) {
+            return false;
+        }
         matches!(self.decode, Owed::Later { .. })
     }
 
@@ -850,7 +867,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[cfg(feature = "in-process")]
     pub(crate) fn released_prefill(&mut self, reason: ReleaseReason, now: Instant) {
         self.owed = self.release(self.owed, reason, now);
-        if self.decode_chosen() {
+        if matches!(self.decode, Owed::Later { .. }) {
             self.decode = Owed::Nothing;
         }
     }
@@ -862,7 +879,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) fn end_takes_decode(&self) -> bool {
-        !matches!(self.owed, Owed::Nothing) && self.decode_chosen()
+        !matches!(self.owed, Owed::Nothing) && matches!(self.decode, Owed::Later { .. })
     }
 
     /// The span from `side`'s dispatch to `at`, in whole microseconds: what
@@ -1140,15 +1157,22 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
     ) -> Result<Self, DecisionUnavailable> {
+        // A frame that states the later decode is answered a pick under
+        // the prefill's lease alone, and the decode then stands chosen.
+        let asks = if asked.decode_later {
+            wire::Asks::Later
+        } else {
+            wire::Asks::Whole
+        };
         let (told, encode) = link.ask_cut(asked, left_out, budget).await?;
-        let read = wire::decided(&told, now)
-            .and_then(|decided| beside(encode.as_ref(), &decided.decision).map(|()| decided));
+        let read = wire::decided_asking(&told, now, asks).and_then(|(decided, later)| {
+            beside(encode.as_ref(), &decided.decision).map(|()| (decided, later))
+        });
         match read {
-            // No link's request asks its decode later: both sides are issued.
-            Ok(decided) => Ok(Self::hold(
+            Ok((decided, later)) => Ok(Self::hold(
                 Arm::Link(Box::new(link.clone())),
                 decided,
-                false,
+                later,
                 now,
             )),
             Err(unread) => {

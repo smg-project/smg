@@ -62,7 +62,7 @@ use crate::{
         view::{fingerprint, WorkerId},
     },
     service::{
-        client::{wire, Link},
+        client::{reads_demands, wire, Link},
         controller::MAX_REQUEST_ID,
         proto,
     },
@@ -134,9 +134,14 @@ impl InProcess {
     /// frame over `link` and waits for the answer, `wait` at most.
     ///
     /// A single request, a pair's and an encode request's are asked. A
-    /// pair is asked at its prefill, for both its sides at once: no link
-    /// asks a decode later ([`PlaceRequest::decode_again`]), and the
-    /// placement's decode never stands chosen. An encode request is its
+    /// pair is asked at its prefill. Where its request asks its decode
+    /// again ([`PlaceRequest::decode_again`]) under a document that picks
+    /// the decode behind the prefill, its frame states the later decode
+    /// over a session of protocol 2 or later: the controller issues the
+    /// prefill's side alone, and books the decode it names at that
+    /// decode's send. No decode call goes over a link, so the placement's
+    /// decode never stands chosen ([`Placement::decode_chosen`]). Any
+    /// other pair is asked for both its sides at once. An encode request is its
     /// pair's one ask, with its items; three lists with no item are asked
     /// as their pair. A request over no list is not asked, nor one that
     /// states items over other lists than an encode request's three, nor
@@ -229,11 +234,11 @@ fn frame<G: Generation>(
     // Ahead of the making: a request that is not asked is made once, in
     // its own engine's call. What the handle refuses of a request is known
     // of the wait and of the request's demands, before anything is made.
-    let sendable = || {
+    let link_takes = || {
         let demands = request.demands;
         DecisionGuard::<&'static InProcess>::sendable_stating(link, budget_micros, demands)
     };
-    if declined || !link.stands() || sendable().is_err() {
+    if declined || !link.stands() || link_takes().is_err() {
         return None;
     }
     let digest: [u8; 8];
@@ -273,10 +278,17 @@ fn frame<G: Generation>(
             &digest
         }
     };
-    Some(match request.encode {
+    let (mut asked, left_out) = match request.encode {
         Some(items) => wire::encode_request(&stated, items),
         None => wire::request(&stated, named),
-    })
+    };
+    // The word of a later decode is older than protocol 2, and a controller
+    // of protocol 1 may predate it: a pair states its decode later where a
+    // demand is stated, over a session of protocol 2 or a later one. The
+    // welcome is read behind the request's own word: a frame that states
+    // no later decode takes no lock of the link for it.
+    asked.decode_later = stated.constraints.decode_later && reads_demands(link.welcome().protocol);
+    Some((asked, left_out))
 }
 
 /// The workers of `lists` among `tried`, each by the id of its record as

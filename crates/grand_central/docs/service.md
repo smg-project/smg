@@ -445,7 +445,8 @@ let placement = asked.place(&request)?;
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
-- A pair is asked for both its sides at once, so the placement's decode never stands chosen.
+- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. The controller then books the decode at its send.
+- No decode call crosses a link yet. `decode_chosen` answers `false` on such a placement, though nothing is booked for its decode until that decode's send. A host that keeps the placement whole says that send before the prefill's end.
 - An `Asked` that is dropped unplaced releases the answer's lease.
 
 ## Following a controller's workers

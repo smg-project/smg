@@ -3769,8 +3769,10 @@ so a standby and a watcher hold it. A worker whose row states none meets no dema
 for media by reference or for a way to decide a constraint. It takes a request of any size.
 
 Five things differ there from a gateway's own process (section 8.2). The first three are open under
-rule 6. The last two stand only behind a frame that states its later decode, which the crate's own
-client states for no request.
+rule 6. The last two stand only behind a frame that states its later decode. The crate's placing
+call states it (section 11), for a pair that names its worker too, so the fourth stands for such a
+request. The fifth waits for a decode call over a link, which the crate's client does not make
+yet.
 
 - **The route's rule is not asked.** It is the gateway's own code and no frame states it yet, so
   the number counts a worker that rule refuses. It ends when the rule crosses as section 11 plans
@@ -4280,7 +4282,11 @@ The crate holds the gateway's call for a single request (`InProcess::place_asked
 the gateway states its request once for each half. One call asks the controller once. The route's
 own rule is asked of the answer's targets and crosses in no frame yet: where none of them can be
 sent to, the answer's lease is released and the gateway's own engine decides. A pair is asked at
-its prefill, for both sides at once. What the gateway states beside a pair's lists crosses in no
+its prefill, for both sides at once. Where the gateway's document picks the decode behind the
+prefill and the request asks its decode again, the pair's frame states the later decode over a
+session of protocol 2 or later: the controller issues the prefill alone and books the decode at
+its send. The decode call is not asked over a link yet. What the gateway
+states beside a pair's lists crosses in no
 frame either, and is read of the answer's targets the same way: the places a side may take, the
 gateway's vetoes, its pair classes and its admission. An encode request is its pair's one ask and
 states its items. Each item's encoder is read against the gateway's own word of its encoders the

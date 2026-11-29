@@ -1047,11 +1047,11 @@ mod linked {
         .await;
     }
 
-    /// No link asks a decode later: the link's request drops the word,
-    /// so its controller issues both sides, and the handle owes the
-    /// decode its dispatch or its release. A decode call on such a
-    /// handle is refused as not chosen, and nothing crosses the link
-    /// for it.
+    /// A handle asked over a link asks no decode later: the link's
+    /// request drops the word, so its controller issues both sides, and
+    /// the handle owes the decode its dispatch or its release. A decode
+    /// call on such a handle is refused as not chosen, and nothing
+    /// crosses the link for it.
     #[tokio::test(start_paused = true)]
     async fn a_linked_pair_asked_with_its_decode_later_is_held_as_issued_and_takes_no_call() {
         let now = Instant::now();

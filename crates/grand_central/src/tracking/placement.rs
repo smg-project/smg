@@ -438,6 +438,13 @@ impl Placement<'_> {
     /// the prefill's end. A host asks it ahead of [`Self::decode_again`]:
     /// where it answers `false` that call is refused by name with no
     /// decision made, so the host states no request again.
+    ///
+    /// `false` too on a placement a controller's answer made, whatever its
+    /// decode stands as: no decode call goes over a link. Where its frame
+    /// stated a later decode, the decode is filed chosen at the controller
+    /// and booked at its send. The order of [`Self::decode_again`] holds
+    /// there: a host that keeps the placement whole says the decode's send
+    /// before the prefill's end.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         self.held.guard().is_some_and(DecisionGuard::decode_chosen)
