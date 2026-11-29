@@ -848,3 +848,78 @@ fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
         );
     }
 }
+
+/// The pairs that six first selections of a salted one-image references
+/// request place on the PD pool `registry`, as sorted pairs of URLs.
+async fn salted_refs_pairs(
+    registry: &Arc<WorkerRegistry>,
+) -> Result<Vec<(String, String)>, Response> {
+    let stage = round_robin_pd_stage(Arc::clone(registry));
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let body = serde_json::json!({
+            "model": "test-model",
+            "text": "Hello",
+            "sampling_params": {"n": 1},
+            "cache_salt": "tenant-a"
+        });
+        let mut ctx = prepared_ctx_of(Arc::clone(registry), None, body);
+        ctx.state.preparation = Some(PreparationOutput::Generate {
+            original_text: None,
+            token_ids: vec![7; 3],
+        });
+        ctx.state.multimodal_refs = Some(refs_plan(false));
+        stage.execute(&mut ctx).await?;
+        let pair = selected(ctx.state.workers.as_ref().expect("a pair is selected"));
+        seen.push((pair[0].clone(), pair[1].clone()));
+        ctx.state.pd_prefill_guard = None;
+    }
+    seen.sort();
+    seen.dedup();
+    Ok(seen)
+}
+
+/// A stripped references side falls back to a language-model-only decode
+/// only on a prefill that returns the media identity. Only a fallback pair
+/// that applies the request's fields counts. Here the prefill on NIXL lacks
+/// the salt, so no fallback pair takes the salted request. The pool is then
+/// used as it is, as with no prefill on NIXL: the request goes to the pair
+/// that applies the salt, and the dispatch names the gap.
+#[tokio::test]
+async fn a_stripped_refs_fallback_counts_only_the_pairs_that_apply_the_fields() {
+    let salt_label = (CACHE_PARTITION_FIELDS_LABEL, "cache_salt");
+    let prefill = |port, connector, fields: bool| {
+        let mut labels = with_refs(VISION_ENCODER);
+        if fields {
+            labels.push(salt_label);
+        }
+        (port, WorkerType::Prefill, labels, connector, None)
+    };
+    let mut lm_only = NO_VISION_ENCODER.to_vec();
+    lm_only.push(salt_label);
+    let registry = refs_pool(
+        "test-model",
+        &[
+            prefill(9741, Some(NIXL_CONNECTOR), false),
+            prefill(9742, None, true),
+            (
+                9743,
+                WorkerType::Decode,
+                lm_only,
+                Some(NIXL_CONNECTOR),
+                None,
+            ),
+        ],
+    );
+    let pairs = match salted_refs_pairs(&registry).await {
+        Ok(pairs) => pairs,
+        Err(response) => panic!("no pair placed: {:?}", refusal_code(response).await),
+    };
+    assert_eq!(
+        pairs,
+        vec![(
+            "grpc://127.0.0.1:9742".to_string(),
+            "grpc://127.0.0.1:9743".to_string()
+        )]
+    );
+}

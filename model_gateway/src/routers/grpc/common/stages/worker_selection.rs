@@ -2804,9 +2804,11 @@ impl WorkerSelectionStage {
         // Membership's answer and the media demand's, never the attempt's
         // exclusions (the ledger): a tried fallback pair still counts, as the
         // context refusal judges by it too. A MoRI-IO decode is no fallback:
-        // the dispatch refuses it.
+        // the dispatch refuses it. A side that does not give the request's
+        // cache partition fields to its engine is no fallback either.
         let fallback_side = |worker: &dyn Worker| {
             takes_refs(worker)
+                && partition.met_by(worker)
                 && match worker.worker_type() {
                     WorkerType::Prefill => {
                         prefill_vision_capable(worker) && returns_identity(worker)
