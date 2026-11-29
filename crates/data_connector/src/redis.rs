@@ -1,6 +1,11 @@
 //! Redis storage implementation using RedisStore helper
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -482,6 +487,221 @@ fn index_count(limit: usize, behind_cursor: bool) -> isize {
     isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
 }
 
+/// The fewest rows a list read asks behind a batch that held an expired row.
+const EXPIRED_STRIDE: usize = 32;
+
+/// One read of a conversation's index.
+struct Links {
+    /// The ids in the order of the read: from the cursor on where the index holds it
+    /// (the cursor and the links that share its score first), else from the start.
+    ids: Vec<String>,
+    /// The index holds the cursor of the read.
+    behind_cursor: bool,
+    /// The index answered every id asked for, so it may hold more.
+    full: bool,
+}
+
+/// The two reads of the store behind a list read, so that a test drives [`list_walk`]
+/// against a scripted index.
+trait LinkReads {
+    /// Whether the read runs newest first.
+    fn newest_first(&self) -> bool;
+
+    /// One read of the index for `count` links behind `after`: [`index_count`] ids.
+    fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+    ) -> impl Future<Output = ConversationItemResult<Links>> + Send;
+
+    /// Appends the rows of `ids` that are still there, none past `limit` rows in `items`,
+    /// and answers how many were there.
+    fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> impl Future<Output = ConversationItemResult<usize>> + Send;
+}
+
+/// The ids a list read keeps of one read of the index, `count` at most behind the
+/// cursor, and whether the index may hold more behind them: it answered every id asked
+/// for, or the cut dropped ids behind the kept ones.
+fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) {
+    let Links {
+        mut ids,
+        behind_cursor,
+        full,
+    } = links;
+    let Some(cursor) = cursor.filter(|_| behind_cursor) else {
+        ids.truncate(count);
+        return (ids, full);
+    };
+    let behind = ids
+        .iter()
+        .position(|id| id == cursor)
+        .map_or(ids.len(), |at| at + 1);
+    let more = full || ids.len() - behind > count;
+    (ids.into_iter().skip(behind).take(count).collect(), more)
+}
+
+/// A list read over `reads`: `limit` rows behind `after`. The first batch is the whole
+/// read unless it held a row that expired: such a row leaves its link in the index, so
+/// a batch can come back short while live rows follow it. The read then goes on behind
+/// the last link it read, and only then, so a read that met no expired row asks
+/// nothing more. A further batch asks the rows owed, [`EXPIRED_STRIDE`] at least. A
+/// link written again between two batches comes back behind the cursor: its row is
+/// listed once, the batch that read it again is short by it as by an expired row, and
+/// the next batch starts behind the last link read, so it is not read a third time.
+/// A further batch that brings no live row ends the read, also one whose every link is
+/// listed already: a run of expired rows that fills one reads as the end of the list,
+/// and an index whose rows all expired is not walked to its end. Each further batch
+/// that does not end the read brought a new row and left the count short, so a read
+/// asks `limit` further batches at most.
+/// Newest first, a batch that held a live row and ends in an expired one ends the read
+/// too: retention takes rows in link order, so nothing older is live.
+async fn list_walk<R: LinkReads + Send>(
+    reads: &mut R,
+    mut after: Option<String>,
+    limit: usize,
+) -> ConversationItemResult<Vec<ConversationItem>> {
+    let mut items: Vec<ConversationItem> = Vec::new();
+    let mut count = limit;
+    let mut first = true;
+    loop {
+        let links = reads.links(after.as_deref(), count).await?;
+        // A caller's cursor the index does not hold reads from the start; the read's
+        // own, a link that left the index meanwhile, ends the read.
+        if !first && !links.behind_cursor {
+            break;
+        }
+        let (mut ids, more) = cut(links, after.as_deref(), count);
+        // The links this batch read: one that brings no new row leaves the batch short.
+        let read = ids.len();
+        // The last link read where the drop takes it: the next batch starts behind it.
+        let mut listed_last = None;
+        if !first {
+            // A link written again between two batches is read twice: its row is listed once.
+            let listed: HashSet<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+            if ids.last().is_some_and(|id| listed.contains(id.as_str())) {
+                listed_last = ids.pop();
+            }
+            ids.retain(|id| !listed.contains(id.as_str()));
+        }
+        if ids.is_empty() {
+            break;
+        }
+        let live = reads.rows(&ids, &mut items, limit).await?;
+        let owed = limit.saturating_sub(items.len());
+        let short = live < read;
+        let run_of_expired = !first && live == 0;
+        // Newest first, nothing older than an expired row is live where retention took it:
+        // a batch that held a live row and ends in an expired one ends the read. Its last
+        // link was live where the last row built is its own: a batch that owes rows built
+        // every live row it read.
+        let expired_tail =
+            reads.newest_first() && live > 0 && items.last().map(|item| &item.id.0) != ids.last();
+        if owed == 0 || !more || !short || run_of_expired || expired_tail {
+            break;
+        }
+        after = listed_last.or_else(|| ids.into_iter().next_back());
+        count = owed.max(EXPIRED_STRIDE);
+        first = false;
+    }
+    Ok(items)
+}
+
+/// The store's reads of one list read: a conversation's index and the rows of its
+/// links, on one connection.
+struct IndexReads<'a> {
+    storage: &'a RedisConversationItemStorage,
+    conn: Connection,
+    key: String,
+    order: SortOrder,
+}
+
+impl LinkReads for IndexReads<'_> {
+    fn newest_first(&self) -> bool {
+        self.order == SortOrder::Desc
+    }
+
+    async fn links(&mut self, after: Option<&str>, count: usize) -> ConversationItemResult<Links> {
+        let mut min = "-inf".to_string();
+        let mut max = "+inf".to_string();
+        let mut behind_cursor = false;
+
+        if let Some(after_id) = after {
+            let score: Option<f64> = self
+                .conn
+                .zscore(&self.key, after_id)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?;
+            if let Some(s) = score {
+                behind_cursor = true;
+                match self.order {
+                    SortOrder::Asc => min = s.to_string(),
+                    SortOrder::Desc => max = s.to_string(),
+                }
+            }
+        }
+
+        let fetch_limit = index_count(count, behind_cursor);
+
+        let ids: Vec<String> = match self.order {
+            SortOrder::Asc => self
+                .conn
+                .zrangebyscore_limit(&self.key, min, max, 0, fetch_limit)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?,
+            SortOrder::Desc => self
+                .conn
+                .zrevrangebyscore_limit(&self.key, max, min, 0, fetch_limit)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?,
+        };
+        let full = isize::try_from(ids.len()).is_ok_and(|n| n >= fetch_limit);
+
+        Ok(Links {
+            ids,
+            behind_cursor,
+            full,
+        })
+    }
+
+    async fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> ConversationItemResult<usize> {
+        let mut pipe = redis::pipe();
+        for iid in ids {
+            pipe.hgetall(self.storage.item_key(iid));
+        }
+
+        let results: Vec<HashMap<String, String>> = pipe
+            .query_async(&mut self.conn)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+
+        // A further batch reads more rows than the read owes: none is built past the count.
+        let mut live = 0;
+        items.reserve_exact(results.len().min(limit.saturating_sub(items.len())));
+        for (i, map) in results.into_iter().enumerate() {
+            if map.is_empty() {
+                continue;
+            }
+
+            live += 1;
+            if items.len() < limit {
+                items.push(self.storage.build_item_from_map(&map, &ids[i])?);
+            }
+        }
+
+        Ok(live)
+    }
+}
+
 /// The sorted-set score of a conversation link: `added_at` in milliseconds, with the
 /// microseconds as the fraction. Links a microsecond apart keep their order (on whole
 /// milliseconds they tied, and Redis orders a tie by the member, the random item id); a
@@ -661,76 +881,15 @@ impl ConversationItemStorage for RedisConversationItemStorage {
     ) -> ConversationItemResult<Vec<ConversationItem>> {
         let cid = conversation_id.0.as_str();
         let key = self.conv_items_key(cid);
-        let mut conn = self.conn().await?;
+        let conn = self.conn().await?;
 
-        let mut min = "-inf".to_string();
-        let mut max = "+inf".to_string();
-        let mut cursor_score: Option<f64> = None;
-        let mut cursor_id: Option<String> = None;
-
-        if let Some(after_id) = &params.after {
-            let score: Option<f64> = conn
-                .zscore(&key, after_id)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?;
-            if let Some(s) = score {
-                cursor_score = Some(s);
-                cursor_id = Some(after_id.clone());
-                match params.order {
-                    SortOrder::Asc => min = s.to_string(),
-                    SortOrder::Desc => max = s.to_string(),
-                }
-            }
-        }
-
-        let fetch_limit = index_count(params.limit, cursor_score.is_some());
-
-        let item_ids: Vec<String> = match params.order {
-            SortOrder::Asc => conn
-                .zrangebyscore_limit(&key, min, max, 0, fetch_limit)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?,
-            SortOrder::Desc => conn
-                .zrevrangebyscore_limit(&key, max, min, 0, fetch_limit)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?,
+        let mut reads = IndexReads {
+            storage: self,
+            conn,
+            key,
+            order: params.order,
         };
-
-        let item_ids: Vec<String> = if let (Some(_), Some(ref c_id)) = (cursor_score, &cursor_id) {
-            item_ids
-                .into_iter()
-                .skip_while(|id| id != c_id)
-                .skip(1)
-                .take(params.limit)
-                .collect()
-        } else {
-            item_ids.into_iter().take(params.limit).collect()
-        };
-
-        if item_ids.is_empty() {
-            return Ok(Vec::<ConversationItem>::new());
-        }
-
-        let mut pipe = redis::pipe();
-        for iid in &item_ids {
-            pipe.hgetall(self.item_key(iid));
-        }
-
-        let results: Vec<HashMap<String, String>> = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(ConversationItemStorageError::from_redis)?;
-
-        let mut items: Vec<ConversationItem> = Vec::with_capacity(results.len());
-        for (i, map) in results.into_iter().enumerate() {
-            if map.is_empty() {
-                continue;
-            }
-
-            items.push(self.build_item_from_map(&map, &item_ids[i])?);
-        }
-
-        Ok(items)
+        list_walk(&mut reads, params.after, params.limit).await
     }
 
     async fn get_item(
