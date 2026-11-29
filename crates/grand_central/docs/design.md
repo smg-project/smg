@@ -4216,6 +4216,13 @@ On main the controller's half is served (section 10.1): `Decide`, `Session` in p
 `WatchWorkers`. No gateway calls it: the gateway has no option for a controller's address, and
 the document is not pushed yet.
 
+The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
+`Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
+the gateway states its request once for each half. One call asks the controller once. The route's
+own rule is asked of the answer's targets and crosses in no frame yet: where none of them can be
+sent to, the answer's lease is released and the gateway's own engine decides. A pair and an encode
+request are not asked yet.
+
 ## 12. User stages **[partly]**
 
 | Way | On main |

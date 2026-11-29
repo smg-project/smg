@@ -70,6 +70,8 @@ pub use in_process::membership::Members;
 pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffinity};
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
+#[cfg(feature = "client")]
+pub use in_process::place::Asked;
 #[cfg(feature = "in-process")]
 pub use in_process::place::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Unplaced, WorkerRule};
 #[cfg(feature = "in-process")]

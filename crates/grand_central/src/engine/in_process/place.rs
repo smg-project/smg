@@ -63,7 +63,14 @@
 //! ([`decode_again`]). Its caller states the request again, and the
 //! request is made of that anew: its routing value derived and its prompt's
 //! blocks hashed a second time.
+//!
+//! A host that runs under a controller asks the controller for a single
+//! request's worker over its link, in two halves around the wait
+//! (`InProcess::place_asked`, under the feature `client`), and this call
+//! decides the request where the controller gives no answer.
 
+#[cfg(feature = "client")]
+mod asked;
 mod decode_again;
 mod encode;
 mod pair;
@@ -80,6 +87,8 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
+#[cfg(feature = "client")]
+pub use self::asked::Asked;
 use super::{
     encode::{splits, EncodeLists},
     InProcess, LendsLists, Loaded, WorkerLists,
