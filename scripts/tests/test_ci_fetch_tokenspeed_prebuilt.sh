@@ -282,7 +282,118 @@ test_cuda_toolkit_is_cached_and_linked_when_present() {
     local out; out="$(run_fetch "$T/opt" 100 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-local")"
     assert_link_into "$T/usr-local/cuda-13.0" "$CACHE/$TAG"
     assert_file "$T/usr-local/cuda-13.0/bin/nvcc"
+    assert_file "$T/usr-local/cuda/bin/nvcc"
+    assert_contains "$(cat "$CACHE/$TAG/.complete")" "schema=2"
+    assert_contains "$(cat "$CACHE/$TAG/.complete")" "cuda=present"
     assert_contains "$out" "Linked cached CUDA 13.0 toolkit"
+}
+
+# Pre-#8969 NVMe cache entries have an empty .complete and no cuda-13.0 dir.
+# The fetch script must treat them as stale once, repopulate with CUDA 13.0,
+# and then serve subsequent jobs from cache with shared read-only symlinks.
+test_legacy_cache_entry_without_schema_repopulates_cuda_toolkit() {
+    setup
+    mkdir -p "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin"
+    printf '#!/bin/sh\necho "Cuda compilation tools, release 13.0"\n' > "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+    chmod +x "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+    # Simulate a pre-#8969 warm node cache entry: valid smg-ci + empty .complete, no cuda-13.0.
+    mkdir -p "$CACHE/$TAG/smg-ci/.venv/bin"
+    cp "$FAKE_IMAGE_ROOT/opt/smg-ci/.venv/bin/python" "$CACHE/$TAG/smg-ci/.venv/bin/python"
+    cp "$FAKE_IMAGE_ROOT/opt/smg-ci/tokenspeed.ref" "$CACHE/$TAG/smg-ci/tokenspeed.ref"
+    : > "$CACHE/$TAG/.complete"
+
+    local out; out="$(run_fetch "$T/opt-a" 100 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-a")"
+    assert_eq 1 "$(pull_count)" "legacy cache entry repopulated once"
+    assert_contains "$out" "missing required payload or CUDA metadata"
+    assert_contains "$out" "Linked cached CUDA 13.0 toolkit"
+    assert_link_into "$T/usr-a/cuda-13.0" "$CACHE/$TAG"
+    assert_file "$T/usr-a/cuda-13.0/bin/nvcc"
+    assert_file "$T/usr-a/cuda/bin/nvcc"
+
+    # Next job on the same node hits cache with zero docker calls and shares CUDA read-only.
+    : > "$FAKE_DOCKER_LOG"
+    local out2; out2="$(run_fetch "$T/opt-b" 200 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-b")"
+    assert_eq "" "$(cat "$FAKE_DOCKER_LOG")" "no docker calls after legacy upgrade"
+    assert_contains "$out2" "cache hit"
+    assert_contains "$out2" "Linked cached CUDA 13.0 toolkit"
+    assert_eq "$(readlink "$T/usr-a/cuda-13.0")" "$(readlink "$T/usr-b/cuda-13.0")" "CUDA toolkit shared read-only"
+}
+
+# An entry whose .complete claims cuda=present but whose cuda-13.0/bin/nvcc is
+# missing must be repopulated rather than silently forcing apt installs.
+test_hollow_cuda_dir_in_present_entry_is_repopulated() {
+    setup
+    mkdir -p "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin"
+    printf '#!/bin/sh\necho "Cuda compilation tools, release 13.0"\n' > "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+    chmod +x "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+    run_fetch "$T/opt-a" 100 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-a" > /dev/null
+    rm -rf "$CACHE/$TAG/cuda-13.0/bin/nvcc"
+    : > "$FAKE_DOCKER_LOG"
+
+    local out; out="$(run_fetch "$T/opt-b" 200 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-b")"
+    assert_eq 1 "$(pull_count)" "hollow cuda dir triggered repopulate"
+    assert_file "$T/usr-b/cuda-13.0/bin/nvcc"
+    assert_contains "$out" "Linked cached CUDA 13.0 toolkit"
+}
+
+# Older or custom carriers lacking /usr/local/cuda-13.0 record cuda=absent so
+# subsequent jobs still hit cache (no repeated pulls) and fall back to apt.
+test_carrier_without_cuda_caches_absent_state_without_repulling() {
+    setup
+    local out1; out1="$(run_fetch "$T/opt-a" 100 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-a")"
+    assert_eq 1 "$(pull_count)" "initial pull for carrier without CUDA"
+    assert_contains "$(cat "$CACHE/$TAG/.complete")" "cuda=absent"
+    assert_no_file "$T/usr-a/cuda-13.0"
+    assert_contains "$out1" "Prebuilt payload installed"
+
+    : > "$FAKE_DOCKER_LOG"
+    local out2; out2="$(run_fetch "$T/opt-b" 200 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-b")"
+    assert_eq "" "$(cat "$FAKE_DOCKER_LOG")" "warm cache hit without re-pull"
+    assert_contains "$out2" "cache hit"
+    assert_no_file "$T/usr-b/cuda-13.0"
+}
+
+# Do not overwrite an existing nvcc under cuda-13.0, and never nest a symlink
+# inside a pre-existing real /usr/local/cuda directory.
+test_cuda_symlink_respects_existing_nvcc_and_non_symlink_cuda_dir() {
+    setup
+    mkdir -p "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin"
+    printf '#!/bin/sh\necho "cached nvcc"\n' > "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+    chmod +x "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+
+    # Case A: runner already has cuda-13.0/bin/nvcc — leave it untouched.
+    mkdir -p "$T/usr-existing/cuda-13.0/bin"
+    printf '#!/bin/sh\necho "host nvcc"\n' > "$T/usr-existing/cuda-13.0/bin/nvcc"
+    chmod +x "$T/usr-existing/cuda-13.0/bin/nvcc"
+    run_fetch "$T/opt-a" 100 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-existing" > /dev/null
+    [ ! -L "$T/usr-existing/cuda-13.0" ] || { echo "FAIL: existing cuda-13.0 was replaced"; exit 1; }
+    assert_eq "host nvcc" "$("$T/usr-existing/cuda-13.0/bin/nvcc")"
+
+    # Case B: runner has a real (non-symlink) /usr/local/cuda dir without nvcc.
+    mkdir -p "$T/usr-realdir/cuda/include"
+    run_fetch "$T/opt-b" 200 TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-realdir" > /dev/null
+    assert_link_into "$T/usr-realdir/cuda-13.0" "$CACHE/$TAG"
+    [ ! -L "$T/usr-realdir/cuda" ] || { echo "FAIL: real cuda dir replaced"; exit 1; }
+    assert_no_file "$T/usr-realdir/cuda/cuda-13.0"
+}
+
+# When job-local fallback fails on GITHUB_ENV write, abort_install must also
+# remove the cuda-13.0 / cuda symlinks so no dangling symlinks survive.
+test_unwritable_github_env_rolls_back_job_local_cuda_link() {
+    setup
+    mkdir -p "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin"
+    printf '#!/bin/sh\necho "Cuda compilation tools, release 13.0"\n' > "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+    chmod +x "$FAKE_IMAGE_ROOT/usr/local/cuda-13.0/bin/nvcc"
+    : > "$T/not-a-dir"
+    CACHE="$T/not-a-dir/cache"
+
+    local out; out="$(run_fetch "$T/opt" 100 \
+        TOKENSPEED_PREBUILT_CUDA_ROOT="$T/usr-local" \
+        GITHUB_ENV="$T/nonexistent/github.env")"
+    assert_contains "$out" "lane will install nightly wheels"
+    assert_no_file "$T/opt/smg-ci"
+    assert_no_file "$T/usr-local/cuda-13.0"
+    assert_no_file "$T/usr-local/cuda"
 }
 
 tests=(
@@ -301,6 +412,11 @@ tests=(
     test_stale_job_dirs_are_swept
     test_superseded_tag_dirs_are_swept_after_seven_days
     test_cuda_toolkit_is_cached_and_linked_when_present
+    test_legacy_cache_entry_without_schema_repopulates_cuda_toolkit
+    test_hollow_cuda_dir_in_present_entry_is_repopulated
+    test_carrier_without_cuda_caches_absent_state_without_repulling
+    test_cuda_symlink_respects_existing_nvcc_and_non_symlink_cuda_dir
+    test_unwritable_github_env_rolls_back_job_local_cuda_link
 )
 # Optional: name one or more tests on the command line to run only those.
 [ $# -eq 0 ] || tests=("$@")
