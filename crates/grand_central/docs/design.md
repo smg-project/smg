@@ -708,6 +708,11 @@ Who writes it: the health checker (status), the load monitor (overload, liveness
 load guard (the in-flight counters), request outcomes (the circuit breaker). A controller serves no
 request: the leases its store holds on file write the in-flight counter there (`HostCount`).
 
+A pool's overload regime (`OverloadRegime`) counts the overload flags that stand over the workers a
+decision may take before the overload veto: the veto refuses none of them, some, or every one. A
+controller's leader tells it for each model and zone on `WatchRegime`, read off the worker objects
+as a decision reads them. The stock controller hands a decision no regime.
+
 These are the main writers, not all of them. The status is also written at a drain, at a
 registration's activation, by the registry itself where a worker leaves or comes from a peer's
 record, and, on a host that follows a controller, by its worker host, which lays each status it
@@ -3651,7 +3656,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | `Leader` | anyone | served by every replica |
 | `Replicate` (stream) | a standby follows the leader | served |
 | `StepDown` | an operator hands the leader's lease over | served by the leader: a bounded wait for one standby to hold the log's head, then the lease is released, and the answer comes once the replica leads no more. A named successor is not served |
-| `WatchRegime` (stream) | | not served |
+| `WatchRegime` (stream) | an autoscaler follows the overload word of each model and zone | served by the leader |
 
 A `Decide` request of the single phase is decided on one of a fixed set of threads (the model
 picks the thread) by `InProcess::decide_without_lease`, over the list of the model's workers

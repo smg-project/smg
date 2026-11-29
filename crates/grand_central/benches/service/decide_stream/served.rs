@@ -15,11 +15,15 @@ use std::{
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, ShadowSpec},
     engine::Role,
-    service::controller::{Config, Controller, Listener, Scope, State},
+    service::{
+        controller::{Config, Controller, Listener, Scope, State, PRINCIPAL_ENTRY},
+        proto::{grand_central_client::GrandCentralClient, RegimeRequest},
+    },
     store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
     worker_host::{Members, Objects},
 };
-use tokio::{runtime, sync::oneshot};
+use tokio::{runtime, sync::oneshot, task::JoinSet};
+use tonic::{metadata::AsciiMetadataValue, Request};
 
 use super::{filled, model, threads::RUNTIME, Fleet, Shape};
 
@@ -84,6 +88,12 @@ fn listener(name: &str, scopes: &[Scope]) -> Listener {
 /// asks its members' loads once an hour: at the default interval a poll of
 /// the whole fleet can fall inside a counted window, and its allocator
 /// calls would be read as the decisions'.
+///
+/// Under the regime streams' knob ([`regimes`]) every row's monitor polls
+/// each second, a counted row's too, so that its streams are told at
+/// their shortest interval. Its count then holds the monitor's polls and
+/// the streams' ticks beside the decisions: it is read with four streams
+/// against none, over runs of one length.
 fn config(shape: Shape) -> Config {
     let mut config = Config::of(
         "bench-controller".to_owned(),
@@ -100,7 +110,20 @@ fn config(shape: Shape) -> Config {
     if shape.counted {
         config.load_poll_interval = Duration::from_secs(3_600);
     }
+    if regimes().is_some() {
+        config.load_poll_interval = Duration::from_secs(1);
+    }
     config
+}
+
+/// The regime streams a run holds open beside its rows, where
+/// `DECIDE_STREAM_REGIMES` names a count: the load monitor then polls every
+/// second, and each stream is told every model at that interval, the
+/// shortest a stream is given. A count of 0 opens none under the same
+/// monitor: the row a count of four is read beside.
+fn regimes() -> Option<usize> {
+    let count = env::var("DECIDE_STREAM_REGIMES").ok()?;
+    Some(count.parse().expect("a count of regime streams"))
 }
 
 /// The band of each of `members` rows, a band a request above the one
@@ -266,12 +289,20 @@ pub(super) fn serve(shape: Shape) -> Served {
                 controller
                     .identity_as_told("gateway")
                     .expect("a listener of the configuration");
+                if regimes().is_some() {
+                    controller
+                        .identity_as_told("control")
+                        .expect("a listener of the configuration");
+                }
                 let store = controller.store();
                 fill(&store, &controller.workers(), shape);
-                let addr = controller
-                    .addresses()
+                let addresses = controller.addresses();
+                let addr = addresses
                     .of(Scope::Gateway)
                     .expect("the gateway scope is mounted");
+                let control = addresses
+                    .of(Scope::Control)
+                    .expect("the control scope is mounted");
                 let mut readiness = controller.readiness();
                 let (stop, stopped) = oneshot::channel::<()>();
                 let serving = controller.serve(async {
@@ -280,9 +311,34 @@ pub(super) fn serve(shape: Shape) -> Served {
                 });
                 let told = async {
                     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                    // The regime streams stand from here to the stop, read
+                    // on this runtime: their reader's work counts too.
+                    let mut watched = JoinSet::new();
+                    for _ in 0..regimes().unwrap_or(0) {
+                        let mut client = GrandCentralClient::connect(format!("http://{control}"))
+                            .await
+                            .expect("the control listener accepts");
+                        let mut asked = Request::new(RegimeRequest::default());
+                        asked.metadata_mut().insert(
+                            PRINCIPAL_ENTRY,
+                            AsciiMetadataValue::from_static("bench-autoscaler"),
+                        );
+                        let opened = client.watch_regime(asked).await;
+                        let mut frames = opened.expect("a regime stream opens").into_inner();
+                        watched.spawn(async move {
+                            let mut told = 0_u64;
+                            while let Ok(Some(_)) = frames.message().await {
+                                told += 1;
+                            }
+                            assert!(told > 0, "a regime stream tells at its open");
+                        });
+                    }
                     ready
                         .send((addr, store, stop))
                         .expect("the bench waits for the address");
+                    while let Some(read) = watched.join_next().await {
+                        read.expect("a regime stream's reader ends cleanly");
+                    }
                 };
                 let (served, ()) = tokio::join!(serving, told);
                 served.expect("a clean stop");
