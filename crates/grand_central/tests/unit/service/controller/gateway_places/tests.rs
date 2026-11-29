@@ -8,14 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::{identity::basic::Worker, registry::WorkerRegistry, test_support::ready_worker};
+use smg_worker::registry::WorkerRegistry;
 
 use super::{Asking, GatewayPlaces, Held, Taken};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{SUBSET_HINT, WIRES},
-        in_process::{InProcess, PoolMembers},
+        in_process::InProcess,
         view::{Role, WireModes, WorkerId},
     },
     service::{controller::wire::Checked, proto},
@@ -40,20 +40,6 @@ fn engine(name: &str) -> InProcess {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
     InProcess::new(AppliedSpec::validate(&document).expect("it validates"))
-}
-
-/// A list of `workers` ready worker objects.
-fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
-    (0..workers)
-        .map(|at| ready_worker(&format!("http://worker-{at}:8000"), MODEL))
-        .collect()
-}
-
-/// An engine and its value of a list of `workers` worker objects.
-fn list(workers: usize) -> (InProcess, PoolMembers) {
-    let engine = engine("round_robin");
-    let members = engine.pool_members(&pool(workers));
-    (engine, members)
 }
 
 /// A worker every gateway dials on `wires`.
@@ -142,24 +128,14 @@ fn whole() -> Answer {
 
 /// What `asking` may take of a list whose workers state `reach`, under
 /// `vetoes` on the workers at those places: each a place and whether its
-/// hold stands. They are handed by worker id, as a publication hands them.
-fn taken(reach: &[Reach], asking: Asking, vetoes: &[(usize, bool)]) -> Answer {
-    let (engine, members) = list(reach.len());
-    let records = members.records(engine.standing_spec(), engine.clock());
-    let ids = records.ids();
-    let mut vetoes: Vec<StandingVeto> = vetoes
-        .iter()
-        .map(|&(place, held)| StandingVeto {
-            id: ids[place],
-            held,
-        })
-        .collect();
-    vetoes.sort_unstable_by_key(|veto| veto.id);
+/// hold stands, as a publication's reader hands them over the list.
+fn taken(reach: &[Reach], asking: Asking, vetoes: &[(u32, bool)]) -> Answer {
     let reach = ListReach::new(reach.iter().copied());
+    let vetoes = vetoes
+        .iter()
+        .map(|&(place, held)| StandingVeto { place, held });
     let mut buffers = GatewayPlaces::default();
-    buffers
-        .taken(&reach, records, asking, vetoes.into_iter())
-        .into()
+    buffers.taken(&reach, asking, vetoes).into()
 }
 
 /// Every gateway dials the list whole, no veto stands and the stated wires
@@ -306,8 +282,7 @@ fn a_standing_veto_holds_its_workers_position_back() {
     );
 }
 
-/// A veto on a worker that is no place says nothing. Neither does a veto
-/// on a worker the list does not hold.
+/// A veto on a worker that is no place says nothing.
 #[test]
 fn a_veto_on_a_worker_that_is_no_place_says_nothing() {
     let reach = [any(HTTP), local(OTHER, HTTP), any(GRPC), any(HTTP)];
@@ -316,72 +291,6 @@ fn a_veto_on_a_worker_that_is_no_place_says_nothing() {
         taken(&reach, stating(ASKER, HTTP), &vetoes),
         held(Some(&[0, 3]), &[3], &[3])
     );
-
-    let (engine, members) = list(2);
-    let records = members.records(engine.standing_spec(), engine.clock());
-    let reach = ListReach::new([any(HTTP), any(HTTP)]);
-    let elsewhere = StandingVeto {
-        id: WorkerId(u64::MAX),
-        held: true,
-    };
-    let mut buffers = GatewayPlaces::default();
-    let answer = buffers.taken(&reach, records, plain(ASKER), [elsewhere].into_iter());
-    assert_eq!(Answer::from(answer), whole());
-}
-
-/// A gateway's vetoes come whole, whatever their workers serve: those on a
-/// worker the list does not hold stand under, between and above the list's
-/// ids, and each is passed over. One walk of the list's ids answers as a
-/// search for each veto does: with a veto beside every worker, where the
-/// walk goes on foot, and beside every thirteenth or sixty-seventh in id
-/// order, where it searches the workers between.
-#[test]
-fn vetoes_on_workers_the_list_does_not_hold_are_passed_over_wherever_they_fall() {
-    for (workers, every) in [(1, 1), (5, 1), (9, 1), (40, 1), (40, 13), (200, 67)] {
-        let (engine, members) = list(workers);
-        let records = members.records(engine.standing_spec(), engine.clock());
-        let reach = ListReach::new((0..workers).map(|_| any(HTTP)));
-        let mut by_id = records.ids().to_vec();
-        by_id.sort_unstable();
-        // Beside each chosen id the two ids next to it, which the list
-        // does not hold, and every third chosen worker itself.
-        let mut vetoes: Vec<StandingVeto> = Vec::new();
-        for (nth, &id) in by_id.iter().enumerate().step_by(every) {
-            let near = [id.0.wrapping_sub(1), id.0.wrapping_add(1)];
-            vetoes.extend(near.map(|near| StandingVeto {
-                id: WorkerId(near),
-                held: true,
-            }));
-            if nth % 3 == 0 {
-                vetoes.push(StandingVeto {
-                    id,
-                    held: nth % 2 == 0,
-                });
-            }
-        }
-        vetoes.extend([0, u64::MAX].map(|far| StandingVeto {
-            id: WorkerId(far),
-            held: false,
-        }));
-        vetoes.sort_unstable_by_key(|veto| veto.id);
-        vetoes.dedup_by_key(|veto| veto.id);
-        let by_search = |held: bool| {
-            let mut places: Vec<u32> = vetoes
-                .iter()
-                .filter(|veto| veto.held || !held)
-                .filter_map(|veto| records.place_of(veto.id))
-                .collect();
-            places.sort_unstable();
-            places
-        };
-        let mut buffers = GatewayPlaces::default();
-        let answer = buffers.taken(&reach, records, plain(ASKER), vetoes.iter().copied());
-        assert_eq!(
-            Answer::from(answer),
-            held(None, &by_search(false), &by_search(true)),
-            "{workers} workers, a veto beside every {every}"
-        );
-    }
 }
 
 /// A deciding thread asks frame after frame on the same buffers: a later
@@ -389,28 +298,26 @@ fn vetoes_on_workers_the_list_does_not_hold_are_passed_over_wherever_they_fall()
 /// narrows too and where it does not.
 #[test]
 fn a_later_frames_places_hold_nothing_of_an_earlier_frames() {
-    let (engine, members) = list(3);
-    let records = members.records(engine.standing_spec(), engine.clock());
-    let ids = records.ids();
     let mixed = ListReach::new([any(HTTP), any(GRPC), any(HTTP)]);
     let every = ListReach::new([any(HTTP), any(HTTP), any(HTTP)]);
     let vetoed = std::iter::once(StandingVeto {
-        id: ids[2],
+        place: 2,
         held: true,
     });
     let mut buffers = GatewayPlaces::default();
-    let first = buffers.taken(&mixed, records, stating(ASKER, HTTP), vetoed);
+    let first = buffers.taken(&mixed, stating(ASKER, HTTP), vetoed);
     assert_eq!(Answer::from(first), held(Some(&[0, 2]), &[2], &[2]));
     // Another gateway's frame over the same list: other places, no veto.
-    let second = buffers.taken(&mixed, records, stating(OTHER, GRPC), std::iter::empty());
+    let second = buffers.taken(&mixed, stating(OTHER, GRPC), std::iter::empty());
     assert_eq!(Answer::from(second), held(Some(&[1]), &[], &[]));
-    let third = buffers.taken(&every, records, plain(ASKER), std::iter::empty());
+    let third = buffers.taken(&every, plain(ASKER), std::iter::empty());
     assert_eq!(Answer::from(third), whole());
 }
 
 /// Over a list its holder lends, a veto written through the door a
 /// controller writes by holds its worker's position back. The veto names
-/// its worker by the row's id, which the lent list's records state, and
+/// its worker by the row's id, which the lent list's records state: the
+/// store's reader finds the worker's place by it. And
 /// the reach lent beside the list is of that list's places: a worker of
 /// another role stands in neither.
 #[test]
@@ -457,16 +364,19 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
     let doubts = store.gateway_veto_noted(OTHER, first, until, None, false, t0);
     assert_eq!((holds, doubts), (VetoWrite::Written, VetoWrite::Written));
     let standing = |gateway: GatewayId| -> Vec<StandingVeto> {
-        store.with_snapshot(|world| world.gateway_vetoes(gateway).standing_at(t0).collect())
+        store.with_snapshot(|world| {
+            let vetoes = world.gateway_vetoes(gateway);
+            vetoes.standing_among(records.by_id(), t0).collect()
+        })
     };
     let mut buffers = GatewayPlaces::default();
     // The asking gateway dials all three, and its hold stands on the third.
     let vetoes = standing(ASKER).into_iter();
-    let asker = buffers.taken(reach, records, plain(ASKER), vetoes);
+    let asker = buffers.taken(reach, plain(ASKER), vetoes);
     assert_eq!(Answer::from(asker), held(None, &[2], &[2]));
     // Another gateway does not dial the second, and doubts the first.
     let vetoes = standing(OTHER).into_iter();
-    let other = buffers.taken(reach, records, plain(OTHER), vetoes);
+    let other = buffers.taken(reach, plain(OTHER), vetoes);
     assert_eq!(Answer::from(other), held(Some(&[0, 2]), &[0], &[]));
 }
 
@@ -474,7 +384,7 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
 /// in release under Callgrind, by the difference of two runs that differ
 /// in their asks alone. The run is named in the environment,
 /// `PLACES_COUNT=<form>:<workers>:<asks>`, and with none nothing is asked.
-/// Three forms ask over a made list, their vetoes handed as they are:
+/// Three forms ask over a made list, their vetoes handed by place:
 /// `whole`, a list nothing narrows; `wires`, a list whose every third
 /// worker shares no wire with the gateway; `vetoed`, a whole list under
 /// four standing vetoes. Three ask as a controller's decision does
@@ -498,8 +408,6 @@ fn measure_one_ask() {
         "elsewhere" => return measure_over_a_lent_list(workers, asks, (0, 64)),
         _ => {}
     }
-    let (engine, members) = list(workers);
-    let records = members.records(engine.standing_spec(), engine.clock());
     let reach = ListReach::new((0..workers).map(|at| {
         if form == "wires" && at % 3 == 2 {
             any(GRPC)
@@ -508,19 +416,15 @@ fn measure_one_ask() {
         }
     }));
     let vetoed = if form == "vetoed" { 4 } else { 0 };
-    let mut vetoes: Vec<StandingVeto> = records
-        .ids()
-        .iter()
-        .take(vetoed)
-        .map(|&id| StandingVeto { id, held: false })
+    let vetoes: Vec<StandingVeto> = (0..vetoed)
+        .map(|place| StandingVeto { place, held: false })
         .collect();
-    vetoes.sort_unstable_by_key(|veto| veto.id);
     let asking = stating(ASKER, HTTP);
     let mut buffers = GatewayPlaces::default();
     let mut read = 0;
     for _ in 0..asks {
         let reach = std::hint::black_box(&reach);
-        if let Taken::Held(held) = buffers.taken(reach, records, asking, vetoes.iter().copied()) {
+        if let Taken::Held(held) = buffers.taken(reach, asking, vetoes.iter().copied()) {
             read += held.places.map_or(workers, <[u32]>::len) + held.stalled.len();
         }
     }
@@ -577,8 +481,9 @@ fn measure_over_a_lent_list(workers: usize, asks: usize, (own, elsewhere): (usiz
     let mut read = 0;
     for _ in 0..asks {
         let world = std::hint::black_box(&world);
-        let vetoes = world.gateway_vetoes(ASKER).standing_at(t0);
-        if let Taken::Held(held) = buffers.taken(reach, records, asking, vetoes) {
+        let vetoes = world.gateway_vetoes(ASKER);
+        let vetoes = vetoes.standing_among(records.by_id(), t0);
+        if let Taken::Held(held) = buffers.taken(reach, asking, vetoes) {
             read += held.places.map_or(workers, <[u32]>::len) + held.stalled.len();
         }
     }

@@ -270,8 +270,9 @@ fn decide_at(
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
             let vetoes = world.gateway_vetoes(gateway);
+            let vetoes = vetoes.standing_among(records.by_id(), now);
             let asking = Asking::of(gateway, frame);
-            let decided = match places.taken(reach, records, asking, vetoes.standing_at(now)) {
+            let decided = match places.taken(reach, asking, vetoes) {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
@@ -670,30 +671,31 @@ fn decide_sides(
     let (decision, _) = match generation.as_deref() {
         Some(generation) => {
             // One side as the decision reads it: the list its role lends,
-            // its records, who may dial its workers, and the gateway's
-            // vetoes on them.
+            // its records, and who may dial its workers.
             let side = |role| {
                 let lent = objects.lent(generation, role);
                 let records = front.members_of(lent).records(spec, front.clock());
-                let vetoes = world.gateway_vetoes(gateway);
-                (lent, records, objects.reach(generation, role), vetoes)
+                (lent, records, objects.reach(generation, role))
             };
-            let (prefill, prefill_records, prefill_reach, prefill_vetoes) = side(Role::Prefill);
-            let (decode, decode_records, decode_reach, decode_vetoes) = side(Role::Decode);
+            let (prefill, prefill_records, prefill_reach) = side(Role::Prefill);
+            let (decode, decode_records, decode_reach) = side(Role::Decode);
             if prefill_records.is_empty() || decode_records.is_empty() {
                 front.decide_without_lease(&over_none(), now)?
             } else {
                 let asking = Asking::of(gateway, frame);
-                let vetoes = prefill_vetoes.standing_at(now);
-                let prefills = places.taken(prefill_reach, prefill_records, asking, vetoes);
-                let vetoes = decode_vetoes.standing_at(now);
-                let decodes = decode_places.taken(decode_reach, decode_records, asking, vetoes);
+                // The gateway's vetoes are one run whatever the role: each
+                // side reads it against its own list.
+                let vetoes = world.gateway_vetoes(gateway);
+                let standing = vetoes.standing_among(prefill_records.by_id(), now);
+                let prefills = places.taken(prefill_reach, asking, standing);
+                let standing = vetoes.standing_among(decode_records.by_id(), now);
+                let decodes = decode_places.taken(decode_reach, asking, standing);
                 // The encoders as a request with a key reads them. Any
                 // other request reads none: every place, and no veto.
                 let encoders = if keyed {
-                    let (_, records, reach, vetoes) = side(Role::Encode);
-                    let vetoes = vetoes.standing_at(now);
-                    encoder_places.taken(reach, records, asking, vetoes)
+                    let (_, records, reach) = side(Role::Encode);
+                    let standing = vetoes.standing_among(records.by_id(), now);
+                    encoder_places.taken(reach, asking, standing)
                 } else {
                     Taken::Held(Held {
                         places: None,
@@ -1309,9 +1311,9 @@ pub(crate) fn decide_decode(
         Some((generation, decode, records)) => {
             let reach = objects.reach(generation, Role::Decode);
             let vetoes = world.gateway_vetoes(gateway);
+            let vetoes = vetoes.standing_among(records.by_id(), now);
             let asking = Asking::of(gateway, frame);
-            let decided = match decode_places.taken(reach, records, asking, vetoes.standing_at(now))
-            {
+            let decided = match decode_places.taken(reach, asking, vetoes) {
                 Taken::Held(decodes) => {
                     let pair = PairLists {
                         prefill: objects.lent(generation, Role::Prefill),

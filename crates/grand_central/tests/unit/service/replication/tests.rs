@@ -987,8 +987,9 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
         let at = later();
         store.publish(at);
         let world = store.snapshot();
-        let mut standing = world.gateway_vetoes(ASKER).standing_at(at);
-        standing.any(|veto| veto.id == kept && veto.held)
+        let listed = [(kept, 0)];
+        let mut standing = world.gateway_vetoes(ASKER).standing_among(&listed, at);
+        standing.any(|veto| veto.held)
     };
     assert!(held(&store));
     assert!(store.restore_from(leader.checkpoint()));

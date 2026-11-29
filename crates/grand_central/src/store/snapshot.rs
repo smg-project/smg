@@ -41,9 +41,10 @@
 //!
 //! **A veto is published in its gateway's run.** The writer keeps each
 //! gateway's list by worker id and publishes the lists themselves, one run
-//! a gateway, whatever models a vetoed worker serves: a decision finds
-//! each vetoed worker's place in its own list and passes over one that
-//! list does not hold. A veto's publication replaces its own gateway's
+//! a gateway, whatever models a vetoed worker serves: a decision reads
+//! its gateway's run against the ids of its own list, and a veto on a
+//! worker that list does not hold is passed over unread
+//! ([`GatewayVetoes::standing_among`]). A veto's publication replaces its own gateway's
 //! list and shares every other with the publication before. A membership
 //! build paid at a window's end drops the vetoes past their end first. A
 //! veto leaves with its worker in the membership build's own step, so no
@@ -142,10 +143,9 @@ struct GatewayRun {
 /// ([`StoreSnapshot::gateway_vetoes`]): the publication's own run, read by
 /// worker id.
 ///
-/// A decision over worker lists names a worker by its id and finds the
-/// worker's place in its own list. It reads a veto by that id, so this
-/// reader stands on the writer's own lists, which are by worker id
-/// ([`Vetoes`]).
+/// A decision over worker lists names a worker by its id, and its list
+/// states each id's place. It reads a veto by that id, so this reader
+/// stands on the writer's own lists, which are by worker id ([`Vetoes`]).
 #[cfg_attr(
     not(any(test, feature = "controller")),
     expect(
@@ -158,10 +158,11 @@ pub(crate) struct GatewayVetoes<'a> {
     vetoes: &'a [(WorkerId, VetoEnds)],
 }
 
-/// One standing veto as a decision over worker lists reads it: the vetoed
-/// worker, and whether the veto's hold stands. While the hold stands no
-/// rule lifts the veto, as none lifts an open breaker. From the hold's end
-/// to the veto's own the worker is doubted alone.
+/// One standing veto as a decision over worker lists reads it: the place
+/// of the vetoed worker in the decision's list, and whether the veto's
+/// hold stands. While the hold stands no rule lifts the veto, as none
+/// lifts an open breaker. From the hold's end to the veto's own the worker
+/// is doubted alone.
 #[cfg_attr(
     not(any(test, feature = "controller")),
     expect(
@@ -171,9 +172,23 @@ pub(crate) struct GatewayVetoes<'a> {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StandingVeto {
-    pub(crate) id: WorkerId,
+    pub(crate) place: u32,
     pub(crate) held: bool,
 }
+
+/// How many ids a list holds for each veto of a run where a search of the
+/// list for each veto costs less than one walk of its ids. A walk pays a
+/// compare for each id, and a search pays the list's logarithm in steps
+/// for each veto: counted, the two meet near 16 ids a veto over lists of
+/// 64 to 256 ids.
+#[cfg_attr(
+    not(any(test, feature = "controller")),
+    expect(
+        dead_code,
+        reason = "a controller's decision over worker lists reads its gateway's vetoes here"
+    )
+)]
+const SEARCHED: usize = 16;
 
 #[cfg_attr(
     not(any(test, feature = "controller")),
@@ -183,17 +198,129 @@ pub(crate) struct StandingVeto {
     )
 )]
 impl<'a> GatewayVetoes<'a> {
-    /// The vetoes that stand at `now`, ascending by worker id, each once:
-    /// a veto past its end is not handed, though its publication still
-    /// holds it.
-    pub(crate) fn standing_at(self, now: Instant) -> impl Iterator<Item = StandingVeto> + 'a {
-        self.vetoes
-            .iter()
-            .filter(move |(_, ends)| ends.until > now)
-            .map(move |&(id, ends)| StandingVeto {
-                id,
-                held: ends.held_at(now),
-            })
+    /// The vetoes that stand at `now` on the workers of one list, each by
+    /// its worker's place in it, in rising order of worker id. `listed` is
+    /// that list's ids in rising order, each beside its place. A veto on a
+    /// worker the list does not hold is passed over unread, and a veto
+    /// past its end is not handed, though its publication still holds it.
+    pub(crate) fn standing_among(
+        self,
+        listed: &'a [(WorkerId, u32)],
+        now: Instant,
+    ) -> StandingAmong<'a> {
+        StandingAmong {
+            vetoes: self.vetoes,
+            listed,
+            now,
+        }
+    }
+}
+
+/// One gateway's run read against one list's ids at one instant
+/// ([`GatewayVetoes::standing_among`]). The run and the ids both rise by
+/// worker id. A veto's two ends are read for a worker of the list alone.
+///
+/// `next` hands one veto a call, its worker found by a search of the list.
+/// `for_each` reads the run whole in one pass ([`Self::joined`]): a
+/// decision reads so.
+#[cfg_attr(
+    not(any(test, feature = "controller")),
+    expect(
+        dead_code,
+        reason = "a controller's decision over worker lists reads its gateway's vetoes here"
+    )
+)]
+#[derive(Debug)]
+pub(crate) struct StandingAmong<'a> {
+    /// The vetoes not yet read.
+    vetoes: &'a [(WorkerId, VetoEnds)],
+    listed: &'a [(WorkerId, u32)],
+    now: Instant,
+}
+
+#[cfg_attr(
+    not(any(test, feature = "controller")),
+    expect(
+        dead_code,
+        reason = "a controller's decision over worker lists reads its gateway's vetoes here"
+    )
+)]
+impl StandingAmong<'_> {
+    /// `veto` where it stands on a worker of the list: the worker by a
+    /// search of the list.
+    fn sought(&self, veto: &(WorkerId, VetoEnds)) -> Option<StandingVeto> {
+        let listed = self.listed;
+        let at = listed.binary_search_by_key(&veto.0, |&(id, _)| id).ok()?;
+        self.stands(&veto.1, listed.get(at)?.1)
+    }
+
+    /// A veto on the worker at `place`, where its end is ahead.
+    fn stands(&self, ends: &VetoEnds, place: u32) -> Option<StandingVeto> {
+        (ends.until > self.now).then(|| StandingVeto {
+            place,
+            held: ends.held_at(self.now),
+        })
+    }
+
+    /// The run whole. Where the list holds [`SEARCHED`] ids a veto or
+    /// more, each veto's worker is sought ([`Self::sought`]): a few vetoes
+    /// over a long list. Else one walk of the ids beside the vetoes joins
+    /// the two: a veto under the next listed id costs one compare, and
+    /// past the list's last id no veto behind is on a worker of the list.
+    ///
+    /// Kept out of line, so that a read of no veto pays one test and no
+    /// call ([`Iterator::fold`]).
+    #[inline(never)]
+    fn joined<A>(&self, init: A, mut each: impl FnMut(A, StandingVeto) -> A) -> A {
+        if self.listed.len() >= SEARCHED.saturating_mul(self.vetoes.len()) {
+            let sought = self.vetoes.iter().filter_map(|veto| self.sought(veto));
+            return sought.fold(init, each);
+        }
+        let mut left = self.listed.iter();
+        let Some(&(mut next, mut place)) = left.next() else {
+            return init;
+        };
+        let mut read = init;
+        for veto in self.vetoes {
+            let id = veto.0;
+            if id < next {
+                continue;
+            }
+            if id > next {
+                let Some(&found) = left.find(|&&(listed, _)| listed >= id) else {
+                    break;
+                };
+                (next, place) = found;
+                if id != next {
+                    continue;
+                }
+            }
+            if let Some(standing) = self.stands(&veto.1, place) {
+                read = each(read, standing);
+            }
+        }
+        read
+    }
+}
+
+impl Iterator for StandingAmong<'_> {
+    type Item = StandingVeto;
+
+    fn next(&mut self) -> Option<StandingVeto> {
+        let mut vetoes = self.vetoes.iter();
+        let next = vetoes.find_map(|veto| self.sought(veto));
+        self.vetoes = vetoes.as_slice();
+        next
+    }
+
+    /// What `for_each` runs. A gateway that holds no veto, the common
+    /// one, pays this test alone.
+    #[inline]
+    fn fold<A, F: FnMut(A, StandingVeto) -> A>(self, init: A, each: F) -> A {
+        if self.vetoes.is_empty() {
+            return init;
+        }
+        self.joined(init, each)
     }
 }
 
@@ -460,14 +587,14 @@ impl StoreSnapshot {
     }
 
     /// `gateway`'s standing vetoes, lent for one decision and read by
-    /// worker id ([`GatewayVetoes::standing_at`]). Nothing is copied. Where
-    /// no veto stands in the store no run is read.
+    /// worker id against the decision's own list
+    /// ([`GatewayVetoes::standing_among`]). Nothing is copied. Where no
+    /// veto stands in the store no run is read.
     ///
-    /// It hands every veto of the gateway, whatever its worker serves. A
-    /// caller finds each worker's place in its own list and passes over a
-    /// worker that list does not hold: one of another model or role, one
-    /// another gateway alone reaches, and a list can be of another
-    /// membership.
+    /// The run holds every veto of the gateway, whatever its worker
+    /// serves. The read passes over a worker the decision's list does not
+    /// hold: one of another model or role, one another gateway alone
+    /// reaches, and a list can be of another membership.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(
@@ -969,12 +1096,7 @@ impl Writer {
 /// what is left. A walk over ids in rising order pays for the distance it
 /// moves: two sorted lists are joined in one pass, and a short list still
 /// skips a long one by search.
-pub(crate) fn seek<T>(
-    sorted: &[T],
-    from: usize,
-    id: WorkerId,
-    id_of: impl Fn(&T) -> WorkerId,
-) -> usize {
+fn seek<T>(sorted: &[T], from: usize, id: WorkerId, id_of: impl Fn(&T) -> WorkerId) -> usize {
     const ON_FOOT: usize = 8;
     let rest = sorted.get(from..).unwrap_or_default();
     let (near, far) = rest.split_at(rest.len().min(ON_FOOT));

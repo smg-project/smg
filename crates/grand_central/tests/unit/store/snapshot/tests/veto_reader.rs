@@ -2,9 +2,11 @@
 //! worker id ([`StoreSnapshot::gateway_vetoes`]): what a veto written
 //! through the store's door reads as.
 //!
-//! Every case reads the reader's answer as a worker's id with whether the
-//! veto's hold stands. A gateway reads its own vetoes whole, whatever their
-//! workers serve.
+//! The reader joins a gateway's run to a list of worker ids. Every case
+//! but the last reads it over a list of the run's own workers, and states
+//! the answer as a worker's id with whether the veto's hold stands: a
+//! gateway's vetoes whole, whatever their workers serve. The last case
+//! reads over lists that hold other workers too.
 
 use std::time::{Duration, Instant};
 
@@ -23,23 +25,42 @@ const OTHER: GatewayId = GatewayId(2);
 const MS: Duration = Duration::from_millis(1);
 const S: Duration = Duration::from_secs(1);
 
+/// A standing veto as these cases state it: its worker's id, and whether
+/// its hold stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Read {
+    id: WorkerId,
+    held: bool,
+}
+
 /// A standing veto whose hold stands.
-fn hold(id: WorkerId) -> StandingVeto {
-    StandingVeto { id, held: true }
+fn hold(id: WorkerId) -> Read {
+    Read { id, held: true }
 }
 
 /// A standing veto with no hold, or past its hold's end.
-fn doubt(id: WorkerId) -> StandingVeto {
-    StandingVeto { id, held: false }
+fn doubt(id: WorkerId) -> Read {
+    Read { id, held: false }
 }
 
-/// What `world`'s reader hands `gateway` at `now`.
-fn read_of(world: &StoreSnapshot, gateway: GatewayId, now: Instant) -> Vec<StandingVeto> {
-    world.gateway_vetoes(gateway).standing_at(now).collect()
+/// What `world`'s reader hands `gateway` at `now` over a list of the
+/// workers its run names, each at its place in the run. It reads as a
+/// decision does, the run whole.
+fn read_of(world: &StoreSnapshot, gateway: GatewayId, now: Instant) -> Vec<Read> {
+    let run = world.gateway_vetoes(gateway);
+    let listed: Vec<(WorkerId, u32)> = run.vetoes.iter().map(|&(id, _)| id).zip(0..).collect();
+    let mut read = Vec::new();
+    run.standing_among(&listed, now).for_each(|veto| {
+        read.push(Read {
+            id: listed[veto.place as usize].0,
+            held: veto.held,
+        });
+    });
+    read
 }
 
 /// The reader's answer in the store's standing publication.
-fn read(store: &MemoryStore, gateway: GatewayId, now: Instant) -> Vec<StandingVeto> {
+fn read(store: &MemoryStore, gateway: GatewayId, now: Instant) -> Vec<Read> {
     store.with_snapshot(|world| read_of(world, gateway, now))
 }
 
@@ -336,4 +357,83 @@ fn a_veto_on_a_worker_its_gateway_does_not_reach_is_read() {
     let mut vetoed = [hold(open), hold(theirs)];
     vetoed.sort_unstable_by_key(|veto| veto.id);
     assert_eq!(read(&store, ASKER, t0), vetoed);
+}
+
+/// The reader joins a run to a list by worker id. It hands the vetoes on
+/// the list's own workers, each by its place there, and passes over every
+/// other, wherever it falls among the list's ids. A veto a call and the
+/// run whole answer alike, and so do the whole read's two ways, a walk of
+/// the ids and a search for each veto: the rounds hold lists short of, and
+/// long past, the ids a veto where it turns to a search.
+#[test]
+fn a_run_is_joined_to_a_list_by_worker_id_whatever_the_list_holds() {
+    let store = MemoryStore::new();
+    let t0 = Instant::now();
+    let until = t0 + S;
+    let mut ids: Vec<WorkerId> = (0..200)
+        .map(|n| {
+            let key = format!("http://w{n}:8000");
+            admit(&store, facts(&key, Role::Single, &[MODEL]))
+        })
+        .collect();
+    ids.sort_unstable();
+    // A round: a gateway of its own vetoes every `vetoed`-th worker in id
+    // order, and reads over every `listed`-th from the second on.
+    let rounds = [(1, 1), (1, 7), (3, 2), (7, 1), (67, 1), (67, 3), (199, 1)];
+    for (round, (vetoed, listed)) in (10..).zip(rounds) {
+        let gateway = GatewayId(round);
+        let mut on = Vec::new();
+        for (nth, &id) in ids.iter().enumerate().step_by(vetoed) {
+            let held = nth % 2 == 0;
+            if held {
+                store.gateway_veto(gateway, id, Some(until));
+            } else {
+                doubted(&store, gateway, id, until, t0);
+            }
+            on.push((id, held));
+        }
+        let list: Vec<(WorkerId, u32)> = ids
+            .iter()
+            .copied()
+            .skip(1)
+            .step_by(listed)
+            .zip(0..)
+            .collect();
+        let by_search: Vec<StandingVeto> = on
+            .iter()
+            .filter_map(|&(id, held)| {
+                let at = list.binary_search_by_key(&id, |&(of, _)| of).ok()?;
+                Some(StandingVeto {
+                    place: list[at].1,
+                    held,
+                })
+            })
+            .collect();
+        let (by_call, whole) = store.with_snapshot(|world| {
+            let run = world.gateway_vetoes(gateway);
+            let mut among = run.standing_among(&list, t0);
+            let by_call: Vec<StandingVeto> = std::iter::from_fn(|| among.next()).collect();
+            let mut whole = Vec::new();
+            run.standing_among(&list, t0)
+                .for_each(|veto| whole.push(veto));
+            (by_call, whole)
+        });
+        let round = format!("every {vetoed} vetoed, every {listed} listed");
+        assert_eq!(by_call, by_search, "a veto a call: {round}");
+        assert_eq!(whole, by_search, "the run whole: {round}");
+        // Over no list, and for a gateway with no veto, nothing is handed
+        // either way.
+        let none: Vec<StandingVeto> = store.with_snapshot(|world| {
+            let (run, other) = (world.gateway_vetoes(gateway), world.gateway_vetoes(OTHER));
+            let mut read = Vec::new();
+            read.extend(run.standing_among(&[], t0).next());
+            read.extend(other.standing_among(&list, t0).next());
+            run.standing_among(&[], t0).for_each(|veto| read.push(veto));
+            other
+                .standing_among(&list, t0)
+                .for_each(|veto| read.push(veto));
+            read
+        });
+        assert_eq!(none, []);
+    }
 }

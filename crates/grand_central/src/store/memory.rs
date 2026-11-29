@@ -443,12 +443,11 @@ impl MemoryStore {
     /// applier and a watcher also lay the row at the next event that tells
     /// it and that the store takes.
     ///
-    /// The pools follow as at the leader's own write: a join, a refresh and
-    /// a patch leave their build owed, which the replica's loop pays at the
-    /// window's end where nothing paid it before, and a leave pays its own
-    /// before it is told: a removal, a replaced incarnation, a registration
-    /// that takes its worker off a model. A write in place that names a
-    /// model its row did not pays its own too.
+    /// The membership build follows as at the leader's own write: a join, a
+    /// refresh and a patch leave their build owed, which the replica's loop
+    /// pays at the window's end where nothing paid it before, and a leave
+    /// pays its own before it is told: a removal, a replaced incarnation, a
+    /// registration that takes its worker off a model.
     ///
     /// The change is applied only where it fits the tables: the epoch is
     /// the next one, a new row's id is free and a registration's key too,
@@ -1052,8 +1051,8 @@ impl MemoryStore {
     /// worker out of its pools: the worker is in no pool when its write
     /// returns, whoever wrote. A join is told when the store takes it, and
     /// the world that lists its worker follows at its window's build. A
-    /// write in place that names a new model is told after the build that
-    /// lists its worker in that model's pool. A decision takes neither
+    /// write in place that names a new model is told as a join is, and
+    /// leaves its build owed as one does. A decision takes neither
     /// lock and meets the call at a stage's own lock or at a record of
     /// sent prefixes' own, and nowhere else. One that read its world
     /// before a leave's swap may still name the worker: a stage answers
@@ -1114,14 +1113,13 @@ impl MemoryStore {
         }
     }
 
-    /// A membership write left the pools to be built again. Called under
-    /// the workers lock by a write that leaves its build to the window: a
-    /// join, and a write in place that takes its worker off no model and
-    /// names none its row did not. The build is owed until the store's
-    /// window ends and takes in every write since the last: a storm of
-    /// those writes builds once a window, never once a write. A lease asks
-    /// for none: it books the slot the member's write gave it
-    /// ([`Self::join`]).
+    /// A membership write left a membership build owed. Called under the
+    /// workers lock by a write that leaves its build to the window: a
+    /// join, and a write in place that takes its worker off no model. The
+    /// build is owed until the store's window ends and takes in every
+    /// write since the last: a storm of those writes builds once a window,
+    /// never once a write. A lease asks for none: it books the slot the
+    /// member's write gave it ([`Self::join`]).
     fn owe(&self, at: Instant) {
         let first = self.loads.lock().writer.owe(at);
         self.wake_host(first);
@@ -1139,11 +1137,11 @@ impl MemoryStore {
         }
     }
 
-    /// Pay the build the membership writes left owed: the pools of the
-    /// membership as it stands, in one world. Called under the workers
-    /// lock; it takes the load lock, as a membership write does. The
-    /// host's call names its instant, and a build is paid when it is due at
-    /// it. The ask names no instant and is paid at once.
+    /// Pay the build the membership writes left owed: the membership as it
+    /// stands, in one world. Called under the workers lock; it takes the
+    /// load lock, as a membership write does. The host's call names its
+    /// instant, and a build is paid when it is due at it. The ask names no
+    /// instant and is paid at once.
     fn pay(&self, workers: &Workers, at: Option<Instant>) {
         let mut loads = self.loads.lock();
         let writer = &mut loads.writer;
@@ -1367,10 +1365,10 @@ impl MemoryStore {
         self.loads.lock().writer.publications()
     }
 
-    /// How many times the pools were built from the membership since the
-    /// store was made. A storm of writes that leave their build to the
-    /// window builds once a window, and a write that pays its own builds
-    /// once: the count says which by run.
+    /// How many membership builds were made since the store was made. A
+    /// storm of writes that leave their build to the window builds once a
+    /// window, and a write that pays its own builds once: the count says
+    /// which by run.
     pub fn membership_builds(&self) -> u64 {
         self.loads.lock().writer.builds()
     }

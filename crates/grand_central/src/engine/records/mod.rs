@@ -929,9 +929,9 @@ impl PoolRecords {
     }
 
     /// The list's ids in rising order, each with its place: what
-    /// [`Self::place_of`] searches. A caller that holds ids in rising
-    /// order walks it beside them, and so pays for the distance it moves.
-    /// Empty where two rows of the list carry one id.
+    /// [`Self::place_of`] searches. A reader that holds ids in rising
+    /// order joins the two in one pass. Empty where two rows of the list
+    /// carry one id.
     #[cfg(feature = "controller")]
     pub(crate) fn by_id(&self) -> &[(WorkerId, u32)] {
         &self.places
