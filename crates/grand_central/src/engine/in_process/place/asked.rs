@@ -127,6 +127,13 @@ impl InProcess {
     /// whose hard demand the session's protocol does not state: nothing of
     /// such a request is sent.
     ///
+    /// While no session stands on the link, nothing of the request is made
+    /// here either, and the future answers at once: a host whose
+    /// controller is away makes each request once, in its own engine's
+    /// call. A session that comes or goes beside that read costs one
+    /// request one making more, or one ask the link answers as ended:
+    /// neither changes an answer.
+    ///
     /// The route's own rule ([`PlaceRequest::admits`]), the request's ring
     /// and its prompt's entry in a lent tree cross in no frame.
     pub fn place_asked<'k, G: Generation>(
