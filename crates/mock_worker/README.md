@@ -50,7 +50,7 @@ and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
 is a struct of named fields the admin API's info patch sets by name: the mock
 moves no KV cache and names Mooncake as its transport on every wire). The
-encode role (`--worker-type encode`) is the two wires' with an encoder. On the
+encode role (`--worker-type encode`) is the three gRPC wires'. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
 reads as vision-capable with a worker-side media processor (`mm_processor`
@@ -90,7 +90,22 @@ a prefill and a decode worker take the request. That holds with the gateway's
 Grand Central off and its media processing at `auto` or `router` (the
 defaults are off and `auto`); with `--mm-processing worker` the gateway does
 not process the media and refuses the request with `multimodal_not_supported`.
-The SGLang wire has no encode role. On the TokenSpeed and the SGLang wires a
+On the SGLang wire the encode worker serves the engine's encoder service on
+the scheduler's port: `Encode` takes the media references of one modality
+(`image` or `video` in any case; a part that names none is an image part) as
+one part of a request's parts and counts in `encodes`; a prefill worker handed
+a prepared control answers its layout before any frame, and a decode worker
+takes its prompt from that layout. A worker refuses the prepared request its
+engine refuses: a prefill worker one that its control does not name as the
+prefill side, that carries a layout, or whose control counts media and names
+no endpoint of the encoder; a decode worker one whose layout is missing or
+names another request; either one that still carries raw media; a worker with
+no role every request with a prepared control.
+What a gateway reads of such a worker at registration is set through the
+admin API's info patch: the capability (the `sglang_prepared` server arg) and,
+on the encode worker, the server args by which the engine's encoder says that
+it processes media references itself (`mm_processor`, `mm_media_ref_schemes`).
+On the TokenSpeed and the SGLang wires a
 request's media items are checked against the shape the engine's adapter
 requires before the canned answer: a known modality, the TokenSpeed item's
 content hash and, on the prefill and regular roles, its encoder input (or the

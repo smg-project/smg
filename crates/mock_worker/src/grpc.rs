@@ -290,11 +290,24 @@ pub async fn serve_with_listener_until(
                     .max_decoding_message_size(max_message_bytes)
                     .max_encoding_message_size(max_message_bytes),
             ),
-            SchedulerWire::Sglang => builder.add_service(
-                sglang::Server::new(service)
-                    .max_decoding_message_size(max_message_bytes)
-                    .max_encoding_message_size(max_message_bytes),
-            ),
+            // An encode worker on this wire serves the engine's encoder
+            // service on the scheduler's port: the gateway's encode request
+            // is that service's `Encode`, sent over the channel of its
+            // scheduler client.
+            SchedulerWire::Sglang => {
+                let encoder = (service.cfg.role == Some(Role::Encode)).then(|| {
+                    sglang::EncoderServer::new(service.clone())
+                        .max_decoding_message_size(max_message_bytes)
+                        .max_encoding_message_size(max_message_bytes)
+                });
+                builder
+                    .add_service(
+                        sglang::Server::new(service)
+                            .max_decoding_message_size(max_message_bytes)
+                            .max_encoding_message_size(max_message_bytes),
+                    )
+                    .add_optional_service(encoder)
+            }
         };
         if let Err(e) = routes
             .add_service(HealthServer::new(health))

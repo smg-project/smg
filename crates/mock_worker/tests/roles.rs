@@ -15,10 +15,12 @@ use mock_worker::{
     grpc::serve_with_listener,
     http, script,
 };
+use prost::Message as _;
 use serde_json::{json, Value};
 use smg_grpc_client::{
-    sglang_proto as sg, tokenspeed_encoder_proto as enc, tokenspeed_proto as ts,
-    vllm_proto as vllm, SglangSchedulerClient, TokenSpeedSchedulerClient,
+    sglang_encoder_proto as sg_enc, sglang_managed::proto as epd, sglang_proto as sg,
+    tokenspeed_encoder_proto as enc, tokenspeed_proto as ts, vllm_proto as vllm,
+    SglangSchedulerClient, TokenSpeedSchedulerClient,
 };
 use tokio::{
     io::AsyncReadExt,
@@ -1221,6 +1223,159 @@ async fn a_disaggregated_worker_takes_a_room_of_zero_on_the_sglang_wire() {
             "{role:?}: {last:?}"
         );
     }
+}
+
+/// The SGLang wire's encode worker serves the engine's encoder service on
+/// the scheduler's port: the gateway's client for that wire hands it one
+/// part of a request's media references and reads its acceptance; a part
+/// the engine's encoder would refuse is refused.
+#[tokio::test]
+async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gateways_client() {
+    let client = start_sglang(Role::Encode).await.expect("the worker starts");
+    let part = sg_enc::EncodeRequest {
+        mm_items: vec!["https://example.com/a.png".to_string()],
+        req_id: "roles-sg-e1-p_local_part_0".to_string(),
+        num_parts: 1,
+        part_idx: 0,
+        prefill_host: "127.0.0.1".to_string(),
+        modality: "image".to_string(),
+        ..Default::default()
+    };
+    let bound = Duration::from_secs(10);
+    client
+        .encode_native(part.clone(), bound)
+        .await
+        .expect("a part of one modality is accepted");
+    client
+        .encode_native(
+            sg_enc::EncodeRequest {
+                modality: String::new(),
+                ..part.clone()
+            },
+            bound,
+        )
+        .await
+        .expect("a part that names no modality is an image part");
+    for refused in [
+        sg_enc::EncodeRequest {
+            req_id: String::new(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            mm_items: Vec::new(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            modality: "audio".to_string(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            part_idx: 1,
+            ..part.clone()
+        },
+    ] {
+        let status = client
+            .encode_native(refused, bound)
+            .await
+            .expect_err("a part the engine's encoder refuses");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    }
+}
+
+/// On the prepared-input road of the SGLang wire a prefill worker handed a
+/// prepared control answers its layout before any frame, and a decode
+/// worker handed that layout under the request id it names answers its
+/// tokens; a prefill worker handed a control that names another request
+/// and a decode worker handed the control with no layout refuse.
+#[tokio::test]
+async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
+    let control = epd::PrefillStart {
+        version: 1,
+        timeout_ms: 120_000,
+        binding: Some(epd::InputBinding {
+            prefill_rid: "roles-sg-p1-p".to_string(),
+            decode_rid: "roles-sg-p1-d".to_string(),
+            ..Default::default()
+        }),
+        encoder_receive_endpoint: "127.0.0.1:9000".to_string(),
+        image_count: 1,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let prefill = start_sglang(Role::Prefill)
+        .await
+        .expect("the prefill worker starts");
+    let mut renamed = sglang_request("roles-sg-p1", 7);
+    renamed.prepared_control.clone_from(&control);
+    let refused = prefill
+        .generate(renamed)
+        .await
+        .err()
+        .expect("a prepared request its control does not name is refused, not answered");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let mut start = sglang_request("roles-sg-p1-p", 7);
+    start.prepared_control.clone_from(&control);
+    let mut stream = prefill
+        .generate(start)
+        .await
+        .expect("the prefill side answers");
+    let first = stream
+        .next()
+        .await
+        .expect("the layout")
+        .expect("a response frame");
+    assert!(
+        first.response.is_none(),
+        "the layout comes alone: {first:?}"
+    );
+    while let Some(frame) = stream.next().await {
+        let frame = frame.expect("a response frame");
+        assert!(
+            frame.response.is_some() && frame.prepared_input.is_empty(),
+            "the frames follow the layout: {frame:?}"
+        );
+    }
+    stream.mark_completed();
+    let layout = epd::PreparedDecodeInput::decode(first.prepared_input.as_slice())
+        .expect("the layout decodes");
+    assert_eq!(
+        layout.unpadded_ids,
+        [1, 2, 3],
+        "the layout carries the prefill side's prompt"
+    );
+
+    let decode = start_sglang(Role::Decode)
+        .await
+        .expect("the decode worker starts");
+    let mut taken = sglang_request("roles-sg-p1-d", 7);
+    taken.tokenized = Some(sg::TokenizedInput::default());
+    taken.prepared_control.clone_from(&control);
+    taken.prepared_input.clone_from(&first.prepared_input);
+    let mut stream = decode
+        .generate(taken)
+        .await
+        .expect("the decode side takes the layout");
+    let mut last = None;
+    while let Some(frame) = stream.next().await {
+        last = Some(frame.expect("a response frame"));
+    }
+    stream.mark_completed();
+    assert!(
+        matches!(
+            last.as_ref().and_then(|frame| frame.response.as_ref()),
+            Some(sg::generate_response::Response::Complete(_))
+        ),
+        "{last:?}"
+    );
+
+    let mut bare = sglang_request("roles-sg-p1-d", 7);
+    bare.prepared_control = control;
+    let refused = decode
+        .generate(bare)
+        .await
+        .err()
+        .expect("a prepared request with no layout is refused, not answered");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
 }
 
 #[tokio::test]
