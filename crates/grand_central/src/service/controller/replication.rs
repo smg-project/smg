@@ -39,7 +39,7 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::{
     sync::{watch, Notify},
-    time::{self, interval, Interval, MissedTickBehavior},
+    time::{interval, Interval, MissedTickBehavior},
 };
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{info, warn};
@@ -198,16 +198,16 @@ impl Replication {
             return false;
         }
         let head = self.log.head().seq;
-        let until = time::Instant::now() + most;
+        let until = tokio::time::Instant::now() + most;
         loop {
             if self.standing.holds(term, head) {
                 return true;
             }
-            let now = time::Instant::now();
+            let now = tokio::time::Instant::now();
             if now >= until || self.fence.leader_term(Instant::now()) != Some(term) {
                 return false;
             }
-            time::sleep_until(until.min(now + IDLE)).await;
+            tokio::time::sleep_until(until.min(now + IDLE)).await;
         }
     }
 
