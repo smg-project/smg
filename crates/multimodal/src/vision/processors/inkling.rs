@@ -208,12 +208,23 @@ impl InklingImageProcessor {
         }
     }
 
-    /// The float a raw value of a channel is normalized to.
+    /// Mean and std in byte units: the norm of the reference processor,
+    /// which subtracts once and divides once.
+    fn pixel_norm(&self) -> PixelNorm {
+        PixelNorm {
+            scale: 1.0,
+            offset: self.mean.map(|mean| mean as f32 * 255.0),
+            divisor: self.std.map(|std| std as f32 * 255.0),
+            channel_block: 1,
+        }
+    }
+
+    /// The float a raw value of a channel is normalized to, by the arithmetic
+    /// of [`PixelNorm::table_f32`]: a byte and the padding map to the floats
+    /// of the reference processor, so to its float in every narrower width.
     fn normalized(&self) -> impl Fn(f32, usize) -> f32 {
-        // Fused: (raw/255 - mean) / std = raw * (1/(255*std)) - mean/std.
-        let scale: [f32; 3] = std::array::from_fn(|c| 1.0 / (255.0 * self.std[c] as f32));
-        let bias: [f32; 3] = std::array::from_fn(|c| -(self.mean[c] as f32) / (self.std[c] as f32));
-        move |raw, channel| raw * scale[channel] + bias[channel]
+        let norm = self.pixel_norm();
+        move |raw, channel| (raw - norm.offset[channel]) / norm.divisor[channel]
     }
 
     fn append_image_patches<E: Copy, const N: usize>(
@@ -227,7 +238,7 @@ impl InklingImageProcessor {
         let height = rgb.height() as usize;
         let raw = rgb.as_raw();
         let (_, npw, _) = self.patch_grid(width, height);
-        // PAD_RAW_VALUE is in the [0,1] domain; recover the raw byte for scale/bias.
+        // PAD_RAW_VALUE is in the [0,1] domain; the norm takes the raw byte.
         let pad_byte = PAD_RAW_VALUE * 255.0;
         let pad_norm: [[E; N]; 3] = std::array::from_fn(|c| level(pad_byte, c));
         let table: [[[E; N]; 256]; 3] =
@@ -377,32 +388,14 @@ impl VisionPreProcessor for InklingImageProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        // float16 keeps the two passes: under the default constants one of
-        // its levels is not the one the norm below gives.
+        // The one pass is written for bfloat16; float16 keeps the two passes.
         if dtype != EncoderDtype::BFloat16 {
             return None;
         }
+        // The levels are those of the norm the wire names, under every mean
+        // and std a config sets.
         let normalized = self.normalized();
-        // Mean and std in byte units, the norm the wire names. The fused
-        // levels round apart from it near zero and the config sets mean and
-        // std, so the one pass is taken only where every byte narrows to the
-        // norm's own level.
-        let norm = PixelNorm {
-            scale: 1.0,
-            offset: self.mean.map(|mean| mean as f32 * 255.0),
-            divisor: self.std.map(|std| std as f32 * 255.0),
-            channel_block: 1,
-        };
-        let named = norm.table_f32();
-        let agree = (0..3).all(|channel| {
-            (0..256).all(|value| {
-                f32_to_bf16_bits(named[channel][value])
-                    == f32_to_bf16_bits(normalized(value as f32, channel))
-            })
-        });
-        if !agree {
-            return None;
-        }
+        let norm = self.pixel_norm();
         Some(self.batch(
             images,
             |elements| {
@@ -694,15 +687,104 @@ mod tests {
         for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
             assert!(processor.preprocess_wire(&images, dtype).is_none());
         }
-        // With a mean and a std of one half, three levels of byte 127 narrow
-        // to another bfloat16 than the byte-unit norm names.
+        // A mean and a std a config sets take the one pass too: the levels
+        // are those of the byte-unit norm under every mean and std.
         let halves = InklingImageProcessor {
             mean: [0.5; 3],
             std: [0.5; 3],
             ..processor_without_rescale()
         };
-        assert!(halves
-            .preprocess_wire(&images, EncoderDtype::BFloat16)
-            .is_none());
+        assert!(
+            halves
+                .preprocess_wire(&images, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap()
+                == halves
+                    .preprocess(&images)
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16),
+            "the wire under a set mean and std differs from the float tensor's bytes"
+        );
+    }
+
+    /// The reference processor's output by its defaults over
+    /// `lcg_rgb_image(width, height, seed)`: the sha256 of its float32
+    /// tensor and of that tensor cast to float16 and to bfloat16.
+    const REFERENCE_DIGESTS: [(u32, u32, u32, [&str; 3]); 2] = [
+        (
+            70,
+            100,
+            31,
+            [
+                "dfb03f34e256579d49e95a4ed97a889d706e95ca9856cb8ad7ea1dd51199b081",
+                "277d0089e3214e751bc2e2f72109d09fb1d882119249792f72cb1936c7b9952f",
+                "a77be32eea17b06bf04e49c56449e405545b80d517513b44b4f7f12b06b6a40d",
+            ],
+        ),
+        (
+            39,
+            81,
+            5,
+            [
+                "fbc5158138a8c0be5dfea369bb4be61bfe8ac9026c68583535fa58859c83dec5",
+                "ece419fdc563dbf46caa7d0054e77fb83731eebc4d66e1939942b61e4d242c43",
+                "dfd96b7db52ae0cfcb5539fc0314701999b04459f3913e3b624ebc2a8ddcfa8a",
+            ],
+        ),
+    ];
+
+    fn digest_as(image: &DynamicImage, dtype: EncoderDtype) -> String {
+        use sha2::{Digest, Sha256};
+
+        let result = InklingImageProcessor::new().preprocess(&[image]).unwrap();
+        let bytes = result.encoder_input.write_as(dtype);
+        crate::test_support::hex(&Sha256::digest(&bytes))
+    }
+
+    #[test]
+    fn float32_and_float16_are_the_reference_processors_to_the_bit() {
+        for (width, height, seed, [float32, float16, _]) in REFERENCE_DIGESTS {
+            let image = crate::test_support::lcg_rgb_image(width, height, seed);
+            assert_eq!(
+                digest_as(&image, EncoderDtype::Float32),
+                float32,
+                "{width}x{height} float32"
+            );
+            assert_eq!(
+                digest_as(&image, EncoderDtype::Float16),
+                float16,
+                "{width}x{height} float16"
+            );
+        }
+    }
+
+    #[test]
+    fn bfloat16_is_the_reference_processors_to_the_bit_in_both_forms() {
+        use sha2::{Digest, Sha256};
+
+        for (width, height, seed, [_, _, bfloat16]) in REFERENCE_DIGESTS {
+            let image = crate::test_support::lcg_rgb_image(width, height, seed);
+            assert_eq!(
+                digest_as(&image, EncoderDtype::BFloat16),
+                bfloat16,
+                "{width}x{height} bfloat16, two passes"
+            );
+            let wire = InklingImageProcessor::new()
+                .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_eq!(
+                crate::test_support::hex(&Sha256::digest(&wire[..])),
+                bfloat16,
+                "{width}x{height} bfloat16, one pass"
+            );
+        }
     }
 }
