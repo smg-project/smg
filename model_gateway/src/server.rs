@@ -5696,15 +5696,21 @@ mod tests {
             .expect("the listeners");
         let addr = listeners.data.local_addr().expect("its address");
         // Nothing accepts: a connection past the queue waits on the kernel's
-        // retries and is never queued.
-        let queued = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut held = Vec::new();
-            for _ in 0..allowed.min(256) {
-                held.push(TcpStream::connect(addr).await.expect("a connection"));
-            }
-            held
-        })
-        .await;
-        assert!(queued.is_ok(), "a connection past 128 was not queued");
+        // retries and is never queued. The bound is one connect's, not the
+        // loop's: a loaded host may drop the first packet of a connection it
+        // would queue, and the kernel sends it again after one second and
+        // after three. A slow host makes this test slow, not red.
+        let bound = Duration::from_secs(5);
+        let wanted = allowed.min(256);
+        let mut held = Vec::with_capacity(wanted);
+        for nth in 1..=wanted {
+            let stream = tokio::time::timeout(bound, TcpStream::connect(addr))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("connection {nth} of {wanted} was not queued within {bound:?}")
+                })
+                .unwrap_or_else(|error| panic!("connection {nth} of {wanted} failed: {error}"));
+            held.push(stream);
+        }
     }
 }
