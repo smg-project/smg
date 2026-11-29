@@ -3,6 +3,7 @@ use super::*;
 mod claims;
 mod expiry;
 mod membership;
+mod room_back;
 mod shards;
 
 impl SessionTable {
