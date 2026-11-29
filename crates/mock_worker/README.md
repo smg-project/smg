@@ -101,7 +101,12 @@ a prepared control answers its layout before any frame, and a decode worker
 takes its prompt from that layout. A worker refuses the prepared request its
 engine refuses: a prefill worker one that its control does not name as the
 prefill side, that carries a layout, or whose control counts media and names
-no endpoint of the encoder; a decode worker one whose layout is missing,
+no single endpoint or carries an encode plan that is not whole (the
+client crate's `validate_encode_plan`: per-encoder counts only beside an
+endpoint list; such a list comes with counted media, at most one encoder an
+item, no empty endpoint, a count list for each modality with items and no
+other, each naming every encoder and summing to the modality's count, and an
+item for every encoder); a decode worker one whose layout is missing,
 names another request, or carries another version or binding than its
 control; either one whose control carries no binding or a binding that is
 not whole (the client crate's `validate_binding`: both request names, a
@@ -111,9 +116,12 @@ wire's, or names a timeout of zero, one that still carries raw media, or a
 layout with no control; a worker with no role every request with a prepared
 control. A worker reads the control ahead of the request's media batches, as
 the engine does: a request both refuse draws the refusal of its control. The
-engine also holds the binding's contract names and the
-timeout's upper bound to its own configuration: the mock has none and reads
-neither.
+engine also holds the binding's contract names, the timeout's upper bound
+and a bound on the media items to its own configuration: the mock has none
+and reads none of them. Ahead of the encode plan a prefill worker refuses a
+control that counts media and names no single endpoint, also where the
+control lists its encoders: the engine reads the single endpoint only where
+no list stands, so the mock refuses that one split plan the engine serves.
 What a gateway reads of such a worker at registration is set through the
 admin API's info patch: the capability (the `sglang_prepared` server arg) and,
 on the encode worker, the server args by which the engine's encoder says that

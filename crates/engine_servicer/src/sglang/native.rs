@@ -16,8 +16,8 @@ use futures::{Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     sglang_managed::{
-        normalized_capabilities, proto, validate_binding, validate_capabilities, validate_manifest,
-        Limits, VERSION,
+        normalized_capabilities, proto, validate_binding, validate_capabilities,
+        validate_encode_plan, validate_manifest, Limits, VERSION,
     },
     sglang_proto as sg,
 };
@@ -162,7 +162,9 @@ pub(super) fn generate(
     )
 }
 
-/// Validate `PrefillStart` encoder endpoints and per-encoder modality counts.
+/// Bound the media items of a `PrefillStart`, hold its encode plan to the
+/// client crate's `validate_encode_plan`, and take its encoder endpoints and
+/// per-encoder modality counts.
 fn parse_external_encode(
     control: &proto::PrefillStart,
     limits: Limits,
@@ -171,48 +173,13 @@ fn parse_external_encode(
     if total_items as usize > limits.images {
         return Err(Status::invalid_argument("invalid prepared encode plan"));
     }
+    validate_encode_plan(control)?;
     if control.encoder_receive_endpoints.is_empty() {
-        if !control.encoder_image_counts.is_empty()
-            || !control.encoder_video_counts.is_empty()
-            || (total_items > 0 && control.encoder_receive_endpoint.is_empty())
-        {
-            return Err(Status::invalid_argument("invalid prepared encode plan"));
-        }
         return Ok(ManagedExternalEncode::single(
             control.encoder_receive_endpoint.clone(),
             control.image_count,
             control.video_count,
         ));
-    }
-    let num_encoders = control.encoder_receive_endpoints.len();
-    if total_items == 0
-        || num_encoders > total_items as usize
-        || control
-            .encoder_receive_endpoints
-            .iter()
-            .any(String::is_empty)
-    {
-        return Err(Status::invalid_argument("invalid prepared encode plan"));
-    }
-    let valid_counts = |expected: u32, counts: &[u32]| -> bool {
-        if expected == 0 {
-            counts.is_empty()
-        } else {
-            counts.len() == num_encoders
-                && counts.iter().try_fold(0u32, |acc, &n| acc.checked_add(n)) == Some(expected)
-        }
-    };
-    if !valid_counts(control.image_count, &control.encoder_image_counts)
-        || !valid_counts(control.video_count, &control.encoder_video_counts)
-    {
-        return Err(Status::invalid_argument("invalid prepared encode plan"));
-    }
-    for idx in 0..num_encoders {
-        let img = control.encoder_image_counts.get(idx).copied().unwrap_or(0);
-        let vid = control.encoder_video_counts.get(idx).copied().unwrap_or(0);
-        if img == 0 && vid == 0 {
-            return Err(Status::invalid_argument("invalid prepared encode plan"));
-        }
     }
     Ok(ManagedExternalEncode {
         encoder_urls: control.encoder_receive_endpoints.clone(),
