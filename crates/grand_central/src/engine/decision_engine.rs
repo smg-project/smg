@@ -292,9 +292,11 @@ pub trait RequestMaker {
 
     /// The entry of the request's prompt in the host's token tree of sent
     /// prefixes ([`CacheIndexes::token_tree`]), as its host names it
-    /// ([`TokenKey`]): `None` from a host that holds no token ids of the
-    /// prompt, and from a maker that does not say. `page` is the tree's
-    /// page in tokens, which the marker of a cache partition fills whole.
+    /// ([`TokenKey`]): `None` from a host that names the prompt no entry,
+    /// and from a maker that does not say. A host that holds no token id
+    /// of the prompt can still name one, by ids of its own making
+    /// ([`TokenKey::tokens`]). `page` is the tree's page in tokens, which
+    /// the marker of a cache partition fills whole.
     ///
     /// Under a hash index it is the request's entry in the placement map
     /// the host lends ([`CacheIndexes::placement_map`]), asked for at a
@@ -506,7 +508,12 @@ impl Plain {
 pub struct TokenKey<'a> {
     /// The ids the tree is matched and written by, or the placement map
     /// read and written by: the prompt's token ids, behind the partition's
-    /// marker where the request has one.
+    /// marker where the request has one. A host that holds no token id of
+    /// the prompt can name it by ids of its own making. The engine counts a
+    /// match of these ids as that many tokens, so the host lays them a
+    /// block at a time: a match then holds the whole blocks two prompts
+    /// share from their start, and no block more. The crate's controller
+    /// writes each block's hash over the block's ids.
     pub tokens: Cow<'a, [u32]>,
     /// How many of the leading ids are the marker and no part of the
     /// prompt: a match's length has them taken off. Zero with no partition.

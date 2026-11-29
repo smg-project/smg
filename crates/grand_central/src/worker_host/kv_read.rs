@@ -3,6 +3,10 @@
 //! ([`KvTables`]), lent through the engine's own traits. No block is copied,
 //! and no stream is read twice.
 //!
+//! The same lending hands the engine the host's trees of the prompts it
+//! sent ([`SentTrees`]): a model's token tree, for a single request's
+//! decision. The engine walks the tree, and the host keeps it.
+//!
 //! The engine names a worker by its address, and the tables name a row by
 //! its id, which holds the registration's incarnation. So a worker's number
 //! is found from its address through the registry and the holder's record
@@ -51,15 +55,20 @@
 
 use std::sync::{Arc, Weak};
 
+use kv_index::TokenTree;
 use smg_worker::registry::Generation;
 
-use super::{kv_tables::LentIndex, KvTables, Objects};
-use crate::engine::{overlap, CacheIndex, CacheIndexes};
+use super::{kv_tables::LentIndex, KvTables, Objects, SentTrees};
+use crate::engine::{overlap, CacheIndex, CacheIndexes, Phase};
 
 /// A host's indexes of cache events as the engine over worker lists asks
-/// for them: the tables' own, a model each.
+/// for them: the tables' own, a model each. And its trees of the prompts it
+/// sent, a model each ([`SentTrees`]).
 pub(crate) struct EventIndexes<G> {
     tables: Arc<KvTables>,
+    /// The trees the holder was handed ([`Objects::with_sent_trees`]): the
+    /// ones it takes a worker that left out of.
+    trees: Arc<SentTrees>,
     /// Held weakly: an engine keeps these for its life, and the holder
     /// holds the registry whose lists hold that engine's tables.
     objects: Weak<Objects<G>>,
@@ -69,8 +78,13 @@ impl<G: Generation> EventIndexes<G> {
     /// The indexes of `tables`, read by the addresses of the worker objects
     /// `objects` holds. `tables` are the ones that holder was handed
     /// ([`Objects::with_kv_tables`]): a host that keeps both hands both, so
-    /// no reader is left with tables nothing writes.
-    pub(crate) fn new(tables: Arc<KvTables>, objects: &Arc<Objects<G>>) -> Self {
+    /// no reader is left with tables nothing writes. `trees` are the ones
+    /// the same holder was handed, for the same reason.
+    pub(crate) fn new(
+        tables: Arc<KvTables>,
+        objects: &Arc<Objects<G>>,
+        trees: Arc<SentTrees>,
+    ) -> Self {
         debug_assert!(
             objects
                 .kv_tables()
@@ -79,6 +93,7 @@ impl<G: Generation> EventIndexes<G> {
         );
         Self {
             tables,
+            trees,
             objects: Arc::downgrade(objects),
         }
     }
@@ -98,6 +113,15 @@ impl<G: Generation> CacheIndexes for EventIndexes<G> {
 
     fn block_size(&self, model: &str) -> Option<u32> {
         self.tables.block_size(model)
+    }
+
+    /// The model's tree of the prompts this host sent, for a single
+    /// request's decision: made at the first ask, and the same tree at
+    /// every later one. A side's phase is lent none: a pair's side reads
+    /// its column, by the engine's record of sent prefixes. No string tree
+    /// is kept: the trait's answer stands.
+    fn token_tree(&self, model: &str, phase: Phase) -> Option<Arc<TokenTree>> {
+        (phase == Phase::Single).then(|| self.trees.token_tree(model))
     }
 }
 

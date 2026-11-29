@@ -1096,7 +1096,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A worker that stops being ready behind that read is still sent to, as under classic, which also stores its selection ahead of the send.
   The hash table is written by the same answer, where a decision writes it: for the first target its caller sends to, and for none where it sends to none.
 
-- **[built]** A request given as text is decided the same way in the string tree its host lends, where the host names the request's entry by its text (`RequestMaker::text_key`).
+- **[built]** A request given as text can be decided the same way in the string tree its host lends, where the host names the request's entry by its text (`RequestMaker::text_key`).
   The tree is asked for whatever the model's index holds: an index speaks of token blocks.
   The gateway lends its string trees, and names a request's entry there by classic's own key.
 
@@ -1126,7 +1126,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
 
   For a profile that reads its holders in a tree alone the engine asks for the token tree beside an index too.
   So under a profile that reads sent prefixes, a host that lends its trees and names the entry of each request that hands a prompt meets none of the three: the gateway does.
-  With no tree lent, a single request that is named its rows under a tree index is named its holders by the index, or by nothing.
+  With no tree lent, a single request whose rows the engine names under a tree index is named its holders by the index, or by nothing.
 
   Beside an index that holds a block no other profile is lent a token tree.
   So a prefix stage that reads sent prefixes alone, beside another stage that reads the index's holders, is told none for a request of token ids there.
@@ -1204,11 +1204,39 @@ An encode request's pair is decided the same way.
 A gateway lends a pair no string tree and no placement map.
 So each side of a pair reads the hash table for a request given as text, and for every request under a hash index.
 Where the model's index holds a block, a side reads the index and the hash table by the side's own list, worker by worker: on a request with token ids the index speaks for each worker it holds a block for, and the hash table for every other, or for every worker under a side's profile that reads the hash table alone.
-A controller is to keep trees of its own **[planned]**, and section 11 says what its contract must hold for that.
-On main a controller lends no tree.
-Its engine can read its hash table on a pair's side, and the index of cache events that its worker host keeps (section 10.1).
-Under a tree index a single request that is named its rows there reads no hash table: that index names its holders, or nobody does.
-Under a hash index the hash table can name them too.
+
+**A controller keeps a tree of its own [built].**
+Its worker host keeps one token tree a model (`SentTrees`) and lends the model's tree to its engine for a single request.
+No token id crosses the contract (section 11), so the tree is keyed by block hashes.
+A frame of token blocks names its entry by the block hashes it carries, as deep as the decision reads them.
+Each block stands as its hash.
+The tree's page is two ids, the hash's two halves, and every page that begins inside a block holds that block's hash.
+So a block holds as many ids as it has tokens, to within one, and a match is whole hashes.
+The engine reads the match as a count of tokens, as it reads a gateway's tree, and asks for the tree by the rules above.
+So under a tree index a served single request of token blocks can be decided inside the tree, where the model's index holds no block and its profile reads sent prefixes and names the holders' rows, as the preset does.
+A pair's side is lent no tree: the controller's engine can read its hash table there, and the index of cache events that its worker host keeps (section 10.1).
+Under a hash index no tree is asked for, and the hash table can name a single request's holders.
+
+The controller keeps the tree as a host must.
+It holds each model's tree to that model's `index` entry: `max_size`, in ids summed over the workers, met every `sweep_s` seconds.
+Between two passes a tree grows past it, and at the longest `sweep_s` no pass starts: that tree is held to no size, as a gateway's is.
+It takes a worker that left out of every tree, by the worker's address.
+Both run on the tick of its presence sweep, on a thread that may block: no decision runs either.
+A spec that changes a model's `index` entry changes what the tree that stands is held to from its next pass on, and nothing leaves at the apply.
+A replica that stops leading keeps its trees, and one that leads again reads what it wrote before.
+
+What it does not do.
+A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
+An entry holds 131,072 ids at most: a frame whose blocks are longer than that together names its leading blocks, and one whose block alone is longer names none.
+A frame hashed by windows of text names no entry, with or without an index, and is named no holder: the engine reads a text request's match in characters, and a gateway decides such a request in its string tree.
+A block of one token names no entry.
+A frame that names its worker writes no entry.
+An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
+A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
+A worker's entries leave at the pass behind its leave, so a next life that took its address ahead of that pass loses what it was sent by then.
+A frame that holds no whole block names no entry: it carries one hash and states fewer tokens than one block, as the hash table keys nothing of it under a tree index.
+The tree's limit is the hash table's on a pair's side: an entry holds the blocks its gateway hashed, at the size its workers registered, where classic's tree reads the configured page.
+So the two answers part where those sizes differ.
 
 One change was made outside the Grand Central crate first **[built]**: classic's trees moved out of its policy object into one store type of the kv-index crate (`ModelTrees`), with no behaviour change.
 Classic's policy object keeps its trees in that type.
@@ -3898,7 +3926,7 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
   a decision reads it through the engine's two index traits (`worker_host/kv_read.rs`): for a single request of token ids of a model whose index holds a block, and on a pair's side beside the engine's own record of sent prompts, which can speak there for a worker the index holds no block for.
   On a pair's side the record can speak for every worker on a request given as text, or under a side's profile that reads the record alone (`source: predictor`).
   Under a tree index a single request reads no record, unless its profile is named no row and is handed its column whole.
-  There the index names no holder for a single request that is named its rows under a profile that reads its holders in a tree alone: with no tree lent, nothing names it
+  While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5)
 
 - leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases from the pages behind its hello;
   a lease that counts for its session key steps that key's count on its worker's object, which a controller's in-flight cap reads (10.2);
@@ -4483,7 +4511,8 @@ gateway                                           controller (leader)
   The prompt crosses as hashes of its blocks, not as token ids or text.
   A route's own rule for a worker crosses as the ids of the workers the gateway excludes.
   So a controller matches a prompt by whole blocks.
-  For the two trees of section 4.5 the contract must hold token ids, or the trees must be keyed by block hashes.
+  The stock controller's own tree of section 4.5 is keyed by those block hashes **[built]**: each block stands as its hash, and the contract carries nothing more for it.
+  The contract's own form is still open: it may yet hold token ids, or a word for a shorter key of a block.
   The controller's own design settles which.
 
 - The gateway tells the controller what became of each request, on `Session`: its dispatch, then its completion with the outcome (status, time to first token, tokens in and out, duration), or its release with a reason.
@@ -5076,6 +5105,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
   A single decision that is handed its column whole can still read that record too.
   A request its host holds as text can be decided the same way in a lent string tree (`RequestMaker::text_key`), with or without an index of cache events.
   The gateway lends its string trees, and names the entry by classic's own key.
+  The crate's controller lends a token tree of its own, keyed by block hashes (section 4.5).
   This row describes an index of the kind `tree`;
   section 4.5 speaks of the kind `hash`, under which a single request of token ids can be decided inside a placement map its host lends
 
