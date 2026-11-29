@@ -1269,7 +1269,11 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..64 {
-            assert_ne!(policy.select_worker(&workers, &info), Some(0));
+            let pick = policy.select_worker(&workers, &info);
+            assert!(
+                matches!(pick, Some(1) | Some(2)),
+                "the draw left the eligible workers: {pick:?}"
+            );
         }
         workers[1].set_overloaded(true);
         workers[2].set_overloaded(true);

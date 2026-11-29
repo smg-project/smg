@@ -243,11 +243,17 @@ impl PreparedAttempt<'_> {
     /// part carries item options only where one of its images named `low` or
     /// `high`: then one option an image, the empty word for an image that
     /// named none.
+    ///
+    /// With no encoder endpoint nothing is laid: the answer is empty and
+    /// `generation` stays as it came, its own media inputs included.
     pub fn lay_on(
         self,
         generation: &mut GenerateRequest,
         media: impl IntoIterator<Item = PreparedMedia>,
     ) -> Vec<PreparedPart> {
+        if self.encoder_receive_endpoints.is_empty() {
+            return Vec::new();
+        }
         let (mut image_urls, mut image_details, mut video_urls) =
             (Vec::new(), Vec::new(), Vec::new());
         for item in media {
@@ -965,6 +971,40 @@ mod tests {
     /// One laid part: the encoder index, the modality, the items, the part
     /// index, the part count and the item options.
     type PartRow = (usize, String, Vec<String>, u32, u32, Vec<String>);
+
+    /// With no encoder endpoint nothing is laid: no part goes out and the
+    /// generation keeps its own media inputs and gets no control.
+    #[test]
+    fn an_attempt_with_no_encoder_endpoint_lays_nothing_on_its_generation() {
+        let attempt = PreparedAttempt {
+            prefill_rid: "attempt-p",
+            decode_rid: "attempt-d",
+            timeout: Duration::from_millis(1_500),
+            rendezvous: DisaggregatedParams {
+                bootstrap_host: "prefill.service".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: 17,
+            },
+            model_revision: "weights".into(),
+            processor_contract: "processor".into(),
+            prefill_host: "10.0.0.8",
+            encoder_receive_endpoints: Vec::new(),
+        };
+        let mut generation = GenerateRequest {
+            request_id: "client".into(),
+            mm_inputs: Some(Default::default()),
+            extra_mm_inputs: vec![Default::default()],
+            ..Default::default()
+        };
+        let before = generation.clone();
+        let media = vec![PreparedMedia::Image {
+            url: "a".into(),
+            detail: None,
+        }];
+        let parts = attempt.lay_on(&mut generation, media);
+        assert!(parts.is_empty());
+        assert_eq!(generation, before);
+    }
 
     /// Lay one fixed attempt over `media` on `encoders` selected encoders and
     /// answer its control and, a part, the encoder index, the modality, the
