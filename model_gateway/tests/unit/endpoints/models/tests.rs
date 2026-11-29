@@ -1091,6 +1091,136 @@ async fn external_inventory_opt_in_uses_registration_cards_without_provider_requ
     );
 }
 
+/// Under the opt-in an external card that names no provider is listed under
+/// its worker's: a provider the worker's spec carries, else the one its
+/// address reads as, the spec's first where both stand. An address is read
+/// for a worker of one card as for a worker of two. A card's own provider
+/// comes before either. A worker with neither leaves its card under
+/// `self_hosted`, as a self-hosted card reads. The Messages shape lists the
+/// same ids and names no provider: each entry is held whole, one of them with
+/// the name and the context length its card registered. The workers whose
+/// spec carries a provider are built from a spec: a worker registered as an
+/// external endpoint carries none today. Every request carries a gateway key:
+/// three workers stand at a provider's real address, and the list dials an
+/// upstream for a caller's own key alone.
+#[tokio::test]
+async fn external_inventory_opt_in_lists_a_card_under_its_workers_provider() {
+    let registry = WorkerRegistry::new();
+    register_worker(
+        &registry,
+        "http://local.invalid",
+        vec![ModelCard::new("self-hosted")],
+    );
+    for spec in [
+        serde_json::json!({
+            "url": "http://from-spec.invalid", "runtime_type": "external", "provider": "anthropic",
+            "models": [{"id": "from-spec"}, {"id": "card-first", "provider": "xai"}]
+        }),
+        serde_json::json!({
+            "url": "https://api.openai.com", "runtime_type": "external",
+            "models": [
+                {"id": "by-address"},
+                {"id": "named", "display_name": "Named By Its Card", "context_length": 4096}
+            ]
+        }),
+        serde_json::json!({
+            "url": "https://api.anthropic.com", "runtime_type": "external",
+            "models": [{"id": "lone-card"}]
+        }),
+        serde_json::json!({
+            "url": "http://own-word.invalid", "runtime_type": "external", "provider": "partner",
+            "models": [{"id": "own-word"}]
+        }),
+        serde_json::json!({
+            "url": "https://api.x.ai", "runtime_type": "external", "provider": "anthropic",
+            "models": [{"id": "spec-first"}]
+        }),
+        serde_json::json!({
+            "url": "http://unnamed.invalid", "runtime_type": "external",
+            "models": [{"id": "unnamed"}]
+        }),
+    ] {
+        registry.register(external_worker(spec));
+    }
+    let auth = AuthConfig::with_tenant_keys(Some("gateway".into()), &[]);
+    let client = http_client();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer gateway".parse().unwrap());
+    let query = Some("include_external=true");
+
+    let response = list_models_with(&registry, &client, &auth, &headers, query, rid()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    let owners: Vec<_> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["id"].as_str().unwrap(),
+                entry["owned_by"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            ("by-address", "openai"),
+            ("card-first", "xai"),
+            ("from-spec", "anthropic"),
+            ("lone-card", "anthropic"),
+            ("named", "openai"),
+            ("own-word", "partner"),
+            ("self-hosted", "self_hosted"),
+            ("spec-first", "anthropic"),
+            ("unnamed", "self_hosted"),
+        ]
+    );
+
+    headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+    let response = list_models_with(&registry, &client, &auth, &headers, query, rid()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(
+        listed_ids(&body),
+        [
+            "by-address",
+            "card-first",
+            "from-spec",
+            "lone-card",
+            "named",
+            "own-word",
+            "self-hosted",
+            "spec-first",
+            "unnamed"
+        ]
+    );
+    for entry in body["data"].as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let (name, window) = if id == "named" {
+            ("Named By Its Card", Some(4096))
+        } else {
+            (id, None)
+        };
+        assert_eq!(
+            *entry,
+            serde_json::json!({
+                "type": "model",
+                "id": id,
+                "display_name": name,
+                "created_at": "1970-01-01T00:00:00Z",
+                "lifecycle": "active",
+                "capabilities": null,
+                "line": null,
+                "max_tokens": window,
+                "max_input_tokens": window,
+                "deprecated_at": null,
+                "retires_at": null
+            })
+        );
+    }
+}
+
 /// Opting in cannot turn a BYOK credential, or an unauthenticated request,
 /// into access to the operator catalogue, nor trigger a provider request.
 #[tokio::test]
