@@ -325,6 +325,16 @@ impl Link {
     /// did before the word. A word the caller's own frame states is left
     /// as it is.
     ///
+    /// The word is spent with the frame that says it. Where the controller
+    /// answers that frame busy before a decider takes it (no credit, a
+    /// full queue, a budget of zero), the word ends nothing and the link
+    /// keeps the id no longer: the earlier lease waits out its dispatch
+    /// deadline. The word is two bytes of its frame, and the frame is
+    /// fitted to the call's size with them: where they take it over the
+    /// size it loses a block hash, counted with its cut
+    /// ([`Self::hashes_cut`]). With no hash to cut the ask is
+    /// [`DecisionUnavailable::Unsent`], and its id keeps the word.
+    ///
     /// The word reads the id alone, whatever else the frame carries.
     /// Beside `decode_of` the controller reads it for the one side that
     /// field names. An id a decode call's frame left marks a first frame
@@ -1022,7 +1032,7 @@ impl Shared {
         &self,
         mut request: DecideRequest,
         deadline: Option<Instant>,
-        cut: usize,
+        mut cut: usize,
     ) -> Result<Pending<'_>, DecisionUnavailable> {
         let mut state = self.state.lock();
         let state = &mut *state;
@@ -1047,7 +1057,13 @@ impl Shared {
         // its id, once. An ask refused above, or by a queue that is gone,
         // keeps the id for the next one.
         let again = state.unanswered.ids.contains(&id);
-        request.again |= again;
+        if again && !request.again {
+            request.again = true;
+            // The frame was fitted without the word. Its two bytes can take
+            // a frame at the call's size over it, and a frame over the size
+            // ends the stream: the frame is fitted again with them.
+            cut += fit(&mut request).map_err(DecisionUnavailable::Unsent)?;
+        }
         if open.requests.send(request).is_err() {
             return Err(DecisionUnavailable::Ended);
         }
