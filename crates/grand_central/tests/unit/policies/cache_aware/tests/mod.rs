@@ -4,7 +4,7 @@ use crate::{
     engine::{
         decision::OverlapSource,
         framework::{Engine, Scratch},
-        prefix_pass::forget_prefix_pass,
+        prefix_pass::tests::forget_prefix_pass,
         view::{AffinityHolder, Constraints, Health, LoadRow, PoolFacts},
     },
 };

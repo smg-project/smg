@@ -41,6 +41,13 @@ mod shadow_decisions;
 mod shadow_reads;
 mod sheds;
 
+impl Binding {
+    /// [`Self::matches_as`], of a binding no engine holds.
+    fn matches(&self, model: &str, phase: Phase) -> bool {
+        self.matches_as(&self.pattern().glob(), model, phase)
+    }
+}
+
 fn candidate(position: u32, in_flight: u32) -> Candidate {
     Candidate {
         position,

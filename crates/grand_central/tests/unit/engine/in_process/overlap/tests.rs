@@ -55,6 +55,17 @@ impl Affinity {
         let _readers: Vec<_> = held.iter().map(|record| record.predictor.read()).collect();
         run()
     }
+
+    /// The workers each record holds a place for, by its model, for the
+    /// cases of a host's membership.
+    pub(crate) fn held(&self) -> Vec<(Box<str>, Vec<WorkerId>)> {
+        let records = self.records.lock();
+        let held = |record: &Arc<PrefixRecord>| record.predictor.read().held().collect();
+        records
+            .iter()
+            .map(|(model, record)| (model.clone(), held(record)))
+            .collect()
+    }
 }
 
 const MODEL: &str = "model-a";
