@@ -386,6 +386,9 @@ pub struct Format {
     /// Whether the thought's close ends every message of the conversation alike, so that a
     /// prompt's end says nothing of the thought.
     close_ends_every_message: bool,
+    /// Whether the JSON of a call's arguments, as the layout writes it, holds none of the
+    /// terminals that leave the call ([`Self::keeps_exits_out_of_json`]).
+    keeps_exits_out_of_json: bool,
     marker_tokens: Vec<String>,
     /// How the model's chat template writes a turn, where the table holds one.
     layout: Option<Box<Layout>>,
@@ -500,6 +503,7 @@ impl Format {
             thinks_first: false,
             addressed_messages: false,
             close_ends_every_message: false,
+            keeps_exits_out_of_json: false,
             marker_tokens: Vec::new(),
             layout: None,
             answer_whitespace: Whitespace::Free,
@@ -844,6 +848,21 @@ impl Format {
     pub(crate) fn close_ends_every_message(mut self) -> Self {
         self.close_ends_every_message = true;
         self
+    }
+
+    /// The reader ends a call at the first terminal that leaves it, wherever the JSON of its
+    /// arguments stands, so a string of that JSON that spelled such a terminal would cut the
+    /// call there: the tag the layout writes keeps those terminals out of the JSON
+    /// ([`Self::json_holds_no_exit`]).
+    #[must_use]
+    pub(crate) fn keeps_exits_out_of_json(mut self) -> Self {
+        self.keeps_exits_out_of_json = true;
+        self
+    }
+
+    /// Whether the tag keeps the terminals that leave a call out of the JSON of its arguments.
+    pub(crate) fn json_holds_no_exit(&self) -> bool {
+        self.keeps_exits_out_of_json
     }
 
     /// The answer's JSON holds runs of whitespace of at most `run` characters between its tokens

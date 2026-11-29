@@ -87,6 +87,7 @@ pub fn gpt_oss() -> Format {
         .stop_tokens(["<|return|>", "<|call|>"])
         .with_layout(layout())
         .close_ends_every_message()
+        .keeps_exits_out_of_json()
 }
 
 /// How a forced call is written: the commentary message to the tool, its header the recipient
@@ -176,7 +177,7 @@ mod tests {
     use crate::{
         adapt,
         engine::Engine,
-        grammar::{GrammarStart, Options},
+        grammar::{AddedTokens, GrammarStart, Options},
         testing::{drive, tool},
         Declared,
     };
@@ -521,5 +522,116 @@ mod tests {
         let header = call[1]["tags"][0]["begin"].as_str().expect("the header");
         assert_eq!(format!("{NEXT}{lead}{header}"), format!("{NEXT}{FORCED}"));
         assert_eq!(elements.as_array().map(Vec::len), Some(2));
+    }
+
+    /// A required call, wherever the thought stands.
+    fn required() -> Options {
+        Options {
+            at_least_one: true,
+            reasoning_open: false,
+            thought_closed: false,
+            one_call: false,
+            start: GrammarStart::AfterReasoning,
+        }
+    }
+
+    /// The texts the JSON of a required call's arguments holds none of, as each tool's tag
+    /// writes them.
+    fn kept_out_of_the_json() -> Vec<String> {
+        let payload = calls(&gpt_oss(), required()).expect("a tag");
+        let tags = payload["format"]["elements"][1]["elements"][1]["tags"]
+            .as_array()
+            .expect("the tags")
+            .clone();
+        assert_eq!(tags.len(), 2, "{payload}");
+        let lists: Vec<Vec<String>> = tags
+            .iter()
+            .map(|tag| {
+                serde_json::from_value(tag["content"]["excludes"].clone()).unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(lists[0], lists[1], "{payload}");
+        lists[0].clone()
+    }
+
+    /// The reader ends a call at its close, at the message's end and at the next message's
+    /// start, wherever the JSON of the arguments stands: the tag keeps the three out of it.
+    #[test]
+    fn a_calls_json_holds_none_of_the_terminals_that_leave_the_call() {
+        assert_eq!(kept_out_of_the_json(), ["<|call|>", "<|end|>", "<|start|>"]);
+    }
+
+    /// The round trip of what the tag can write: a string of the arguments that spells one of
+    /// the table's markers reads back whole, but for the markers that would cut the call at
+    /// the reader, and those are the ones the tag keeps out.
+    #[test]
+    fn a_marker_in_a_string_reads_back_whole_wherever_the_tag_does_not_keep_it_out() {
+        let kept_out = kept_out_of_the_json();
+        for marker in [
+            "<|call|>",
+            "<|end|>",
+            "<|start|>",
+            "<|return|>",
+            "<|channel|>",
+            "<|message|>",
+            "<|constrain|>",
+        ] {
+            let arguments = format!("{{\"city\": \"x{marker}y\"}}");
+            let output = format!("{FORCED}{arguments}");
+            let mut engine = Engine::new(gpt_oss(), Declared::default());
+            let events = drive(
+                &mut engine,
+                "<|start|>user<|message|>Hi<|end|><|start|>assistant",
+                &[output.as_str()],
+            );
+            let calls = adapt::chat::message(0, &events)
+                .message
+                .tool_calls
+                .unwrap_or_default();
+            assert_eq!(calls.len(), 1, "{marker}");
+            let whole = calls[0].function.arguments.as_deref() == Some(arguments.as_str());
+            assert_eq!(
+                whole,
+                !kept_out.iter().any(|kept| kept == marker),
+                "{marker}"
+            );
+        }
+    }
+
+    /// The second spelling writes the JSON with its list too: the tag stays expressible there.
+    #[test]
+    fn the_tag_with_its_list_has_a_lark_spelling() {
+        let format = gpt_oss();
+        let grammar = format.grammar_for(&tools(), required()).expect("a tag");
+        let tokens = AddedTokens::new(
+            format
+                .terminal_texts()
+                .map(str::to_string)
+                .zip(200_000u32..),
+            Some(199_999),
+        );
+        let lark = grammar.to_lark(&tokens);
+        assert!(lark.is_ok(), "{:?}", lark.err());
+    }
+
+    /// The mark is this table's own: the tag of every registered table is the one it was. The
+    /// walk passes this table by its name, so it holds where the registry lists the table.
+    #[test]
+    fn no_other_table_of_the_registry_keeps_exits_out_of_its_json() {
+        let own = gpt_oss();
+        assert!(own.json_holds_no_exit());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().json_holds_no_exit(),
+                "{} keeps exits out of its JSON",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "the registry lists no other table");
     }
 }
