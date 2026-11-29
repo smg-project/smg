@@ -732,6 +732,28 @@ impl<'r, 'a> Made<'r, 'a> {
     /// request's size counts may be what sizes it. The asks of a call
     /// answer alike: its decisions are one document's.
     fn leaves_hashes(&self, spec: &AppliedSpec) -> bool {
+        self.sized_with_no_list()
+            && self.request.prompt.entry.is_some()
+            && spec.hashes_named_alone()
+    }
+
+    /// Whether the request's making hashes no block that no stage reads:
+    /// a call's request over one list, `placed` on a ring its caller lends
+    /// (it states a place there), under a document whose hashes a hash
+    /// ring keyed by a prefix alone reads
+    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Such a ring places
+    /// the request where the lender put its heads
+    /// ([`LentRing::head_position`]) and keys it by no block. A request
+    /// the lender placed no head of is keyed on the stage's own ring, by
+    /// its blocks: it is hashed at its making.
+    fn keyed_by_no_block(&self, spec: &AppliedSpec, placed: bool) -> bool {
+        placed && spec.hashes_keyed_on_rings_alone() && self.sized_with_no_list()
+    }
+
+    /// Whether the engine sizes the request the same with its list of
+    /// block hashes and with none: a call's request over one list, of a
+    /// prompt whose length a request's size counts.
+    fn sized_with_no_list(&self) -> bool {
         let prompt = self.request.prompt;
         // Token ids win, as they do where the prompt is hashed.
         let counted = match (prompt.tokens, prompt.text) {
@@ -739,11 +761,7 @@ impl<'r, 'a> Made<'r, 'a> {
             (None, Some(text)) => u32::try_from(text.len()).is_ok(),
             (None, None) => false,
         };
-        self.of_call.is_some()
-            && counted
-            && prompt.entry.is_some()
-            && matches!(self.request.lists, WorkerLists::Single(_))
-            && spec.hashes_named_alone()
+        self.of_call.is_some() && counted && matches!(self.request.lists, WorkerLists::Single(_))
     }
 
     /// The prompt's block hashes as deep as `spec` reads them, for the
@@ -1211,8 +1229,11 @@ impl RequestMaker for Made<'_, '_> {
                 let model = listed.map_or(request.model, |worker| worker.model_id());
                 let size = self.engine.affinity.block_size(model);
                 let seeds = request.prompt.seeds;
-                // A list the lookup alone reads is hashed where it is read.
-                if self.leaves_hashes(spec) {
+                // A list the lookup alone reads is hashed where it is read,
+                // and no stage reads the list of a request its caller's
+                // ring places.
+                let placed = ring.is_some() && !places.is_empty();
+                if self.leaves_hashes(spec) || self.keyed_by_no_block(spec, placed) {
                     PromptHashes::unhashed(spec, size, tokens, text, seeds)
                 } else {
                     PromptHashes::under_document(spec, size, tokens, text, seeds)

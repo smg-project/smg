@@ -296,6 +296,176 @@ fn a_request_under_the_prefix_form_states_where_its_heads_stand() {
     assert_eq!(stated(None, None, &client), [0_u64; 0]);
 }
 
+/// Under the prefix form a ring its caller lends places a request by its
+/// heads, and the stage reads no block hash of it. So a call's request
+/// that states a place there is made with no block hashed, of token ids
+/// and of text, and it states the size the same request states hashed. It
+/// goes where the ring's walk reaches from its first place.
+///
+/// A request with no ring lent is keyed by its blocks on the stage's own
+/// ring, and so is one whose lender places no head: both are hashed at
+/// their making.
+#[test]
+fn a_request_a_lent_ring_places_is_made_with_no_block_hashed() {
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let order = [6, 1, 4, 0, 7, 2, 5, 3];
+    let urls = order.iter().map(|&at| list[at].url().to_owned());
+    let ring = Lent(urls.collect());
+    let ids: Vec<u32> = (500..800).collect();
+    let text: String = (0..300).map(|at| format!("{at:04}")).collect();
+    let prompts = [(Some(&ids[..]), None), (None, Some(text.as_str()))];
+    let engine = hosted(prefixed(&[64, 256]));
+    assert!(engine.standing_spec().hashes_keyed_on_rings_alone());
+    for (tokens, text) in prompts {
+        let request = |ring: Option<&'static dyn LentRing>| PlaceRequest {
+            prompt: Prompt {
+                tokens,
+                text,
+                ..Prompt::NONE
+            },
+            ring,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let lent = PlaceRequest {
+            ring: Some(&ring),
+            ..request(None)
+        };
+        let (hashed, size, places) = stated_of(engine, &lent);
+        assert_eq!(places, 2, "a head at each boundary");
+        assert_eq!(hashed, 0, "no block is hashed for a ring that reads none");
+        let (own, own_size, no_place) = stated_of(engine, &request(None));
+        assert!(
+            own > 0 && no_place == 0,
+            "the stage's own ring keys by them"
+        );
+        assert_eq!(size, own_size, "its size stays");
+        let (headless, _, no_place) = stated_of(engine, &request(Some(&Headless)));
+        assert_eq!((headless, no_place), (own, 0), "no head placed");
+        let placement = engine.place(&lent).expect("a placement");
+        let made = Made::new(engine, &lent, &[]);
+        let first = made.make(engine.standing_spec()).facts.ring_positions[0];
+        let reached = &list[order[(first % 8) as usize]];
+        assert!(Arc::ptr_eq(&placement.worker, reached), "the walk's first");
+    }
+}
+
+/// What a call's request states under `engine`: how many blocks it is made
+/// with, its size (its three lengths and its count of blocks), and how
+/// many places it states on a lent ring.
+fn stated_of(
+    engine: &'static InProcess,
+    request: &PlaceRequest<'_>,
+) -> (usize, (u32, u32, u32, u32), usize) {
+    let call = Call::default();
+    let made = Made::asked(engine.loaded(), request, &call);
+    let facts = made.make(engine.standing_spec()).facts;
+    let size = (
+        facts.prompt_tokens,
+        facts.prompt_chars,
+        facts.prompt_bytes,
+        facts.blocks(1),
+    );
+    (facts.block_hashes.len(), size, facts.ring_positions.len())
+}
+
+/// A stage that declares a request's token hashes, as a host's own stage
+/// that reads them does, and orders nothing.
+#[derive(Debug)]
+struct ReadsHashes;
+
+impl Lifecycle for ReadsHashes {}
+
+impl Scorer for ReadsHashes {
+    fn name(&self) -> &'static str {
+        "reads-hashes"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(0.0);
+        TieBand::NORMALIZED
+    }
+
+    fn needs(&self) -> Needs {
+        Needs::NONE.with_token_hashes()
+    }
+}
+
+/// One change of a document, as a row of a table names it.
+type Change<'a> = &'a dyn Fn(&mut PolicySpec);
+
+/// A document with another reader of a request's block hashes hashes every
+/// request, one the lent ring places among them: it carries the list the
+/// same request carries with no ring lent. The other readers are a shadow,
+/// whose ring is stated apart; the stage that has a request's holders
+/// named by its hashes; the warm-up slice, which declares no hash and
+/// reads the overlap that the lookup of holders takes of them; and a stage
+/// that declares the hashes itself.
+#[test]
+fn a_document_with_another_reader_hashes_a_request_a_lent_ring_places() {
+    use crate::document::spec::{PrefixAffinityParams, ScoreSpec, WarmupSliceParams};
+
+    let mut stages = StageRegistry::builtin();
+    let added = stages.scorer("reads-hashes", || Box::new(ReadsHashes));
+    added.expect("a free name");
+    let beside = |stage: ScoreSpec| {
+        move |document: &mut PolicySpec| {
+            for profile in document.profiles.values_mut() {
+                profile.score.push(stage.clone());
+            }
+        }
+    };
+    let shadowed = |document: &mut PolicySpec| {
+        let twin = document.profiles.values().next().cloned();
+        let twin = twin.expect("the preset's profile");
+        document.profiles.insert("twin".into(), twin);
+        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    };
+    let named = beside(ScoreStage::PrefixAffinity(PrefixAffinityParams::default()).into());
+    let sliced = beside(ScoreStage::WarmupSlice(WarmupSliceParams::default()).into());
+    let declared = beside("reads-hashes".into());
+    // What the document holds beside the prefix form, and whether its
+    // rings alone read the hashes.
+    let rows: [(&str, Change<'_>, bool); 5] = [
+        ("the prefix form alone", &|_| {}, true),
+        ("a shadow", &shadowed, false),
+        ("a stage of named holders", &named, false),
+        ("a warm-up slice", &sliced, false),
+        ("a stage that declares hashes", &declared, false),
+    ];
+    let ids: Vec<u32> = (500..800).collect();
+    for (name, edit, alone) in rows {
+        let mut document = PolicySpec::preset("prefix_hash").expect("a built-in preset");
+        document.generation = 1;
+        edit(&mut document);
+        let applied = AppliedSpec::validate_in(&document, &stages, &[]);
+        let engine = hosted(InProcess::new(applied.expect("the document validates")));
+        let spec = engine.standing_spec();
+        assert_eq!(spec.hashes_keyed_on_rings_alone(), alone, "{name}");
+        let list = pool(8);
+        let members = PublishedList::new(Arc::clone(&list));
+        let ring = Lent(list.iter().map(|worker| worker.url().to_owned()).collect());
+        let request = |ring: Option<&'static dyn LentRing>| PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids),
+                ..Prompt::NONE
+            },
+            ring,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let lent = PlaceRequest {
+            ring: Some(&ring),
+            ..request(None)
+        };
+        let (hashed, size, places) = stated_of(engine, &lent);
+        let (own, own_size, _) = stated_of(engine, &request(None));
+        assert!(places > 0, "{name}: the lent ring places it");
+        assert!(own > 0, "{name}: hashed with no ring lent");
+        assert_eq!(hashed, if alone { 0 } else { own }, "{name}");
+        assert_eq!(size, own_size, "{name}: its size stays");
+    }
+}
+
 /// Under the prefix form a routing value leads the prompt only where a
 /// header handed it. The gateway's own policy hashes a header's value
 /// (`model_gateway/src/policies/prefix_hash.rs:358`) and places every other
