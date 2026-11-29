@@ -13,7 +13,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Request, State},
     http::{
-        header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
+        header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
         HeaderMap, StatusCode,
     },
     Json,
@@ -307,6 +307,77 @@ async fn retries_disabled_streams_a_small_body() {
         "a pure-forward request must stream at any size"
     );
     drop(captured);
+    ctx.shutdown().await;
+}
+
+/// `{"model":"mock-model","messages":[{"role":"user","content":"hi"}]}` as a
+/// gzip stream (`gzip -9n`).
+const CHAT_GZIP: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0xcd, 0x4f, 0x49,
+    0xcd, 0x51, 0xb2, 0x52, 0xca, 0xcd, 0x4f, 0xce, 0xd6, 0x85, 0x70, 0x74, 0x94, 0x72, 0x53, 0x8b,
+    0x8b, 0x13, 0xd3, 0x53, 0x8b, 0x95, 0xac, 0xa2, 0xab, 0x95, 0x8a, 0xf2, 0x73, 0x52, 0x95, 0xac,
+    0x94, 0x4a, 0x8b, 0x53, 0x8b, 0x94, 0x74, 0x94, 0x92, 0xf3, 0xf3, 0x4a, 0x52, 0xf3, 0x4a, 0x94,
+    0xac, 0x94, 0x32, 0x32, 0x95, 0x6a, 0x63, 0x6b, 0x01, 0x89, 0xf0, 0x71, 0x20, 0x42, 0x00, 0x00,
+    0x00,
+];
+
+/// A body under `gzip` alone is one the JSON extractor decodes: on the road
+/// that streams a plain body (a declared length, retries off) it takes the
+/// buffered path and reaches the worker as the JSON it holds, with no
+/// header of the coding. A body under any other `Content-Encoding`, which
+/// the extractor refuses, streams as a plain body does: the worker is sent
+/// the bytes as they came.
+#[tokio::test]
+async fn a_gzip_body_is_buffered_and_decoded_and_any_other_coding_streams_as_it_came() {
+    let mut config = base_config(64 * 1024 * 1024);
+    config.disable_retries = true;
+    let (app, captured, ctx) = streaming_app_with_config(least_load_policy(), config).await;
+    let coded = |codings: &[&'static str]| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, CHAT_GZIP.len());
+        for coding in codings {
+            request = request.header(CONTENT_ENCODING, *coding);
+        }
+        request.body(Body::from(CHAT_GZIP)).unwrap()
+    };
+
+    for codings in [
+        &["gzip"][..],
+        &["x-gzip"][..],
+        &["identity, gzip"][..],
+        &["identity", "gzip"][..],
+    ] {
+        let resp = app.clone().oneshot(coded(codings)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{codings:?}");
+        let captured = captured.lock().await;
+        let (headers, body) = captured.last().unwrap();
+        let sent: Value = serde_json::from_slice(body).unwrap_or_default();
+        assert_eq!(
+            sent["messages"][0]["content"], "hi",
+            "{codings:?}: the worker is sent the JSON, not the gzip stream"
+        );
+        assert!(headers.get(CONTENT_ENCODING).is_none(), "{codings:?}");
+    }
+
+    for codings in [&["br"][..], &["gzip, br"][..], &["gzip", "gzip"][..]] {
+        let resp = app.clone().oneshot(coded(codings)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{codings:?}");
+        let captured = captured.lock().await;
+        let (headers, body) = captured.last().unwrap();
+        assert_eq!(
+            body.as_ref(),
+            CHAT_GZIP,
+            "{codings:?}: the worker is sent the bytes as they came"
+        );
+        assert!(
+            headers.get(CONTENT_LENGTH).is_none(),
+            "{codings:?}: the body streamed"
+        );
+    }
+    assert_eq!(captured.lock().await.len(), 7);
     ctx.shutdown().await;
 }
 
