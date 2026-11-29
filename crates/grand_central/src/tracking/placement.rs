@@ -285,7 +285,9 @@ impl Placement<'_> {
             _ => Overlap::NONE,
         };
         // Held ahead of every refusal below: a lease ends at this guard's
-        // drop where the placement is not made.
+        // drop where the placement is not made, and the guard allocated is
+        // freed there. The walk that places a request is refused nothing
+        // here: it hands an index it read off the pick.
         let leased = decided.lease.is_some();
         let mut held = Held(leased.then(|| {
             let (door, gateway) = (engine.object, GatewayId::LOCAL);

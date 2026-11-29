@@ -207,8 +207,8 @@ fn asked<'a>(
             call.missed.push(id);
         }
     }
-    // The placement is finished where the walk wrote it: a placement is
-    // several hundred bytes, and every hand of it is a copy.
+    // The placement is finished where the walk wrote it: every hand of a
+    // placement is a copy.
     if let Some(placement) = walked {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label(engine, request.model));

@@ -6,10 +6,14 @@
 //! boxes each, as a gateway keeps a side with a worker's load guard. It says
 //! each side's dispatch and hands the boxes to a thread of its own, which
 //! lets them go: each side's end is said there, and what the request
-//! allocated on the caller's thread is freed there. A run of `--callers N`
-//! so holds `N` threads that place and `N` that let go. A caller waits where
-//! it is [`AHEAD`] requests ahead of its thread. A request of which nothing
-//! is owed keeps no side, as a gateway keeps none: nothing is handed.
+//! allocated on the caller's thread is freed there. Each thread that hands
+//! a request has such a thread of its own: the `N` callers of `--callers N`,
+//! and the thread that warms the cell up ahead of them. A caller waits where
+//! [`AHEAD`] requests stand handed and not yet taken, so it runs at most one
+//! more than that ahead of its thread. A run ends with its callers: the
+//! requests a caller is ahead by at its end are not let go. A request of
+//! which nothing is owed keeps no side, as a gateway keeps none: nothing is
+//! handed, and a cell of such requests starts no second thread.
 //!
 //! The cell shows what a count of one thread cannot: an allocation made on
 //! one thread and freed on another. It takes a plain cell and a pair's, with
@@ -33,8 +37,8 @@ use super::Run;
 /// sides to another thread.
 pub(super) const ENTRY: &str = "place_handed";
 
-/// How many requests a caller may be ahead of the thread that lets its
-/// requests go.
+/// How many requests may stand handed and not yet taken by the thread that
+/// lets them go: a caller waits behind that many.
 const AHEAD: usize = 256;
 
 /// A request's sides as its host keeps them: a single request's one side,
@@ -47,8 +51,8 @@ static STATED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The calling thread's hand to the thread that lets its requests go.
-    /// That thread is started at the caller's first request, and ends when
-    /// the caller does.
+    /// That thread is started at the caller's first request, and ends
+    /// behind the caller, or with the process.
     static HAND: SyncSender<Kept> = {
         let (hand, kept) = sync_channel::<Kept>(AHEAD);
         // Each side says its end at its drop, on this thread.
