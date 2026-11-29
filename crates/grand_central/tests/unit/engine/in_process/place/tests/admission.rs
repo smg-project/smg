@@ -454,6 +454,50 @@ fn a_worker_the_routes_rule_refuses_is_passed_over() {
     assert_eq!(heard.lock().as_slice(), said);
 }
 
+/// A plain single request under `bucket` is one pick, which names one
+/// target and no alternate. No request is lost by that. A request whose
+/// route's rule refuses the target is decided again inside its call, held
+/// to the workers the rule takes, as a whole decision none of whose
+/// targets can be sent to is. And a retry names the worker it tried, so
+/// it is decided whole, where `not-tried` leaves that worker out while
+/// another is left.
+///
+/// The classic router's retry does the same: the engines its request
+/// tried step aside while another candidate is available
+/// (`model_gateway/src/routers/common/placement.rs:1918-1938` at main
+/// `79ddc1b0e`).
+#[test]
+fn a_bucket_single_whose_one_target_cannot_be_sent_to_goes_to_another_worker() {
+    let engine = hosted(preset("bucket"));
+    let list = pool(6);
+    let members = PublishedList::new(Arc::clone(&list));
+    let id = |at: usize| worker_id(list[at].as_ref());
+    // The rule takes the sixth worker alone: wherever the pick's draw
+    // lands, the request goes to the sixth.
+    let sixth = id(5);
+    let admits = |worker: &dyn Worker| worker_id(worker) == sixth;
+    let ruled = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    for _ in 0..32 {
+        let placement = engine.place(&ruled).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &list[5]));
+    }
+    // A retry that tried the third worker: no draw lands on it again.
+    let tried = [id(2)];
+    let retry = PlaceRequest {
+        attempt: 1,
+        tried: &tried,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    for _ in 0..64 {
+        let placement = engine.place(&retry).expect("a placement");
+        assert_ne!(placement.id(), id(2));
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
 /// The place in `list` of the worker one request of `engine` is placed on:
 /// a request with no rule, or one whose route's rule refuses the worker at
 /// `refused` and no other.

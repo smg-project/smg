@@ -2,21 +2,25 @@
 //! among the rows the filters kept. None allocates per decision.
 //!
 //! The draw helpers of this file (`draw_kept`, `push_drawn`, `target_of`,
-//! `below_band`) also serve the pickers of the named policies.
+//! `below_band`, `draw_alone`, `draw_among`) also serve the pickers of the
+//! named policies.
 
 use crate::{
     document::spec::Needs,
     engine::{
         decision::{Target, Targets, MAX_TARGETS},
-        framework::{top_drawn, top_pass, Picker, Shortlist, TieBand, DRAW_BOUND},
+        framework::{top_drawn, top_pass, Picker, PoolWord, Shortlist, TieBand, DRAW_BOUND},
         view::{Candidate, PoolFacts, RequestFacts},
     },
+    fresh_seed,
     stages::lifecycle::Lifecycle,
     Draw,
 };
 
 /// The best score first, ties drawn uniformly from the decision's seed, then
-/// the next best as alternates.
+/// the next best as alternates. Over rows no stage orders every row ties, so
+/// a place's pick is one draw of the calling thread's own and names no
+/// alternate ([`Picker::pick_alone`]).
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Best;
@@ -520,6 +524,33 @@ pub(crate) fn draw_kept(
     None
 }
 
+/// One pick over a pool no stage orders: a uniform draw over the pool, drawn
+/// again while its worker is refused, [`DRAW_BOUND`] draws at most. That is
+/// a uniform draw over the workers `keep` keeps. The draws are the calling
+/// thread's own (`fresh_seed`), as the seed of a request that states none
+/// is: no word is shared, and two processes draw apart. Past the bound the
+/// pool is left to its caller's pass ([`draw_among`]).
+#[inline]
+pub(crate) fn draw_alone(
+    pool: &PoolWord<'_>,
+    keep: &mut dyn FnMut(usize) -> bool,
+) -> Option<usize> {
+    if pool.rows == 0 {
+        return None;
+    }
+    let mut draw = Draw::new(fresh_seed());
+    (0..DRAW_BOUND)
+        .map(|_| draw.below(pool.rows))
+        .find(|&at| keep(at))
+}
+
+/// A uniform draw among the `passed` workers a pass kept, of the calling
+/// thread's own.
+#[inline]
+pub(crate) fn draw_among(passed: usize) -> usize {
+    Draw::new(fresh_seed()).below(passed)
+}
+
 impl Picker for Best {
     fn name(&self) -> &'static str {
         "best"
@@ -528,6 +559,27 @@ impl Picker for Best {
     // Picks the best score of the rows kept.
     fn refuses_by_reports(&self) -> bool {
         false
+    }
+
+    // The engine asks where no stage orders a place's rows: every row
+    // ties there, and the pick is the draw between them.
+    fn picks_alone(&self) -> bool {
+        true
+    }
+
+    /// The pick among rows that all tie: one uniform draw over the workers
+    /// `keep` keeps, by the draw `random` picks alone by (`draw_alone`).
+    fn pick_alone(
+        &self,
+        pool: &PoolWord<'_>,
+        keep: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        draw_alone(pool, keep)
+    }
+
+    /// A uniform draw among the workers a pass kept.
+    fn pick_among(&self, _: u64, passed: usize) -> usize {
+        draw_among(passed)
     }
 
     /// The targets are the best of the rows handed: a rank may put rows in

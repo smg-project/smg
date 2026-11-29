@@ -785,3 +785,49 @@ fn a_sampled_best_reads_at_most_twice_its_sample_of_the_stream() {
     }
     assert!(short > 0, "no seed spent its draws on one row");
 }
+
+/// `best` over rows no stage orders picks as `random` picks alone: one
+/// uniform draw over the workers its caller keeps, by the one helper
+/// both call. Under each picker a refused worker is never picked and each
+/// kept worker of six is picked its share of 6,000 picks, 1,500 in the
+/// mean. A pick that spent its draws on refused workers leaves the pool
+/// to its caller's pass, as a pool whose workers are all refused does,
+/// and the pick among the workers that pass kept is uniform too. A pool
+/// of no worker names nobody, and no pick steps the pool's word.
+#[test]
+fn best_picks_alone_by_the_draw_random_picks_alone_by() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::policies::random::Random;
+
+    let pickers: [(&str, &dyn Picker); 2] = [("random", &Random), ("best", &Best)];
+    for (name, picker) in pickers {
+        assert!(picker.picks_alone(), "{name}");
+        assert!(!picker.asks_every_worker(), "{name}");
+        let word = AtomicU64::new(7);
+        let pool = PoolWord::of(6, &word);
+        // Every third worker is refused: four of the six are kept.
+        let kept = [1, 2, 4, 5];
+        let mut picks = [0u32; 6];
+        for _ in 0..6_000 {
+            let alone = picker.pick_alone(&pool, &mut |at| at % 3 != 0);
+            // Past the draw's bound the caller passes over the pool.
+            let at = alone.unwrap_or_else(|| kept[picker.pick_among(0, kept.len())]);
+            picks[at] += 1;
+        }
+        assert_eq!((picks[0], picks[3]), (0, 0), "{name}: {picks:?}");
+        for at in kept {
+            assert!((1_200..=1_800).contains(&picks[at]), "{name}: {picks:?}");
+        }
+        assert_eq!(picker.pick_alone(&pool, &mut |_| false), None, "{name}");
+        let none = PoolWord::of(0, &word);
+        assert_eq!(picker.pick_alone(&none, &mut |_| true), None, "{name}");
+        let mut among = [0u32; 4];
+        for _ in 0..4_000 {
+            among[picker.pick_among(0, 4)] += 1;
+        }
+        let even = among.iter().all(|picks| (700..=1_300).contains(picks));
+        assert!(even, "{name}: {among:?}");
+        assert_eq!(word.load(Ordering::Relaxed), 7, "{name}: no turn is taken");
+    }
+}

@@ -35,9 +35,9 @@
 //! and put to the engine's whole decision over records written for it from
 //! the gateway's own data ([`records::decide`]): where no key's rows
 //! answered it, a retry that names the workers it tried, a list the
-//! picker's turns find no eligible worker of, and a place whose profile
-//! scores. The binding's rule for a pool every worker of which is vetoed,
-//! and the test of a tried worker, so have one home.
+//! picker's turns find no eligible worker of, and a place a scorer orders
+//! the rows of. The binding's rule for a pool every worker of which is
+//! vetoed, and the test of a tried worker, so have one home.
 //!
 //! **A hard demand** ([`Demands`](crate::engine::Demands)). A request that
 //! states one is held to the places of its list whose worker meets it, by

@@ -125,6 +125,67 @@ fn a_stage_is_named_ahead_of_the_binding() {
     }
 }
 
+/// A scorer stands in the way of one pick at every place but a single
+/// request's, where it says it orders no row of such a request. `bucket`
+/// orders a prefill's rows alone. So its preset's place is one pick's for
+/// a single request, and at its prefill place the scorer orders. At a
+/// decode's and at an encode request's place the scorer says it orders
+/// nothing and stands in the way all the same: its word is taken at a
+/// single request's place alone. Both sides of a pair under it say so too.
+#[test]
+fn a_scorer_that_orders_nothing_is_out_of_the_way_at_a_single_requests_place_alone() {
+    let in_the_way = InTheWay::Scorer("bucket");
+    let engine = engine_of(&preset("bucket"));
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        let place = engine.place_for(MODEL, phase);
+        if phase == Phase::Single {
+            assert!(matches!(place, Place::Alone(_)), "{place:?}");
+            continue;
+        }
+        let profile = "bucket";
+        let named = Place::NotAlone {
+            profile,
+            in_the_way,
+        };
+        assert_eq!(place, named, "{phase:?}");
+    }
+    let pair = PolicySpec::pair_presets("bucket", "bucket").expect("the pair presets");
+    let engine = engine_of(&pair);
+    for (phase, profile) in [(Phase::Prefill, "prefill"), (Phase::Decode, "decode")] {
+        let named = Place::NotAlone {
+            profile,
+            in_the_way,
+        };
+        assert_eq!(engine.place_for(MODEL, phase), named, "{phase:?}");
+    }
+}
+
+/// Every scorer of a profile is asked, not its first alone. A place is one
+/// pick's where none of them orders its rows: `bucket`'s profile, and the
+/// same profile with no scorer, whose picker draws among rows that all
+/// tie. Beside a scorer that orders, the answer names that scorer,
+/// ahead of `bucket` in the profile or behind it.
+#[test]
+fn the_first_scorer_that_orders_is_named_wherever_it_stands() {
+    let with = |edit: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = preset("bucket");
+        let profile = document.profiles.get_mut("bucket");
+        edit(profile.expect("the preset's profile"));
+        engine_of(&document)
+    };
+    let unscored = with(&|profile| profile.score.clear());
+    let place = unscored.place_for(MODEL, Phase::Single);
+    assert!(matches!(place, Place::Alone(_)), "{place:?}");
+    for at in [0, 1] {
+        let engine = with(&|profile| profile.score.insert(at, "least-load".into()));
+        let named = Place::NotAlone {
+            profile: "bucket",
+            in_the_way: InTheWay::Scorer("least-load"),
+        };
+        assert_eq!(engine.place_for(MODEL, Phase::Single), named, "at {at}");
+    }
+}
+
 /// A pair's binding names a shadow a side. The place of the side that
 /// names one is not one pick's, and the other side's place says what
 /// it says with no shadow named.
@@ -224,7 +285,7 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
     assert_eq!(named, Some((Phase::Single, in_the_way)));
     assert_eq!(short_path(&document), Some((AloneProfile(1), true)));
 
-    for every in ["round_robin", "random", "passthrough"] {
+    for every in ["round_robin", "random", "passthrough", "bucket"] {
         let alone = short_path(&preset(every));
         assert_eq!(alone, Some((AloneProfile(0), false)), "{every}");
     }

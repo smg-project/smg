@@ -322,6 +322,22 @@ pub trait Scorer: Lifecycle + Debug {
         out: &mut [f32],
     ) -> TieBand;
 
+    /// Whether the scorer orders the rows of a request at `phase`. The
+    /// default is yes. A scorer that says no for a phase promises two
+    /// things of every request of that phase. It writes one value for
+    /// every row it is handed, so it puts no row ahead of another. And its
+    /// [`Self::score`] writes nothing the stage reads later. The engine may
+    /// then leave it unasked at that phase: a single request's place whose
+    /// scorers all say no is decided as a place of no scorer is
+    /// ([`Engine::place_for`]). The words of a lease are no part of the
+    /// promise: the stage hears each lease the engine issues, as before.
+    /// The engine asks this where it finds what decides a place, and at no
+    /// request.
+    fn orders_at(&self, phase: Phase) -> bool {
+        let _ = phase;
+        true
+    }
+
     /// Whether the scorer may be handed the rows a picker drew first
     /// ([`Picker::draw_first`]), where no pass over the pool ran before it.
     /// A row-wise scorer reads each row alone and is promised no order of
