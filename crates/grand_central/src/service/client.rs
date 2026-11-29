@@ -20,6 +20,10 @@
 //! its own stream, so the session and asks can proceed while the watch
 //! waits.
 //!
+//! A host's vetoes of workers go through a [`Link`] ([`Link::veto`]). The
+//! link keeps the ones that stand and lists them in every hello.
+//! [`Client`] says none: its hello lists no veto.
+//!
 //! The client takes its channel and makes no credential:
 //! [`Client::connect`] dials an address in the clear, and
 //! [`Client::connect_with`] an endpoint the caller configured with its own
@@ -65,11 +69,13 @@ use tonic::{
 };
 
 use crate::service::{
-    controller::{MAX_FRAME, MAX_REQUEST_ID, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION},
+    controller::{
+        MAX_FRAME, MAX_REQUEST_ID, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, VETOES_MAX,
+    },
     proto::{
         controller_frame, decide_answer, gateway_frame, grand_central_client::GrandCentralClient,
         Busy, Completed, ControllerFrame, DecideAnswer, DecideRequest, Decision, Dispatched,
-        EncodePlaced, GatewayFrame, Hello, LeaderInfo, LeaderRequest, Released,
+        EncodePlaced, GatewayFrame, Hello, LeaderInfo, LeaderRequest, Released, VetoAssertion,
         WatchWorkersRequest, Welcome, WorkerEvent,
     },
 };
@@ -196,7 +202,9 @@ pub enum Error {
     OutOfRange(&'static str),
     /// A link's report queue was full: its session took no report for as
     /// long as the queue covers. The session ended, and the reports its
-    /// queue held are lost with it ([`Link::queue_frame`]).
+    /// queue held are lost with it ([`Link::queue_frame`]). A dial answers
+    /// it too, where a veto said ahead of its session's welcome found no
+    /// room to spare in that session's queue ([`Link::veto`]).
     #[error("the link's report queue was full")]
     FrameQueueFull,
     /// A watch was asked of a link with no session standing.
@@ -226,6 +234,22 @@ impl From<Status> for Error {
     fn from(status: Status) -> Self {
         Self::Status(Box::new(status))
     }
+}
+
+/// Why [`Link::veto`] took no veto. Nothing changed, and nothing was sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VetoRefused {
+    /// The veto names the kind that is none.
+    #[error("a veto names its kind: KIND_UNSPECIFIED is none")]
+    NoKind,
+    /// The link holds as many vetoes as a controller keeps for one gateway,
+    /// and the veto would stand one more.
+    #[error(
+        "the link holds {} vetoes, the most a controller keeps for one gateway",
+        VETOES_MAX
+    )]
+    Full,
 }
 
 /// States the gateway on every call: its one entry replaces any the request
@@ -286,10 +310,10 @@ impl Session {
         wait: Duration,
     ) -> Result<(Self, u64), Error> {
         let (frames, queued) = mpsc::channel(SESSION_QUEUE);
-        // This client takes no pushed document: its hello states no
-        // generation.
+        // This client takes no pushed document and says no veto: its hello
+        // states no generation and lists none.
         frames
-            .send(hello(gateway_id, floor, 0))
+            .send(hello(gateway_id, floor, 0, Vec::new()))
             .await
             .map_err(|_| Error::NoWelcome("the session's queue is closed".to_owned()))?;
         let (answers, welcome, term) =
@@ -409,10 +433,16 @@ fn numbered(seq: u64, floor: u64, frame: gateway_frame::Frame) -> GatewayFrame {
 /// The session's first frame: the hello of `gateway_id`, numbered 1, which
 /// states `floor` as the term it saw and as its term floor. `generation`
 /// is the controller's generation whose document the gateway's own engine
-/// runs, and 0 where it runs none of the controller's. It offers every
-/// protocol version this build speaks, so a controller a version behind
-/// welcomes the session on its own.
-fn hello(gateway_id: &str, floor: u64, generation: u64) -> GatewayFrame {
+/// runs, and 0 where it runs none of the controller's. `vetoes` is the
+/// gateway's standing vetoes, whole: the controller lifts one the list
+/// leaves out. It offers every protocol version this build speaks, so a
+/// controller a version behind welcomes the session on its own.
+fn hello(
+    gateway_id: &str,
+    floor: u64,
+    generation: u64,
+    vetoes: Vec<VetoAssertion>,
+) -> GatewayFrame {
     GatewayFrame {
         seq: 1,
         term_floor: floor,
@@ -422,6 +452,8 @@ fn hello(gateway_id: &str, floor: u64, generation: u64) -> GatewayFrame {
             protocol_max: PROTOCOL_VERSION,
             term_seen: floor,
             generation,
+            veto_count: u32::try_from(vetoes.len()).unwrap_or(u32::MAX),
+            vetoes,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             ..Hello::default()
         })),

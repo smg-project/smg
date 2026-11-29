@@ -37,7 +37,7 @@ use super::{
 };
 use crate::service::proto::{
     busy, Completed, Credit, Dispatched, EncodePlaced, LeaderInfo, LeaderRequest, NotLeader,
-    Released, RequestFacts, Target,
+    Released, RequestFacts, Target, VetoAssertion,
 };
 
 /// The bound a case gives a wait it wants ended.
@@ -74,7 +74,12 @@ fn an_id_no_metadata_entry_carries_is_refused_before_the_dial() {
 
 #[test]
 fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
-    let frame = hello("gateway-1", 7, 3);
+    let standing = vec![VetoAssertion {
+        worker_id: 9,
+        kind: 1,
+        remaining_micros: 5,
+    }];
+    let frame = hello("gateway-1", 7, 3, standing.clone());
     assert_eq!((frame.seq, frame.term_floor), (1, 7), "{frame:?}");
     let hello = match frame.frame {
         Some(gateway_frame::Frame::Hello(hello)) => Some(hello),
@@ -88,6 +93,8 @@ fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
         (hello.protocol_min, hello.protocol_max),
         (PROTOCOL_FLOOR, PROTOCOL_VERSION)
     );
+    // The list goes whole, and the count is its length.
+    assert_eq!((hello.veto_count, hello.vetoes), (1, standing));
 }
 
 /// A peer that answers each call with gRPC headers and `body`, for as
