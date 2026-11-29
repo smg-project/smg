@@ -26,7 +26,7 @@ pub const POLICY: &str = "power_of_two";
 /// context tokens when the engine counts them, the token-work of its queue,
 /// the tokens per second it drains (`0`: unknown) and its KV-cache usage.
 #[derive(Clone, Copy, Debug, Deserialize)]
-struct Report {
+pub(super) struct Report {
     running: u32,
     queued: u32,
     resident_tokens: Option<u32>,
@@ -38,9 +38,9 @@ struct Report {
 /// One worker of a row: the requests the host holds on it and its report,
 /// if there is one.
 #[derive(Clone, Copy, Debug, Deserialize)]
-struct WorkerState {
-    in_flight: u32,
-    report: Option<Report>,
+pub(super) struct WorkerState {
+    pub(super) in_flight: u32,
+    pub(super) report: Option<Report>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,7 +101,7 @@ fn wire(report: Report) -> WorkerLoadResponse {
 /// The report as a host writes it into the view: through the crate's own
 /// row builder, as the polled report of a worker outside a pair, read at
 /// the instant it was sampled.
-fn load_row(report: Report) -> LoadRow {
+pub(super) fn load_row(report: Report) -> LoadRow {
     let now = Instant::now();
     smg_grand_central::load::load_row(&wire(report), Role::Single, now, now, SignalSource::Poll)
 }
