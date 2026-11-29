@@ -876,12 +876,6 @@ impl Default for Match {
 /// binding states one.
 pub const OVERLOAD_WAITING_REQUESTS: u32 = 8;
 
-/// The mean active KV usage over an engine's ranks at or above which a
-/// binding whose overload block is on vetoes the engine's rows, where the
-/// worker's registration states no usage: the crate's default. No binding
-/// states one.
-pub const OVERLOAD_TOKEN_USAGE: f32 = 0.8;
-
 /// What a binding says of the overload veto on the workers of the pools
 /// decided under it, as its `overload` field: whether the default
 /// thresholds veto at all, and what a decision does where every worker is
