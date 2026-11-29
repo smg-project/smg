@@ -1184,10 +1184,42 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   pipeline reads them; every thought of a turn is kept, in order.
 - **The stop closes the last call.** `<|call|>` and `<|return|>` are stop tokens the stop decoder
   hides; a `<|start|>` inside a call's body ends the call where it stands.
+- **The tag keeps the exits of a call out of its JSON** (`Format::keeps_exits_out_of_json`): the
+  reader ends a call at `<|call|>`, `<|end|>` and `<|start|>` wherever the JSON of its arguments
+  stands, so the JSON node of the tag lists the three as `excludes`, and a backend that honours
+  the list writes no string or key that spells one. The Lark spelling has no rule for such a
+  list: it writes the node without it and says so in its notes. A turn written with no tag still
+  ends the call at such a spelling, as the reader of `kimi_k2` does (its section records that
+  cut, and its tag excludes nothing).
+- **The tag of a forced call writes what the gateway's Harmony pipeline holds that call to**
+  (`Format::with_layout`): the commentary message to the tool,
+  `<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>` and the arguments as one
+  JSON value, closed by the turn's stop; a thought before it closes with `<|end|>` and the next
+  message's `<|start|>assistant` follows. The thought is the model's to write: the tags do not
+  require it. Where a request requires a call and names no function, the tag ends after its first
+  call, where the pipeline's does not; the turn's stop ends the turn there either way.
+- **The same layout moves two more tags of the table.** A request that owes no call gets a tag
+  too, where the table gave none: a trigger on `to=functions.` that holds the rest of the header
+  to `NAME<|constrain|>json<|message|>` and the arguments to the tool's schema, one call a turn.
+  The pipeline sends no tag for such a request, so this tag is the table's own, and it is narrower
+  than the reader: it shuts out a header with a space before `<|constrain|>`, one that names the
+  recipient before the channel, and one with no constraint mark, each of which the table reads as
+  a call; and its trigger is plain text, so a thought that holds those letters is held to a header
+  the table then reads as part of the thought. A JSON answer's tag behind an open thought writes
+  `<|start|>assistant` after the thought's close, before `<|channel|>final<|message|>`.
+- **No prompt reads as a closed thought.** `<|end|>` ends every message of the conversation, a
+  user's too, so every generation prompt ends `<|end|><|start|>assistant`: the close and the text
+  the layout writes after it. The table says so, and `Format::thought_closed` answers `false` for
+  every prompt of it, as before the layout: behind a thought the model wrote, a grammar that
+  starts there is given `<|start|>assistant` and then the forced call.
 
-What it leaves open: the registry does not list the table, since it has no layout yet and so
-writes no structural tag for a forced call or a JSON answer; the gateway's Harmony pipeline serves
-the family until both are there.
+What it leaves open: the forced header is the pipeline's spelling, with no space before
+`<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,
+as every recorded case of this crate has it); the table reads both, and whether the tags take the
+written spelling is decided when the table takes the pipeline's place, with the tag of a request
+that owes no call. A JSON answer has no layout of its own; and the registry does not list the
+table yet, so no name and no model id selects it: the gateway's Harmony pipeline serves the family
+until it does.
 
 ## Kimi K2 (`kimi_k2`)
 
