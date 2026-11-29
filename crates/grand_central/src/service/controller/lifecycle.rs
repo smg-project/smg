@@ -153,6 +153,13 @@ const HTTP_STATUS_MIN: u16 = 100;
 /// worker for every gateway, so one gateway's word of a worker its lease
 /// does not book moves none.
 ///
+/// The side must be live where the frame finds it, too. A pair's file
+/// answers a frame for a side that ended before while its other side
+/// lives, with the sides as it found them. Such a frame, a resend or one
+/// behind the side's release, is no second end of the request. The
+/// engine's word of an end asks the same of the side
+/// ([`Sides::with_held_pair`]): the two rules move together.
+///
 /// Its caller holds a turn of the leases' files. The holder's table is
 /// read for the lookup alone ([`Objects::object_of`]) and is let go before
 /// the breaker is written. That write takes no lock of the store. Where
@@ -162,7 +169,8 @@ fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
     let Some(status) = recorded_as(outcome) else {
         return;
     };
-    let booked = found.side(outcome.side).map(|(lease, _)| lease.booked);
+    let live = found.side(outcome.side).filter(|(_, was)| was.is_live());
+    let booked = live.map(|(lease, _)| lease.booked);
     if booked != Some(outcome.served) {
         return;
     }

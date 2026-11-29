@@ -181,3 +181,39 @@ fn a_pairs_end_is_recorded_on_the_worker_of_the_side_it_names() {
     assert!(passes(&objects, prefill), "the prefill's ends were good");
     assert!(!passes(&objects, decode), "the decode's five ends failed");
 }
+
+/// A pair's file answers a frame for a side that ended before, while its
+/// other side lives. Only the frame that ends a live side is the
+/// request's end: one failed completion said five times records one
+/// failure. Three more requests that fail leave the breaker closed, and
+/// the fourth opens it.
+#[test]
+fn a_pairs_side_that_ended_before_records_nothing_again() {
+    let (store, objects, [prefill, decode]) = bed();
+    let (t0, hand) = (Instant::now(), Hand::new(A));
+    issued_pair(&store, (1, 1), (prefill, decode), LeaseState::ISSUED, t0);
+    let sent = proto::Dispatched {
+        side: proto::Side::Decode.into(),
+        ..a_dispatched(1)
+    };
+    dispatched(&store, &hand, &sent, t0).expect("the frame reads");
+    let failed = proto::Completed {
+        side: proto::Side::Decode.into(),
+        status: 503,
+        class: Class::ServerError.into(),
+        ..a_completed(1, decode)
+    };
+    for _ in 0..5 {
+        completed(&store, &hand, &failed).expect("the frame reads");
+    }
+    assert!(state(&store, A, 1).is_some(), "the prefill side lives");
+    assert!(passes(&objects, decode), "one request failed once");
+    (2..=4).for_each(|id| ends(&store, id, (decode, decode), (503, Class::ServerError)));
+    assert!(passes(&objects, decode), "four failures in a row");
+    ends(&store, 5, (decode, decode), (503, Class::ServerError));
+    assert!(!passes(&objects, decode), "the fifth failure in a row");
+    assert!(
+        passes(&objects, prefill),
+        "a worker that served none of them"
+    );
+}

@@ -317,6 +317,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 **A request's end.** A `Completed` frame on `Session` ends the side of the lease it names. For a lease on file, the controller also records it on the circuit breaker of the worker that served it.
 
 - The worker the frame says served must be the one the lease books on that side. A frame that names another records nothing.
+- The side must be live when the frame arrives. A second completion of a side records nothing, and neither does one behind its release.
 - Five failures in a row open the breaker for 30 seconds. Each must come within 60 seconds of the one before, and any gateway's success starts the count again.
 - After the 30 seconds every request passes. Two successes in a row close the breaker, and one failure opens it again.
 - A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default. A 429 records nothing.
