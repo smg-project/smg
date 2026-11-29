@@ -300,6 +300,11 @@ impl LendsLists for Request<'_> {}
 /// how its shadow profile reads the live decision's affinity rows.
 type ShadowWord = (u32, ShadowRows);
 
+/// The document's word of the single place of a list's model
+/// ([`Engine::alone_for`]): the profile one pick decides it by, and whether
+/// that pick is a request's with no key alone.
+type AloneWord = (AloneProfile, bool);
+
 /// One pool of one model as the engine keeps it: the gateway's shared list
 /// of worker objects and the pool's own word.
 ///
@@ -333,10 +338,9 @@ pub(crate) struct PoolMembers {
     /// The wires the list's workers are dialed on ([`Self::wires`]): read
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,
-    /// The model of the list's first single request and the profile the
-    /// engine picks alone for it, where the document holds one
-    /// ([`Self::alone`]).
-    alone: OnceLock<(Box<str>, Option<AloneProfile>)>,
+    /// The model of the list's first single request and what one pick
+    /// decides of that model's single place ([`Self::alone`]).
+    alone: OnceLock<(Box<str>, Option<AloneWord>)>,
     /// The model of the list's first whole decision under a document that
     /// names a shadow, and the document's word of that model's shadow
     /// ([`Self::shadow`]).
@@ -410,17 +414,17 @@ impl PoolMembers {
         &self.affinity
     }
 
-    /// The profile the engine picks alone for a single request of `model`
-    /// over this list ([`Place::Alone`]), under a binding that states no
-    /// sessions rule and names no shadow: `None` where the place's decision
-    /// asks more than one pick. Found once a list, for the model of its
-    /// first request: a gateway's list is one model's. Another model's
-    /// request is answered by the document at its call.
-    fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
-        let find = || match spec.engine().place_for(model, Phase::Single) {
-            Place::Alone(profile) => Some(profile),
-            _ => None,
-        };
+    /// The profile one pick decides a single request of `model` by over
+    /// this list, and whether that pick is a request's with no key alone
+    /// ([`Engine::alone_for`]). The pick is every such request's under a
+    /// binding that states no sessions rule and names no shadow
+    /// ([`Place::Alone`]), and a request's with no key under a sessions
+    /// rule whose assignment makes that pick. `None` where the place's
+    /// decision asks more than one pick. Found once a list, for the model
+    /// of its first request: a gateway's list is one model's. Another
+    /// model's request is answered by the document at its call.
+    fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
+        let find = || spec.engine().alone_for(model, Phase::Single);
         let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *alone
@@ -915,6 +919,28 @@ impl Loaded<'_, '_> {
             hand_turn_back(engine, profile, pool);
         })
     }
+
+    /// One pick of the assignment `random` over `members`, ahead of a
+    /// whole decision: the short path of a request with no key at a place
+    /// whose sessions rule's assignment decides it ([`single::alone`]). The
+    /// draw is the `random` picker's own rule, as that preset's one pick
+    /// is ([`Self::pick_ahead`]). It takes no turn of the list, so none is
+    /// handed back where it keeps nobody.
+    #[inline]
+    pub(super) fn pick_assigned(
+        self,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let picker = self.document.spec.engine().random_assignment();
+        pick_by(
+            picker,
+            &members.workers,
+            &members.rotation.0,
+            admits,
+            |_| (),
+        )
+    }
 }
 
 /// Hands a pool's rotation back the turn that a pick alone took and kept
@@ -1365,7 +1391,7 @@ impl Loaded<'_, '_> {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);
                 asked = Some((lent.cell, members));
-                if let Some(pick) = single::alone(self, maker.model(), plain, members) {
+                if let Some(pick) = single::alone(self, maker, plain, members) {
                     // No stage takes a word of the request and the
                     // document keeps no sample: the place is the whole
                     // answer.
@@ -1382,6 +1408,7 @@ impl Loaded<'_, '_> {
                     }
                     // The session table alone takes a word, and it has none
                     // for the pick, made under a binding that states no
+                    // rule or for a request that states no key of its
                     // rule: the place is the whole answer where its worker
                     // reads ready a second time, as a noted pick's target
                     // is read at its walk. A worker that turned not ready

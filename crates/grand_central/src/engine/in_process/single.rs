@@ -13,6 +13,15 @@
 //! decisions the request's maker is asked its id behind the pick
 //! ([`RequestMaker::request_id`]).
 //!
+//! A place whose profile leaves the placement to its binding's sessions
+//! rule is decided so too, for a request that states no key of the rule,
+//! where the rule's assignment is `random` ([`Engine::alone_for`]): the
+//! rule pins nothing for such a request, and its assignment's draw is one
+//! pick. There the request's maker is asked one word ahead of the pick,
+//! with the document: whether the request states a key
+//! ([`RequestMaker::states_session_key`]). A request that states one, and
+//! one whose maker does not say, is made and decided by its rule.
+//!
 //! **A key's rows, between** ([`keys::decide`]). A keyed request that is
 //! made is decided by the rows its key names: under a sessions rule its
 //! key's pin, which is one worker's record, and under a ring the workers
@@ -132,12 +141,21 @@ fn lease_id(own: Loaded<'_, '_>) -> LeaseId {
 pub(super) use crate::engine::decision::PLACES;
 
 /// The short path: the place in `members`, the engine's value of the list
-/// its host lent, of the worker picked for a plain single request of
-/// `model`, and the profile whose picker picked it ([`AlonePick`]). `None`
+/// its host lent, of the worker picked for the plain single request `maker`
+/// would make, and the profile whose pick it is ([`AlonePick`]). `None`
 /// where the request takes the whole pass ([`decide`]): its place is not
-/// decided by one pick of a picker, a worker of the list is not dialed on a
-/// wire it states, or the picker's rule finds no eligible worker. Its
-/// caller asks no list's value for a request of another phase.
+/// decided by one pick, a worker of the list is not dialed on a wire it
+/// states, or the pick's rule finds no eligible worker. Its caller asks no
+/// list's value for a request of another phase.
+///
+/// The pick is the profile's picker's, for every plain request of a place
+/// that picker decides alone. At a place whose sessions rule's assignment
+/// decides a request with no key ([`Engine::alone_for`]) it is that
+/// assignment's draw ([`Loaded::pick_assigned`]), for a request whose maker
+/// says it states no key of the rule
+/// ([`RequestMaker::states_session_key`]): the maker is asked there and
+/// nowhere else, with the document, and a request that states a key takes
+/// the whole pass, where its rule pins it.
 ///
 /// Where the rule finds no eligible worker, the turn a rotation took of the
 /// list is handed back, under a profile whose whole decision draws the
@@ -145,17 +163,18 @@ pub(super) use crate::engine::decision::PLACES;
 /// the whole pass then draws for takes one turn of its list, and one it
 /// draws nothing for takes none.
 ///
-/// It ends in the place picked. It reads no fact of a request, so none is
-/// made ahead of it, and nothing a host is handed of a pick is built here.
+/// It ends in the place picked. It reads no fact of a request but that one
+/// word, so none is made ahead of it, and nothing a host is handed of a
+/// pick is built here.
 /// Under a document that takes no word on a lease the place is the whole
 /// answer. Under one whose session table alone takes a word it is the whole
 /// answer where its worker reads ready a second time ([`still_ready`]): the
 /// table has no word for a pick made under a binding that states no rule,
-/// as a whole pass's lease has it ([`issued`]). Any other pick is noted
-/// ([`noted`]).
+/// or for a request that states no key of its rule, as a whole pass's
+/// lease has it ([`issued`]). Any other pick is noted ([`noted`]).
 pub(super) fn alone(
     own: Loaded<'_, '_>,
-    model: &str,
+    maker: &(impl RequestMaker + ?Sized),
     plain: Plain,
     members: &PoolMembers,
 ) -> Option<AlonePick> {
@@ -164,12 +183,23 @@ pub(super) fn alone(
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
         return None;
     }
-    let profile = members.alone(&own.document.spec, model)?;
-    let position = own.pick_ahead(profile, members, |state: RoutingState| state.eligible())?;
+    let spec = &own.document.spec;
+    let (profile, no_key_alone) = members.alone(spec, maker.model())?;
+    let eligible = |state: RoutingState| state.eligible();
+    let position = if no_key_alone {
+        // The rule's assignment decides a request with no key, and the
+        // rule itself one that states a key: the maker says which this is.
+        if maker.states_session_key(spec) {
+            return None;
+        }
+        own.pick_assigned(members, eligible)?
+    } else {
+        own.pick_ahead(profile, members, eligible)?
+    };
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,
-        generation: own.document.spec.generation(),
+        generation: spec.generation(),
     })
 }
 

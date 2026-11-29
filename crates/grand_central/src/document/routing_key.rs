@@ -207,8 +207,11 @@ impl KeySources {
     }
 
     /// [`Self::derive`], with the key's text as its source handed it: the
-    /// text a lent ring places the request by.
-    fn session<'a>(
+    /// text a lent ring places the request by. A maker that is asked ahead
+    /// of its request's making whether the request states a key asks it
+    /// here, and hands what it was answered to that making
+    /// ([`Self::derive_keys_from`]): the one rule says the key both times.
+    pub(crate) fn session<'a>(
         &self,
         header: &impl Fn(&str) -> Option<&'a [u8]>,
         rid: Option<&'a str>,
@@ -326,7 +329,22 @@ impl KeySources {
         rid: Option<&'a str>,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
-        match self.session(&header, rid) {
+        let session = self.session(&header, rid);
+        self.derive_keys_from(session, header, place)
+    }
+
+    /// [`Self::derive_keys_by`] behind the request's routing key, which
+    /// `session` hands as [`Self::session`] answered it for the same
+    /// request: the sources of the key are read no second time. The
+    /// client's sources are read here, where the request carries no
+    /// routing key.
+    pub(crate) fn derive_keys_from<'a>(
+        &self,
+        session: Option<(DerivedKey<'a>, &'a str)>,
+        header: impl Fn(&str) -> Option<&'a [u8]>,
+        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
+    ) -> DerivedKeys<'a> {
+        match session {
             Some((key, text)) => DerivedKeys {
                 session: Some(key),
                 client_key: 0,

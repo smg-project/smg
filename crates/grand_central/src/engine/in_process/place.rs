@@ -87,7 +87,7 @@ use super::{
 use crate::{
     document::{
         spec::{AppliedSpec, DecodePick},
-        DerivedKeys, KeySource,
+        DerivedKey, DerivedKeys, KeySource,
     },
     engine::{
         decision::{
@@ -510,6 +510,16 @@ impl<'a> PlaceRequest<'a> {
     }
 }
 
+/// What a maker's word derived of its request's routing key ahead of the
+/// request's making ([`RequestMaker::states_session_key`]): the key with
+/// its text, as the binding's sources handed it
+/// ([`KeySources::session`](crate::document::KeySources::session)), and
+/// the generation of the document it was derived under.
+struct SaidKey<'a> {
+    generation: u64,
+    session: Option<(DerivedKey<'a>, &'a str)>,
+}
+
 /// One request as the engine makes it of what its caller stated: the one
 /// place a fact of a request is made.
 pub(super) struct Made<'r, 'a> {
@@ -549,6 +559,11 @@ pub(super) struct Made<'r, 'a> {
     /// The request's routing value in the clear, as the last making
     /// derived it ([`Made::key`]).
     key: Cell<Option<&'a str>>,
+    /// The request's routing key as the maker's word derived it ahead of
+    /// the request's making ([`SaidKey`]): the next making under the
+    /// word's document takes it and reads the key's sources no second time
+    /// ([`Made::keys`]). None where the word was not asked.
+    said: Cell<Option<SaidKey<'a>>>,
     /// Where the request's key stands on the ring its caller lends, taken
     /// at the request's first making and borrowed by each one after it:
     /// none where the request carries no key or is lent no ring.
@@ -673,6 +688,7 @@ impl<'r, 'a> Made<'r, 'a> {
             of_call: None,
             headers: OnceCell::new(),
             key: Cell::new(None),
+            said: Cell::new(None),
             place: OnceCell::new(),
             heads: OnceCell::new(),
             decode_heads: OnceCell::new(),
@@ -771,6 +787,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// value is read only where the request has no routing value: it
     /// places where no session does. A request its call makes with no key
     /// has neither ([`Call::unkeyed`]).
+    ///
+    /// Where the engine asked ahead of this making whether the request
+    /// states a key ([`RequestMaker::states_session_key`]), the routing
+    /// value is the one that word derived under the same document: its
+    /// sources are read once a decision. A making under another document
+    /// reads them by its own.
     fn keys(
         &self,
         spec: &AppliedSpec,
@@ -784,7 +806,11 @@ impl<'r, 'a> Made<'r, 'a> {
         };
         let headers = request.headers;
         let header = move |name: &str| headers.header(name);
-        sources.derive_keys_by(header, request.request_id, place)
+        let session = match self.said.take() {
+            Some(said) if said.generation == spec.generation() => said.session,
+            _ => sources.session(&header, request.request_id),
+        };
+        sources.derive_keys_from(session, header, place)
     }
 
     /// The request's keys, the ring its decision is lent and where the
@@ -1303,6 +1329,29 @@ impl RequestMaker for Made<'_, '_> {
             wires: WireModes::NONE,
             prompt_tokens: prompt_tokens_of(request.prompt.tokens),
         })
+    }
+
+    // By the sources its binding names in the decision's document, read
+    // as the making reads them ([`Self::keys`]): a request its call makes
+    // with no key states none, and neither does one whose binding names no
+    // source. What is derived here is kept for that making.
+    fn states_session_key(&self, spec: &AppliedSpec) -> bool {
+        let request = self.request;
+        if self.of_call.is_some_and(|call| call.unkeyed) {
+            return false;
+        }
+        let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
+            return false;
+        };
+        let headers = request.headers;
+        let header = move |name: &str| headers.header(name);
+        let session = sources.session(&header, request.request_id);
+        let generation = spec.generation();
+        self.said.set(Some(SaidKey {
+            generation,
+            session,
+        }));
+        session.is_some()
     }
 
     // The id the request made states, read where its caller stated it: no

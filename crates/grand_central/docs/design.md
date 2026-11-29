@@ -1625,20 +1625,32 @@ A profile is decided by *one pick* when its picker needs nothing of the request,
 and no filter beyond the health tests, and its binding has no sessions rule and names no shadow.
 On main three pickers say so: round robin, `random` and `passthrough`.
 
+A profile whose picker leaves the placement to its binding's sessions rule is decided by one pick
+too, for a request that states no key of the rule: where the rule's assignment is `random`, the
+profile holds no scorer and no filter beyond the health tests, and the binding names no shadow.
+The pick is the `random` picker's own rule (the table below): it draws from the calling thread's
+sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
+assignment such a request takes the full path.
+
 1. The engine asks `maker.plain()`. The request takes the short path where all of this holds:
    - the request is plain and a single one;
    - the host handed one list;
    - every worker of the list is dialed over a protocol the request states (where it states
      any);
-   - the list's model is bound to a profile that one pick decides.
+   - the list's model is bound to a profile that one pick decides, or to a profile that one pick
+     decides for a request with no key, and the maker says the request states none. The engine
+     asks the maker there alone, with the document; a maker that does not say reads as one whose
+     request may state a key.
 
-   The picker then names a worker by its own rule, and the engine answers with its position.
+   The picker, or at such a place the rule's assignment, then names a worker by its own rule, and
+   the engine answers with its position.
 
    | Picker | Its rule |
    |---|---|
    | round robin | It adds one to the list's counter and takes the worker it lands on if that worker is eligible. Where it is not, the engine reads the list once and the rotation picks among the eligible workers. |
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
+   | the `manual` picker, under a rule of assignment `random` | The `random` picker's rule, for a request with no key. |
 
    Where no worker of the list is eligible, the request takes the full path. A turn that round
    robin took of the list's counter is handed back first. Where the full path then draws the
@@ -1660,8 +1672,9 @@ On main three pickers say so: round robin, `random` and `passthrough`.
    each does under classic.
 2. If no stage of the document needs lease events, that is all. No request is built, no clock is
    read, no lease exists, and the host owes the engine nothing more. Where the session table alone
-   takes them, that is all too once the worker picked reads ready a second time: the binding of
-   such a pick states no sessions rule, so the table is told nothing of it.
+   takes them, that is all too once the worker picked reads ready a second time: the table is
+   told nothing of such a pick, whose binding states no sessions rule or whose request states no
+   key.
 
    Under a document that keeps a sample (decision 7) the engine asks the maker the request's id
    behind the pick, and reads the clock for a place it keeps. A maker that answers the id itself
@@ -2150,7 +2163,7 @@ the decode side adds `has-room`.
 | `least_load` | `least-load` | `best` | the same |
 | `consistent_hashing` | `consistent-hash` | `best` | nothing where the host lends its ring and states the request's place; else one hash ring, of the workers its decisions have read |
 | `prefix_hash` | `consistent-hash` by the routing key, else by the prompt's first 256 tokens, with a bounded-load rule; `least-requests` | `best` | the same ring |
-| `manual` | none | `manual`, with a sessions rule | routing key to pinned worker, with an expiry |
+| `manual` | none | `manual`, with a sessions rule | routing key to pinned worker, with an expiry; a request with no key draws from the decision's seed, and its one pick from the calling thread's own draw sequence, as `random` does |
 | `cache_aware` | `warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load` | `best` over a sample of 16 | the record of sent prefixes; the warm-up counters; the dispatch count of `least-load` |
 | `bucket` | `bucket` | `best` | for each model, the ranges of prompt sizes each worker takes, and a time window of booked tokens |
 
@@ -5076,7 +5089,7 @@ the one before.
 | 10 | A sampling pick steps aside for a request held to some workers | its cases |
 | 11 | A row the keyed decision reads by its place honours a request held to some workers | its cases |
 | 12 | A sampling pick converts a list's load reports once | the bench's cell before and after |
-| 13 | A request with no routing key under a sessions rule is decided by one pick | a case that counts the records read, failing before; the bench's cell; the `manual` and sticky lines unmoved |
+| 13 | A request with no routing key under a sessions rule whose assignment is `random`, at a place the rule's assignment places, is decided by one pick | cases that hold the request unmade and its pick the short path's, failing before; the bench's cell; a keyed request's pick and the sticky lines unmoved |
 | 14 | A pair is decided with the host's load reports, as a single request is | a case that fails before; the bench's pair cell |
 
 One more change ran beside them: the types both engines share moved out of the old engine's file
