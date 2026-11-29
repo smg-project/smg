@@ -82,7 +82,10 @@ pub enum InTheWay {
     /// filters, by that filter's name. The pick tests a worker's health
     /// whole, so it would add the test.
     NoFilter(&'static str),
-    /// A scorer.
+    /// A scorer: at a single request's place the first of the profile that
+    /// orders such a request's rows
+    /// ([`Scorer::orders_at`](super::Scorer::orders_at)), and at any other place
+    /// the profile's first.
     Scorer(&'static str),
     /// The picker: it does not place over a pool by itself, or its pick
     /// reads a fact of the request.
@@ -146,9 +149,10 @@ impl Engine {
     /// picker over a pool's workers is the place's whole decision
     /// ([`Picker::pick_alone`]).
     ///
-    /// It is, where the picker says so, the profile holds no scorer, and
-    /// its filters are the two tests of a worker's health with no other
-    /// but the tests the caller's own pass holds for the place. That pass
+    /// It is, where the picker says so, no scorer of the profile stands in
+    /// the way, and its filters are the two tests of a worker's health
+    /// with no other but the tests the caller's own pass holds for the
+    /// place. That pass
     /// tests a worker as the worker tests itself for routing, which is the
     /// two health tests. It steps past the workers a retry tried by its own
     /// rule at every place. At a prefill place it has narrowed the
@@ -157,6 +161,11 @@ impl Engine {
     /// are bits a host supplies, and that pass is the host. Any other
     /// filter is one the pick would drop, so a profile that holds one is
     /// not picked so, and the answer names it.
+    ///
+    /// A scorer stands in the way at every place but one: a single
+    /// request's, where the scorer says it orders no row of such a request
+    /// ([`Scorer::orders_at`]). A profile is picked so there where each of its
+    /// scorers says that, and the answer names the first that does not.
     ///
     /// The binding is asked too, behind the profile's stages. A sessions
     /// rule pins a keyed request ahead of the profile, and a shadow profile
@@ -171,6 +180,7 @@ impl Engine {
     /// profile.
     ///
     /// [`Picker::pick_alone`]: super::Picker::pick_alone
+    /// [`Scorer::orders_at`]: super::Scorer::orders_at
     #[must_use]
     pub fn place_for(&self, model: &str, phase: Phase) -> Place<'_> {
         let place = match self.named(model, phase) {
@@ -478,8 +488,20 @@ impl Engine {
         if let Some(name) = tests.health_test_left_out() {
             return Some(InTheWay::NoFilter(name));
         }
-        if let Some(weighted) = profile.scorers.first() {
-            return Some(InTheWay::Scorer(weighted.scorer.name()));
+        // Every scorer is asked, and the first that orders the place's rows
+        // is named. A scorer's word that it orders none ([`Scorer::orders_at`])
+        // is taken at a single request's place alone. The engine's short
+        // path asks this test of that place and of no other, and its pick
+        // there takes the lease a whole pass takes, so a stage that books
+        // by the lease books as before. At a pair's side and at an encode
+        // request's place a scorer stays in the way whatever it says.
+        let word_taken = phase == Phase::Single;
+        let ordering = profile
+            .scorers
+            .iter()
+            .find(|stage| !word_taken || stage.scorer.orders_at(phase));
+        if let Some(stage) = ordering {
+            return Some(InTheWay::Scorer(stage.scorer.name()));
         }
         // The turns' mark says how the picker's draw picks: it asks no
         // more of a decision than the draw's mark it stands beside.
