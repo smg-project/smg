@@ -1564,7 +1564,24 @@ On main three pickers say so: round robin, `random` and `passthrough`.
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
 
-   Where no worker of the list is eligible, the request takes the full path.
+   Where no worker of the list is eligible, the request takes the full path. A turn that round
+   robin took of the list's counter is handed back first. Where the full path then draws the
+   list's turn, the request takes one turn of its list. Where it draws none, the request takes
+   none: a later attempt, and a request the full path declines ahead of its draw.
+
+   Between the two writes another request can take the next turn, and the draw then lands on
+   that turn too. Where a worker turns eligible in that moment, both requests can go to that
+   one worker, and one turn of the list is passed over.
+
+   Classic takes one turn too where its pass finds nobody over a whole list that holds a worker.
+   Over a list that something narrowed, a route's rule or a retry, it steps no list. Where a
+   worker came free behind that pass it takes a second step of its list, and the engine's request
+   takes the turn handed back.
+
+   The route's rule can refuse the worker picked and take another of the list (section 8.2).
+   The call then decides again among the workers the rule takes. Under round robin they take
+   turns by a rotation of their own. Over a run of such requests each takes an even share, as
+   each does under classic.
 2. If no stage of the document needs lease events, that is all. No request is built, no clock is
    read, no lease exists, and the host owes the engine nothing more. Where the session table alone
    takes them, that is all too once the worker picked reads ready a second time: the binding of
@@ -1676,7 +1693,9 @@ for a model no worker serves, and for a gateway that dials no worker of the mode
 What one decision writes:
 
 - the thread's own buffer;
-- on the short path under `round-robin`, one atomic add on the list's counter;
+- on the short path under `round-robin`, over a list that holds a worker, one atomic add on the
+  list's counter. Where no worker of the list is eligible, one step back, and the full path's own
+  add where it draws the turn;
 - one atomic add for the lease id of a pair, an encode request's pair too, or for each run of 64
   ids a thread takes for single requests, where a pick has a lease (section 6). A thread takes a
   new run too where it issues a single request's lease under another document than its run was
@@ -4270,7 +4289,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | A worker's `policy` label names its model's policy | **[partly]** | section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and puts the document in force, a document put in force keeps the stages of a profile that did not change, and the trees the engine is lent are made where a label's document first reads sent prefixes; open: a profile for each labelled model |
 | The stage interfaces and a builder's own stages | **[built]** | |
 | The engine over worker lists (`InProcess`) | **[partly]** | refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state; of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named` and `pair_sticky` (134), and 31 lines of `prefix_hash`, replay through it |
-| `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine | **[partly]** | no sheet over a healthy pool for four of them |
+| `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine | **[partly]** | no sheet over a healthy pool for four of them. Under `round-robin` a whole decision hands a turn that its route's rule refuses to the next target that it can send to. A decision names four targets at most. A worker past them is reached only by a later decision of the call, held to the workers the rule takes. Classic and the short path turn a rotation of the workers the rule takes. So the worker behind a refused one takes that worker's share too |
 | `cache_aware` on that engine | **[partly]** | a single request whose maker names its entry by token ids (`RequestMaker::token_key`) is decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it. A single request of token ids under a model whose index of cache events holds a block reads the index alone, as classic does, unless its profile reads the record alone. Every other request the engine names the holders of reads the engine's own record, with its three faults, the third being that a request with token ids reads it for no worker the index holds a block for, unless its profile reads the record alone: a request of text whose caller names no entry is one. A request its host holds as text is decided the same way in a lent string tree (`RequestMaker::text_key`), with or without an index of cache events. The gateway lends its string trees, and names the entry by classic's own key. This row describes an index of the kind `tree`; section 4.5 speaks of the kind `hash`, under which a single request of token ids is decided inside the placement map its host lends |
 | `consistent_hashing`, `prefix_hash` on that engine | **[partly]** | placed on the ring the host lends (decision 3): through `place` the plain ring at the place the engine reads with the request's keys, and `prefix_hash` at the places the host's ring answers for the request's heads, where it answers for a head; that both are classic's is proven at stage 3; a host that lends none is placed on the crate's ring, which may be another worker than classic's |
 | `manual` and sticky sessions on that engine | **[partly]** | the sheets of `manual` and of the sticky override's single requests (`sticky_override`) replay through the decision function, not through the engine; the override's sheet of pairs (`pair_sticky`) replays through the engine's one call for a host in process, under the document the routing settings give for each line: all 25 lines as recorded, the 2 of a pair with one side under `consistent_hashing` on a ring the replay lends from the line's own answers |
@@ -4654,6 +4673,13 @@ order as well, one after the other as the list holds them. The two start a list 
 their own: classic starts its first list at that list's first worker, the engine starts each list
 at a drawn worker.
 
+A pick that finds no worker is an exception. It hands its turn back (`hand_turn_back` in
+`engine/in_process.rs`), and the decision behind it draws again where it draws at all (section 5.6).
+Where a pick on another thread falls between its two writes, both requests draw one turn: they can
+go to one worker, and one turn is passed over. Classic takes a second step of its list where a
+worker came free behind a pass that found nobody (`select_among` in
+`model_gateway/src/routers/common/placement.rs`). The engine's request takes one turn there.
+
 The other form takes a thread's turns of a list in runs: single steps for the thread's first turns,
 64 for each worker, and past them a run of the counter's turns in one write, 61 as a rule, played
 in order. Between two such writes a pick whose turn the filters keep writes no word that the
@@ -4666,7 +4692,7 @@ for each run that is not played out.
 | Option | Cost |
 |---|---|
 | (a) A thread takes a list's turns in runs. | Where several threads decide, the order of the picks differs from classic's: requests decided together can share a worker while another has none, and the even share is bounded as above and not exact. |
-| (b) Every pick takes one step of the counter, as classic does. | The two agree. Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
+| (b) Every pick takes one step of the counter, as classic does. | From their own starts the two agree, with two exceptions. One is a request that no worker can take (above). One is a request under a route's rule (section 14's row of `round_robin`). Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
 
 **Recorded, not decided.** (b) is on main. The maintainer's answer is open.
 

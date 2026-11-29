@@ -864,7 +864,10 @@ impl InProcess {
     /// read, no table looked up, no lock taken and nothing allocated. Where
     /// a rotation's turn lands on a refused worker the pool is passed over
     /// once, as [`Self::pick_among`] passes over a list. A rule that asked
-    /// every worker and kept none is not followed by that pass.
+    /// every worker and kept none is not followed by that pass. A turn
+    /// that a rotation took of a pool no worker of which passes stays
+    /// taken: this caller holds its own rule for such a pool, and no whole
+    /// decision of the engine draws the pool's turn behind it.
     #[must_use]
     pub fn pick(
         &self,
@@ -889,7 +892,65 @@ impl Loaded<'_, '_> {
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
-        pick_by(picker, &members.workers, &members.rotation.0, admits)
+        let word = &members.rotation.0;
+        pick_by(picker, &members.workers, word, admits, |_| ())
+    }
+
+    /// [`Self::pick_over`] ahead of a whole decision over `members`: a
+    /// single request's short path asks it ([`single::alone`]). Where the
+    /// pick keeps nobody, the turn it took of the list is handed back
+    /// under a profile whose whole decision draws the list's turn
+    /// ([`hand_turn_back`]).
+    #[inline]
+    pub(super) fn pick_ahead(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let picker = self.picker_of(profile)?;
+        let engine = self.document.spec.engine();
+        let word = &members.rotation.0;
+        pick_by(picker, &members.workers, word, admits, |pool| {
+            hand_turn_back(engine, profile, pool);
+        })
+    }
+}
+
+/// Hands a pool's rotation back the turn that a pick alone took and kept
+/// nobody by ([`Loaded::pick_ahead`]): one step back of the pool's own
+/// word, where a whole decision under `profile` draws the pool's turn
+/// first ([`Engine::draws_turn`]) and the pool holds a worker, and nowhere
+/// else. A request that the whole pass behind the pick draws the list's
+/// turn for ([`Picker::draw_first`]) takes one turn of its list and not
+/// two. A picker that takes turns and does not draw keeps the turn of its
+/// pick.
+///
+/// The mark says what the profile's decisions draw, and not what the one
+/// decision behind this pick will: no fact of the request is made yet.
+/// Where that decision steps no word of this pool, the request takes no
+/// turn of it. Such are a request that states a later attempt, which a
+/// rotation's draw leaves ahead of its step, one the decision declines
+/// ahead of its draw, and one whose maker names another list while it
+/// makes the request.
+///
+/// The step back is a second write of a word that every deciding thread
+/// shares. Between the two writes another request can take the next turn,
+/// and the draw behind this pick then lands on that turn too: one turn is
+/// handed twice. Where a worker of the list turns eligible in between,
+/// both requests can be sent to that one worker, and one turn of the list
+/// is passed over.
+///
+/// Out of line: a pick that finds its worker runs none of it. The short
+/// path's pick that keeps nobody runs it under every picker, and it
+/// writes nothing under a profile with no such mark. It reads the pool as
+/// the pick was handed it, and one word of the profile's marks where the
+/// pool holds a worker.
+#[cold]
+#[inline(never)]
+fn hand_turn_back(engine: &Engine, profile: AloneProfile, pool: &PoolWord<'_>) {
+    if pool.rows != 0 && engine.draws_turn(profile) {
+        pool.word.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1560,13 +1621,15 @@ impl DecisionEngine for InProcess {
 
 /// [`InProcess::pick`] by one test of a worker's read, compiled once a
 /// test: the picker's own pick over the pool's word, then the pass where
-/// that pick left the pool open.
+/// that pick left the pool open. Where neither keeps a worker,
+/// `kept_nobody` is handed the pool as the pick was handed it.
 #[inline(always)]
 fn pick_by(
     picker: &dyn Picker,
     workers: &[Arc<dyn Worker>],
     word: &AtomicU64,
     admits: impl Fn(RoutingState) -> bool + Copy,
+    kept_nobody: impl FnOnce(&PoolWord<'_>),
 ) -> Option<usize> {
     let pool = PoolWord {
         rows: workers.len(),
@@ -1577,12 +1640,20 @@ fn pick_by(
             .get(at)
             .is_some_and(|worker| admits(worker.routing_state()))
     });
-    // A rule that asked every worker and kept none has the pool's answer:
-    // the pass would read them all again to name nobody.
-    if picked.is_some() || picker.asks_every_worker() {
+    if picked.is_some() {
         return picked;
     }
-    among(picker, workers, admits)
+    // A rule that asked every worker and kept none has the pool's answer:
+    // the pass would read them all again to name nobody.
+    let picked = if picker.asks_every_worker() {
+        None
+    } else {
+        among(picker, workers, admits)
+    };
+    if picked.is_none() {
+        kept_nobody(&pool);
+    }
+    picked
 }
 
 /// [`InProcess::pick_among`] by one test of a worker's read: the workers
