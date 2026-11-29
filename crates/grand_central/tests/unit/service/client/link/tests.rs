@@ -1375,7 +1375,8 @@ async fn a_session_that_stands_is_let_go_by_the_next_one() {
 
 /// An asker and a reader of a session can outlast it. What they do
 /// then reaches nothing of the session after: not an ask under the
-/// same id, not its credit, not its floor, not its end.
+/// same id, not its credit, not its floor, not its end. That ask says
+/// one thing of the session before it: it is sent again.
 #[tokio::test]
 async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     let mut peer = Peer::patient(1);
@@ -1388,7 +1389,7 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     drop(peer.redial(1));
     let mut asked = Box::pin(link.ask(request(1), WAIT));
     assert!(poll(asked.as_mut()).is_pending());
-    assert_eq!(within(peer.requests.next()).await, Some(request(1)));
+    assert_eq!(within(peer.requests.next()).await, Some(again(1)));
 
     // The first session's asker leaves, and its readers read on.
     drop(stale);
@@ -1829,4 +1830,120 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
         .map(|(worker, kind, _)| (worker, kind))
         .collect();
     assert_eq!(stand, [(7, BREAKER)]);
+}
+
+/// `request(id)` with the word of an ask sent again.
+fn again(id: u8) -> DecideRequest {
+    DecideRequest {
+        again: true,
+        ..request(id)
+    }
+}
+
+/// A session's end leaves two asks with no answer read: one whose asker
+/// reads the end, and one whose asker left ahead of its answer. The next
+/// ask the link sends under each says so, once. An ask whose answer was
+/// read, or released as late, says nothing. Neither does an ask over the
+/// session that carried the first one: it is in flight there.
+#[tokio::test]
+async fn an_ask_a_sessions_end_left_unanswered_says_again_once() {
+    let mut peer = Peer::patient(8);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let mut waits = Box::pin(link.ask(request(1), WAIT));
+    assert!(poll(waits.as_mut()).is_pending());
+    let mut leaves = Box::pin(link.ask(request(2), WAIT));
+    assert!(poll(leaves.as_mut()).is_pending());
+    drop(leaves);
+    let mut read = Box::pin(link.ask(request(3), WAIT));
+    assert!(poll(read.as_mut()).is_pending());
+    peer.answer(3, 5, decision(30, &[Side::Single]));
+    within(read).await.expect("the answer of the third ask");
+    let mut late = Box::pin(link.ask(request(4), WAIT));
+    assert!(poll(late.as_mut()).is_pending());
+    drop(late);
+    peer.answer(4, 5, decision(40, &[Side::Single]));
+    assert_eq!(
+        within(peer.reports.next()).await.expect("a release").frame,
+        Some(release(40, Side::Single, released::Reason::LateDecision))
+    );
+    assert!(matches!(
+        poll(Box::pin(link.ask(request(2), WAIT)).as_mut()),
+        Poll::Ready(Err(DecisionUnavailable::InFlight))
+    ));
+    for id in 1..=4 {
+        assert_eq!(within(peer.requests.next()).await, Some(request(id)));
+    }
+
+    peer.end_session().await;
+    assert!(matches!(
+        within(waits).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+    drop(peer.redial(8));
+    let mut asks = Vec::new();
+    for id in 1..=4 {
+        let mut ask = Box::pin(link.ask(request(id), WAIT));
+        assert!(poll(ask.as_mut()).is_pending());
+        asks.push(ask);
+    }
+    for sent in [again(1), again(2), request(3), request(4)] {
+        assert_eq!(within(peer.requests.next()).await, Some(sent));
+    }
+
+    // Once: the ask after the one that said the word says nothing.
+    peer.answer(1, 5, decision(10, &[Side::Single]));
+    within(asks.remove(0))
+        .await
+        .expect("the answer of the ask sent again");
+    let mut after = Box::pin(link.ask(request(1), WAIT));
+    assert!(poll(after.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(1)));
+}
+
+/// The link keeps a bounded count of the ids a session's end left
+/// unanswered: one end that leaves one more than the bound leaves one id
+/// with no word. An ask the session refuses keeps its id's word for the
+/// next one.
+#[tokio::test]
+async fn the_link_keeps_a_bounded_count_of_unanswered_ids_and_a_refused_ask_keeps_its_word() {
+    let asks = UNANSWERED + 1;
+    let window = u32::try_from(asks).expect("a window in range");
+    let wide = |number: usize| DecideRequest {
+        request_id: number.to_be_bytes().to_vec(),
+        ..request(1)
+    };
+    let mut peer = Peer::patient(window);
+    let link = peer.link.clone();
+    for number in 0..asks {
+        // Each asker leaves ahead of its answer.
+        drop(
+            link.shared
+                .begin(wide(number), None, 0)
+                .expect("an ask the session takes"),
+        );
+    }
+    peer.end_session().await;
+
+    // A session with no credit refuses each ask, and sends none.
+    drop(peer.redial(0));
+    for number in 0..asks {
+        let refused = link.shared.begin(wide(number), None, 0);
+        assert!(matches!(refused, Err(DecisionUnavailable::NoCredit)));
+    }
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+    peer.end_session().await;
+
+    drop(peer.redial(window));
+    let mut said = 0;
+    for number in 0..asks {
+        drop(
+            link.shared
+                .begin(wide(number), None, 0)
+                .expect("an ask the next session takes"),
+        );
+        let sent = within(peer.requests.next()).await.expect("its frame");
+        said += usize::from(sent.again);
+    }
+    assert_eq!(said, UNANSWERED);
 }

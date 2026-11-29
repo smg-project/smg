@@ -5,7 +5,7 @@
 use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
 
 use parking_lot::{Mutex, MutexGuard};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex},
     task::JoinHandle,
@@ -45,6 +45,10 @@ const FRAME_QUEUE: usize = 65_536;
 /// queue holds, so the next session takes the line whole and keeps room
 /// for the reports made while it sends it.
 const LINE: usize = FRAME_QUEUE / 2;
+
+/// The ids a link keeps for the word of an ask sent again at most
+/// ([`Link::ask`]).
+const UNANSWERED: usize = 4_096;
 
 /// A stream's clean end, as the message of the `OK` status the link keeps
 /// of it ([`Link::ended`]).
@@ -308,6 +312,27 @@ impl Link {
     /// [`DecisionUnavailable::InFlight`], so no ask takes an answer made for an
     /// earlier one.
     ///
+    /// **An ask sent again.** A session's end can leave an ask with no
+    /// answer read: its asker read [`DecisionUnavailable::Ended`], or left
+    /// ahead of the answer. The link keeps that id, and the next ask it
+    /// sends under it says so (`DecideRequest.again`), once: the controller
+    /// then ends what the unread answer issued. An ask whose answer the
+    /// link delivered, or released as late, leaves no such id, and no ask
+    /// says the word over the session that carried the first one. The
+    /// link keeps 4,096 such ids at most and drops the ones it kept first
+    /// for new ones: an ask under a dropped id goes without the word, and its
+    /// earlier lease waits out its dispatch deadline, as every such lease
+    /// did before the word. A word the caller's own frame states is left
+    /// as it is.
+    ///
+    /// The word reads the id alone, whatever else the frame carries.
+    /// Beside `decode_of` the controller reads it for the one side that
+    /// field names. An id a decode call's frame left marks a first frame
+    /// too: the word there ends the side the unread call issued, and
+    /// leaves the prefill. Two requests a host sends under one id read as
+    /// one request: a word one of them left can end the other's lease
+    /// while that lease waits for its dispatch.
+    ///
     /// A request the controller's check refuses is refused here, by the
     /// same check, and nothing is sent: a frame out of its ranges ends the
     /// stream it is sent on, and the link's stream is every caller's.
@@ -509,6 +534,9 @@ struct State {
     // whose end passed leaves at the next hello, or where the table is
     // full. Every hello lists the rest.
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
+    // The ids the ended sessions' tables held with no answer read. The
+    // next ask under one says so.
+    unanswered: Unanswered,
 }
 
 impl State {
@@ -531,6 +559,14 @@ impl State {
     fn close(&mut self, why: Error) -> Option<Open> {
         let open = self.open.take()?;
         self.ended = Some(Arc::new(why));
+        // An ask this session read no answer for: its asker reads the end,
+        // or left ahead of the answer. An answer the link delivered, or
+        // released as late, marked its record.
+        for (id, waiting) in &open.pending {
+            if !waiting.answered {
+                self.unanswered.keep(id);
+            }
+        }
         Some(open)
     }
 
@@ -544,6 +580,38 @@ impl State {
             self.dropped += 1;
         }
         self.line.push_back((Instant::now(), frame));
+    }
+}
+
+/// The ids of the asks a session's end left with no answer read, for the
+/// word of an ask sent again (`DecideRequest.again`). It holds
+/// [`UNANSWERED`] ids at most, and drops the one it kept first for a new
+/// one. The ids of one end are kept in no order of their own.
+#[derive(Debug, Default)]
+struct Unanswered {
+    ids: FxHashSet<Arc<[u8]>>,
+    // The same ids, the oldest first.
+    oldest_first: VecDeque<Arc<[u8]>>,
+}
+
+impl Unanswered {
+    fn keep(&mut self, id: &Arc<[u8]>) {
+        if !self.ids.insert(Arc::clone(id)) {
+            return;
+        }
+        if self.oldest_first.len() == UNANSWERED {
+            if let Some(oldest) = self.oldest_first.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+        self.oldest_first.push_back(Arc::clone(id));
+    }
+
+    /// Lets the id go: an ask under it left with the word.
+    fn said(&mut self, id: &[u8]) {
+        if self.ids.remove(id) {
+            self.oldest_first.retain(|kept| kept.as_ref() != id);
+        }
     }
 }
 
@@ -646,6 +714,7 @@ impl Shared {
                 dropped: 0,
                 generation: 0,
                 vetoes: FxHashMap::default(),
+                unanswered: Unanswered::default(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
@@ -951,11 +1020,12 @@ impl Shared {
 
     fn begin(
         &self,
-        request: DecideRequest,
+        mut request: DecideRequest,
         deadline: Option<Instant>,
         cut: usize,
     ) -> Result<Pending<'_>, DecisionUnavailable> {
         let mut state = self.state.lock();
+        let state = &mut *state;
         let protocol = state.welcome.protocol;
         let open = state.open.as_mut().ok_or(DecisionUnavailable::Ended)?;
         // A controller on a protocol that reads no demand would decide the
@@ -973,8 +1043,16 @@ impl Shared {
             return Err(DecisionUnavailable::NoCredit);
         }
         let id = Arc::<[u8]>::from(request.request_id.as_slice());
+        // The word of an ask sent again leaves with the frame queued under
+        // its id, once. An ask refused above, or by a queue that is gone,
+        // keeps the id for the next one.
+        let again = state.unanswered.ids.contains(&id);
+        request.again |= again;
         if open.requests.send(request).is_err() {
             return Err(DecisionUnavailable::Ended);
+        }
+        if again {
+            state.unanswered.said(&id);
         }
         open.credit -= 1;
         // A reader takes this same lock before it can deliver an answer.
