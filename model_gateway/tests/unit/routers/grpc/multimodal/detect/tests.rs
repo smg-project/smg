@@ -473,6 +473,59 @@ fn a_requests_video_rate_is_carried_beside_the_parts() {
     );
 }
 
+/// A plan that holds a video part carries the count of frames the request
+/// states, beside its parts and not in them, with or without a rate. A value
+/// that is no whole number from 1 to 65,535 is no count, and a plan without a
+/// video part reads no key.
+#[test]
+fn a_requests_frame_count_is_carried_beside_the_parts() {
+    let plan = |part: Value, media_io_kwargs: Value| {
+        let request: openai_protocol::chat::ChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "checkpoint",
+                "media_io_kwargs": media_io_kwargs,
+                "messages": [{"role": "user", "content": [part]}]
+            }))
+            .unwrap();
+        media_plan_chat(&request.messages, &request.other)
+    };
+    let video = || serde_json::json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}});
+    let image =
+        serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}});
+
+    let stated = plan(video(), serde_json::json!({"video": {"num_frames": 8}}));
+    assert_eq!(stated.request_video_frames(), Some(8));
+    assert_eq!(stated.request_video_fps(), None);
+    assert!(stated.is_forwardable(), "the count is no hint of a part");
+    let both = plan(
+        video(),
+        serde_json::json!({"video": {"fps": 2, "num_frames": 65535}}),
+    );
+    assert_eq!(
+        (both.request_video_fps(), both.request_video_frames()),
+        (Some(2.0), Some(65535))
+    );
+    for no_count in [
+        serde_json::json!({"video": {"num_frames": 0}}),
+        serde_json::json!({"video": {"num_frames": -1}}),
+        serde_json::json!({"video": {"num_frames": 8.5}}),
+        serde_json::json!({"video": {"num_frames": "8"}}),
+        serde_json::json!({"video": {"num_frames": 65536}}),
+        serde_json::json!({"image": {"num_frames": 8}}),
+        serde_json::json!("num_frames"),
+    ] {
+        assert_eq!(
+            plan(video(), no_count.clone()).request_video_frames(),
+            None,
+            "{no_count}"
+        );
+    }
+    assert_eq!(
+        plan(image, serde_json::json!({"video": {"num_frames": 8}})).request_video_frames(),
+        None
+    );
+}
+
 /// A plan that holds an image or a video part carries the long-side caps the
 /// request states (`mm_processor_kwargs`), beside its parts and not in them:
 /// the request is routed as it is without the key, and a part takes the cap

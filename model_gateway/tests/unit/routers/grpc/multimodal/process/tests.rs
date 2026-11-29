@@ -376,7 +376,7 @@ fn video_sampling_reads_the_processors_config() {
     );
 
     assert_eq!(
-        video_sampling(spec, &shared_only, None, None, None),
+        video_sampling(spec, &shared_only, None, None, None, None),
         (
             Some(1.0),
             FrameSampling::TemporalGroups {
@@ -386,7 +386,7 @@ fn video_sampling_reads_the_processors_config() {
         )
     );
     assert_eq!(
-        video_sampling(spec, &with_video, None, None, None),
+        video_sampling(spec, &with_video, None, None, None, None),
         (
             Some(2.0),
             FrameSampling::TemporalGroups {
@@ -398,15 +398,57 @@ fn video_sampling_reads_the_processors_config() {
     // A rate the engine's start states goes ahead of the config's, and a rate
     // the request states ahead of both.
     assert_eq!(
-        video_sampling(spec, &with_video, None, Some(4.0), None).0,
+        video_sampling(spec, &with_video, None, Some(4.0), None, None).0,
         Some(4.0)
     );
     for start_fps in [None, Some(4.0)] {
         assert_eq!(
-            video_sampling(spec, &with_video, None, start_fps, Some(0.5)).0,
+            video_sampling(spec, &with_video, None, start_fps, Some(0.5), None).0,
             Some(0.5)
         );
     }
+}
+
+/// A count of frames the request states goes ahead of the engine start's for
+/// every family whose placement reads a frame budget, and moves no family
+/// whose placement reads none.
+#[test]
+fn a_requests_frame_count_goes_ahead_of_the_starts_budget() {
+    let registry = ModelRegistry::new();
+    let mut budgeted = 0;
+    for name in registry.spec_names() {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": name}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let Some(spec) = registry.lookup(&ModelMetadata {
+            model_id: name,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        }) else {
+            continue;
+        };
+        let placement =
+            |start, request| video_sampling(spec, &config, start, None, None, request).1;
+        let own = placement(None, None);
+
+        // (the start's budget, the request's count, the budget in force)
+        for (start, request, budget) in [
+            (Some(16), None, 16),
+            (None, Some(8), 8),
+            (Some(16), Some(8), 8),
+            (Some(16), Some(64), 64),
+        ] {
+            assert_eq!(
+                placement(start, request),
+                own.with_frame_budget(Some(budget)),
+                "{name}: {start:?} {request:?}"
+            );
+        }
+        budgeted += usize::from(placement(None, Some(8)) != placement(None, Some(64)));
+    }
+    assert!(budgeted > 0, "no family's placement reads a frame budget");
 }
 
 #[test]
@@ -1063,7 +1105,7 @@ async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() 
             uuid: None,
             max_long_side_pixel: None,
         }])
-        .with_request_words(|| None, || (Some(224), None));
+        .with_request_words(|| (None, None), || (Some(224), None));
 
         let fetched = fetch_media(plan, &ctx).await.unwrap();
         let size = fetched.images[0].size();

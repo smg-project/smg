@@ -361,13 +361,17 @@ pub(crate) async fn process_multimodal_plan(
 /// checkpoint ships; the placement under the engine's frame budget. A rate
 /// the request states (`request_fps`) goes ahead of the rate the engine's
 /// start states (`start_fps`), and that ahead of the config's: it is the
-/// default of the plan's clips, and a part's own rate still wins.
+/// default of the plan's clips, and a part's own rate still wins. A count of
+/// frames the request states (`request_frames`) goes ahead of the engine
+/// start's (`frame_budget`) the same way, for the placements that read a
+/// budget ([`FrameSampling::with_frame_budget`]) and for no other.
 fn video_sampling(
     spec: &dyn ModelProcessorSpec,
     model_config: &MultimodalModelConfig,
     frame_budget: Option<usize>,
     start_fps: Option<f64>,
     request_fps: Option<f64>,
+    request_frames: Option<usize>,
 ) -> (Option<f64>, FrameSampling) {
     let config = preprocessor_config_for(model_config, Modality::Video);
     (
@@ -375,7 +379,7 @@ fn video_sampling(
             .or(start_fps)
             .or_else(|| spec.default_video_sample_fps_with(config)),
         spec.video_frame_sampling_with(config)
-            .with_frame_budget(frame_budget),
+            .with_frame_budget(request_frames.or(frame_budget)),
     )
 }
 
@@ -388,6 +392,7 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         ctx.components.video_frame_budget,
         ctx.components.video_start_fps,
         plan.request_video_fps(),
+        plan.request_video_frames(),
     );
     // The family whose processor resizes its source media reads one selector
     // of the model's config, once: set, the selected resize contract stands;
