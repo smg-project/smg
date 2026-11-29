@@ -197,6 +197,17 @@ fn the_table_the_cards_mark_is_read_by_the_models_card_or_the_workers_own_id() {
             "{model}"
         );
     }
+    // A card found by an alias: its own id is read, not the request's spelling.
+    assert_eq!(
+        marked(
+            &[worker(
+                "http://w0:8000",
+                ModelCard::new("openai/gpt-oss-20b").with_alias("served")
+            )],
+            "served"
+        ),
+        Some(Table::GptOss)
+    );
     // No card of the requested model: the worker's own id, which is its first card's.
     let by_its_id = worker("http://w1:8000", ModelCard::new("my-gpt-oss-tune"));
     assert_eq!(

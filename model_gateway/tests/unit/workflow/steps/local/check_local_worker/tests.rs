@@ -220,6 +220,131 @@ fn the_table_the_cards_mark_leaves_nothing_to_say_of_the_registrys_table_over_th
     );
 }
 
+/// A card that marks a table is read by that table ahead of every parser name, so the
+/// registration of a gRPC or ZMQ worker says which names are not asked for the model: the
+/// worker's own at every worker that carries them, the gateway's flags once per model. Names that
+/// select the marked table, a card that marks none, an HTTP worker and the legacy parser choice
+/// say nothing.
+#[test]
+fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
+    let said =
+        |card: &ModelCard, parser, connection_mode, flags: &Names, registry: &WorkerRegistry| {
+            mark_reads_over_the_names(
+                card,
+                "grpc://user:secret@a:1",
+                parser,
+                connection_mode,
+                flags,
+                registry,
+            )
+        };
+    let symphony = ParserChoice::Symphony;
+    let grpc = ConnectionMode::Grpc;
+    let none = Names::default();
+    let registry = WorkerRegistry::new();
+    let marked = ModelCard::new("openai/gpt-oss-20b");
+    assert_eq!(said(&marked, symphony, grpc, &none, &registry), None);
+
+    // A name of the card that keeps the legacy parsers, names the response template, names
+    // another table or selects nothing is not asked: each is said, at a gRPC and a ZMQ worker.
+    for (tool, reasoning) in [
+        (Some("passthrough"), None),
+        (Some("pythonic"), None),
+        (Some(crate::config::TEMPLATE_PARSER), None),
+        (Some("kimi_k2"), None),
+        (None, Some("deepseek_r1")),
+    ] {
+        let mut labeled = marked.clone();
+        labeled.tool_parser = tool.map(str::to_string);
+        labeled.reasoning_parser = reasoning.map(str::to_string);
+        let (what, name) = match (tool, reasoning) {
+            (Some(name), _) => ("the worker's tool_parser", name),
+            (None, name) => (
+                "the worker's reasoning_parser",
+                name.expect("every row names one"),
+            ),
+        };
+        for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
+            let message = said(&labeled, symphony, connection_mode, &none, &registry)
+                .expect("a name the mark reads over is said");
+            assert!(
+                message.contains("the table 'gpt_oss'")
+                    && message.contains("model 'openai/gpt-oss-20b'")
+                    && message.contains("***@a:1")
+                    && !message.contains("secret")
+                    && message.contains(&format!("{what} '{name}'"))
+                    && !message.contains("the gateway's"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            said(&labeled, symphony, ConnectionMode::Http, &none, &registry),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            said(&labeled, ParserChoice::Legacy, grpc, &none, &registry),
+            None,
+            "{name}"
+        );
+    }
+
+    // The gateway's flags, which every model shares: said while no worker of the model is
+    // registered, both names of them.
+    let flags = Names {
+        table: None,
+        tool: Some("hermes".to_string()),
+        reasoning: Some("qwen3".to_string()),
+    };
+    let message =
+        said(&marked, symphony, grpc, &flags, &registry).expect("the flags read over are said");
+    assert!(
+        message.contains("the gateway's --tool-call-parser 'hermes'")
+            && message.contains("the gateway's --reasoning-parser 'qwen3'")
+            && !message.contains("the worker's"),
+        "{message}"
+    );
+
+    // The marked table's own name loses nothing, in the flags or on the card.
+    let own = Names {
+        table: None,
+        tool: Some("gpt_oss".to_string()),
+        reasoning: None,
+    };
+    assert_eq!(said(&marked, symphony, grpc, &own, &registry), None);
+    let mut own_label = marked.clone();
+    own_label.tool_parser = Some("gpt_oss".to_string());
+    assert_eq!(said(&own_label, symphony, grpc, &none, &registry), None);
+
+    // A card that marks no table says nothing, whatever names stand.
+    let mut unmarked = ModelCard::new("stepfun-ai/Step-3.5-Flash");
+    unmarked.tool_parser = Some("passthrough".to_string());
+    assert_eq!(said(&unmarked, symphony, grpc, &flags, &registry), None);
+
+    // The model's later workers: the flags are not said again, a worker's own names are.
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(marked.clone())
+                .build(),
+        ))
+        .expect("register");
+    assert_eq!(
+        said(&marked, symphony, grpc, &flags, &registry),
+        None,
+        "the model's second worker"
+    );
+    let mut labeled = marked.clone();
+    labeled.tool_parser = Some("passthrough".to_string());
+    let later = said(&labeled, symphony, grpc, &flags, &registry)
+        .expect("a later worker's own names are said");
+    assert!(
+        later.contains("the worker's tool_parser 'passthrough'")
+            && !later.contains("the gateway's"),
+        "{later}"
+    );
+}
+
 /// The table a worker's registration resolves is published by the registration step, once the
 /// worker is in the registry: under `--parser symphony` a gRPC worker of a model the registry
 /// knows resolves the registry's table in the check step, a registration the registration

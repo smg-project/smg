@@ -1827,4 +1827,77 @@ mod tests {
             }
         );
     }
+
+    /// The table the cards mark rides the same road: a marked worker that joins the model is
+    /// read by the request after it, which leaves the mark on the snapshot; the next request
+    /// reads it there and hands it on beside the names; and the mark leaves with the worker.
+    #[test]
+    fn preparation_keeps_the_table_the_cards_mark_until_the_membership_changes() {
+        let components = pool("inkling", Some("first_token"));
+        let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(
+                json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .expect("chat request"),
+        );
+        let table = || {
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &[],
+                THINKING,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused")
+            .names
+            .table
+        };
+        // What the snapshot a request draws now holds, read by nobody here.
+        let kept = || {
+            components
+                .worker_registry
+                .model_routing_snapshot(SERVED)
+                .expect("a served model")
+                .labels(SERVED, |_| {
+                    panic!("preparation kept nothing on the snapshot")
+                })
+                .cloned()
+                .expect("kept under the request's spelling")
+                .table
+        };
+        let marked = Some(::symphony::formats::Table::GptOss);
+        assert_eq!(table(), None);
+        assert_eq!(kept(), None);
+
+        let joining = BasicWorkerBuilder::new("grpc://engine-2:50051")
+            .model(ModelCard::new(SERVED).with_hf_model_type("gpt_oss"))
+            .worker_type(WorkerType::Regular);
+        components
+            .worker_registry
+            .register(Arc::new(joining.build()));
+        assert_eq!(
+            table(),
+            marked,
+            "the request after the join walks the workers"
+        );
+        assert_eq!(kept(), marked);
+        assert_eq!(table(), marked, "the next request reads the kept mark");
+
+        components
+            .worker_registry
+            .remove_by_url("grpc://engine-2:50051");
+        assert_eq!(table(), None, "the mark leaves with the worker");
+        assert_eq!(kept(), None);
+    }
 }

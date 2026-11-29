@@ -190,7 +190,8 @@ impl ParserResolver {
     /// not read; and the gateway's flags as set. A request's preparation
     /// hands in the card names the registry's membership snapshot keeps of
     /// that walk, so no request walks the workers for them. Symphony reads
-    /// the two in that order with its registry between
+    /// the table the cards' facts mark first, where they mark one, then the
+    /// two in that order with its registry between
     /// (`regular::symphony::names::reads`); the legacy parsers take each
     /// kind's first, from the flags only a name they read
     /// ([`Self::tool_parser`], [`Self::reasoning_parser`],
@@ -387,7 +388,9 @@ impl<'a> CardPick<'a> {
 /// The parser names one source sets for a model: the tool-call parser's and the reasoning
 /// parser's, each `None` when nothing names one. A source is a model's card (its workers' labels,
 /// or the operator's card for it) or the gateway's `--tool-call-parser` and `--reasoning-parser`
-/// flags, which every model shares; [`ModelNames`] holds a model's two.
+/// flags, which every model shares; [`ModelNames`] holds a model's two. A card's source also holds
+/// the table the card's facts mark, when they mark one (`table`): it reads the model ahead of both
+/// names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Names {
     pub tool: Option<String>,
@@ -407,7 +410,8 @@ static NO_NAMES: Names = Names {
 /// The parser names set for one model, apart by who set them ([`ParserResolver::names_of`]): the
 /// names of its card, which its workers' labels (or the operator's card) set for the one model,
 /// and the gateway's flags, which every model shares. Symphony reads the two in that order ahead
-/// of its registry (`regular::symphony::names::reads`): the card's names when they select
+/// of its registry (`regular::symphony::names::reads`): the table the card's facts mark, when
+/// they mark one (`Names::table`), else the card's names when they select
 /// anything, else the flags when they select anything (a reasoning name alone that selects a table
 /// excepted, `regular::symphony::names::flags_read_first`), else the registry's table for a model it
 /// knows; the legacy parsers

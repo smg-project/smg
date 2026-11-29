@@ -1322,6 +1322,38 @@ fn the_table_label_a_model_counts_under_is_known_from_its_names() {
     );
 }
 
+/// A table the cards mark is taken as a name's table is: the registry's own format of it for a
+/// model the registry gives the same table, which keeps the model's turn opener, and the table's
+/// shared format for another model.
+#[test]
+fn the_table_the_cards_mark_is_taken_as_a_names_table_is() {
+    let step = "stepfun-ai/Step-3.5-Flash";
+    assert_eq!(table_for(step), Some(Table::Qwen3Tagged));
+    let registry = for_model_shared(step).expect("the registry knows Step 3.5 Flash");
+    let none = Names::default();
+    let read = |model: &str| {
+        let names = ModelNames {
+            labels: Names {
+                table: Some(Table::Qwen3Tagged),
+                tool: None,
+                reasoning: None,
+            },
+            flags: &none,
+            by_alias: &[],
+        };
+        match decision(&names, model) {
+            Decision::Table(format) => format,
+            Decision::Template | Decision::Legacy(_) => panic!("the mark reads {model}"),
+        }
+    };
+    assert!(Arc::ptr_eq(&read(step), &registry));
+    assert!(!Arc::ptr_eq(&read(step), &Table::Qwen3Tagged.shared()));
+    assert!(Arc::ptr_eq(
+        &read("acme/thinker-1"),
+        &Table::Qwen3Tagged.shared()
+    ));
+}
+
 #[test]
 fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
     // The table the facts of a model's cards mark reads the model whatever names stand: over
