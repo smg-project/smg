@@ -691,3 +691,7 @@ fn record_the_classic_power_of_two_rows() {
     fs::write(&path, text + "\n").expect("the sheet is written");
     println!("{} rows -> {}", sheet.rows.len(), path.display());
 }
+
+/// The least-load policy's rows by its tally of sends, two of them past
+/// the tally's bound, on a sheet of their own.
+mod classic_least_load_rows;
