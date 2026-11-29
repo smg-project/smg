@@ -1114,7 +1114,7 @@ pub struct SessionsSpec {
     pub rule_placed: RulePlaced,
     /// The sides of a pair the rule covers: `prefill` or `decode`, or both,
     /// each named once. Left out, the rule covers both sides. Stated under
-    /// the `pd-pair` plan alone.
+    /// the `pd-pair` plan, and under `epd` for the plan's pair.
     ///
     /// A side the rule does not name is its profile's alone. The rule reads,
     /// claims and writes no pin of that side's session. A side whose picker

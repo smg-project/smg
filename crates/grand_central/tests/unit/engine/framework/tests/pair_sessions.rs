@@ -1579,6 +1579,12 @@ fn each_side_of_a_pair_states_who_placed_it_under_the_rules_word() {
 /// sessions rule with no cap that names `sides`. Where `times` states
 /// them, the rule has its two times: its idle time, then its sweep.
 fn sided_engine(sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
+    sided_engine_under(Plan::PdPair, sides, times)
+}
+
+/// [`sided_engine`] under `plan`: the pair plan, or the plan of three
+/// sides, whose encode side runs the one profile too.
+fn sided_engine_under(plan: Plan, sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
     let rule = SessionRule {
         sides,
         inflight_cap: 0,
@@ -1587,6 +1593,7 @@ fn sided_engine(sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
         ..SESSIONS
     };
     let binding = Binding {
+        plan,
         sessions: Some(rule),
         ..pair_binding()
     };
@@ -1736,6 +1743,49 @@ fn a_rule_writes_no_pin_on_a_side_of_a_pair_it_does_not_name() {
         assert_eq!(pin(left), None, "{sides:?}");
         assert_eq!(pin(1 - left), Some(first[1 - left][1].id), "{sides:?}");
         assert_eq!(engine.sessions.len(), 1, "{sides:?}");
+    }
+}
+
+/// Under the plan of three sides a rule names the one side of the pair it
+/// covers too, and the plan's pair is decided as a pair's is. The side the
+/// rule names keeps its key's worker. The other goes where the loads
+/// point, at the pair's decision and where its decode is asked again, and
+/// the table holds no pin of it.
+#[test]
+fn a_rule_names_the_side_of_the_pair_it_covers_under_the_plan_of_three_sides() {
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    for (sides, left) in ONE_SIDE {
+        let engine = sided_engine_under(Plan::Epd { encode: 0 }, sides, None);
+        let mut scratch = Scratch::new();
+        let keyed = pair_request(Some(7));
+        // The least loaded worker of each side is its second.
+        let first = two_sides(&[5, 0, 5], &[5, 0, 5]);
+        let (places, _) = pair_placed(&engine, &keyed, &first, &mut scratch);
+        assert_eq!(places, (1, 1), "{sides:?}");
+        // The loads point at the third worker of each side.
+        let moved = two_sides(&[9, 9, 0], &[9, 9, 0]);
+        let (places, _) = pair_placed(&engine, &keyed, &moved, &mut scratch);
+        let mut expected = [1; 2];
+        expected[left] = 2;
+        assert_eq!([places.0, places.1], expected, "{sides:?}");
+        let sessions = side_sessions(&keyed);
+        let pin = |side: usize| engine.sessions.pins(sessions[side]).map(|pins| pins[0]);
+        assert_eq!(pin(left), None, "{sides:?}");
+        assert_eq!(pin(1 - left), Some(first[1 - left][1].id), "{sides:?}");
+        assert_eq!(engine.sessions.len(), 1, "{sides:?}");
+        // The decode asked again behind the pair's prefill.
+        let [prefills, decodes] = &moved;
+        let pools = PairPools {
+            prefills,
+            decodes,
+            ..PairPools::default()
+        };
+        let prefill = prefills[expected[0] as usize].id;
+        let again = engine.decide_decode(&keyed, &pool, pools, prefill, None, &cx, &mut scratch);
+        let again = again.pick().and_then(|pick| pick.targets.first().copied());
+        let again = again.and_then(|target| target.pair);
+        let again = again.map(|pair| pair.decode_position);
+        assert_eq!(again, Some(expected[1]), "{sides:?}");
     }
 }
 

@@ -158,13 +158,14 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
 /// A sessions rule under a pair names the sides it covers (`sides`):
 /// `prefill`, `decode` or both, each once and in either order. Left
 /// out, the rule covers both sides, and a document that names none
-/// writes no `sides` key.
+/// writes no `sides` key. The pair is the `pd-pair` plan's, or the one
+/// of the `epd` plan: a list is read the same under both.
 ///
 /// The check refuses, each by the field's path: a list under the single
-/// plan or under `epd`, an empty list and a side named twice. It refuses
-/// the encode side and every other name too. A list that leaves out a
-/// side whose picker leaves the placement to the rule is not in this
-/// build, by the path of that side's profile.
+/// plan, an empty list and a side named twice. It refuses the encode
+/// side and every other name too. A list that leaves out a side whose
+/// picker leaves the placement to the rule is not in this build, by the
+/// path of that side's profile.
 ///
 /// A gateway's sticky map places a role at a time. It asks the role's
 /// policy, and leaves the role to one that keeps a routing key's
@@ -214,10 +215,32 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     let single = bound(r#""profile":"q""#, &named("null")).validate();
     assert!(single.is_ok(), "{:?}", single.err());
 
-    // Under `epd` a rule covers the pair's two sides, and takes no list.
-    let epd = r#""plan":"epd","profiles":{"encode":"q","prefill":"q","decode":"q"}"#;
+    // Under `epd` a list names the sides of the plan's pair, as under
+    // `pd-pair`: the rule covers the sides it names.
+    let three = |prefill: &str, decode: &str| {
+        format!(
+            r#""plan":"epd","profiles":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}"#
+        )
+    };
+    let epd = three("q", "q");
+    let epd = epd.as_str();
     assert_eq!(bound(epd, "").validate().err(), None);
+    let of_three = |sides: &str| {
+        let built = bound(epd, sides).validate();
+        let built = built.expect("the document validates");
+        let binding = built.binding("m", Phase::Prefill).expect("the binding");
+        binding.sessions.as_ref().expect("the rule").sides
+    };
+    assert_eq!(of_three(""), SessionSides::Any);
+    for (sides, rule) in [
+        (r#"["prefill"]"#, SessionSides::Prefill),
+        (r#"["decode"]"#, SessionSides::Decode),
+        (r#"["decode","prefill"]"#, SessionSides::Any),
+    ] {
+        assert_eq!(of_three(&named(sides)), rule, "{sides} under epd");
+    }
     let (by_prefill, by_decode) = (pair("sticky", "q"), pair("q", "sticky"));
+    let (three_by_prefill, three_by_decode) = (three("sticky", "q"), three("q", "sticky"));
     let other = "`prefill`, `decode` or both: a rule covers no other side";
     for (binding, sides, reason) in [
         (
@@ -226,15 +249,21 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
             "left out under the single plan: a single request has one side",
         ),
         (
-            epd,
-            r#"["decode"]"#,
-            "left out under the epd plan in this build: a rule covers the pair's two sides there",
-        ),
-        (
             plain.as_str(),
             "[]",
             "a list of one side at least: leave it out for both",
         ),
+        (
+            epd,
+            "[]",
+            "a list of one side at least: leave it out for both",
+        ),
+        (
+            epd,
+            r#"["decode","decode"]"#,
+            "a list that names each side once",
+        ),
+        (epd, r#"["encode"]"#, other),
         (
             plain.as_str(),
             r#"["decode","decode"]"#,
@@ -289,6 +318,8 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     for (binding, sides, side) in [
         (&by_prefill, r#"["decode"]"#, "prefill"),
         (&by_decode, r#"["prefill"]"#, "decode"),
+        (&three_by_prefill, r#"["decode"]"#, "prefill"),
+        (&three_by_decode, r#"["prefill"]"#, "decode"),
     ] {
         let lacking = SpecError::NotInBuild {
             path: format!("bindings[0].profiles.{side}"),
@@ -308,6 +339,9 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         (&by_decode, named(r#"["decode"]"#)),
         (&by_decode, named(r#"["decode","prefill"]"#)),
         (&by_decode, String::new()),
+        (&three_by_prefill, named(r#"["prefill"]"#)),
+        (&three_by_decode, named(r#"["decode"]"#)),
+        (&three_by_decode, String::new()),
     ] {
         assert_eq!(bound(binding, &sides).validate().err(), None, "{sides}");
     }

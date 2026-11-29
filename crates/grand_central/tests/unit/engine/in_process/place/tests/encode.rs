@@ -4,6 +4,7 @@ mod limit;
 mod named;
 mod rows;
 mod ruled;
+mod sessions;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
