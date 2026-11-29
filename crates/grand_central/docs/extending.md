@@ -209,7 +209,7 @@ pick:
 |---|---|---|---|
 | The map its factory gets | The entry's map less `weight`, which is the profile's. | The whole map: a filter has no weight. | The whole map: a picker has no weight. |
 | The path of a value refused with `StageError::bad` | `profiles.<profile>.score[<index>].<name>.<field>` | `profiles.<profile>.filter[<index>].<name>.<field>` | `profiles.<profile>.pick.<name>.<field>` |
-| Stock stages that take parameters | Every stock scorer: its `weight` at least. | `has-room` alone. | `best` alone. `best-with-temperature` is read and refused: it is not in this build. |
+| Stock stages that take parameters | Every stock scorer: its `weight` at least. | `has-room` alone. | `best`, which takes `sample`, and `best-with-temperature`, which requires `temperature`. |
 
 - Whatever a spec writes under a stock stage that takes no parameter is refused.
 - A Rust caller that makes a `ProfileSpec` by `ProfileSpec::of(pick)` and assigns its filters holds them as `document::FilterSpec`. `"healthy".into()` reads as before. A `String` pushed or compared does not: use `.into()` and `FilterSpec::name()`.

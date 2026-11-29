@@ -292,14 +292,26 @@ Under those two sources another single text request can be decided inside the st
 | `power-of-two-count-first` | Two random rows. | By the count of requests in flight, then by the combined score on equal counts. |
 | `passthrough` | The survivors' order. | The first worker in the host's order. |
 | `manual` | The binding's session assignment and pins. | The assigned or pinned worker. It uses `min_load` with no rule or for `delegate`. |
-| `best-with-temperature` | Nothing. | The name is reserved, and the validator refuses it. |
+| `best-with-temperature` | The combined scores and the request's seed. | It draws a worker by score under its temperature, then each alternate among the workers left. |
 <!-- pickers: end -->
 
 - `best` takes `sample`, unset by default. Write `best: { sample: 16 }` for a sample. Valid sizes are 1 to 64.
 - `power-of-two` and `power-of-two-count-first` require a scorer.
 - The validator refuses scorers with `manual`.
-- The reserved `temperature` of `best-with-temperature` must be finite and zero or above.
+- `best-with-temperature` requires `temperature`: a finite number, zero or above.
 - The other pickers take no parameter.
+
+### `best-with-temperature`
+
+- A worker's weight is `exp((score - best) / (spread * temperature))`. `best` is the highest combined score among the workers compared. `spread` is the highest less the lowest.
+- So the best worker weighs 1 and the lowest `exp(-1 / temperature)`. A lower temperature favors the best worker more.
+- The pick is drawn by weight from the request's seed, so a decision replays. Each alternate is drawn the same way among the workers left.
+- At `temperature: 0` the picker is `best`: the same targets for the same seed. One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). Under this picker that veto stands for the key.
+- Over a pool that no stage orders, `best` takes a single draw and names no alternate. This picker does not: at zero it still draws by the request's seed and names its alternates.
+- Where every score lies within the profile's tie band, the workers weigh alike. Elsewhere the band is not read: above zero, two workers that `best` ties are told apart by their scores.
+- Beside a `prefix-affinity` scorer the validator refuses a temperature above zero. The gateway's `--selection-temperature` writes that profile, so the flag is still refused.
+
+The classic `cache_aware` policy weighs by the same formula. It tempers the overlap alone, among the workers that hold the request's prefix, and load then settles the group it drew. This picker tempers the combined score over every worker the filters keep, so load is drawn too. Beside `prefix-affinity` it would send some requests to a worker that holds none of their prefix. So that profile waits for the draw among the holders.
 
 ### `round-robin`
 

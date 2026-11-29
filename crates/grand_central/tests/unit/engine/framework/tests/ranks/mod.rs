@@ -997,6 +997,51 @@ fn the_rows_in_front_are_ordered_where_the_whole_pass_draws_among_them() {
     assert!(by_sum.iter().flatten().all(|&at| at < 8), "{by_sum:?}");
 }
 
+/// At a temperature of zero the tempered picker is the `best` picker to
+/// the engine too: it is handed the rows a rank put in front. Over the
+/// pool above with its queue, where the whole pass draws among the eight
+/// holders, the profile under either picker hands out the four fastest
+/// under every seed.
+#[test]
+fn at_a_temperature_of_zero_the_tempered_picker_is_handed_the_rows_in_front() {
+    let under = |pick: &str| -> Engine {
+        let preset = PolicySpec::preset("cache_aware").expect("a preset");
+        let mut document = serde_json::to_value(&preset).expect("a document");
+        document["profiles"]["cache_aware"]["pick"] =
+            serde_json::from_str(pick).expect("a picker's entry");
+        let spec: PolicySpec = serde_json::from_value(document).expect("a policy spec");
+        spec.validate().expect("the document validates")
+    };
+    let best = under(r#""best""#);
+    let at_zero = under(r#"{"best-with-temperature":{"temperature":0}}"#);
+    let pool: Vec<Candidate> = (0..32u32)
+        .map(|at| {
+            let mut row = candidate(at, 0);
+            row.load = Some(view::LoadRow {
+                running: 1,
+                queued: if at == 31 { 200 } else { 0 },
+                live_rate: if at < 8 { 20_000 + at } else { 2_000 },
+                ..Default::default()
+            });
+            row
+        })
+        .collect();
+    let overlaps: Vec<u32> = (0..32).map(|at| if at < 8 { 4 } else { 0 }).collect();
+    let column = held(&overlaps);
+    for seed in 0..64u64 {
+        let facts = RequestFacts {
+            prompt_tokens: 512,
+            now_micros: 1_000_000,
+            affinity: &column,
+            ..request(seed)
+        };
+        let by_best = positions(&reported(&best, &facts, &pool));
+        assert_eq!(by_best, [7, 6, 5, 4], "seed {seed}");
+        let by_zero = positions(&reported(&at_zero, &facts, &pool));
+        assert_eq!(by_zero, by_best, "seed {seed}");
+    }
+}
+
 /// A pool said to hold a report on every row, and a host that says it
 /// where one row holds none. A report without a rate among the rows in
 /// front drains at the mean rate of the rows the filters kept, as in

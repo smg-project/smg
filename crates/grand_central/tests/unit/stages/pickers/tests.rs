@@ -644,6 +644,242 @@ fn a_wide_band_ties_against_the_best_score_and_not_the_running_best() {
     );
 }
 
+/// The targets of `picker` over `scores` for one seed, under `band`.
+fn tempered(picker: &dyn Picker, scores: &[f32], seed: u64, band: TieBand) -> Vec<u32> {
+    let pool: Vec<Candidate> = (0..scores.len() as u32).map(|i| candidate(i, 0)).collect();
+    let facts = RequestFacts {
+        seed,
+        ..RequestFacts::default()
+    };
+    let listed =
+        |rows: &[u32]| -> Vec<f32> { rows.iter().map(|&row| scores[row as usize]).collect() };
+    picked_within(picker, &facts, &pool, &listed, band)
+}
+
+/// At a temperature of zero the picker is the `best` picker to the letter:
+/// the same targets for each seed, over a tie, a band of rows that differ
+/// and a score that is no number. A temperature below zero, or none, is
+/// read as zero. It says the `best` picker's two words to the engine
+/// there, and neither of them above zero.
+#[test]
+fn a_temperature_of_zero_picks_as_the_best_picker_does() {
+    let pools: [&[f32]; 5] = [
+        &[0.2, 0.9, 0.9, 1.0, 0.9, 0.3],
+        &[1.0; 7],
+        &[0.50, 0.58, 0.66, 0.61],
+        &[0.4, f32::NAN, 0.8],
+        &[0.7],
+    ];
+    for scores in pools {
+        for band in [TieBand::NORMALIZED, TieBand(0.1), TieBand(0.0)] {
+            for seed in 0..200u64 {
+                let best = tempered(&Best, scores, seed, band);
+                for zero in [0.0, -0.0, -1.0, f32::NAN] {
+                    let picker = BestWithTemperature::new(zero);
+                    assert_eq!(
+                        tempered(&picker, scores, seed, band),
+                        best,
+                        "{scores:?}, {band:?}, seed {seed}, temperature {zero}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        BestWithTemperature::new(0.0).name(),
+        "best-with-temperature"
+    );
+    // A rank may put rows in front of the `best` picker, and a scorer that
+    // places a request by itself is followed under it.
+    assert!(Best.front_wise() && Best.takes_best());
+    for zero in [0.0, -0.0, -1.0, f32::NAN] {
+        let picker = BestWithTemperature::new(zero);
+        assert!(picker.front_wise() && picker.takes_best(), "{zero}");
+    }
+    // A draw may take any row handed: it is handed every row.
+    let drawn = BestWithTemperature::new(0.05);
+    assert!(!drawn.front_wise() && !drawn.takes_best());
+}
+
+/// Above zero a row leads with the chance of its weight,
+/// `exp((score - top) / (spread * temperature))`, over the weights' sum:
+/// the classic policy's draw under a selection temperature. Two rows at a
+/// temperature of one lead 0.731 and 0.269 of the time, and three rows a
+/// half apart 0.506, 0.307 and 0.186. The scores' scale moves nothing: the
+/// spread is the measure.
+#[test]
+fn a_tempered_pick_leads_with_each_row_by_its_weight() {
+    const SEEDS: u64 = 40_000;
+    let leads = |scores: &[f32], temperature: f32| -> Vec<f64> {
+        let picker = BestWithTemperature::new(temperature);
+        let mut leads = vec![0u32; scores.len()];
+        for seed in 0..SEEDS {
+            leads[tempered(&picker, scores, seed, TieBand::NORMALIZED)[0] as usize] += 1;
+        }
+        leads.iter().map(|&n| f64::from(n) / SEEDS as f64).collect()
+    };
+    let near = |got: &[f64], want: &[f64]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01);
+    let two = leads(&[0.2, 0.9], 1.0);
+    assert!(near(&two, &[0.269, 0.731]), "{two:?}");
+    for scores in [[1.0f32, 0.5, 0.0], [0.52, 0.51, 0.50]] {
+        let three = leads(&scores, 1.0);
+        assert!(
+            near(&three, &[0.506, 0.307, 0.186]),
+            "{scores:?}: {three:?}"
+        );
+    }
+    // A lower temperature gives the best row more: at a half the weights
+    // are 1, exp(-1) and exp(-2).
+    let cooler = leads(&[1.0, 0.5, 0.0], 0.5);
+    assert!(near(&cooler, &[0.665, 0.245, 0.090]), "{cooler:?}");
+}
+
+/// Each alternate is drawn the same way among the rows left, under the
+/// weights the first spread gave: behind the best of three rows a half
+/// apart, the middle row follows 0.622 of the time. No row is handed out
+/// twice, and a pool of more rows than a target list holds fills the list.
+#[test]
+fn a_tempered_alternate_is_drawn_by_weight_among_the_rows_left() {
+    let picker = BestWithTemperature::new(1.0);
+    let (mut behind_best, mut middle_second) = (0u32, 0u32);
+    for seed in 0..40_000u64 {
+        let order = tempered(&picker, &[1.0, 0.5, 0.0], seed, TieBand::NORMALIZED);
+        let mut rows = order.clone();
+        rows.sort_unstable();
+        assert_eq!(rows, [0, 1, 2], "seed {seed}: {order:?}");
+        if order[0] == 0 {
+            behind_best += 1;
+            middle_second += u32::from(order[1] == 1);
+        }
+    }
+    let share = f64::from(middle_second) / f64::from(behind_best);
+    assert!((share - 0.622).abs() < 0.01, "{share}");
+
+    let six = [0.1f32, 0.9, 0.4, 0.6, 0.2, 0.8];
+    for seed in 0..500u64 {
+        let order = tempered(&picker, &six, seed, TieBand::NORMALIZED);
+        let mut rows = order.clone();
+        rows.sort_unstable();
+        rows.dedup();
+        assert_eq!(
+            (order.len(), rows.len()),
+            (MAX_TARGETS, MAX_TARGETS),
+            "seed {seed}"
+        );
+    }
+}
+
+/// The order tends to the `best` picker's as the temperature falls and to
+/// a uniform draw's as it rises, with no overflow at either end: the
+/// smallest temperature a document can write and the greatest.
+#[test]
+fn a_tempered_order_runs_from_the_best_pickers_to_a_uniform_one() {
+    let scores = [0.9f32, 0.1, 0.5, 0.7, 0.3];
+    for cold in [1e-6, f32::MIN_POSITIVE, f32::from_bits(1)] {
+        let picker = BestWithTemperature::new(cold);
+        for seed in 0..200u64 {
+            let order = tempered(&picker, &scores, seed, TieBand::NORMALIZED);
+            assert_eq!(order, [0, 3, 2, 4], "temperature {cold}, seed {seed}");
+        }
+    }
+    // A tie at the top is still drawn evenly under the lowest temperature.
+    let tied = BestWithTemperature::new(f32::from_bits(1));
+    let mut leads = [0u32; 3];
+    for seed in 0..3_000u64 {
+        leads[tempered(&tied, &[0.8, 0.2, 0.8], seed, TieBand(0.0))[0] as usize] += 1;
+    }
+    assert_eq!(leads[1], 0, "{leads:?}");
+    assert!(leads[0] > 1_350 && leads[2] > 1_350, "{leads:?}");
+
+    for hot in [1e9, f32::MAX, f32::INFINITY] {
+        let picker = BestWithTemperature::new(hot);
+        let mut leads = [0u32; 5];
+        for seed in 0..10_000u64 {
+            leads[tempered(&picker, &scores, seed, TieBand::NORMALIZED)[0] as usize] += 1;
+        }
+        assert!(
+            leads.iter().all(|n| (1_850..=2_150).contains(n)),
+            "temperature {hot}: {leads:?}"
+        );
+    }
+}
+
+/// Rows whose scores lie within the profile's tie band of one another tie
+/// under the `best` picker, and under a temperature they weigh alike: a
+/// spread within the band is no spread. One step past the band the spread
+/// is read whole.
+#[test]
+fn a_spread_within_the_tie_band_is_drawn_evenly_under_a_temperature() {
+    let picker = BestWithTemperature::new(0.01);
+    let leads = |scores: &[f32; 3], band: TieBand| {
+        let mut leads = [0u32; 3];
+        for seed in 0..3_000u64 {
+            leads[tempered(&picker, scores, seed, band)[0] as usize] += 1;
+        }
+        leads
+    };
+    let near = [0.50f32, 0.58, 0.54];
+    let within = leads(&near, TieBand(0.1));
+    assert!(
+        within.iter().all(|n| (900..=1_100).contains(n)),
+        "{within:?}"
+    );
+    let past = leads(&near, TieBand(0.05));
+    assert_eq!(
+        past,
+        [0, 3_000, 0],
+        "the best row alone leads at this temperature"
+    );
+    // Scores that are one value are no spread under any band, one below
+    // zero among them.
+    for band in [TieBand(0.0), TieBand(-1.0), TieBand::NORMALIZED] {
+        let flat = leads(&[0.4; 3], band);
+        assert!(
+            flat.iter().all(|n| (900..=1_100).contains(n)),
+            "{band:?}: {flat:?}"
+        );
+    }
+}
+
+/// A score that is no number ties with the best, as the `best` picker
+/// reads one: its row is handed out, and a pool of nothing else still
+/// fills its list. Scores past the scale a scorer writes on fill it too.
+#[test]
+fn a_tempered_pick_hands_out_every_row_whatever_its_score() {
+    let picker = BestWithTemperature::new(0.5);
+    let whole = |scores: &[f32]| {
+        for seed in 0..300u64 {
+            let mut order = tempered(&picker, scores, seed, TieBand::NORMALIZED);
+            order.sort_unstable();
+            order.dedup();
+            assert_eq!(
+                order.len(),
+                MAX_TARGETS.min(scores.len()),
+                "{scores:?}, seed {seed}"
+            );
+        }
+    };
+    whole(&[f32::NAN, 0.9, 0.5]);
+    whole(&[f32::NAN; 3]);
+    whole(&[
+        f32::INFINITY,
+        0.5,
+        f32::NEG_INFINITY,
+        0.1,
+        f32::MAX,
+        f32::MIN,
+    ]);
+    whole(&[0.3]);
+    whole(&[]);
+    // The row that is no number leads as often as the best row.
+    let mut leads = [0u32; 3];
+    for seed in 0..6_000u64 {
+        leads[tempered(&picker, &[f32::NAN, 0.9, 0.1], seed, TieBand::NORMALIZED)[0] as usize] += 1;
+    }
+    assert!(leads[0].abs_diff(leads[1]) < 300, "{leads:?}");
+    assert!(leads[2] < leads[1] / 4, "{leads:?}");
+}
+
 /// A sampled `best` draws over a pool of more than twice its sample and
 /// over no smaller one: it keeps `sample` rows the filters keep, none
 /// twice, and counts no refused rows: its draws are its bound, and a

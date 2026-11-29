@@ -381,11 +381,12 @@ profile "default": unknown filter "ready"
 apiVersion: smg.policy/v1
 profiles:
   default:
-    score: [least-load]
-    pick:
-      best-with-temperature: { temperature: 0.5 }
+    pick: random
+bindings:
+  - match: { model: "*", tenant: acme }
+    profile: default
 ```
 
 ```text
-profiles.default.pick: the best-with-temperature picker is not in this build
+bindings[0].match.tenant: the tenant matcher is not in this build
 ```

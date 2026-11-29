@@ -1251,7 +1251,7 @@
       "type": "object",
       "properties": {
         "temperature": {
-          "description": "The softmax temperature over the combined scores; at or above zero,\n0 picks the best.",
+          "description": "The temperature of the draw by score. A row weighs\n`exp((score - best) / (spread * temperature))`: the spread is the\nbest combined score less the lowest. At or above zero; 0 picks as\nthe `best` picker does. Above zero it is refused beside a\n`prefix-affinity` scorer: that draw is not in this build.",
           "type": "number",
           "format": "float",
           "minimum": 0.0

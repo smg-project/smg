@@ -90,7 +90,7 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A pair's shadows at an encode request's first decision, beside a side its sessions rule or its picker's assignment places and through a served controller, and plugin stages in a shadow profile. An encode request that names a worker and is answered as a pair is shadowed as a pair.
 - `canary`, `override: allowed` and `admission` on a binding, and `issue_session_id` in a sessions rule.
 - A sessions rule under `pd-pair` or `epd` that states `rule_placed: untold`, through the stock controller. Its file of leases keeps no word of a pair's side. In a host's own process a rule runs on both sides of a pair under either plan, or on the one side `sides` names.
-- The `best-with-temperature` picker, and three settings of `prefix-affinity`: `decay`, `accounting_ttl_ms` and `spill.uncached_credit`.
+- The `best-with-temperature` picker beside a `prefix-affinity` scorer, and three settings of `prefix-affinity`: `decay`, `accounting_ttl_ms` and `spill.uncached_credit`. The gateway's `--selection-temperature` writes that picker beside that scorer, so the flag is still refused.
 - The record of sent prefixes on a standby. A standby starts with an empty record.
 - A word to a watcher whose standby is cut off from its leader. A watch at a standby stays open and says nothing while that standby gets no frame of its leader. A watcher cannot tell that silence from no change: it reads `synced` in the `Leader` answer of the replica it watches.
 - The wire's `prompt_text`. A controller does not hash a foreign host's text yet. It answers such a request `Busy`, as before.

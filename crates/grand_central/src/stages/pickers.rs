@@ -723,6 +723,151 @@ impl Picker for SampledBest {
     }
 }
 
+/// The targets drawn by score under a temperature. A row weighs
+/// `exp((score - top) / (spread * temperature))`: `top` is the best score
+/// handed and `spread` the best less the lowest. So the best row weighs
+/// one and the lowest `exp(-1 / temperature)`. The pick is drawn by weight
+/// from the decision's seed, and each alternate the same way among the
+/// rows left. The order tends to the scores' own as the temperature falls
+/// and to a uniform draw's as it rises.
+///
+/// Where the spread lies within the profile's tie band, every row ties
+/// under the `best` picker, and every row weighs alike here. Where it
+/// does not, the band is not read: two rows the `best` picker ties are
+/// told apart by their scores. At a temperature of zero the picker is the
+/// `best` picker: the same pick, and the same word to the engine of the
+/// rows it may be handed.
+///
+/// The classic policy weighs its candidates by the same formula under a
+/// selection temperature. Its candidates are the workers that hold a
+/// request's prefix, weighed by what each holds. This picker's are every
+/// row it is handed, weighed by the profile's combined score. So the
+/// validator refuses a temperature above zero in a profile that scores by
+/// prefix affinity: there the draw would leave the holders.
+#[derive(Debug)]
+pub struct BestWithTemperature {
+    temperature: f32,
+}
+
+impl BestWithTemperature {
+    /// The picker under `temperature`. One below zero, or no number, is
+    /// read as zero.
+    pub fn new(temperature: f32) -> Self {
+        Self {
+            temperature: temperature.max(0.0),
+        }
+    }
+}
+
+impl Lifecycle for BestWithTemperature {}
+
+/// The step between the values a tempered draw makes of 52 bits of its
+/// stream.
+const UNIT_STEP: f64 = 1.0 / (1u64 << 52) as f64;
+
+/// The rows of a tempered pick, by their places in `scores`, handed to
+/// `pick` in slot order: as many as a target list holds or `scores` holds.
+/// `temperature` is above zero.
+///
+/// One pass draws every slot and allocates nothing. A row takes one value
+/// `u` of `draw`, strictly between zero and one, and the key
+/// `(score - top) / (spread * temperature) - ln(-ln(u))`. The rows of the
+/// highest keys are the slots, in the order of their keys. That order is
+/// the draw by weight of [`BestWithTemperature`], each slot among the
+/// rows left: the highest of such keys falls on a row with the chance of
+/// its weight over the weights' sum.
+///
+/// A score that is no number ties with the best, as the ranked push reads
+/// it. Under a temperature so low that a key's two terms no longer add,
+/// rows below the best that score alike go out in the order they stand.
+fn draw_tempered(
+    draw: &mut Draw,
+    scores: &[f32],
+    band: TieBand,
+    temperature: f32,
+    mut pick: impl FnMut(usize),
+) {
+    let (mut low, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &score in scores {
+        low = low.min(score);
+        top = top.max(score);
+    }
+    let top = f64::from(top);
+    let spread = top - f64::from(low);
+    // One over the spread and the temperature: zero where every row ties.
+    let scale = if spread > f64::from(band.0.max(0.0)) {
+        (spread * f64::from(temperature)).recip()
+    } else {
+        0.0
+    };
+    let slots = MAX_TARGETS.min(scores.len());
+    let mut keys = [f64::NEG_INFINITY; MAX_TARGETS];
+    let mut rows = [usize::MAX; MAX_TARGETS];
+    for (row, &score) in scores.iter().enumerate() {
+        let term = (f64::from(score) - top) * scale;
+        let term = if term.is_nan() { 0.0 } else { term };
+        // The stream's 52 high bits and a half: no zero and no one.
+        let u = ((draw.next_u64() >> 12) as f64 + 0.5) * UNIT_STEP;
+        let key = term - (-u.ln()).ln();
+        // Every key is a finite number, so the first rows fill the slots.
+        if key > keys[slots - 1] {
+            let mut at = slots - 1;
+            while at > 0 && key > keys[at - 1] {
+                keys[at] = keys[at - 1];
+                rows[at] = rows[at - 1];
+                at -= 1;
+            }
+            keys[at] = key;
+            rows[at] = row;
+        }
+    }
+    for &row in &rows[..slots] {
+        pick(row);
+    }
+}
+
+impl Picker for BestWithTemperature {
+    fn name(&self) -> &'static str {
+        "best-with-temperature"
+    }
+
+    // Picks by the scores of the rows kept.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    /// At zero the targets are the best of the rows handed, as the `best`
+    /// picker's are: a rank may put rows in front of this picker. Above
+    /// zero any row handed may be drawn, so it is handed every row.
+    fn front_wise(&self) -> bool {
+        self.temperature <= 0.0
+    }
+
+    /// At zero the best scores are taken in their order, as the `best`
+    /// picker takes them. Above zero the draw follows no scorer's order.
+    fn takes_best(&self) -> bool {
+        self.temperature <= 0.0
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        let mut draw = Draw::new(facts.seed);
+        if self.temperature <= 0.0 {
+            return push_ranked::<false>(draw, candidates, kept, scores, band, out);
+        }
+        draw_tempered(&mut draw, scores, band, self.temperature, |row| {
+            out.push(target_of(&candidates[kept[row] as usize]));
+        });
+    }
+}
+
 /// The mask of the stream count-first orders its alternates by: the order of
 /// equal counts among the workers passed over is drawn from the decision's
 /// seed under it. No other site derives that stream: the pick's ties read
