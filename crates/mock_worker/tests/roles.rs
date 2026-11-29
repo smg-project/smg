@@ -1321,7 +1321,8 @@ async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gat
 /// worker handed that layout under the request id it names answers its
 /// tokens; a prefill worker handed a control that names another request or
 /// carries a binding that is not whole, and a decode worker handed the
-/// control with no layout, refuse.
+/// control with no layout, refuse; a control of another version is answered
+/// ahead of a media batch the worker refuses beside it.
 #[tokio::test]
 async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
     let whole = epd::PrefillStart {
@@ -1355,6 +1356,23 @@ async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
         .err()
         .expect("a prepared request its control does not name is refused, not answered");
     assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let mut crossed = sglang_request("roles-sg-p1-p", 7);
+    crossed.prepared_control = epd::PrefillStart {
+        version: VERSION + 1,
+        ..whole.clone()
+    }
+    .encode_to_vec();
+    crossed.extra_mm_inputs = vec![sg::MultimodalInputs::default()];
+    let refused = prefill
+        .generate(crossed)
+        .await
+        .err()
+        .expect("a control of another version beside a media batch is refused, not answered");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::FailedPrecondition,
+        "the control is read ahead of the media batch: {refused:?}"
+    );
     let mut loose = whole;
     loose.binding.as_mut().expect("the binding").bootstrap = None;
     let mut unwhole = sglang_request("roles-sg-p1-p", 7);
