@@ -37,7 +37,7 @@ use tonic_health::pb::{
 
 use crate::{
     admin_ops::{AdminOps, ProfileOptions},
-    bootstrap::{accept_and_close, bind},
+    bootstrap::{accept_and_close, bind, handed},
     config::{Config, Role, SchedulerWire},
     drain::{InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
@@ -156,10 +156,46 @@ pub async fn serve_with_listener_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
+    serve_on(cfg, listener, None, shutdown).await;
+}
+
+/// [`serve_with_listener_until`] with the bootstrap port bound by the caller
+/// too: `bootstrap` stands on the port the configuration numbers for this
+/// worker ([`Config::bootstrap_port_for`]), and the worker answers it as it
+/// answers the one it binds itself. A caller that needs a free bootstrap
+/// port binds port 0, reads the number back into the configuration and hands
+/// the listener over, so the number is never free between the pick and the
+/// worker's bind. A listener on any other port stops the worker as a port
+/// that cannot be bound does, and so does one handed to a worker that
+/// numbers none or to a recorder, which binds none.
+pub async fn serve_with_listeners_until(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    bootstrap: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_on(cfg, listener, Some(bootstrap), shutdown).await;
+}
+
+/// The worker behind both listener forms. `bootstrap` is the bootstrap
+/// listener its caller bound; with `None` the worker binds the port its
+/// configuration numbers, where it numbers one.
+async fn serve_on(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    bootstrap: Option<TcpListener>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    let addr = listener.local_addr().ok();
     if let Some(upstream) = cfg.replay.record_upstream.clone() {
+        // A recorder binds no bootstrap port: it advertises none to a
+        // listener handed to it.
+        if let Some(Err(e)) = bootstrap.map(|bound| handed(bound, None)) {
+            tracing::error!("grpc worker {addr:?} {e}");
+            return;
+        }
         return record::serve(&cfg, &upstream, listener, shutdown).await;
     }
-    let addr = listener.local_addr().ok();
     let capture = match &cfg.replay.capture {
         Some(path) => match Capture::open(path) {
             Ok(capture) => Some(Arc::new(capture)),
@@ -186,7 +222,11 @@ pub async fn serve_with_listener_until(
         .map(|a| a.port())
         .and_then(|port| port.checked_sub(cfg.grpc_base_port))
         .and_then(|index| cfg.bootstrap_port_for(index));
-    let bootstrap = match bind(&cfg.host, bootstrap_port).await {
+    let bootstrap = match bootstrap {
+        Some(bound) => handed(bound, bootstrap_port),
+        None => bind(&cfg.host, bootstrap_port).await,
+    };
+    let bootstrap = match bootstrap {
         Ok(listener) => listener,
         Err(e) => {
             tracing::error!("grpc worker {addr:?} {e}");
