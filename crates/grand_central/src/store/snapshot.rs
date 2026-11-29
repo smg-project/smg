@@ -17,14 +17,17 @@
 //! **A membership write owes its build.** A registration, its refresh and
 //! a patch write their row and leave one membership build owed. The store's
 //! host pays it at the window's end for every write since the last, so a
-//! storm of registrations builds once a window, and an asker pays it at
+//! storm of joins builds once a window, and an asker pays it at
 //! once ([`MemoryStore::publish_now`](crate::store::MemoryStore::publish_now)).
 //! A removal and a replaced incarnation pay the build before they answer:
 //! the worker that left is in no pool from there on, and a storm of
 //! removals builds once a removal. So does a registration that takes its
-//! worker off a model, for the pools it leaves. A gateway's veto on a
-//! worker no world lists yet pays it ahead of the veto's own publication,
-//! which then carries the veto in each pool that build listed the worker in.
+//! worker off a model, for the pools it leaves, and one that stays under
+//! its id and names a model its row did not, for the pool it enters: the
+//! world lists the worker there, under each veto that stands on it, when
+//! the write returns. A gateway's veto on a worker no world lists yet pays
+//! it ahead of the veto's own publication, which then carries the veto in
+//! each pool that build listed the worker in.
 //!
 //! What a membership build derives (the pool of each model and role, each
 //! member's slot) is built once and shared by every world until the next
@@ -37,11 +40,11 @@
 //!
 //! **The store publishes at its own rate, never at its writers'.** Every
 //! deciding thread fetches every publication, so the build the membership
-//! writes left owed is published once per [`PUBLISH_WINDOW`], and a veto or
-//! a leave at once, through the same door. A veto on a worker no world
-//! lists yet takes the owed build with it, once a join at the most. A
-//! status change publishes no world: none holds a status. The store names
-//! the instant the build is due
+//! writes left owed is published once per [`PUBLISH_WINDOW`], and a veto, a
+//! leave or a model added in place at once, through the same door. A veto
+//! on a worker no world lists yet takes the owed build with it, once a
+//! join at the most. A status change publishes no world: none holds a
+//! status. The store names the instant the build is due
 //! ([`MemoryStore::publish_due`](crate::store::MemoryStore::publish_due)).
 //!
 //! **A veto is published in its gateway's run.** The writer keeps
@@ -663,6 +666,27 @@ pub(super) fn left_models(old: WorkerFacts, new: &WorkerFacts) -> Vec<String> {
         .collect()
 }
 
+/// Whether the write puts its worker in a pool it did not stand in, where
+/// `old` and `new` are one worker's facts under one registration: any
+/// model of the new list where the role moved, and a model the old list
+/// does not name where it did not. The lists are read as they stand and
+/// nothing is allocated. The names the two share at their head are passed
+/// over: two equal lists, a refresh's, end the test there, and a list
+/// that grew at its end is searched for its new names alone.
+pub(super) fn enters_pool(old: &WorkerFacts, new: &WorkerFacts) -> bool {
+    if old.role != new.role {
+        return !new.models.is_empty();
+    }
+    let shared = old
+        .models
+        .iter()
+        .zip(&new.models)
+        .take_while(|(was, is)| was == is)
+        .count();
+    let mut grown = new.models.iter().skip(shared);
+    grown.any(|model| !old.models.contains(model))
+}
+
 /// One member's place in one pool.
 #[derive(Clone, Copy)]
 struct Place {
@@ -1129,9 +1153,10 @@ impl Writer {
 
     /// A membership write moved the rows of record: the pools are built
     /// again once, when the window ends ([`Writer::due`]), for every write
-    /// since the last build. `at` is when this write was written. `true`
-    /// where no build was owed before: the write named an instant the host
-    /// has not read.
+    /// since the last build. A write that pays its own build has them
+    /// built at once, with every write the window held. `at` is when this
+    /// write was written. `true` where no build was owed before: the write
+    /// named an instant the host has not read.
     pub(super) fn owe(&mut self, at: Instant) -> bool {
         let first = self.owed.is_none();
         if first {
