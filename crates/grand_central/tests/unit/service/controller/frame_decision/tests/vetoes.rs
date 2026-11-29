@@ -1,10 +1,16 @@
 //! The cases of the asking gateway's vetoes where the worker list and the
 //! world disagree on the model a worker serves. A decision takes its world
 //! at its door and its list from the registry later, and a veto holds its
-//! worker back wherever the list names it.
+//! worker back wherever the list names it. The last case removes a vetoed
+//! worker no world has listed yet: its place is held back once.
 
-use super::*;
-use crate::store::{Registrant, StoreSnapshot};
+use std::rc::Rc;
+
+use super::{leaving::inside_removal, *};
+use crate::{
+    store::{Registrant, StoreSnapshot},
+    worker_host::tests::JournaledReplica,
+};
 
 /// One more model, which no worker of the fleet serves at its start.
 const ADDED: &str = "model-b";
@@ -137,4 +143,71 @@ fn a_veto_holds_back_a_worker_laid_again_under_a_model_its_row_does_not_name() {
     assert_eq!(store.membership_builds(), builds, "no write of the store");
     let named = answered(&store, &store.snapshot(), &objects, ADDED, now);
     assert_eq!(named, BTreeSet::from([beside]));
+}
+
+/// A veto written inside its worker's registration window stands in a
+/// world that names no slot for the worker. Where that worker is removed
+/// while a decision holds the world, the decision holds it back as no
+/// member and passes over its veto: its place is stated once. A frame that
+/// names its worker by number reads the held places one entry a place, so
+/// its count passes the leaving worker and the vetoed one behind it, and
+/// reaches the third.
+#[test]
+fn a_named_ask_counts_past_a_vetoed_worker_removed_before_any_world_listed_it() {
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    // The stock hash ring document: its binding names a target source.
+    let spec = preset("consistent_hashing", 1);
+    store.apply(spec).expect("above the unbound start");
+    // Three members written ready and never published: the build that
+    // lists them is still owed.
+    let written = |name: &str| {
+        let key = format!("http://{name}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key.clone(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models: vec![PAIRED.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        };
+        let written = objects.upsert(store, facts, Registrant::Control);
+        let id = written.expect("the store takes the write").id();
+        let row = store.get(id).expect("the row");
+        objects.connect_row(store, id, row.revision);
+        (key, id)
+    };
+    let members = ["s0", "s1", "s2"].map(written);
+    // The three in the order a number counts in, the list's own.
+    let generation = objects.registry().model_generation(PAIRED);
+    let generation = generation.expect("the model's members");
+    let lent = objects.lent(&generation, Role::Single);
+    let placed = |url: &str| members.iter().find(|(key, _)| key == url);
+    let order = lent.workers.iter().filter_map(|at| placed(at.url()));
+    let order: Vec<WorkerId> = order.map(|&(_, id)| id).collect();
+    let [leaves, vetoed, free] = order[..] else {
+        panic!("the list holds the three: {order:?}");
+    };
+    let now = Instant::now();
+    let until = Some(now + Duration::from_secs(60));
+    store.gateway_veto(GATEWAY, leaves, until);
+    store.gateway_veto(GATEWAY, vetoed, until);
+    // The world a decision in flight holds: both vetoes stand in it, and
+    // it names no slot for a worker of the three.
+    let older = store.snapshot();
+    assert_eq!(older.booked_of(leaves), None, "no world lists it yet");
+    let reached = inside_removal(&replica, leaves, move |store, objects| {
+        let mut frame = frame_for(PAIRED, 1, 7);
+        frame.named_worker = Some(0);
+        let request = Checked::new(frame).expect("a frame the record holds");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let decided = decide(store, &older, objects, &taken, &mut frames, &loads, &own);
+        first(&decided.expect("the engine decides").0)
+    });
+    assert_eq!(reached, Some(free), "the count passes both held workers");
 }

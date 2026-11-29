@@ -367,6 +367,9 @@ fn taken_of<'a>(
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
+    // Each place a veto or a hold states is one of `records`, and it is
+    // read in `reach`.
+    debug_assert_eq!(reach.workers().len(), records.len(), "one list");
     match leaving {
         None => places.taken(reach, asking, vetoes),
         Some(leaving) => taken_of_members(places, leaving, (reach, records), asking, vetoes),
@@ -399,10 +402,13 @@ fn taken_of<'a>(
 /// worker is held back here. A decision under an older world takes the
 /// worker under the vetoes that world holds on it.
 ///
-/// A world's vetoes name its own members, and the hold names none of
-/// them: no place is stated twice. Out of line and cold: a decision that
-/// read no such write holds no part of it. This road pays one lookup, or
-/// two, a worker of the list.
+/// No place is stated twice: a count of the places held back reads one
+/// entry a place. A world can hold a veto on a worker it names no slot
+/// for, one written inside the worker's registration window. Where that
+/// worker is no member the hold states its place, and its veto is passed
+/// over. Out of line and cold: a decision that read no such write holds
+/// no part of it. This road pays one lookup, or two, a worker of the
+/// list, and the same again a standing veto.
 #[cold]
 #[inline(never)]
 fn taken_of_members<'a>(
@@ -412,10 +418,15 @@ fn taken_of_members<'a>(
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
+    let ids = records.ids();
     let member = |id| world.booked_of(id).is_some() || store.filed_slot(id).is_some();
     // The hold names each such worker by its place: the ids go by place.
-    let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
+    let left = (0_u32..).zip(ids).filter(|&(_, &id)| !member(id));
     let left = left.map(|(place, _)| StandingVeto { place, held: true });
+    // A veto on a worker the hold names is passed over: the hold states
+    // that place.
+    let id_at = |place: u32| usize::try_from(place).ok().and_then(|at| ids.get(at));
+    let vetoes = vetoes.filter(|veto| id_at(veto.place).is_some_and(|&id| member(id)));
     places.taken(reach, asking, vetoes.chain(left))
 }
 

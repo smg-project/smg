@@ -441,7 +441,7 @@ impl MembershipChange {
 ///
 /// A write is answered once its row is written, told to the journal and
 /// counted in the epoch. What a decision reads follows it. The crate's
-/// store builds its pools from the membership once a publication window
+/// store builds its members' slots once a publication window
 /// ([`crate::store::PUBLISH_WINDOW`]) for the writes that leave their
 /// build to it, however many the window took. The build of a
 /// registration, its refresh and a patch starts within one window of

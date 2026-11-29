@@ -268,7 +268,7 @@ impl MemoryStore {
     /// restore's locks are let go. `false`, with nothing changed, where the
     /// journal refuses the place ([`Journal::restart`]).
     ///
-    /// The pools are built from the cut's rows at once, whatever the
+    /// The membership is built from the cut's rows at once, whatever the
     /// publication window, and no build is left owed: a decision after the
     /// restore reads its rows.
     ///
@@ -800,7 +800,7 @@ impl MemoryStore {
     /// generation the store refuses.
     ///
     /// No member moved, so the store's epoch stays and no watcher is told:
-    /// the pools are published as they stood, under the new generation,
+    /// the members are published as they stood, under the new generation,
     /// whatever its pairing mode, and a build the membership writes left
     /// owed is left to its window. An apply takes the workers lock and then
     /// the load lock, as a membership write does: a writer's wait, never a
@@ -946,7 +946,7 @@ impl MemoryStore {
             // turn and the publication of the generation's world.
             #[cfg(test)]
             seam::turned();
-            // The pools are published as they stood: a build the membership
+            // The members are published as they stood: a build the membership
             // writes left owed is left to its window, and with it the table
             // of the members no world named.
             writer.replaced(self.world.swap(world));
@@ -1006,7 +1006,7 @@ impl MemoryStore {
         micros(self.origin, at)
     }
 
-    /// Publish the pools of a snapshot at once, with every row read again
+    /// Publish the members of a snapshot at once, with every row read again
     /// under the generation's lists. The caller holds the workers lock.
     fn swap_world(&self, workers: &Workers) {
         let mut loads = self.loads.lock();
