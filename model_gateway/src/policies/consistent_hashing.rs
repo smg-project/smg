@@ -1268,13 +1268,16 @@ mod tests {
             overload_lifted: true,
             ..Default::default()
         };
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..64 {
             let pick = policy.select_worker(&workers, &info);
             assert!(
                 matches!(pick, Some(1) | Some(2)),
                 "the draw left the eligible workers: {pick:?}"
             );
+            seen.insert(pick);
         }
+        assert_eq!(seen.len(), 2, "the draws reach both eligible workers");
         workers[1].set_overloaded(true);
         workers[2].set_overloaded(true);
         assert_eq!(policy.select_worker(&workers, &info), None);
