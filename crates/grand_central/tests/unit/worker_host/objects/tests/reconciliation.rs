@@ -624,3 +624,64 @@ fn an_objects_entry_stands_before_the_registry_tells_of_it() {
     );
     WATCHED.set(None);
 }
+
+/// A row holds its worker's KV connector as a label, and every object the
+/// holder lays of the row states the connector in its own field: the one a
+/// write adds, the one a write or a patch of another label lays in its
+/// place, the one a cut laid whole lays, and the one laid once the
+/// connector's own label moves. A row that drops the label states none.
+/// What a host's dispatch reads of a pair's side is the object in the
+/// registry, so each of these is a followed side's connector.
+#[test]
+fn a_rows_connector_stands_on_each_object_laid_of_it() {
+    let stated = |connector: Option<&str>, tier: &str| {
+        let mut labels = BTreeMap::from([("tier".to_string(), tier.to_string())]);
+        if let Some(connector) = connector {
+            labels.insert("kv_connector".to_string(), connector.to_string());
+        }
+        WorkerFacts {
+            labels,
+            ..facts(A, 1)
+        }
+    };
+    let replica = Replica::new();
+    let held = |tier: &str| {
+        let spec = replica.at(A).metadata().spec.clone();
+        assert_eq!(spec.labels.get("tier").map(String::as_str), Some(tier));
+        assert!(!spec.labels.contains_key("kv_connector"));
+        spec.kv_connector.clone()
+    };
+
+    // An addition.
+    replica.write(stated(Some("NixlConnector"), "gold"));
+    assert_eq!(held("gold").as_deref(), Some("NixlConnector"));
+
+    // A replacement: another label moves, by a registration's write, by a
+    // patch, and by a patch around the holder that a cut laid whole lays.
+    replica.write(stated(Some("NixlConnector"), "silver"));
+    assert_eq!(held("silver").as_deref(), Some("NixlConnector"));
+    let relabelled = |tier: &str| WorkerPatch {
+        labels: Some(stated(Some("NixlConnector"), tier).labels),
+        ..WorkerPatch::default()
+    };
+    replica.patch(A, relabelled("bronze"));
+    assert_eq!(held("bronze").as_deref(), Some("NixlConnector"));
+    replica.patch_around(A, relabelled("copper"));
+    replica.lay_standing();
+    assert_eq!(held("copper").as_deref(), Some("NixlConnector"));
+
+    // The connector's own label moves, by a write and by a patch, then
+    // leaves.
+    replica.write(stated(Some("MooncakeConnector"), "copper"));
+    assert_eq!(held("copper").as_deref(), Some("MooncakeConnector"));
+    replica.patch(
+        A,
+        WorkerPatch {
+            labels: Some(stated(Some("NixlConnector"), "copper").labels),
+            ..WorkerPatch::default()
+        },
+    );
+    assert_eq!(held("copper").as_deref(), Some("NixlConnector"));
+    replica.write(stated(None, "copper"));
+    assert_eq!(held("copper"), None);
+}

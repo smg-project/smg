@@ -27,7 +27,7 @@
 //! | `engine_kind` | `runtime_type`, as the worker crate parses the name; unspecified where it knows none |
 //! | `models` | `models`, one card an id, completed from `labels` as a registration completes one, with at most 4,096 class labels over a row's cards; no id is the wildcard |
 //! | `dp_rank`, `dp_size` | `dp_size` where the width is above one, and `dp_rank` with it unless the row is the engine whole: under its engine's own address at rank 0; else neither |
-//! | `labels` | `labels` |
+//! | `labels` | `labels`, less a `kv_connector` label that names a KV connector: that one is the object's `kv_connector`, as a registration takes it, and [`facts()`] writes the label back. An empty one stays a label |
 //! | `kv_block_size` | `kv_block_size` |
 //! | `bootstrap_port` | `bootstrap_port` |
 //! | `health` | the health checks: the two thresholds, the interval and the timeout in whole seconds, the checks off where the policy's probes are |
@@ -37,6 +37,18 @@
 //! | `vision`, `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's, the block's context window apart. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The cards of the object a holder builds of a row state the window its labels name, where they name one: that window is not the row's, which the row keeps |
 //! | `pairing` | not carried to the object: a decision's fact, read of the store's rows. The object derives its own at its build ([`pairing_descriptor`] reads it). [`facts()`] keeps the standing row's, and so does the controller's door, whose log carries none. A row that states none pairs by its object's own, so [`facts()`] lays the pairing facts a worker's spec holds among the row's labels |
 //! | `overload` | not carried to the object by a holder built with no thresholds: nothing judges its workers. Under a host whose own load monitor judges it ([`Objects::with_overload_thresholds`]), the object's thresholds: the row's own, each over the host's default for its signal, the usage as a ratio. A row of the external runtime takes no default, and no row takes one while the host's document switches it off ([`Objects::state_overload_switch`]). [`facts()`] states the thresholds of the object's own registration over the standing row's. A replacement by id states them whole: one it leaves out is cleared ([`Over::Replaced`]) |
+//!
+//! No fact of a row lands in the other fields of a worker's spec, and a
+//! row's object holds each at the worker crate's default: `provider`,
+//! `priority`, `cost`, `kv_role`, `kv_engine_id`, `pairing_protocol`,
+//! `constrained_decoding`, `max_connection_attempts`,
+//! `load_monitor_interval_secs`, `multimodal_tensor_transport`,
+//! `multimodal_shm_min_bytes`, `zmq_handshake_address`, and the spec's own
+//! partial overrides `health`, `http_pool` and `resilience`. A value a row
+//! states as a label of such a field's name stays a label, for what reads
+//! the label. `bootstrap_host` is no fact of a row either: the worker crate
+//! derives it at the object's build, from its address where its wire
+//! carries a host.
 //!
 //! A new object starts at its row's status. A replacement takes the
 //! standing object's running state, including its status. From there an
