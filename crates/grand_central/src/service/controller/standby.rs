@@ -72,6 +72,13 @@ const UNAPPLIED: Refused = Refused {
     why: "an event this build does not apply",
 };
 
+/// A part's refusal where its batch says the leader's word: the snapshot
+/// follows the word, a part a batch.
+const PART_BESIDE_THE_WORD: Refused = Refused {
+    path: "batch.snapshot",
+    why: "a part in a batch that says resync_required",
+};
+
 /// The standby's applier over one store, the log it journals to and the
 /// holder of the replica's worker objects.
 pub(crate) struct Follower {
@@ -878,8 +885,10 @@ impl Standby {
     /// ends. Where the leader's log does not continue this one the leader
     /// says so (`resync_required`) and sends its snapshot on the same
     /// stream, in parts: they are staged, the store is restored at the last
-    /// one, whole, and the stream goes on from the snapshot's place. A
-    /// stream that ends inside a snapshot leaves the store as it was.
+    /// one, whole, and the stream goes on from the snapshot's place. The
+    /// parts follow the word, a part a batch: one that rides the word's own
+    /// batch is refused by its path. A stream that ends inside a snapshot
+    /// leaves the store as it was.
     ///
     /// An event that does not land ends the stream, and the next one asks
     /// to be restored ([`Standby::lost`]). `applied` is set once a frame of
@@ -946,8 +955,13 @@ impl Standby {
             };
             let now = Instant::now();
             if batch.resync_required {
-                // The leader's snapshot follows: a second word starts its
-                // staging over.
+                // The leader's snapshot follows its word, a part a batch. No
+                // leader of this build sends a part beside the word, where
+                // nothing would stage it: the wire's guard alone.
+                if batch.snapshot.is_some() {
+                    return Ended::waits(landed, unread(PART_BESIDE_THE_WORD));
+                }
+                // A second word starts its staging over.
                 staged = Some(Staged::default());
                 continue;
             }
