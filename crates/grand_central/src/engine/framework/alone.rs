@@ -232,7 +232,7 @@ impl Engine {
     /// can: whether a request states a key of its place's sessions rule.
     /// So it is answered the place of a rule whose assignment `random`
     /// decides a request with no key by one pick too, with the word
-    /// `true`: the pick is one draw of that assignment's picker
+    /// `true`: the pick is that assignment's picker's draws
     /// ([`Self::random_assignment`]), which places such a request on the
     /// full path too, and a request that states a key stays the rule's.
     /// With `false` the pick is the profile's picker's, for every request
@@ -250,8 +250,8 @@ impl Engine {
 
     /// The picker of the assignment `random`: a sessions rule of that
     /// assignment places a request by its pick ([`Self::place`]), and the
-    /// one pick of a request with no key at a place of such a rule is one
-    /// draw of it ([`Self::alone_for`]).
+    /// one pick of a request with no key at a place of such a rule is its
+    /// draws ([`Self::alone_for`]).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn random_assignment(&self) -> &dyn super::Picker {

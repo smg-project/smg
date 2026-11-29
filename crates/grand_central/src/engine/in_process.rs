@@ -921,20 +921,21 @@ impl Loaded<'_, '_> {
         })
     }
 
-    /// One draw of the assignment `random` over `members`, ahead of a
+    /// The draws of the assignment `random` over `members`, ahead of a
     /// whole decision: the short path of a request with no key at a place
     /// whose sessions rule's assignment decides it ([`single::alone`]). The
-    /// draw is the `random` picker's own, of the calling thread's sequence
-    /// ([`Picker::pick_among`]): one place of the list, taken where its
-    /// worker's read passes `admits`. `None` where it does not: the whole
-    /// decision behind it draws among the workers its filters keep, so the
-    /// two together are a uniform draw over those workers.
+    /// draws are the `random` picker's own, of the calling thread's
+    /// sequence ([`Picker::pick_alone`]): a place of the list, drawn again
+    /// while its worker's read does not pass `admits`, as many draws as the
+    /// picker makes of a pool. `None` where none of them passes: the whole
+    /// decision behind them draws among the workers its filters keep, so
+    /// the two together are a uniform draw over those workers.
     ///
-    /// The draw is not made again and no other worker is read. Over a list
-    /// no worker of which passes, the picker's own rule for a pool
-    /// ([`Self::pick_ahead`]) reads the workers its draws land on and then
-    /// the list, ahead of a whole decision that reads the list again: this
-    /// pays one read.
+    /// The list is not read behind the draws, as the picker's rule for a
+    /// pool reads it ([`Self::pick_ahead`]): over a list no worker of which
+    /// passes, that read would stand ahead of a whole decision that reads
+    /// the list again. A miss costs the reads its draws landed on, whatever
+    /// the list's size.
     #[inline]
     pub(super) fn pick_assigned(
         self,
@@ -942,13 +943,12 @@ impl Loaded<'_, '_> {
         admits: impl Fn(RoutingState) -> bool,
     ) -> Option<usize> {
         let workers = &members.workers;
-        if workers.is_empty() {
-            return None;
-        }
         let picker = self.document.spec.engine().random_assignment();
-        let at = picker.pick_among(0, workers.len());
-        let worker = workers.get(at)?;
-        admits(worker.routing_state()).then_some(at)
+        let pool = PoolWord {
+            rows: workers.len(),
+            word: &members.rotation.0,
+        };
+        pick_alone_by(picker, &pool, workers, admits)
     }
 }
 
@@ -1656,6 +1656,25 @@ impl DecisionEngine for InProcess {
     }
 }
 
+/// A picker's own pick over `pool`'s word, by one test of a worker's read:
+/// a place it picked whose worker's read passes `admits`, or `None` where
+/// its pick kept nobody. The test of a place stands here once, for a
+/// profile's pick ([`pick_by`]) and for the draws ahead of a whole decision
+/// ([`Loaded::pick_assigned`]): the two keep the same workers.
+#[inline(always)]
+fn pick_alone_by(
+    picker: &dyn Picker,
+    pool: &PoolWord<'_>,
+    workers: &[Arc<dyn Worker>],
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    picker.pick_alone(pool, &mut |at| {
+        workers
+            .get(at)
+            .is_some_and(|worker| admits(worker.routing_state()))
+    })
+}
+
 /// [`InProcess::pick`] by one test of a worker's read, compiled once a
 /// test: the picker's own pick over the pool's word, then the pass where
 /// that pick left the pool open. Where neither keeps a worker,
@@ -1672,11 +1691,7 @@ fn pick_by(
         rows: workers.len(),
         word,
     };
-    let picked = picker.pick_alone(&pool, &mut |at| {
-        workers
-            .get(at)
-            .is_some_and(|worker| admits(worker.routing_state()))
-    });
+    let picked = pick_alone_by(picker, &pool, workers, admits);
     if picked.is_some() {
         return picked;
     }

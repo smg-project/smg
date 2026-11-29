@@ -530,6 +530,9 @@ pub(crate) fn draw_kept(
 /// thread's own (`fresh_seed`), as the seed of a request that states none
 /// is: no word is shared, and two processes draw apart. Past the bound the
 /// pool is left to its caller's pass ([`draw_among`]).
+///
+/// The first draw stands here, in line: over a pool whose workers are ready
+/// it lands, and that request runs no draw behind it ([`drawn_again`]).
 #[inline]
 pub(crate) fn draw_alone(
     pool: &PoolWord<'_>,
@@ -539,8 +542,20 @@ pub(crate) fn draw_alone(
         return None;
     }
     let mut draw = Draw::new(fresh_seed());
-    (0..DRAW_BOUND)
-        .map(|_| draw.below(pool.rows))
+    let first = draw.below(pool.rows);
+    if keep(first) {
+        return Some(first);
+    }
+    drawn_again(draw, pool.rows, keep)
+}
+
+/// The draws of [`draw_alone`] behind a first that was refused: the same
+/// sequence drawn on, to [`DRAW_BOUND`] draws in all. Out of line: a request
+/// whose first draw lands runs none of this.
+#[inline(never)]
+fn drawn_again(mut draw: Draw, rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+    (1..DRAW_BOUND)
+        .map(|_| draw.below(rows))
         .find(|&at| keep(at))
 }
 
