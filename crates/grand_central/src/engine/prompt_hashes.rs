@@ -45,8 +45,11 @@ impl HashSeeds {
 /// A stage that reads a cache reads the prompt as block hashes
 /// ([`RequestFacts::block_hashes`]): one hash for each block of the prompt's
 /// token ids, or for each window of its text where the caller holds no token
-/// ids. One entry computes them: [`PromptHashes::under_document`] hashes a
-/// prompt as a policy document says. Token ids win over a text. A block is
+/// ids. One entry computes them where a request is made:
+/// [`PromptHashes::under_document`] hashes a prompt as a policy document
+/// says. A request the engine's own call makes with no block hashed has
+/// them computed where a lookup reads them (`PromptHashes::whole`). Token
+/// ids win over a text. A block is
 /// the model's block size of record, and the document's where the caller
 /// has none. The document bounds how many blocks are hashed
 /// ([`AppliedSpec::block_hashes_read`]).
@@ -148,33 +151,42 @@ impl PromptHashes {
         })
     }
 
-    /// What [`Self::under_document`] states of a prompt's token ids beside
-    /// its list, with no block hashed: for a request whose list is hashed
-    /// where it is read ([`Self::whole`]).
+    /// What [`Self::under_document`] states of a prompt beside its list,
+    /// with no block hashed: for a request whose list is hashed where it is
+    /// read ([`Self::whole`]). Of token ids that is their count. Of a text
+    /// it is the length in bytes, and the length in characters where a
+    /// stage of the document reads a request's size.
     #[cfg(feature = "in-process")]
     pub(crate) fn unhashed(
         spec: &AppliedSpec,
         block_size_of_record: Option<u32>,
-        tokens: &[u32],
+        tokens: Option<&[u32]>,
+        text: Option<&str>,
         seeds: HashSeeds,
     ) -> Self {
-        let (block_size, _, _) = block_size_and_depth(spec, block_size_of_record, HashKind::Token);
-        Self::of_tokens(tokens, block_size, 0, seeds)
+        Self::of_prompt(tokens, text, seeds, |kind| {
+            let (size, _, sized) = block_size_and_depth(spec, block_size_of_record, kind);
+            (size, 0, sized)
+        })
     }
 
-    /// The hashes [`Self::under_document`] makes of `tokens`, the prompt
-    /// this value was made of with no block hashed ([`Self::unhashed`]): by
-    /// the block size it was made with, as deep as `spec` reads. `None`
-    /// where `spec` reads no block: this value holds all a decision reads.
+    /// The hashes [`Self::under_document`] makes of the prompt this value
+    /// was made of with no block hashed ([`Self::unhashed`]), its `tokens`
+    /// or else its `text`: by the block size it was made with, as deep as
+    /// `spec` reads. `None` where `spec` reads no block: this value holds
+    /// all a decision reads. A text's lengths stand in the request's facts
+    /// since its making: this hashing counts no character of it.
     #[cfg(feature = "in-process")]
     pub(crate) fn whole(
         &self,
         spec: &AppliedSpec,
-        tokens: &[u32],
+        tokens: Option<&[u32]>,
+        text: Option<&str>,
         seeds: HashSeeds,
     ) -> Option<Self> {
-        let depth = spec.block_hashes_read(HashKind::Token, self.block_size);
-        (depth > 0).then(|| Self::of_tokens(tokens, self.block_size, depth, seeds))
+        let depth = spec.block_hashes_read(self.kind, self.block_size);
+        (depth > 0)
+            .then(|| Self::of_prompt(tokens, text, seeds, |_| (self.block_size, depth, false)))
     }
 
     /// The hashes of a prompt by what its caller holds of it: its token ids

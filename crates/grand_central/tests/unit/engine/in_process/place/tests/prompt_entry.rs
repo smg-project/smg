@@ -9,7 +9,7 @@ use std::{
     cell::{Cell, RefCell},
 };
 
-use kv_index::TokenTree;
+use kv_index::{TokenTree, Tree as StringTree};
 
 use super::*;
 use crate::{
@@ -92,6 +92,19 @@ fn stating<'a>(
             ..Prompt::NONE
         },
         admits,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    }
+}
+
+/// A single request over `members` of the text `entry` holds, which states
+/// `entry` for it: its caller holds no token ids of the prompt.
+fn stating_text<'a>(members: &'a PublishedList, entry: &'a Words<'a>) -> PlaceRequest<'a> {
+    PlaceRequest {
+        prompt: Prompt {
+            text: Some(entry.text),
+            entry: Some(entry),
+            ..Prompt::NONE
+        },
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     }
 }
@@ -653,6 +666,120 @@ fn a_prompt_is_hashed_where_a_lookup_reads_its_hashes() {
     asked.expect("a placement");
     assert!(entry.asked.get() > 0, "that ask read the tree");
     assert!(inside.whole.get().is_none(), "and hashed no block");
+}
+
+/// A text is hashed where a lookup reads its hashes, as token ids are. A
+/// call's request of text that states its entry in a string tree is made
+/// with no window hashed, at its size in windows and with its lengths:
+/// inside a lent tree's match no stage of the preset reads a hash. The host
+/// here lends its tree while the request is made and none behind that, so
+/// the call's ask is named by the record of sent prefixes: the list is
+/// hashed for it there, and the text sent again goes back to the worker
+/// that ask picked. A list whose lookup is first read while the host lends
+/// again is decided inside the tree's match, and no window is hashed for
+/// it. The same text from a caller that states no entry is hashed at its
+/// making. Under a cache partition the list hashed at the lookup is the
+/// partition's: the one a making with its list holds.
+#[test]
+fn a_text_is_hashed_where_a_lookup_reads_its_hashes() {
+    /// A host that lends its string tree until it is told to stop.
+    struct Lends(Arc<StringTree>, atomic::AtomicBool);
+    impl CacheIndexes for Lends {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn string_tree(&self, _: &str, _: Phase) -> Option<Arc<StringTree>> {
+            (!self.1.load(atomic::Ordering::Relaxed)).then(|| Arc::clone(&self.0))
+        }
+    }
+    let tree = Arc::new(StringTree::new());
+    let host = Arc::new(Lends(tree, atomic::AtomicBool::new(false)));
+    let engine = preset("cache_aware");
+    engine
+        .affinity
+        .set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
+    let engine = hosted(engine);
+    let members = PublishedList::new(pool(8));
+    // A hundred windows of sixty-four bytes, one byte a character.
+    let text = "a system prompt of some length. ".repeat(200);
+    let entry = Words {
+        text: &text,
+        asked: Cell::new(0),
+    };
+    let request = stating_text(&members, &entry);
+    let mut call = Call::default();
+    {
+        let made = Made::asked(engine.loaded(), &request, &call);
+        let facts = made.make(engine.standing_spec()).facts;
+        assert!(facts.block_hashes.is_empty(), "no window is hashed there");
+        assert_eq!(facts.hash_kind, HashKind::Text);
+        assert_eq!(facts.blocks(1) * facts.block_size, 6_400, "its size stays");
+        let lengths = (facts.prompt_bytes, facts.prompt_chars);
+        assert_eq!(lengths, (6_400, 6_400), "and so do its lengths");
+    }
+    host.1.store(true, atomic::Ordering::Relaxed);
+    let asked = single(engine.loaded(), &request, Some(members.lent()), &mut call);
+    let first = asked.expect("a placement").id();
+    let hashed = matches!(call.whole.get(), Some(Some(_)));
+    assert!(hashed, "the record's lookup hashed them");
+    for turn in 0..16 {
+        let again = engine.place(&request).expect("a placement");
+        assert_eq!(again.id(), first, "turn {turn}");
+    }
+    assert_eq!(entry.asked.get(), 0, "no decision read a tree");
+    host.1.store(false, atomic::Ordering::Relaxed);
+    let lent = PublishedList::new(pool(8));
+    let request = stating_text(&lent, &entry);
+    let mut inside = Call::default();
+    let asked = single(engine.loaded(), &request, Some(lent.lent()), &mut inside);
+    asked.expect("a placement");
+    assert!(entry.asked.get() > 0, "that ask read the tree");
+    assert!(inside.whole.get().is_none(), "and hashed no window");
+    // No entry: the record of sent prefixes alone names the request, and
+    // its list is made with it.
+    let plain = PlaceRequest {
+        prompt: Prompt {
+            text: Some(&text),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(lent.lent()))
+    };
+    let unnamed = Call::default();
+    let made = Made::asked(engine.loaded(), &plain, &unnamed);
+    let facts = made.make(engine.standing_spec()).facts;
+    assert_eq!(facts.block_hashes.len(), 100, "a hash a window");
+    // A cache partition: the host lends no tree, so the record's lookup
+    // hashes the list, under the partition's seeds.
+    host.1.store(true, atomic::Ordering::Relaxed);
+    let seeds = HashSeeds {
+        event: 11,
+        partition: 13,
+    };
+    let apart = PublishedList::new(pool(8));
+    let mut request = stating_text(&apart, &entry);
+    request.prompt.seeds = seeds;
+    let mut call = Call::default();
+    let asked = single(engine.loaded(), &request, Some(apart.lent()), &mut call);
+    asked.expect("a placement");
+    let whole = call.whole.get().and_then(Option::as_ref);
+    let whole = whole.expect("the record's lookup hashed them");
+    let mut at_lookup = RequestFacts::default();
+    whole.write_to(&mut at_lookup);
+    let spec = engine.standing_spec();
+    let listed = |seeds| PromptHashes::under_document(spec, None, None, Some(&text), seeds);
+    let (under, bare) = (listed(seeds), listed(HashSeeds::PLAIN));
+    let (mut with_list, mut under_none) = (RequestFacts::default(), RequestFacts::default());
+    under.write_to(&mut with_list);
+    bare.write_to(&mut under_none);
+    assert_eq!(at_lookup.block_hashes, with_list.block_hashes);
+    assert_eq!(at_lookup.namespace_seed, seeds.partition);
+    // A partition's list is none the plain seeds hash.
+    assert_ne!(at_lookup.block_hashes, under_none.block_hashes);
 }
 
 /// A prompt made with no block hashed is hashed where a column is filled
