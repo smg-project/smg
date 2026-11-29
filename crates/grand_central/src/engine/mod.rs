@@ -73,6 +73,8 @@ pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "in-process")]
 pub use in_process::place::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Unplaced, WorkerRule};
 #[cfg(feature = "in-process")]
+pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
+#[cfg(feature = "in-process")]
 pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
 pub use in_process::{
