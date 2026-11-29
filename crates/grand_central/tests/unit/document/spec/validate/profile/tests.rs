@@ -174,7 +174,7 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
     let Resolved::Built(scorer) = scorer_of(
         &stage,
         Gates::of(None, None, None),
-        &[256, 1_024],
+        &[256, 1_024, 4_096],
         from,
         || panic!("the ring reads no sends"),
         &At::new("profiles.p.score[0].consistent-hash"),
@@ -183,5 +183,8 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
         panic!("the ring is built");
     };
     let rule = scorer.places_by_heads().expect("a ring keyed by a prefix");
-    assert_eq!((rule.depth, rule.boundaries), (512, &[256, 1_024][..]));
+    assert_eq!(
+        (rule.depth, rule.boundaries),
+        (512, &[256, 1_024, 4_096][..])
+    );
 }
