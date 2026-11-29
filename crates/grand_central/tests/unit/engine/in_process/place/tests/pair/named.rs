@@ -325,6 +325,53 @@ fn a_named_prefill_at_its_limit_is_waited_for_and_a_full_decode_is_taken() {
     assert_eq!(at("1"), Ok((1, 1)), "the decode with no free room");
 }
 
+/// A pair that names a worker keeps the wait for its named prefill's
+/// room, and its route's rule is asked of no worker behind its count. The
+/// count asks the rule of each available worker of both lists, ahead of
+/// the call's first decision: the prefill the call waits for is one the
+/// rule took there. So the wait that decision says answers the call, for
+/// a pair held to its prefill alone and for one held on both sides alike.
+/// A rule that turns behind the count is not heard: each call below asks
+/// it of the four workers, at the count, and waits.
+///
+/// The classic router asks the rule where it counts a prefill, ahead of
+/// the named prefill's limit, and answers that the prefill is at capacity
+/// (`P:3469-3472`, `P:3669-3674` on main `9db3fdac9`).
+#[test]
+fn a_pair_that_names_a_worker_keeps_the_wait_with_no_rule_asked_behind_its_count() {
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let full = Gates(|prefill| prefill != 1, |_| true);
+    // The count asks the rule of the four workers. Behind those four the
+    // rule would refuse the workers `refused` names.
+    let turning = |engine: &'static InProcess, refused: fn(&Lists, &dyn Worker) -> bool| {
+        let asked = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            asked.set(asked.get() + 1);
+            asked.get() <= 4 || !refused(&lists, worker)
+        };
+        let headers = [(TARGET, "1")];
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &full)))
+        };
+        (placed(engine, &lists, &request), asked.get())
+    };
+    let nobody = |_: &Lists, _: &dyn Worker| false;
+    let its_prefill = |lists: &Lists, worker: &dyn Worker| worker.url() == lists.prefills[1].url();
+    let every_decode = |lists: &Lists, worker: &dyn Worker| {
+        let mut decodes = lists.decodes.iter();
+        decodes.any(|decode| decode.url() == worker.url())
+    };
+    let waits = || Err(Unplaced::PrefillsFull);
+    let alone = stock("consistent_hashing", "round_robin");
+    assert_eq!(turning(alone, nobody), (waits(), 4), "taken");
+    assert_eq!(turning(alone, its_prefill), (waits(), 4), "its prefill");
+    assert_eq!(turning(alone, every_decode), (waits(), 4), "every decode");
+    assert_eq!(turning(rings(), its_prefill), (waits(), 4), "both named");
+}
+
 /// A retry that names its pair is handed the pair again, though its failed
 /// attempt was sent to both workers. A side that is not held steps aside
 /// from the worker the request tried.

@@ -339,6 +339,65 @@ fn a_held_encode_request_whose_prefills_are_at_their_limit_answers_the_word_its_
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
+/// An encode request asks its route's rule before it waits for a prefill's
+/// room where the encode pass is not laid for it. Its one prefill stands
+/// at the caller's admission limit beside an open decode, and the rule
+/// refuses that prefill. With no item the request is its pair's alone: the
+/// rule is asked of the prefill, and the request is shed with no endpoint
+/// under the rule's name, at once. With an item the pass is laid, and the
+/// request keeps the wait: the rule is asked of no worker. The pass cuts
+/// neither list here: that it is laid keeps the wait.
+///
+/// The classic router asks the filter where it counts a prefill, ahead of
+/// the prefills' limit, for either request
+/// (`model_gateway/src/routers/common/placement.rs:3469-3472`,
+/// `:3522-3540` and `:3597-3607` on main `9db3fdac9`).
+#[test]
+fn an_encode_request_asks_its_rule_ahead_of_the_wait_where_no_pass_is_laid() {
+    let (engine, heard) = hearing(fewest(DecodePick::default()));
+    let three = Three::of([1, 1, 1], |_, _| false);
+    // The one prefill is at its limit.
+    let gates = Capacity(|_| false);
+    let whole = three.lists((&[PLAIN], &[1]));
+    let lists = EncodeLists {
+        pair: PairLists {
+            admission: &gates,
+            ..whole.pair
+        },
+        ..whole
+    };
+    let refused = three.id(0, 0);
+    let asks = Cell::new(0_u32);
+    let admits = |worker: &dyn Worker| {
+        asks.set(asks.get() + 1);
+        worker_id(worker) != refused
+    };
+    let answered = |items: EncodeItems<'_>| {
+        asks.set(0);
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..asking(lists, items)
+        };
+        (engine.place(&request).err(), asks.get())
+    };
+    let ruled_out = Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    };
+    let no_item = EncodeItems::default();
+    assert_eq!(answered(no_item), (Some(ruled_out), 1), "its pair's alone");
+    let one_item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+    let waits = Some(Unplaced::PrefillsFull);
+    assert_eq!(answered(one_item), (waits, 0), "the pass is laid");
+    assert!(heard.lock().is_empty(), "nothing issued");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
 /// The rule is asked among the places an encode request's caller states
 /// for a list of its pair, and of no worker outside them: the call's later
 /// decisions are held to places of the caller's that the rule takes. The

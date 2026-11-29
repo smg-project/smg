@@ -101,7 +101,10 @@ thread_local! {
 /// partner stands but for the caller's admission limit, the answer is
 /// [`Unplaced::PrefillsFull`], as for a pair. So it is where the pair's
 /// default takes a prefill at that limit, under a profile that lists it
-/// as a hard filter.
+/// as a hard filter. Behind a call's first ask that answers so, a rule
+/// the request states is asked before the call waits, where the request
+/// names no worker and the encode pass is not laid for it
+/// ([`pair::goes_to_the_rule`]).
 pub(super) fn ask<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -249,7 +252,7 @@ pub(super) fn place<'a>(
 /// lent the three lists with each side's places of the pair beside it: the
 /// pair's own routine does both ([`pair::again`]), whatever kept the ask
 /// from a placement, a side of the pair or an encoder. An ask that sheds
-/// the request goes there too, by the pair's own test
+/// the request or says the wait goes there too, by the pair's own test
 /// ([`pair::goes_to_the_rule`]). A shed as saturated made over a list of
 /// its pair judged the overload over the lists it was lent, which a rule
 /// may narrow. One made over the encoders stands there, and no rule is
