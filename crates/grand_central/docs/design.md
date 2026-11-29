@@ -1712,7 +1712,11 @@ assignment such a request takes the full path.
    the plan and the profile. No match is a refusal, `PolicyDeclined`, naming `binding`.
 5. **Short answers for a routing key.** A request with a routing key may be answered from the
    key's pin in the session table, or from the workers its key reaches on the ring its host
-   lends. Only the records of the workers the key names are read.
+   lends. Only the records of the workers the key names are read. On the first ask of the
+   engine's own call the ring's answer is its first worker alone, for a request that states no
+   rule of its route under a document where nobody reads a decision's best rows: that call sends
+   to the first target or decides again. One record is read. Every other caller is answered up
+   to four workers.
 6. **Cache affinity.** A profile that reads which worker holds the prompt's beginning has those
    workers named before the pass, unless it is named no row, as one that shows its rows to a
    plugin is: such a profile is handed a column that says of each worker what it holds. After the

@@ -741,6 +741,17 @@ impl<'r, 'a> Made<'r, 'a> {
         self.key.get()
     }
 
+    /// Whether the request's call reads the first target of this ask's
+    /// decision and no other: the call's first ask, of a request that
+    /// states no rule of its route. The call sends to that target or gives
+    /// the decision up ([`walk`]), and its next ask is another decision.
+    /// An ask behind a miss is told the workers the call missed, and a
+    /// rule may refuse the first target of every decision: both read the
+    /// targets behind the first.
+    pub(super) fn reads_first_target_alone(&self) -> bool {
+        self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent == 0)
+    }
+
     /// Whether the request's making leaves the prompt's block hashes to the
     /// lookup that names the request's holders ([`Self::hashed_whole`]): a
     /// call's request whose caller states an entry for its prompt

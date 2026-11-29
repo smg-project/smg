@@ -328,6 +328,83 @@ fn a_rings_walk_over_rows_read_one_at_a_time_is_the_whole_decisions_answer() {
     }
 }
 
+/// A walk for a caller that reads the first target of its decision and no
+/// other hands out that target alone: the first target of the whole
+/// decision over the same rows, with the same mark of a lifted veto and
+/// the same best row in the trace. It reads no more rows than the walk of
+/// four reads, and one row where the ring's first worker is kept and no
+/// veto is read as lifted. It decides wherever the walk of four decides.
+/// A host's own entry ([`Engine::decide_keyed`]) hands out the whole
+/// decision's targets, up to four.
+#[test]
+fn a_walk_for_a_caller_that_reads_one_target_hands_out_the_first_alone() {
+    let (stock_ring, shedding) = (stock("consistent_hashing"), shedding_ring());
+    let engines: [(&Engine, &str); 3] = [
+        (stock_ring.engine(), "stock"),
+        (shedding.engine(), "shedding"),
+        (&hand_built_ring(41.0), "by hand"),
+    ];
+    for (engine, name) in engines {
+        let (mut alone, mut by_one_row, mut by_four) = (0, 0, 0);
+        for (count, shape, down, over) in [
+            (1, 1, 0, 0),
+            (2, 2, 3, 0),
+            (5, 3, 4, 3),
+            (8, 4, 7, 4),
+            (64, 5, 7, 4),
+            (64, 6, 2, 2),
+            (64, 7, 0, 1),
+            (200, 8, 9, 5),
+        ] {
+            let mut rows = pool(count, shape, down, over);
+            let ring = ringed(&mut rows, shape);
+            let listed = Listed::of(&rows);
+            let pool_facts = facts_of(&rows);
+            let mut draw = Draw::new(shape ^ 0x5eed);
+            let mut scratch = Scratch::new();
+            for turn in 0..200_u64 {
+                let key = draw.next_u64() | 1;
+                let at = [key];
+                let facts = RequestFacts {
+                    model: "m",
+                    session_key: Identity::hashed(key),
+                    seed: turn,
+                    ring: Some(&ring),
+                    ring_positions: &at,
+                    ..RequestFacts::default()
+                };
+                let cx = Constraints::default();
+                let said = format!("{name}, turn {turn} over {count} rows");
+                listed.read();
+                let four = engine.decide_keyed(&facts, &listed, &cx);
+                let read_by_four = listed.read();
+                let first = engine.decide_keyed_among(&facts, &listed, &cx, true, || true);
+                let read = listed.read();
+                let whole = engine.decide(&facts, &pool_facts, &rows, &cx, &mut scratch);
+                if let Some(four) = &four {
+                    assert_eq!(answer(four), answer(&whole), "{said}: four");
+                    by_four += usize::from(four.pick().is_some_and(|pick| pick.targets.len() > 1));
+                    assert!(first.is_some(), "{said}: the walk of four decided");
+                    assert!(read <= read_by_four, "{said}: {read} rows read");
+                }
+                let Some(first) = first else { continue };
+                let (targets, verdict, lifted, profile, overlap) =
+                    answer(&whole).expect("nothing is shed here");
+                let one = (targets[..1].to_vec(), verdict, lifted, profile, overlap);
+                assert_eq!(answer(&first), Some(one), "{said}");
+                assert_eq!(best(&first), best(&whole)[..1], "{said}: best");
+                alone += 1;
+                by_one_row += usize::from(read == 1);
+            }
+        }
+        assert!(by_four > 0, "{name}: no decision of four targets");
+        assert!(
+            by_one_row * 2 > alone,
+            "{name}: {by_one_row} of {alone} read one row"
+        );
+    }
+}
+
 /// A sessions rule's request over rows read one at a time: two engines of
 /// one document are sent the same requests, one decides each by its whole
 /// pass and the other by the key's pin where the pin stands, and by its

@@ -128,18 +128,26 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
-        self.decide_keyed_among(facts, rows, cx, true)
+        self.decide_keyed_among(facts, rows, cx, true, || false)
     }
 
     /// [`Self::decide_keyed`] for a host that says whether every row of the
     /// pool is a regular worker's (`regular`): over any other pool the
     /// key's walk reads the overload veto as it stands.
+    ///
+    /// `first_alone` is the word of a caller that reads the first target
+    /// of the decision and no other: a ring's walk then hands out the
+    /// first row it keeps, alone ([`Self::walk_ring`]). The caller is asked
+    /// where a ring's walk is reached and nowhere else: a request no ring
+    /// walks pays nothing for the word. A pin is one target under either
+    /// word.
     pub(crate) fn decide_keyed_among<R: PoolRows>(
         &self,
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
         regular: bool,
+        first_alone: impl FnOnce() -> bool,
     ) -> Option<Decision> {
         // No binding of the phase pins a key or walks a ring: one test.
         if !self.keyed[slot(facts.phase)] {
@@ -195,7 +203,7 @@ impl Engine {
         // The kept key's form: its walk reads the overload veto as lifted.
         let kept =
             marks.keyed() && regular && vetoed::keeps_its_key(binding, *placing, *vetoed, facts);
-        self.walk_ring(index, profile, facts, rows, cx, kept)
+        self.walk_ring((index, profile), facts, rows, cx, kept, first_alone())
     }
 
     /// A keyed request under a sessions rule, where one of its key's pins
@@ -269,14 +277,20 @@ impl Engine {
     /// it knows by a pass over every row. A row handed out here that stands
     /// under the veto as it is says the pool was not emptied, and the pick
     /// carries no mark. Where none does, the whole decision answers.
+    ///
+    /// Under `first_alone` the first row kept is handed out alone: its
+    /// caller reads no target behind it. The walk goes on by the scorer's
+    /// own rule, and the rows it names behind that row are counted as kept
+    /// and not read. Under `kept` they are read until one stands under the
+    /// veto as it is, for that word alone.
     fn walk_ring<R: PoolRows>(
         &self,
-        index: u16,
-        profile: &Profile,
+        (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
         kept: bool,
+        first_alone: bool,
     ) -> Option<Decision> {
         let weighted = profile.scorers.first()?;
         let stage = &weighted.scorer;
@@ -294,23 +308,35 @@ impl Engine {
         // Whether a row handed out stands under the veto as it is.
         let mut stands = false;
         let mut keep = |place: u32| {
+            // The one target its caller reads is named: a row behind it is
+            // the walk's to count, and is read for the veto's word alone.
+            let named = first_alone && !targets.is_empty();
+            if named && (!kept || stands) {
+                return true;
+            }
             let Some(row) = rows.read(place) else {
                 return false;
             };
             if !test.keeps(&row) {
                 return false;
             }
+            stands |= NotOverloaded.keep(facts, &row, cx);
+            if named {
+                return true;
+            }
             if let Some(step) = steps.get_mut(targets.len()) {
                 let rank = targets.len() as f32 / MAX_TARGETS as f32;
                 *step = (row.id, share * (1.0 - rank));
             }
-            stands |= NotOverloaded.keep(facts, &row, cx);
             targets.push(target_of(&row));
             true
         };
         let place_of = |id| rows.place_of(id);
         let handed = stage.own_by_place(facts, rows.len(), &place_of, &mut keep);
-        if handed == 0 || handed != targets.len() || (kept && !stands) {
+        // The rows handed out are the rows kept; behind a first row handed
+        // out alone the walk counted rows it did not read.
+        let named = targets.len();
+        if handed == 0 || (handed != named && !first_alone) || (kept && !stands) {
             return None;
         }
         Some(Decision::Pick(Pick {
@@ -319,7 +345,7 @@ impl Engine {
                 index,
                 facts,
                 rows.generation(),
-                steps.into_iter().take(handed),
+                steps.into_iter().take(named),
             ),
             session_verdict: SessionVerdict::None,
         }))
