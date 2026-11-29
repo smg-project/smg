@@ -858,3 +858,42 @@ fn a_plan_listed_as_rendered_carries_the_requests_size_words() {
         ]
     );
 }
+
+/// A clip a system message holds is a video part of the plan like any other:
+/// through both doors the plan carries the count of frames the request
+/// states for its clips.
+#[test]
+fn a_clip_in_a_system_message_takes_the_requests_frame_count() {
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template(STRING_TEMPLATE.to_string())
+        .unwrap();
+    let request: openai_protocol::chat::ChatCompletionRequest =
+        serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "media_io_kwargs": {"video": {"num_frames": 8}},
+            "messages": [
+                {"role": "user", "content": "describe the clip"},
+                {"role": "system", "content": [
+                    {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+    let as_sent = media_plan_chat(&request.messages, &request.other);
+    let as_rendered =
+        media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, false).unwrap();
+    for plan in [as_sent, as_rendered] {
+        assert_eq!(plan.request_video_frames(), Some(8));
+        let clips: Vec<_> = plan
+            .into_parts(true)
+            .into_iter()
+            .map(|part| match part {
+                MediaContentPart::VideoUrl { url, .. } => url.to_string(),
+                _ => panic!("a video part"),
+            })
+            .collect();
+        assert_eq!(clips, ["https://example.com/a.mp4"]);
+    }
+}

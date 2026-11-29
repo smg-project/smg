@@ -34,10 +34,12 @@ pub(crate) struct MediaPlan {
     /// the media is processed.
     request_video_fps: Option<f64>,
     /// The count of frames the request states for sampling its video clips:
-    /// the frame budget of this plan's clips in the gateway's own pipeline,
-    /// ahead of the engine start's, for the samplers that read a budget. Like
-    /// the rate it is no part's own word; sixteen bits hold it, so the plan
-    /// is no larger with it.
+    /// in the gateway's own pipeline it lowers the frame budget in force for
+    /// this plan's clips (the engine start's, else the family's own) under
+    /// [`llm_multimodal::FrameSampling::UpTo`], and changes nothing where it
+    /// is at or above that budget or under another placement. Like the rate
+    /// it is no part's own word; sixteen bits hold it, so the plan is no
+    /// larger with it.
     request_video_frames: Option<NonZeroU16>,
     /// The long-side caps the request states for its image and video parts
     /// that name none (the image cap, then the clip cap), for the gateway's

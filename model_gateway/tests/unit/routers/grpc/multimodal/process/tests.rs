@@ -1125,3 +1125,92 @@ async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() 
         assert_eq!((size.width, size.height), sized, "{model_type}");
     }
 }
+
+/// A count of frames the request states reaches the clips the gateway's own
+/// pipeline fetches: under every family sampled as [`FrameSampling::UpTo`]
+/// the one-second clip of eight frames comes back as the two frames the
+/// request asks for, where the family's own budget keeps all eight.
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skip says so; the harness shows it under --nocapture"
+)]
+async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
+    use std::num::NonZeroU16;
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use llm_multimodal::MediaContentPart;
+
+    use crate::routers::grpc::multimodal::{
+        config::MultimodalConfigRegistry, settings::MultimodalSettings,
+    };
+
+    // A clip decodes only where this process has a decoder: without one a
+    // failure where the video tools are required, else a skip said on stderr.
+    if let Some(why) = llm_multimodal::missing_video_decoder() {
+        let required =
+            std::env::var_os("SMG_REQUIRE_VIDEO_TOOLS").is_some_and(|value| !value.is_empty());
+        assert!(!required, "{why}, and SMG_REQUIRE_VIDEO_TOOLS is set");
+        eprintln!("{why}: skipping");
+        return;
+    }
+    let clip = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/multimodal/tests/fixtures/videos/testsrc_128x96_8fps_1s.mp4"
+    ));
+    let url = Arc::new(format!("data:video/mp4;base64,{}", STANDARD.encode(clip)));
+    let components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+    let mut budgeted = 0;
+    for name in components.model_registry.spec_names() {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": name}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let Some(spec) = components.model_registry.lookup(&ModelMetadata {
+            model_id: name,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        }) else {
+            continue;
+        };
+        let own = video_sampling(spec, &config, None, None, None, None).1;
+        if !matches!(own, FrameSampling::UpTo { .. }) {
+            continue;
+        }
+        budgeted += 1;
+        let ctx = PlanContext {
+            components: &components,
+            model_id: name,
+            model_type: Some(name),
+            spec,
+            tokenizer_id: "tok",
+            model_config: &config,
+            vision_processors: config.vision_processors(spec),
+            image_wire_dtype: None,
+            image_wire_cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+            encoder_budget: None,
+        };
+        // (the count the request states, the frames of the clip fetched)
+        for (count, frames) in [(None, 8), (NonZeroU16::new(2), 2)] {
+            let plan = MediaPlan::new([MediaContentPart::VideoUrl {
+                url: url.clone(),
+                uuid: None,
+                fps: None,
+                max_long_side_pixel: None,
+            }])
+            .with_request_words(|| (None, count), || (None, None));
+
+            let fetched = fetch_media(plan, &ctx).await.unwrap();
+            assert_eq!(fetched.counts().video_frames, frames, "{name}: {count:?}");
+        }
+    }
+    assert!(budgeted > 0, "no family's placement reads a frame budget");
+}
