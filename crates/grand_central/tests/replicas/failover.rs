@@ -916,10 +916,14 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
             .await
             .expect("the door takes a worker");
         let registered = Instant::now();
-        while !applied_since(&standby, registered).await.unwrap_or(false) {
+        while !applied_since(&standby, registered)
+            .await
+            .expect("the standby's metrics page")
+        {
             assert!(
                 registered.elapsed() < ROOM,
-                "the standby applies a frame behind the registration inside the room"
+                "the standby applies a frame behind the registration inside the room: {}",
+                standby.log()
             );
             tokio::time::sleep(PACE).await;
         }
