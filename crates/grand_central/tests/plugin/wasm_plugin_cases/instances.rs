@@ -25,8 +25,8 @@ use crate::{
     made_again, off_cpu_since, pair_decide, pair_engine, pick_ids, plugin_engine, plugin_profile,
     pool, profile_that, runtime, said, single_engine, spec,
     support::wasm_guest::{self as guest, mode},
-    the_close_rebuilt, the_frame_ended_the_init, tried, warmed, warnings, Inside, HELD_NAME,
-    INIT_FRAME, LOADS, PANICS, TRIES, TRY_BEGAN, WARMED_AGAIN,
+    the_close_rebuilt, the_frame_ended_the_init, the_last_warm_up, tried, warm_ups_made_again,
+    warmed, warnings, Inside, HELD_NAME, INIT_FRAME, LOADS, PANICS, TRIES, TRY_BEGAN, WARMED_AGAIN,
 };
 
 #[test]
@@ -59,8 +59,27 @@ fn panic_in_a_line_of(plugin: &str) {
         .push(format!("plugin=\"{plugin}\""));
 }
 
+/// A warm-up makes its thread's instance, a thread that neither warmed nor
+/// decided holds none, and a thread whose instance went pays for one in its
+/// next decision.
+///
+/// The warm-up and that decision's lazy one are each an `init`, on the wall
+/// clock. A warm-up the host ended at its frame's deadline is made again and
+/// counted, an instantiation more ([`the_last_warm_up`]). A lazy one it
+/// ended there is the one instantiation the decision began and no instance
+/// made, in a decision that took the frame or more on that clock: such a try
+/// says so and is made again ([`tried`]). The decision's pick is asserted in
+/// each try, and every other read in the try that stands, the last one too.
 #[test]
 fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision() {
+    tried(warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision_in_a_try(
+    made: u32,
+) -> bool {
+    const CASE: &str = "a warm-up and a cold thread's first decision";
     let runtime = runtime();
     let plugin = load(
         &runtime,
@@ -77,10 +96,10 @@ fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision
             let before = plugin.is_warm();
             // The verdict leaves through the gate: a warm that panicked
             // here would leave the other two waiting at it.
-            let warmed = plugin.warm();
+            let (warmed, again) = the_last_warm_up(&plugin);
             let after = plugin.is_warm();
             gate.wait();
-            warmed.map(|()| (before, after))
+            (warmed, before, after, again)
         })
     };
     let cold = {
@@ -92,17 +111,40 @@ fn warm_creates_the_threads_instance_and_a_cold_thread_counts_its_first_decision
         })
     };
     gate.wait();
-    assert_eq!(warmer.join().expect("joins").expect("warms"), (false, true));
+    let (warmed, before, after, again) = warmer.join().expect("joins");
+    warm_ups_made_again(again);
+    warmed.expect("warms");
+    assert_eq!((before, after), (false, true));
     assert!(
         !cold.join().expect("joins"),
         "a thread that neither warmed nor decided holds nothing"
     );
     let engine = plugin_engine(&plugin);
     plugin.forget_instance();
-    decide(&engine, &pool(4), 1);
+    let stood = plugin.stats();
+    let began = std::time::Instant::now();
+    let decision = decide(&engine, &pool(4), 1);
+    let took = began.elapsed();
     let stats = plugin.stats();
-    assert_eq!(stats.instantiations, 3, "the load, the warm, the lazy one");
-    assert_eq!(stats.lazy_instantiations, 1);
+    let (begun, paid) = (
+        stats.instantiations - stood.instantiations,
+        stats.lazy_instantiations - stood.lazy_instantiations,
+    );
+    assert!(
+        matches!(decision, Decision::Pick(_)),
+        "the plugin or its fallback picks (try {made}): {decision:?}"
+    );
+    if (begun, paid) == (1, 0)
+        && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
+    {
+        return false;
+    }
+    assert_eq!(
+        (stats.instantiations, stats.lazy_instantiations),
+        (3 + again, 1),
+        "the load, the warm-up (and {again} made again) and the lazy one (try {made}, its decision {took:?} on the wall clock): {stats:?}"
+    );
+    true
 }
 
 /// One loaded plugin in two engine builds, as a spec applied again leaves
@@ -827,8 +869,24 @@ fn a_named_deciders_instance_is_its_names_on_whichever_thread_acts_as_it() {
 /// A thread that decides under no name and also acts as a named decider
 /// keeps the two apart: its own instance stands aside while it acts, and is
 /// as it left it after.
+///
+/// The named decider's instance is a lazy `init` of its first decision, on
+/// the wall clock: one the host ended at its frame's deadline is the one
+/// instantiation the decision began and no instance made, in a decision that
+/// took the frame or more on that clock, and the fallback picks. A try that
+/// counts the one and clocks the other says so and is made again
+/// ([`tried`]). That the decision picked is asserted in each try, and every
+/// other read in the try that stands, the last one too.
 #[test]
 fn a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider() {
+    tried(a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider_in_a_try(
+    made: u32,
+) -> bool {
+    const CASE: &str = "a thread's own instance stands aside";
     let runtime = runtime();
     let plugin = load(
         &runtime,
@@ -843,13 +901,36 @@ fn a_threads_own_instance_stands_aside_while_it_acts_as_a_named_decider() {
     assert_eq!(pick(), Some(101), "the thread's own instance heard it");
     {
         let _turn = DecisionSlot::new(5).enter();
-        assert_eq!(pick(), Some(100), "the named decider's heard nothing");
+        let stood = plugin.stats();
+        let began = std::time::Instant::now();
+        let named = pick();
+        let took = began.elapsed();
+        let stats = plugin.stats();
+        let (begun, paid) = (
+            stats.instantiations - stood.instantiations,
+            stats.lazy_instantiations - stood.lazy_instantiations,
+        );
+        assert!(
+            named.is_some(),
+            "the plugin or its fallback picks (try {made})"
+        );
+        if (begun, paid) == (1, 0)
+            && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
+        {
+            return false;
+        }
+        assert_eq!(
+            named,
+            Some(100),
+            "the named decider's heard nothing (try {made}, its decision {took:?} on the wall clock)"
+        );
         dispatch();
         dispatch();
         assert_eq!(pick(), Some(102), "and hears what is told as it");
     }
     assert_eq!(pick(), Some(101), "the thread's own is as it left it");
     assert_eq!(plugin.stats().instantiations, 2);
+    true
 }
 
 /// A thread that names no decider and never decided with the plugin only
@@ -907,11 +988,29 @@ fn a_thread_that_only_tells_makes_no_instance_and_its_events_are_dropped() {
 
 /// A thread that decided or warmed under no name is a decider of its own:
 /// what it tells reaches the instance it decides on.
+///
+/// The thread that decides first makes its instance in that decision, a
+/// lazy `init` on the wall clock: one the host ended at its frame's deadline
+/// is the one instantiation the decision began and no instance made, in a
+/// decision that took the frame or more on that clock, and the thread's
+/// dispatch then has no instance to reach. A try that counts the one and
+/// clocks the other says so and is made again ([`tried`]). That both of the
+/// thread's decisions picked is asserted in each try, and every other read
+/// in the try that stands, the last one too.
 #[test]
 fn a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells() {
+    tried(a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells_in_a_try(made: u32) -> bool {
+    const CASE: &str = "a thread that decided or warmed under no name";
     let runtime = runtime();
     // On a thread that did not load: the pick before the dispatch (none
-    // where the thread warmed first), the pick after it, the drops.
+    // where the thread warmed first), the pick after it, the drops. And of
+    // what came before the dispatch: the instantiations it began, the
+    // instances a decision made (a warm-up's is none of that count), its
+    // time on the wall clock.
     let heard_by = |name: &str, warm_first: bool| {
         let plugin = load(
             &runtime,
@@ -920,34 +1019,54 @@ fn a_thread_that_decided_or_warmed_under_no_name_hears_what_it_tells() {
             mode::COUNT_DISPATCHES,
         );
         let engine = plugin_engine(&plugin);
-        let picks = std::thread::scope(|scope| {
+        let (picks, first) = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let pick = || pick_ids(&decide(&engine, &pool(4), 1)).first().copied();
+                    let stood = plugin.stats();
+                    let began = std::time::Instant::now();
                     let before = if warm_first {
                         warmed(&plugin);
                         None
                     } else {
                         pick()
                     };
+                    let took = began.elapsed();
+                    let stats = plugin.stats();
+                    let counts = (
+                        stats.instantiations - stood.instantiations,
+                        stats.lazy_instantiations - stood.lazy_instantiations,
+                    );
                     engine.on_dispatched(&Lease::default(), &Target::default(), Side::Single, 3);
-                    (before, pick())
+                    ((before, pick()), (counts, took))
                 })
                 .join()
                 .expect("the thread")
         });
-        (picks, plugin.stats().events_dropped)
+        ((picks, plugin.stats().events_dropped), first)
     };
+    let (decided, (counts, took)) = heard_by("own-decided", false);
+    let ((first, second), _) = decided;
+    assert!(
+        first.is_some() && second.is_some(),
+        "the plugin or its fallback picks, both times (try {made}): {decided:?}"
+    );
+    if counts == (1, 0)
+        && a_slow_try_an_instance_short_is_made_again(CASE, counts, took, made >= TRIES)
+    {
+        return false;
+    }
     assert_eq!(
-        heard_by("own-decided", false),
+        decided,
         ((Some(100), Some(101)), 0),
-        "it decided first"
+        "it decided first (try {made}, its first decision {took:?} on the wall clock)"
     );
     assert_eq!(
-        heard_by("own-warmed", true),
+        heard_by("own-warmed", true).0,
         ((None, Some(101)), 0),
         "it warmed first"
     );
+    true
 }
 
 /// A pair decided as a named decider keeps the decider's instance on the
@@ -1189,8 +1308,25 @@ fn a_thread_that_turns_to_another_name_gives_the_held_one_back_first() {
 /// A thread that still holds a named decider's instance when its name ends
 /// gives it back before it acts under no name: what it then tells reaches
 /// its own instance and not the decider's.
+///
+/// The named decider's instance is made by the first dispatch told as it, a
+/// lazy `init` on the wall clock: one the host ended at its frame's deadline
+/// is an instantiation begun and no instance made, the dispatch is heard by
+/// none, and the second dispatch begins the instantiation again. A try
+/// whose two dispatches began two instantiations and made fewer instances,
+/// and took the frame or more on that clock, says so and is made again
+/// ([`tried`]). Every other read is asserted in the try that stands, the
+/// last one too.
 #[test]
 fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself() {
+    tried(a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself_in_a_try(
+    made: u32,
+) -> bool {
+    const CASE: &str = "a thread whose name ends";
     let runtime = runtime();
     let plugin = load(
         &runtime,
@@ -1205,8 +1341,23 @@ fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself
     assert_eq!(pick(1), Some(100));
     let first = DecisionSlot::new(5);
     HELD_NAME.set(Some(first.enter()));
+    let stood = plugin.stats();
+    let began = std::time::Instant::now();
     for _ in 0..2 {
         plain.on_dispatched(&Lease::default(), &Target::default(), Side::Single, 3);
+    }
+    let took = began.elapsed();
+    let stats = plugin.stats();
+    let (begun, paid) = (
+        stats.instantiations - stood.instantiations,
+        stats.lazy_instantiations - stood.lazy_instantiations,
+    );
+    if begun == 2
+        && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
+    {
+        // The name ends with the try: the next one begins under none.
+        drop(HELD_NAME.take());
+        return false;
     }
     // The plugin's scope brings the first decider's instance. The host's
     // scope then ends the name and tells a dispatch under none.
@@ -1222,7 +1373,12 @@ fn a_thread_whose_name_ends_gives_the_held_decider_back_before_it_acts_as_itself
             .join()
             .expect("the thread that acts as the first decider")
     });
-    assert_eq!(as_first, Some(102), "its two dispatches and no more");
+    assert_eq!(
+        as_first,
+        Some(102),
+        "its two dispatches and no more (try {made}, the two took {took:?} on the wall clock): {stats:?}"
+    );
+    true
 }
 
 /// Both opens of a decision run on the instance its bring brought. A
