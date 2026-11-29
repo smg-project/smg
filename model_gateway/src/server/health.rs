@@ -77,6 +77,7 @@ use serde::Serialize;
 use serde_json::json;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
+    pd::prepared_input,
     registry::event::WorkerEvent,
 };
 use tokio::{
@@ -89,15 +90,17 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::{bind_socket_addr, ReadinessRoleConfig, RouterConfig, RoutingMode},
+    config::{
+        bind_socket_addr, types::PdPairingMode, ReadinessRoleConfig, RouterConfig, RoutingMode,
+    },
     middleware::ProbeResponse,
     observability::inflight_tracker::InFlightRequestTracker,
     routers::{
-        common::snapshot::{WorkerRegistry, WorkerRegistryExt},
-        grpc::{
-            multimodal::{mm_settings, models_without_media_processing},
-            sglang_epd as prepared_input,
+        common::{
+            overload,
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
+        grpc::multimodal::{mm_settings, models_without_media_processing},
     },
 };
 
@@ -221,7 +224,7 @@ impl ModelReadiness {
             Some(*lacking)
         } else if router_config.is_sglang_epd()
             && has_encode_worker()
-            && !prepared_input::pipeline_ready(
+            && !prepared_pipeline_ready(
                 workers,
                 router_config.pd_pairing_mode,
                 router_config.worker_overload_shed,
@@ -748,6 +751,35 @@ pub fn start_probe_listener(
         .map_err(|err| format!("failed to spawn probe listener thread: {err}"))?;
 
     Ok(local_addr)
+}
+
+/// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
+/// and a decode under the contracts, the pairing rule and the overload fallback that
+/// request placement applies.
+pub(crate) fn prepared_pipeline_ready(
+    workers: &[Arc<dyn Worker>],
+    mode: PdPairingMode,
+    overload_shed: bool,
+) -> bool {
+    let admitted: Vec<&dyn Worker> = workers
+        .iter()
+        .map(|w| w.as_ref())
+        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
+        .filter(|w| w.prepared_input().is_some())
+        .collect();
+    let of = |pool: RoutingPool| -> Vec<&dyn Worker> {
+        admitted
+            .iter()
+            .copied()
+            .filter(|w| pool.matches(*w))
+            .collect()
+    };
+    prepared_input::pipeline_ready(
+        &of(RoutingPool::GrpcEncode),
+        &of(RoutingPool::GrpcPrefill),
+        &of(RoutingPool::GrpcDecode),
+        mode,
+    )
 }
 
 #[cfg(test)]

@@ -897,16 +897,6 @@ impl WorkerMediaPipeline {
             .await
     }
 
-    /// Preprocess single- or multi-modality items for Managed E using the visual
-    /// model dtype directly and resolving anchor tokens from the model spec.
-    pub async fn process_sglang_encoder_items(
-        &self,
-        items: Vec<WorkerMediaItem>,
-    ) -> Result<SglangMediaOutput, WorkerMediaError> {
-        self.process_sglang_with_wire_dtype(None, items, self.assembly.image_wire_dtype())
-            .await
-    }
-
     /// Preprocess items for Managed E into compact metadata + zero-copy `/dev/shm` (or inline)
     /// pixel bytes with Rust BLAKE3 item hashes, avoiding protobuf pixel serialization.
     pub async fn process_sglang_encoder_compact(
