@@ -5153,9 +5153,6 @@ impl Takers {
     }
 }
 
-/// A stage keeps state for each decision slot, so each model decides at its
-/// own slot.
-pub(crate) const KEEPS_SLOT_STATE: u8 = 1;
 /// The generation samples decisions at the seat where they were made.
 pub(crate) const SAMPLES_DECISIONS: u8 = 2;
 /// A binding of the generation names a shadow.
@@ -6245,7 +6242,6 @@ impl Engine {
             .with_shards(session_shards(&bindings));
         let sessions = Arc::new(sessions);
         let head_places: Vec<HeadPlaces> = profiles.iter().map(HeadPlaces::of).collect();
-        let keeping = marks.iter().any(|marks| marks.scoped());
         // A pair's draw is asked under `DRAW_FROM` rows only in a document
         // whose every profile draws two: beside another profile the least
         // floor would resolve that profile's request twice over a small
@@ -6511,7 +6507,7 @@ impl Engine {
             pairs_drawn,
             #[cfg(feature = "in-process")]
             rows_stand,
-            seat_flags: (u8::from(keeping) * KEEPS_SLOT_STATE) | (u8::from(shadows) * SHADOWS),
+            seat_flags: u8::from(shadows) * SHADOWS,
             explain_sample: 0,
             max_report_age_ms: None,
             keepers,
@@ -6925,23 +6921,6 @@ impl Engine {
             }
             Phase::Single | Phase::Prefill => (own, marks.scoped(), marks.by_reports()),
         }
-    }
-
-    /// Whether any profile of this generation holds a stage that keeps
-    /// state a decider ([`crate::engine`]): a plugin's kept instance is
-    /// its decider's, and a stage may hear a word it takes of a lease
-    /// whichever profile decided it. Under such a generation a host that
-    /// seats its callers by thread decides each request at its model's
-    /// decider, so that state has one writer a model and hears a model's
-    /// leases whole. It is one read: under a generation with none a host
-    /// looks nothing up.
-    ///
-    /// The fact is read from the mark of a stage that opens a decision's
-    /// scope. A stage kind that keeps state a decider and opens none
-    /// joins this fact: without it such a host would split that state by
-    /// thread, with no error.
-    pub fn keeps_slot_state(&self) -> bool {
-        self.seat_flags & KEEPS_SLOT_STATE != 0
     }
 
     #[cfg_attr(

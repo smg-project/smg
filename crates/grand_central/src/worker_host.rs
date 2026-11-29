@@ -138,7 +138,7 @@ pub use credentials::{Credentials, KeptCredential, RegistrationInFlight};
 pub(crate) use found::stated;
 pub use found::{facts, pairing_descriptor};
 pub use health::HealthAdapter;
-pub use kv::{KvAdapter, KvHost, SkipReason, SkippedSubscriptions};
+pub use kv::{KvAdapter, KvHost, SkipReason};
 pub use kv_feed::KvFeed;
 #[cfg(feature = "controller")]
 pub(crate) use kv_read::EventIndexes;

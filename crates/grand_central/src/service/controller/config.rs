@@ -234,16 +234,13 @@ impl Config {
     pub const DEFAULT_LOAD_POLL_INTERVAL: Duration = Duration::from_secs(10);
     /// The default overload thresholds, those of the gateway's two flags:
     /// the worker crate's two numbers, 8 queued requests and a usage of
-    /// 0.8. They are this crate's own two defaults, by which the store
+    /// 0.8. The count is this crate's own default too, by which the store
     /// judges under a binding whose block is on
-    /// ([`OVERLOAD_WAITING_REQUESTS`](crate::document::spec::OVERLOAD_WAITING_REQUESTS),
-    /// [`OVERLOAD_TOKEN_USAGE`](crate::document::spec::OVERLOAD_TOKEN_USAGE)):
+    /// ([`OVERLOAD_WAITING_REQUESTS`](crate::document::spec::OVERLOAD_WAITING_REQUESTS)):
     /// no document names a threshold.
     ///
     /// The usage is the worker crate's 64-bit number, as an engine reports
-    /// it. This crate's constant is 32 bits wide: widened, it reads just
-    /// above the 0.8 an engine reports, and a worker at the threshold would
-    /// not be over it.
+    /// it.
     pub const DEFAULT_WORKER_OVERLOAD: OverloadThresholds = OverloadThresholds {
         waiting_requests: Some(DEFAULT_WAITING_REQUESTS),
         token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),

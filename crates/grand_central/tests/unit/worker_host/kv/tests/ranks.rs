@@ -599,9 +599,9 @@ fn a_ranks_row_taken_anew_behind_a_last_removal_leaves_that_stream() {
     assert_eq!((blocks(), f.stream_of(upper)), (1, Some((beside, 1))));
 }
 
-/// A ticket from before the row's object was laid again opens nothing
-/// and is counted. The row is another stream's by then, and what that
-/// stream wrote stands.
+/// A ticket from before the row's object was laid again opens nothing.
+/// The row is another stream's by then, and what that stream wrote
+/// stands.
 #[test]
 fn a_ticket_from_before_the_row_was_laid_again_opens_nothing() {
     let f = Ranked::new();
@@ -625,7 +625,6 @@ fn a_ticket_from_before_the_row_was_laid_again_opens_nothing() {
 
     assert!(f.host.open(ticket, &worker, MODEL).is_none());
     assert_eq!(f.tables.indexed_blocks(row, 1), 1);
-    assert_eq!(f.host.skipped_subscriptions().no_row, 1);
 }
 
 /// No stream takes a row its leaving stream still clears: a batch
