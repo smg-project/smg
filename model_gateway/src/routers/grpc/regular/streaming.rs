@@ -642,10 +642,10 @@ impl StreamingProcessor {
                     let result = isolated(processor.process_prefill_decode_streaming_chunks(
                         prefill,
                         *decode,
-                        dispatch,
+                        &dispatch,
                         tokenizer_clone,
                         stop_params,
-                        chat_request,
+                        &mut chat_request,
                         &tx,
                         pd_timing,
                         dispatch_wait,
@@ -805,15 +805,18 @@ impl StreamingProcessor {
     }
 
     /// Process prefill/decode streaming chunks (prefill + decode) - PD mode
+    ///
+    /// The dispatch record and the spec are borrowed from the caller, as the
+    /// inner body borrows them: the stream's future holds each once.
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_streaming_chunks(
         &self,
         mut prefill_stream: ProtoStream,
         decode_stream: ProtoStream,
-        dispatch: context::DispatchMetadata,
+        dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
-        mut original_request: ChatResponseSpec,
+        original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: context::PdTiming,
         dispatch_wait: context::DispatchWait,
@@ -842,10 +845,10 @@ impl StreamingProcessor {
                 pd_timing.prefill_start,
                 dispatch_wait,
                 decode_stream,
-                &dispatch,
+                dispatch,
                 tokenizer,
                 stop_params,
-                &mut original_request,
+                original_request,
                 tx,
                 Some(pd_timing),
                 reservation,
@@ -2707,10 +2710,10 @@ impl StreamingProcessor {
                         isolated(processor.process_prefill_decode_messages_streaming_chunks(
                             prefill,
                             *decode,
-                            dispatch,
+                            &dispatch,
                             tokenizer_clone,
                             stop_params,
-                            messages_request,
+                            &messages_request,
                             &tx,
                             pd_timing,
                             dispatch_wait,
@@ -2867,15 +2870,18 @@ impl StreamingProcessor {
     /// [`Self::process_messages_streaming_chunks_inner`] with the decode
     /// stream and `pd_timing`, so the first decode token yields honest PD
     /// TTFT.
+    ///
+    /// The dispatch record and the spec are borrowed from the caller, as the
+    /// inner body borrows them: the stream's future holds each once.
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_messages_streaming_chunks(
         &self,
         mut prefill_stream: ProtoStream,
         decode_stream: ProtoStream,
-        dispatch: context::DispatchMetadata,
+        dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
-        original_request: MessagesResponseSpec,
+        original_request: &MessagesResponseSpec,
         tx: &SseSender,
         pd_timing: context::PdTiming,
         dispatch_wait: context::DispatchWait,
@@ -2900,10 +2906,10 @@ impl StreamingProcessor {
                 pd_timing.prefill_start,
                 dispatch_wait,
                 decode_stream,
-                &dispatch,
+                dispatch,
                 tokenizer,
                 stop_params,
-                &original_request,
+                original_request,
                 tx,
                 Some(pd_timing),
                 reservation,

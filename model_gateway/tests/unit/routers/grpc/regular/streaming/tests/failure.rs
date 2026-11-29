@@ -155,10 +155,10 @@ async fn stream_pd(
         .process_prefill_decode_streaming_chunks(
             prefill,
             decode,
-            dispatch(),
+            &dispatch(),
             Arc::new(CharacterTokenizer::default()),
             (None, None, false, false, false),
-            chat_spec(false),
+            &mut chat_spec(false),
             &tx,
             context::PdTiming {
                 prefill_start: Instant::now(),
