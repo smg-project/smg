@@ -16,7 +16,7 @@ impl WorkerObjects {
     /// [`Self::stating`] the default thresholds of a start, for a case that
     /// sets no others.
     pub(in crate::service::controller) fn new(store: Arc<MemoryStore>) -> Self {
-        Self::stating(store, Config::DEFAULT_WORKER_OVERLOAD)
+        Self::stating(store, Config::DEFAULT_WORKER_OVERLOAD, None)
     }
 
     /// The holder, for a case that reads what stands.
@@ -88,7 +88,7 @@ fn an_object_states_its_rows_thresholds_over_the_programs_default() {
     );
     for start in [defaults, started, count_alone, usage_alone, neither] {
         let store = Arc::new(MemoryStore::default());
-        let workers = WorkerObjects::stating(Arc::clone(&store), start);
+        let workers = WorkerObjects::stating(Arc::clone(&store), start, None);
         register(&store, &workers, facts(1, 1));
         let strict = WorkerFacts {
             key: STRICT.to_string(),

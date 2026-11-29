@@ -40,6 +40,12 @@ use crate::{
 /// signal and a drain are written on the object, and the store is told.
 /// While it follows, the holder lays each status its leader's log tells.
 /// So the holder follows no log of its own store.
+///
+/// The object of a row the replica's discovery made is called with the
+/// worker key the replica's start gave, where it gave one: a row the
+/// leader's own pass wrote, and a row a standby applies from its leader's
+/// log. The key is the start's alone and no row holds it, so a replica
+/// started without it builds those objects with none.
 pub(crate) struct WorkerObjects {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -52,9 +58,14 @@ impl WorkerObjects {
     /// The objects of `store`'s rows, none built yet: the write that makes
     /// a row lays its object. `overload` is the thresholds the object of an
     /// engine's row states for each signal its row names none for: the
-    /// start's.
-    pub(crate) fn stating(store: Arc<MemoryStore>, overload: OverloadThresholds) -> Self {
-        Self::with_connector(store, Arc::new(GrpcConnector), overload)
+    /// start's. `found` is the key the replica calls the workers its
+    /// discovery finds with, where its start gave one.
+    pub(crate) fn stating(
+        store: Arc<MemoryStore>,
+        overload: OverloadThresholds,
+        found: Option<String>,
+    ) -> Self {
+        Self::with_connector(store, Arc::new(GrpcConnector), overload, found)
     }
 
     /// [`Self::stating`] with `connector` making each object's engine
@@ -63,19 +74,23 @@ impl WorkerObjects {
         store: Arc<MemoryStore>,
         connector: Arc<dyn EngineConnector>,
         overload: OverloadThresholds,
+        found: Option<String>,
     ) -> Self {
         // The KV tables are the replica's own, made here once: the holder
         // states its rows to them and the feed writes them.
         let tables = Arc::new(KvTables::default());
+        let objects = Objects::new(Arc::new(WorkerRegistry::new()))
+            .with_connector(connector)
+            .with_host_local_unchecked()
+            .with_overload_thresholds(overload)
+            .with_kv_tables(Arc::clone(&tables));
+        let objects = match found {
+            Some(key) => objects.with_found_credential(key),
+            None => objects,
+        };
         Self {
             store,
-            objects: Arc::new(
-                Objects::new(Arc::new(WorkerRegistry::new()))
-                    .with_connector(connector)
-                    .with_host_local_unchecked()
-                    .with_overload_thresholds(overload)
-                    .with_kv_tables(Arc::clone(&tables)),
-            ),
+            objects: Arc::new(objects),
             tables,
         }
     }
