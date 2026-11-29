@@ -1478,8 +1478,13 @@ const DECODE_ROW: RowSide = (crate::policies::Side::Decode, Phase::Decode);
 /// Under a supplied document ([`PolicyRegistry::runs_supplied_document`])
 /// the settings name nothing that runs: the label stands as the engine
 /// gives it, and a row whose profile the engine does not name states no
-/// policy. The selection metric is not renamed here: it counts a pick
-/// under its profile's label.
+/// policy.
+///
+/// The selection metric counts a placement under this name too, a single
+/// request's and each side's of a pair, whether or not a row is written.
+/// Where the name is empty the count falls to the name the settings give
+/// the main policy, or the side's, which under a supplied document names
+/// nothing that runs. A refused placement counts no selection.
 fn row_name(policies: &PolicyRegistry, side: Option<RowSide>, label: &'static str) -> &'static str {
     let for_its_side = side.is_some_and(|(_, own)| label == own.name());
     if policies.runs_supplied_document() || !(label.is_empty() || for_its_side) {
@@ -1513,12 +1518,11 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// ([`SingleMiss::of`]).
 ///
 /// Records the selection metric under the chosen worker's own transport
-/// label, as a classic selection does, and under the label of the profile
-/// that picked. A decision made ahead of every profile names none: it is
-/// counted under the name the settings give the main policy
-/// ([`PolicyRegistry::policy_name`]), which is what a classic selection
-/// counts a request under. The name is read off the settings: no policy
-/// object is asked.
+/// label, as a classic selection does, and under the name of the request's
+/// row, written or not ([`row_name`]): the label of the profile that picked.
+/// A placement that names no profile is counted under the name the settings
+/// give the main policy ([`PolicyRegistry::policy_name`]). The name is read
+/// off the settings: no policy object is asked.
 ///
 /// Observes the match ratio of the worker the request goes to
 /// ([`observe_match_ratio`]). One observation a placement that states one,
@@ -3165,9 +3169,9 @@ fn with_pair_request<'e, R>(
 /// under ([`PlacementFailure::ShedUnder`]).
 ///
 /// Records the selection metric of each side under that worker's transport
-/// label and the label of the profile that picked the side, and under the
-/// name the settings give the side's policy where the engine names none
-/// ([`PolicyRegistry::side_policy_name`]): no policy object is asked.
+/// label and the name of the side's row, written or not ([`row_name`]), and
+/// under the name the settings give the side's policy where that name is
+/// empty ([`PolicyRegistry::side_policy_name`]): no policy object is asked.
 ///
 /// Observes the match ratio once a pair ([`observe_match_ratio`]): the
 /// share of the request's blocks the placement states its prefill holds,
@@ -3367,8 +3371,6 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let Some(pair) = pair else {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     };
-    let configured =
-        |label: &'static str, policy: &'static str| if label.is_empty() { policy } else { label };
     for (role, worker, side, label, seen) in [
         (
             metrics_labels::WORKER_PREFILL,
@@ -3386,13 +3388,20 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         ),
     ] {
         let transport = worker.connection_mode().as_metric_label();
-        let counted_under = configured(label, policies.side_policy_name(side.0));
+        // The name of the side's row, read once for its count and its row:
+        // a side's policy named between two reads cannot part them.
+        let named = side_row(side, label);
+        let counted_under = if named.is_empty() {
+            policies.side_policy_name(side.0)
+        } else {
+            named
+        };
         Metrics::record_worker_selection(role, transport, model_id, counted_under);
         // A decode that stands chosen may be decided again after the
         // record is written: no row names the one decided first. A decode
         // the engine booked with its prefill has its row.
         let seen = seen.filter(|_| side != DECODE_ROW || !again);
-        engine_row(seen, || side_row(side, label), Some(worker.worker()));
+        engine_row(seen, || named, Some(worker.worker()));
     }
     // What the placement states of its prefill: one observation a pair.
     observe_match_ratio(blocks, of);
@@ -11184,6 +11193,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// `stock` with the two profiles it names `prefill` and `decode` under
+    /// the names `first` and `second`, and each binding's word for a side
+    /// turned to the new name. Its other profiles stand as they are.
+    fn with_sides_renamed(stock: &PolicySpec) -> PolicySpec {
+        let mut renamed = stock.clone();
+        for (side, name) in [("prefill", "first"), ("decode", "second")] {
+            let profile = renamed.profiles.remove(side).expect("the side's profile");
+            renamed.profiles.insert(name.to_owned(), profile);
+            for binding in &mut renamed.bindings {
+                if let Some(of_side) = binding.profiles.get_mut(side) {
+                    name.clone_into(of_side);
+                }
+            }
+        }
+        renamed
+    }
+
     /// A traced pair Grand Central placed records the two rows a
     /// classic pair's selections write, the prefill's and then the decode's
     /// (`PolicyRegistry::select_worker_for_model`,
@@ -11231,16 +11257,7 @@ pub(crate) mod tests {
             policies
         };
         let stock = settings.policy_document().expect("the settings' document");
-        let mut renamed = stock.clone();
-        for (side, name) in [("prefill", "first"), ("decode", "second")] {
-            let profile = renamed.profiles.remove(side).expect("the side's profile");
-            renamed.profiles.insert(name.to_owned(), profile);
-            for binding in &mut renamed.bindings {
-                if let Some(of_side) = binding.profiles.get_mut(side) {
-                    name.clone_into(of_side);
-                }
-            }
-        }
+        let renamed = with_sides_renamed(&stock);
         let mut later = stock.clone();
         later.plans.pd_pair.decode = DecodePick::AfterPrefill;
         let (prefill, decode) = ("grpc://p:1", "grpc://d:1");
@@ -11281,6 +11298,158 @@ pub(crate) mod tests {
             let loads = whole.iter().map(|row| row["candidates"][0]["load"].clone());
             let loads: Vec<_> = loads.collect();
             assert_eq!(loads, [1, 0][..expected.len()], "each pool as it stood");
+        }
+    }
+
+    /// The selection metric's lines as a recorder renders them: the count
+    /// under each worker type with its policy label. A line's labels are
+    /// read between its commas, each by its whole name, and a value between
+    /// its quotes: no value of these cases holds a comma or a quote.
+    fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
+        let mut counted = BTreeMap::new();
+        for line in rendered.lines() {
+            let Some(sample) = line.strip_prefix("smg_worker_selection_total{") else {
+                continue;
+            };
+            let (labels, count) = sample.rsplit_once("} ").expect("a sample's value");
+            let labelled = |name: &str| {
+                let value = labels.split(',').find_map(|label| {
+                    let (key, value) = label.split_once('=')?;
+                    (key == name).then(|| value.trim_matches('"').to_owned())
+                });
+                value.expect("the label")
+            };
+            let under = (labelled("worker_type"), labelled("policy"));
+            let count: u64 = count.parse().expect("a count");
+            *counted.entry(under).or_insert(0) += count;
+        }
+        counted
+    }
+
+    /// A placed pair's two selections are counted under the names of its two
+    /// rows, each side's under its own, on both roads and traced or not. The
+    /// settings name the prefill side's policy `random` and the decode
+    /// side's `round_robin`. Each registry is the one a gateway's start
+    /// makes of them (`PolicyRegistry::of_config`), with the option off for
+    /// the classic pair and on for the engine's.
+    ///
+    /// Each cell places the pair twice, untraced and then traced. It reads
+    /// what each placement added to the counter, one under each line, and
+    /// the traced request's rows.
+    ///
+    /// A classic pair is counted under its two policies' names, and its
+    /// rows are under them. Grand Central under the document those settings
+    /// mean, whose two profiles are named for their sides, counts each side
+    /// under the name the settings give that side's policy, as its row
+    /// reads: the lines a classic pair counts. In a gateway that was
+    /// supplied that document, the profiles named for their sides stand
+    /// under their own labels in the rows and in the counter.
+    ///
+    /// Two cells hand a gateway that was supplied no document a copy of the
+    /// settings' document turned by hand: the settings write neither. Under
+    /// the copy whose profiles have names of their own, each side is counted
+    /// under its profile's name. Under the copy that picks the decode behind
+    /// its prefill, the decode has no row, and it is counted under the name
+    /// the settings give its side's policy all the same. That cell stops at
+    /// the pair's first decision: it asks no decode again.
+    #[tokio::test]
+    async fn a_placed_pair_is_counted_under_each_sides_row_name() {
+        use crate::{
+            config::{RouterConfig, RoutingMode},
+            policies::Side as PairSide,
+        };
+
+        let settings = RouterConfig {
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: Some(PolicyConfig::Random),
+                decode_policy: Some(PolicyConfig::RoundRobin),
+            },
+            ..Default::default()
+        };
+        // The registry a gateway's start makes of these settings, with the
+        // option on or off and a document supplied or not, its sides named
+        // as its routers name them at their build.
+        let gateway = |grand_central: bool, supplied: Option<&PolicySpec>| {
+            let config = RouterConfig {
+                grand_central,
+                policy_spec: supplied.cloned(),
+                ..settings.clone()
+            };
+            let (main, mode) = (&config.policy, &config.mode);
+            let policies = PolicyRegistry::of_config(&config);
+            policies.set_side_policy(PairSide::Prefill, mode.get_prefill_policy(main));
+            policies.set_side_policy(PairSide::Decode, mode.get_decode_policy(main));
+            assert_eq!(policies.keeps_classic_policies(), !grand_central);
+            assert_eq!(policies.runs_supplied_document(), supplied.is_some());
+            policies
+        };
+        let stock = settings.policy_document().expect("the settings' document");
+        let renamed = with_sides_renamed(&stock);
+        let mut later = stock.clone();
+        later.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        let (prefill, decode) = ("grpc://p:1", "grpc://d:1");
+        let as_classic = ["random", "round_robin"];
+        let (classic, of_settings) = (gateway(false, None), || gateway(true, None));
+        let supplied = gateway(true, Some(&stock));
+        // A cell: the document its engine runs, none for the classic pair,
+        // its registry, the names of its two lines and the count of rows
+        // its traced request writes.
+        let cells = [
+            (None, classic, as_classic, 2),
+            (Some(&stock), of_settings(), as_classic, 2),
+            (Some(&renamed), of_settings(), ["first", "second"], 2),
+            (Some(&stock), supplied, ["prefill", "decode"], 2),
+            (Some(&later), of_settings(), as_classic, 1),
+        ];
+        // One recorder for every cell, and what the counter gained since
+        // its last read.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let mut counted = BTreeMap::new();
+        let mut gained = || {
+            let now = selections_by_side(&handle.render());
+            let since = |(line, count): (&(String, String), &u64)| {
+                let before = counted.get(line).copied().unwrap_or(0);
+                (*count != before).then(|| (line.clone(), count - before))
+            };
+            let fresh: BTreeMap<_, _> = now.iter().filter_map(since).collect();
+            counted = now;
+            fresh
+        };
+        for (document, policies, names, written) in cells {
+            let origin = document.map_or("policy", |_| "engine");
+            let cell = format!("{origin}, {written} rows: {names:?}");
+            let registry = one_pair();
+            if let Some(document) = document {
+                let spec = AppliedSpec::validate(document);
+                engine_on(&policies, spec.expect("a valid document"));
+            }
+            let place = || {
+                let placed = || pair_from(&registry, &policies);
+                let pair = metrics::with_local_recorder(&recorder, placed);
+                let pair = pair.expect("the pair is placed");
+                assert_eq!((pair.prefill.url(), pair.decode.url()), (prefill, decode));
+            };
+            // One under each line a placement, untraced and traced.
+            let line = |side: &str, name: &str| ((side.to_owned(), name.to_owned()), 1);
+            let lines = [line("prefill", names[0]), line("decode", names[1])];
+            let lines = BTreeMap::from(lines);
+            place();
+            assert_eq!(gained(), lines, "{cell}, untraced");
+            let rows = cache_trace::scope(true, async {
+                place();
+                traced_rows()
+            })
+            .await;
+            assert_eq!(gained(), lines, "{cell}, traced");
+            let row = |name: &str, worker: &str| -> TracedRow {
+                let (worker, origin) = (worker.to_owned(), origin.to_owned());
+                (name.to_owned(), origin, worker.clone(), vec![worker])
+            };
+            let stated = [row(names[0], prefill), row(names[1], decode)];
+            assert_eq!(rows, stated[..written], "{cell}");
         }
     }
 
