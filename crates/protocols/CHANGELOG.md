@@ -130,15 +130,18 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   body that is not a gzip stream is a `400` (`error.code` `json_parse_error`, the decoder's reason
   in the message). A body under any other coding, or under more than one (in whichever field of a
   repeated header or position of a comma-separated list it stands), is refused before it is read,
-  as a `415` in the gateway's JSON error envelope (`error.code` `json_parse_error`, the first such
-  coding named in the message, at most 64 characters of it, a longer one cut and marked with
-  `...`) with `Accept-Encoding: identity`. It parsed the compressed bytes as JSON and refused them
-  as a `400` with a syntax error. `gunzipped`, `broken_gzip_message`,
-  `undecodable_content_encoding`, `content_encoding_message` and `with_accept_encoding_identity`,
-  behind the `axum` feature, are the decoded request, the message of a broken stream, the
-  header's reading, the 415's message and its header, shared with the gateway's control-plane
-  JSON extractor, which answers the same. The `axum` feature now depends on `flate2` and
-  `futures-core`.
+  as a `415` in the gateway's JSON error envelope (`error.code` `json_parse_error`, the first
+  coding that is neither `identity` nor `gzip` named in the message, at most 64 characters of it,
+  a longer one cut and marked with `...`; `gzip` named more than once is told that a body under
+  more than one `Content-Encoding` is not decoded) with `Accept-Encoding: identity`. It parsed the
+  compressed bytes as JSON and refused them as a `400` with a syntax error. `gunzipped`,
+  `broken_gzip_message`, `undecodable_content_encoding`, `content_encoding_message` and
+  `with_accept_encoding_identity`, behind the `axum` feature, are the decoded request (or the
+  message of its 415), the message of a broken stream, the header's reading, the message of a
+  named coding and the 415's header, shared with the gateway's control-plane JSON extractor,
+  which answers the same. `under_gzip_alone` is whether a request's body is one the extractor
+  decodes (`false` for `gzip` beside another coding or named more than once), for a caller that
+  passes a body on unread. The `axum` feature now depends on `flate2` and `http-body`.
 - Breaking: `ResponseFormat::JsonSchema` carries `Box<JsonSchemaFormat>` and
   `ResponseFormat::StructuralTag` carries `Box<serde_json::Map<String, Value>>`. A format had
   grown from 104 to 128 bytes when the schema kept its description and the structural tag

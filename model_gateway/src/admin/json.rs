@@ -18,9 +18,7 @@ use axum::{
     Json,
 };
 use openai_protocol::{
-    validated::{
-        broken_gzip_message, content_encoding_message, gunzipped, with_accept_encoding_identity,
-    },
+    validated::{broken_gzip_message, gunzipped, with_accept_encoding_identity},
     worker::WorkerErrorResponse,
 };
 use serde::de::DeserializeOwned;
@@ -36,7 +34,7 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let req = gunzipped(req).map_err(|encoding| unsupported_encoding(&encoding))?;
+        let req = gunzipped(req).map_err(unsupported_encoding)?;
         match <Json<T> as FromRequest<S>>::from_request(req, state).await {
             Ok(Json(body)) => Ok(Self(body)),
             Err(rejection) => Err(refuse(rejection)),
@@ -56,7 +54,7 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        let req = gunzipped(req).map_err(|encoding| unsupported_encoding(&encoding))?;
+        let req = gunzipped(req).map_err(unsupported_encoding)?;
         match <Json<T> as OptionalFromRequest<S>>::from_request(req, state).await {
             Ok(Some(Json(body))) => Ok(Some(Self(body))),
             Ok(None) => Ok(None),
@@ -68,12 +66,12 @@ where
 /// The control plane's 415 for a body under a `Content-Encoding` the
 /// gateway does not decode (any but `gzip` alone, which [`gunzipped`]
 /// decodes as the body is read), answered before the body is read, with
-/// `Accept-Encoding: identity`.
-fn unsupported_encoding(encoding: &str) -> Response {
+/// `Accept-Encoding: identity` and the message [`gunzipped`] words.
+fn unsupported_encoding(message: String) -> Response {
     with_accept_encoding_identity(refusal(
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
         "UNSUPPORTED_MEDIA_TYPE",
-        content_encoding_message(encoding),
+        message,
     ))
 }
 

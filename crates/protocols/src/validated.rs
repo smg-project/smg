@@ -16,7 +16,7 @@ use std::borrow::Cow;
 
 #[cfg(feature = "axum")]
 use axum::{
-    body::{Body, BodyDataStream, Bytes},
+    body::{Body, Bytes},
     extract::{
         path::ErrorKind,
         rejection::{
@@ -666,7 +666,7 @@ fn is_mime_parameter(part: &str) -> bool {
 /// one). A JSON extractor reads a body under `gzip` alone through
 /// [`gunzipped`]; under any other coding, or more than one, the compressed
 /// bytes would be parsed as JSON and refused as one, so the header is
-/// answered first, as 415 with this coding named, by both JSON extractors.
+/// answered first, as the 415 [`gunzipped`] words, by both JSON extractors.
 #[cfg(feature = "axum")]
 pub fn undecodable_content_encoding(req: &Request) -> Option<String> {
     req.headers()
@@ -719,13 +719,11 @@ pub fn with_accept_encoding_identity(mut response: Response) -> Response {
     response
 }
 
-/// Whether the request's `Content-Encoding` names `gzip` (or `x-gzip`, the
-/// same coding) and no other coding but `identity`, read as
-/// [`undecodable_content_encoding`] reads it.
+/// Every coding a request's `Content-Encoding` names but `identity`, read
+/// as [`undecodable_content_encoding`] reads the first of them.
 #[cfg(feature = "axum")]
-fn names_gzip_alone(req: &Request) -> bool {
-    let mut codings = req
-        .headers()
+fn content_codings(req: &Request) -> impl Iterator<Item = String> + '_ {
+    req.headers()
         .get_all(CONTENT_ENCODING)
         .iter()
         .flat_map(|value| {
@@ -734,10 +732,39 @@ fn names_gzip_alone(req: &Request) -> bool {
                 .map(|coding| coding.trim().to_string())
                 .collect::<Vec<_>>()
         })
-        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"));
-    codings.next().is_some_and(|coding| {
-        coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip")
-    }) && codings.next().is_none()
+        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+}
+
+/// The message of the 415 for a `Content-Encoding` that names `gzip` more
+/// than once and no other coding: each name is a coding the gateway reads,
+/// a body under more than one is not.
+#[cfg(feature = "axum")]
+const MORE_THAN_ONE_CODING: &str =
+    "A body under more than one Content-Encoding is not decoded: send the JSON body unencoded";
+
+/// How many times a request's `Content-Encoding` names `gzip` (`x-gzip` is
+/// the same coding), or the message of the 415 for the first coding that is
+/// neither `identity` nor `gzip`.
+#[cfg(feature = "axum")]
+fn gzip_codings(req: &Request) -> Result<usize, String> {
+    let mut gzips = 0_usize;
+    for coding in content_codings(req) {
+        if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+            return Err(content_encoding_message(&coding));
+        }
+        gzips += 1;
+    }
+    Ok(gzips)
+}
+
+/// Whether a request's body is one [`gunzipped`] decodes: its
+/// `Content-Encoding` names `gzip` once and no other coding but `identity`.
+/// It is `false` for `gzip` beside another coding and for `gzip` named more
+/// than once, the headers [`gunzipped`] refuses: a caller that passes a body
+/// on unread asks this before it hands a request to a JSON extractor.
+#[cfg(feature = "axum")]
+pub fn under_gzip_alone(req: &Request) -> bool {
+    matches!(gzip_codings(req), Ok(1))
 }
 
 /// A body that is not the gzip stream its header names: the decoder's reason.
@@ -757,27 +784,33 @@ impl std::error::Error for BrokenGzip {}
 
 /// A gzip body decoded as its bytes arrive: each read of the wire is handed
 /// to the decoder a step at a time, and what the decoder gives back is the
-/// next chunk of this stream. Whoever reads the stream under a limit
-/// therefore counts the decoded bytes while they are made: a body that
-/// decodes past the limit is stopped a step past it, and neither the bytes
-/// of the wire nor the whole decoded body is held here.
+/// next frame of this body. Whoever reads the body under a limit therefore
+/// counts the decoded bytes while they are made: a body that decodes past
+/// the limit is stopped a step past it, and neither the bytes of the wire
+/// nor the whole decoded body is held here.
+///
+/// It is a body of its own, not a stream handed to [`Body::from_stream`]:
+/// the framework boxes the error of a body once and the error of a stream
+/// twice, and its extractors look for the payload limit's error at the
+/// depth of a body.
 #[cfg(feature = "axum")]
 struct Gunzipped {
-    wire: BodyDataStream,
+    wire: Body,
     /// What is left of the last read of the wire.
     read: Bytes,
-    /// `None` once the stream ended or failed.
+    /// `None` once the body ended or failed.
     decoder: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
 }
 
 #[cfg(feature = "axum")]
-impl futures_core::Stream for Gunzipped {
-    type Item = Result<Bytes, BoxError>;
+impl http_body::Body for Gunzipped {
+    type Data = Bytes;
+    type Error = BoxError;
 
-    fn poll_next(
+    fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
         use std::task::Poll;
 
         let this = &mut *self;
@@ -787,13 +820,18 @@ impl futures_core::Stream for Gunzipped {
             };
             if this.read.is_empty() {
                 let wire = std::pin::Pin::new(&mut this.wire);
-                match std::task::ready!(futures_core::Stream::poll_next(wire, cx)) {
-                    Some(Ok(read)) => {
-                        this.read = read;
+                match std::task::ready!(http_body::Body::poll_frame(wire, cx)) {
+                    Some(Ok(frame)) => {
+                        // A frame of trailers holds no byte of the stream.
+                        if let Ok(read) = frame.into_data() {
+                            this.read = read;
+                        }
                         continue;
                     }
-                    // The wire's own failure, at the depth a plain body's
-                    // read meets it: a body over the payload limit stays one.
+                    // The wire's own failure, handed on as the wire gave it:
+                    // this body's error is boxed once, as the wire's was, so
+                    // a wire over the payload limit reads as a plain body
+                    // over it does.
                     Some(Err(err)) => {
                         this.decoder = None;
                         return Poll::Ready(Some(Err(err.into_inner())));
@@ -805,24 +843,26 @@ impl futures_core::Stream for Gunzipped {
                         return Poll::Ready(match ended {
                             Err(err) => Some(Err(BrokenGzip(err).into())),
                             Ok(()) if rest.is_empty() => None,
-                            Ok(()) => Some(Ok(Bytes::from(rest))),
+                            Ok(()) => Some(Ok(http_body::Frame::data(Bytes::from(rest)))),
                         });
                     }
                 }
             }
             match std::io::Write::write(decoder, &this.read) {
-                // No byte taken of bytes that are left: they stand behind
-                // the end of the stream and are no member of it.
+                // A decoder that takes no byte of a read that is not empty
+                // would be asked again without end: the read fails instead.
+                // (Bytes behind the end of a stream do not come here: they
+                // are read as the head of a next member and fail as one.)
                 Ok(0) => {
                     this.decoder = None;
-                    let trailing = std::io::Error::other("bytes behind the end of the stream");
-                    return Poll::Ready(Some(Err(BrokenGzip(trailing).into())));
+                    let stalled = std::io::Error::other("the decoder took no byte of the body");
+                    return Poll::Ready(Some(Err(BrokenGzip(stalled).into())));
                 }
                 Ok(taken) => {
                     bytes::Buf::advance(&mut this.read, taken);
                     let chunk = std::mem::take(decoder.get_mut());
                     if !chunk.is_empty() {
-                        return Poll::Ready(Some(Ok(Bytes::from(chunk))));
+                        return Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))));
                     }
                 }
                 Err(err) => {
@@ -839,27 +879,29 @@ impl futures_core::Stream for Gunzipped {
 /// that decodes as it is read and without its `Content-Encoding` and
 /// `Content-Length` headers. The decoded bytes are counted by the limit
 /// the extractor reads a plain body under, so a body that decodes past it
-/// is refused as a plain body over it is; a body that is not a gzip stream
-/// fails that read, see [`broken_gzip_message`]. The error is the first
-/// coding of a header the gateway does not decode: any other coding, or
-/// more than one.
+/// is refused as a plain body over it is, and so is one whose wire crosses
+/// the limit first; a body that is not a gzip stream fails that read, see
+/// [`broken_gzip_message`]. The error is the message of the 415 for a
+/// header the gateway does not decode: [`content_encoding_message`] of the
+/// first coding that is neither `identity` nor `gzip` (`x-gzip` is `gzip`),
+/// or, where `gzip` alone is named more than once, that a body under more
+/// than one coding is not decoded.
 #[cfg(feature = "axum")]
 pub fn gunzipped(req: Request) -> Result<Request, String> {
-    let Some(encoding) = undecodable_content_encoding(&req) else {
-        return Ok(req);
-    };
-    if !names_gzip_alone(&req) {
-        return Err(encoding);
+    match gzip_codings(&req)? {
+        0 => return Ok(req),
+        1 => {}
+        _ => return Err(MORE_THAN_ONE_CODING.to_string()),
     }
     let (mut parts, body) = req.into_parts();
     parts.headers.remove(CONTENT_ENCODING);
     parts.headers.remove(CONTENT_LENGTH);
     let decoded = Gunzipped {
-        wire: body.into_data_stream(),
+        wire: body,
         read: Bytes::new(),
         decoder: Some(flate2::write::MultiGzDecoder::new(Vec::new())),
     };
-    Ok(Request::from_parts(parts, Body::from_stream(decoded)))
+    Ok(Request::from_parts(parts, Body::new(decoded)))
 }
 
 /// The message of the 400 for a body that is not the gzip stream its
@@ -935,12 +977,12 @@ where
         // The request is bound anew only here: a request without the
         // header is not moved.
         if undecodable_content_encoding(&req).is_some() {
-            req = gunzipped(req).map_err(|encoding| {
+            req = gunzipped(req).map_err(|message| {
                 with_accept_encoding_identity(rejection(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "json_parse_error",
                     None,
-                    content_encoding_message(&encoding),
+                    message,
                 ))
             })?;
         }
@@ -1324,21 +1366,30 @@ mod tests {
     /// 415 in the envelope (`json_parse_error`, the header in the message,
     /// `Accept-Encoding: identity` on the answer) before the body is read, in
     /// whichever field of a repeated header or position of a comma-separated
-    /// list the encoding stands (the first undecoded coding is the one named);
-    /// `identity`, the one encoding that is none, alone or repeated in a list,
-    /// is read as the plain body it is.
+    /// list the encoding stands (the first coding that is neither `identity`
+    /// nor `gzip` is the one named, and `gzip` named more than once is told
+    /// that a body under more than one coding is not decoded); `identity`,
+    /// the one encoding that is none, alone or repeated in a list, is read as
+    /// the plain body it is.
     #[tokio::test]
     async fn a_content_encoding_the_gateway_does_not_decode_is_a_415_before_the_body_is_read() {
-        for (fields, accepted, named) in [
-            (&["br"][..], false, "br"),
-            (&["br, gzip"][..], false, "br"),
-            (&["gzip, br"][..], false, "gzip"),
-            (&["gzip", "gzip"][..], false, "gzip"),
-            (&["identity", "br"][..], false, "br"),
-            (&["identity, br"][..], false, "br"),
-            (&["identity"][..], true, ""),
-            (&["identity, identity"][..], true, ""),
-            (&["Identity , identity"][..], true, ""),
+        let names = |coding: &str| {
+            format!("Content-Encoding `{coding}` is not decoded: send the JSON body unencoded")
+        };
+        let more_than_one =
+            "A body under more than one Content-Encoding is not decoded: send the JSON body unencoded";
+        for (fields, accepted, message) in [
+            (&["br"][..], false, names("br")),
+            (&["br, gzip"][..], false, names("br")),
+            (&["gzip, br"][..], false, names("br")),
+            (&["x-gzip", "deflate, br"][..], false, names("deflate")),
+            (&["gzip", "gzip"][..], false, more_than_one.to_string()),
+            (&["gzip, x-gzip"][..], false, more_than_one.to_string()),
+            (&["identity", "br"][..], false, names("br")),
+            (&["identity, br"][..], false, names("br")),
+            (&["identity"][..], true, String::new()),
+            (&["identity, identity"][..], true, String::new()),
+            (&["Identity , identity"][..], true, String::new()),
         ] {
             let encoding = fields.join(" + ");
             let mut request = Request::builder()
@@ -1383,11 +1434,9 @@ mod tests {
                 body["error"]["code"], "json_parse_error",
                 "{encoding}: {body}"
             );
-            assert!(
-                body["error"]["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains(named),
+            assert_eq!(
+                body["error"]["message"].as_str().unwrap_or(""),
+                message,
                 "{encoding}: {body}"
             );
         }
@@ -1429,6 +1478,42 @@ mod tests {
         }
     }
 
+    /// [`under_gzip_alone`] is true for each header [`gunzipped`] decodes a
+    /// body under and for no other: not without a coding, not for a header
+    /// it refuses (`gzip` beside another coding, `gzip` named twice).
+    #[test]
+    fn under_gzip_alone_is_true_where_the_body_is_decoded_and_nowhere_else() {
+        for (encodings, decoded) in [
+            (&["gzip"][..], true),
+            (&["x-gzip"][..], true),
+            (&["identity", "gzip"][..], true),
+            (&["gzip, identity"][..], true),
+            (&[][..], false),
+            (&["identity"][..], false),
+            (&["br"][..], false),
+            (&["gzip, br"][..], false),
+            (&["br, gzip"][..], false),
+            (&["gzip", "gzip"][..], false),
+            (&["gzip, x-gzip"][..], false),
+        ] {
+            let mut request = Request::builder().uri("/");
+            for encoding in encodings {
+                request = request.header("content-encoding", *encoding);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(under_gzip_alone(&request), decoded, "{encodings:?}");
+            // As the decoder itself reads the header: a request it decodes
+            // has lost the header it named the coding in.
+            let read_decoded = gunzipped(request).is_ok_and(|read| {
+                !encodings.is_empty() && !read.headers().contains_key("content-encoding")
+            });
+            assert_eq!(
+                read_decoded, decoded,
+                "{encodings:?}: as gunzipped reads it"
+            );
+        }
+    }
+
     /// A body under `gzip` alone (`x-gzip` is the same coding, `identity` is
     /// none) is decoded and read as the JSON it holds, validated as a plain
     /// body is; the members of one stream are one body.
@@ -1462,8 +1547,8 @@ mod tests {
     }
 
     /// A body that is not the gzip stream its header names (plain text, a
-    /// stream cut short, a stream whose checksum does not match, no byte at
-    /// all) is a 400 that says so.
+    /// stream cut short, a stream whose checksum does not match, a stream
+    /// with bytes behind its end, no byte at all) is a 400 that says so.
     #[tokio::test]
     async fn a_body_that_is_not_the_gzip_stream_its_header_names_is_a_400_that_says_so() {
         let whole = gzip(br#"{"value":0.5,"name":"x"}"#);
@@ -1476,6 +1561,11 @@ mod tests {
             ("cut in its data", whole[..whole.len() / 2].to_vec()),
             ("plain text", br#"{"value":0.5,"name":"x"}"#.to_vec()),
             ("a wrong checksum", wrong_sum),
+            ("a few bytes behind its end", [&whole[..], b"abc"].concat()),
+            (
+                "more bytes than a head behind its end",
+                [&whole[..], b"0123456789abcdef"].concat(),
+            ),
             ("an empty body", Vec::new()),
         ] {
             let (status, body) = extract_encoded(&["gzip"], body)

@@ -1,13 +1,16 @@
 use axum::{
     body::Body,
     http::{
-        header::{ACCEPT_ENCODING, CONTENT_TYPE},
+        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
         Request, StatusCode,
     },
     routing::post,
     Router,
 };
-use openai_protocol::worker::{WorkerErrorResponse, WorkerSpec};
+use openai_protocol::{
+    validated::{ValidatedJson, ValueBody},
+    worker::{WorkerErrorResponse, WorkerSpec},
+};
 use tower::ServiceExt;
 
 use super::*;
@@ -102,7 +105,12 @@ async fn a_content_encoding_the_gateway_does_not_decode_is_a_415_on_both_forms()
         ("/workers", &["br"][..], "br"),
         ("/optional", &["br"][..], "br"),
         ("/workers", &["identity", "br"][..], "br"),
-        ("/workers", &["gzip", "br"][..], "gzip"),
+        ("/workers", &["gzip", "br"][..], "`br` is not decoded"),
+        (
+            "/optional",
+            &["gzip", "gzip"][..],
+            "A body under more than one Content-Encoding is not decoded",
+        ),
     ] {
         let (status, accept, text) =
             send_encoded(path, encodings, Some("application/json"), b"{}").await;
@@ -255,4 +263,57 @@ async fn a_body_without_the_json_content_type_is_a_400_in_the_envelope() {
     let refusal = envelope(body, &text);
     assert_eq!(refusal.code, "BAD_REQUEST");
     assert!(refusal.error.contains("Content-Type"), "{}", refusal.error);
+}
+
+/// A chunked body under `gzip` whose wire crosses the payload limit before
+/// its decoded bytes do (members that hold no byte) is the 413 of its plain
+/// twin through both JSON extractors, behind the limit layers as the server
+/// lays them: the decoding body hands the limit's error on at the depth the
+/// extractors look for it.
+#[tokio::test]
+async fn a_gzip_wire_that_crosses_the_payload_limit_is_the_413_of_a_plain_body() {
+    /// A gzip member that holds no byte (`gzip -9n` of nothing).
+    const EMPTY_MEMBER: [u8; 20] = [
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    const LIMIT: usize = 64;
+    let app = Router::new()
+        .route(
+            "/control",
+            post(|AdminJson(_): AdminJson<serde_json::Value>| async { "ok" }),
+        )
+        .route(
+            "/data",
+            post(|ValidatedJson(_): ValidatedJson<ValueBody>| async { "ok" }),
+        )
+        .layer(crate::middleware::RequestBodyLimitLayer::new(LIMIT))
+        .layer(axum::extract::DefaultBodyLimit::max(LIMIT));
+    // Frames without a declared length: the limit meets them as they are read.
+    let chunked = |uri: &str, frame: &'static [u8], gzip: bool| {
+        let frames = vec![Ok::<_, std::convert::Infallible>(frame); 2 * LIMIT / frame.len()];
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(CONTENT_TYPE, "application/json");
+        if gzip {
+            request = request.header(CONTENT_ENCODING, "gzip");
+        }
+        request
+            .body(Body::from_stream(futures_util::stream::iter(frames)))
+            .unwrap_or_default()
+    };
+    for uri in ["/control", "/data"] {
+        for (what, frame, gzip) in [
+            ("a plain body", &b"                    "[..], false),
+            ("a wire of empty members", &EMPTY_MEMBER[..], true),
+        ] {
+            let Ok(response) = app.clone().oneshot(chunked(uri, frame, gzip)).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{uri}: {what}"
+            );
+        }
+    }
 }
