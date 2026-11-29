@@ -261,7 +261,8 @@ capture on, and they are independent of each other. A request header asks for it
 
   `attempt` counts the request's dispatches from 0, `origin` is `policy` or the routing-key branch
   that placed the request, `worker` is the URL of the worker that selection chose (the last one is
-  the response's `x-smg-routed-worker-id`), and `prediction` is the policy's estimate for that
+  the response's `x-smg-routed-worker-id`, which a gateway started with `--debug-headers` sends),
+  and `prediction` is the policy's estimate for that
   worker: on the event index `overlap_blocks` of `request_blocks`, on the approximate tree
   `matched_units` of `input_units` with the `credited_units` the chosen worker is expected to have
   cached.

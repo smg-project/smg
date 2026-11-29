@@ -410,6 +410,8 @@ class RouterArgs:
     control_plane_api_keys_file: str | None = None
     control_plane_audit_enabled: bool = False
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
+    # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
+    debug_headers: bool = False
     decode_expected_workers: int | None = None
     decode_min_ready_percent: int | None = None
     decode_min_ready_workers: int | None = None
@@ -2001,6 +2003,18 @@ class RouterArgs:
                 " space- or comma-separated (e.g. client_addr worker response_bytes, or"
                 " client_addr,worker as the Rust CLI takes it). Without this flag the record"
                 " keeps the fields it has always had."
+            ),
+        )
+        logging_group.add_argument(
+            f"--{prefix}debug-headers",
+            action="store_true",
+            default=RouterArgs.debug_headers,
+            help=(
+                "Send the response headers that describe how a request was served: the worker"
+                " it went to (x-smg-routed-worker-id) and the parser that read the answer"
+                " (x-smg-parser). Off by default: the worker's header is its address, which a"
+                " client outside the deployment should not see. The access log records the"
+                " worker either way under --access-log-fields worker."
             ),
         )
 

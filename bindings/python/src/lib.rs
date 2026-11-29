@@ -558,6 +558,7 @@ struct Router {
     control_plane_api_keys_file: Option<String>,
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
+    debug_headers: bool,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
     decode_min_ready_workers: Option<usize>,
@@ -1584,6 +1585,7 @@ impl Router {
             .rdma_slot_ttl_s(self.rdma_slot_ttl_s)
             .log_mm_timing(self.log_mm_timing)
             .access_log_fields(access_log_fields)
+            .debug_headers(self.debug_headers)
             .routing_key_override(config::RoutingKeyOverrideConfig {
                 enabled: self.routing_key_override,
                 eviction_interval_secs: self.eviction_interval_secs,
@@ -1656,6 +1658,7 @@ impl Router {
         control_plane_api_keys_file = None,
         control_plane_auth = None,
         cors_allowed_origins = vec![],
+        debug_headers = false,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
         decode_min_ready_workers = None,
@@ -1887,6 +1890,7 @@ impl Router {
         control_plane_api_keys_file: Option<String>,
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
+        debug_headers: bool,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
         decode_min_ready_workers: Option<usize>,
@@ -2174,6 +2178,7 @@ impl Router {
             control_plane_api_keys_file,
             control_plane_auth,
             cors_allowed_origins,
+            debug_headers,
             decode_expected_workers,
             decode_min_ready_percent,
             decode_min_ready_workers,

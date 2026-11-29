@@ -1231,6 +1231,15 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
+    /// Send the response headers that describe how a request was served:
+    /// the worker it went to (x-smg-routed-worker-id) and the parser that
+    /// read the answer (x-smg-parser). Off by default: the worker's header is
+    /// its address, which a client outside the deployment should not see. The
+    /// access log records the worker either way under
+    /// --access-log-fields worker
+    #[arg(long, default_value_t = false, help_heading = "Logging")]
+    debug_headers: bool,
+
     // ==================== Prometheus Metrics ====================
     /// Port to expose Prometheus metrics (at least 1). Each listener (--port,
     /// --prometheus-port, --health-check-port, --mesh-port) needs its own
@@ -4877,6 +4886,20 @@ mod tests {
         assert_eq!(server_config.router_config.mm_turbojpeg, None);
         assert!(!server_config.router_config.log_mm_timing);
         assert!(!server_config.router_config.mm_allow_private_media_hosts);
+    }
+
+    /// `--debug-headers` turns the routed worker's response header on, in
+    /// both configs; without it the header stays off.
+    #[test]
+    fn debug_headers_flow_into_both_configs() {
+        let cli = cli_args_from(&["--debug-headers"]);
+        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
+        assert!(router_config.debug_headers);
+        let server_config = cli.to_server_config(router_config).unwrap();
+        assert!(server_config.router_config.debug_headers);
+
+        let unset = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!unset.debug_headers);
     }
 
     /// `--access-log-fields` takes the record's optional fields by name,

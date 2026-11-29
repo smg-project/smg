@@ -93,6 +93,8 @@ async fn gateway_over(
         .worker_startup_check_interval_secs(1)
         .build_unchecked();
     config.health_check.disable_health_check = true;
+    // The cases read which worker served a request off its answer.
+    config.debug_headers = true;
     turned(&mut config);
     if let Some(sample) = sample {
         sampled(&mut config, sample);

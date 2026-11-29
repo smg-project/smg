@@ -95,6 +95,7 @@ const PLAIN: &[&str] = &[
     "log_dir",
     "log_level",
     "access_log_fields",
+    "debug_headers",
     "jemalloc_prof_dir",
     "request_id_headers",
     "storage_context_headers",

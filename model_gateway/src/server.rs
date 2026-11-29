@@ -1668,6 +1668,7 @@ pub fn build_apps(
             request_id_headers.clone(),
             cors_allowed_origins.clone(),
             access_log_fields,
+            app_state.context.router_config.debug_headers,
         )
         .with_state(Arc::clone(&app_state))
     };
@@ -1723,6 +1724,10 @@ fn own_request_id_layer(
 /// not-found fallback goes in first. Registered after the layers, unknown
 /// routes ran outside all of them: no log line, no metric (the metrics layer
 /// already labels them `other`), no `x-request-id`, no CORS headers.
+///
+/// `debug_headers` keeps the debug headers on the responses (the routed
+/// worker's and the parser's, `--debug-headers`); without it they leave no
+/// response.
 fn attach_edge_layers<S>(
     app: Router<S>,
     max_payload_size: usize,
@@ -1730,6 +1735,7 @@ fn attach_edge_layers<S>(
     request_id_headers: Vec<String>,
     cors_allowed_origins: Vec<String>,
     access_log_fields: middleware::AccessLogFields,
+    debug_headers: bool,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -1740,7 +1746,10 @@ where
         // once per layer call and a request clones the boxed stack at every
         // level, so one call costs one level where seven cost seven (and
         // their clones). Outermost first: the request id; the HTTP metrics;
-        // the access log; the trace context on the response; the Messages
+        // the debug headers (the routed worker, the parser), removed unless
+        // `debug_headers` (outside the access log, which reads the worker
+        // first); the access log; the trace
+        // context on the response; the Messages
         // envelope outside the body-size limit (a declared over-limit length
         // is refused by the limit layer before any route layer runs, and
         // still leaves in the envelope); the payload limit on the request
@@ -1751,6 +1760,9 @@ where
             tower::ServiceBuilder::new()
                 .layer(middleware::RequestIdLayer::new(request_id_headers))
                 .layer(middleware::HttpMetricsLayer::new(inflight_tracker))
+                .layer(tower::util::MapResponseLayer::new(
+                    middleware::debug_headers(debug_headers),
+                ))
                 .layer(middleware::create_logging_layer(access_log_fields))
                 .layer(tower::util::MapResponseLayer::new(
                     middleware::trace_context_on_response,
@@ -3965,6 +3977,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         for (path, status) in [("/known", StatusCode::OK), ("/nope", StatusCode::NOT_FOUND)] {
             let response = app
@@ -3982,6 +3995,74 @@ mod tests {
                 response.headers().contains_key("x-request-id"),
                 "{path} skipped the edge middleware"
             );
+        }
+    }
+
+    /// The headers a router describes its serving by (the worker's address,
+    /// the parser that read the answer) leave the gateway only under
+    /// `--debug-headers`; the edge removes them otherwise, whatever route set
+    /// them. A client's `X-SMG-Parser` request header still reaches the route.
+    #[tokio::test]
+    async fn the_debug_headers_leave_only_under_debug_headers() {
+        use axum::{body::Body, http::HeaderMap, response::IntoResponse};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        const WORKER: &str = "grpc://10.0.0.7:8080@3";
+        for debug_headers in [false, true] {
+            let app = attach_edge_layers(
+                Router::new().route(
+                    "/v1/chat/completions",
+                    post(|headers: HeaderMap| async move {
+                        // The route answers with the parser the request asked for.
+                        let asked = headers["x-smg-parser"].to_str().unwrap().to_owned();
+                        (
+                            [
+                                ("x-smg-routed-worker-id", WORKER.to_owned()),
+                                ("x-smg-parser", "symphony".to_owned()),
+                            ],
+                            asked,
+                        )
+                            .into_response()
+                    }),
+                ),
+                1024,
+                InFlightRequestTracker::new(),
+                vec![],
+                vec![],
+                middleware::AccessLogFields::NONE,
+                debug_headers,
+            );
+            let response = app
+                .oneshot(
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("x-smg-parser", "legacy")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_owned())
+            };
+            assert_eq!(
+                header("x-smg-routed-worker-id"),
+                debug_headers.then(|| WORKER.to_owned()),
+                "debug_headers {debug_headers}"
+            );
+            assert_eq!(
+                header("x-smg-parser"),
+                debug_headers.then(|| "symphony".to_owned()),
+                "debug_headers {debug_headers}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "legacy", "the request header reached the route");
         }
     }
 
@@ -4038,6 +4119,7 @@ mod tests {
                 vec![],
                 vec![],
                 middleware::AccessLogFields::NONE,
+                false,
             );
             let response = app
                 .oneshot(
@@ -4114,6 +4196,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         let request = http::Request::builder()
             .method("POST")
@@ -4961,6 +5044,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         for (method, path, version, status, messages_shape) in [
             (
@@ -5136,6 +5220,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         // Chunked: only the body read can discover the overrun.
         chunked_over_limit_post_is_refused_at_the_limit(app.clone()).await;
@@ -5218,6 +5303,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         chunked_over_limit_post_is_refused_at_the_limit(app).await;
     }
@@ -5239,6 +5325,7 @@ mod tests {
                 vec![],
                 origins,
                 middleware::AccessLogFields::NONE,
+                false,
             );
             let mut request = http::Request::builder()
                 .method(if preflight { "OPTIONS" } else { "GET" })
