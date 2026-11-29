@@ -548,6 +548,18 @@ jobs:
           source "$HOME/.cargo/env"
           bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}
 
+      # The gateway's integration tests once more, with Grand Central placing
+      # every request. The value turns Grand Central on in each context the
+      # test harness builds (model_gateway/test_harness), so a test binary
+      # runs on the engine with no change to its tests. Nothing is built
+      # again. The unit shard is left out: no unit test builds such a context.
+      - name: Run the gateway's tests with Grand Central on
+        if: startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'
+        timeout-minutes: ${{ matrix.test_timeout }}
+        run: |
+          source "$HOME/.cargo/env"
+          SMG_TEST_GRAND_CENTRAL=on bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}
+
       # The example controller where a user stands: its own script writes it
       # outside the workspace as a repository of its own, with the crate
       # named by git as the guide's line names it and the repository's lock.
