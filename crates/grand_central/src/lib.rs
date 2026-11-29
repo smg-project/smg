@@ -107,6 +107,12 @@
 //!   follows a controller's worker list with. It dials the controller,
 //!   keeps the watcher's watch open, waits and dials again after an error,
 //!   and goes to the leader a replica names.
+//! - Behind the same feature, the link keeper
+//!   (`service::worker_follower::LinkKeeper`): the task of a gateway that
+//!   asks a controller for its decisions. It keeps the gateway's one link
+//!   dialed, dials it again in place after a session's end, and follows
+//!   the same watch on the link's channel, under one session of the
+//!   gateway's name.
 //! - Behind the `worker-host` feature, a replica's worker objects
 //!   (`worker_host`): one object of the worker crate for every row of the
 //!   membership store, in a registry the host hands in, built, replaced and

@@ -3,7 +3,8 @@
 //! workers.
 //!
 //! `worker_follower` is the task a gateway follows a controller's worker
-//! list with.
+//! list with, and the keeper of the link a gateway asks its decisions
+//! over.
 
 #[cfg(feature = "client")]
 pub mod client;

@@ -119,11 +119,19 @@ impl Link {
     /// as a watch does, so the keepalive is what ends a session whose
     /// controller went silent.
     pub async fn connect(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
-        let link = Self {
-            shared: Shared::new(),
-        };
+        let link = Self::idle();
         link.redial(endpoint, gateway_id).await?;
         Ok(link)
+    }
+
+    /// A link that never had a session, for a holder that shares it ahead
+    /// of its first dial ([`Self::redial`]). Until a session stands an ask
+    /// answers [`DecisionUnavailable::Ended`] and a report waits in the
+    /// line ([`Self::queue_frame`]).
+    pub(crate) fn idle() -> Self {
+        Self {
+            shared: Shared::new(),
+        }
     }
 
     /// Opens the link's next session at `endpoint`, as [`Self::connect`]
@@ -178,7 +186,9 @@ impl Link {
         }
     }
 
-    /// The welcome of the session that stands, or of the last one.
+    /// The welcome of the session that stands, or of the last one. A link
+    /// that never had a session answers a welcome that states nothing:
+    /// every field reads zero, its protocol among them.
     pub fn welcome(&self) -> Arc<Welcome> {
         Arc::clone(&self.shared.state.lock().welcome)
     }
@@ -188,12 +198,13 @@ impl Link {
         self.shared.stands()
     }
 
-    /// Why the last session ended, and none while one stands. The first
-    /// cause is kept, including the whole status of the session or decide
-    /// stream. A clean end reads as an `OK` status that names the stream.
-    /// A frame below the term floor, a replica that stopped leading, an
-    /// empty answer, a full report queue or the link's next dial
-    /// ([`Error::Redialed`]) can also end a session.
+    /// Why the last session ended, and none while one stands. None too
+    /// where the link never had a session: a dial that fails writes no
+    /// cause. The first cause is kept, including the whole status of the
+    /// session or decide stream. A clean end reads as an `OK` status that
+    /// names the stream. A frame below the term floor, a replica that
+    /// stopped leading, an empty answer, a full report queue or the link's
+    /// next dial ([`Error::Redialed`]) can also end a session.
     pub fn ended(&self) -> Option<Arc<Error>> {
         self.shared.state.lock().ended.clone()
     }
