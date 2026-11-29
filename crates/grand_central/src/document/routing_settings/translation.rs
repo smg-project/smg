@@ -149,11 +149,13 @@ pub(super) fn presets(config: &RoutingSettings) -> Result<Planned<'_>, RoutingSe
 /// sides over their three phases.
 ///
 /// `None` where the document plans one family: a regular configuration of
-/// one router, the encode mode of one router, a pair mode of one router
-/// over gRPC or ZMQ, and a regular configuration under the manual policy
-/// ([`manual_alone`]). A pair mode whose two sides are manual is planned,
-/// under the one rule. A gateway of one router in the encode mode counts
+/// one router, the encode mode of one router, and a pair mode of one router
+/// over gRPC or ZMQ. A gateway of one router in the encode mode counts
 /// tokens with no worker, so its document binds no single request.
+///
+/// The manual policy is planned as every other is. On both sides of a pair
+/// it runs under the binding's one rule, in a regular configuration of many
+/// routers too, where each side takes the main policy.
 ///
 /// A gateway of many routers outside the encode mode plans its three sides
 /// ahead of this plan ([`three_sided`]), and this one stands where that
@@ -163,9 +165,7 @@ pub(super) fn both_families(
 ) -> Result<Option<Planned<'_>>, RoutingSettingsError> {
     let (mode, main) = (&config.mode, &config.policy);
     let (both, encode) = match mode {
-        ModeSettings::Regular | ModeSettings::Provider(_) => {
-            (config.enable_igw && !manual_alone(mode, main), None)
-        }
+        ModeSettings::Regular | ModeSettings::Provider(_) => (config.enable_igw, None),
         ModeSettings::PrefillDecode {
             prefill_policy: _,
             decode_policy: _,
@@ -195,14 +195,15 @@ pub(super) fn both_families(
 ///
 /// `None` for a gateway of one router, which mounts that router under the
 /// encode mode alone, and for the encode mode, whose plan of two families
-/// is this one already. `None` too for a regular configuration under the
-/// manual policy, which plans its single requests alone ([`manual_alone`]).
-/// A setting with no document under three sides leaves the plan where it
-/// is written, as one manual side of the pair's two does.
+/// is this one already. A setting with no document under three sides
+/// leaves the plan where it is written, as one manual side of the pair's
+/// two does.
 ///
 /// The manual policy on both sides of the pair is planned. Its rule places
 /// the pair's two sides, each by its own session, and the encode side
-/// places an item by its own policy.
+/// places an item by its own policy. A regular configuration under the
+/// manual policy is such a pair: each side takes the main policy, as the
+/// gateway's own routing gives it to a side that names none.
 ///
 /// The plan reads three of the settings and takes them as they are: the
 /// mode, the main policy, and whether the gateway is one of many routers.
@@ -212,21 +213,10 @@ pub(super) fn three_sided<'a>(
     many_routers: bool,
 ) -> Result<Option<Planned<'a>>, RoutingSettingsError> {
     let encode_mode = matches!(mode, ModeSettings::EncodePrefillDecode { .. });
-    if !many_routers || encode_mode || manual_alone(mode, main) {
+    if !many_routers || encode_mode {
         return Ok(None);
     }
     families(mode, main, Some(&ENCODE_DEFAULT)).map(Some)
-}
-
-/// Whether the settings are a regular configuration under the manual
-/// policy, by their mode and their main policy. Its picker leaves the
-/// placement to the binding's session rule, and this module does not plan
-/// its pairs beside its single requests yet: such a gateway of many
-/// routers plans its single requests alone, under the plan of two families
-/// as under the plan of three sides.
-fn manual_alone(mode: &ModeSettings, main: &PolicySettings) -> bool {
-    let regular = matches!(mode, ModeSettings::Regular | ModeSettings::Provider(_));
-    regular && matches!(main, PolicySettings::Manual { .. })
 }
 
 /// The plan of two families: the pair's sides under one binding over their

@@ -49,7 +49,9 @@ fn the_default_document_of_many_routers_binds_three_sides_ahead_of_single_worker
 
 #[test]
 fn many_routers_say_each_family_as_its_own_configuration_does() {
-    for name in PRESETS.iter().copied().filter(|name| *name != "manual") {
+    // Every policy, the manual one among them: its rule places a pair's two
+    // sides as it places a single request, each by its own session.
+    for name in PRESETS.iter().copied() {
         let regular = config(at_flag_defaults(name));
         let pair = RoutingSettings {
             mode: pair_mode(None, None),
