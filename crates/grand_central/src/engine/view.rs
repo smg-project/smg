@@ -573,7 +573,10 @@ pub struct AffinityRows<'a> {
     /// The pool's warming rows, ascending, by the warm-up stage's rule as
     /// the host applied it: the thin whatever the fleet's age, else the
     /// young unless every row is young. The in-process engine names none
-    /// while the model's index of cache events holds no block.
+    /// while the model's index of cache events holds no block, and none
+    /// under a tree index for a profile that reads its holders in a tree
+    /// alone: a scorer of it reads sent prefixes, and no stage of it reads
+    /// a request's holders from the cache events.
     pub warming: &'a [u32],
     /// The warming rows are the thin.
     pub thin: bool,

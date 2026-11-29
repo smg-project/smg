@@ -517,7 +517,7 @@ fn engines(shape: &[usize]) -> (Arc<[Arc<dyn Worker>]>, Vec<usize>) {
 #[test]
 fn a_prompts_holder_outside_the_places_is_not_handed() {
     for workers in [8_u32, 32] {
-        let engine = preset("cache_aware");
+        let engine = InProcess::new(keyed_cache_aware(1));
         let list = pool(workers as usize);
         let members = PublishedList::new(Arc::clone(&list));
         let tokens: Vec<u32> = (0..1_024).collect();
@@ -562,7 +562,7 @@ fn a_prompts_holder_outside_the_places_is_not_handed() {
 /// `select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_handed_its_prompts_holder_among_its_places() {
-    let engine = preset("cache_aware");
+    let engine = InProcess::new(keyed_cache_aware(1));
     let list = pool(64);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..1_024).collect();
@@ -603,14 +603,15 @@ fn a_held_request_over_its_thresholds_everywhere_is_steered_among_its_places() {
     assert!(pick.targets.iter().all(|target| target.position == 1));
 }
 
-/// The default policy's single request is named the worker its prompt
-/// was sent to. The whole pass reads the engine's record of sent
-/// prefixes, which the pick before it wrote: a prompt goes back to its
-/// worker whatever the request's seed, other prompts are not held to
-/// that worker, and a worker told gone holds no prompt.
+/// Under a hash index and a host that lends no placement map, the default
+/// policy's single request is named the worker its prompt was sent to. The
+/// whole pass reads the engine's record of sent prefixes, which the pick
+/// before it wrote: a prompt goes back to its worker whatever the
+/// request's seed, other prompts are not held to that worker, and a worker
+/// told gone holds no prompt.
 #[test]
 fn the_default_policy_sends_a_prompt_back_to_the_worker_it_was_sent_to() {
-    let engine = preset("cache_aware");
+    let engine = InProcess::new(keyed_cache_aware(1));
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let prompt = |first: u32| (first..first + 1_024).collect::<Vec<u32>>();
@@ -698,6 +699,11 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
 /// sessions rule, a new key placed by the profile's own stages, and
 /// `kept`, the rule's word of a request it places alone.
 pub(crate) fn default_under_sessions(kept: RulePlaced) -> AppliedSpec {
+    AppliedSpec::validate(&under_sessions(kept)).expect("the document validates")
+}
+
+/// [`default_under_sessions`] as a document, before it is applied.
+pub(crate) fn under_sessions(kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let default = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.profiles = default.profiles;
@@ -707,7 +713,71 @@ pub(crate) fn default_under_sessions(kept: RulePlaced) -> AppliedSpec {
     rule.assignment = Assignment::Delegate;
     rule.rule_placed = kept;
     document.generation = 1;
-    AppliedSpec::validate(&document).expect("the document validates")
+    document
+}
+
+/// `document` with a second warm-up stage in its profile `cache_aware`
+/// that rules by another window. No one ruling names that profile's
+/// warming rows, so it is named no row: its decision is handed the column
+/// whole, and can read and write the engine's record of sent prefixes.
+/// Under a tree index a decision that is named its rows reads no record.
+pub(crate) fn handed_whole_of(mut document: PolicySpec) -> PolicySpec {
+    let profile = document.profiles.get_mut("cache_aware");
+    profile.expect("the preset's profile").score.push(
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 1.0,
+            secs: Some(7),
+            ..WarmupSliceParams::default()
+        })
+        .into(),
+    );
+    document
+}
+
+/// The `cache_aware` preset under the generation `number`, its profile
+/// handed its column whole ([`handed_whole_of`]).
+pub(crate) fn whole_cache_aware(number: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = number;
+    let whole = handed_whole_of(document);
+    let spec = AppliedSpec::validate(&whole).expect("the document validates");
+    assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 0);
+    spec
+}
+
+/// `document` under a hash index whose view holds a boundary at every
+/// block, as deep as a request carries hashes. The record of sent prefixes
+/// then holds a request by one key a block, the keys a tree index's record
+/// holds, and a decision that is named its rows can read and write it:
+/// under a tree index such a decision reads no record.
+pub(crate) fn keyed_by_block(mut document: PolicySpec) -> PolicySpec {
+    use crate::{document::spec::IndexKind, policies::cache_aware::Gates};
+
+    // The block size an applied document reads, by its own rule and with
+    // no registry of stages: a case's document may name stages of its own.
+    let block = Gates::of(None, None, document.view.block_size).block_size;
+    let deepest = document.view.max_block_hashes;
+    document.view.boundaries = (1..=deepest).map(|blocks| blocks * block).collect();
+    document.index.entry("*".into()).or_default();
+    for index in document.index.values_mut() {
+        index.kind = IndexKind::Hash;
+    }
+    document
+}
+
+/// The `cache_aware` preset under the generation `number` and a hash index
+/// with a boundary at every block ([`keyed_by_block`]).
+pub(crate) fn keyed_cache_aware(number: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = number;
+    AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates")
+}
+
+/// [`default_under_sessions`] under a hash index with a boundary at every
+/// block ([`keyed_by_block`]).
+pub(crate) fn keyed_under_sessions(kept: RulePlaced) -> AppliedSpec {
+    let keyed = keyed_by_block(under_sessions(kept));
+    AppliedSpec::validate(&keyed).expect("the document validates")
 }
 
 /// What `engine`'s record of sent prefixes holds of the prompt `tokens`
@@ -764,12 +834,13 @@ fn held_at(place: u32) -> Vec<u32> {
     held
 }
 
-/// The default policy under a sessions rule. A key's first request is
-/// placed by the whole decision, and its dispatch makes the key's pin.
-/// The key's next request follows that pin by one worker's record under
-/// either word of the rule: the whole decision does not run, so no
-/// stage is asked and no row is written for its pass. What is kept of
-/// that request's prompt is by the rule's word.
+/// The default policy under a sessions rule and a hash index, over a host
+/// that lends no placement map. A key's first request is placed by the
+/// whole decision, and its dispatch makes the key's pin. The key's next
+/// request follows that pin by one worker's record under either word of
+/// the rule: the whole decision does not run, so no stage is asked and no
+/// row is written for its pass. What is kept of that request's prompt is
+/// by the rule's word.
 ///
 /// Where the rule keeps the request from the profile the record takes
 /// nothing of its prompt, as a gateway's own sticky map keeps a pinned
@@ -789,7 +860,7 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
     // The pinned requests' picks under the rule's word `kept`, a key
     // each.
     let followed = |kept: RulePlaced| {
-        let engine = InProcess::new(default_under_sessions(kept));
+        let engine = InProcess::new(keyed_under_sessions(kept));
         let list = pool(8);
         let members = PublishedList::new(Arc::clone(&list));
         let prompt = |first: u32| (first..first + 1_024).collect::<Vec<u32>>();
@@ -901,7 +972,7 @@ fn the_default_policy_follows_a_sessions_pin_by_one_record() {
 #[test]
 fn a_retrys_followed_pin_is_recorded_by_the_rules_word() {
     for kept in [RulePlaced::Untold, RulePlaced::Told] {
-        let engine = InProcess::new(default_under_sessions(kept));
+        let engine = InProcess::new(keyed_under_sessions(kept));
         // Two engines of two ranks, then two workers alone.
         let (list, engine_of) = engines(&[2, 2, 1, 1]);
         let members = PublishedList::new(Arc::clone(&list));
@@ -1085,7 +1156,8 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
                 );
             }
             document.generation = 1;
-            let applied = AppliedSpec::validate(&document).expect("the document validates");
+            let keyed = keyed_by_block(document);
+            let applied = AppliedSpec::validate(&keyed).expect("the document validates");
             let cap = applied.engine().affinity_rows_cap(MODEL, Phase::Single);
             assert_eq!(cap == 0, whole, "{case}: the form of the record's write");
             let record = applied.engine().pool_record_for(MODEL, Phase::Single);
@@ -1213,13 +1285,21 @@ fn a_long_conversation_goes_back_to_its_worker_by_the_token_tree() {
     }
 }
 
-/// A conversation whose host lends no tree goes back to its worker by the
-/// engine's record of sent prefixes under an index of either kind: a model
-/// whose index is of the kind hash keeps the record as one of the kind
-/// tree does, so a turn is placed where the turn before it was sent,
-/// whatever its seed.
+/// A conversation whose host lends no tree and no placement map goes back
+/// to its worker by the engine's record of sent prefixes under a hash
+/// index: a model whose index is of the kind hash can keep the record
+/// there for a decision that is named its rows, so a turn is placed where
+/// the turn before it was sent, whatever its seed. Under a tree index such
+/// a decision reads no record: a tree its host lends stands in the
+/// record's place, and this host lends none and hands no index of cache
+/// events, so a turn is named no holder and goes where its seed sends it.
+///
+/// Among its cache-aware roads the classic policy sends such a request to
+/// a tree of its own under its tree index (`select_worker_scanned` in
+/// `model_gateway/src/policies/cache_aware.rs`): a host that wants those
+/// holders named lends its trees.
 #[test]
-fn a_conversation_goes_back_to_its_worker_under_an_index_of_either_kind() {
+fn a_conversation_goes_back_by_the_record_under_a_hash_index_alone() {
     use crate::document::spec::{IndexKind, IndexSpec};
     for kind in [IndexKind::Tree, IndexKind::Hash] {
         let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -1249,7 +1329,10 @@ fn a_conversation_goes_back_to_its_worker_under_an_index_of_either_kind() {
             said.extend(turn * 1_000_000..turn * 1_000_000 + 16);
             back += u32::from(sent(&said, u64::from(turn)) == first);
         }
-        assert_eq!(back, 31, "the turns that went back under {kind:?}");
+        match kind {
+            IndexKind::Hash => assert_eq!(back, 31, "the turns that went back under {kind:?}"),
+            IndexKind::Tree => assert!(back < 31, "a turn goes elsewhere under {kind:?}: {back}"),
+        }
     }
 }
 
@@ -2239,7 +2322,8 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_where_no_cache_event_ca
     };
     let mut document = settings.policy_document().expect("the settings translate");
     document.generation = 1;
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let keyed = keyed_by_block(document);
+    let spec = AppliedSpec::validate(&keyed).expect("the document validates");
     let engine = InProcess::new(spec);
     let sent = |members: &PublishedList, tokens: &[u32], seed: u64| {
         let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
@@ -2532,7 +2616,7 @@ fn a_demand_for_a_model_no_member_serves_is_shed_under_no_stage() {
 /// A vision request for the same block picks the sighted worker.
 #[test]
 fn a_vision_demand_skips_the_blind_holder_of_the_first_block() {
-    let engine = preset("cache_aware");
+    let engine = InProcess::new(keyed_cache_aware(1));
     let list = pool(2);
     let (blind, sighted) = (&list[0], &list[1]);
     let members = PublishedList::with_facts(Arc::clone(&list), |worker| FixedFacts {

@@ -33,10 +33,13 @@
 //!   a request; the [`Engine`] resolves a request to its binding and decides.
 //!   A scorer or picker allocates nothing per decision. The consistent-hash
 //!   scorer owns its ring ([`policies::consistent_hashing`]), fed by the
-//!   membership hooks. The
-//!   prefixes sent to a model's workers without cache events are kept by
-//!   the sent-prefix predictor ([`tracking`]). A profile that reads sent
-//!   prefixes reads that record at the naming.
+//!   membership hooks. The sent-prefix predictor ([`tracking`]) keeps
+//!   prefixes sent to a model's workers without cache events. A profile
+//!   that reads sent prefixes can read and write that record at two kinds
+//!   of decision: one whose column is filled, and under a hash index one
+//!   that is named its rows. Under a tree index a decision that is named
+//!   its rows reads and writes no record: a tree its host lends names it,
+//!   or the index of cache events, or nobody.
 //! - 4.5, the stages in code ([`stages`]): the [`StageRegistry`] of the stages
 //!   a build knows by name, the stock build's and the ones a host registers. A
 //!   document names either kind the same way, and the validator resolves every

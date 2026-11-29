@@ -29,7 +29,8 @@ use crate::{
             lists::PublishedList,
             membership::tests::{handed, id, registry, remove},
             single::tests::{
-                decided, hearing_spec_at, hearing_stages, pool, request, Asks, Heard, MODEL,
+                decided, hearing_spec_at, hearing_stages, keyed_by_block, keyed_cache_aware, pool,
+                request, Asks, Heard, MODEL,
             },
             task::tests::stock,
             InProcess, LendsLists, WorkerLists,
@@ -519,7 +520,7 @@ fn a_decision_is_kept_by_the_document_it_began_under() {
 /// new: what they read of a prompt's worker is the engine's record.
 #[test]
 fn a_prompt_goes_back_to_its_worker_under_the_next_document() {
-    let engine = InProcess::new(stock("cache_aware", 1));
+    let engine = InProcess::new(keyed_cache_aware(1));
     let members = PublishedList::new(pool(8));
     let sent = |tokens: &[u32], seed: u64| {
         let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
@@ -536,7 +537,12 @@ fn a_prompt_goes_back_to_its_worker_under_the_next_document() {
     let picks: Vec<u32> = seeded.map(|(seed, tokens)| sent(tokens, seed)).collect();
     assert!(picks.iter().any(|&position| position != picks[0]));
 
-    let applied = engine.apply(stock_anew("cache_aware", 2));
+    let mut next = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    next.generation = 2;
+    let profile = next.profiles.get_mut("cache_aware");
+    profile.expect("the preset's profile").filter.reverse();
+    let next = AppliedSpec::validate(&keyed_by_block(next)).expect("the document validates");
+    let applied = engine.apply(next);
     applied.expect("a number above the standing one");
     for seed in 100..104 {
         for (tokens, &position) in prompts.iter().zip(&picks) {

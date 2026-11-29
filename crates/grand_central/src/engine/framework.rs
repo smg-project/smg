@@ -1108,6 +1108,24 @@ impl Profile {
             && !needs().any(|needs| needs.events && needs.token_hashes)
     }
 
+    /// Whether this profile reads a request's holders in a tree alone
+    /// ([`Engine::reads_tree_alone_for`]): its scorers read sent prefixes
+    /// alone ([`Self::reads_sent_alone`]), and neither a filter of it nor
+    /// its picker reads a request's holders from the cache events. Any
+    /// stage can turn it, a scorer, a filter or the picker: it is asked
+    /// once, at the engine's build.
+    ///
+    /// It is a word of its own beside that one. The record of sent
+    /// prefixes speaks by the scorers' word. This one is read where a
+    /// host names the profile its rows under a tree index: no stage reads
+    /// the index's holders, so the index is not asked for them.
+    fn reads_tree_alone(&self) -> bool {
+        let holders = |needs: Needs| needs.events && needs.token_hashes;
+        self.reads_sent_alone()
+            && !self.filters.iter().any(|filter| holders(filter.needs()))
+            && !holders(self.picker.needs())
+    }
+
     /// What a host names this profile's rows by ([`NamedBy`]), asked of
     /// its stages once at the engine's build. `folded` holds its filters
     /// as one test, where the engine holds every one of them itself.
@@ -1127,6 +1145,7 @@ impl Profile {
             rule,
             sent: needs.affinity && needs.sent_prefixes,
             sent_alone: self.reads_sent_alone(),
+            tree_alone: self.reads_tree_alone(),
             held,
         }
     }
@@ -4245,7 +4264,9 @@ impl Glob {
 /// ([`Engine::warm_up_rule_for`]), and the record of sent prefixes, whether
 /// the profile's pool keeps it ([`Engine::reads_sent_for`]) and whether
 /// its holders are named ahead of the index's
-/// ([`Engine::reads_sent_alone_for`]). A naming that
+/// ([`Engine::reads_sent_alone_for`]). Under a tree index the index names
+/// nothing to a profile that reads its holders in a tree alone
+/// ([`Engine::reads_tree_alone_for`]). A naming that
 /// fills its cap is held to a test of the profile's own too
 /// ([`Engine::keeps_for`]). Every input of a naming that is a profile's
 /// own stands here: two profiles are named the same rows where
@@ -4266,6 +4287,11 @@ pub(crate) struct NamedBy {
     /// prefixes alone: a scorer of it reads the record and none reads the
     /// holders from the index.
     sent_alone: bool,
+    /// Whether it reads a request's holders in a tree alone: its scorers
+    /// read sent prefixes alone, and no filter of it nor its picker reads
+    /// the holders from the index. Read under a tree index, where the
+    /// index then names it nothing.
+    tree_alone: bool,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
     held: Held,
@@ -4278,10 +4304,16 @@ impl NamedBy {
     /// under a cap that can fill, the two are held to one test too. A
     /// host that holds a naming to that test under any cap asks whether
     /// the two are held alike itself ([`Engine::shadow_held_alike`]).
+    ///
+    /// The two read their holders in a tree alone alike too. That word
+    /// turns a naming under a tree index alone, and this test knows no
+    /// model's kind of index: under a hash index it tells apart two
+    /// profiles that are named the same rows there.
     fn names_as(&self, other: &Self) -> bool {
         let fills = self.cap != u32::MAX;
         (self.cap, self.rule) == (other.cap, other.rule)
             && (self.sent, self.sent_alone) == (other.sent, other.sent_alone)
+            && self.tree_alone == other.tree_alone
             && (!fills || self.held.same_test(other.held))
     }
 }
@@ -7129,12 +7161,31 @@ impl Engine {
     /// model whose index holds a block they are the only holders named,
     /// but where its host lends a placement map under a hash index: that
     /// map then names it alone. A stage that reads cache events for a
-    /// row's warm-up reads no holder and turns nothing here.
+    /// row's warm-up reads no holder and turns nothing here. The engine
+    /// over worker lists reads the record so for a column, and for a
+    /// decision that is named its rows under a hash index where no
+    /// placement map is lent for it: under a tree index such a decision
+    /// reads no record, and asks [`Self::reads_tree_alone_for`].
     /// Kept at the build, as [`Self::reads_sent_for`] is.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reads_sent_alone_for(&self, model: &str, phase: Phase) -> bool {
         self.resolve(model, phase)
             .is_some_and(|(_, index, _)| self.named_by[usize::from(index)].sent_alone)
+    }
+
+    /// Whether that profile reads a request's holders in a tree alone: its
+    /// scorers read sent prefixes alone ([`Self::reads_sent_alone_for`]),
+    /// and no stage of it reads a request's holders from the cache events,
+    /// be it a scorer, a filter or the picker. The engine over worker
+    /// lists reads the word where it names the profile its rows under a
+    /// tree index. The index names such a request no holder then, and the
+    /// request's token tree is asked for beside an index. One stage that
+    /// reads the index's holders keeps the lookup, whatever another reads.
+    /// Kept at the build, as [`Self::reads_sent_for`] is.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reads_tree_alone_for(&self, model: &str, phase: Phase) -> bool {
+        self.resolve(model, phase)
+            .is_some_and(|(_, index, _)| self.named_by[usize::from(index)].tree_alone)
     }
 
     /// [`Self::reads_sent_alone_for`] of the profile that decides `side` of
@@ -7158,8 +7209,8 @@ impl Engine {
     /// decisions of `phase` for `model`: `None` where it keeps none, and
     /// whether the reader of a single decision over the pool reads sent
     /// prefixes alone. The record's holders are named ahead of the
-    /// index's then, and the record speaks to that decision for every
-    /// worker of the pool. It
+    /// index's then, where a decision reads the record, and the record
+    /// speaks to that decision for every worker of the pool. It
     /// is the live profile's word ([`Self::reads_sent_for`],
     /// [`Self::reads_sent_alone_for`]) and, where that profile is named
     /// no row and its binding's shadow is named rows of its own, the
@@ -7185,8 +7236,10 @@ impl Engine {
     /// pair's decode profile the pool keeps the record and the word is
     /// `false`: a decode request asked alone is decided there by a
     /// profile that reads no record, and no single reader reads alone.
-    /// That decision keeps the index's holders first, and reads and
-    /// writes the record as a profile that reads cache events does.
+    /// That decision keeps the index's holders first. Handed its column
+    /// whole, or named its rows under a hash index, it reads and writes
+    /// the record as a profile that reads cache events does. Named its
+    /// rows under a tree index it reads no record and writes none.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn pool_record_for(&self, model: &str, phase: Phase) -> Option<bool> {
         if self.reads_sent_for(model, phase) {

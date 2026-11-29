@@ -863,9 +863,9 @@ that two tenants' prompts never match. The gateway derives the partition once fo
 The rest of this section describes the engine under an index of the kind `tree`. Under `hash` it
 asks its host for no tree. A request decided inside a lent table reads no record, so none of the
 record's faults below reaches it. Where the record stands under `hash`, it keys a request as said
-above: one given as text has no key there. Its second fault below stands there too. So does the
-first rule of its third: on a request of token ids, a profile that reads cache events neither
-reads nor writes the record for a worker the index holds a block for.
+above: one given as text has no key there. Its second fault below stands there too. So does a
+rule of its third: on a request of token ids, a profile a scorer of which reads the index's
+holders neither reads nor writes the record for a worker the index holds a block for.
 
 **The engine today [built].** It reads record A through two small traits that the host
 implements over its own index (`CacheIndexes`, `CacheIndex`, in `engine/in_process/overlap.rs`).
@@ -879,16 +879,30 @@ For what it sent itself it keeps a record of its own: a hash table behind one lo
    were lost when many requests arrived at once. The deciding thread now keeps what such a write
    has left and writes it on behind a later pick of its own. Until that stands no other thread
    reads it, and a thread keeps eight: what newer ones push out is lost.
-3. For a request that has token ids, a profile that reads cache events neither reads nor writes
-   it for a worker the index holds a block for. A profile that reads the record alone
-   (`source: predictor`) reads and writes it for every worker of its list. So does any profile
-   for a request given as text, which asks no index. One limit follows: a profile that reads
+3. Under a tree index a decision that reads a column can read and write it: each side of a
+   pair, and a single decision whose profile is named no row. A decision that is named its
+   rows asks it for no worker there, below: a single request, and a side's phase asked alone.
+   Under a hash index a decision that is named its rows can read and write it too, where its
+   profile reads sent prefixes and no lent table decides it, by the next paragraph's rules.
+
+   Where a decision reads the record, these rules say for which worker. For a request that has
+   token ids, a profile a scorer of which reads the index's holders neither reads nor writes it
+   for a worker the index holds a block for. A profile that reads the record alone
+   (`source: predictor`) can read and write it for any worker of its list. A request given as
+   text asks no index: a decision that reads a column under a tree index can read and write the
+   record for any worker, and a hash index keys no text.
+
+   One limit follows: a profile that reads
    the record alone knows its own sends to a worker with a block, and none that a profile
    reading cache events placed there over the same pool. A pair's decode side and a decode
    request asked alone can be two such profiles. Classic keeps one policy for a model and one
    for each side of a pair, so it has no twin for this limit. A single request with token
    ids that the index names alone, below, asks the record for no worker at all: that is
    classic's rule and no fault.
+
+   So under a tree index a side's column holds what its own side sent, and nothing of a request
+   of its phase that was asked alone and named its rows. One that was handed its column whole
+   can write the model's record as the side can, and the side's column can read it.
 
 One more limit is in its reading of record A: it asks the index by at most the first 256 blocks of
 a prompt, where classic asks by every block. Two conversations alike in their first 4,096 tokens
@@ -907,10 +921,12 @@ request goes to.
   request's entry already named under its cache partition (`RequestMaker::token_key`), so the
   naming stays written once, in the host. The engine calls the tree's walk alone. The tree's size
   bound and a worker that left stay the host's to keep.
-- **[built]** A request whose host lends no tree and no placement map for it, or lends a tree
-  and names no entry, is decided by the hash table as before, unless the index names it alone
-  (the rule below). A request whose host lends a placement map and names no entry is named
-  nobody.
+- **[built]** Under a tree index a request that is named its rows, and whose host lends no
+  tree for it or names no entry, is named its holders by nothing but the index of cache
+  events. Where the index names none, such a request is named no holder (the rule below).
+  Under a hash index no tree is asked for. A request whose host lends no placement map for it
+  can be named by the hash table there (above), and one that a lent placement map decides is
+  named nobody where it names no entry.
 - **[built]** A request placed by the one call (`InProcess::place`) hands its entry too. Its
   caller states the entry with the prompt (`Prompt::entry`), and the call's own maker asks it
   where a decision reads the tree.
@@ -927,8 +943,8 @@ request goes to.
   worker's state is read, and its route's rule asked, once a decision. So the tree names the
   worker the prompt went to. A worker that stops being ready behind that read is still sent to,
   as under classic, which also stores its selection ahead of the send. The hash table is written
-  by the same answer: for the first target its caller sends to, and for none where it sends to
-  none.
+  by the same answer, where a decision writes it: for the first target its caller sends to, and
+  for none where it sends to none.
 - **[built]** A request given as text is decided the same way in the string tree its host lends,
   where the host names the request's entry by its text (`RequestMaker::text_key`). The tree is
   asked for whatever the model's index holds: an index speaks of token blocks. The gateway lends
@@ -941,20 +957,38 @@ request goes to.
   pick of any worker the match named states the two numbers, whatever the share, and names the
   tree as where they came from. A holder's row still counts the request's whole blocks, a text's
   windows in bytes: a host's own stage or a plugin's reads those.
-- **[built]** Where no lent tree and no lent placement map decides a single request, one record
-  names its holders. Which one is by the prefix stages of its profile and by the request:
-  - no stage reads the index's holders (`source: predictor`): the hash table, for every worker
-    of its list, and its holders are named ahead of the index's;
-  - one stage reads them, and the request hands token ids under a model whose index holds a
-    block: the index alone, as classic's rule A. The hash table is neither read nor written for
-    that request, and a worker the index holds no block for is named by nothing. So a model
-    whose workers do not all publish cache events loses what the hash table named beyond
-    classic, for the workers that publish none: its workers should all publish, or none;
-  - every other request: the hash table. One is a request with token ids under a model whose
-    index holds no block. The other is a request given as text, which asks no index: where
-    no lent string tree decides it, it reads the hash table for every worker of its list, and
-    its pick is written there for the worker it goes to, whatever the index holds for that
-    worker.
+- **[built]** Where no lent tree decides a single request that is named its rows under a tree
+  index, the index of cache events names its holders, or nobody does. Which is by the stages
+  of its profile and by the request:
+  - the request hands token ids, its model's index holds a block, and its profile is not the
+    next item's: the index, as on classic's road of cache events. A worker the index holds no
+    block for is named by nothing. So where the index holds blocks for some of a model's
+    workers alone, no holder is named among the others;
+  - every other request is named no holder. One is a
+    request under a profile that reads its holders in a tree alone. A scorer of such a profile
+    reads sent prefixes (`source: predictor`), and no scorer, filter or picker of it reads the
+    index's holders. The engine names such a profile no warming row. So a warm-up stage of it
+    says nothing of a single request: it sends no miss to a warming worker and diverts no hit.
+    A picker that draws its rows takes in no warming row beside its draw either. A tree's rows
+    carry no block of the index's, which that stage tells a miss by, and classic slices its
+    misses on its road of cache events alone. One is a request with token ids under a model
+    whose index holds no block. One is a request given as text, which asks no index.
+
+  For a profile that reads its holders in a tree alone the engine asks for the token tree
+  beside an index too. So under a profile that reads sent prefixes, a host that lends its
+  trees and names the entry of each request that hands a prompt meets none of the three: the
+  gateway does. With no tree lent, a single request that is named its rows under a tree index
+  is named its holders by the index, or by nothing.
+
+  Beside an index that holds a block no other profile is lent a token tree. So a prefix stage
+  that reads sent prefixes alone, beside another stage that reads the index's holders, is told
+  none for a request of token ids there. A request given as text, whose host names its entry,
+  can be decided in the lent string tree all the same, and that stage is then told its match.
+
+  Under a hash index the hash table can name a single request too, where no lent placement map
+  decides it: for the workers the index holds no block for, and for none where the index names
+  it alone. Where the request's profile reads the hash table alone, the table's holders are
+  named ahead of the index's.
 
   The engine reads an index that holds no block as no index. The gateway hands the engine a
   model's index whenever the model has one, and the index says whether it holds a block
@@ -968,8 +1002,23 @@ request goes to.
   index holds no block (`CacheIndexes::index`) and keep the word's default. The engine then
   learns of a first block, and of a last block's leaving, with the list's next table, up to a
   second later.
-- **[planned]** The hash table leaves the single decision. Until then it names a single request
-  that no lent tree or placement map decides and the index does not name alone.
+
+  Two more things are left under a tree index, each at a model's start. A list whose table was
+  read before its host had the model's index was handed none, and learns of the index with its
+  next table. A table read between the chain index's link of a model's first block and its
+  count for that worker reads the worker as holding none. The index then names nobody for that
+  worker until the table's next read, as for any worker's first block under an index that
+  already holds one. Counting ahead of the link, in the index's own crate, ends it.
+- **[partly]** Under a tree index the hash table left every decision that is named its rows: a
+  single request, and a request of a side's phase asked alone. It is neither read nor written
+  there. A host of its own that asks a side's phase alone is named by its index or by the tree
+  it lends for that phase, else by nobody.
+
+  The hash table has not left a side of a pair, below. Nor has it left a single decision whose
+  profile is named no row and is handed its column whole: no tree's match fills a column
+  yet. Under a hash index it left a single request that is decided inside a placement map its
+  host lends (above). Another decision can still read it there: where the host lends no map,
+  at a phase other than the single one, or for a profile that is handed its column whole.
 - **[built]** A prefill-decode pair decided over worker lists reads the host's index of cache
   events and the hash table for each side, by the side's own list: the index, where the request
   has token ids, for the workers it holds a block for, and the hash table for the others. A
@@ -996,11 +1045,12 @@ to a single request, under a document that reads the prefixes sent to each worke
 holds where its model has no index of cache events, or one that holds no block, and its profile
 reads sent prefixes and names the holders' rows. A request the gateway holds as text alone is
 decided inside its string tree, by classic's own key, under such a profile and whatever the
-model's index holds. Where no tree decides a request given as text, it reads the hash table, for
-every worker of its list whatever the index holds. Under a tree index a
-single request with token ids of a model whose index holds a block reads the index alone, as
-under classic. Under a profile that reads the hash table alone it reads the hash table first,
-for every worker of its list.
+model's index holds. Under a tree index a
+single request with token ids of a model whose index holds a block reads the index alone, where
+the table its decision takes read the index as holding one and a prefix stage of its profile
+reads cache events. Under a profile that reads its holders in a tree alone
+it can be decided inside its token tree beside that index. Under a tree index a single request that
+is named its rows is named no holder where no tree decides it and the index does not name it.
 Under a hash index the gateway lends the model's placement map in the trees' place. Under a
 profile that reads sent prefixes and names the holders' rows, a single request with token ids is
 decided inside it whatever the model's index holds, and the engine asks for no index there.
@@ -1011,8 +1061,10 @@ the hash table for every other, or for every worker under a side's profile that 
 table alone. An encode
 request's pair reads them the same way. A controller is to
 keep trees of its own **[planned]**, and section 11 says what its contract must hold for that. On
-main a controller's engine reads its hash table, and the index of cache events that its worker
-host keeps (section 10.1).
+main a controller lends no tree. Its engine can read its hash table on a pair's side, and the
+index of cache events that its worker host keeps (section 10.1). Under a tree index a single
+request that is named its rows there reads no hash table: that index names its holders, or
+nobody does. Under a hash index the hash table can name them too.
 
 One change was made outside the Grand Central crate first **[built]**: classic's trees moved out of
 its policy object into one store type of the kv-index crate (`ModelTrees`), with no behaviour
@@ -1628,8 +1680,9 @@ On main three pickers say so: round robin, `random` and `passthrough`.
 6. **Cache affinity.** A profile that reads which worker holds the prompt's beginning has those
    workers named before the pass, unless it is named no row, as one that shows its rows to a
    plugin is: such a profile is handed a column that says of each worker what it holds. After the
-   pass the prompt is recorded for the first target the request's caller sends to, and for none
-   where it sends to none (section 4.5).
+   pass the prompt can be stored for the first target the request's caller sends to, and for
+   none where it sends to none. Under a tree index a request that is named its rows and that no
+   tree decides stores no prefix (section 4.5).
 7. **Records.** One `Candidate` for each worker is written into the thread's buffer. Over a list
    of 16 workers or more, a profile whose picker draws first (`random`, `round-robin`,
    `passthrough`, power of two, `best` with a sample) has only the drawn workers' records written.
@@ -1792,12 +1845,13 @@ The types the two engines shared stay where they were moved ahead of the deletio
   or removed. It is removed, and the guard's maker of that name with it, which is done: a host
   asks the engine's own entry with its three lists (`InProcess::decide_encode_at`) and holds
   the answer (`DecisionGuard::holding`).
-- The record of sent prefixes leaves the single decision. The two trees a request is then
-  decided in are the host's own, lent (section 4.5). It has left a request of token ids under a
-  model whose index of cache events holds a block, which is built: under a tree index the index
-  names that request alone, unless its profile reads the record alone. It has left a request
-  decided inside a placement map its host lends under a hash index too: that map names it alone,
-  whatever the index holds.
+- The record of sent prefixes leaves the single decision. Under a tree index that is built: no
+  decision that is named its rows reads or writes it there, a request of a side's phase asked
+  alone among them. The two trees a request is then decided in are the host's own, lent
+  (section 4.5). The record has not left a side of a pair, nor a single decision handed its
+  column whole: a tree's match fills no column yet. Under a hash index it has left a request
+  decided inside a placement map its host lends: that map names it alone, whatever the index
+  holds. Another decision can still read it there.
 
 `signal_cells` stays, and it is built for a single request: where the request's profile or its
 binding's shadow reads a named signal, the engine fills the field itself, whatever cells its caller
@@ -3531,7 +3585,7 @@ objects and its load monitor, in the worker host's tables and in the engine's ow
 | worker objects | the write of each worker record, in one step with it: a call's or the discovery's on the leader, the applier's on a standby | a second form of the same workers, of the worker crate's type; each states its registration's overload thresholds over one default, which its start states (8 queued requests and 0.8 usage by its flags' defaults), an external record's over none, as every record's is while the document in force switches the default off, and the load monitor judges by them while the replica leads; an object's status leads its record's, and a single request's decision reads the workers here |
 | health | the worker crate's health checker over the worker objects, on the leader | copied into the records |
 | loads | the worker crate's load monitor over the worker objects, while the replica leads: a poll every 10 seconds, and the load records on the workers' streams | a single request's decision is given the monitor's snapshot where the document reads reports and keeps none; the store holds no load table |
-| cache index | a follower of each worker's cache events | an index in the worker host's KV tables (`worker_host::KvTables`), which the holder of the worker objects is handed; a decision reads it through the engine's two index traits (`worker_host/kv_read.rs`): alone for a single request of token ids of a model whose index holds a block, and on a pair's side beside the engine's own record of sent prompts, which speaks there for a worker the index holds no block for. The record speaks for every worker on a request given as text or under a profile that reads the record alone (`source: predictor`) |
+| cache index | a follower of each worker's cache events | an index in the worker host's KV tables (`worker_host::KvTables`), which the holder of the worker objects is handed; a decision reads it through the engine's two index traits (`worker_host/kv_read.rs`): for a single request of token ids of a model whose index holds a block, and on a pair's side beside the engine's own record of sent prompts, which can speak there for a worker the index holds no block for. On a pair's side the record can speak for every worker on a request given as text, or under a side's profile that reads the record alone (`source: predictor`). Under a tree index a single request reads no record, unless its profile is named no row and is handed its column whole. There the index names no holder for a single request that is named its rows under a profile that reads its holders in a tree alone: with no tree lent, nothing names it |
 | leases | decisions | not replicated to a standby; a lease that counts for its session key steps that key's count on its worker's object, which a controller's in-flight cap reads (10.2); a single request's session pins are the engine's own table, one for the store's life |
 
 The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
@@ -4376,7 +4430,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The stage interfaces and a builder's own stages | **[built]** | |
 | The engine over worker lists (`InProcess`) | **[partly]** | refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state; of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named` and `pair_sticky` (136), and 31 lines of `prefix_hash`, replay through it |
 | `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine | **[partly]** | no sheet over a healthy pool for four of them. Under `round-robin` a whole decision hands a turn that its route's rule refuses to the next target that it can send to. A decision names four targets at most. A worker past them is reached only by a later decision of the call, held to the workers the rule takes. Classic and the short path turn a rotation of the workers the rule takes. So the worker behind a refused one takes that worker's share too |
-| `cache_aware` on that engine | **[partly]** | a single request whose maker names its entry by token ids (`RequestMaker::token_key`) is decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it. A single request of token ids under a model whose index of cache events holds a block reads the index alone, as classic does, unless its profile reads the record alone. Every other request the engine names the holders of reads the engine's own record, with its three faults, the third being that a request with token ids reads it for no worker the index holds a block for, unless its profile reads the record alone: a request of text whose caller names no entry is one. A request its host holds as text is decided the same way in a lent string tree (`RequestMaker::text_key`), with or without an index of cache events. The gateway lends its string trees, and names the entry by classic's own key. This row describes an index of the kind `tree`; section 4.5 speaks of the kind `hash`, under which a single request of token ids is decided inside the placement map its host lends |
+| `cache_aware` on that engine | **[partly]** | a single request whose maker names its entry by token ids (`RequestMaker::token_key`) can be decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it. A single request of token ids under a model whose index of cache events holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events. Under a profile that reads sent prefixes, and no stage of which reads the index's holders, it can be decided in a lent token tree beside that index. Under a tree index the engine's own record is read by no single request that is named its rows. Such a request, where no tree decides it and the index does not name it, is named no holder. A pair's side can still read that record, with its three faults, and so can a single decision that is handed its column whole. A request its host holds as text can be decided the same way in a lent string tree (`RequestMaker::text_key`), with or without an index of cache events. The gateway lends its string trees, and names the entry by classic's own key. This row describes an index of the kind `tree`; section 4.5 speaks of the kind `hash`, under which a single request of token ids can be decided inside a placement map its host lends |
 | `consistent_hashing`, `prefix_hash` on that engine | **[partly]** | placed on the ring the host lends (decision 3): through `place` the plain ring at the place the engine reads with the request's keys, and `prefix_hash` at the places the host's ring answers for the request's heads, where it answers for a head; that both are classic's is proven at stage 3; a host that lends none is placed on the crate's ring, which may be another worker than classic's |
 | `manual` and sticky sessions on that engine | **[partly]** | the sheets of `manual` and of the sticky override's single requests (`sticky_override`) replay through the decision function, not through the engine; the override's sheet of pairs (`pair_sticky`) replays through the engine's one call for a host in process, under the document the routing settings give for each line: all 25 lines as recorded, the 2 of a pair with one side under `consistent_hashing` on a ring the replay lends from the line's own answers |
 | `bucket` on that engine | **[partly]** | the same |

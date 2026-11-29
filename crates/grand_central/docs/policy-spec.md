@@ -165,8 +165,9 @@ Under `hash` the gateway keeps a model's placement map in its trees' place, and 
 
 The crate's engine reads `kind`, `max_size` and `ttl_s`, for a pool whose profile reads sent prefixes:
 
-- Under `tree`, the engine bounds the model's record of sent prefixes at `max_size` divided by the block size, and at one placement at least. The record holds one placement for each block a worker was sent.
+- Under `tree`, the engine bounds the model's record of sent prefixes at `max_size` divided by the block size, and at one placement at least. The record holds one placement at most for each block a worker was sent by a decision that writes it.
 - At the defaults that is 4,194,304 placements. The record takes about 55 bytes a block, so about 230 MB a model.
+- Under `tree`, a side of a pair can write the record, and so can a single decision that is handed its column whole. A decision that is named its rows writes none.
 - Under `hash`, the engine keeps the same record under the same bound, keyed at `view.boundaries` alone. For a request of token ids it holds one placement at most for each boundary and each worker sent the request.
 - Under `hash`, the record holds nothing for a request that carries fewer block hashes than the first boundary has whole blocks, or for one hashed by its text.
 - A boundary of more whole blocks than `max_block_hashes` keys nothing. A key ends at the last whole block under its boundary, and a request that holds those blocks reaches it. As a rule every worker sent a head stays its holder until the bound takes the placement.

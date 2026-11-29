@@ -206,12 +206,13 @@ pub struct Prompt<'a> {
     /// ([`CacheIndexes::token_tree`]), or its string tree for a prompt it
     /// holds as text ([`CacheIndexes::string_tree`]). The caller's own
     /// rule names it as the seeds are: the same cache partition, for a
-    /// tree's lookup. `None` from a caller that lends no tree: the
-    /// request is then named its holders from the record of hashed
-    /// prefixes. One entry answers for every tree the request is decided
-    /// in, a pair's two sides too when a pair reads one: the token tree's
-    /// page is that question's argument. Under a hash index the same
-    /// entry is the prompt's in the placement map the caller lends
+    /// tree's lookup. `None` from a caller that lends no tree: under a
+    /// tree index a request that is named its rows is then named by
+    /// nothing but its model's index of cache events. One
+    /// entry answers for every tree the request is decided in, a pair's
+    /// two sides too when a pair reads one: the token tree's page is that
+    /// question's argument. Under a hash index the same entry is the
+    /// prompt's in the placement map the caller lends
     /// ([`CacheIndexes::placement_map`]), asked for by token ids at a page
     /// of one token: a request with no entry is then named nobody.
     ///

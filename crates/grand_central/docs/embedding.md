@@ -300,7 +300,7 @@ The lists below take the rows in that order.
 
 - An embedded host can supply an affinity column itself. It can also supply sent-prefix predictions.
 - With regular standalone ingestion, worker age is available.
-- The stock controller records the prefixes it sends. [The record of sent prefixes](#the-record-of-sent-prefixes) has the rules.
+- The stock controller can record the prefixes it sends on a side of a pair, and for a single request whose profile is handed a whole column. Under a `hash` index it can for a single request named its rows too. [The record of sent prefixes](#the-record-of-sent-prefixes) has the rules.
 - The stock controller asks its gRPC engines for cache events, by the rows [Cargo features](#cargo-features) names. A controller of your own built with the `controller` feature does too.
 
 **Membership.**
@@ -352,18 +352,21 @@ The lists below take the rows in that order.
 
 - A standalone controller's engine keeps a record of the prefixes sent to its workers. It keeps the records by model, for a pool whose prefix stage reads sent prefixes.
 - A stage that says `source: index` reads cache events alone, and no such record.
-- A decision can write a placement there: a single request's, and each side of a pair's.
+- A decision that reads a column can write a placement there: each side of a pair's, and a single request's whose profile is handed a whole column. A profile that shows its rows to a plugin is handed one.
+- A single request that is named its rows writes none under an index of the kind `tree`. Under the kind `hash` it can write one for a request of token ids.
 - It writes for the first target its maker says the caller sends to. On the stock controller that is the pick's first. Under an encode request it writes none where the maker says the caller sends to a placed encoder no more.
 - It writes none for a pick the sessions rule keeps from the profile.
 - A model's record takes its room from the index's `max_size`, and has room for one placement at least. The index's `kind` says how the record is keyed. [Index](policy-spec.md#index) has both rules.
 - A placement is a prediction made at the decision.
 - A decision turned back after its lease's issue keeps the placement it wrote. A later request with that prefix can read it as a predicted hit, which must exceed the stage's `threshold`.
-- A decision does not wait to write its placement: a write that meets the record's lock held is kept by its thread and written behind the thread's next picks. A write that eight newer ones push out, or that its thread ends with, is left out.
-- Which record names a request's holders, this one or the model's KV tables, is by the profile's prefix stages and by the request. [The cache records](design.md#45-the-cache-records) in the design has the rule.
+- A decision does not wait to write its placement. A write that meets the record's lock held is kept by its thread. A write that eight newer ones push out, or that its thread ends with, is left out.
+- A kept write is written on only where its thread comes to a record's write again, whether or not the pick there adds a placement.
+- Which record names a request's holders, this one or the model's KV tables, is by the kind of index, by the profile's stages and by the request. [The cache records](design.md#45-the-cache-records) in the design has the rule.
+- Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column.
 - The store tells the engine each word of its membership. The record forgets a worker that left, was replaced, stopped serving a model or changed its role.
 - As a rule the record stands across a new spec. A new spec can start a model's record anew: one that states another `kind` for the model's index, or other `view.boundaries` under a `hash` index.
 - A standby starts with an empty record.
-- Under a `tree` index a text request is recorded as a token request is, by the hashes of its windows. Under `hash` it is not recorded.
+- Under a `tree` index a text request can be recorded too, by the hashes of its windows. Under `hash` it is not recorded.
 - Readers of the record wait for a writer. Under many callers that never pause, a fleet whose requests mostly grow decides slower than one that reads no record.
 - A host with a store of its own keeps a `tree` index's record with the crate's `PrefixPredictor`. It folds a request's keys once (`PrefixPredictor::fold_into`), reads by a shared reference, and writes with a tick of the host's clock.
 

@@ -39,7 +39,10 @@ use crate::{
         decision::{Queue, Shed, Target, Targets, Trace},
         decision_engine::{Decided, DecisionEngine},
         framework::{Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
-        in_process::{lists::PublishedList, single::tests::ruled_ahead},
+        in_process::{
+            lists::PublishedList,
+            single::tests::{keyed_cache_aware, ruled_ahead},
+        },
         records::worker_id,
         view::{fingerprint, Candidate, FixedFacts, HashKind},
         CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
@@ -433,7 +436,7 @@ fn placing_a_request_asks_the_table_of_names_for_nothing() {
 fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
     use crate::engine::decision::{Overlap, OverlapSource};
 
-    let engine = hosted(preset("cache_aware"));
+    let engine = hosted(InProcess::new(keyed_cache_aware(1)));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
