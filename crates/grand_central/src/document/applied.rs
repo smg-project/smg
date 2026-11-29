@@ -85,6 +85,9 @@ pub struct AppliedSpec {
     /// Whether no stage of the engine reads those hashes itself
     /// ([`Self::hashes_named_alone`]).
     named_alone: bool,
+    /// Whether a hash ring keyed by a prefix alone reads those hashes
+    /// ([`Self::hashes_keyed_on_rings_alone`]).
+    rings_alone: bool,
     /// The document's `view.max_block_hashes`: no read is past it.
     max_block_hashes: u32,
     /// The view's block size: a request that names none is counted by it.
@@ -174,6 +177,17 @@ impl AppliedSpec {
     ) -> Self {
         let sources = |binding| KeySources::of_binding(binding, &document.view);
         let key_sources: Box<[_]> = document.bindings.iter().map(sources).collect();
+        // A prefix's depth is a ring's alone: every other stage that reads
+        // the hashes reads them whole. The lookup of what the workers hold
+        // reads them for its stage, whatever that stage declares of them.
+        // A shadow's ring is stated apart from the live one, and may be
+        // lent no place where the live ring is.
+        let rings_alone = matches!(depth.read, HashDepth::Tokens(_))
+            && !engine.needs().affinity
+            && document
+                .bindings
+                .iter()
+                .all(|binding| binding.shadow.is_none());
         Self {
             engine,
             #[cfg(feature = "in-process")]
@@ -185,6 +199,7 @@ impl AppliedSpec {
             digest: Some(digest),
             depth: depth.read,
             named_alone: depth.by_stage == HashDepth::Unread,
+            rings_alone,
             signal_columns,
             max_block_hashes: document.view.max_block_hashes,
             block_size: Gates::of(None, None, document.view.block_size).block_size,
@@ -220,6 +235,7 @@ impl AppliedSpec {
             digest: None,
             depth: HashDepth::Unread,
             named_alone: true,
+            rings_alone: false,
             signal_columns: Arc::default(),
             max_block_hashes: ViewSpec::default().max_block_hashes,
             block_size: Gates::default().block_size,
@@ -418,6 +434,29 @@ impl AppliedSpec {
     )]
     pub(crate) const fn hashes_named_alone(&self) -> bool {
         self.named_alone
+    }
+
+    /// Whether hash rings keyed by a prefix alone read a request's block
+    /// hashes under this generation: its depth is a prefix's, no stage
+    /// reads what the workers hold of a request
+    /// ([`Needs::affinity`]), and no binding names a shadow. Every other
+    /// stage that reads the hashes reads them whole. The lookup of what
+    /// the workers hold reads them for its stage, whatever that stage
+    /// declares of them, and a shadow's ring is stated apart from the live
+    /// one.
+    ///
+    /// Such a ring keys a request by its hashes on its own ring, and reads
+    /// none of them for a request whose heads stand on a ring its caller
+    /// lends
+    /// ([`RequestFacts::ring_positions`](crate::engine::RequestFacts::ring_positions)):
+    /// the lender placed the heads. The engine's own call hashes no block
+    /// of that request.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) const fn hashes_keyed_on_rings_alone(&self) -> bool {
+        self.rings_alone
     }
 
     /// What the host must feed under this generation

@@ -2376,6 +2376,10 @@ header's key and never the id's. A
 ring whose lender places no head answers nothing: such a request is lent no ring, the lender is
 asked about no further head, and the stage's own ring places the request. A request that has no
 head states no place and is lent no ring either.
+The stage's own ring keys a request by its block hashes. A request that states a place on the lent
+ring is keyed by none, so the one call hashes no block of it: a single request, under a document
+where no other stage reads the hashes or what the workers hold of a request, and no binding names
+a shadow.
 The items of an encode request are placed on that one ring too, each by its own text, where the
 encode profile's ring stage reads it.
 

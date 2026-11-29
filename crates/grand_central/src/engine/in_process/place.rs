@@ -750,12 +750,42 @@ impl<'r, 'a> Made<'r, 'a> {
     /// Whether the host lends one is not asked here. That lookup reads the
     /// list by an index of cache events and by the record of sent prefixes,
     /// and reads none of it for a request it decides inside a lent tree's
-    /// match or a lent placement map. Every other request is hashed at its
+    /// match or a lent placement map. A request its caller's ring places
+    /// is made with no block hashed too, where no stage reads the list
+    /// ([`Self::keyed_by_no_block`]). Every other request is hashed at its
     /// making: a pair's sides read the list in their columns, and the list
     /// of a prompt of more token ids, or of more bytes of text, than a
     /// request's size counts may be what sizes it. The asks of a call
     /// answer alike: its decisions are one document's.
     fn leaves_hashes(&self, spec: &AppliedSpec) -> bool {
+        self.sized_with_no_list()
+            && self.request.prompt.entry.is_some()
+            && spec.hashes_named_alone()
+    }
+
+    /// Whether the request's making hashes no block that no stage reads:
+    /// a call's request over one list, `placed` on a ring its caller lends
+    /// (it states a place there) under a document whose hashes a hash
+    /// ring keyed by a prefix alone reads
+    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Such a ring places
+    /// the request where the lender put its heads
+    /// ([`LentRing::head_position`]) and keys it by no block. A request
+    /// the lender placed no head of is keyed on the stage's own ring, by
+    /// its blocks: it is hashed at its making.
+    ///
+    /// The call's first making says it for the call's later asks: what it
+    /// states of the blocks is the call's one value ([`Call::hashes`]). The
+    /// rule relies on a lender that answers alike for every ask of one
+    /// call. A call borrows one lender and makes one request, and a lender
+    /// answers nothing for a head by its program, not by the head.
+    fn keyed_by_no_block(&self, placed: bool) -> bool {
+        placed && self.sized_with_no_list()
+    }
+
+    /// Whether the engine sizes the request the same with its list of
+    /// block hashes and with none: a call's request over one list, of a
+    /// prompt whose length a request's size counts.
+    fn sized_with_no_list(&self) -> bool {
         let prompt = self.request.prompt;
         // Token ids win, as they do where the prompt is hashed.
         let counted = match (prompt.tokens, prompt.text) {
@@ -763,11 +793,7 @@ impl<'r, 'a> Made<'r, 'a> {
             (None, Some(text)) => u32::try_from(text.len()).is_ok(),
             (None, None) => false,
         };
-        self.of_call.is_some()
-            && counted
-            && prompt.entry.is_some()
-            && matches!(self.request.lists, WorkerLists::Single(_))
-            && spec.hashes_named_alone()
+        self.of_call.is_some() && counted && matches!(self.request.lists, WorkerLists::Single(_))
     }
 
     /// The prompt's block hashes as deep as `spec` reads them, for the
@@ -1241,6 +1267,13 @@ impl RequestMaker for Made<'_, '_> {
         };
         let (tokens, text) = (request.prompt.tokens, request.prompt.text);
         if tokens.is_some() || text.is_some() {
+            // Whether the request's caller's ring places it, under a
+            // document whose prefix rings alone read the hashes. The
+            // document's word is asked first: under any other document no
+            // place is read. The answer is one bit, made ahead of the
+            // cell: read by the cell's maker, the ring and its places cost
+            // every made request 23 to 27 instructions.
+            let placed = spec.hashes_keyed_on_rings_alone() && ring.is_some() && !places.is_empty();
             // Under the decision's own document, as the keys are.
             let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
             let hashes = cell.get_or_init(|| {
@@ -1256,8 +1289,10 @@ impl RequestMaker for Made<'_, '_> {
                 let model = listed.map_or(request.model, |worker| worker.model_id());
                 let size = self.engine.affinity.block_size(model);
                 let seeds = request.prompt.seeds;
-                // A list the lookup alone reads is hashed where it is read.
-                if self.leaves_hashes(spec) {
+                // A list the lookup alone reads is hashed where it is read,
+                // and no stage reads the list of a request its caller's
+                // ring places.
+                if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
                     PromptHashes::unhashed(spec, size, tokens, text, seeds)
                 } else {
                     PromptHashes::under_document(spec, size, tokens, text, seeds)
@@ -1947,8 +1982,9 @@ pub(super) struct Call {
     pub(super) missed: Vec<WorkerId>,
     /// What the call's first making states of the prompt's blocks: their
     /// hashes, or their count alone where the making left the list to the
-    /// lookup (`whole`). A prompt is hashed once a call, however many asks
-    /// the call takes.
+    /// lookup (`whole`) or no stage reads the list
+    /// ([`Made::keyed_by_no_block`]). A prompt is hashed once a call at
+    /// most, however many asks the call takes.
     hashes: OnceCell<PromptHashes>,
     /// The side of a pair that the call's last walk with no target could
     /// not send to, written by that walk ([`walk_naming_side`]): the
