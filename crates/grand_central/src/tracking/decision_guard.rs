@@ -87,6 +87,7 @@ use crate::{
 #[cfg(feature = "client")]
 use crate::{
     engine::{
+        demands::Demands,
         framework::{EncodeItems, EncodePlaced},
         view::Phase,
     },
@@ -1085,10 +1086,26 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// budget of 0, and a hard demand its controller would not hold
     /// ([`Self::demands_sendable`]).
     pub(crate) fn sendable(link: &Link, request: &Request<'_>) -> Result<(), DecisionUnavailable> {
-        if request.facts.budget_micros == 0 {
+        Self::sendable_stating(
+            link,
+            request.facts.budget_micros,
+            request.constraints.demands,
+        )
+    }
+
+    /// [`Self::sendable`] by the two things it reads of a request: the
+    /// budget its frame would state, and its hard demands. A caller that
+    /// knows both ahead of its request's making asks here, and makes
+    /// nothing of a request that is refused.
+    pub(crate) fn sendable_stating(
+        link: &Link,
+        budget_micros: u32,
+        demands: Demands,
+    ) -> Result<(), DecisionUnavailable> {
+        if budget_micros == 0 {
             return Err(DecisionUnavailable::Late);
         }
-        if request.constraints.demands.is_none() {
+        if demands.is_none() {
             return Ok(());
         }
         Self::demands_sendable(link)
