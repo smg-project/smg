@@ -766,9 +766,9 @@ impl QwenVLProcessorBase {
     /// `TotalVolume`, both sides by the larger of `factor / height` and
     /// `factor / width`, truncated, as the reference scales it, and every
     /// later test reads the scaled size. `PerFrame` rounds each side as it
-    /// stands, as its reference does: a side under half the factor rounds
-    /// to zero, the frame reads under the least area and is sized from its
-    /// own dimensions. A processor that opted in through
+    /// stands, as its reference does: a side at or under half the factor
+    /// rounds to zero, the frame reads under the least area and is sized
+    /// from its own dimensions. A processor that opted in through
     /// [`allow_video_dimensions_below_factor`](Self::allow_video_dimensions_below_factor)
     /// raises each rounded side to the factor in both modes.
     pub(crate) fn smart_resize_video(
@@ -830,9 +830,9 @@ impl QwenVLProcessorBase {
         let mut h_bar = round_half_to_even(height as f64 / factor as f64) as usize * factor;
         let mut w_bar = round_half_to_even(width as f64 / factor as f64) as usize * factor;
         // The per-frame reference does not raise a rounded side to the
-        // factor: a side under half the factor rounds to zero, the frame
-        // reads under the least area and the arm below sizes it from its
-        // own dimensions.
+        // factor: a side at or under half the factor rounds to zero, the
+        // frame reads under the least area and the arm below sizes it from
+        // its own dimensions.
         let keeps_zero = !self.allow_video_dimensions_below_factor
             && self.config.video_resize_mode == QwenVideoResizeMode::PerFrame;
         if !keeps_zero {
