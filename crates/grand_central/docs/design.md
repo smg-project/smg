@@ -1632,8 +1632,10 @@ On main three pickers say so: round robin, `random` and `passthrough`.
    Otherwise the decision is a refusal that names the filter: `Saturated` for the overload filter,
    `NoEndpoints` for any other. An encode request's encoders enter no such rule. Where the
    overload filter leaves none of them, the refusal is `Saturated` under a binding that sheds
-   and `NoEndpoints` under `encoders` under one that steers. Classic answers a client the
-   same way: its overload shed with the shed option, and no available worker without it.
+   and `NoEndpoints` under `encoders` under one that steers. A gateway answers its client
+   by its own lines behind either (section 9.2). With no shed option classic may send the
+   item to an encoder over its thresholds, which a profile that lists the overload filter
+   does not yet.
    A single request with a routing key keeps its key's worker over
    the overload veto, beside free workers too, where its binding does not shed, the plain ring
    alone places its profile and every worker it may take is a single worker. A sessions rule adds
@@ -2608,8 +2610,8 @@ a shed with no endpoint beside anything but its answer that it has no worker.
 
   A request the encode pass is laid for keeps the answer it had before the question stood: the
   decision asks no question for it either. The gateway's own selection judges such a request under
-  its encode filter. That filter takes the workers an available encoder is fit for and, for an
-  image need, the decodes that take images (`placed_encode_prefill_decode_workers` in
+  its encode filter. That filter takes the workers an encoder it may use is fit for and, for an
+  image need, the decodes that take images (`encode_selection_over` in
   `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`). The engine is not told
   which workers it leaves out.
 
@@ -2861,7 +2863,7 @@ writes none, where a pair's own names the side it could not send to.
 
 The count runs ahead of the call's decision, as a pair's does. So where a prefill is counted, a
 number that reaches no worker is said first, under `target-worker`. Classic's stage answers first
-where the request carries an item and no available encoder takes it.
+where the request carries an item and no encoder it may use takes it.
 
 Where an encoder alone cannot be sent to, the call asks again, held as it was: three
 decisions at most. A pair held on both sides books its decode with its prefill, as a pair's own
@@ -3152,7 +3154,7 @@ request ──> route (HTTP or gRPC, any family)
 
   The start makes the Grand Central crate's one start call as the last step of the context's build. The document is checked first against the table of stages the gateway's host hands the start, or the stock table where it hands none, and a refused document ends the start before the gateway listens. The engine's task follows the registry's events and tells the document's stages a worker that joined and a worker that was removed. With the engine on, the gateway builds its policy registry with no classic policy object: a stand-in that places nothing stands in its default and encode slots, and a worker's registration and a router's build add no policy.
 
-- **Each request.** Three of the four functions ask the engine. They fill `PlaceRequest` from the inputs
+- **Each request.** The four functions ask the engine. They fill `PlaceRequest` from the inputs
   they already take. A route names the answer's type and makes its load guard from the answer, in the places it made one before.
 
   The gateway observes classic's match ratio series from a placement that states what share of the
@@ -3223,15 +3225,35 @@ request ──> route (HTTP or gRPC, any family)
 
   A decision that the engine itself refused reads a 500 under the code
   `grand_central_decision_failed`: no retry hint, and no retry by the gateway. Single and pair
-  routes answer it alike.
+  routes answer it alike, and the encode stage for a request that carries an item.
 
-  The fourth, the encode stage's own selection, takes its pair from `select_pair` and refuses a request that carries an item for the encode workers by name **[planned]**: the gateway does not yet hand the engine an encode request's three lists.
+  The fourth is the encode stage's own selection **[built]**. It takes the pair of a request with no item from `select_pair`. A request that carries an item goes to the engine with its three lists, in one call (`encode_by_engine`), where a prefill and a decode of the model can pair. Each item is stated its key as the text the classic encode policy reads.
+
+  References that carry per-item hints go to the encoders that apply them. For such a request the stage states that every other encoder hands to nobody, in a second set of columns a generation keeps.
+
+  The ring the items are lent is the one the classic encode policy reads for the generation the lists are read from. That is the generation's own once it is filled, and the kept one until then. The request states one rule of its route: a decode states its runtime. The classic lines hold each worker of the pair to an encoder's runtime, and the encode pass holds the prefill alone to it. A decode that states none is stated to take no images, so the pass prefers none the route refuses.
+
+  Where the prefill's side of the pair runs consistent hashing, a request with an item that names its worker is held by the engine's own count. A count that takes no prefill holds nothing, and the request is placed as one that names none (section 8.2). The count asks the route's one rule of each worker it counts. Classic counts among the workers that an encoder it may use serves.
+
+  So a number can reach another worker under the engine than under classic, reach nobody under one of the two alone, or reach a worker the encode pass refuses. The engine then places nobody where classic places the request, or places it where classic refuses it.
+
+  Where the decode's side alone runs consistent hashing, the engine places no such request (section 8.2), also where classic places it. A number that reaches no worker is the engine's miss too, said ahead of the binding's verdict below. The gateway's whole rule for a request that names its worker is **[planned]**.
+
+  A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand. A pair on the prepared-input handoff reads the 501 below.
+
+  Two fleets differ from classic there, and both are **[planned]**. Encoders that hand a prepared input on are of no class the engine reads. Where the pair so placed is theirs, the request reads the 501 `encode_under_grand_central`, as every request with an item did before.
+
+  The second is a fleet with no shed option and an encoder over its overload thresholds. Classic may use that encoder where no encoder under them serves a pair it can place. A profile that lists the overload filter steers no item to it (section 5.6, step 8). So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+
+  Three answers are not the classic lines'. Prefills all at their admission limit make the route wait for a slot, as a pair's do. Where a prefill and a decode can pair and the document binds the model no encode plan, the engine declines the request under `binding`, behind a named worker's answer. That request is refused as a pair with no pair plan is: a 501 under the code `no_policy_plan_for_model`, with no retry hint. And a decision the engine itself refused reads the 500 above, as a pair's does.
+
+  A gateway's encode side runs consistent hashing, round robin or random, the three policies its configuration takes. Under the first an item's encoder is the one the classic policy's walk names. Under the other two the picks are another sequence of the same shape.
 
   Where the document asks a pair's decode again, the two pair routes make one more call between the prefill's answer and the decode's dispatch (section 8.2).
 
   The gateway's own id of a request reaches the engine too (`PlaceRequest::explain_id_header`) **[built]**: the id its response's `x-request-id` header shows. Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced. Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came. A configuration that names that header for a use of its own is served as for any header it names so. Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present. No worker is sent the header in either case. The gateway writes the header in a layer of its own, inside its edge layers and behind the layer that chooses the id. It installs that layer under a document that keeps a sample, and under no other. The choice is made once, at the gateway's start: a document put in force later on the running engine does not move it. Where a later document keeps a sample and the start's kept none, the engine reads what stands under that name, as its bytes. The explain route asks by UTF-8 text, so a decision kept under bytes that are no UTF-8 text is not found through it. No path of the gateway puts such a later document in force today, and the piece that adds one makes the write follow the document. The function that fills the engine's request states the header's name. The engine reads the id off the headers a route already hands its placement, under a document that keeps a sample and under no other. No route states the id by a word of its own, and a gateway that places with its classic policies writes and reads no such header. Inside the gateway it is a request header like any other: a request plugin sees it, and a document that names it as a header reads what stands there. A kept decision is found by the id where the route states no id of the request's own, and an id of the request's own wins (decision 7). The id in a request's body is stated as its own by the regular HTTP router where it reads the body, and by the gRPC pipeline. The HTTP pair router states a key of it under the routing-key override, and none without. A request whose route hands its placement no headers states no id of the gateway's: a Responses request of a Harmony model on the gRPC route, and the HTTP pair router's health probe that generates.
 
-  A retry held to its wire is placed over the pool's whole list and stays on the wire by its demand (section 8.2) **[built]**. The gateway gives each runtime and transport it dials one number. It states that number of each worker where a list is first lent to the engine, and a retry states its wire's number as its demand, as does a first attempt its route pins to a wire. A request pinned to no wire states none. The route's own rule for a worker still holds beside the demand. An encode request that states a demand is held to it a list at a time (section 5.4). The gateway hands the engine no such request yet: its encode entry waits until the two refusals of section 5.4 are named as classic names them **[planned]**.
+  A retry held to its wire is placed over the pool's whole list and stays on the wire by its demand (section 8.2) **[built]**. The gateway gives each runtime and transport it dials one number. It states that number of each worker where a list is first lent to the engine, and a retry states its wire's number as its demand, as does a first attempt its route pins to a wire. A request pinned to no wire states none. The route's own rule for a worker still holds beside the demand. An encode request that states a demand is held to it a list at a time (section 5.4). The gateway's encode request states one more demand, the pipeline its references are pinned to, where they are pinned to one **[built]**. No stage name of section 5.4 reaches a client: the stage's classic lines name a request's refusal.
 
 - **The request's end.** The placement stays with the request's load guard, which every route
   already keeps for as long as the request is on its worker, streamed or not (decision 4).
@@ -4277,7 +4299,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The lease and its events; the guard | **[built]** | |
 | The host contract of section 8.2 (`place`, `Placement`) | **[partly]** | `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes; an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images (section 8.2) |
 | The crate's bench of the kept engine | **[built]** | |
-| The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a pair's decode asked again, a host's table of stages at the start; an encode request that carries an item is refused by name until the gateway hands the engine its three lists; every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
+| The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals); every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session never pushes the document and refuses a gateway's replay; a standby serves neither the worker list nor the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | the image leaves the feature out; a worker's API key is refused; no flag sets a registration's timing |

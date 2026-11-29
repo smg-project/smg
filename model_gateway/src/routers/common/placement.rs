@@ -21,10 +21,10 @@ use axum::{
 use parking_lot::Mutex;
 use rand::RngExt;
 use smg_grand_central::{
-    document::DecodePick,
     engine::{
-        DecisionEngine, InProcess, LentList, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, ShedReason, Unplaced, WorkerLists, BINDING, TARGET_WORKER,
+        DecisionEngine, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, PairAdmission,
+        PairLists, PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced, WorkerLists,
+        BINDING, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Outcome, Placement, PlacementSide, SideEnd, TransportClass},
@@ -60,7 +60,9 @@ use crate::{
             place_request::{place_request, tried_ids, TriedIds},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
-            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{
+                EncodeColumns, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
+            },
         },
         error,
     },
@@ -1173,6 +1175,7 @@ impl ByEngine {
             claimed.then_some(&ahead),
             inputs,
             self.stated,
+            None::<NoEncode>,
             |request| {
                 // `ahead` counts the request on its first decode across
                 // this decision: the engine reads that decode without it.
@@ -2967,6 +2970,44 @@ impl PairAdmission for ClaimedGates<'_> {
     }
 }
 
+/// What an encode request with items adds to its pair's request for
+/// Grand Central ([`with_pair_request`]): the encoders' list of the
+/// generation its pair index is read from, what the encode side reads of
+/// the encoders and the prefills beside their lists, and the request's own
+/// facts of its media. The request then hands the engine three lists, and
+/// one call places its pair and each item's encoder.
+#[derive(Clone, Copy)]
+pub(crate) struct EncodeAsk<'a> {
+    /// The generation the request's lists are read from. Its encode pool
+    /// is lent, and its hash ring: the ring a classic encode policy walks.
+    pub generation: &'a ModelWorkerSnapshot,
+    /// Each encoder's facts and each prefill's encode class, of that
+    /// generation.
+    pub columns: &'a EncodeColumns,
+    /// Each item's key, the one key for a fleet that pushes, and what the
+    /// request asks for its items.
+    pub items: EncodeItems<'a>,
+    /// The media the request carries, by count.
+    pub media: MediaCounts,
+    /// The pipeline the request's references are pinned to, as a demand:
+    /// none for a request that pins none, whose items say the rest.
+    pub references: References,
+}
+
+/// What a pair's own request adds for the encode side: nothing. The type
+/// has no value, so `None` of it is known where a function is compiled for
+/// it, and that function holds no line of the encode side's. A pair's own
+/// request then pays nothing for the functions it shares with an encode
+/// request ([`with_pair_request`], [`pair_and_encoders_by_engine`]).
+#[derive(Clone, Copy)]
+pub(crate) enum NoEncode {}
+
+impl From<NoEncode> for EncodeAsk<'_> {
+    fn from(none: NoEncode) -> Self {
+        match none {}
+    }
+}
+
 /// Grand Central's request for a pair over the two pools of `pairs`,
 /// handed to `ask`: each pool's list with its cell and the index's pair
 /// classes ([`PdPairIndex::lent`]), and this gateway's two admission reads
@@ -2995,11 +3036,19 @@ impl PairAdmission for ClaimedGates<'_> {
 /// - The request states that its decode may be asked again behind its
 ///   prefill's answer. A route that sends both sides at once sends the
 ///   decode the first decision named, which the engine books at that send.
+///
+/// `encode` is what an encode request with items adds ([`EncodeAsk`]), and
+/// `None` of the type with no value ([`NoEncode`]) for a pair's own
+/// request, whose maker is so compiled with the pair's lines alone. An
+/// encode request hands the pair's lists with the encoders' as one
+/// request's three, states its items, its media and its references' pin,
+/// and reads its ring off the generation it holds. It states no place and
+/// no standing veto of an encoder.
 #[expect(
     clippy::too_many_arguments,
     reason = "the pair placement's own arguments, and the engine it asks"
 )]
-fn with_pair_request<R>(
+fn with_pair_request<'e, R>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -3010,6 +3059,7 @@ fn with_pair_request<R>(
     claimed: Option<&WorkerLoadGuard>,
     inputs: PlacementInputs<'_>,
     stated: Stated,
+    encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
 ) -> R {
     let ([prefill, decode], classes) = pairs.lent();
@@ -3037,16 +3087,44 @@ fn with_pair_request<R>(
     tried_ids(prefill.workers, inputs.tried, &mut tried);
     tried_ids(decode.workers, inputs.tried, &mut decodes_tried);
     tried.append(&mut decodes_tried);
-    let sides = [Phase::Prefill, Phase::Decode];
-    let ring = ModelRing::read(engine, policies, registry, model_id, &sides);
-    let mut request = place_request(
-        model_id,
-        WorkerLists::Pair(lists),
-        &inputs,
-        &tried,
-        wire,
-        stated,
-    );
+    let ring;
+    let mut request = match encode {
+        None => {
+            // A pair alone is decided in its prefill and decode phases.
+            let sides = [Phase::Prefill, Phase::Decode];
+            ring = ModelRing::read(engine, policies, registry, model_id, &sides);
+            place_request(
+                model_id,
+                WorkerLists::Pair(lists),
+                &inputs,
+                &tried,
+                wire,
+                stated,
+            )
+        }
+        Some(encode) => {
+            let encode: EncodeAsk<'_> = encode.into();
+            // An encode request is decided in the encode phase too. Its
+            // items are lent this ring, which the encode side's profile may
+            // walk where neither side of the pair does.
+            let sides = [Phase::Encode, Phase::Prefill, Phase::Decode];
+            ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
+            // Every place of the encoder list is open and none is masked:
+            // the engine's own maker says so.
+            let lists = EncodeLists::of(
+                lists,
+                encode.generation.lent(RoutingPool::GrpcEncode),
+                &encode.columns.facts,
+                &encode.columns.prefill_classes,
+            );
+            let lists = WorkerLists::Encode(lists);
+            let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
+            request.encode = Some(encode.items);
+            request.media = encode.media;
+            request.demands.references = encode.references;
+            request
+        }
+    };
     request.ring = ring.lent();
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
@@ -3104,10 +3182,13 @@ fn with_pair_request<R>(
 /// A traced request's decision record takes the rows a classic pair's two
 /// selections write, the prefill's and then the decode's: each pool as it
 /// stands ahead of the engine's first call, and the side's worker under the
-/// row's name ([`row_name`]). Under a document that picks the decode behind
-/// its prefill the decode's row is not written: that decode may be decided
-/// again behind the prefill's answer ([`decode_again`]), after the route
-/// wrote the record, so the record holds the prefill's row alone. A pair
+/// row's name ([`row_name`]). A decode that stands chosen has no row
+/// ([`Placement::decode_chosen`]): it may be decided again behind the
+/// prefill's answer ([`decode_again`]), after the route wrote the record,
+/// so the record holds the prefill's row alone. A decode the engine booked
+/// with its prefill has its row under any document: a pair that names its
+/// workers, an encode request whose decode is held to the workers that take
+/// images. A pair
 /// the engine did not place leaves one row, with no worker: the side
 /// judged to have nobody, or the side that declined. A decline that names
 /// no side leaves none. Prefills all at the admission limit leave none,
@@ -3130,12 +3211,78 @@ fn pair_by_engine(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
 ) -> Result<PlacedPair, Box<PairFailure>> {
+    pair_and_encoders_by_engine(
+        engine,
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated,
+        None::<NoEncode>,
+        |_| {},
+    )
+}
+
+/// The one body of the engine's two arms, inlined by force into each: a
+/// pair's own placement ([`pair_by_engine`]), and the encode stage's arm
+/// for a request with items, where `encode` holds what such a request adds
+/// ([`EncodeAsk`]). For a pair's own, `encode` is `None` of the type with
+/// no value ([`NoEncode`]): its placement is compiled with no line of the
+/// encode side's and answers the pair alone.
+///
+/// An encode request is placed by one call over its three lists: its pair
+/// as the engine places a pair's own, and each item's encoder. `read` reads
+/// such a request's placement ahead of its split, and is called for no
+/// other request: the encoders stand in the items' order, one alone where
+/// the items were placed as one. The route's rule is the pair's: the engine
+/// asks it of no encoder.
+///
+/// Three misses of an encode request are answered here, and none writes a
+/// row of a traced request's record. Prefills all at the admission limit
+/// answer as a pair's do, and the route waits. A decision the engine
+/// refused is [`PlacementFailure::DecisionFailed`], as a pair's is: judged
+/// from no pool and for no side. A request the engine declined because
+/// the policy spec in force binds its model no plan with an encode side
+/// ([`declined`]) answers [`PlacementFailure::NoPlanBound`], as a pair
+/// with no pair plan does, in the words of its own plan. Any other miss is
+/// judged by nobody here, and its failure names no side to read: the
+/// encode stage answers the request by its classic lines, which name a gap
+/// of the fleet or ask this placement for the pair alone.
+///
+/// No row of a traced request's record is an encoder's, as none is under
+/// the classic policies. The encode stage's arm counts each encoder.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pair placement's own arguments, and the encode side's"
+)]
+pub(crate) fn pair_and_encoders_by_engine<'e>(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
+    read: impl FnOnce(&Placement<'_>),
+) -> Result<PlacedPair, Box<PairFailure>> {
+    let fail =
+        |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
+    // No refusal of an encode request is named here: its stage's classic
+    // lines name it, behind the gaps of its encoders.
+    if encode.is_some() && !pairs.can_pair() {
+        return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+    }
     if let Some(failure) = unpairable(policies, model_id, pairs) {
         return Err(failure);
     }
     let stated = stated();
-    let fail =
-        |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
     let side_row = |side: RowSide, label| row_name(policies, Some(side), label);
     let prefill_seen = cache_trace::observe(&pairs.prefill_pool);
     let decode_seen = prefill_seen
@@ -3152,6 +3299,7 @@ fn pair_by_engine(
         None,
         inputs,
         stated,
+        encode,
         |request| {
             engine.place(request).map(|placement| {
                 let labels = (
@@ -3159,17 +3307,48 @@ fn pair_by_engine(
                     placement.decode_profile.unwrap_or(placement.profile),
                 );
                 let share = (placement.overlap.blocks, placement.overlap.of);
-                (labels, share, PlacedPair::by_engine(placement, stated))
+                // An encode request's encoders are read ahead of the split:
+                // a side names none of them.
+                if encode.is_some() {
+                    read(&placement);
+                }
+                // Whether the decode may be decided again behind its
+                // prefill: the placement's own word, read ahead of the
+                // split.
+                let again = placement.decode_chosen();
+                (
+                    labels,
+                    share,
+                    again,
+                    PlacedPair::by_engine(placement, stated),
+                )
             })
         },
     );
-    let (labels, (blocks, of), pair) = match placed {
+    let (labels, (blocks, of), again, pair) = match placed {
         Ok(placed) => placed,
         Err(Unplaced::PrefillsFull) => {
             return Err(fail(
                 WorkerRole::Prefill,
                 PlacementFailure::PrefillAtCapacity,
             ));
+        }
+        Err(refused) if encode.is_some() => {
+            report_unplaced(model_id, &refused, "Grand Central placed no encode request");
+            // A decision the engine refused is its own fault, as a pair's
+            // is: no side's, and no pool or classic line is asked of it.
+            if let Unplaced::Refused(_) = refused {
+                let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
+                return Err(fail(WorkerRole::Single, verdict));
+            }
+            // The spec's own verdict, judged from no pool: the pair's
+            // whole, as an unbound pair's is.
+            if declined(&refused) == Some(Declined::Unbound) {
+                let refusal = no_plan_bound(model_id, "encode");
+                let verdict = PlacementFailure::NoPlanBound(refusal);
+                return Err(fail(WorkerRole::Single, verdict));
+            }
+            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
         Err(unplaced) => {
             return Err(pair_unplaced(
@@ -3209,11 +3388,10 @@ fn pair_by_engine(
         let transport = worker.connection_mode().as_metric_label();
         let counted_under = configured(label, policies.side_policy_name(side.0));
         Metrics::record_worker_selection(role, transport, model_id, counted_under);
-        // A decode the document picks behind its prefill may be decided
-        // again after the record is written: no row names the one decided
-        // first.
-        let later = || engine.with_spec(|spec| spec.decode_pick()) == DecodePick::AfterPrefill;
-        let seen = seen.filter(|_| side != DECODE_ROW || !later());
+        // A decode that stands chosen may be decided again after the
+        // record is written: no row names the one decided first. A decode
+        // the engine booked with its prefill has its row.
+        let seen = seen.filter(|_| side != DECODE_ROW || !again);
         engine_row(seen, || side_row(side, label), Some(worker.worker()));
     }
     // What the placement states of its prefill: one observation a pair.
@@ -10183,6 +10361,66 @@ pub(crate) mod tests {
         assert_eq!(engine.classic_made_or_asked(), 0);
     }
 
+    /// An encode request's ring is its generation's own. The request holds
+    /// the generation its lists are read from, and its maker lends the
+    /// engine that generation's ring, the same object, though the registry
+    /// holds another generation by now: the maker reads the registry no
+    /// second time.
+    #[test]
+    fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
+        let registry = one_pair();
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        // The encode side places by the ring, so the document reads one.
+        let document = PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin");
+        let mut document = document.expect("the three sides' presets");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document);
+        engine_on(&policies, spec.expect("a valid document"));
+        let engine = policies.engine().expect("the engine is on");
+
+        let held = registry.get_routing_snapshot(MODEL);
+        let pairs = pairs_of(&registry, &policies);
+        // The registry moves on: a second prefill registers.
+        let second = pd_worker("grpc://p:2", WorkerType::Prefill, Some("NixlConnector"));
+        let registered = registry.register(Arc::new(second));
+        registered.expect("worker registers");
+        let now = registry.get_routing_snapshot(MODEL);
+
+        let encode = EncodeAsk {
+            generation: &held,
+            columns: held.encode_columns(false, |_| Default::default()),
+            items: EncodeItems::default(),
+            media: MediaCounts::default(),
+            references: References::None,
+        };
+        let lent = with_pair_request(
+            engine,
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing(),
+            Some(encode),
+            |request| {
+                let ring = request.ring.expect("a ring is lent");
+                std::ptr::from_ref(ring).cast::<()>()
+            },
+        );
+        let own = |generation: &ModelWorkerSnapshot| {
+            let ring = policies.hash_ring_of(MODEL, generation);
+            Arc::as_ptr(&ring.expect("the generation's ring")).cast::<()>()
+        };
+        assert_eq!(lent, own(&held), "the ring of the generation held");
+        assert_ne!(own(&held), own(&now), "two generations, two rings");
+    }
+
     /// A pair whose two sides read the model's ring by two words is placed
     /// where its two classic policies place it. Classic reads the model's
     /// one ring once for a pair and hands it to both policies (lines 3016
@@ -10938,9 +11176,10 @@ pub(crate) mod tests {
     /// profile's name. In a gateway that was supplied its document, the
     /// same profiles named for their sides stand under their own labels:
     /// the settings name nothing that runs. Under a supplied document that
-    /// picks the decode behind its prefill the record holds the prefill's
-    /// row alone, because that decode may be decided again after the record
-    /// is written.
+    /// picks the decode behind its prefill the record of such a pair, which
+    /// names no worker, holds the prefill's row alone, because that decode
+    /// may be decided again after the record is written. A decode the
+    /// engine booked with its prefill has its row under that document too.
     #[tokio::test]
     async fn a_traced_pair_of_the_engine_records_both_picks_each_under_its_sides_policy() {
         use crate::{
@@ -11200,6 +11439,26 @@ pub(crate) mod tests {
     }
 
     fn hearing_pairs(policies: &PolicyRegistry, later: bool, sides: bool) -> Heard {
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = document.expect("the pair presets");
+        if later {
+            document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        }
+        hearing_under(policies, document, sides)
+    }
+
+    /// [`hearing_pairs_on`] under an encode gateway's stock document for
+    /// round robin, its decode side ranked by [`Hears`] and picked as the
+    /// best: the stage hears the pair of a request with an item, and of
+    /// one with none.
+    pub(crate) fn hearing_encode_on(policies: &PolicyRegistry) -> Heard {
+        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        hearing_under(policies, document.expect("the three sides' presets"), false)
+    }
+
+    /// Hands `policies` an engine under `document` with [`Hears`] ranking
+    /// its decode side, and what that stage heard.
+    fn hearing_under(policies: &PolicyRegistry, mut document: PolicySpec, sides: bool) -> Heard {
         let heard = Heard::default();
         let kept = Arc::clone(&heard);
         let mut stages = StageRegistry::builtin();
@@ -11210,16 +11469,11 @@ pub(crate) mod tests {
         stages
             .scorer("hears", move || Box::new(hears()))
             .expect("a free name");
-        let document = PolicySpec::pair_presets("round_robin", "round_robin");
-        let mut document = document.expect("the pair presets");
         document.generation = 1;
         let decode = document.profiles.get_mut("decode");
         let decode = decode.expect("the decode side's profile");
         decode.score = vec!["hears".into()];
         decode.pick = "best".into();
-        if later {
-            document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-        }
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         engine_on(policies, spec.expect("the stages hold the scorer"));
         heard
