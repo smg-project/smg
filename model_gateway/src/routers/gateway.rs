@@ -73,7 +73,10 @@ use crate::{
         error as route_error,
         factory::{router_ids, RouterId},
         grpc::{
-            common::stages::{decode_takes_vision, encodes_for, engine_places_encoders},
+            common::stages::{
+                decode_takes_vision, encodes_for, engine_binds_encode_plan, engine_places_encoders,
+                uses_overloaded_encoders,
+            },
             multimodal::{
                 media_plan_chat, media_plan_messages, model_media_carries_mrope_grids,
                 request_needs_vision, worker_language_model_only, MediaPlan,
@@ -171,8 +174,8 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
 /// routes. Every gRPC router refuses a generate request with media.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EpdDemand {
-    /// The EPD router refuses the route, for example responses: the family
-    /// takes no request.
+    /// The EPD router refuses the request, for example on the responses
+    /// route: the family takes no request.
     Refused,
     /// Every gRPC router refuses the request, for example a generate request
     /// with media: only an HTTP family takes it. The EPD family is a gRPC
@@ -670,13 +673,15 @@ impl Gateway {
     /// ([`Worker::is_available`]), has a vision encoder if the request needs
     /// vision, and can encode for it ([`encodes_for`]). The EPD router does
     /// not use a stalled encode worker. It uses an overloaded one only if
-    /// overload shedding is off. Under Grand Central, the engine must place
-    /// encode workers for the pair's runtime ([`engine_places_encoders`]).
-    /// For a request that
-    /// needs vision, the decode worker of the pair must also take mRoPE
-    /// grids ([`decode_takes_vision`]) if the model's images carry grids. The
-    /// EPD router asks this of the prepared media. The draw runs before the
-    /// request is prepared, so it asks the model's spec
+    /// overload shedding is off and Grand Central does not place the encode
+    /// workers ([`uses_overloaded_encoders`]). Under Grand Central, the
+    /// policy spec in force must bind the model an encode plan
+    /// ([`engine_binds_encode_plan`]), and the engine must place encode
+    /// workers for the pair's runtime ([`engine_places_encoders`]). For a
+    /// request that needs vision, the decode worker of the pair must also
+    /// take mRoPE grids ([`decode_takes_vision`]) if the model's images carry
+    /// grids. The EPD router asks this of the prepared media. The draw runs
+    /// before the request is prepared, so it asks the model's spec
     /// ([`Self::media_grids`]). If the spec needs a config that is not cached,
     /// the draw starts a load of it in the background. While the load runs,
     /// the draw cannot tell if a decode worker that does not take grids can
@@ -704,6 +709,20 @@ impl Gateway {
         epd: EpdDemand,
         takes: impl Fn(RoutingPool, &dyn Worker) -> bool,
     ) -> Option<Arc<dyn RouterTrait>> {
+        // Under Grand Central the EPD router refuses a request with media if
+        // the policy spec in force binds the model no encode plan.
+        let engine = self
+            .policies
+            .as_ref()
+            .and_then(|policies| policies.engine());
+        let epd = match epd {
+            EpdDemand::PairAndEncoder { .. }
+                if engine.is_some_and(|engine| !engine_binds_encode_plan(engine, model_id)) =>
+            {
+                EpdDemand::Refused
+            }
+            epd => epd,
+        };
         // A request that no family takes still goes to a family of the
         // model, whose router gives the refusal: a gRPC router's `400` for a
         // generate request with media, the EPD router's `501` on a route it
@@ -728,21 +747,18 @@ impl Gateway {
         // them.
         let grids = OnceCell::new();
         let media_grids = || *grids.get_or_init(|| self.media_grids(model_id));
-        // Without overload shedding, the EPD router uses an overloaded
-        // encode worker when it has no other.
-        let shedding = self.worker_registry.overload_shed_enabled();
+        // Whether the EPD router uses an overloaded encode worker when it
+        // has no other.
+        let overloaded = uses_overloaded_encoders(&self.worker_registry, self.policies.as_deref());
         // Under Grand Central the engine places the encode workers.
-        let engine = self
-            .policies
-            .as_ref()
-            .is_some_and(|policies| policies.engine().is_some());
+        let engine = engine.is_some();
         // Whether `pool` holds an encode worker that the EPD router can use
         // for `worker`. The EPD router has no fallback to a stalled encode
         // worker, so this does not change with the check.
         let has_encoder = |pool: RoutingPool, worker: &dyn Worker| {
             snapshot.pool(pool).iter().any(|encoder| {
                 (encoder.is_available()
-                    || (!shedding && vetoed_by_overload_alone(encoder.as_ref())))
+                    || (overloaded && vetoed_by_overload_alone(encoder.as_ref())))
                     && takes(pool, encoder.as_ref())
                     && (!engine || engine_places_encoders(encoder.metadata().spec.runtime_type))
                     && (!vision || !worker_language_model_only(encoder.as_ref()))
@@ -4088,26 +4104,32 @@ mod tests {
     }
 
     /// Under Grand Central the engine places the encode workers of a request
-    /// with media. It places none for SGLang, whose runtime hands on a
-    /// prepared input, so the EPD router refuses the request and the stalled
-    /// HTTP worker gets it. The TokenSpeed EPD family takes it, and so does
-    /// the SGLang one without Grand Central. Text goes to the EPD family.
+    /// with media. It places them only if the policy spec in force binds the
+    /// model an encode plan, and it places no overloaded encode worker, also
+    /// with overload shedding off. It places none for SGLang, whose runtime
+    /// hands on a prepared input. Where it places none, the EPD router
+    /// refuses the request and the HTTP worker gets it. The TokenSpeed EPD
+    /// family takes it under an encode plan, and the SGLang one takes it
+    /// without Grand Central. Text goes to the EPD family.
     #[test]
     fn under_grand_central_an_epd_family_takes_media_only_if_the_engine_places_encode_workers() {
         use smg_grand_central::document::{AppliedSpec, PolicySpec};
-        use Serving::{Stalled, Yes};
+        use Serving::{Overloaded, Stalled, Yes};
         use WorkerType::{Decode, Encode, Prefill, Regular};
 
         use crate::routers::common::placement::tests::engine_on;
 
-        let under_engine = || {
+        let under = |document: PolicySpec| {
             let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-            let document = PolicySpec::preset("round_robin").expect("a stock preset");
             engine_on(
                 &policies,
                 AppliedSpec::validate(&document).expect("a valid document"),
             );
             Gateway::new(Arc::new(WorkerRegistry::new())).with_policies(Arc::new(policies))
+        };
+        let encode_plan = || {
+            PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+                .expect("the EPD presets")
         };
         let image = EpdDemand::PairAndEncoder { vision: true };
         let fleet = [
@@ -4116,12 +4138,39 @@ mod tests {
             (GRPC, Decode, Yes),
             (HTTP, Regular, Stalled),
         ];
-        let gateway = named_families_over(under_engine(), &fleet);
-        let tokenspeed = ("TokenSpeed under Grand Central", fleet);
-        assert_drawn(&gateway, image, tokenspeed, &[("grpc_epd", 1.0)]);
+        // The spec in force, and the family that takes the image.
+        for (plan, document, media) in [
+            ("encode plan", encode_plan(), "grpc_epd"),
+            (
+                "pair plan",
+                PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets"),
+                "http",
+            ),
+            (
+                "single plan",
+                PolicySpec::preset("round_robin").expect("a stock preset"),
+                "http",
+            ),
+        ] {
+            let gateway = named_families_over(under(document), &fleet);
+            let tokenspeed = ("TokenSpeed under Grand Central", plan, fleet);
+            assert_drawn(&gateway, image, tokenspeed, &[(media, 1.0)]);
+        }
+        let fleet = [
+            (GRPC, Encode, Overloaded),
+            (GRPC, Prefill, Yes),
+            (GRPC, Decode, Yes),
+            (HTTP, Regular, Yes),
+        ];
+        let gateway = named_families_over(under(encode_plan()), &fleet);
+        assert!(!gateway.worker_registry.overload_shed_enabled());
+        let overloaded = ("TokenSpeed under Grand Central", fleet);
+        let registered = [("grpc_epd", 0.75), ("http", 0.25)];
+        assert_drawn(&gateway, EpdDemand::Pair, overloaded, &registered);
+        assert_drawn(&gateway, image, overloaded, &[("http", 1.0)]);
         for (engine, media) in [(false, "grpc_epd"), (true, "http")] {
             let gateway = if engine {
-                under_engine()
+                under(encode_plan())
             } else {
                 Gateway::new(Arc::new(WorkerRegistry::new()))
             };

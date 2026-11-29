@@ -14,7 +14,7 @@ use futures::{future::Either, FutureExt};
 use openai_protocol::common::CachePartition;
 use parking_lot::Mutex;
 use smg_grand_central::{
-    engine::{EncodeItems, Identity, InProcess, MediaCounts, References},
+    engine::{EncodeItems, Identity, InProcess, MediaCounts, Phase, Plan, References},
     store,
 };
 use smg_worker::{
@@ -3476,6 +3476,30 @@ pub(crate) fn engine_places_encoders(runtime: RuntimeType) -> bool {
     PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
 }
 
+/// Whether the policy spec in force binds `model_id` a plan with an encode
+/// side ([`Plan::Epd`]). Grand Central reads the plan of the binding for
+/// the model's prefill. Under another plan it places no request with
+/// media, and the EPD selection refuses that request with a 501
+/// ([`placement::no_plan_bound`]). The gateway's family draw uses this rule
+/// too.
+pub(crate) fn engine_binds_encode_plan(engine: &InProcess, model_id: &str) -> bool {
+    let spec = engine.spec();
+    let binding = spec.engine().binding(model_id, Phase::Prefill);
+    binding.is_some_and(|binding| matches!(binding.plan, Plan::Epd { .. }))
+}
+
+/// Whether the EPD selection uses an overloaded encode worker when it has
+/// no other. It does so only if overload shedding is off and Grand Central
+/// does not place the encode workers. The engine places no overloaded
+/// encode worker, so under it the selection refuses the request. The
+/// gateway's family draw uses this rule too.
+pub(crate) fn uses_overloaded_encoders(
+    registry: &WorkerRegistry,
+    policies: Option<&PolicyRegistry>,
+) -> bool {
+    !registry.overload_shed_enabled() && policies.is_none_or(|policies| policies.engine().is_none())
+}
+
 /// EC producers and consumers must speak the same transfer protocol.
 fn ec_pair(encoder: &dyn Worker, prefill: &dyn Worker) -> bool {
     ec_role(encoder, "ec_producer")
@@ -6719,6 +6743,9 @@ mod tests {
             placement::refusal_reason(&refusal),
             Some("the policy spec in force binds no encode plan for model 'epd-unbound'")
         );
+        // The gateway's family draw reads the spec by the same rule.
+        let engine = stage.policy_registry.engine().expect("the engine is on");
+        assert!(!engine_binds_encode_plan(engine, model));
         // The stage's entry point reports it: under the case's own
         // allowance here.
         assert_eq!(refusal_lines.load(Ordering::Relaxed), 0);
@@ -8992,6 +9019,11 @@ mod tests {
                 None,
             )
             .unwrap_or_else(|_| panic!("the EPD set is selected"));
+        // The engine placed the items, so the gateway's family draw reads
+        // that the spec binds the model an encode plan.
+        if let Some(engine) = stage.policy_registry.engine() {
+            assert!(engine_binds_encode_plan(engine, model));
+        }
         for (at, assignment) in encoders.iter().enumerate() {
             assert_eq!(assignment.item_index, at, "the items' order");
         }
@@ -9191,6 +9223,15 @@ mod tests {
             if engine {
                 assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
             }
+            // The gateway's family draw counts an overloaded encoder by the
+            // same rule.
+            let uses_overloaded =
+                uses_overloaded_encoders(&stage.worker_registry, Some(&*stage.policy_registry));
+            assert_eq!(
+                admitted.is_ok(),
+                uses_overloaded,
+                "shed={shed}, engine={engine}"
+            );
             let refusal = match admitted {
                 Ok(((encoders, prefill, decode, _), _ahead)) => {
                     assert!(!shed && !engine, "placed: shed={shed}, engine={engine}");
