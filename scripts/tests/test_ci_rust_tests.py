@@ -496,6 +496,45 @@ class ShardTableTests(unittest.TestCase):
                 )
             self.assertGreater(row["test_timeout"], 0)
 
+    def test_the_gateway_integration_shards_run_once_more_with_grand_central_on(self):
+        # The gateway's test harness turns Grand Central on for a whole run
+        # where one value of the environment says so. The step sets that
+        # value by the harness's own name and word, read from its source: a
+        # rename there fails here, where the step would otherwise run the
+        # classic policies a second time in silence.
+        harness = (REPO / "model_gateway/test_harness/src/lib.rs").read_text()
+        name = re.search(r'pub const GRAND_CENTRAL_ENV: &str = "(\w+)";', harness)
+        word = re.search(
+            r'std::env::var\(GRAND_CENTRAL_ENV\)\.is_ok_and\(\|value\| value == "(\w+)"\)', harness
+        )
+        self.assertIsNotNone(name, "the harness names its value in GRAND_CENTRAL_ENV")
+        self.assertIsNotNone(word, "the harness holds the value to one word")
+        value = f"{name.group(1)}={word.group(1)}"
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["rust-tests"]["steps"]
+        names = [step.get("name") for step in steps]
+        at = names.index("Run the Rust tests")
+        plain, forced = steps[at], steps[at + 1]
+        # Right behind the plain run, so nothing is built again: the plain
+        # run's command with the value in front, under the plain run's bound.
+        self.assertEqual(forced["name"], "Run the gateway's tests with Grand Central on")
+        run = "bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}"
+        self.assertEqual(plain["run"].count(run), 1)
+        self.assertEqual(forced["run"], plain["run"].replace(run, f"{value} {run}"))
+        self.assertEqual(forced["timeout-minutes"], plain["timeout-minutes"])
+        # A red case fails its shard: the step is a gate, as the plain run is.
+        self.assertNotIn("continue-on-error", forced)
+        # It runs on each of the gateway's integration shards and on no
+        # other shard: the unit shard builds no context of the harness.
+        self.assertEqual(
+            forced["if"], "startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'"
+        )
+        gateway = [row["shard"] for row in shard_table() if row["shard"].startswith("gateway-")]
+        self.assertIn("gateway-unit", gateway)
+        integration = [shard for shard in gateway if shard != "gateway-unit"]
+        self.assertTrue(integration)
+        for shard in integration:
+            self.assertEqual(script("packages", shard).split(), ["smg"], shard)
+
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
         every = json.loads(script("matrix", "[]", "true"))
