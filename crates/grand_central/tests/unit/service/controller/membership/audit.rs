@@ -182,8 +182,9 @@ fn a_removal_health_asked_leaves_an_audit_line_that_names_health() {
 }
 
 /// A refresh leaves one audit line a call, under its own name. One that
-/// states another fact than the labels is refused in a refresh's
-/// words, never in a removal's, and no line holds the URL.
+/// states another fact than the labels, a context window apart, is
+/// refused in a refresh's words, never in a removal's, and no line
+/// holds the URL.
 #[test]
 fn a_refresh_leaves_its_audit_line_in_its_own_words() {
     const HTTP: &str = "http://10.0.0.5:8000";

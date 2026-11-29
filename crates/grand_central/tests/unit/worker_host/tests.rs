@@ -3,8 +3,8 @@
 pub(crate) use super::{
     membership_writer::tests::{
         check_event_signal, check_expectations, check_guard, check_health_scope, check_maker,
-        check_one_row, check_provider, check_rank_rows, check_refresh, FindOne, HolderDoor, Rows,
-        StoreDoor,
+        check_one_row, check_provider, check_rank_rows, check_refresh, check_window, FindOne,
+        HolderDoor, Rows, StoreDoor,
     },
     objects::tests::{lay_standing, stand},
 };

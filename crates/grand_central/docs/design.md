@@ -3729,11 +3729,14 @@ whole record read back (step 1 below). Of the 24 facts a worker's record holds:
 
 - Ten are not carried to the worker object: the incarnation, the zone, the pairing facts, the
   encode offer, vision, the admission window, the priority, from where the worker is reached,
-  how its signals arrive and the demand facts. Three of them have a place of the object's own
-  that a record does not fill: the object's priority is unsigned where a record's is signed,
-  the object derives its pairing facts when it is built, and its admission window too, from
-  a label. The remainder holds the ten, with the record's id and revision, who registered
-  it and when.
+  how its signals arrive and the demand facts. The remainder holds the ten, with the record's
+  id and revision, who registered it and when.
+
+Four of the ten have a place of the object's own that a record does not fill. The object's
+priority is unsigned where a record's is signed. The object derives its pairing facts when it
+is built, and its admission window too, from a label. Its cards state context windows of their
+own. Of the four a found worker's row takes the last alone: the widest window its cards state,
+where it is dialed over gRPC and every card states one above 0.
 
 A fact leaves the remainder when the worker object gets a field that holds it as stated
 (decision 10).
@@ -4292,7 +4295,7 @@ and it has served traffic on a cluster beside classic.
 
 Each is the maintainer's. Work inside the crate goes on where a decision is not needed for it.
 
-All eighteen at a glance. An answer can be as short as the numbers with their letters.
+All nineteen at a glance. An answer can be as short as the numbers with their letters.
 
 | # | Decision | Recommended | Needed for |
 |---|---|---|---|
@@ -4314,6 +4317,7 @@ All eighteen at a glance. An answer can be as short as the numbers with their le
 | 16 | `least_load`'s count of a request that is never sent | decided 2026-11-24: (a) the engine counts a send at its dispatch | rule 6, for `least_load` where a route refuses a request behind its selection |
 | 17 | The pick among workers that tie at the fewest requests | decided 2026-11-25: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load |
 | 18 | The workers a tree decision reads over a large list | decided 2026-11-26: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off |
+| 19 | A worker whose card states a context window of 0 | recorded, the answer is open: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself |
 
 ### Decision 1: the name of a cache partition
 
@@ -4790,6 +4794,38 @@ gives no pick, and for a request held to places. Where classic decides by events
 | (b) The engine reads every worker, as classic's tree decision does. | The two read the same workers. A decision then reads one record for each worker, 512 at 512 workers, and that cost is not measured. |
 
 **Decided 2026-11-26: (a).** The engine's draw stays.
+
+### Decision 19: a worker whose card states a context window of 0
+
+*Needed for:* rule 6 (section 1), for a found worker whose card states a context window of 0
+itself.
+
+The gateway's own route holds a gRPC worker to the window of the card of the model asked
+(`bound_window` in `model_gateway/src/routers/grpc/common/stages/context_length.rs`). A card that
+states a window of 0 holds no request there whose prompt has a token. The gateway's fill of a
+card writes no window of 0. Where a card states no window it reads the worker's label, and it
+reads a label of 0 as none (`card_from_labels` in the worker crate). A card given with a window
+of 0 keeps it.
+
+The engine reads a row's window of 0 as none stated, as the contract's block says of its field:
+the worker takes a request of any size (`Demands::unmet_by` in `engine/demands.rs`). The
+controller's reading of a worker it finds follows it: a card that states 0 counts as one that
+states none (`worker_host/found.rs`).
+
+So a card that states 0 itself gives its worker's row no window under the engine, where the
+gateway's route takes no request whose prompt has a token. A standing row's window stays, and a
+replacement by id states none. With none stated, the worker takes a request of any size.
+
+Under either answer the range's top parts them too. A prompt of 4,294,967,295 tokens that scores
+a position needs one token more than a demand can state. Stated as the largest number, the
+demand is met by a worker of that window, and the gateway's route refuses the request.
+
+| Option | Cost |
+|---|---|
+| (a) No field: a window of 0 states none. | The two differ for a card that states 0 itself, by this decision. The gateway's fill writes no window of 0: such a card was given with it. |
+| (b) The wire's field gains presence, and the engine's fact a third state. | The two agree for that card. The contract's field, its generated type and a public field of the engine change: a marked break for a card given with 0. |
+
+**Recorded, not decided.** (a) is on main. The maintainer's answer is open.
 
 ## 16. The order of work
 

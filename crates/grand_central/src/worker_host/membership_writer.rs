@@ -82,7 +82,8 @@ pub enum MembershipWriteRefused {
     /// The row's maker is outside the health removal scope.
     OutOfScope,
     /// A refresh's worker states another fact than the row's labels and
-    /// the pairing they derive. A refresh writes those alone.
+    /// the pairing they derive. A refresh writes those alone. The context
+    /// window its cards state is no such fact: the row's stands.
     NotLabelsAlone,
 }
 
@@ -285,7 +286,11 @@ pub trait MembershipWriter: Send + Sync + 'static {
     /// holds some of a row's facts in a narrower form, and the row keeps
     /// its own word of those. Any other difference is refused
     /// ([`MembershipWriteRefused::NotLabelsAlone`]), so a refresh starts no
-    /// life. No row, another row or revision, and a draining row refuse it too.
+    /// life. A context window is no difference: the rebuilt worker's cards
+    /// may state another than the row holds, by a label the refresh
+    /// brings, and the row's stands. It stands until a registration that
+    /// states another, a replacement by id or a removal. No row, another
+    /// row or revision, and a draining row refuse it too.
     /// The stated facts' room is tested as a registration's is: the
     /// controller's door, whose log carries no descriptor, refuses a refresh
     /// that states one as it refuses such a registration. Equal labels and an
@@ -877,7 +882,9 @@ pub(crate) fn take(
 /// the door holds its turn: its labels, and the pairing descriptor they
 /// derive. The row's other facts are the test of the refresh's scope and
 /// are not written: the door states a row's event signal at its
-/// registration, and a refresh leaves it as it stands. The worker is read
+/// registration, and a refresh leaves it as it stands. The row's context
+/// window is neither written nor a part of that test: the worker's cards
+/// may state another, and the row's stands. The worker is read
 /// as the door reads one (`read`), under no verb: a door whose log carries
 /// no descriptor keeps the standing one, so its refresh moves labels alone.
 ///
@@ -922,10 +929,11 @@ fn states_its_object(stated: &WorkerFacts, row: &WorkerRow, read: Reading) -> bo
 
 /// [`refresh`] over the facts `state` makes of the guarded row.
 ///
-/// Facts that are not the row's, its labels and its descriptor apart, are
-/// out of scope, save where `own` says they are those of the row's own
-/// object. Then the row's facts stand for them, and the stated labels and
-/// descriptor are held against the row's as over any other row.
+/// Facts that are not the row's are out of scope, its labels, its
+/// descriptor and its context window apart, save where `own` says they
+/// are those of the row's own object. Then the row's facts stand for
+/// them, and the stated labels and descriptor are held against the row's
+/// as over any other row.
 ///
 /// Labels are no part of a row's offer, and a patch writes them under the
 /// row's guard. A descriptor is part of it. Where it moved, the row takes
@@ -948,6 +956,11 @@ fn refresh_stated(
     let mut stated = state(&row.facts);
     let labels = mem::replace(&mut stated.labels, row.facts.labels.clone());
     let mut pairing = mem::replace(&mut stated.pairing, row.facts.pairing.clone());
+    // A refresh moves no context window. The rebuilt worker's cards may
+    // state another than the row holds, by a label the refresh brings: the
+    // row's stands until a registration that states another, a
+    // replacement by id or a removal.
+    stated.demand_facts.window = row.facts.demand_facts.window;
     if stated != row.facts {
         if !own(&row, &stated) {
             return Err(MembershipWriteRefused::NotLabelsAlone);

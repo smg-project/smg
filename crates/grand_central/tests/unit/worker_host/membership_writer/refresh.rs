@@ -20,9 +20,10 @@ fn a_refresh_writes_its_workers_labels_and_no_other_fact() {
 /// A refresh writes the labels its rebuilt worker states over the row
 /// its asker saw, whoever made the row. The row keeps its maker and
 /// every other fact, and equal labels write no revision. A worker that
-/// states another fact is refused in the refresh's own variant, a label
-/// past its bound is refused, and a row that moved, drains or left
-/// takes no refresh. A refused refresh writes nothing.
+/// states another fact, its context window apart, is refused in the
+/// refresh's own variant, a label past its bound is refused, and a row
+/// that moved, drains or left takes no refresh. A refused refresh
+/// writes nothing.
 pub(crate) fn check_refresh(
     open: impl Fn() -> (Arc<MemoryStore>, Box<dyn Rows>),
 ) -> Result<(), &'static str> {
@@ -117,8 +118,8 @@ pub(crate) fn check_refresh(
 /// fact. One that differs from the row's by its blanks alone is the
 /// row's. One that reports nothing is none, stated or held: it
 /// withdraws a row's descriptor and writes nothing over a row with
-/// none. Another fact beside a moved descriptor is refused, and
-/// nothing is written.
+/// none. Another fact beside a moved descriptor, a context window
+/// apart, is refused, and nothing is written.
 #[test]
 fn a_refresh_lays_the_pairing_its_labels_derive() {
     let (store, door) = door();

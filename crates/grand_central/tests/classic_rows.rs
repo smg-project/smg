@@ -827,6 +827,18 @@ fn the_classic_context_window_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+/// The context-window rows replay answer for answer a second way: over
+/// workers built as worker objects, each stating the window the crate's
+/// own reading takes of its card and its transport, as a controller states
+/// a worker it finds.
+#[test]
+fn the_classic_context_window_rows_replay_over_workers_a_controller_finds() {
+    let inline = classic::context_window::INLINE;
+    let (rows, defects) = classic::context_window::replay_rows_found(inline, "the inline rows");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
 #[test]
 fn the_classic_retry_wire_rows_replay_answer_for_answer() {
     let (rows, defects) = replay_sheet(classic::retry_wire::INLINE, "the inline rows");

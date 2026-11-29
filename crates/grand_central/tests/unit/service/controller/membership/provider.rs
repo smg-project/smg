@@ -166,6 +166,11 @@ fn a_refresh_writes_its_workers_labels_and_no_other_fact() {
 }
 
 #[test]
+fn a_found_workers_context_window_holds_at_the_hosted_door() {
+    check_window(hosted_door).expect("a refresh, a moved window, an add again, the bound");
+}
+
+#[test]
 fn the_hosts_own_source_removes_its_rows_under_any_key() {
     check_provider(hosted_door).expect("the makers and their rows");
 }
