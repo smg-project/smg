@@ -2756,6 +2756,9 @@ class TestGrandCentral:
     def test_the_switch_parses_each_choice(self, value):
         assert parse_router_args(["--grand-central", value]).grand_central == value
         assert _prefixed(["--router-grand-central", value]).grand_central == value
+        # The option's name before the rename parses onto the same field.
+        assert parse_router_args(["--policy-controller", value]).grand_central == value
+        assert _prefixed(["--router-policy-controller", value]).grand_central == value
 
     def test_an_unknown_switch_value_is_refused(self):
         with pytest.raises(SystemExit):
