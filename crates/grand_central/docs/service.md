@@ -139,7 +139,7 @@ The last label is read with one closing dot set aside. It is a number in two for
 
 ## Worker discovery
 
-A controller built with the `discovery` feature looks for its workers by itself. The replica that leads registers each worker a pass finds, and removes each one its source lists no more. The feature is off by default, and the stock image does not build it yet.
+A controller built with the `discovery` feature looks for its workers by itself. The replica that leads registers each worker a pass finds, and removes each one its source lists no more. The stock image builds the feature. A build from a checkout leaves it off by default:
 
 ```sh
 cargo build --release --locked -p smg-grand-central --features discovery
@@ -194,6 +194,8 @@ A prefill and a decode that both name a protocol pair only when the two are equa
 target/release/smg-grand-central --controller-id controller-0 --spec-file policy.yaml \
   --discovery-provider file --discovery-file /etc/smg/workers.json
 ```
+
+The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither command, so the provider cannot start there: run it from an image that adds the Slurm client commands.
 
 ### Who runs the provider
 
@@ -274,7 +276,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Any gRPC listener | `Leader` | The known leader, its address and its term. |
 | Gateway | `Session` | A gateway's session: its hello, then its dispatch, completion, release and veto frames. |
 | Gateway | `Decide` | A bidirectional stream of decisions for a present gateway. |
-| Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. |
+| Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
@@ -307,6 +309,12 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - Resume from a term and sequence. A position outside the retained history can require a new snapshot.
 - The service refuses `with_needs`.
+- A standby serves the watch while its `Leader` answer says `synced`. It tells the leader's rows and events at the leader's positions and terms, as it applies them.
+- A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
+- A watch that resumes from a position its standby has not applied yet is held until the standby applies it. A position that standby's log cannot reach gets `SnapshotRequired`.
+- A watch on a standby stays open while the standby falls behind or its leader changes. It ends with `SnapshotRequired` when the standby is restored from a snapshot.
+- A standby that is cut off from its leader tells its open watches nothing. A watcher cannot tell that silence from no change: it reads `synced` in the `Leader` answer of the replica it watches.
+- A standby that takes the lead keeps its open watches. They end with `ABORTED` when it stops leading, as a leader's do, and when the replica stops.
 
 **The worker calls.**
 
@@ -320,6 +328,20 @@ A gateway you host can call the standalone service. Use the generated client or 
 **`GetSnapshot`.** Name the slices explicitly. Empty requests ask for all nine and are refused. The spec slice includes retained generations with a store.
 
 **`Replicate`.** Automatic following uses the advertised leader host and the same fixed replication port on each replica. A replica that follows refuses port 0 on its replication listener. It runs in cleartext with `--identity-as-told replication`.
+
+### A pushed policy spec
+
+Where a controller pushes its policy spec over a session, `apply_pushes` reads each push and has it put in force on the engine a host keeps beside the link.
+
+- It runs until its future is dropped, and ends nowhere else. Spawn it with a clone of the link. A panic of the host's function unwinds out of it.
+- The check and the host's function run on the thread that polls it, and a check takes tens of milliseconds. Poll it on a blocking thread to keep the request threads free.
+- Race a reader on a blocking thread against your shutdown signal: a blocking task cannot be aborted, and a runtime's drop waits for it.
+- Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
+- A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write. The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.
+- A spec the engine runs already is answered as taken and is not applied again. The test is the spec's digest, never a number.
+- Any other spec is handed to the host's function with the generation it validated into. A host with nothing to do around the apply passes `|_, spec| engine.apply(spec)`.
+- A push that the pass or the host's function refuses is answered as refused, in the refusal's own words. The spec in force stays, and nothing is tried again: the controller's next push is the retry.
+- Use one reader a link. It reads one push at a time. A reader that starts behind a push reads the last one first, and a push another replaced unread is answered by nothing.
 
 ### Health and admin
 
@@ -371,6 +393,40 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`. Any other stage reads `controller`.
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 - The caller handles an unanswered request.
+
+## Placing a request under a controller
+
+A host that keeps the controller's workers as its own worker objects has one call for a request. It stands in two halves around the wait, each with the `PlaceRequest` the host fills for `InProcess::place`:
+
+```rust
+let asked = engine.place_asked(&link, &objects, &request, wait).await;
+// The request is not `Send`: state it again behind the await.
+let placement = asked.place(&request)?;
+```
+
+**The first half.**
+
+- It makes the request under the host's own policy spec, as `InProcess::place` does, and sends its frame over the link.
+- `wait` bounds the wait for the answer, and is the time the frame gives the controller to decide.
+- The future holds the frame and nothing of the request, so a handler that awaits it stays `Send`.
+- The frame names each tried worker by its row id, which the host's `Objects` holds.
+- The ask goes under the request's own id. A request with none goes under the id its host states for it, or else under a number of the call's own.
+
+**The second half.**
+
+- It takes the answer's first target whose worker stands in the request's list, is ready and passes the route's own rule.
+- The worker is the host's own object for the target's row. A row the watch has not told yet is passed over.
+- The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.
+- Its `profile` reads `controller`, and its `id` is the host's own id of the worker.
+- A controller's shed is the request's answer, as the engine's own shed is.
+
+**What the host decides itself.**
+
+- The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
+- It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
+- One call asks the controller once. The route's own rule crosses in no frame.
+- The call asks for a single request. The host's engine decides a pair and an encode request.
+- An `Asked` that is dropped unplaced releases the answer's lease.
 
 ## Following a controller's workers
 

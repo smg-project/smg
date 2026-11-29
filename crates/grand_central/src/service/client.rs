@@ -13,7 +13,8 @@
 //! [`DecisionGuard::asked`](crate::tracking::decision_guard::DecisionGuard::asked)
 //! holds a linked decision and sends its reports on the session that stands
 //! when it reports ([`Link::redial`]). A document the controller pushes reaches
-//! the link's holder ([`Link::spec_pushes`]).
+//! the link's holder ([`Link::spec_pushes`]), and [`apply_pushes`] has each
+//! put in force on a host's own engine.
 //!
 //! A watch of the controller's workers opens on either client's channel
 //! ([`Client::watch_workers`], [`Link::watch_workers`]). Once open it has
@@ -75,9 +76,11 @@ use crate::service::{
 };
 
 mod link;
+mod pushes;
 pub(crate) mod wire;
 
 pub use link::{DecisionUnavailable, Link, SpecPushes};
+pub use pushes::apply_pushes;
 
 /// Frames the client may queue toward the controller.
 const SESSION_QUEUE: usize = 16;

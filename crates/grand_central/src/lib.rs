@@ -78,7 +78,7 @@
 //!   `plugins::shared` module.
 //! - Behind the `operator` feature, `document::operator::DocumentManager`
 //!   applies a host's start document and serves its status, document and dry
-//!   run. The feature also serves worker snapshots over the host's store.
+//!   run.
 //! - The engine ([`engine`]): an embedded host lends its worker lists to
 //!   `engine::InProcess` and asks it on the caller's thread. The
 //!   standalone controller asks the same engine on its deciders' threads.
@@ -93,10 +93,17 @@
 //!   engine over worker objects, and `worker-host`, so every controller
 //!   keeps its worker objects, probes them and reads cache events.
 //! - Behind the `client` feature, the gateway's side of the controller's
-//!   protocol (`client`). The reference client (`service::client::Client`) asks
+//!   protocol (`client`). `service::client::apply_pushes` has each policy
+//!   document a controller pushes put in force on the host's own engine.
+//!   The reference client (`service::client::Client`) asks
 //!   one request at a time, reports its lifecycle and watches workers'
 //!   rows, with a blocking form. A host's requests share `service::client::Link`
 //!   for concurrent asks on one decide stream and reports on one session.
+//! - Behind the same feature, a host's one call for a request under a
+//!   controller (`engine::InProcess::place_asked`, then
+//!   `engine::Asked::place`): a single request asked over the host's link
+//!   and placed on the host's own worker object, and decided by the
+//!   host's own engine where the controller gives no answer.
 //! - Behind the same feature, the watcher (`watcher`): a gateway's copy of
 //!   the controller's workers. It takes the watch's events in their order
 //!   into a [`store::MemoryStore`] of its own, through the holder of the
@@ -177,7 +184,7 @@
 
 use std::{cell::Cell, collections::hash_map::RandomState, hash::BuildHasher, thread};
 
-#[cfg(feature = "operator")]
+#[cfg(feature = "controller")]
 mod address;
 pub mod document;
 pub mod engine;

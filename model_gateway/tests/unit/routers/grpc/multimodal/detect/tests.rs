@@ -2,6 +2,7 @@ use llm_multimodal::Modality;
 use openai_protocol::common::{AudioUrl, ImageUrl, InputAudio, VideoUrl};
 
 use super::*;
+use crate::routers::grpc::utils::process_chat_messages;
 
 #[test]
 fn media_plan_detects_image() {
@@ -577,4 +578,230 @@ fn a_part_without_a_cap_takes_the_requests() {
     };
     assert_eq!(caps(true), [Some(672), Some(1008), Some(504)]);
     assert_eq!(caps(false), [None, Some(1008), None]);
+}
+
+/// A template that takes each message as one string and one that takes a
+/// parts list. Neither has a branch for a developer message, so the renderer
+/// hands such a message to them as a system message and merges the system
+/// messages at the front. `<IMG>` is the image placeholder of both.
+const STRING_TEMPLATE: &str = "{% for message in messages %}<|{{ message['role'] }}|>{{ message['content'] }}<|end|>{% endfor %}";
+const PARTS_TEMPLATE: &str = "{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<IMG>{% elif part['type'] == 'text' %}{{ part['text'] }}{% endif %}{% endfor %}{% endif %}<|end|>{% endfor %}";
+
+/// The content of a message with the image `name` and a text that names it.
+fn image(name: &str) -> Value {
+    serde_json::json!([
+        {"type": "image_url", "image_url": {"url": format!("https://example.com/{name}.png")}},
+        {"type": "text", "text": format!("about-{name}")}
+    ])
+}
+
+/// The images of a chat request by name, as the prompt `template` renders
+/// holds them (the text behind a placeholder names its image) and as the
+/// plan of the request lists them, or the refusal that stands in its place.
+fn images_in_prompt_and_plan(
+    template: &str,
+    messages: Value,
+) -> (Vec<String>, Result<Vec<String>, String>) {
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer.set_chat_template(template.to_string()).unwrap();
+    let request: openai_protocol::chat::ChatCompletionRequest =
+        serde_json::from_value(serde_json::json!({"model": "m", "messages": messages})).unwrap();
+    let prompt = process_chat_messages(&request, &tokenizer, Some("<IMG>"))
+        .unwrap()
+        .text;
+    let in_prompt = prompt
+        .split("<IMG>")
+        .skip(1)
+        .map(|behind| {
+            let name = behind.split("about-").nth(1).unwrap();
+            name.split('<').next().unwrap().to_string()
+        })
+        .collect();
+    let plan = media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, false);
+    let in_plan = plan.map(|plan| {
+        plan.parts()
+            .iter()
+            .map(|part| match part {
+                MediaContentPart::ImageUrl { url, .. } => url
+                    .trim_start_matches("https://example.com/")
+                    .trim_end_matches(".png")
+                    .to_string(),
+                _ => panic!("an image part"),
+            })
+            .collect()
+    });
+    (in_prompt, in_plan)
+}
+
+/// A template handed one string a message, with no branch for a developer
+/// message: the renderer merges the system messages at the front, their
+/// media written in their texts, so the plan lists those media first. In
+/// request order the first placeholder would take the image of the other.
+#[test]
+fn a_plan_follows_the_system_messages_a_string_template_merges() {
+    let rows: [(Value, &[&str]); 2] = [
+        (
+            serde_json::json!([
+                {"role": "developer", "content": "be brief"},
+                {"role": "user", "content": image("A")},
+                {"role": "system", "content": image("B")}
+            ]),
+            &["B", "A"],
+        ),
+        (
+            serde_json::json!([
+                {"role": "user", "content": image("A")},
+                {"role": "developer", "content": image("B")}
+            ]),
+            &["B", "A"],
+        ),
+    ];
+    for (messages, order) in rows {
+        let (in_prompt, in_plan) = images_in_prompt_and_plan(STRING_TEMPLATE, messages);
+        assert_eq!(in_prompt, order);
+        assert_eq!(in_plan.unwrap(), order);
+    }
+}
+
+/// A template that takes a parts list gets the texts of the merged system
+/// messages alone: their media reach no prompt. No plan lists such media:
+/// the request is answered with the refusal, which names the role of the
+/// message, also where the image the prompt holds stands ahead of it.
+#[test]
+fn a_media_part_a_parts_template_merges_away_is_refused() {
+    let rows: [(Value, &str); 3] = [
+        (
+            serde_json::json!([
+                {"role": "developer", "content": "be brief"},
+                {"role": "user", "content": image("A")},
+                {"role": "system", "content": image("B")}
+            ]),
+            "in a system message",
+        ),
+        (
+            serde_json::json!([
+                {"role": "user", "content": image("A")},
+                {"role": "developer", "content": image("B")}
+            ]),
+            "in a developer message",
+        ),
+        (
+            serde_json::json!([
+                {"role": "developer", "content": image("B")},
+                {"role": "user", "content": image("A")},
+                {"role": "system", "content": "be brief"}
+            ]),
+            "in a developer message",
+        ),
+    ];
+    for (messages, named) in rows {
+        let (in_prompt, in_plan) = images_in_prompt_and_plan(PARTS_TEMPLATE, messages);
+        assert_eq!(in_prompt, ["A"]);
+        let refusal = in_plan.unwrap_err();
+        assert!(refusal.contains(named), "{refusal}");
+        assert!(refusal.contains("carries none of its media"), "{refusal}");
+    }
+}
+
+/// Where the renderer merges nothing the plan keeps the request order: no
+/// developer message, a system message at the first place, a developer
+/// message at the first place.
+#[test]
+fn a_plan_keeps_the_request_order_where_nothing_merges() {
+    let user_then_system = || {
+        serde_json::json!([
+            {"role": "user", "content": image("A")},
+            {"role": "system", "content": image("B")}
+        ])
+    };
+    let system_then_user = || {
+        serde_json::json!([
+            {"role": "system", "content": image("B")},
+            {"role": "user", "content": image("A")}
+        ])
+    };
+    let developer_then_user = serde_json::json!([
+        {"role": "developer", "content": image("B")},
+        {"role": "user", "content": image("A")}
+    ]);
+    let rows: [(&str, Value, &[&str]); 5] = [
+        (STRING_TEMPLATE, user_then_system(), &["A", "B"]),
+        (STRING_TEMPLATE, system_then_user(), &["B", "A"]),
+        (PARTS_TEMPLATE, user_then_system(), &["A", "B"]),
+        (PARTS_TEMPLATE, system_then_user(), &["B", "A"]),
+        (PARTS_TEMPLATE, developer_then_user, &["B", "A"]),
+    ];
+    for (template, messages, order) in rows {
+        let (in_prompt, in_plan) = images_in_prompt_and_plan(template, messages);
+        assert_eq!(in_prompt, order);
+        assert_eq!(in_plan.unwrap(), order);
+    }
+}
+
+/// The role asked of the tokenizer is the one the message serializes with,
+/// which is the one the renderer reads.
+#[test]
+fn a_role_is_named_as_its_message_serializes() {
+    let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u"},
+        {"role": "assistant", "content": "a"},
+        {"role": "tool", "content": "t", "tool_call_id": "call_1"},
+        {"role": "function", "content": "f", "name": "lookup"},
+        {"role": "developer", "content": "d"},
+        {"role": "root", "content": "r"}
+    ]))
+    .unwrap();
+    assert_eq!(messages.len(), 7);
+    for message in &messages {
+        assert_eq!(
+            serde_json::to_value(message).unwrap()["role"],
+            role(message)
+        );
+    }
+}
+
+/// The second door carries the words of a request as the first does: a plan
+/// listed as the prompt holds its media sizes each image under the long-side
+/// cap the request states for it.
+#[test]
+fn a_plan_listed_as_rendered_carries_the_requests_size_words() {
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template(STRING_TEMPLATE.to_string())
+        .unwrap();
+    let request: openai_protocol::chat::ChatCompletionRequest =
+        serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "mm_processor_kwargs": {"detail": "low"},
+            "messages": [
+                {"role": "developer", "content": "be brief"},
+                {"role": "user", "content": image("A")},
+                {"role": "system", "content": image("B")}
+            ]
+        }))
+        .unwrap();
+    let sized: Vec<_> =
+        media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, false)
+            .unwrap()
+            .into_parts(true)
+            .into_iter()
+            .map(|part| match part {
+                MediaContentPart::ImageUrl {
+                    url,
+                    max_long_side_pixel,
+                    ..
+                } => (url.to_string(), max_long_side_pixel),
+                _ => panic!("an image part"),
+            })
+            .collect();
+    assert_eq!(
+        sized,
+        [
+            ("https://example.com/B.png".to_string(), Some(672)),
+            ("https://example.com/A.png".to_string(), Some(672))
+        ]
+    );
 }

@@ -495,6 +495,14 @@ pub struct RouterConfig {
     /// have always been, so nothing that reads the log changes.
     #[serde(default)]
     pub access_log_fields: Vec<AccessLogField>,
+    /// Send the response headers that describe how the gateway served a
+    /// request: the worker it went to (`x-smg-routed-worker-id`, the worker's
+    /// address) and the parser that read the answer (`x-smg-parser`). Off
+    /// (the default), the edge removes them before the response leaves. The
+    /// access log records the worker either way under its `worker` field
+    /// (`access_log_fields`).
+    #[serde(default)]
+    pub debug_headers: bool,
     /// Directory for the heap profiles `POST /heap_profile` writes, on a
     /// build with the `jemalloc-profiling` feature; unset, the route
     /// answers 404.
@@ -2058,6 +2066,7 @@ impl Default for RouterConfig {
             log_dir: None,
             log_level: None,
             access_log_fields: Vec::new(),
+            debug_headers: false,
             jemalloc_prof_dir: None,
             request_id_headers: None,
             storage_context_headers: HashMap::new(),

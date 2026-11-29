@@ -66,7 +66,7 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
-| `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, or `document_awaited`). |
+| `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
 | `smg_grand_central_decide_answers_dropped_total` | Dropped answers by `cause` (`stream_gone` or `queue_full`). |
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
@@ -111,7 +111,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 
 | Classic gateway | Embedded gateway | Class and plan |
 | --- | --- | --- |
-| `smg_worker_selection_total{policy}` | Same | Kept. Under the engine the `policy` label can hold the profile's name. |
+| `smg_worker_selection_total{policy}` | Same | Kept. Under the engine `policy` holds the name a single request's or a pair side's entry states in the routing evidence, or would state. See [The selection's policy label](#the-selections-policy-label). |
 | `smg_worker_overload_shed_total`, `smg_worker_overload_fallback_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
 | `smg_pd_admission_waits_total`, `smg_pd_admission_sheds_total`, `smg_pd_admission_window`, `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued`, `smg_pd_prefill_admission_rejections_total`, `smg_pd_prefill_admission_wait_seconds` | Same | Kept. The gateway owns admission. |
 | `smg_routing_key_source_total{source}` | — | Written by the classic sticky override alone, with `header` or `rid` as the source. |
@@ -135,6 +135,18 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_tokio_worker_busy_ratio`, `smg_tokio_event_loop_stalls_total`, `smg_tokio_event_loop_delay_seconds`, `smg_tokio_alive_tasks`, `smg_tokio_global_queue_depth`, `smg_log_dropped_lines` | Same | Kept. Runtime and logging. |
 | `smg_allocator_resident_bytes`, `smg_allocator_allocated_bytes` | Same | Kept. Available when the gateway runs with jemalloc statistics. |
 | `smg_pd_prefill_duration_seconds`, `smg_pd_kv_transfer_duration_seconds`, `smg_pd_decode_ttft_seconds`, `smg_pd_ttft_seconds`, `smg_pd_rendezvous_failures_total`, `smg_pd_bootstrap_failures_total`, `smg_pd_kv_transfer_failures_total`, `smg_pd_kv_connector_mode_total` | Same | Kept. Prefill and decode dispatch. |
+
+### The selection's policy label
+
+Under the engine `smg_worker_selection_total` counts a single request, and each side of a pair, under the `policy` its entry states in the gateway's routing evidence. [Routing evidence per request](../../kv_index/README.md#routing-evidence-per-request) has that entry's rules. Such a selection with no entry is counted under the name its entry would state. An untraced request has none, nor has a decode picked behind its prefill.
+
+- Under the gateway's own routing settings a pair's side is counted under the name the settings give that side's policy. A classic pair's side is counted under that name too, where classic counts the side.
+- The settings' own policy document names a pair's two profiles `prefill` and `decode`. Neither name is counted there.
+- Under a supplied policy document a single request and a pair's side are counted under their profile's own name.
+- An encoder of an encode request is counted under the name the settings give the encode side's policy, under any policy document.
+- An entry with no worker counts no selection.
+- A placed request whose entry states no `policy` is counted under the policy the settings name, the main one or the side's. Under a supplied policy document that name runs nothing.
+- `worker_type` holds `prefill` and `decode` for a pair's two selections, whatever `policy` holds.
 
 ### The match ratio
 

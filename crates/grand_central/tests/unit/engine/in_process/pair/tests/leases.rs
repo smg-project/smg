@@ -1436,6 +1436,87 @@ fn a_pairs_older_send_is_counted_by_the_counts_in_force() {
     assert_eq!(counted(), [1], "the count built new takes it");
 }
 
+/// [`hearing`]'s document with its decode side picking through the
+/// built-in stage that stage picks as, which takes no word. No stage of
+/// the document takes a word of a lease, it counts no send and it keeps
+/// no table of sessions.
+fn deaf() -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
+    let mut document =
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
+    document.generation = 3;
+    let decode = document.profiles.get_mut("decode");
+    decode.expect("the decode profile").pick = "best".into();
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    (spec, Arc::default())
+}
+
+/// A pair's first pick takes a lease only where a word of it reaches
+/// somebody. Two engines pick alike, one through a stage that takes
+/// every word of a lease and one under a document that takes none: call
+/// by call both name the same two workers. The first issues a lease a
+/// call. The second issues none, takes no id, states no decode session
+/// and tells nobody. A document one of whose stages takes one word of a
+/// lease, whichever it is, keeps the pair's lease. Before, every pair's
+/// first pick took an id and a lease.
+#[test]
+fn a_pair_of_which_nothing_is_owed_holds_no_lease_and_takes_no_id() {
+    let (hears, deaf) = (Host::of(2, 2), Host::under(deaf(), 2, 2));
+    let ids = |host: &Host| host.engine.leases.0.load(Ordering::Relaxed);
+    let before = (ids(&hears), ids(&deaf));
+    let classes = every(2, 2);
+    let now = Instant::now();
+    for _ in 0..4 {
+        let owed = leased(&hears, &hears.asks(&classes, false), now);
+        let plain = leased(&deaf, &deaf.asks(&classes, false), now);
+        let same = hears.picked(&owed.decision);
+        assert_eq!(same, deaf.picked(&plain.decision), "no pick changes");
+        assert!(owed.lease.is_some(), "a stage takes its words");
+        assert!(plain.lease.is_none(), "nobody takes a word of it");
+        assert_eq!(plain.decode_session, Session::NONE);
+    }
+    assert_eq!((ids(&hears) - before.0, ids(&deaf) - before.1), (4, 0));
+    assert_eq!(hears.words().len(), 8, "each side's issue");
+    assert_eq!((deaf.engine.faults(), deaf.engine.unheard()), (0, 0));
+
+    for kind in [
+        EventKind::Issued,
+        EventKind::Dispatched,
+        EventKind::Completed,
+        EventKind::Released,
+    ] {
+        let host = Host::under(hearing_only(kind), 1, 1);
+        let classes = every(1, 1);
+        let kept = leased(&host, &host.asks(&classes, false), now);
+        assert!(kept.lease.is_some(), "a stage takes {kind:?}");
+    }
+}
+
+/// A pair that states a later decode keeps its lease under a document
+/// that takes no word of one: its decode stands chosen in its guard, and
+/// the engine decides it again under the held decision.
+#[test]
+fn a_pair_that_states_a_later_decode_keeps_its_lease_where_no_word_is_taken() {
+    let host = Host::under(deaf(), 1, 2);
+    let classes = every(1, 2);
+    let (asks, now) = (host.asks(&classes, true), Instant::now());
+    let before = host.engine.leases.0.load(Ordering::Relaxed);
+    let mut guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
+        .expect("a decision");
+    assert!(guard.lease().is_some(), "held for the decode decided later");
+    assert!(guard.decode_chosen());
+    assert_eq!(host.engine.leases.0.load(Ordering::Relaxed) - before, 1);
+    let chosen = host.picked(guard.decision()).1;
+    guard.dispatched(now);
+    // The decode the first pick named stops being ready behind it.
+    host.decodes[chosen].set_status(WorkerStatus::NotReady);
+    let call = now + Duration::from_millis(1);
+    let again = *guard.decide_decode_under(&asks, call).expect("a decision");
+    assert_eq!(host.picked(&again), (0, 1 - chosen));
+    assert!(!guard.decode_chosen(), "the call's pick issued the side");
+    drop(guard);
+    assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
+}
+
 /// A pair's pick of one prefill (worker 1) with two decodes (workers
 /// 101 and 102), as the forming makes it of its two sides' lists: each
 /// side placed by its stages (`None`), or by the sessions rule alone

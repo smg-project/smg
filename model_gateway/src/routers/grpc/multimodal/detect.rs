@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use llm_multimodal::{ImageDetail, MediaContentPart};
+use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
     chat::{ChatMessage, MessageContent},
     common::ContentPart,
@@ -17,10 +18,13 @@ use serde_json::{Map, Value};
 use super::plan::MediaPlan;
 use crate::routers::grpc::utils::message_utils::tool_result_image_blocks;
 
-/// Extract media parts from OpenAI chat messages, converting protocol
-/// `ContentPart` to multimodal crate `MediaContentPart`; a part's text (a URL,
-/// a data URL, base64 audio) is shared with the request, not copied.
-fn extract_media_parts(messages: &[ChatMessage]) -> Vec<MediaContentPart> {
+/// Extract media parts from OpenAI chat messages, in the order `messages`
+/// yields them, converting protocol `ContentPart` to multimodal crate
+/// `MediaContentPart`; a part's text (a URL, a data URL, base64 audio) is
+/// shared with the request, not copied.
+fn extract_media_parts<'a>(
+    messages: impl IntoIterator<Item = &'a ChatMessage>,
+) -> Vec<MediaContentPart> {
     let mut parts = Vec::new();
 
     for msg in messages {
@@ -140,12 +144,107 @@ fn request_long_sides(other: &Map<String, Value>) -> (Option<u32>, Option<u32>) 
 /// video part carries the rate the request states for its clips
 /// ([`request_video_sample_fps`]), a plan that holds an image or a video part
 /// the long-side caps it states for them ([`request_long_sides`]), and no
-/// other plan reads either key.
+/// other plan reads either key. The media stand in request order;
+/// [`media_plan_chat_as_rendered`] lists them as the prompt holds them.
 pub(crate) fn media_plan_chat(messages: &[ChatMessage], other: &Map<String, Value>) -> MediaPlan {
-    MediaPlan::new(extract_media_parts(messages)).with_request_words(
+    plan_of_parts(extract_media_parts(messages), other)
+}
+
+/// The plan of a chat request over its media `parts`, as both doors build it:
+/// each carries the rate and the long-side caps the request states.
+fn plan_of_parts(parts: Vec<MediaContentPart>, other: &Map<String, Value>) -> MediaPlan {
+    MediaPlan::new(parts).with_request_words(
         || request_video_sample_fps(other),
         || request_long_sides(other),
     )
+}
+
+/// A message's role as its JSON form names it, which is the name a chat
+/// template's renderer reads.
+fn role(message: &ChatMessage) -> &'static str {
+    match message {
+        ChatMessage::System { .. } => "system",
+        ChatMessage::User { .. } => "user",
+        ChatMessage::Assistant { .. } => "assistant",
+        ChatMessage::Tool { .. } => "tool",
+        ChatMessage::Function { .. } => "function",
+        ChatMessage::Developer { .. } => "developer",
+        ChatMessage::Root { .. } => "root",
+    }
+}
+
+/// [`media_plan_chat`] with the media in the order the prompt `tokenizer`
+/// renders holds them, the order a plan must list them in: the k-th
+/// placeholder of the prompt takes the k-th item of the plan. The order is
+/// read from the role rewrites of the renderer and their merge
+/// ([`media_parts_as_rendered`]), which are what is played: where they move
+/// nothing, and under a renderer that moves messages another way (it is not
+/// played), the media stand in request order. A request without media asks
+/// nothing of the tokenizer, and the plan is built once, over the list that
+/// stands.
+///
+/// `Err` is the refusal of a request with a media part in a message the
+/// rendered prompt leaves out: no prompt holds those media, so no plan lists
+/// them, and the stage answers the sentence before anything of the request
+/// is counted, fetched or sent.
+pub(crate) fn media_plan_chat_as_rendered(
+    messages: &[ChatMessage],
+    other: &Map<String, Value>,
+    tokenizer: &dyn Tokenizer,
+    has_tools: bool,
+) -> Result<MediaPlan, String> {
+    let parts = extract_media_parts(messages);
+    let parts = if parts.is_empty() {
+        parts
+    } else {
+        match media_parts_as_rendered(messages, tokenizer, has_tools) {
+            Some(rendered) => rendered?,
+            None => parts,
+        }
+    };
+    Ok(plan_of_parts(parts, other))
+}
+
+/// The media parts of `messages` in the order the prompt holds them, where
+/// the role rewrites of the renderer and their merge move messages; `None`
+/// where they leave the request order. The tokenizer says which messages'
+/// media the prompt holds and in what order
+/// ([`Tokenizer::rendered_message_order`], for the template `has_tools`
+/// picks), so no rule of a template is kept here; that answer plays the
+/// rewrites and their merge alone, and a renderer that moves messages
+/// another way is not played. A message that answer leaves out reaches the
+/// prompt as text alone (the merge under a parts-list template keeps the
+/// text parts of the messages it merges), so a media part in one is answered
+/// as an `Err` with the sentence of the refusal: no check behind this one
+/// sees it on every road (a road whose workers process the media holds the
+/// prompt to no anchor count).
+fn media_parts_as_rendered(
+    messages: &[ChatMessage],
+    tokenizer: &dyn Tokenizer,
+    has_tools: bool,
+) -> Option<Result<Vec<MediaContentPart>, String>> {
+    let roles: Vec<&str> = messages.iter().map(role).collect();
+    let order = tokenizer.rendered_message_order(&roles, has_tools)?;
+    let mut rendered = vec![false; messages.len()];
+    for &place in &order {
+        if let Some(seen) = rendered.get_mut(place) {
+            *seen = true;
+        }
+    }
+    let left_out_with_media = messages
+        .iter()
+        .zip(&rendered)
+        .find(|&(message, &seen)| !seen && !extract_media_parts([message]).is_empty());
+    if let Some((message, _)) = left_out_with_media {
+        return Some(Err(format!(
+            "Unsupported media part in a {} message for gRPC backends: the model's chat \
+             template renders that message as text alone and carries none of its media",
+            role(message)
+        )));
+    }
+    Some(Ok(extract_media_parts(
+        order.iter().filter_map(|&place| messages.get(place)),
+    )))
 }
 
 /// Parse OpenAI detail string to multimodal ImageDetail enum.

@@ -25,6 +25,7 @@ fn singles() -> (Arc<MemoryStore>, Arc<Objects<Members>>, Vec<WorkerId>) {
 /// are answered, an alternate too, each decided over `world` and over the
 /// list `objects` lends when it is asked.
 fn answered(
+    store: &MemoryStore,
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     model: &str,
@@ -36,7 +37,7 @@ fn answered(
         let taken = taken_at(&request, GATEWAY, (now, now), None);
         let (mut frames, own) = (FrameBuffers::default(), Part::default());
         let loads = Arc::new(LoadSnapshot::default());
-        let decided = decide(world, objects, &taken, &mut frames, &loads, &own);
+        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, _) = decided.expect("the engine decides");
         let pick = decision.pick().expect("a pick");
         named.extend(pick.targets.as_slice().iter().map(|target| target.id));
@@ -62,10 +63,8 @@ fn a_decision_in_flight_across_a_gain_holds_the_vetoed_worker_back() {
         let written = objects.upsert(&store, facts, Registrant::Control);
         assert_eq!(written.expect("the store takes the write").id(), worker);
     }
-    assert_eq!(
-        answered(&held, &objects, ADDED, now),
-        BTreeSet::from([beside])
-    );
+    let named = answered(&store, &held, &objects, ADDED, now);
+    assert_eq!(named, BTreeSet::from([beside]));
 }
 
 /// A write that takes a worker off a model publishes its world ahead of
@@ -83,7 +82,7 @@ fn a_decision_inside_a_write_that_takes_a_model_off_holds_the_vetoed_worker_back
     let mut facts = store.get(vetoed).expect("the row").facts;
     facts.models = vec![ADDED.to_owned()];
     assert_eq!(store.upsert(facts).id(), vetoed);
-    let named = answered(&store.snapshot(), &objects, MODEL, now);
+    let named = answered(&store, &store.snapshot(), &objects, MODEL, now);
     assert_eq!(named, BTreeSet::from([singles[1], singles[2]]));
 }
 
@@ -106,10 +105,10 @@ fn a_veto_holds_back_a_worker_whose_row_names_no_model() {
         ..WorkerFacts::default()
     };
     let bare = written_ready(&store, &objects, bare);
-    let listed = answered(&store.snapshot(), &objects, MODEL, now);
+    let listed = answered(&store, &store.snapshot(), &objects, MODEL, now);
     assert!(listed.contains(&bare), "the registry lists it: {listed:?}");
     store.gateway_veto(GATEWAY, bare, Some(now + Duration::from_secs(60)));
-    let named = answered(&store.snapshot(), &objects, MODEL, now);
+    let named = answered(&store, &store.snapshot(), &objects, MODEL, now);
     assert_eq!(named, BTreeSet::from_iter(singles));
 }
 
@@ -136,6 +135,6 @@ fn a_veto_holds_back_a_worker_laid_again_under_a_model_its_row_does_not_name() {
     let laid = objects.state_overload_switch(&store, false, &|| true);
     assert!(laid >= 2, "the two objects are laid again: {laid}");
     assert_eq!(store.membership_builds(), builds, "no write of the store");
-    let named = answered(&store.snapshot(), &objects, ADDED, now);
+    let named = answered(&store, &store.snapshot(), &objects, ADDED, now);
     assert_eq!(named, BTreeSet::from([beside]));
 }

@@ -1020,7 +1020,8 @@ mod prepared_input_plan {
         }))
         .unwrap()
         .unwrap();
-        assert_ne!(plain.hashes(), detailed.hashes());
+        // The same image with and without a detail word: its digest differs.
+        assert_ne!(plain.hashes()[0], detailed.hashes()[0]);
 
         let workers = selection(ready_workers(|role| {
             worker_with_contract(role, RuntimeType::Sglang, |_| {})

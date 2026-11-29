@@ -1,17 +1,15 @@
-//! The records a policy document states, and what a snapshot caller asks
-//! of the worker rows, as a crate outside this one comes to them. Ten have
-//! no start: each of their cases reads one from a document's text, a road
-//! to it, and reads its fields back by a pattern that ends open. Eight
-//! start from their default and take a field by assignment. Two are made
-//! by a call that takes the one field a document must write, and each call
-//! is held to a document that writes that field and nothing else.
+//! The records a policy document states, as a crate outside this one comes
+//! to them. Ten have no start: each of their cases reads one from a
+//! document's text, a road to it, and reads its fields back by a pattern
+//! that ends open. Seven start from their default and take a field by
+//! assignment. Two are made by a call that takes the one field a document
+//! must write, and each call is held to a document that writes that field
+//! and nothing else.
 
 #![expect(clippy::expect_used, reason = "cases that stop on a broken setup")]
 
 use std::collections::BTreeMap;
 
-#[cfg(feature = "operator")]
-use smg_grand_central::document::operator::snapshot::WorkerRowsQuery;
 use smg_grand_central::document::{
     BestParams, BestWithTemperatureParams, BindingSpec, Bounds, BucketParams, CanarySpec, Capacity,
     CostMargin, FilterSpec, FilterStage, HasRoomParams, HeaderMatch, IndexSpec, KeySourceSpec,
@@ -362,22 +360,6 @@ fn a_binding_starts_from_its_default_and_takes_a_field_by_assignment() {
         ("a model", Some("p"), None, None)
     );
     assert!(plan.is_none());
-}
-
-/// What a snapshot caller asks of the worker rows starts from its default:
-/// every model's rows, under the byte bound alone. It takes a field by
-/// assignment and is read by a pattern that ends open.
-#[cfg(feature = "operator")]
-#[test]
-fn a_rows_query_starts_from_its_default_and_takes_a_field_by_assignment() {
-    let WorkerRowsQuery { models, limit, .. } = WorkerRowsQuery::default();
-    assert!(models.is_empty());
-    assert_eq!(limit, usize::MAX);
-    let mut asked = WorkerRowsQuery::default();
-    asked.models = vec!["a model".to_owned()];
-    asked.limit = 2;
-    let WorkerRowsQuery { models, limit, .. } = asked;
-    assert_eq!((models, limit), (vec!["a model".to_owned()], 2));
 }
 
 /// A profile is made by its call from the picker alone, the one field a

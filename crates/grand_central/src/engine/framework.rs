@@ -1255,8 +1255,10 @@ impl Drop for Opening<'_> {
     }
 }
 
-/// Runs `f` on a path that is already unwinding, where a second panic let
-/// out would end the process: a panic of `f` stops here, and its payload is
+/// Runs `f` where a panic of it is to stop: on a path that is already
+/// unwinding, where a second panic let out would end the process, and
+/// behind a caught panic its caller resumes, where one let out would take
+/// that panic's place. A panic of `f` stops here, and its payload is
 /// released.
 pub(crate) fn contained(f: impl FnOnce()) {
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
@@ -5372,6 +5374,15 @@ impl Marks {
     }
 }
 
+/// The crate's own picker that leaves a placement to its binding's sessions
+/// rule ([`Picker::by_assignment`]), by name. A profile of the engine's own
+/// filters, no scorer and this picker reads of a row what the assignment
+/// that places its request reads ([`placed_by`]), and nothing else of it
+/// ([`Engine::rows_stand`]). A picker of this name is read as the crate's,
+/// as the stock stages' names are ([`Engine::new`]).
+#[cfg(feature = "in-process")]
+const PLACES_BY_ITS_RULE: &str = "manual";
+
 /// The assignment that places a request: a profile whose picker leaves the
 /// placement to the rule has no stages to delegate to, and reads the fewest
 /// requests in flight under `delegate`.
@@ -5984,16 +5995,32 @@ impl Engine {
         // may be a host's, whatever name it answers.
         let set_turns: Box<[bool]> = profiles.iter().map(|_| false).collect();
         // A sessions rule that places a new key by a count scores the rows
-        // itself, beside every profile ([`Self::place`]).
+        // itself, beside every profile ([`Self::place`]). The `manual`
+        // picker leaves its placement to the rule, and reads what the
+        // assignment that places its request reads ([`placed_by`]): no
+        // count under a random one, the requests in flight under
+        // `delegate` and under no rule. One such profile holds every
+        // binding of its document to that reading.
+        #[cfg(feature = "in-process")]
+        let by_rule = |profile: &Profile| {
+            profile.picker.by_assignment() && profile.picker.name() == PLACES_BY_ITS_RULE
+        };
+        #[cfg(feature = "in-process")]
+        let ruled = profiles.iter().any(by_rule);
         #[cfg(feature = "in-process")]
         let rows_stand = profiles.iter().zip(&row_tests).all(|(profile, tests)| {
             tests.is_some()
                 && profile.scorers.is_empty()
-                && PICKS_BY_NO_COUNT.contains(&profile.picker.name())
+                && (by_rule(profile) || PICKS_BY_NO_COUNT.contains(&profile.picker.name()))
         }) && bindings.iter().all(|binding| {
-            binding.sessions.as_ref().is_none_or(|rule| {
-                matches!(rule.assignment, Assignment::Delegate | Assignment::Random)
-            })
+            let declared = binding
+                .sessions
+                .as_ref()
+                .map_or(Assignment::Delegate, |rule| rule.assignment);
+            matches!(
+                placed_by(declared, ruled),
+                Assignment::Delegate | Assignment::Random
+            )
         });
         let named_by: Vec<NamedBy> = profiles
             .iter()
@@ -6543,9 +6570,13 @@ impl Engine {
     /// picker that reads no count ([`PICKS_BY_NO_COUNT`]); a plugin's stage
     /// and a host's own are taken as reading one. No sessions rule places
     /// a new key on the worker with the fewest requests or the fewest
-    /// keys, and none caps a key's requests. The engine's own rule for an
-    /// emptied pool reads the count too, and never over rows none of which
-    /// carries a veto.
+    /// keys, and none caps a key's requests. A profile whose picker leaves
+    /// the placement to its binding's rule ([`PLACES_BY_ITS_RULE`]) reads
+    /// no count where every binding of the document states a rule that
+    /// assigns at random: under `delegate` and under no rule its request is
+    /// placed by the fewest requests in flight ([`placed_by`]). The
+    /// engine's own rule for an emptied pool reads the count too, and never
+    /// over rows none of which carries a veto.
     #[cfg(feature = "in-process")]
     pub(crate) fn rows_stand(&self) -> bool {
         self.rows_stand && !self.needs.session_in_flight && !self.needs.active_sessions

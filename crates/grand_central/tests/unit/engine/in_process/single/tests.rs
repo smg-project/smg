@@ -48,6 +48,7 @@ use crate::{
 mod affinity;
 mod demand;
 mod lifecycle;
+mod no_key;
 mod retry;
 mod selection;
 

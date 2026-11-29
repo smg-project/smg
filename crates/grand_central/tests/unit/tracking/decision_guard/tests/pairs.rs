@@ -20,23 +20,24 @@ use smg_worker::{
 };
 
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
+    document::spec::{AppliedSpec, PolicySpec, ScoreSpec},
     engine::{
         decision::{Decision, Target},
         decision_engine::{
             DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, DecodeRefused,
             HeldDecision, Plain, Request, RequestMaker, TextKey, TokenKey,
         },
-        framework::{EncodeItems, EncodePlaced, EncoderFacts},
+        framework::{EncodeItems, EncodePlaced, EncoderFacts, Scorer, TieBand},
         in_process::{lists::PublishedList, LendsLists, WorkerLists},
         prompt_hashes::{HashSeeds, PromptHashes},
         records::worker_id,
-        view::{Constraints, Identity, Phase, RequestFacts, Session, WorkerId},
+        view::{Candidate, Constraints, Identity, Phase, RequestFacts, Session, WorkerId},
         EncodeLists, InProcess, PairAdmission, PairLists, PartnerClasses,
     },
+    stages::{registry::StageRegistry, Lifecycle},
     store::GatewayId,
     tracking::{
-        lease::{Dispatch, Outcome, ReleaseReason, Said, Side, TransportClass},
+        lease::{Dispatch, EventSet, Outcome, ReleaseReason, Said, Side, TransportClass},
         DecisionGuard,
     },
 };
@@ -212,10 +213,38 @@ impl DecisionEngine for Door<'_> {
     }
 }
 
-/// The engine of the stock document `document`.
+/// A scorer that scores every worker alike and takes every word of a
+/// lease. A pair's first pick is leased under a document that holds it,
+/// whatever its request states. Under a document that takes no word of a
+/// lease, a pair whose decode is booked with its prefill holds none.
+#[derive(Debug)]
+struct Takes;
+
+impl Lifecycle for Takes {
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+}
+
+impl Scorer for Takes {
+    fn name(&self) -> &'static str {
+        "takes"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+}
+
+/// The engine of `document`, validated over the stock stages and
+/// [`Takes`].
 fn engine(document: &PolicySpec) -> InProcess {
-    let spec = AppliedSpec::validate(document).expect("a valid document");
-    InProcess::new(spec)
+    let mut stages = StageRegistry::builtin();
+    let added = stages.scorer("takes", || Box::new(Takes));
+    added.expect("a free name");
+    let spec = AppliedSpec::validate_in(document, &stages, &[]);
+    InProcess::new(spec.expect("a valid document"))
 }
 
 /// Workers of one side of a pair, `count` of them. Each is built with no
@@ -247,8 +276,9 @@ impl PairAdmission for Open {
 }
 
 /// A host's two lists of ready workers, every prefill a partner of every
-/// decode, under the stock pair document with round robin on both sides,
-/// or under a document of the case's own.
+/// decode, under the stock pair document with round robin on both sides
+/// and [`Takes`] among its decode side's scorers, so that every pair is
+/// leased. Or under a document of the case's own.
 struct PairHost {
     engine: InProcess,
     prefills: Arc<[Arc<dyn Worker>]>,
@@ -260,7 +290,11 @@ struct PairHost {
 impl PairHost {
     fn of(prefills: usize, decodes: usize) -> Self {
         let document = PolicySpec::pair_presets("round_robin", "round_robin");
-        Self::under(&document.expect("the pair presets"), prefills, decodes)
+        let mut document = document.expect("the pair presets");
+        let decode = document.profiles.get_mut("decode");
+        let scorers = &mut decode.expect("the decode profile").score;
+        scorers.push(ScoreSpec::from("takes"));
+        Self::under(&document, prefills, decodes)
     }
 
     /// [`Self::of`], under `document`.
@@ -464,6 +498,35 @@ fn each_side_of_a_pair_is_dispatched_and_ended_by_its_own_word() {
             "explicit: {explicit}"
         );
     }
+}
+
+/// A pair decided under a document that takes no word of a lease, its
+/// decode booked with its prefill, holds no lease: its handle names the
+/// pair and owes its door nothing. A word said through it reaches no door,
+/// its decode call is refused as a lease that is gone, and its drop says
+/// nothing. A pair whose decode is sent later keeps its lease under the
+/// same document. Before, every pair's first pick was leased.
+#[test]
+fn a_pairs_handle_holds_no_lease_where_nothing_is_owed_of_it() {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let host = PairHost::under(&document.expect("the pair presets"), 1, 1);
+    let door = host.door();
+    let now = Instant::now();
+    let asked = pair_request();
+    let mut handle = paired(&door, now);
+    assert!(handle.lease().is_none() && !handle.owes());
+    assert!(handle.decision().pick().is_some(), "the pair is named");
+    assert!(!handle.decode_chosen());
+    handle.dispatched(now);
+    handle.dispatched_decode(now);
+    let gone = DecisionRefused::Decode(DecodeRefused::NoLease);
+    assert_eq!(handle.decide_decode(&asked, now).err(), Some(gone));
+    drop(handle);
+    assert_eq!(door.words(), [], "no word reaches the door");
+    assert_eq!(door.lent(), [], "and no door was asked");
+
+    let later = chosen(&door, now);
+    assert!(later.lease().is_some() && later.decode_chosen());
 }
 
 /// A decode sent later takes a call once its prefill went out: a call

@@ -31,15 +31,25 @@ schema accepts, wherever the marker stands in a message. The forced call's forma
 no tag: its constraint is the request's own schema, which the gateway writes. The gateway's old
 parsers wrote these tags
 by hand, one function per parser; where one exists for a format Symphony has, the derived tag is
-pinned to it in the tests, so the switch changes nothing an engine sees.
+pinned to it in the tests, so the switch changes nothing an engine sees but the lead of a call the
+request owes where the engine names no start and the thought is open, and a block's way in behind
+that lead, both described below.
 
 With the prompt's reasoning still open, the tag is wrapped in a prefix: free text that can write
 none of the table's markers but the thought's own, nor the call syntax's inner tags, with nothing
 owed at its end, so the forced call follows the reasoning instead of replacing it, as the gateway's
-`wrap_in_reasoning_prefix` does. The text is the thought and its close where the engine applies the
+`wrap_in_reasoning_prefix` does, except before a call the request owes (below). The text is the
+thought and its close where the engine applies the
 grammar from the first token, and a newline or nothing where the engine runs a reasoning parser and
 applies the grammar only after the model's own close; a prefix the thought's close ended would be
 owed a second time there, and the model would fill the gap with a fabricated observation and answer.
+Before a call the request owes (`tool_choice` `required`, a named function), the text cannot write
+the thought's close: the close follows the text, once or not at all, and the calls follow at once.
+Where the calls sit in a block with a way in that writes that close first, the way in gives it up
+there and the block opens from its opener alone, so the close stands once.
+So no prose stands between a close the model writes and the call, and an engine that applies the
+grammar after the model's own close reads the text it read before. The Lark spelling keeps the
+close writable in the text, since its lexer ends a text at one following word.
 A table without a thought has nothing to wrap, and the tag comes back as it is; a thought that
 closes only into the block has no prefix, its close being its own way in, and the table gives `None`
 rather than a tag the model could write inside its thought; a thought that closes into the text

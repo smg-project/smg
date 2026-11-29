@@ -96,54 +96,123 @@ fn a_refusal_part_outside_an_assistant_turn_is_refused() {
     assert!(validate_chat_content_parts(&messages).is_ok());
 }
 
-/// A media part is taken in a user message (and in a tool result): in a
-/// system, developer, assistant or root message it is refused at the door in
-/// this door's own sentence (with the role's article), before any fetch, not
-/// after the pipeline ran it and the rendered prompt's anchors did not match
-/// it (none for a system, developer or root part, one too many for an
-/// assistant part).
+/// An image part in a system message is accepted, as a user message's is,
+/// and reaches the request's media plan, where the road lists its media as
+/// the prompt holds them: the model's template decides whether the prompt
+/// has a place for it.
 #[test]
-fn a_media_part_in_a_text_only_role_message_is_refused_at_the_door() {
-    let parts = [
+fn an_image_part_in_a_system_message_is_accepted_and_reaches_the_media_plan() {
+    use crate::routers::grpc::multimodal::media_plan_chat;
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": [
+                {"type": "text", "text": "You see the attached image."},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+            ]},
+            {"role": "user", "content": "Describe it."}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        validate_chat_template_content_parts(&request, MediaListing::AsRendered),
+        Ok(())
+    );
+    assert_eq!(
+        media_plan_chat(&request.messages, &request.other).count(Modality::Image),
+        1
+    );
+}
+
+/// A media part in an assistant message is refused at the door on every
+/// road, in the door's own sentence: the plan lists no media of an assistant
+/// message, so the part would reach no prompt, and a request is not served
+/// with a part left out. The sentence names the roles the road takes media
+/// in.
+#[test]
+fn a_media_part_in_an_assistant_message_is_refused_on_every_road() {
+    for part in [
         json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}),
         json!({"type": "audio_url", "audio_url": {"url": "https://example.com/audio.wav"}}),
         json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}),
         json!({"type": "video_url", "video_url": {"url": "https://example.com/video.mp4"}}),
-    ];
-    for (role, phrase) in [
-        ("system", "a system"),
-        ("developer", "a developer"),
-        ("assistant", "an assistant"),
-        ("root", "a root"),
     ] {
-        for part in &parts {
-            let kind = part["type"].as_str().unwrap();
-            let messages: Vec<ChatMessage> = serde_json::from_value(json!([
-                {"role": role, "content": [{"type": "text", "text": "you see"}, part]},
-                {"role": "user", "content": "describe"}
-            ]))
-            .unwrap();
-            let error = validate_chat_content_parts(&messages).unwrap_err();
+        let kind = part["type"].as_str().unwrap().to_owned();
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "describe"},
+                {"role": "assistant", "content": [{"type": "text", "text": "it shows"}, part]},
+                {"role": "user", "content": "go on"}
+            ]
+        }))
+        .unwrap();
+        for (media, roles) in [
+            (
+                MediaListing::AsRendered,
+                "user, tool, system, developer and root",
+            ),
+            (MediaListing::RequestOrder, "user and tool"),
+        ] {
             assert_eq!(
-                error,
-                format!(
-                    "Unsupported chat content part type {kind:?} in {phrase} message for gRPC \
-                     backends: media parts are taken in user and tool messages"
-                )
+                validate_chat_template_content_parts(&request, media),
+                Err(format!(
+                    "Unsupported chat content part type {kind:?} in an assistant message for \
+                     gRPC backends: media parts are taken in {roles} messages"
+                ))
             );
         }
     }
-    let messages: Vec<ChatMessage> = serde_json::from_value(json!([
-        {"role": "system", "content": [{"type": "text", "text": "you see"}]},
-        {"role": "user", "content": [
+}
+
+/// Where the road lists media in request order, a media part in a system,
+/// developer or root message is refused in the sentence that names user and
+/// tool messages, and the same request is taken where the road lists them as
+/// the prompt holds them; a media part in a tool message is taken on both
+/// roads, as one in a user message is.
+#[test]
+fn a_road_that_lists_media_in_request_order_keeps_them_to_user_and_tool_messages() {
+    let request = |role: &str| -> ChatCompletionRequest {
+        let mut message = json!({"role": role, "content": [
+            {"type": "text", "text": "you see"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
-        ]},
-        {"role": "tool", "tool_call_id": "call_1", "content": [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
-        ]}
-    ]))
-    .unwrap();
-    assert!(validate_chat_content_parts(&messages).is_ok());
+        ]});
+        if role == "tool" {
+            message["tool_call_id"] = json!("call_1");
+        }
+        serde_json::from_value(json!({
+            "model": "m",
+            "messages": [message, {"role": "user", "content": "describe"}]
+        }))
+        .unwrap()
+    };
+    for (role, phrase) in [
+        ("system", "a system"),
+        ("developer", "a developer"),
+        ("root", "a root"),
+    ] {
+        assert_eq!(
+            validate_chat_template_content_parts(&request(role), MediaListing::AsRendered),
+            Ok(()),
+            "{role}"
+        );
+        assert_eq!(
+            validate_chat_template_content_parts(&request(role), MediaListing::RequestOrder),
+            Err(format!(
+                "Unsupported chat content part type \"image_url\" in {phrase} message for gRPC \
+                 backends: media parts are taken in user and tool messages"
+            ))
+        );
+    }
+    for role in ["tool", "user"] {
+        for media in [MediaListing::AsRendered, MediaListing::RequestOrder] {
+            assert_eq!(
+                validate_chat_template_content_parts(&request(role), media),
+                Ok(()),
+                "{role}, {media:?}"
+            );
+        }
+    }
 }
 
 #[test]

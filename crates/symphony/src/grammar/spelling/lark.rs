@@ -17,7 +17,10 @@
 //! begins with may not start with the word's remaining bytes, a later token of the word read as
 //! its bytes (the head spells a later token as itself or its bytes). A token the text leaves out
 //! (one equal to a word, holding one, inside one between bytes, or beside another token in one)
-//! is read as bytes wherever a word holds it, so it never names a state. The spelling is one Lark
+//! is read as bytes wherever a word holds it, so it never names a state. A fixed word the text
+//! may not hold that follows it or not (an optional constant, or an optional token, which the
+//! vocabulary must have as any token node) stays writable in the text,
+//! since a text ends at one following word. The spelling is one Lark
 //! text, what the engines' grammar fields take; a node the Lark cannot carry refuses the grammar
 //! by name.
 
@@ -317,6 +320,23 @@ fn word_of(node: &Grammar) -> Option<Word> {
     };
     let parts = merge_parts(parts);
     (!parts.is_empty()).then_some(parts)
+}
+
+/// The fixed words of a node that may be left out whole, each as the part its node writes: an
+/// optional constant or token, or an optional choice of them.
+fn left_out(node: &Grammar) -> Option<Vec<Part>> {
+    let Grammar::Optional(content) = node else {
+        return None;
+    };
+    let word = |node: &Grammar| match node {
+        Grammar::ConstString(text) => Some(Part::Bytes(text.clone())),
+        Grammar::Token(text) => Some(Part::Token(text.clone())),
+        _ => None,
+    };
+    match &**content {
+        Grammar::Or(choices) => choices.iter().map(word).collect(),
+        one => word(one).map(|part| vec![part]),
+    }
 }
 
 /// `node` with its leading word `parts` taken away (the head of a text consumed them); `None`
@@ -1061,7 +1081,29 @@ impl<'a> Lowering<'a> {
                 Grammar::AnyText { excludes } => Some(excludes.clone()),
                 _ => None,
             };
-            if let Some(excludes) = text {
+            if let Some(mut excludes) = text {
+                // A fixed word the text may not hold that follows it or not (a thought's close
+                // before a call the request owes): the lexer ends a text at one following word,
+                // so the text holds the word here, and what follows the word follows the text.
+                if let Some(words) = nodes.get(i + 1).and_then(|next| left_out(next.as_ref())) {
+                    let held = |excluded: &String, word: &Part| match word {
+                        Part::Bytes(text) | Part::Token(text) => excluded == text,
+                    };
+                    if words
+                        .iter()
+                        .all(|word| excludes.iter().any(|excluded| held(excluded, word)))
+                    {
+                        // The node goes unlowered: a token of it is still one the vocabulary
+                        // must have, as a token node that stands after the text is.
+                        for word in &words {
+                            if let Part::Token(text) = word {
+                                self.token_ref(text)?;
+                            }
+                        }
+                        excludes.retain(|excluded| !words.iter().any(|word| held(excluded, word)));
+                        nodes.remove(i + 1);
+                    }
+                }
                 let word = nodes.get(i + 1).and_then(|next| word_of(next.as_ref()));
                 if let Some(word) = word {
                     let Some(rest) = after_word(nodes[i + 1].as_ref(), &word) else {

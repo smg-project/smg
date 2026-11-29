@@ -103,7 +103,7 @@ fn leased_encode(
     let (decision, filed) = {
         let taken = taken_at(&request, GATEWAY, (now, now), None);
         store.deciding(|world| {
-            let decided = decide_encode(world, objects, &taken, &mut frames, &loads, &own);
+            let decided = decide_encode(store, world, objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             let filed = issue_pair(store, world, &taken, 1, &decision, booked);
             (decision, filed.expect("the store's own term"))

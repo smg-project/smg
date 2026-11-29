@@ -80,8 +80,8 @@ use crate::{
             },
             body_policy::{
                 decide_body_path, BodyPath, BodyPathInputs, BODY_PATH_BUFFERED, BODY_PATH_STREAMED,
-                REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION, REASON_NO_AVAILABLE_WORKER,
-                REASON_WORKER_MUTATES_BODY,
+                REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
+                REASON_NO_AVAILABLE_WORKER, REASON_WORKER_MUTATES_BODY,
             },
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils, overload, placement,
@@ -2656,6 +2656,16 @@ impl Router {
             }
             BodyPath::Stream(reason) => reason,
         };
+        // A streamed request reaches no extractor, and the extractor alone
+        // decodes a body under `gzip`. A request whose body it decodes is
+        // handed back for the buffered path; a body under any other coding
+        // streams as a plain body does, its bytes as they came. Asked here,
+        // where the body would stream, a request that buffers anyway is not
+        // asked.
+        if openai_protocol::validated::under_gzip_alone(&req) {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_CONTENT_ENCODING);
+            return Err(req);
+        }
         // A streamed request reaches no handler and none of its extractors:
         // the Messages route's version check is made here, with the route's
         // own answer, before a worker is selected. A refused request takes

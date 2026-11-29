@@ -464,6 +464,59 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
     assert_eq!(deadline(), pairs, "the deadline the call found");
 }
 
+/// A decode call's pick made under a world that lists its decode is
+/// issued as any member's is, where the decode's row left behind the
+/// decision's read: the slot is the one that world names, and its cell is
+/// booked. The store's slower lookup, which names none by then, is not
+/// asked.
+#[test]
+fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_rows_leave() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(stock_pair_plan())
+        .expect("above the unbound start");
+    let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let d = side_member(&store, &objects, "d0", Role::Decode, None);
+    LeasesStore::set_term(&*store, 1);
+    let now = Instant::now();
+    let (_, prefill) = held_pair_at(&store, &objects, (1, 0), now);
+    let frame = at_call(2, prefill.id, WireModes::NONE, None);
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let held = store.held_pair(GATEWAY, prefill.id);
+    let held = held.expect("the lease takes a decode side");
+    let (issued, slot) = store.deciding(|world| {
+        let decided = decide_decode(
+            &store,
+            world,
+            &objects,
+            &taken,
+            held,
+            &mut frames,
+            &loads,
+            &own,
+        );
+        let (decision, booked) = decided.expect("the engine decides");
+        assert_eq!(pairs_of(&decision), [(p, d)], "its one pair");
+        // The row leaves around the holder while the decision holds its
+        // world.
+        let row = store.get(d).expect("the row");
+        store.remove(d, row.revision).expect("removed");
+        assert_eq!(store.filed_slot(d), None, "the store names it");
+        let slot = world.booked_of(d).expect("the decision's world");
+        assert_eq!(store.booked_at(slot), 0, "a chosen side books a cell");
+        let issued = issue_decode(&store, world, &taken, prefill.id, &decision, booked);
+        (issued, slot)
+    });
+    let (side, _) = issued.expect("the store issues it").expect("a pick");
+    assert_eq!((side.side, side.booked), (Side::Decode, d));
+    // A side issued with no slot would book no cell.
+    assert_eq!(store.booked_at(slot), 1);
+}
+
 /// A stage that panics at the issue a decode call tells it is held and
 /// counted, as under a report: the side stands issued on file and the call
 /// still gets its lease. The panic's payload panics again at its own drop,

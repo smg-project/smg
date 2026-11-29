@@ -744,9 +744,9 @@ impl<'a> PairLists<'a> {
                 if let Some(decision) = drawn {
                     // Neither side's phase reads who holds the prompt here,
                     // by the test above: no column is read and no record
-                    // of sent prefixes is written. Each column is left
-                    // empty, as a side that reads none leaves it.
-                    buffers.columns.iter_mut().for_each(Vec::clear);
+                    // of sent prefixes is written. Each column shows no
+                    // row, as a side that reads none is shown.
+                    buffers.columns.iter_mut().for_each(overlap::Column::rest);
                     return decision;
                 }
                 if asked {
@@ -1021,7 +1021,7 @@ pub(super) struct Buffers {
     pub(super) scratch: Scratch,
     pub(super) gates: GatesRead,
     pub(super) meeting: [Vec<u32>; 2],
-    pub(super) columns: [Vec<AffinityFacts>; 2],
+    pub(super) columns: [overlap::Column; 2],
 }
 
 thread_local! {
@@ -1673,14 +1673,23 @@ pub(super) fn decided(
     if shadowed {
         count_sides(own, said, held.is_some());
     }
-    issued(own, request, decision, held, now)
+    // A pair's first pick takes a lease where a word of it reaches
+    // somebody: a stage, a count of sends or the session table of the
+    // document, or the decode decided again under it.
+    let owed = own.document.hears_leases() || request.constraints.decode_later;
+    issued(own, request, decision, held, now, owed)
 }
 
 /// A pair's `decision` as its host takes it, with the lease its pick is
 /// issued: the one issue of a pair, for its own decision and for an encode
 /// request's ([`super::encode::decided`]). With no `held` decision the pick
 /// is a pair's first, issued under the engine's next id
-/// ([`issue_caught`]). With the view of the guard that holds the first,
+/// ([`issue_caught`]) where the engine is `owed` a word of it: a pair's own
+/// decision under a document that takes a word on a lease, or of a request
+/// that states a later decode, and every encode request's. A first pick of
+/// which nothing is owed has no lease, as a single request's has none: no
+/// id is taken, no lease is made and no issue is told, and its guard owes
+/// the engine nothing. With the view of the guard that holds the first,
 /// the pick issues the decode side under the held lease, dated at this
 /// call ([`issue_decode_caught`]). Either issue is told under a catch of
 /// its own: a stage that panics at it costs the call nothing. A lease's
@@ -1708,11 +1717,12 @@ pub(super) fn issued(
     decision: Decision,
     held: Option<&HeldDecision<'_>>,
     now: Instant,
+    owed: bool,
 ) -> DecideOutcome {
     let (facts, later) = (&request.facts, request.constraints.decode_later);
     let issued = match held {
         // A shed writes no word that every pick shares.
-        None => decision.pick().and_then(|_| {
+        None => decision.pick().filter(|_| owed).and_then(|_| {
             let id = LeaseId(own.leases.0.fetch_add(1, Ordering::Relaxed) + 1);
             issue_caught(own, facts, &decision, id, later)
         }),

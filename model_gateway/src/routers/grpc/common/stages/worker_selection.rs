@@ -6356,9 +6356,13 @@ mod tests {
     }
 
     /// A gateway of many routers mounts this stage in every mode, and its
-    /// routing settings plan an encode side in each, with one exception. A
-    /// regular configuration under the manual policy plans its single
-    /// requests alone, and such a gateway answers a request that carries
+    /// routing settings plan an encode side in each, with exceptions. Among
+    /// them: a regular configuration under the manual policy plans its
+    /// single requests alone, and a pair mode whose main policy has no
+    /// document plans its pair alone. Outside the encode mode, a gateway
+    /// whose sticky routing-key override places a side of the pair (a
+    /// regular configuration's sides run its main policy) plans the pair
+    /// and no encode side. Each such gateway answers a request that carries
     /// items as a model with no encode plan. Started in the regular
     /// or in the prefill-decode mode with Grand Central on, it places a
     /// request that carries items as a gateway in the encode mode does: the
