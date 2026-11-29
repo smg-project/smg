@@ -21,11 +21,13 @@ pub enum ProtoRequest {
 }
 
 impl ProtoRequest {
-    /// Serialized wire size, for the release metric.
-    pub fn wire_len(&self) -> usize {
+    /// Serialized wire size, for the release metric: the request's encoded
+    /// length to the byte, at a count of the prompt ids in place of prost's
+    /// walk of them (the wire's `counted_wire_len`).
+    pub(crate) fn counted_wire_len(&mut self) -> usize {
         match self {
-            Self::Generate(request) => request.wire_len(),
-            Self::Embed(request) => request.wire_len(),
+            Self::Generate(request) => request.counted_wire_len(),
+            Self::Embed(request) => request.counted_wire_len(),
         }
     }
 
@@ -173,7 +175,8 @@ impl ProtoGenerateRequest {
         }
     }
 
-    /// Serialized wire size, for the release metric.
+    /// Serialized wire size, by prost's read of every field: the reference
+    /// of [`Self::counted_wire_len`], which the release metric reads.
     pub fn wire_len(&self) -> usize {
         use prost::Message;
         match self {
@@ -182,6 +185,46 @@ impl ProtoGenerateRequest {
             Self::Trtllm(req) => req.encoded_len(),
             Self::Mlx(req) => req.encoded_len(),
             Self::TokenSpeed(req) => req.encoded_len(),
+        }
+    }
+
+    /// [`Self::wire_len`] to the byte, for the release metric, at a count of
+    /// the prompt ids in place of prost's walk of them ([`counted_len`]): the
+    /// ids leave the request for the read of its other fields and are back
+    /// in it on return.
+    pub(crate) fn counted_wire_len(&mut self) -> usize {
+        match self {
+            Self::Sglang(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_ids,
+            ),
+            Self::Vllm(req) => counted_len(
+                &mut **req,
+                |req| match &mut req.input {
+                    Some(vllm::generate_request::Input::Tokenized(input)) => Some(input),
+                    _ => None,
+                },
+                |input| &mut input.input_ids,
+            ),
+            Self::Trtllm(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_token_ids,
+            ),
+            Self::Mlx(req) => counted_len(
+                &mut **req,
+                |req| match &mut req.input {
+                    Some(mlx::generate_request::Input::Tokenized(input)) => Some(input),
+                    _ => None,
+                },
+                |input| &mut input.input_ids,
+            ),
+            Self::TokenSpeed(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_ids,
+            ),
         }
     }
 
@@ -970,6 +1013,73 @@ impl ProtoGenerateRequest {
         );
         true
     }
+}
+
+/// A request's `encoded_len` to the byte without prost's walk of the prompt
+/// ids, which reads one length an id: the ids are taken out, prost reads the
+/// request and its prompt message without them, the ids are put back, and
+/// their field is added by a count ([`packed_ids_len`]) with what the prompt
+/// message's length prefix grows by. A request with no tokenized prompt is
+/// prost's read as it stands. `prompt` names the request's prompt message
+/// and `ids` that message's ids.
+pub(super) fn counted_len<R: prost::Message, P: prost::Message>(
+    request: &mut R,
+    prompt: impl Fn(&mut R) -> Option<&mut P>,
+    ids: impl Fn(&mut P) -> &mut Vec<u32>,
+) -> usize {
+    use prost::encoding::encoded_len_varint;
+    let Some(input) = prompt(request) else {
+        return request.encoded_len();
+    };
+    let taken = std::mem::take(ids(input));
+    let bare_prompt = input.encoded_len();
+    let bare = request.encoded_len();
+    let field = packed_ids_field_len(&taken);
+    if let Some(input) = prompt(request) {
+        *ids(input) = taken;
+    } else {
+        debug_assert!(false, "the prompt message left its request");
+    }
+    bare + field + encoded_len_varint((bare_prompt + field) as u64)
+        - encoded_len_varint(bare_prompt as u64)
+}
+
+/// The prompt ids' field as prost writes it: nothing where there are none,
+/// else its key (one byte: the field's tag is under 16 on every wire), the
+/// length of the packed ids and the packed ids.
+fn packed_ids_field_len(ids: &[u32]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let packed = packed_ids_len(ids);
+    1 + prost::encoding::encoded_len_varint(packed as u64) + packed
+}
+
+/// The bytes `ids` take as varints, by a count in place of a length an id.
+/// An id under 2^21 (every id of a vocabulary of two million) is one byte,
+/// one more from 2^7 and one more from 2^14: two compares an id, which the
+/// compiler runs several ids at a time. A run with a wider id in it is read
+/// an id at a time, as prost reads it.
+fn packed_ids_len(ids: &[u32]) -> usize {
+    /// Ids a run: the counts of a run fit 32 bits.
+    const RUN: usize = 1 << 16;
+    ids.chunks(RUN)
+        .map(|run| {
+            let (mut any, mut second, mut third) = (0_u32, 0_u32, 0_u32);
+            for &id in run {
+                any |= id;
+                second += u32::from(id >= 1 << 7);
+                third += u32::from(id >= 1 << 14);
+            }
+            if any < 1 << 21 {
+                run.len() + (second + third) as usize
+            } else {
+                run.iter()
+                    .map(|&id| prost::encoding::encoded_len_varint(u64::from(id)))
+                    .sum()
+            }
+        })
+        .sum()
 }
 
 #[cfg(test)]
