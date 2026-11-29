@@ -28,10 +28,9 @@ ignore = [
     # when the backend changes. Review by 2027-01-15.
     "RUSTSEC-2026-0387",
 
-    # Warning-level advisories: unmaintained crates without a release that drops them, and one
-    # unsound API whose fixed release the lockfile does not hold yet. cargo-audit reports them as
-    # warnings (the job stays green); they are listed so that a new warning stands out in the
-    # job's output and each one carries its exit and a review date.
+    # Warning-level advisories: unmaintained crates without a release that drops them. cargo-audit
+    # reports them as warnings (the job stays green); they are listed so that a new warning stands
+    # out in the job's output and each one carries its exit and a review date.
 
     # RUSTSEC-2025-0012: backoff 0.4, the retry policy of the workflow engine (crates/workflow;
     # crates/mcp declares it as well). RUSTSEC-2024-0384: instant 0.1, pulled by backoff alone.
@@ -85,14 +84,4 @@ ignore = [
     # crates to jiff or time and with those dependencies and features leaving it. Review by
     # 2027-01-15.
     "RUSTSEC-2026-0543",
-    # RUSTSEC-2026-0486: rustix 1.1, unsound: its six xattr functions (rustix::fs::getxattr,
-    # listxattr and their l- and f- forms) mark bytes they did not write as initialized when the
-    # buffer has no room; fixed in 1.1.6. It does not reach this code: no crate of the graph
-    # calls an xattr function, neither ours (crates/engine_zmq_adapter, crates/grand_central and
-    # the gateway call its file and process functions, crates/grand_central and the bench and
-    # example of crates/multimodal its clock) nor the eleven others that depend on it (tempfile,
-    # polling, async-io, memfd, cap-primitives, fs-set-times, rustix-linux-procfs and four wasmtime
-    # crates). Goes with rustix 1.1.6 in the lockfile: every requirement of the graph admits it.
-    # Review by 2027-01-15.
-    "RUSTSEC-2026-0486",
 ]
