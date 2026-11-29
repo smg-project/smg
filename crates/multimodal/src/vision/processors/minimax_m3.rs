@@ -37,8 +37,8 @@
 //!   tier, the greater of the tier's square and `min_pixels`.
 //! - normalization: CLIP mean/std
 //!
-//! The bounds differ from Qwen2-VL's (200,704 / 1,003,520), so M3 cannot simply
-//! reuse the Qwen2-VL processor's defaults.
+//! The maximum differs from Qwen2-VL's (451,584 against 1,003,520), so M3
+//! cannot simply reuse the Qwen2-VL processor's defaults.
 
 use std::{borrow::Cow, ops::Deref};
 

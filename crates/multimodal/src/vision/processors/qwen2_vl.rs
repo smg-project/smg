@@ -69,6 +69,13 @@ pub(crate) const DEFAULT_VIDEO_MAX_PIXELS: usize = 768 * 28 * 28;
 /// stands apart from the image minimum.
 const DEFAULT_CLIP_VOLUME_MIN_PIXELS: usize = 256 * 28 * 28;
 
+/// The least size of a still handed to the processor built for a clip
+/// (`from_config_for` with the video modality), for a config that names no
+/// minimum (256 * 28 * 28 = 200,704). The reference reads a still through
+/// its image processor alone, so none of its defaults covers this road
+/// either and the bound stands apart from the image minimum.
+const DEFAULT_CLIP_FORM_IMAGE_MIN_PIXELS: usize = 256 * 28 * 28;
+
 /// Qwen2-VL image processor.
 ///
 /// This is a thin wrapper around `QwenVLProcessorBase` with Qwen2-VL
@@ -204,7 +211,9 @@ impl Qwen2VLProcessor {
                 QwenVLConfig {
                     patch_size: config.get_patch_size(DEFAULT_PATCH_SIZE),
                     merge_size: config.merge_size.unwrap_or(DEFAULT_MERGE_SIZE),
-                    min_pixels: config.min_pixels.unwrap_or(DEFAULT_MIN_PIXELS),
+                    min_pixels: config
+                        .min_pixels
+                        .unwrap_or(DEFAULT_CLIP_FORM_IMAGE_MIN_PIXELS),
                     max_pixels: config.max_pixels.unwrap_or(DEFAULT_MAX_PIXELS),
                     video_min_pixels,
                     video_max_pixels,
@@ -405,10 +414,11 @@ mod tests {
     fn test_smart_resize_too_small() {
         let processor = Qwen2VLProcessor::new();
 
-        // Small image (but above minimum dimension)
-        let (h, w) = processor.smart_resize(100, 100).unwrap();
+        // 20x50 rounds to 28x56, under min_pixels
+        let (h, w) = processor.smart_resize(20, 50).unwrap();
 
         // Should be scaled up to min_pixels
+        assert_eq!((h, w), (56, 112));
         assert!(h * w >= processor.min_pixels());
         assert_eq!(h % 28, 0);
         assert_eq!(w % 28, 0);
@@ -664,11 +674,11 @@ mod tests {
     }
 
     /// With no minimum named (a config that names none, or no config at
-    /// all) a small image is not scaled up: the reference image processor
-    /// holds a minimum of 56 * 56 by its defaults. There a seeded 224x224
-    /// image is 256 patches and 64 tokens, and a 70x100 one 32 patches and 8
-    /// tokens. A clip handed to this form keeps its own minimum; the
-    /// reference reads a clip through its video processor alone.
+    /// all) an image is scaled up only under 56 * 56 pixels, the minimum the
+    /// reference image processor holds by its defaults. There a seeded
+    /// 224x224 image is 256 patches and 64 tokens, and a 70x100 one 32
+    /// patches and 8 tokens. A clip handed to this form keeps its own
+    /// minimum; the reference reads a clip through its video processor alone.
     #[test]
     fn an_image_with_no_minimum_named_is_sized_as_the_reference_sizes_it() {
         let unnamed = Qwen2VLProcessor::from_preprocessor_config(&PreProcessorConfig::default());
@@ -688,5 +698,24 @@ mod tests {
             }
             assert_eq!(processor.video_min_pixels(), 256 * 28 * 28);
         }
+    }
+
+    /// The processor built for a clip sizes a still handed to it within a
+    /// minimum of its own (256 * 28 * 28) where the config names none: the
+    /// reference reads a still through its image processor alone, so the
+    /// image minimum does not reach this form. There a seeded 224x224 still
+    /// is 1,024 patches and 256 tokens, and a frame keeps the video
+    /// processor's own minimum.
+    #[test]
+    fn a_still_handed_to_the_clip_form_keeps_that_forms_minimum() {
+        let processor =
+            Qwen2VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
+        let image = lcg_rgb_image(224, 224, 7);
+        let result = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[1024, 1176]);
+        assert_eq!(result.feature_token_counts, vec![256]);
+        assert_eq!(processor.calculate_num_tokens(224, 224).unwrap(), 256);
+        assert_eq!(processor.min_pixels(), 256 * 28 * 28);
+        assert_eq!(processor.video_min_pixels(), DEFAULT_VIDEO_MIN_PIXELS);
     }
 }
