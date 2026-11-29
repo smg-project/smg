@@ -27,7 +27,10 @@ use std::{
     fmt,
     hash::BuildHasher,
     pin::Pin,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -155,6 +158,9 @@ pub(crate) struct Replication {
     /// The door whose documents a stream joins to the generations it sends
     /// ([`Replication::telling`]).
     documents: Option<Arc<Generations>>,
+    /// What the standby of each standing stream said it holds: what a
+    /// `StepDown` that waits reads ([`Replication::synced_standby`]).
+    standing: Arc<Standing>,
 }
 
 impl Replication {
@@ -171,6 +177,37 @@ impl Replication {
             fence,
             cuts: Arc::default(),
             documents: None,
+            standing: Arc::default(),
+        }
+    }
+
+    /// Waits, `most` at the longest, until the standby of a stream that
+    /// stands under `term`, the term this replica leads, has said it holds
+    /// the log's head: the head as this call reads it, once, at its start.
+    /// `true` where one has. The writes of the wait's own time are not
+    /// covered, and the answer says that one standby held that head, not
+    /// that this standby takes the lease. A standby that said so and left
+    /// is no standby here, and neither is one whose stream was opened
+    /// under an earlier term. The marks are asked every [`IDLE`]: an
+    /// acknowledgement wakes nobody. The wait ends unmet where the fence
+    /// no longer says this replica leads `term`: a lead that is over, by
+    /// a stop too, has nothing to hand over. A log no standby can follow
+    /// waits for none.
+    pub(crate) async fn synced_standby(&self, term: u64, most: Duration) -> bool {
+        if self.log.alone() {
+            return false;
+        }
+        let head = self.log.head().seq;
+        let until = tokio::time::Instant::now() + most;
+        loop {
+            if self.standing.holds(term, head) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= until || self.fence.leader_term(Instant::now()) != Some(term) {
+                return false;
+            }
+            tokio::time::sleep_until(until.min(now + IDLE)).await;
         }
     }
 
@@ -358,6 +395,44 @@ impl Replication {
                 _ = stop.wait_for(|stop| *stop) => break,
             }
         }
+    }
+}
+
+/// The place the standby of each standing stream said it holds: the place
+/// of a hello the log held, then the standby's own acknowledgements, and
+/// never a place this replica sent and heard nothing of. A mark is its
+/// stream's and goes with it: a standby that acknowledged a place and
+/// left holds none here. A stream writes its mark with one atomic write,
+/// under no lock: the lock is a stream's open's and a reader's.
+///
+/// A mark stands beside the term its stream was opened under, and a place
+/// is read under that term alone. A stream that no poll has ended can
+/// outlive its replica's lead. The log can be restored at a lower place
+/// under a later leader, and lead again from there: a place of the
+/// earlier term is no place of that history.
+#[derive(Default)]
+struct Standing(Mutex<Vec<(u64, Weak<AtomicU64>)>>);
+
+impl Standing {
+    /// The mark of a new stream opened under `term`, at `said`. The marks
+    /// of the streams that are gone are let go here.
+    fn stand(&self, term: u64, said: u64) -> Arc<AtomicU64> {
+        let mark = Arc::new(AtomicU64::new(said));
+        let mut marks = self.0.lock();
+        marks.retain(|(_, gone)| gone.strong_count() != 0);
+        marks.push((term, Arc::downgrade(&mark)));
+        mark
+    }
+
+    /// Whether the standby of a stream that stands under `term` said it
+    /// holds `seq`.
+    fn holds(&self, term: u64, seq: u64) -> bool {
+        self.0.lock().iter().any(|(under, mark)| {
+            *under == term
+                && mark
+                    .upgrade()
+                    .is_some_and(|mark| mark.load(Ordering::Relaxed) >= seq)
+        })
     }
 }
 
@@ -711,6 +786,10 @@ struct Feed {
     /// When the last part of the stream's last snapshot was made: a
     /// restore that follows it on the stream waits a beat from there.
     restored: Option<Instant>,
+    /// The place the standby itself said it holds ([`Standing`]): its
+    /// hello's, where the log held it, then its acknowledgements outside a
+    /// restore. A place sent and not acknowledged is not here.
+    said: Arc<AtomicU64>,
 }
 
 impl Feed {
@@ -755,11 +834,22 @@ impl Feed {
             standby: standby.to_owned(),
             restore,
             restored: None,
+            said: source
+                .standing
+                .stand(term, if held { place.seq } else { 0 }),
         }
     }
 
+    /// The standby's acknowledgement of `seq`, no further than its place.
+    /// Outside a restore it is the standby's own word of a place of this
+    /// log, and the stream's mark takes it: one atomic write, no lock and
+    /// no wake.
     fn ack(&mut self, seq: u64) {
-        self.acked = self.acked.max(seq.min(self.place.seq));
+        let seq = seq.min(self.place.seq);
+        self.acked = self.acked.max(seq);
+        if matches!(self.restore, Restore::No) {
+            self.said.fetch_max(seq, Ordering::Relaxed);
+        }
     }
 
     /// The word to re-sync, for `why`: a batch that says it and nothing

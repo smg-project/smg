@@ -283,7 +283,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
-| Control | `StepDown`, `WatchRegime` | Return `UNIMPLEMENTED` after admission. |
+| Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
+| Control | `WatchRegime` | Returns `UNIMPLEMENTED` after admission. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
 
 ### What each call does
@@ -329,6 +330,14 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A decision made behind an acknowledged registration, drain or removal reads the fleet that call left.
 
 **`GetSnapshot`.** Name the slices explicitly. Empty requests ask for all nine and are refused. The spec slice includes retained generations with a store.
+
+**`StepDown`.**
+
+- The leader releases its lease and takes none for one lease duration. A replica alone over its lease takes it again at its next step.
+- `wait_ms` waits for one standby to hold the log's head, as the call read that head at its start. The wait is 30,000 ms at most: a higher value is `INVALID_ARGUMENT`. The lease is released when the wait ends, met or not.
+- The wait says that one standby held that head. It does not cover the writes of its own time, and it does not say that this standby takes the lease. A standby that acknowledged the head and left meets nothing.
+- The call answers `Ack` once the replica leads that term no more. A caller whose deadline runs out first reads `Leader`: the word to the election stays said.
+- A named `successor` is `UNIMPLEMENTED`. A replica that does not lead answers `FAILED_PRECONDITION` and names the leader. A replica that stops inside the call answers `ABORTED`.
 
 **`Replicate`.** Automatic following uses the advertised leader host and the same fixed replication port on each replica. A replica that follows refuses port 0 on its replication listener. It runs in cleartext with `--identity-as-told replication`.
 

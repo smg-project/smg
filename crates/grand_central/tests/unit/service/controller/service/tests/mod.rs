@@ -56,6 +56,7 @@ mod admission;
 mod explain;
 mod policy_spec;
 mod snapshots;
+mod step_down;
 
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
@@ -1019,6 +1020,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         | Call::PatchWorker
         | Call::DeregisterWorker
         | Call::Explain
+        | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),
         Call::WatchWorkers => Some((Code::Unavailable, super::NOT_SYNCED)),
         Call::GetSnapshot => Some((Code::Unavailable, super::STANDBY_SNAPSHOT)),
