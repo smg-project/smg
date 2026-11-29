@@ -990,6 +990,7 @@ impl PolicyRegistry {
     /// follow each of those specs.
     pub(crate) fn set_respec(&self, respec: super::labels::Respec, workers: Arc<WorkerRegistry>) {
         self.labels
+            .host()
             .set_respec(respec, workers, Arc::clone(&self.lent_trees));
     }
 
@@ -1012,7 +1013,7 @@ impl PolicyRegistry {
     /// single request of the model.
     #[cfg(test)]
     pub(crate) fn placing_profile(&self, model_id: &str) -> Option<String> {
-        super::labels::placing_profile(self.engine()?, model_id)
+        self.engine()?.placing_profile(model_id)
     }
 
     /// Whether Grand Central decides under a document the gateway was
@@ -1365,7 +1366,7 @@ impl PolicyRegistry {
     /// Under Grand Central no policy object stands for the model. What
     /// its deciding registration said goes with its last worker instead,
     /// and where its label stood in the spec in force, the spec without it
-    /// is put in force (`Labels::unserved`, `policies/labels.rs`).
+    /// is put in force ([`Labels::unserved`](super::labels::Labels::unserved)).
     pub fn on_model_unserved(&self, model_id: &str) {
         if let Some(engine) = self.label_engine() {
             if self.labels.unserved(engine, model_id) {

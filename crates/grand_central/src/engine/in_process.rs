@@ -61,6 +61,7 @@ pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
 pub(super) mod place;
+pub(super) mod policy_labels;
 mod sample;
 mod signals;
 mod single;
