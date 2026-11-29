@@ -807,7 +807,7 @@ two keys alone. The gateway writes a tool call's tag under a `format` key, so
 under that backend a tool call it constrains by a tag (`tool_choice` `required`
 or a named function, for one) is refused, not served. The refusal takes more
 than tool calls. It takes a JSON answer the gateway wraps in a tag with more
-than the answer's schema: the way into the answer and its close, or a thought
+than the answer's schema: the way into the answer, its close, or a thought
 ahead of it. It takes a caller's own `structural_tag` too, where the servicer
 receives that tag without one of the two top-level keys, unless the tag goes
 to the engine as a schema (the next sentence). A structural tag that
@@ -818,13 +818,14 @@ reads the backend off `--structured-outputs-config`, the SGLang and TokenSpeed
 servicers off their engine's `--grammar-backend` (see their sections); a
 backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
-message naming the constraint, the keyword and where it stands. Behind the
-servicers a router answers the client a 400 under the code
+message naming the constraint and why the engine cannot enforce it (for a
+JSON-schema feature xgrammar drops, the keyword and where it stands). Behind
+the servicers a router answers the client a 400 under the code
 `unsupported_constraint` with the servicer's message alone (not
 `start_generation_failed`, nor on a disaggregated pair the side's
 `prefill_worker_failed_to_start`), replays nothing and samples no circuit
 breaker against the worker. It replays nothing on the premise that every
-worker of the kind refuses the request alike. That does not hold in a pool
+worker of the kind refuses the request alike. That need not hold in a pool
 that mixes backends for one model: the refusal of whichever worker an attempt
 picks is the client's answer, though another worker of the pool could serve
 the request. Pin one backend across a model's workers where that matters. On

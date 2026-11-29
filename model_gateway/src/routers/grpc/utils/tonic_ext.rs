@@ -158,11 +158,13 @@ pub(crate) trait TonicStatusExt {
     /// constraint its engine cannot enforce (the `smg-constraint-refused`
     /// trailer, see `smg_grpc_client::constraint_refused_status`): a 400
     /// under [`UNSUPPORTED_CONSTRAINT_CODE`] with the worker's words, which
-    /// name the keyword and where it stands, terminal for the retry layer.
-    /// The request's own schema is refused, not the worker that read it, so
-    /// the answer carries no side's code or words (on a disaggregated pair,
-    /// not `prefill_worker_failed_to_start`): every worker of the kind
-    /// refuses it alike. `None` for any other status.
+    /// name the constraint and why the engine cannot enforce it, terminal
+    /// for the retry layer. The request's own constraint is refused, not the
+    /// worker that read it, so the answer carries no side's code or words
+    /// (on a disaggregated pair, not `prefill_worker_failed_to_start`). It
+    /// is terminal on the premise that every worker of the kind refuses it
+    /// alike, which a pool that mixes grammar backends for one model can
+    /// break. `None` for any other status.
     fn constraint_refusal_response(&self) -> Option<Response>;
 }
 
