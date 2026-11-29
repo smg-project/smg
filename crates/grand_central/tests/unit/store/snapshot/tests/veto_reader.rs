@@ -312,6 +312,46 @@ fn a_veto_that_left_is_read_no_more() {
     assert_eq!(read(&store, MODEL, OTHER, t0), [doubt(staying)]);
 }
 
+/// A veto written inside its worker's registration window stands, in the
+/// world its write leaves, in each pool the worker's row names: here one.
+/// The door pays the build the worker's join left owed ahead of the veto's
+/// publication, whatever the window: here a timed publication opened one
+/// that ends an hour on. The build lists every member that waited: a veto
+/// on the second of them pays none. A veto on a worker a world lists and a
+/// clearing pay none either: the build stays owed.
+#[test]
+fn a_veto_written_inside_its_workers_registration_window_pays_the_owed_build_once() {
+    let store = MemoryStore::with_publish_window(3_600 * S);
+    let t0 = Instant::now();
+    let until = t0 + S;
+    let join = |key: &str| store.upsert(facts(key, Role::Single, &[MODEL])).id();
+    // A timed publication lists the first member and opens the window.
+    let listed = join("http://a:8000");
+    store.publish(Instant::now());
+    assert_eq!(store.filed_members(), 0, "the timed publication built");
+    // Two joins behind it: their build is owed, and no world lists either.
+    let (first, second) = (join("http://b:8000"), join("http://c:8000"));
+    let builds = store.membership_builds();
+    let state = || {
+        let built = store.membership_builds() - builds;
+        (built, store.publish_due().is_some(), store.filed_members())
+    };
+    assert_eq!(state(), (0, true, 2));
+
+    store.gateway_veto(ASKER, listed, Some(until));
+    store.gateway_veto(ASKER, first, None);
+    assert_eq!(state(), (0, true, 2), "neither asks for the build");
+    assert_eq!(read(&store, MODEL, ASKER, t0), [hold(listed)]);
+
+    store.gateway_veto(ASKER, first, Some(until));
+    assert_eq!(state(), (1, false, 0), "the first veto inside the window");
+    doubted(&store, ASKER, second, until, t0);
+    assert_eq!(state(), (1, false, 0), "the second pays none");
+    let mut vetoed = [hold(listed), hold(first), doubt(second)];
+    vetoed.sort_unstable_by_key(|veto| veto.id);
+    assert_eq!(read(&store, MODEL, ASKER, t0), vetoed);
+}
+
 /// A pool names a worker another gateway alone reaches, and a gateway can
 /// veto it. The reader hands the veto: its caller passes over a worker its
 /// own list does not hold.

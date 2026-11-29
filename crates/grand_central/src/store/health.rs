@@ -123,7 +123,11 @@ pub trait HealthSink: Send + Sync {
     /// veto the all-vetoed rule lifts as its last resort, says so through
     /// the noted door, with no hold. A veto for a worker without a row
     /// (never registered, or
-    /// removed) writes nothing; the clear needs no such guard. A gateway
+    /// removed) writes nothing; the clear needs no such guard. A veto on a
+    /// worker that no published world lists yet is published behind the
+    /// build that lists it: a decision can pick such a worker, inside its
+    /// registration window, and the world this write leaves carries the
+    /// veto in each pool the worker's row names. A gateway
     /// gone past its grace period takes its vetoes with it
     /// ([`LeasesStore::drop_gateways`](super::LeasesStore::drop_gateways)).
     /// The controller's presence table alone writes a gateway's vetoes,
