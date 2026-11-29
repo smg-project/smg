@@ -1409,3 +1409,133 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
     );
     served.expect("a clean stop");
 }
+
+/// A controller that runs a document naming the `bucket` scorer serves it,
+/// as the stage named in a profile and as the preset. A prefill is placed
+/// by its request's size, and the stage hears the lease its controller
+/// issued: the second request of one size goes to the other prefill
+/// worker, by the stage's balance rule over the first one's booking.
+#[tokio::test]
+async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
+    use smg_grand_central::document::API_VERSION;
+
+    const MODEL: &str = "m";
+    const GATEWAY: &str = "gateway-a";
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let in_a_profile = format!(
+        "apiVersion: {API_VERSION}\nprofiles:\n  work:\n    score: [bucket]\n    pick: best\n"
+    );
+    let preset = serde_json::to_string(&PolicySpec::preset("bucket").expect("the preset's form"))
+        .expect("the preset is written");
+    for document in [in_a_profile, preset] {
+        let mut controller = Controller::bind(config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("the listener");
+        let mut file = tempfile::NamedTempFile::new().expect("a policy file");
+        file.write_all(document.as_bytes())
+            .expect("the document is written");
+        controller
+            .spec_file(file.path())
+            .await
+            .expect("the stock controller serves the document");
+
+        let (store, holder) = (controller.store(), controller.workers());
+        let worker = |key: &str, role| WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        let prefills = ["http://p0:8000", "http://p1:8000"]
+            .map(|key| ready(&holder, &store, worker(key, Role::Prefill)).expect("a prefill"));
+        ready(&holder, &store, worker("http://d0:8000", Role::Decode)).expect("a decode");
+        store.publish_now();
+
+        let mut readiness = controller.readiness();
+        let addr = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("the gateway listener");
+        let (stop, stopped) = oneshot::channel::<()>();
+        let asks = async {
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+                .await
+                .expect("the listener accepts");
+            let (frames, sent) = mpsc::channel(4);
+            let mut session = client
+                .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+                .await
+                .expect("a session")
+                .into_inner();
+            let hello = Hello {
+                gateway_id: GATEWAY.to_owned(),
+                protocol_min: 1,
+                protocol_max: 1,
+                ..Hello::default()
+            };
+            frames
+                .send(GatewayFrame {
+                    frame: Some(gateway_frame::Frame::Hello(hello)),
+                    ..GatewayFrame::default()
+                })
+                .await
+                .expect("the Hello");
+            let welcome = session.message().await.expect("a frame");
+            let welcome = welcome.expect("a Welcome").frame;
+            assert!(matches!(welcome, Some(controller_frame::Frame::Welcome(_))));
+
+            let (requests, sent) = mpsc::channel(4);
+            let mut answers = client
+                .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+                .await
+                .expect("a decide stream")
+                .into_inner();
+            // Two prefills of 3,000 tokens. The first goes to the owner of
+            // that size. Its lease books 3,000 tokens there, and the
+            // second goes to the least booked worker, the other one.
+            let mut placed = Vec::new();
+            for n in 0..2_u32 {
+                let facts = RequestFacts {
+                    model: MODEL.to_owned(),
+                    phase: proto::Phase::Prefill.into(),
+                    prompt_tokens: 3_000,
+                    budget_micros: 5_000_000,
+                    ..RequestFacts::default()
+                };
+                requests
+                    .send(DecideRequest {
+                        request_id: n.to_be_bytes().to_vec(),
+                        facts: Some(facts),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("a request");
+                let (pick, _) = named(&mut answers).await.expect("an answer");
+                let targets = pick.expect("the decision picks a pair");
+                placed.push(WorkerId(targets[0]));
+            }
+            assert!(
+                placed.iter().all(|prefill| prefills.contains(prefill)),
+                "{placed:?}"
+            );
+            assert_ne!(placed[0], placed[1], "the first lease's booking was heard");
+        };
+        let (served, asked) = tokio::join!(
+            controller.serve(async {
+                let _ = stopped.await;
+            }),
+            async {
+                let asked = timeout(PATIENCE, asks).await;
+                stop.send(()).expect("the serve is listening for the stop");
+                asked
+            }
+        );
+        asked.expect("the decisions within the case's patience");
+        served.expect("a clean stop");
+    }
+}

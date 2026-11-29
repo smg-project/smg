@@ -163,7 +163,7 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 
 - The scorer spills to the least booked worker when both spread thresholds are crossed.
 - At a phase other than prefill every worker ties.
-- The standalone validator refuses this stage, because it requires lifecycle reports.
+- The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 
 | Parameter | Default | Bound |
 |---|---|---|

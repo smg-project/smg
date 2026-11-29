@@ -761,7 +761,8 @@ pub trait LeasesStore: Send + Sync {
     fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize;
 
     /// The gateways are gone past their grace: every lease of each released
-    /// as client gone, and with them what the store holds of each gateway's
+    /// as expired, its engine told where the store was given a word to it,
+    /// and with them what the store holds of each gateway's
     /// own about a worker: its vetoes. One write
     /// a table for them all: one pass over the leases, one over the vetoes
     /// and one publication. Returns how many leases each held, in the order

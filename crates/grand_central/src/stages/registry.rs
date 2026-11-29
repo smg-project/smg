@@ -453,8 +453,8 @@ impl StageRegistry {
 
     /// The catalog of a host that makes some lifecycle calls only: the
     /// validator refuses a stage that needs them, by name, as not in this
-    /// build.
-    #[cfg(any(test, feature = "controller"))]
+    /// build. No host of this crate is one: the cases alone build it.
+    #[cfg(test)]
     pub(crate) fn without_lifecycle(mut self) -> Self {
         self.lifecycle = false;
         self

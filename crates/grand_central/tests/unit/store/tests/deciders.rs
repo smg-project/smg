@@ -745,3 +745,57 @@ fn a_store_with_a_lease_on_a_later_file_is_not_laid_again() {
     }
     drop(store.with_decision_slots(8));
 }
+
+/// A gateway's let-go hands each lease's end to a file whose decider is at
+/// work. The door returns with the leases on file and nothing told: that
+/// decider tells each end once, as expired, at its next take. A frame
+/// handed ahead of the let-go for a lease is told in its order, and the
+/// let-go's end of that lease then tells nothing.
+#[test]
+fn a_gateways_let_go_leaves_a_working_deciders_leases_to_its_next_take() {
+    let now = Instant::now();
+    let (store, a, ids) = handed_bed(2, now);
+    let (began, working) = mpsc::sync_channel(1);
+    let (look, asked) = mpsc::sync_channel::<()>(1);
+    let (looked, seen) = mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        // The case's own ends go with it where it fails: the thread at
+        // work's wait ends, and the case with it.
+        let (working, look, seen) = (working, look, seen);
+        let store = &store;
+        scope.spawn(move || {
+            let at_work = store.at_work();
+            began.send(()).expect("the case waits for the seat");
+            asked
+                .recv_timeout(PATIENCE)
+                .expect("the case asks for the look");
+            at_work.apply();
+            looked
+                .send(told_ids())
+                .expect("the case waits for the look");
+        });
+        working
+            .recv_timeout(PATIENCE)
+            .expect("the thread is at work");
+        // A gateway's frame for the first lease, ahead of its let-go.
+        store.hand(&Hand::new(GatewayId(1)), ids[0], GONE);
+        let let_go = LeasesStore::drop_gateways(&**store, &[GatewayId(1)]);
+        assert_eq!(let_go, [2]);
+        // The door is back: both leases stand and nothing is told.
+        assert_eq!(LeasesStore::live(&**store, GatewayId(1)), 2);
+        assert_eq!(told_ids(), []);
+        look.send(())
+            .expect("the thread at work waits for the word");
+        let expired = Said::Released(None, ReleaseReason::Expired);
+        assert_eq!(
+            seen.recv_timeout(PATIENCE).expect("the look"),
+            [(1, GONE), (2, expired)]
+        );
+    });
+    assert_eq!(LeasesStore::live(&*store, GatewayId(1)), 0);
+    assert_eq!(in_flight(&store), [(a, 0)]);
+    // Each lease left its place in the deadline queue behind, as a release
+    // does: a sweep past the deadline steps over both and ends nothing.
+    assert!(LeasesStore::expire(&*store, now + Duration::from_secs(6)).is_empty());
+    assert_eq!(store.queued(), 0);
+}

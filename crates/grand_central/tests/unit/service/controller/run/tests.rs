@@ -12,7 +12,7 @@ use tokio::{runtime::Handle, sync::oneshot};
 
 use super::{bind, color_for, set, truthy, Cli, OverloadThresholds, SpecSource};
 use crate::{
-    document::spec::SpecError,
+    document::{spec::SpecError, PolicySpec},
     engine::{Candidate, Constraints, Filter, RequestFacts},
     service::{
         controller::{
@@ -680,18 +680,17 @@ impl crate::engine::Scorer for Level {
     }
 }
 
-/// The controller makes the membership call and a lease's calls but
-/// the end of a lease whose gateway was let go: a spec file that names
-/// a stage in need of them refuses the start by the stage's field, and
-/// the same stage with no such need starts.
+/// The controller makes the membership call and every call of a lease, the
+/// end of one that leaves with its gateway among them: a spec file that
+/// names a stage in need of them starts, as the same stage with no such
+/// need does. So do the stock `bucket` scorer, which declares the need,
+/// and its preset.
 #[tokio::test]
-async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_refuses_the_start() {
+async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
-    let document =
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [level]\n    pick: best\n";
-    std::fs::write(&path, document).expect("the file");
-    let start = |needs: bool| {
+    let start = |document: &str, needs: bool| {
+        std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         let mut stages = StageRegistry::builtin();
         stages
@@ -699,24 +698,24 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_refuses_the_sta
             .expect("a free name");
         bind(config, stages, &[], SpecSource::File(path.clone()))
     };
+    let profile = |score: &str| {
+        format!("apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{score}]\n    pick: best\n")
+    };
+    let preset = serde_json::to_string(&PolicySpec::preset("bucket").expect("the preset's form"))
+        .expect("the preset is written");
 
-    let controller = start(false).await.expect("no need of the calls starts");
-    assert_eq!(controller.store().snapshot().spec().generation(), 1);
-    drop(controller);
-
-    match start(true).await {
-        Err(Error::SpecFile {
-            source: SpecRejected::Invalid(SpecError::NotInBuild { path: field, what }),
-            ..
-        }) => assert_eq!(
-            (field.as_str(), what),
-            (
-                "profiles.default.score[0].level",
-                "the lifecycle this stage needs"
-            )
-        ),
-        Err(other) => panic!("the start was refused as {other}"),
-        Ok(_) => panic!("no served line makes the calls the stage needs"),
+    let started = [
+        (profile("level"), false),
+        (profile("level"), true),
+        (profile("bucket"), false),
+        (preset, false),
+    ];
+    for (document, needs) in started {
+        let controller = match start(&document, needs).await {
+            Ok(controller) => controller,
+            Err(refused) => panic!("{document} was refused: {refused}"),
+        };
+        assert_eq!(controller.store().snapshot().spec().generation(), 1);
     }
 }
 

@@ -159,3 +159,39 @@ fn gateways_dropped_together_leave_whole_and_say_their_leases_in_the_order_asked
     assert!(leases.drop_gateways(&[]).is_empty());
     assert_eq!(store.health_entries(), 1);
 }
+
+/// A lease that leaves with its gateway is told to its engine: its release
+/// as expired, once, with its count given back. A gateway the list does
+/// not name keeps its lease and hears nothing.
+#[test]
+fn a_gateway_let_go_tells_each_of_its_leases_released_as_expired() {
+    let store = MemoryStore::new();
+    store.tell_through(heard);
+    let a = ready(&store, "http://a:8000");
+    let (gone, stays, now) = (GatewayId(1), GatewayId(2), Instant::now());
+    store.set_term(1);
+    for (gateway, id) in [(gone, 1), (gone, 2), (stays, 3)] {
+        LeasesStore::issue(&store, booking(gateway, id, a, now)).expect("filed");
+    }
+    drop(told());
+    assert_eq!(in_flight(&store), [(a, 3)]);
+
+    let leases: &dyn LeasesStore = &store;
+    assert_eq!(leases.drop_gateways(&[gone]), [2]);
+    let expired = Said::Released(None, ReleaseReason::Expired);
+    let mut heard: Vec<_> = told()
+        .into_iter()
+        .map(|(record, said)| (record.gateway, record.lease.id, said))
+        .collect();
+    heard.sort_unstable_by_key(|&(_, lease, _)| lease.0);
+    assert_eq!(
+        heard,
+        [(gone, LeaseId(1), expired), (gone, LeaseId(2), expired)]
+    );
+    assert_eq!((leases.live(gone), leases.live(stays)), (0, 1));
+    assert_eq!(in_flight(&store), [(a, 1)]);
+
+    // A second pass finds nothing of the gateway and tells nothing.
+    assert_eq!(leases.drop_gateways(&[gone]), [0]);
+    assert!(told().is_empty());
+}

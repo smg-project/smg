@@ -1157,8 +1157,9 @@ impl PolicySpec {
     /// honour (a stage, a plan, a matcher or a binding rule of a later step)
     /// is then refused by name as [`SpecError::NotInBuild`], and so is a
     /// stage that needs the lifecycle's calls
-    /// ([`crate::stages::Lifecycle::needs_lifecycle`]) under the standalone
-    /// controller, which makes the membership call alone.
+    /// ([`crate::stages::Lifecycle::needs_lifecycle`]) under a catalog
+    /// whose host makes some of them only. No host builds such a catalog:
+    /// the standalone controller makes every call.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,

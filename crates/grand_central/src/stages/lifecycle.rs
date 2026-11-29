@@ -141,11 +141,9 @@ pub trait Lifecycle: Send + Sync {
     /// these calls: `true` for one whose state the calls keep, as the
     /// workers it lists or the bookings it learns from. The standalone
     /// controller makes the membership call and tells a stage of a lease's
-    /// issue, of its dispatch, completion and release at its gateway's word
-    /// and of its end at the dispatch deadline or where its answer does not
-    /// leave, and not yet of the end of a lease whose gateway was let go: it
-    /// refuses a document that names such a stage as not in this build
-    /// ([`crate::document::SpecError::NotInBuild`]). A host that embeds the engine
+    /// issue, of its dispatch, completion and release at its gateway's word,
+    /// and of its end at the dispatch deadline, where its answer does not
+    /// leave and where its gateway is let go. A host that embeds the engine
     /// makes every call, and under a sessions rule that says so it leaves
     /// out the two the trait's own note names. `false` by
     /// default: a stage that takes a call to shed state early decides the

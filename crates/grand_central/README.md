@@ -185,7 +185,6 @@ A host can add stages of its own in three ways:
 - A binding that matches on a tenant, a priority, a header, a prompt size or labels.
 - `canary`, `override: allowed` and `admission` on a binding.
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
-- The `bucket` scorer in the standalone service. The library runs it.
 - The `best-with-temperature` picker.
 - Worker discovery in the stock image.
 

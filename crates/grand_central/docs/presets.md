@@ -276,7 +276,7 @@ bindings:
 
 ### `bucket`
 
-The scorer groups prefill prompts by size. The standalone validator refuses this preset: [`bucket`](stages.md#bucket) says why.
+The scorer groups prefill prompts by size. The standalone controller serves this preset.
 
 <!-- preset: bucket -->
 ```yaml

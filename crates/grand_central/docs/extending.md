@@ -328,7 +328,7 @@ stages.scorer_with("least-pending", |build| {
 
 - The stock schema takes any stage name, written bare or mapped to an object. It lists the stock names a spec can write bare as examples of each entry.
 - Validate an extended spec against the host's catalog: the validator refuses a name the catalog does not hold. Its refusal carries the path of the field that names the stage, such as `profiles.<profile>.score`.
-- The standalone validator refuses stages that declare a need for the full lifecycle.
+- The standalone controller serves a stage that declares a need for the full lifecycle. It reports each lease's issue, dispatch, completion and release.
 
 ### What a stateful stage hears
 
