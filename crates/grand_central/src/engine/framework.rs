@@ -3674,11 +3674,12 @@ const DRAWS_BY_ITS_TEST: [&str; 6] = [
 /// alone holds: neither a row's requests in flight nor a count of its
 /// sessions. A profile of the engine's own filters, no scorer and one of
 /// these reads a row's fixed half, its report and its vetoes, and nothing
-/// else of it ([`Engine::rows_stand`]). A picker of one of these names is
-/// the crate's where one of [`DRAWS_BY_ITS_TEST`] is, under that list's
-/// bound.
+/// else of it ([`Engine::rows_stand`]). `passthrough` takes the first rows
+/// its test keeps, in the host's order, and reads no count of one. A
+/// picker of one of these names is the crate's where one of
+/// [`DRAWS_BY_ITS_TEST`] is, under that list's bound.
 #[cfg(feature = "in-process")]
-const PICKS_BY_NO_COUNT: [&str; 2] = ["random", "round-robin"];
+const PICKS_BY_NO_COUNT: [&str; 3] = ["passthrough", "random", "round-robin"];
 
 /// The crate's own pickers that draw two rows and compare them, by name.
 /// Such a picker's draw and its whole pass place a request by one rule at
