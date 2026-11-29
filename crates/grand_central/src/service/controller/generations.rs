@@ -61,7 +61,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::task::JoinError;
+use tokio::{sync::watch, task::JoinError};
 use tracing::{debug, warn};
 
 use super::{
@@ -216,6 +216,11 @@ pub(crate) struct Generations {
     /// again at a retry is refused from here: no second pass and no second
     /// warning.
     unfollowed: Mutex<Option<Unfollowable>>,
+    /// The number of the generation that entered last, told behind each
+    /// entry by the door's hook ([`Generations::stating`]): the wake of a
+    /// gateway's session, which pushes the document that took force
+    /// ([`Generations::entries`]). A door built with no hook tells none.
+    entered: watch::Sender<u64>,
 }
 
 impl Deref for Generations {
@@ -317,6 +322,10 @@ impl Generations {
     /// handed here and nowhere later: a door never changes the lease it
     /// stands under, and its file's start asks the door which start it is
     /// ([`Generations::start_with`]).
+    ///
+    /// The same hook tells each generation's number to the sessions that
+    /// wait on it ([`Generations::entries`]), ahead of the rows' word: a
+    /// panic there leaves the sessions told.
     pub(crate) fn stating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
@@ -324,8 +333,17 @@ impl Generations {
         fence: Option<Arc<Fence>>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
-        let entered = states_on(holder, fence.clone());
-        Self::over(door.telling(entered), fence)
+        let states = states_on(holder, fence.clone());
+        let entered = watch::Sender::new(0);
+        let told = entered.clone();
+        let hook: Entered = Box::new(move |store: &MemoryStore| {
+            told.send_replace(store.with_snapshot(|world| world.spec().generation()));
+            states(store);
+        });
+        Self {
+            entered,
+            ..Self::over(door.telling(hook), fence)
+        }
     }
 
     fn over(door: DocumentManager, fence: Option<Arc<Fence>>) -> Self {
@@ -339,7 +357,17 @@ impl Generations {
             takes: AtomicU64::new(0),
             handed: Mutex::new(Handed::Stood),
             unfollowed: Mutex::new(None),
+            entered: watch::Sender::new(0),
         }
+    }
+
+    /// The generations that enter after this call, for a gateway's session:
+    /// the receiver changes behind each one, once its document is held
+    /// ([`DocumentManager::document`]). A session takes the receiver ahead
+    /// of its read of the standing document, so a generation that enters
+    /// between the two is shown by the read or told by the wake.
+    pub(crate) fn entries(&self) -> watch::Receiver<u64> {
+        self.entered.subscribe()
     }
 
     /// Applies `document`, as its source wrote it in `format`, read under

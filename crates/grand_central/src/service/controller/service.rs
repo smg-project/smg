@@ -1268,6 +1268,13 @@ impl GrandCentral for Service {
     /// holder. Under a spec store a generation on file is answered by its
     /// number, from its file ([`Generations::read`]). A controller that was
     /// given no spec source serves no spec call.
+    ///
+    /// The answer lists the gateways that answered a pushed document: one
+    /// row for each present gateway whose standing session said a
+    /// `SpecAck`, with the generation that answer names, which need not be
+    /// the generation answered ([`Gateways::answers`]). A gateway that
+    /// answered nothing has no row. A standby holds no session, so its
+    /// answer lists none.
     async fn get_policy_spec(
         &self,
         request: Request<proto::GetPolicySpecRequest>,
@@ -1277,11 +1284,13 @@ impl GrandCentral for Service {
             return self.sourceless(Call::GetPolicySpec, &request);
         }
         self.admit(Call::GetPolicySpec, &request)?;
-        generations
-            .read(request.get_ref().generation)
-            .await
-            .map(Response::new)
-            .map_err(unanswered)
+        let wanted = request.get_ref().generation;
+        let mut document = generations.read(wanted).await.map_err(unanswered)?;
+        // The rows are copied under the presence table's lock, which no
+        // session holds across a wait.
+        let answers = self.shared.gateways.answers();
+        document.acks = answers.into_iter().map(wire::ack_row).collect();
+        Ok(Response::new(document))
     }
 
     /// `RollbackPolicySpec` by a controller with a spec source: the scope,

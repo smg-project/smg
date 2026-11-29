@@ -301,3 +301,109 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// A link's session through the bound controller that runs a spec file.
+/// Its welcome states the generation in force, and the file's document is
+/// pushed behind it. The file's next document is pushed while the session
+/// stands. The link's answers end nothing, and the spec read call lists the
+/// last one.
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_next_document() {
+    use smg_grand_central::service::{
+        client::Link,
+        proto::{GatewayAckRow, GetPolicySpecRequest},
+    };
+    use tonic::transport::Endpoint;
+
+    const GATEWAY: &str = "gateway-a";
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let document =
+        |pick: &str| format!("apiVersion: smg.policy/v1\nprofiles:\n  work:\n    pick: {pick}\n");
+    let (first, second) = (document("random"), document("round-robin"));
+    let file = tempfile::NamedTempFile::new().expect("a policy file");
+    std::fs::write(file.path(), &first).expect("the first document is written");
+
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the document validates");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let at = |scope| {
+            let addr = addresses.of(scope).expect("every scope is mounted");
+            format!("http://{addr}")
+        };
+        let endpoint = Endpoint::from_shared(at(Scope::Gateway)).expect("a URI");
+        let link = Box::pin(Link::connect(endpoint, GATEWAY))
+            .await
+            .expect("the link's session opens");
+        assert_eq!(link.welcome().generation, 1);
+        let mut pushes = link.spec_pushes();
+        let push = timeout(PATIENCE, pushes.next())
+            .await
+            .expect("a push within the case's patience")
+            .expect("the link stands");
+        assert_eq!(push.generation, 1);
+        assert_eq!(push.document, first.as_bytes());
+        assert_eq!(push.format, "yaml");
+        link.spec_ack(1, Ok(()));
+
+        // The file's next document: the controller's watch reads it once it
+        // stood still, and the session that stands is pushed it.
+        std::fs::write(file.path(), &second).expect("the second document is written");
+        let push = timeout(PATIENCE, pushes.next())
+            .await
+            .expect("the next push within the case's patience")
+            .expect("the link stands");
+        assert_eq!(push.generation, 2);
+        assert_eq!(push.document, second.as_bytes());
+        // A refusal is an answer too: the read call lists it once the
+        // session read it, and the session stands behind it.
+        link.spec_ack(2, Err("refused by the case".to_owned()));
+        let mut control = GrandCentralClient::connect(at(Scope::Control))
+            .await
+            .expect("the listener accepts");
+        let refused = GatewayAckRow {
+            gateway_id: GATEWAY.to_owned(),
+            generation: 2,
+            accepted: false,
+            error: "refused by the case".to_owned(),
+        };
+        let listed = async {
+            loop {
+                let read = stating(Some("operator-a"), GetPolicySpecRequest::default());
+                let answer = control.get_policy_spec(read).await.expect("the document");
+                if answer.into_inner().acks == [refused.clone()] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(PATIENCE, listed)
+            .await
+            .expect("the read call lists the link's last answer");
+        assert!(
+            timeout(Duration::from_millis(100), link.closed())
+                .await
+                .is_err(),
+            "the session stands behind its answers"
+        );
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("the serve returns");
+}
