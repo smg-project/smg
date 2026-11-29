@@ -1073,6 +1073,8 @@ impl Format {
     /// (`Self::is_remade`): in the table the call's syntax reads it and says what it is.
     #[must_use]
     pub fn without_calls(mut self) -> Self {
+        // The variant reads no call, whatever its table says of a request that declares no tool.
+        self.reads_undeclared_calls = false;
         let frame = self.message_frame();
         let framing = self.message_framing();
         let demoted: Vec<bool> = self
@@ -1777,7 +1779,8 @@ impl Format {
     /// Whether the table reads a call where the request declares no tool: its model writes one
     /// whatever the request declares. A caller that reads a response for calls only where the
     /// request declares a tool reads this beside the declaration, and keeps the table's calls
-    /// where it answers `true` ([`Self::without_calls`] is not asked for).
+    /// where it answers `true` ([`Self::without_calls`] is not asked for). The variant without
+    /// calls answers `false`.
     pub fn reads_calls_without_tools(&self) -> bool {
         self.reads_undeclared_calls
     }
@@ -2594,6 +2597,16 @@ mod tests {
             read += 1;
         }
         assert!(read > 0, "the registry lists no other table");
+    }
+
+    #[test]
+    fn the_variant_without_calls_reads_no_call_without_tools() {
+        // A caller that took the variant without calls reads no call by it, so the variant
+        // answers `false` where its table answers `true`: the word is the word of the table
+        // as it is handed out.
+        let own = crate::formats::gpt_oss();
+        assert!(own.reads_calls_without_tools());
+        assert!(!own.without_calls().reads_calls_without_tools());
     }
 
     #[test]

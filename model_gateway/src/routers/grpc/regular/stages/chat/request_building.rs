@@ -233,8 +233,9 @@ impl ChatRequestBuildingStage {
         .await?;
 
         // The table that reads the response says whether it reads a call with
-        // no tool declared: the spec's rule reads the word the assignment
-        // read (`symphony::assign_for`), `false` where the legacy parsers read.
+        // no tool declared: the spec's rule reads the word of the table as
+        // assigned (`symphony::assign_for`; its variant without calls answers
+        // `false`), `false` where the legacy parsers read.
         let table_reads = assignment
             .as_ref()
             .is_some_and(|assignment| assignment.format.reads_calls_without_tools());
