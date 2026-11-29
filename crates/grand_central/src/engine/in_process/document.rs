@@ -211,6 +211,23 @@ impl InForce {
         hears.intersects(EventSet::LEASE)
     }
 
+    /// Whether the document takes a word on the lease of a pair's first
+    /// pick, of a request that states a session key where `keyed`. A stage
+    /// or a count of sends that takes one takes it of every pick. Where
+    /// the session table alone takes one, it takes it of a keyed pair's:
+    /// the table has no word for either side of a pair that states no
+    /// key, and passes its dispatch by. Such a pair costs no lease there,
+    /// as a single request's pick the table has no word for costs none
+    /// ([`Self::hears_leases_of`]). The request's key is asked and not
+    /// the pick's two verdicts: a keyed pair under a binding that states
+    /// no rule keeps a lease the table has no use for, and no pair's
+    /// decision is read ahead of its issue.
+    #[inline]
+    pub(super) fn hears_leases_of_pair(&self, keyed: bool) -> bool {
+        self.hears_beside_table.intersects(EventSet::LEASE)
+            || (keyed && self.hears.intersects(EventSet::LEASE))
+    }
+
     /// The label of the profile at `position` in the document, and the
     /// empty label where the document holds no profile there
     /// ([`Loaded::label_at`]).

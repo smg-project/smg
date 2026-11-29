@@ -1674,9 +1674,15 @@ pub(super) fn decided(
         count_sides(own, said, held.is_some());
     }
     // A pair's first pick takes a lease where a word of it reaches
-    // somebody: a stage, a count of sends or the session table of the
-    // document, or the decode decided again under it.
-    let owed = own.document.hears_leases() || request.constraints.decode_later;
+    // somebody: a stage or a count of sends of the document, its session
+    // table where the request states a session key, or the decode decided
+    // again under it. The key is the request's own word. The pick's two
+    // verdicts say the same of a pair with no key, but a read of the
+    // decision ahead of its issue costs every pair a copy of it: 87
+    // instructions read in line and 35 out of line, counted with
+    // Callgrind.
+    let keyed = !request.facts.session_key.is_none();
+    let owed = request.constraints.decode_later || own.document.hears_leases_of_pair(keyed);
     issued(own, request, decision, held, now, owed)
 }
 
@@ -1685,7 +1691,8 @@ pub(super) fn decided(
 /// request's ([`super::encode::decided`]). With no `held` decision the pick
 /// is a pair's first, issued under the engine's next id
 /// ([`issue_caught`]) where the engine is `owed` a word of it: a pair's own
-/// decision under a document that takes a word on a lease, or of a request
+/// decision where the document takes a word on its lease (a session table
+/// alone takes one of a pair that states a session key), or of a request
 /// that states a later decode, and every encode request's. A first pick of
 /// which nothing is owed has no lease, as a single request's has none: no
 /// id is taken, no lease is made and no issue is told, and its guard owes
