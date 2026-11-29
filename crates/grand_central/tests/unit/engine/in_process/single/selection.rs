@@ -57,6 +57,180 @@ fn round_robin_is_one_turn_of_the_list_answered_as_a_place() {
     );
 }
 
+/// A request that no worker of its list can take takes one turn of the
+/// list. The one pick takes the turn, keeps nobody and hands it back, and
+/// the whole pass that decides the request draws it. So the list's word
+/// moves once a request, and the requests behind one, two and three of
+/// them take the list's workers in turn from there, over a list of one
+/// worker as over a longer one.
+///
+/// Not ready, every worker, such a request is shed. Over its thresholds,
+/// every worker, it is answered by the binding's own rule, and takes one
+/// turn all the same.
+///
+/// The gateway's classic selection (`select_single` in
+/// `model_gateway/src/routers/common/placement.rs`) spends one turn on
+/// such a request too: its round robin steps the named list's rotation
+/// once and answers nobody (`model_gateway/src/policies/round_robin.rs`).
+/// Run over four workers whose first turn is the first worker, the four
+/// requests behind one such request went to workers 1, 2, 3 and 0, behind
+/// two to 2, 3, 0 and 1, and behind three to 3, 0, 1 and 2: with no worker
+/// ready, and with every worker over its thresholds.
+#[test]
+fn a_request_no_worker_can_take_takes_one_turn_of_its_list() {
+    let kinds = [false, true]
+        .into_iter()
+        .flat_map(|over| (1..=3_u64).map(move |misses| (over, misses)));
+    for (workers, (over, misses)) in [1, 4, DRAW_FROM, 64]
+        .into_iter()
+        .flat_map(|workers| kinds.clone().map(move |kind| (workers, kind)))
+    {
+        let engine = preset("round_robin");
+        let list = pool(workers);
+        let members = PublishedList::new(Arc::clone(&list));
+        let asks = Asks::of(request(), Some(&members));
+        let word = &engine.members_of(members.lent()).rotation.0;
+        let first = word.load(Ordering::Relaxed);
+        let said = format!(
+            "{workers} workers, {misses} requests, every worker over its thresholds: {over}"
+        );
+        for worker in list.iter() {
+            if over {
+                worker.set_overloaded(true);
+            } else {
+                worker.set_status(WorkerStatus::NotReady);
+            }
+        }
+        for _ in 0..misses {
+            let answer = decided(&engine, &asks).decision;
+            if over {
+                // The binding's own rule answers: the veto is lifted.
+                let lifted = answer.pick().map(|pick| pick.trace.lifted);
+                assert_eq!(lifted, Some(LiftedVeto::Overload), "{said}");
+            } else {
+                let Decision::Shed(shed) = answer else {
+                    panic!("{said}: no worker is ready");
+                };
+                assert_eq!(shed.emptied_by, "healthy", "{said}");
+            }
+        }
+        assert_eq!(
+            word.load(Ordering::Relaxed) - first,
+            misses,
+            "{said}: a turn a request"
+        );
+        for worker in list.iter() {
+            worker.set_overloaded(false);
+            worker.set_status(WorkerStatus::Ready);
+        }
+        let next: Vec<u64> = (0..4)
+            .map(|_| u64::from(placed(&engine, &asks).place))
+            .collect();
+        let in_turn: Vec<u64> = (0..4)
+            .map(|turn| (first + misses + turn) % workers as u64)
+            .collect();
+        assert_eq!(next, in_turn, "{said}");
+    }
+}
+
+/// A turn is handed back where one was taken, and nowhere else. Under a
+/// picker that takes no turns, `random` and `passthrough`, a request that
+/// no worker of its list can take leaves the list's word where it stood.
+/// So does a request over a list of no worker under round robin: its pick
+/// took no turn of such a list.
+#[test]
+fn no_turn_is_handed_back_where_none_was_taken() {
+    for name in ["random", "passthrough"] {
+        let engine = preset(name);
+        let list = pool(4);
+        for worker in list.iter() {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+        let members = PublishedList::new(Arc::clone(&list));
+        let asks = Asks::of(request(), Some(&members));
+        let word = &engine.members_of(members.lent()).rotation.0;
+        let before = word.load(Ordering::Relaxed);
+        let shed = matches!(decided(&engine, &asks).decision, Decision::Shed(_));
+        assert!(shed, "{name}: no worker is ready");
+        assert_eq!(word.load(Ordering::Relaxed), before, "{name}");
+    }
+    let engine = preset("round_robin");
+    let members = PublishedList::new(pool(0));
+    let asks = Asks::of(request(), Some(&members));
+    let word = &engine.members_of(members.lent()).rotation.0;
+    let before = word.load(Ordering::Relaxed);
+    let shed = matches!(decided(&engine, &asks).decision, Decision::Shed(_));
+    assert!(shed, "a list of no worker");
+    assert_eq!(word.load(Ordering::Relaxed), before, "a list of no worker");
+}
+
+/// A host's picker that places by itself and takes turns of the pool's
+/// word, and draws nothing first: no whole decision steps a word for it.
+#[derive(Debug)]
+struct TurnsAlone;
+
+impl Lifecycle for TurnsAlone {}
+
+impl Picker for TurnsAlone {
+    fn name(&self) -> &'static str {
+        "turns-alone"
+    }
+
+    // A picker that places by itself refuses by no report.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn picks_alone(&self) -> bool {
+        true
+    }
+
+    fn takes_turns(&self) -> bool {
+        true
+    }
+
+    fn pick_alone(
+        &self,
+        pool: &PoolWord<'_>,
+        keep: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let turn = pool.word.fetch_add(1, Ordering::Relaxed) as usize % pool.rows.max(1);
+        keep(turn).then_some(turn)
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+/// A picker that takes turns and draws nothing first keeps the turn of a
+/// pick that kept nobody. The whole pass behind that pick draws no turn of
+/// the list, so the request has taken one turn and none is handed back.
+#[test]
+fn a_picker_that_draws_no_turn_keeps_the_turn_of_its_pick() {
+    let engine = picked_by("turns-alone", || Box::new(TurnsAlone));
+    let list = pool(4);
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let asks = Asks::of(request(), Some(&members));
+    let word = &engine.members_of(members.lent()).rotation.0;
+    let before = word.load(Ordering::Relaxed);
+    let shed = matches!(decided(&engine, &asks).decision, Decision::Shed(_));
+    assert!(shed, "no worker is ready");
+    let turns = word.load(Ordering::Relaxed) - before;
+    assert_eq!(turns, 1, "the pick's own turn");
+}
+
 /// Passthrough's plain single request is answered as a place: the first
 /// worker of the list its host's test admits. That is the gateway's
 /// classic rule, the position of the first worker whose routing state

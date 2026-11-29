@@ -190,6 +190,18 @@ impl Engine {
         Some(self.profiles.get(usize::from(profile.0))?.picker.as_ref())
     }
 
+    /// Whether a whole decision under `profile` draws its list's own turn
+    /// first: the profile draws for every request and its picker takes
+    /// turns ([`super::Picker::takes_turns`]). No for a handle whose
+    /// position is past this document's profiles.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn draws_turn(&self, profile: AloneProfile) -> bool {
+        self.marks
+            .get(usize::from(profile.0))
+            .is_some_and(|marks| marks.turns())
+    }
+
     /// Every place a binding of the document names: each binding in the
     /// document's order, at each phase it covers and its plan has a side
     /// for.

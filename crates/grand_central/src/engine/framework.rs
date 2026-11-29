@@ -885,6 +885,16 @@ pub trait Picker: Lifecycle + Debug {
     /// caller, which reads it whole and asks [`Picker::pick_among`] of the
     /// workers that pass. A rule that asked every worker settles it
     /// ([`Picker::asks_every_worker`]). The default picks nobody.
+    ///
+    /// A picker that takes turns ([`Picker::takes_turns`]) steps the
+    /// pool's word once in this pick, where the pool holds a worker. Where
+    /// neither the pick nor the caller's pass keeps a worker, a caller that
+    /// runs a whole decision behind the pick steps the word back by one
+    /// first, under a profile that draws the pool's turn in its whole
+    /// decisions ([`Picker::draw_first`]). The draw behind it takes the
+    /// request's one turn where it steps the word: a request that draw
+    /// leaves ahead of the word takes no turn of the pool. A caller that
+    /// runs no decision behind the pick keeps the turn.
     fn pick_alone(
         &self,
         pool: &PoolWord<'_>,

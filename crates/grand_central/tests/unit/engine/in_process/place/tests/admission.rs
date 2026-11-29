@@ -454,6 +454,118 @@ fn a_worker_the_routes_rule_refuses_is_passed_over() {
     assert_eq!(heard.lock().as_slice(), said);
 }
 
+/// The place in `list` of the worker one request of `engine` is placed on:
+/// a request with no rule, or one whose route's rule refuses the worker at
+/// `refused` and no other.
+fn placed_under(
+    engine: &'static InProcess,
+    list: &[Arc<dyn Worker>],
+    members: &PublishedList,
+    refused: Option<usize>,
+) -> usize {
+    let refused = refused.map(|at| worker_id(list[at].as_ref()));
+    let admits = |worker: &dyn Worker| Some(worker_id(worker)) != refused;
+    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let request = if refused.is_some() {
+        PlaceRequest {
+            admits: Some(&admits),
+            ..plain
+        }
+    } else {
+        plain
+    };
+    let placement = engine.place(&request).expect("a placement");
+    list.iter()
+        .position(|worker| Arc::ptr_eq(worker, &placement.worker))
+        .expect("a worker of the list")
+}
+
+/// What `fresh` engines place under a route's rule that refuses the worker
+/// a new list's first turn lands on: that worker's place, the places of six
+/// such requests in a row, and the shares of 600. Each count starts on an
+/// engine and a list of three workers that have decided nothing.
+fn past_the_first_turn(fresh: impl Fn() -> &'static InProcess) -> (usize, Vec<usize>, [u32; 3]) {
+    let listed = || {
+        let list = pool(3);
+        let members = PublishedList::new(Arc::clone(&list));
+        (fresh(), list, members)
+    };
+    let (engine, list, members) = listed();
+    let first = placed_under(engine, &list, &members, None);
+    let (engine, list, members) = listed();
+    let six = (0..6)
+        .map(|_| placed_under(engine, &list, &members, Some(first)))
+        .collect();
+    let (engine, list, members) = listed();
+    let mut shares = [0; 3];
+    for _ in 0..600 {
+        shares[placed_under(engine, &list, &members, Some(first))] += 1;
+    }
+    (first, six, shares)
+}
+
+/// Under round robin a request whose turn lands on a worker that its
+/// route's rule refuses goes to the workers the rule takes, by a rotation
+/// of their own. One whose turn lands on a worker the rule takes goes to
+/// that worker. Each worker the rule takes so has an even share of such
+/// requests. Over three workers, with the first turn's worker refused, six
+/// requests in a row go to the third, the second, the third, the second,
+/// the second and the third, and 600 go 300 and 300.
+///
+/// The gateway's classic selection gives those shares too: it narrows the
+/// candidates by the rule ahead of its policy, and round robin turns the
+/// narrowed set's own rotation (`select_single` in
+/// `model_gateway/src/routers/common/placement.rs`,
+/// `model_gateway/src/policies/round_robin.rs`). Run over three such
+/// workers, 600 such requests went 300 and 300. Its order is its own: a
+/// ruled request takes no turn of the whole list there, and the first of
+/// them went to the second worker.
+#[test]
+fn a_turn_the_routes_rule_refuses_goes_to_the_rotation_of_the_workers_it_takes() {
+    let (first, six, shares) = past_the_first_turn(|| hosted(preset("round_robin")));
+    let (second, third) = ((first + 1) % 3, (first + 2) % 3);
+    assert_eq!(six, [third, second, third, second, second, third]);
+    let mut even = [300; 3];
+    even[first] = 0;
+    assert_eq!(shares, even);
+}
+
+/// A known fault, held as it stands so that its cure turns this case.
+/// Under round robin a whole decision hands a turn that its route's rule
+/// refuses to the next of its targets that it can send to, four at most a
+/// decision. The worker behind a refused one so takes its own turns and the
+/// refused worker's. Over three workers, with the first turn's worker
+/// refused, six requests in a row go to the second, the second, the third,
+/// the second, the second and the third, and 600 go 400 and 200.
+///
+/// A profile that scores behind `round-robin` is decided so. The preset as
+/// it ships is not: its plain request is a place, and takes the shares of
+/// the case above, which are the gateway's classic selection's.
+#[test]
+fn a_whole_decision_hands_a_turn_its_routes_rule_refuses_to_the_next_worker() {
+    let scored = || {
+        let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+        document.generation = 1;
+        let profile = document.profiles.get_mut("round_robin");
+        profile
+            .expect("the preset's profile")
+            .score
+            .push("least-load".into());
+        engine_of(&document)
+    };
+    let whole = !matches!(
+        scored().spec().place_for(MODEL, Phase::Single),
+        Place::Alone(_)
+    );
+    assert!(whole, "a profile that scores is no place");
+    let (first, six, shares) = past_the_first_turn(|| hosted(scored()));
+    let (second, third) = ((first + 1) % 3, (first + 2) % 3);
+    assert_eq!(six, [second, second, third, second, second, third]);
+    let mut skewed = [0; 3];
+    (skewed[second], skewed[third]) = (400, 200);
+    assert_eq!(shares, skewed);
+}
+
 /// The one worker of a long list the route's rule takes is found by the
 /// call's second decision: the first names four others, the rule refuses
 /// them, the rule is asked of the sixteen workers of the list, and the

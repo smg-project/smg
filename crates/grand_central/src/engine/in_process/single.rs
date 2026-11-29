@@ -139,6 +139,12 @@ pub(super) use crate::engine::decision::PLACES;
 /// wire it states, or the picker's rule finds no eligible worker. Its
 /// caller asks no list's value for a request of another phase.
 ///
+/// Where the rule finds no eligible worker, the turn a rotation took of the
+/// list is handed back, under a profile whose whole decision draws the
+/// list's turn ([`Loaded::pick_ahead`]). Under such a profile a request
+/// the whole pass then draws for takes one turn of its list, and one it
+/// draws nothing for takes none.
+///
 /// It ends in the place picked. It reads no fact of a request, so none is
 /// made ahead of it, and nothing a host is handed of a pick is built here.
 /// Under a document that takes no word on a lease the place is the whole
@@ -159,7 +165,7 @@ pub(super) fn alone(
         return None;
     }
     let profile = members.alone(&own.document.spec, model)?;
-    let position = own.pick_over(profile, members, |state: RoutingState| state.eligible())?;
+    let position = own.pick_ahead(profile, members, |state: RoutingState| state.eligible())?;
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,

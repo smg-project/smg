@@ -331,6 +331,28 @@ fn a_pick_turns_the_pools_own_rotation() {
     }
 }
 
+/// A pick over a pool no worker of which passes keeps the turn it took:
+/// its caller holds its own rule for such a pool, and no whole decision of
+/// the engine draws the pool's turn behind it. So the pool's word moves
+/// by that one turn, and the pick behind it lands one worker further than
+/// the turn that kept nobody.
+#[test]
+fn a_pick_that_keeps_nobody_keeps_its_turn() {
+    let engine = preset("round_robin");
+    let profile = alone(&engine);
+    let members = PublishedList::new(pool(4));
+    let pick = |admits: fn(RoutingState) -> bool| {
+        engine.pick(&engine.spec(), profile, members.lent(), admits)
+    };
+    let first = pick(RoutingState::eligible).expect("a worker");
+    let word = &engine.members_of(members.lent()).rotation.0;
+    let before = word.load(Ordering::Relaxed);
+    assert_eq!(pick(|_| false), None, "no worker passes");
+    let turns = word.load(Ordering::Relaxed) - before;
+    assert_eq!(turns, 1, "the turn of the pick, and no other");
+    assert_eq!(pick(RoutingState::eligible), Some((first + 2) % 4));
+}
+
 /// The `random` preset's pick is one draw of its picker over the pool:
 /// every ready worker takes a near even share and a worker that is not
 /// ready takes none, by the pool's own draws and by a pass over a list
