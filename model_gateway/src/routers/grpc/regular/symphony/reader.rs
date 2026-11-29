@@ -325,6 +325,10 @@ pub(crate) fn assign_for(
             return None;
         }
     };
+    // The word of the table that reads the response, read once for the rule's two uses below
+    // (`Asks::no_calls_for`, `Asks::forbids_for`); request building reads the same word off
+    // the assignment for the response spec.
+    let table_reads = format.reads_calls_without_tools();
     let schema_alone = constraint.is_some_and(|(kind, _)| kind == "json_schema");
     let (format, forcing, is_forced) = if schema_alone {
         match asks.choice().as_deref() {
@@ -342,7 +346,11 @@ pub(crate) fn assign_for(
         }
     } else {
         (
-            asked(format, asks.no_calls_for(provider), asks.no_reasoning()),
+            asked(
+                format,
+                asks.no_calls_for(provider, table_reads),
+                asks.no_reasoning(),
+            ),
             None,
             false,
         )
@@ -382,7 +390,7 @@ pub(crate) fn assign_for(
             format,
             asks.model(),
             prompt,
-            asks.forbids_for(provider),
+            asks.forbids_for(provider, table_reads),
             asks.past_the_end(),
             forcing,
             forced_ids,

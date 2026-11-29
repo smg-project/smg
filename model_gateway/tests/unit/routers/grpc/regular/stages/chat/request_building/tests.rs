@@ -112,6 +112,56 @@ async fn the_spec_carries_the_image_tokens_the_intermediate_holds() {
     }
 }
 
+/// The word of the table that reads the response reaches the spec through
+/// the assignment: with no tool declared, the spec holds a tool list under
+/// a kept table that reads a call without tools and none under a table
+/// that does not.
+#[tokio::test]
+async fn the_spec_scans_for_calls_by_the_word_of_the_kept_table() {
+    let reads = Arc::new(::symphony::formats::gpt_oss());
+    let plain = ::symphony::formats::Table::named("qwen3")
+        .expect("a table of the registry")
+        .shared();
+    for (table, scans) in [(reads, true), (plain, false)] {
+        let (client, engine) = mock_backend_client(MODEL).await;
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL, "max_tokens": 7,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("a chat request"),
+        );
+        let mut ctx =
+            RequestContext::for_chat(Arc::clone(&chat), None, MODEL.to_string(), components());
+        ctx.state.clients = Some(ClientSelection::Single { client });
+        ctx.state.reading = Some(symphony::Reading::Table(table, false));
+        ctx.state.preparation = Some(PreparationOutput::Chat {
+            token_ids: vec![1, 2, 3],
+            processed_messages: ProcessedMessages {
+                text: "<prompt>".to_string(),
+                unbilled_prompt_tokens: 0,
+                continued_final_message: false,
+                generation_prompt: true,
+            },
+            tool_constraints: Ok(symphony::Prepared::None),
+        });
+        let stage = ChatRequestBuildingStage::new(PlanSettings {
+            inject_pd_metadata: false,
+            plan_kind: ExecutionPlanKind::Single,
+        });
+        let built = stage
+            .build_plan(&mut ctx)
+            .await
+            .map_err(|refusal| refusal.status())
+            .expect("built");
+        engine.abort();
+        let ResponseSpec::Chat(spec) = built.spec else {
+            panic!("a chat spec");
+        };
+        assert_eq!(spec.tools.is_some(), scans);
+    }
+}
+
 /// The set-aside reaches the builder through the shared sequence: the
 /// mock engine's wire reads a JSON `response_format` as the constraint
 /// when no tag is handed, and the same request builds a plan with no

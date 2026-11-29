@@ -386,6 +386,9 @@ pub struct Format {
     /// Whether the thought's close ends every message of the conversation alike, so that a
     /// prompt's end says nothing of the thought.
     close_ends_every_message: bool,
+    /// Whether the table reads a call where the request declares no tool
+    /// ([`Self::reads_calls_without_tools`]).
+    reads_undeclared_calls: bool,
     /// Whether the JSON of a call's arguments, as the layout writes it, holds none of the
     /// terminals that leave the call ([`Self::keeps_exits_out_of_json`]).
     keeps_exits_out_of_json: bool,
@@ -503,6 +506,7 @@ impl Format {
             thinks_first: false,
             addressed_messages: false,
             close_ends_every_message: false,
+            reads_undeclared_calls: false,
             keeps_exits_out_of_json: false,
             marker_tokens: Vec::new(),
             layout: None,
@@ -847,6 +851,14 @@ impl Format {
     #[must_use]
     pub(crate) fn close_ends_every_message(mut self) -> Self {
         self.close_ends_every_message = true;
+        self
+    }
+
+    /// The model writes a call whatever the request declares, so the table reads one where the
+    /// request declares no tool too ([`Self::reads_calls_without_tools`]).
+    #[must_use]
+    pub(crate) fn reads_undeclared_calls(mut self) -> Self {
+        self.reads_undeclared_calls = true;
         self
     }
 
@@ -1762,6 +1774,14 @@ impl Format {
         }
     }
 
+    /// Whether the table reads a call where the request declares no tool: its model writes one
+    /// whatever the request declares. A caller that reads a response for calls only where the
+    /// request declares a tool reads this beside the declaration, and keeps the table's calls
+    /// where it answers `true` ([`Self::without_calls`] is not asked for).
+    pub fn reads_calls_without_tools(&self) -> bool {
+        self.reads_undeclared_calls
+    }
+
     /// The format's name.
     pub fn name(&self) -> &str {
         &self.name
@@ -2551,6 +2571,29 @@ mod tests {
                 .any(|e| matches!(e, crate::event::Event::Malformed { .. })),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_reads_a_call_without_tools() {
+        // Its model writes a call whatever the request declares, so the table says it, and a
+        // caller's rule keeps its calls for a request that declares no tool. No other table
+        // of the registry says so: the walk passes that table by its name, so it holds where
+        // the registry lists the table, and it counts the tables it read.
+        let own = crate::formats::gpt_oss();
+        assert!(own.reads_calls_without_tools());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().reads_calls_without_tools(),
+                "{} reads a call without tools",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "the registry lists no other table");
     }
 
     #[test]
