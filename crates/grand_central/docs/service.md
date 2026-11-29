@@ -139,7 +139,7 @@ The last label is read with one closing dot set aside. It is a number in two for
 
 ## Worker discovery
 
-A controller built with the `discovery` feature looks for its workers by itself. The replica that leads registers each worker a pass finds, and removes each one its source lists no more. The feature is off by default, and the stock image does not build it yet.
+A controller built with the `discovery` feature looks for its workers by itself. The replica that leads registers each worker a pass finds, and removes each one its source lists no more. The stock image builds the feature. A build from a checkout leaves it off by default:
 
 ```sh
 cargo build --release --locked -p smg-grand-central --features discovery
@@ -194,6 +194,8 @@ A prefill and a decode that both name a protocol pair only when the two are equa
 target/release/smg-grand-central --controller-id controller-0 --spec-file policy.yaml \
   --discovery-provider file --discovery-file /etc/smg/workers.json
 ```
+
+The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither command, so the provider cannot start there: run it from an image that adds the Slurm client commands.
 
 ### Who runs the provider
 
