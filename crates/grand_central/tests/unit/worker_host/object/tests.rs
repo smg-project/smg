@@ -244,3 +244,70 @@ fn a_row_of_no_model_is_a_wildcard_and_a_runtime_unknown_is_unspecified() {
     assert_eq!(ids(&made), ["m"]);
     assert_eq!(made.metadata().spec.runtime_type, RuntimeType::Unspecified);
 }
+
+/// A row's card is the one a registration builds from the same labels: the
+/// parsers a row names by label stand on the object's card, and a row that
+/// names none leaves both unset.
+#[test]
+fn a_rows_card_carries_the_parsers_its_labels_name() {
+    let made = object(&row(WorkerFacts {
+        models: vec!["m".to_string()],
+        labels: BTreeMap::from([
+            ("tool_parser".to_string(), "a-tool-parser".to_string()),
+            (
+                "reasoning_parser".to_string(),
+                "a-reasoning-parser".to_string(),
+            ),
+        ]),
+        ..at(URL)
+    }));
+    assert_eq!(ids(&made), ["m"]);
+    let card = made.models().into_iter().next().expect("a card");
+    assert_eq!(card.tool_parser.as_deref(), Some("a-tool-parser"));
+    assert_eq!(card.reasoning_parser.as_deref(), Some("a-reasoning-parser"));
+
+    let made = object(&row(WorkerFacts {
+        models: vec!["m".to_string()],
+        ..at(URL)
+    }));
+    let card = made.models().into_iter().next().expect("a card");
+    assert_eq!(card.tool_parser, None);
+    assert_eq!(card.reasoning_parser, None);
+}
+
+/// What a row's cards cost is held to a number, whatever its labels say. A
+/// `num_labels` label within the bound makes the label map a registration
+/// makes. One that asks for more class labels than the cards of a row hold
+/// together, on one card or over two, leaves them with no map, and so does
+/// one the conversion cannot read. The object's own labels stay the row's.
+#[test]
+fn a_rows_cards_hold_a_bounded_count_of_class_labels() {
+    let made = |count: &str, models: &[&str]| {
+        object(&row(WorkerFacts {
+            models: models.iter().map(|model| (*model).to_string()).collect(),
+            labels: BTreeMap::from([("num_labels".to_string(), count.to_string())]),
+            ..at(URL)
+        }))
+    };
+    for (count, models, held) in [
+        ("3", &["m"][..], 3_usize),
+        ("4096", &["m"][..], 4_096),
+        ("2048", &["m", "n"][..], 2_048),
+        ("4097", &["m"][..], 0),
+        ("2049", &["m", "n"][..], 0),
+        ("many", &["m"][..], 0),
+        // The widest count the conversion reads. It is asked last: where no
+        // bound stands, the row before it fails this case first.
+        ("4294967295", &["m"][..], 0),
+    ] {
+        let worker = made(count, models);
+        let stated = worker.metadata().spec.labels.get("num_labels").cloned();
+        assert_eq!(stated.as_deref(), Some(count));
+        let cards = worker.models();
+        assert_eq!(cards.len(), models.len(), "{count}");
+        for card in cards {
+            assert_eq!(card.id2label.len(), held, "{count} over {models:?}");
+            assert_eq!(usize::try_from(card.num_labels), Ok(held), "{count}");
+        }
+    }
+}
