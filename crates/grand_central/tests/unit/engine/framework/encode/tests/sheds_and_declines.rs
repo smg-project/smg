@@ -478,6 +478,7 @@ fn an_encode_profile_that_shows_its_rows_declines_a_request_with_items() {
         .filters
         .push(Box::new(shows));
     engine.marks[encode] = framework::Marks::of(&engine.profiles[encode], engine.orders[encode]);
+    refold(&mut engine);
 
     let (decision, placed) = Bed::new().decide_with(&engine);
     assert_eq!(
@@ -506,6 +507,7 @@ fn a_mask_on_a_row_cut_out_declines_nothing_for_a_side_that_shows_its_rows() {
         .filters
         .push(Box::new(shows));
     engine.marks[prefill] = framework::Marks::of(&engine.profiles[prefill], engine.orders[prefill]);
+    refold(&mut engine);
     // The first prefill's class holds no encoder: the pair is decided over
     // the second alone.
     let mut bed = Bed::new();
@@ -594,6 +596,7 @@ fn a_request_with_a_column_or_named_rows_declines_before_a_stage_is_asked() {
         let counts = CountsItsAsks(Arc::clone(&asked));
         profile.filters.push(Box::new(counts));
     }
+    refold(&mut engine);
     let bed = Bed::new();
     let cx = Constraints::default();
     let holders = [crate::engine::AffinityHolder {

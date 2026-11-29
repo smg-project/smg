@@ -737,7 +737,8 @@ impl Filter for NotTried {
 /// into one at its build ([`RowTests::of`]), and a decision that draws first
 /// asks it about each row drawn: one call a row, where the filters' own
 /// `keep`s are a call a filter. A whole pass asks it about every row of
-/// the single plan's pool, in one loop where the filters are a loop each.
+/// the single plan's pool, in one loop where the filters are a loop each,
+/// and a pair's side about every row of its classes.
 ///
 /// The set is the word a row is tested by. Each filter that reads a row's
 /// own bits names the bytes of the row's word ([`row_word`]) it refuses a
