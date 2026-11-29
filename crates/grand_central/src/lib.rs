@@ -78,7 +78,7 @@
 //!   `plugins::shared` module.
 //! - Behind the `operator` feature, `document::operator::DocumentManager`
 //!   applies a host's start document and serves its status, document and dry
-//!   run. The feature also serves worker snapshots over the host's store.
+//!   run.
 //! - The engine ([`engine`]): an embedded host lends its worker lists to
 //!   `engine::InProcess` and asks it on the caller's thread. The
 //!   standalone controller asks the same engine on its deciders' threads.
@@ -171,7 +171,7 @@
 
 use std::{cell::Cell, collections::hash_map::RandomState, hash::BuildHasher, thread};
 
-#[cfg(feature = "operator")]
+#[cfg(feature = "controller")]
 mod address;
 pub mod document;
 pub mod engine;

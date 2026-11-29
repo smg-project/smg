@@ -13,7 +13,8 @@
 mod answers;
 mod document_manager;
 pub(crate) mod reader;
-pub mod snapshot;
+#[cfg(feature = "controller")]
+pub(crate) mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod spec_store;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
