@@ -92,6 +92,10 @@ use tonic::transport::{server::TcpIncoming, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
+// The vetoes one gateway holds at most, for a link: it holds the bound at
+// its own door, so no hello of its lists more.
+#[cfg(feature = "client")]
+pub(crate) use self::gateways::VETOES_MAX;
 // The Decide call's two bounds, for the reference client: it holds them at
 // its own door and reads no second copy.
 #[cfg(feature = "client")]

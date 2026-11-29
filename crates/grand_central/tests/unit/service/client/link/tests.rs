@@ -1562,3 +1562,271 @@ async fn an_answer_that_meets_a_full_queue_ends_the_session() {
     drop(peer.redial(1));
     assert_eq!(stated(&mut peer).await, 7);
 }
+
+const BREAKER: gateway_veto::Kind = gateway_veto::Kind::Breaker;
+const LIVENESS: gateway_veto::Kind = gateway_veto::Kind::Liveness;
+const HALF_MINUTE: Duration = Duration::from_secs(30);
+
+/// A veto frame as the link says it: a length of zero is a lift.
+fn veto_frame(worker: u64, kind: gateway_veto::Kind, for_micros: u32) -> gateway_frame::Frame {
+    gateway_frame::Frame::Veto(GatewayVeto {
+        worker_id: worker,
+        kind: kind.into(),
+        for_micros,
+        clear: for_micros == 0,
+    })
+}
+
+/// Seats a session on `link` whose welcome has not come, as a redial does
+/// past its dial, and answers its seat beside the frames it sends: its
+/// hello first, then its queue.
+fn opening(link: &Link) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (request, _) = mpsc::unbounded_channel();
+    let endpoint = Endpoint::from_static(NOWHERE);
+    let shared = &link.shared;
+    let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
+    let first = shared.hello(GATEWAY, floor);
+    let frames = Box::pin(shared.session_frames(seat.session, first, reports));
+    (seat, frames)
+}
+
+/// The vetoes a hello lists, each by its worker, its kind and the
+/// microseconds it has left, in the workers' order. The hello's count is
+/// its list's length.
+fn listed(first: Option<GatewayFrame>) -> Vec<(u64, gateway_veto::Kind, u32)> {
+    let Some(gateway_frame::Frame::Hello(hello)) = first.and_then(|first| first.frame) else {
+        panic!("the session's first frame is no hello");
+    };
+    assert_eq!(
+        usize::try_from(hello.veto_count).ok(),
+        Some(hello.vetoes.len())
+    );
+    let mut listed: Vec<_> = hello
+        .vetoes
+        .iter()
+        .map(|veto| (veto.worker_id, veto.kind(), veto.remaining_micros))
+        .collect();
+    listed.sort_unstable();
+    listed
+}
+
+/// A veto rides the session that stands, as one frame with its length. A
+/// length of zero lifts it, kept or not. A length past the frame's field
+/// is said as the field's most, and one under a microsecond as one. The
+/// kind that is none is refused, and nothing is sent.
+#[tokio::test]
+async fn a_veto_rides_the_session_that_stands_and_a_zero_length_lifts_it() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+
+    link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
+        .expect("a veto");
+    let said = within(peer.reports.next()).await.expect("a frame");
+    let frame = veto_frame(7, BREAKER, 30_000_000);
+    assert_eq!((said.seq, said.frame), (2, Some(frame)));
+
+    let two_hours = Duration::from_secs(7_200);
+    link.veto(WorkerId(7), LIVENESS, two_hours).expect("a veto");
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(7, LIVENESS, u32::MAX)));
+
+    // A length under a microsecond is no lift: zero alone lifts.
+    link.veto(WorkerId(7), BREAKER, Duration::from_nanos(1))
+        .expect("a veto");
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 1)));
+
+    link.veto(WorkerId(7), BREAKER, Duration::ZERO)
+        .expect("a lift");
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(7, BREAKER, 0)));
+    link.veto(WorkerId(9), BREAKER, Duration::ZERO)
+        .expect("a lift of a veto the link does not hold");
+    let said = within(peer.reports.next()).await.expect("a frame");
+    assert_eq!(said.frame, Some(veto_frame(9, BREAKER, 0)));
+
+    let none = gateway_veto::Kind::Unspecified;
+    let refused = link.veto(WorkerId(7), none, HALF_MINUTE);
+    assert_eq!(refused, Err(VetoRefused::NoKind));
+    assert!(poll(pin!(peer.reports.next())).is_pending());
+}
+
+/// Every hello of the link lists the vetoes that stand, whole, each with
+/// the time it has left. A lifted veto and one whose end passed are in no
+/// list. A veto said again stands until the later call's end. No veto
+/// waits in the line.
+#[tokio::test(start_paused = true)]
+async fn every_hello_lists_the_vetoes_that_stand_with_the_time_each_has_left() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let ten_seconds = Duration::from_secs(10);
+    link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
+        .expect("a veto");
+    link.veto(WorkerId(7), LIVENESS, ten_seconds)
+        .expect("a veto");
+    link.veto(WorkerId(8), BREAKER, HALF_MINUTE)
+        .expect("a veto");
+    link.veto(WorkerId(9), BREAKER, Duration::from_secs(5))
+        .expect("a veto");
+    link.veto(WorkerId(8), BREAKER, Duration::ZERO)
+        .expect("a lift");
+    advance(Duration::from_secs(6)).await;
+    link.veto(WorkerId(7), LIVENESS, ten_seconds)
+        .expect("a veto said again");
+
+    drop(peer.redial(1));
+    let first = within(peer.reports.next()).await;
+    let stand = [(7, BREAKER, 24_000_000), (7, LIVENESS, 10_000_000)];
+    assert_eq!(listed(first), stand);
+    assert!(poll(pin!(peer.reports.next())).is_pending());
+}
+
+/// A veto writes the link's table first and finds a queue second. Said
+/// with no session, it is sent nowhere and the next hello lists it. Said
+/// between a hello's build and its welcome, it follows that hello as a
+/// frame. Where that open then fails, the next hello lists it.
+#[tokio::test(start_paused = true)]
+async fn a_veto_said_ahead_of_a_welcome_follows_the_hello_and_the_next_hello_lists_it() {
+    let link = Link {
+        shared: Shared::new(),
+    };
+    link.veto(WorkerId(5), BREAKER, HALF_MINUTE)
+        .expect("a veto with no session");
+
+    let (seat, mut frames) = opening(&link);
+    link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
+        .expect("a veto ahead of the welcome");
+    let first = within(frames.next()).await;
+    assert_eq!(listed(first), [(5, BREAKER, 30_000_000)]);
+    let said = within(frames.next()).await.expect("a frame");
+    let frame = veto_frame(7, BREAKER, 30_000_000);
+    assert_eq!((said.seq, said.frame), (2, Some(frame)));
+    assert!(poll(pin!(frames.next())).is_pending());
+
+    // The open fails: the session is let go with what it queued.
+    drop(seat);
+    advance(Duration::from_secs(10)).await;
+    let (_seat, mut frames) = opening(&link);
+    let first = within(frames.next()).await;
+    let stand = [(5, BREAKER, 20_000_000), (7, BREAKER, 20_000_000)];
+    assert_eq!(listed(first), stand);
+}
+
+/// The link holds as many vetoes that stand as a controller keeps for one
+/// gateway, and refuses one more: no hello of the link lists more than
+/// the controller takes. A veto of a kind that stands and a lift are never
+/// refused so. A lift makes room, and so does an end that passed.
+#[tokio::test(start_paused = true)]
+async fn the_link_holds_no_more_vetoes_than_a_controller_keeps_for_one_gateway() {
+    let link = Link {
+        shared: Shared::new(),
+    };
+    let most = u64::try_from(VETOES_MAX).expect("a bound in range");
+    for worker in 0..most {
+        link.veto(WorkerId(worker), BREAKER, HALF_MINUTE)
+            .expect("a veto inside the bound");
+    }
+    let refused = link.veto(WorkerId(most), BREAKER, HALF_MINUTE);
+    assert_eq!(refused, Err(VetoRefused::Full));
+    link.veto(WorkerId(3), BREAKER, Duration::from_secs(60))
+        .expect("a veto of a kind that stands");
+    link.veto(WorkerId(most), BREAKER, Duration::ZERO)
+        .expect("a lift");
+    let (seat, mut frames) = opening(&link);
+    assert_eq!(listed(within(frames.next()).await).len(), VETOES_MAX);
+    drop(seat);
+
+    link.veto(WorkerId(4), BREAKER, Duration::ZERO)
+        .expect("a lift");
+    link.veto(WorkerId(most), BREAKER, HALF_MINUTE)
+        .expect("the lift made room");
+    let refused = link.veto(WorkerId(most + 1), BREAKER, HALF_MINUTE);
+    assert_eq!(refused, Err(VetoRefused::Full));
+
+    advance(Duration::from_secs(31)).await;
+    link.veto(WorkerId(most + 1), BREAKER, HALF_MINUTE)
+        .expect("the vetoes whose end passed made room");
+    let (_seat, mut frames) = opening(&link);
+    let stand = [(3, BREAKER, 29_000_000), (most + 1, BREAKER, 30_000_000)];
+    assert_eq!(listed(within(frames.next()).await), stand);
+}
+
+/// A veto that meets a full queue ends the session, as a report does, and
+/// the next hello lists it.
+#[tokio::test]
+async fn a_veto_that_meets_a_full_queue_ends_the_session_and_the_next_hello_lists_it() {
+    let mut peer = Peer::patient(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    for _ in 0..FRAME_QUEUE {
+        link.queue_frame(gone(7));
+    }
+    let said = || {
+        link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
+            .expect("a veto the link keeps");
+    };
+    closes(&link, said).await;
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    drop(peer.redial(1));
+    let stand: Vec<_> = listed(within(peer.reports.next()).await)
+        .into_iter()
+        .map(|(worker, kind, _)| (worker, kind))
+        .collect();
+    assert_eq!(stand, [(7, BREAKER)]);
+}
+
+/// A session whose welcome has not come takes vetoes while its queue keeps
+/// the line's room. So every report that waited leaves at its start,
+/// behind the most vetoes it took. One veto more lets the session go: its
+/// dial fails by the full queue's name, and the next hello lists the veto.
+#[tokio::test]
+async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
+    let link = Link {
+        shared: Shared::new(),
+    };
+    for lease in 0..LINE {
+        link.queue_frame(gone(u64::try_from(lease).expect("a lease in range")));
+    }
+    let (seat, _frames) = opening(&link);
+    for _ in 0..FRAME_QUEUE - LINE {
+        link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
+            .expect("a veto the seated session takes");
+    }
+    let (_controller, session) = mpsc::unbounded_channel();
+    let (_decide, decisions) = mpsc::unbounded_channel();
+    let started = link.shared.start(
+        seat.session,
+        welcome(1, Duration::ZERO),
+        WELCOME_TERM,
+        UnboundedReceiverStream::new(session),
+        UnboundedReceiverStream::new(decisions),
+    );
+    assert!(started.is_some());
+    assert!(link.shared.state.lock().line.is_empty());
+    drop(seat);
+
+    let link = Link {
+        shared: Shared::new(),
+    };
+    let (seat, _frames) = opening(&link);
+    for _ in 0..=FRAME_QUEUE - LINE {
+        link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
+            .expect("a veto the link keeps");
+    }
+    assert!(!link.shared.state.lock().holds(seat.session));
+    let why = link.shared.unstarted(seat.session);
+    assert!(matches!(why, Error::FrameQueueFull), "{why:?}");
+    drop(seat);
+    let (_seat, mut frames) = opening(&link);
+    let stand: Vec<_> = listed(within(frames.next()).await)
+        .into_iter()
+        .map(|(worker, kind, _)| (worker, kind))
+        .collect();
+    assert_eq!(stand, [(7, BREAKER)]);
+}

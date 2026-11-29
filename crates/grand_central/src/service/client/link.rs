@@ -19,17 +19,21 @@ use tokio_stream::{
 use tonic::{transport::Endpoint, Status};
 
 use super::{
-    dial_leader, fit, hello, numbered, reads_demands, Answer, Decide, Error, Session, Stub, Watch,
-    ANSWER_WAIT, KEEPALIVE,
+    dial_leader, fit, hello, numbered, reads_demands, Answer, Decide, Error, Session, Stub,
+    VetoRefused, Watch, ANSWER_WAIT, KEEPALIVE,
 };
 use crate::{
-    engine::view::Phase,
+    engine::view::{Phase, WorkerId},
     service::{
-        controller::wire::{self, Refusal},
+        controller::{
+            wire::{self, Refusal},
+            VETOES_MAX,
+        },
         proto::{
-            busy, controller_frame, decide_answer, gateway_frame, released, Busy, ControllerFrame,
-            DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced, GatewayFrame, Released,
-            Side, SpecAck, SpecPush, WatchWorkersRequest, Welcome,
+            busy, controller_frame, decide_answer, gateway_frame, gateway_veto, released, Busy,
+            ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
+            GatewayFrame, GatewayVeto, Released, Side, SpecAck, SpecPush, VetoAssertion,
+            WatchWorkersRequest, Welcome,
         },
     },
 };
@@ -59,6 +63,9 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 /// ([`Link::spec_pushes`]). The link's holder applies a push to its own
 /// engine and answers it ([`Link::spec_ack`]). Every hello of the link
 /// states the generation the holder took last.
+///
+/// A host says its vetoes of workers through the link ([`Link::veto`]).
+/// The link keeps the ones that stand, and every hello lists them whole.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
@@ -156,8 +163,10 @@ impl Link {
     /// # Errors
     ///
     /// What the dial, the `Leader` ask, the session's open or the decide
-    /// stream's open failed with. The link holds no new session then, and
-    /// the reports that waited still wait.
+    /// stream's open failed with. [`Error::FrameQueueFull`] where a veto
+    /// said ahead of the session's welcome let the session go
+    /// ([`Self::veto`]). The link holds no new session then, and the
+    /// reports that waited still wait.
     pub async fn redial(&self, endpoint: Endpoint, gateway_id: &str) -> Result<(), Error> {
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier
@@ -182,7 +191,7 @@ impl Link {
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
             Some(_) => Ok(()),
-            None => Err(Error::Redialed),
+            None => Err(shared.unstarted(session)),
         }
     }
 
@@ -360,8 +369,64 @@ impl Link {
     /// A full queue ends the session: it took no report for as long as its
     /// queue covers. The report that met it waits for the next session,
     /// and the reports the queue held are lost with it.
+    ///
+    /// A veto is no report, and [`Self::veto`] is its door. A veto frame
+    /// handed here is in no hello's list, so the link's next hello lifts
+    /// it.
     pub fn queue_frame(&self, frame: gateway_frame::Frame) {
         self.shared.report(frame);
+    }
+
+    /// Says the host's veto of `kind` on `worker` for `standing` from this
+    /// call, about 71 minutes at most, and lifts it where `standing` is
+    /// zero. Each kind of a worker stands and lifts apart.
+    ///
+    /// The link keeps the end of every veto that stands, and each hello of
+    /// the link lists them whole with the time each has left. So a
+    /// controller holds them behind every dial, a new leader among them,
+    /// with no call of the host's. A veto the list leaves out is lifted
+    /// there.
+    ///
+    /// The veto rides the session that stands, or the one whose welcome
+    /// has not come: its frame leaves behind that session's hello. With
+    /// neither, nothing is sent and nothing waits, and the next hello lists
+    /// the veto: a frame's time counts from its arrival, so one that waited
+    /// would stand too long. A lift is sent whether or not the link kept
+    /// the veto. A full queue ends the session, as it does under a report,
+    /// and the next hello lists what stands. A session whose welcome has
+    /// not come is let go sooner, where a veto would take of the room its
+    /// queue keeps for the reports that waited: its dial then fails with
+    /// [`Error::FrameQueueFull`].
+    ///
+    /// A longer `standing` is said, and kept, as the most the frame's field
+    /// holds, so the link and the controller keep one end. One under a
+    /// microsecond is said as one microsecond: zero alone lifts. A veto
+    /// said again stands until the later call's end.
+    ///
+    /// **What the controller keeps can differ.** It counts a veto's time
+    /// from its frame's arrival. It keeps no veto on a worker it holds no
+    /// row for, and nothing of the link says that veto again when the row
+    /// comes: its next hello lists it, and no frame ahead of that. A host
+    /// that follows the controller's workers says its veto again when its
+    /// watch tells the worker. A veto the link took can also end the
+    /// session at the controller's own count of them, and the next hello
+    /// is inside the bound.
+    ///
+    /// # Errors
+    ///
+    /// [`VetoRefused::NoKind`] for the kind that is none.
+    /// [`VetoRefused::Full`] where the link holds as many vetoes that stand
+    /// as a controller keeps for one gateway, and this one is of a worker
+    /// and kind it does not hold: a hello that listed one more would be
+    /// refused, and the link would open no session. A veto of a kind that
+    /// stands, and a lift, are never refused so.
+    pub fn veto(
+        &self,
+        worker: WorkerId,
+        kind: gateway_veto::Kind,
+        standing: Duration,
+    ) -> Result<(), VetoRefused> {
+        self.shared.veto(worker, kind, standing)
     }
 
     /// Gives back the leases of a decision its host could not read.
@@ -440,6 +505,10 @@ struct State {
     // The controller's generation whose document the holder took last.
     // Every hello states it.
     generation: u64,
+    // The end of each veto the host said, by its worker and kind. One
+    // whose end passed leaves at the next hello, or where the table is
+    // full. Every hello lists the rest.
+    vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
 }
 
 impl State {
@@ -507,6 +576,12 @@ impl Drop for SessionPlace<'_> {
     }
 }
 
+/// A length in the microseconds a veto's field holds, and the field's most
+/// where it is longer.
+fn micros(length: Duration) -> u32 {
+    u32::try_from(length.as_micros()).unwrap_or(u32::MAX)
+}
+
 /// A report as its session says it after a wait in the line. A completion
 /// that waited past the grace period goes as an expired release: its lease
 /// ends, and the controller reads no outcome as one of the instant it
@@ -570,6 +645,7 @@ impl Shared {
                 line: VecDeque::new(),
                 dropped: 0,
                 generation: 0,
+                vetoes: FxHashMap::default(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
@@ -730,9 +806,102 @@ impl Shared {
     }
 
     /// The hello of the link's next session. It states the generation the
-    /// holder took last.
+    /// holder took last, and lists the vetoes that stand with the time each
+    /// has left. A veto whose end passed leaves the table here.
     fn hello(&self, gateway_id: &str, floor: u64) -> GatewayFrame {
-        hello(gateway_id, floor, self.state.lock().generation)
+        let now = Instant::now();
+        let (generation, vetoes) = {
+            let mut state = self.state.lock();
+            state.vetoes.retain(|_, end| *end > now);
+            let vetoes = state
+                .vetoes
+                .iter()
+                .map(|(&(worker, kind), end)| VetoAssertion {
+                    worker_id: worker.0,
+                    kind: kind.into(),
+                    remaining_micros: micros(end.duration_since(now)),
+                })
+                .collect();
+            (state.generation, vetoes)
+        };
+        hello(gateway_id, floor, generation, vetoes)
+    }
+
+    fn veto(
+        &self,
+        worker: WorkerId,
+        kind: gateway_veto::Kind,
+        standing: Duration,
+    ) -> Result<(), VetoRefused> {
+        if kind == gateway_veto::Kind::Unspecified {
+            return Err(VetoRefused::NoKind);
+        }
+        // Zero alone lifts: a shorter length than the field counts is said
+        // as the least it counts.
+        let for_micros = if standing.is_zero() {
+            0
+        } else {
+            micros(standing).max(1)
+        };
+        let key = (worker, kind);
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        // The table first, a queue second. A hello built behind this lists
+        // the veto, and a session seated ahead of it takes the frame: the
+        // controller is told by one of them, or by both.
+        if for_micros == 0 {
+            state.vetoes.remove(&key);
+        } else {
+            if state.vetoes.len() >= VETOES_MAX && !state.vetoes.contains_key(&key) {
+                state.vetoes.retain(|_, end| *end > now);
+                if state.vetoes.len() >= VETOES_MAX {
+                    return Err(VetoRefused::Full);
+                }
+            }
+            let end = now + Duration::from_micros(for_micros.into());
+            state.vetoes.insert(key, end);
+        }
+        let frame = gateway_frame::Frame::Veto(GatewayVeto {
+            worker_id: worker.0,
+            kind: kind.into(),
+            for_micros,
+            clear: for_micros == 0,
+        });
+        // The seated session's queue leaves behind its hello, so a veto
+        // said ahead of the welcome is lost by neither. That queue keeps
+        // the line's room free: the session's start sends the reports that
+        // waited first, and counts on that room. A veto waits for no
+        // session: the next hello lists what stands.
+        let (queue, spare) = match (state.open.as_ref(), state.seated.as_ref()) {
+            (Some(open), _) => (&open.reports, 0),
+            (None, Some(seated)) => (&seated.reports, LINE),
+            (None, None) => return Ok(()),
+        };
+        let sent = if queue.capacity() > spare {
+            queue.try_send(frame)
+        } else {
+            Err(mpsc::error::TrySendError::Full(frame))
+        };
+        if !matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
+            return Ok(());
+        }
+        // A queue with no room to spare ends the session, as a full one
+        // does under a report. One whose welcome has not come is let go.
+        let gone = (state.close(Error::FrameQueueFull), state.seated.take());
+        drop(state);
+        drop(gone);
+        Ok(())
+    }
+
+    /// Why the session `session` did not start: the link's next dial took
+    /// its place, or a veto said ahead of its welcome met a queue with no
+    /// room to spare and let it go.
+    fn unstarted(&self, session: u64) -> Error {
+        if self.state.lock().session == session {
+            Error::FrameQueueFull
+        } else {
+            Error::Redialed
+        }
     }
 
     fn spec_ack(&self, generation: u64, taken: Result<(), String>) {

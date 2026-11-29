@@ -263,6 +263,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - Clone a `service::client::Link`: it shares one session and one decide stream.
 - An ask takes one credit and waits for its own answer inside its budget. With no credit left an ask does not wait for one: it is refused at once.
+- `Link::veto` says the host's veto of a kind on a worker for a length, about 71 minutes at most. A length of zero lifts it. Every hello of the link lists the vetoes that stand, so a controller holds them after each dial.
 - Reports go through a bounded queue, and a full queue ends the link.
 
 **What stays with the host.** The host handles dispatch, fallbacks, retries and lease ownership. It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-link). There is no bundled operator CLI.
