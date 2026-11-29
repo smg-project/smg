@@ -215,6 +215,103 @@ fn arguments_done_triggers_execute_tools_with_forwarding() {
     }
 }
 
+/// The whole arguments a closing event carries.
+const CLOSING_ARGUMENTS: &str = r#"{"query":"weather"}"#;
+
+#[test]
+fn a_call_closed_with_no_argument_delta_takes_its_closing_items_arguments() {
+    // An upstream may close a function call without streaming its
+    // arguments: they stand on the closing item alone.
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    bootstrap_function_call_added(&mut handler);
+
+    let done = json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {
+            "type": "function_call",
+            "id": "fc_test",
+            "call_id": "call_test",
+            "name": "image_generation",
+            "arguments": CLOSING_ARGUMENTS,
+            "status": "completed"
+        }
+    })
+    .to_string();
+    let action = handler.process_event(Some("response.output_item.done"), &done);
+
+    assert!(
+        matches!(
+            action,
+            StreamAction::ExecuteTools {
+                forward_triggering_event: false
+            }
+        ),
+        "got {action:?}"
+    );
+    let calls = handler.take_pending_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments_buffer, CLOSING_ARGUMENTS);
+}
+
+#[test]
+fn arguments_done_with_no_delta_before_it_fills_the_calls_arguments() {
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    bootstrap_function_call_added(&mut handler);
+
+    let args_done = json!({
+        "type": "response.function_call_arguments.done",
+        "output_index": 0,
+        "item_id": "fc_test",
+        "arguments": CLOSING_ARGUMENTS
+    })
+    .to_string();
+    let action = handler.process_event(Some("response.function_call_arguments.done"), &args_done);
+
+    assert!(
+        matches!(
+            action,
+            StreamAction::ExecuteTools {
+                forward_triggering_event: true
+            }
+        ),
+        "got {action:?}"
+    );
+    let calls = handler.take_pending_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments_buffer, CLOSING_ARGUMENTS);
+}
+
+#[test]
+fn a_call_whose_deltas_were_read_keeps_them_at_its_closing_event() {
+    // A closing event fills an empty buffer alone: a call is handed over
+    // with what its deltas wrote.
+    const STREAMED: &str = r#"{"query":"rain"}"#;
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    bootstrap_function_call_added(&mut handler);
+
+    let delta = json!({
+        "type": "response.function_call_arguments.delta",
+        "output_index": 0,
+        "item_id": "fc_test",
+        "delta": STREAMED
+    })
+    .to_string();
+    let _ = handler.process_event(Some("response.function_call_arguments.delta"), &delta);
+    let args_done = json!({
+        "type": "response.function_call_arguments.done",
+        "output_index": 0,
+        "item_id": "fc_test",
+        "arguments": CLOSING_ARGUMENTS
+    })
+    .to_string();
+    let _ = handler.process_event(Some("response.function_call_arguments.done"), &args_done);
+
+    let calls = handler.take_pending_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments_buffer, STREAMED);
+}
+
 /// The relay reads a turn on after the loop took a call: the upstream's
 /// own `output_item.done` of that call is dropped (the loop writes the
 /// call's umbrella itself) and does not kick the loop again.
