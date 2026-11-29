@@ -141,12 +141,14 @@ mod handles {
         }
     }
 
+    type TenantModelHandles = HashMap<Arc<str>, TenantTokenHandles>;
+    type EndpointTenantHandles = HashMap<Arc<str>, TenantModelHandles>;
+
     /// Bounded per-thread cache of tenant token handles keyed by
     /// `endpoint -> tenant -> model`.
     #[derive(Default)]
     pub(super) struct TenantTokenCache {
-        by_endpoint:
-            FxHashMap<&'static str, HashMap<Arc<str>, HashMap<Arc<str>, TenantTokenHandles>>>,
+        by_endpoint: FxHashMap<&'static str, EndpointTenantHandles>,
         entries: usize,
     }
 
