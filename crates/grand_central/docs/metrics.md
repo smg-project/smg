@@ -66,7 +66,7 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
-| `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, or `document_awaited`). |
+| `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
 | `smg_grand_central_decide_answers_dropped_total` | Dropped answers by `cause` (`stream_gone` or `queue_full`). |
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |

@@ -656,6 +656,20 @@ pub enum LeaseRefused {
     /// same id is taken once a claim settles its file. A store of one
     /// file refuses none by it: there every id names that file.
     Unclaimed,
+    /// A side the decision issues is no member of the store: the
+    /// decision's world names no slot of that side's worker's count, and
+    /// neither does the store's slower lookup, in its table of joined
+    /// members and in its standing world. A controller's issuer answers
+    /// so with nothing filed and no id minted. A single's pick and either
+    /// side of a pair that is issued are answered so where the store
+    /// stands under the decision's term, and a decode call's pick where
+    /// the call's lease still takes a decode. It picked a worker object
+    /// that no row stands for. One stands inside a removal, behind the
+    /// store's write and ahead of the object's end: a decision whose world
+    /// is older than the worker's first build can still pick it there. One
+    /// stands too where the store's table was written around the holder
+    /// of the worker objects. No door of [`LeasesStore`] answers so.
+    NoMember,
 }
 
 /// Where leases are recorded.

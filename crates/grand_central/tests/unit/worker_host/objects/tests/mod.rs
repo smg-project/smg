@@ -13,6 +13,8 @@ use smg_worker::{
 };
 use tokio::sync::broadcast::Receiver;
 
+#[cfg(feature = "controller")]
+pub(crate) use super::write::tests::{on_let_go, Replica as JournaledReplica};
 use super::*;
 pub(crate) use super::{status::tests::stand, write::tests::lay_standing};
 use crate::{

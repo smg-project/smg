@@ -248,6 +248,7 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
                 "decider_gone",
                 "lease_ids_spent",
                 "document_awaited",
+                "no_member",
             ]
             .map(|cause| format!("{{cause=\"{cause}\"}}"))[..],
         ),
@@ -264,8 +265,10 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
         ("decide_budget_outlasted_total", &[String::new()][..]),
     ] {
         for labels in labels {
+            // A whole line of the scrape, as each count's below.
             let line = format!("smg_grand_central_{series}{labels} 0");
-            assert!(rendered.contains(&line), "{line}\n{rendered}");
+            let whole = rendered.lines().any(|found| found == line);
+            assert!(whole, "{line}\n{rendered}");
         }
     }
 
@@ -282,6 +285,7 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
         &counts.awaited,
         &counts.again[0],
         &counts.again[1],
+        &counts.no_member,
     ]);
     for (count, value) in all.zip(1..) {
         count.store(value, Ordering::Relaxed);
@@ -320,11 +324,14 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
         "decide_no_decision_total{cause=\"document_awaited\"} 18",
         "decide_asked_again_total{earlier_lease=\"none\"} 19",
         "decide_asked_again_total{earlier_lease=\"ended\"} 20",
+        "decide_no_decision_total{cause=\"no_member\"} 21",
         "decide_candidates_undialed_total 31",
         "decide_hashes_cut_total 42",
     ] {
+        // A whole line of the scrape: a count is a prefix of another.
         let line = format!("smg_grand_central_{line}");
-        assert!(rendered.contains(&line), "{line}\n{rendered}");
+        let whole = rendered.lines().any(|found| found == line);
+        assert!(whole, "{line}\n{rendered}");
     }
 }
 

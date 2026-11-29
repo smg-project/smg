@@ -1405,8 +1405,8 @@ fn a_stage_that_panics_at_a_dispatch_leaves_the_send_counted_and_the_pin_moved()
 /// A dispatch that comes late enters no rank of a worker that left: a
 /// count asks the worker objects the store's word holds whether the
 /// rank is listed, and the removal took the worker's object out
-/// before the store was told. The lease reads dispatched all the
-/// same, and a worker whose object stands is counted.
+/// behind the store's yes. The lease reads dispatched all the same,
+/// and a worker whose object stands is counted.
 #[test]
 fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     let store = Arc::new(MemoryStore::new());

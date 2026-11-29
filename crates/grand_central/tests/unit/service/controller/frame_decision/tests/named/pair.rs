@@ -184,8 +184,8 @@ fn booked_pair(
     let taken = taken_at(&request, GATEWAY, (now, now), None);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
-    let decided =
-        store.deciding(|world| decide_pair(world, objects, &taken, &mut frames, &loads, &own));
+    let decided = store
+        .deciding(|world| decide_pair(store, world, objects, &taken, &mut frames, &loads, &own));
     decided.expect("the engine decides")
 }
 
