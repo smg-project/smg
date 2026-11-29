@@ -509,6 +509,26 @@ impl Log {
         (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
     }
 
+    /// Whether a standby's log stands behind `at` and may come to hold it
+    /// by the events it applies: a place past the head, under a term no
+    /// lower than the head's, and no further past the head than the writes
+    /// the log retains. A leader numbers its writes one after the other
+    /// and its terms never fall, so a later place under a lower term is
+    /// another history's. A leader whose log let go a write after this
+    /// head restores the standby from a snapshot, and the log restarts at
+    /// another place. A place that names no term is no leader's
+    /// ([`Log::holds`]).
+    pub(crate) fn behind(&self, at: Position) -> bool {
+        let head = self.ring.lock().head;
+        at.term != 0
+            && at.term >= head.term
+            && at
+                .seq
+                .checked_sub(head.seq)
+                .and_then(|ahead| usize::try_from(ahead).ok())
+                .is_some_and(|ahead| (1..=self.watched).contains(&ahead))
+    }
+
     /// The writes after `after`, oldest first, into `out` (cleared first):
     /// at most `at_most` and never more than [`Log::BATCH`], and all under
     /// one term, so a batch splits where the term changed. Nothing when

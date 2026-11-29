@@ -23,7 +23,10 @@
 //! leader's place and term. A standby that is restored from a snapshot
 //! tells such a stream to start again: its log dropped the stream's
 //! place. The stream stands while its standby falls behind, and through a
-//! change of leader. From the step that finds its own replica leading, it
+//! change of leader. A watcher that resumes from a place its standby has
+//! not applied yet is held until the applier lands that place
+//! ([`Log::behind`]), and is told to start again where the log cannot
+//! come to it. From the step that finds its own replica leading, it
 //! stands under that term and ends as a watch opened there does.
 //!
 //! No write wakes a watcher either. A stream the log holds nothing for
@@ -795,7 +798,8 @@ impl Watching {
     /// Steps at `now` until the stream has something for its watcher: each
     /// step reads the watcher's bound, the role's word and the fence, then
     /// the stream's place. `Pending` where the log holds nothing for the
-    /// stream: no waker is parked here ([`Watching::park`]).
+    /// stream, and where a standby's log has not come to the place its
+    /// watcher resumes from: no waker is parked here ([`Watching::park`]).
     fn step(&mut self, now: time::Instant) -> Poll<Option<Told>> {
         loop {
             if matches!(self.at, At::Ended) {
@@ -829,7 +833,15 @@ impl Watching {
                 At::Ended => return Poll::Ready(None),
                 At::Start(Start::After(place)) => {
                     let place = *place;
-                    if !self.source.feed.log.holds(place) {
+                    let log = &self.source.feed.log;
+                    // A standby's log is its leader's as far as its applier
+                    // landed it. A place it may yet come to holds the
+                    // stream here until it does. A replica that leads reads
+                    // its own history: a place past its head is another's.
+                    if self.source.term.is_none() && log.behind(place) {
+                        return Poll::Pending;
+                    }
+                    if !log.holds(place) {
                         return self.start_again();
                     }
                     self.at = At::Tail(place, ReadStamp::default());

@@ -157,8 +157,8 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     let all = proto::WatchWorkersRequest::default;
 
     // These replicas' replication listeners take no name, so the follower
-    // follows no leader's log: it refuses the watch as a standby not yet
-    // synced, and names the leader.
+    // follows no leader's log and is synced with none: it refuses the watch
+    // as a standby not yet synced, and names the leader.
     let mut at_follower = client(replicas[follower].gateway).await;
     let refused = at_follower
         .watch_workers(stated("gateway-a", all()))
@@ -168,7 +168,7 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         (refused.code(), refused.message()),
         (
             Code::Unavailable,
-            "this replica does not lead and follows no leader's log"
+            "this replica does not lead and is not synced with a leader's log"
         )
     );
     let named = replicas::not_leader(&refused);

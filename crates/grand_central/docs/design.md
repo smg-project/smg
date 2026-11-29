@@ -3936,8 +3936,8 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    A status event holds no record. It names the models its writer handed, or the table's
    record's where it handed none. They are the one fact a reader of a status reads, for a
    watch that asked for some. A leader's keeper hands them off the worker object, under the
-   hold that reads the status, and a standby's applier in its turn **[built]**. No watch reads
-   a standby's log: a watch of the leader it becomes reads those entries.
+   hold that reads the status, and a standby's applier in its turn **[built]**. A watch that a
+   synced standby serves reads those entries, and so does a watch of the leader it becomes.
 
    While the table stands, a debug build holds the handed models to the table's record's, at
    a status the store does not refuse first. In a controller they can differ in one window: a

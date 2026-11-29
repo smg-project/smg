@@ -106,10 +106,14 @@ const NO_TERM_LED: &str =
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
 
-/// The refusal of a read of the rows by a replica that does not lead: the
-/// operators' snapshot's, and a watch's where the replica is not synced
-/// with a leader's log.
-const FOLLOWS_NO_LOG: &str = "this replica does not lead and follows no leader's log";
+/// A watch's refusal by a replica that does not lead and is not synced
+/// with a leader's log: a standby behind its leader, and a replica that
+/// follows none.
+const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
+
+/// The operators' snapshot's refusal by a replica that does not lead.
+const STANDBY_SNAPSHOT: &str =
+    "this replica does not lead: a standby's snapshot is not served by this build";
 
 /// The path the transport routes the `Decide` call by.
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
@@ -873,19 +877,19 @@ impl Service {
     /// it as a standby not yet synced: `UNAVAILABLE`, with the `NotLeader`
     /// a write's refusal carries, in the same form.
     fn watched(&self, now: Instant) -> Result<u64, Status> {
-        self.led(now, Code::Unavailable, FOLLOWS_NO_LOG)
+        self.led(now, Code::Unavailable, STANDBY_SNAPSHOT)
     }
 
     /// What a watch of the rows opens under at `now`: the term this replica
     /// leads, once its store leads it, or none on a standby that is synced
     /// with its leader's log ([`Shared::synced`]). A standby that is not
-    /// synced refuses the open as it refuses the operators' snapshot
-    /// ([`Service::watched`]), and names the leader it knows.
+    /// synced refuses the open under the code it refuses the operators'
+    /// snapshot under ([`Service::watched`]), and names the leader it knows.
     fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
         match self.shared.led(now) {
             Ok(term) => Ok(Some(term)),
             Err(NotLed::Elsewhere { .. }) if self.shared.synced(now) => Ok(None),
-            Err(refused) => Err(not_led(refused, Code::Unavailable, FOLLOWS_NO_LOG)),
+            Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
         }
     }
 

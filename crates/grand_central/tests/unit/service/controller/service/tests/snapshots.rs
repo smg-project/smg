@@ -139,7 +139,7 @@ async fn a_replica_that_does_not_lead_serves_no_snapshot() {
         let refused = control.get_snapshot(request).await.expect_err("refused");
         assert_eq!(
             (refused.code(), refused.message()),
-            (Code::Unavailable, super::super::FOLLOWS_NO_LOG)
+            (Code::Unavailable, super::super::STANDBY_SNAPSHOT)
         );
         let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
         let [detail] = details.details.as_slice() else {

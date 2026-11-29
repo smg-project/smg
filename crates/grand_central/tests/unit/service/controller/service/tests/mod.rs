@@ -783,12 +783,12 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
     let refused = service.watch_workers(watch()).await.expect_err("refused");
     assert_eq!(
         (refused.code(), refused.message()),
-        (Code::Unavailable, super::FOLLOWS_NO_LOG)
+        (Code::Unavailable, super::NOT_SYNCED)
     );
     let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
     assert_eq!(
         (details.code, details.message.as_str()),
-        (Code::Unavailable as i32, super::FOLLOWS_NO_LOG)
+        (Code::Unavailable as i32, super::NOT_SYNCED)
     );
     let [detail] = details.details.as_slice() else {
         panic!("one detail: {details:?}");
@@ -921,7 +921,7 @@ async fn a_standby_serves_a_watch_while_it_is_synced_with_its_leader() {
         let refused = service.watch_workers(watch()).await.expect_err("refused");
         assert_eq!(
             (refused.code(), refused.message()),
-            (Code::Unavailable, super::FOLLOWS_NO_LOG)
+            (Code::Unavailable, super::NOT_SYNCED)
         );
         let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
         let [detail] = details.details.as_slice() else {
@@ -1020,7 +1020,8 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         | Call::DeregisterWorker
         | Call::Explain
         | Call::Replicate => Some(NOT_LEADING),
-        Call::WatchWorkers | Call::GetSnapshot => Some((Code::Unavailable, super::FOLLOWS_NO_LOG)),
+        Call::WatchWorkers => Some((Code::Unavailable, super::NOT_SYNCED)),
+        Call::GetSnapshot => Some((Code::Unavailable, super::STANDBY_SNAPSHOT)),
         _ => None,
     }
 }
