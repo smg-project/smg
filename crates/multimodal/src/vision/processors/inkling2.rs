@@ -1,8 +1,9 @@
 //! Inkling2 native still-image preprocessing, without training-only virtual resizing.
 //!
 //! Features retain separate F32 divide/subtract/divide normalization; a
-//! bfloat16 or float16 wire narrows each level of it in the processor's own
-//! per-byte table, any other destination in the common wire conversion. Grid
+//! float wire whose dtype is known before preprocessing takes each level of
+//! it from the processor's own per-byte table (narrowed for bfloat16 and
+//! float16), any other destination in the common wire conversion. Grid
 //! cells are pixel-major RGB patches with two identical temporal slices; every
 //! cell produces one language-model token.
 
