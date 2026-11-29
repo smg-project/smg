@@ -35,8 +35,9 @@
 //! hears the membership as it stands, as one snapshot of ids: the models a
 //! worker left, among the changes it missed, are not told. Each profile that
 //! binds the plugin holds one [`PluginBinding`] set, taken from its engine
-//! build's [`Binder`] (one adapter of a build forwards the lifecycle, so an
-//! event reaches the plugin once per engine); the engine opens it once per
+//! build's [`Binder`] (of the scorers and pickers made through one binder
+//! the first forwards the lifecycle, so an event reaches the plugin once at
+//! most through them); the engine opens it once per
 //! decision over the profile's view (a pair decision opens one per side) and
 //! the stages read one `decision` resource, dropped at the end. The view
 //! carries the request's block hashes only where the plugin's row declares them
