@@ -18,7 +18,7 @@ fn a_restore_empties_the_lease_file_and_a_hello_books_what_it_lists_once() {
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
     for (id, target) in [(1, a), (2, a), (3, b)] {
-        LeasesStore::issue(&store, booking(gateway, id, target, now)).expect("filed");
+        MemoryStore::issue(&store, booking(gateway, id, target, now)).expect("filed");
     }
     let of = |a_holds, b_holds| {
         let mut rows = [(a, a_holds), (b, b_holds)];
@@ -34,7 +34,7 @@ fn a_restore_empties_the_lease_file_and_a_hello_books_what_it_lists_once() {
     assert_eq!(theirs, (a, b));
     drop(told());
     assert!(store.restore_from(leader.checkpoint()));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     assert_eq!(leases.live(gateway), 0, "a lease stood behind the restore");
     assert!(leases.get(gateway, LeaseId(1)).is_none());
     assert_eq!(store.queued(), 0);
@@ -71,7 +71,7 @@ fn a_restore_empties_the_lease_file_and_a_hello_books_what_it_lists_once() {
 fn a_restore_tells_each_end_under_the_decider_whose_file_holds_its_lease() {
     let store = MemoryStore::new().with_decision_slots(4);
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&store, 1);
+    MemoryStore::set_term(&store, 1);
     store.tell_through(heard);
     let (now, world) = (Instant::now(), store.snapshot());
     let issue = || {
@@ -110,7 +110,7 @@ fn a_watch_snapshot_keeps_a_members_local_tables() {
     store.publish_now();
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, id, now);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     leases.set_term(1);
     leases.issue(lease).expect("filed");
     let slot = store.snapshot().booked_of(id).expect("the member's slot");
@@ -133,7 +133,7 @@ fn a_watch_snapshot_keeps_a_members_local_tables() {
     assert_eq!(store.snapshot().booked_of(id), Some(slot));
     assert_eq!(in_flight(&store), [(id, 1)]);
     assert!(store.vetoed(gateway, id, now));
-    assert_eq!(store.get(id), Some(expected));
+    assert_eq!(store.row(id), Some(expected));
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_watch_snapshot_evicts_a_leavers_tables_and_its_lease_moves_no_other_count()
     let slot = before.booked_of(left).expect("the leaver's slot");
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, left, now);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     leases.set_term(1);
     leases.issue(lease).expect("filed");
     store.gateway_veto(gateway, left, Some(now + Duration::from_secs(60)));
@@ -169,7 +169,7 @@ fn a_watch_snapshot_gives_a_new_incarnation_its_own_count() {
     let old = ready(&store, key);
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, old, now);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     leases.set_term(1);
     leases.issue(lease).expect("filed");
 
@@ -178,7 +178,7 @@ fn a_watch_snapshot_gives_a_new_incarnation_its_own_count() {
     let new = source.upsert(facts(key, 2)).id();
     assert!(store.watch_from(source.checkpoint()));
     assert_eq!(store.by_key(key).map(|row| row.id), Some(new));
-    assert!(store.get(old).is_none());
+    assert!(store.row(old).is_none());
     assert_eq!(in_flight(&store), [(new, 0)]);
     assert!(leases.released(gateway, lease.lease.id, None, ReleaseReason::ClientGone));
     assert_eq!(in_flight(&store), [(new, 0)]);
@@ -357,10 +357,10 @@ fn a_stage_that_panics_at_the_stores_word_of_membership_is_held_and_counted() {
     // A registration and a removal each tell their word.
     let id = store.upsert(facts("http://a:1", 1)).id();
     assert_eq!(unheard(), 2);
-    let row = store.get(id).expect("the row is on file");
+    let row = store.row(id).expect("the row is on file");
     assert!(store.remove(id, row.revision).is_some());
     assert_eq!(unheard(), 3);
-    assert!(store.get(id).is_none());
+    assert!(store.row(id).is_none());
     assert_eq!(behind.load(Ordering::Relaxed), 0);
 }
 
@@ -460,7 +460,7 @@ fn a_take_beside_a_restore_files_its_first_lease_behind_it() {
     let (gateway, now) = (GatewayId(1), Instant::now());
     // The lead before: one lease on file.
     store.set_term(1);
-    LeasesStore::issue(&store, booking(gateway, 1, a, now)).expect("filed");
+    MemoryStore::issue(&store, booking(gateway, 1, a, now)).expect("filed");
     // Another replica led over the same row, and this one restores from
     // its cut.
     let leader = MemoryStore::new();
@@ -482,7 +482,7 @@ fn a_take_beside_a_restore_files_its_first_lease_behind_it() {
                 target: a,
                 ..lease(gateway, 2, 2, now)
             };
-            let filed = LeasesStore::issue(store, first);
+            let filed = MemoryStore::issue(store, first);
             let _ = landed.send(());
             filed
         });
@@ -500,7 +500,7 @@ fn a_take_beside_a_restore_files_its_first_lease_behind_it() {
     filed.expect("the first lease of the term taken is filed");
     // The file holds that lease, on the restored row's count, and nothing
     // of the lead before.
-    let leases: &dyn LeasesStore = store;
+    let leases: &MemoryStore = store;
     assert!(leases.get(gateway, LeaseId(1)).is_none());
     assert!(leases.get(gateway, LeaseId(2)).is_some());
     assert_eq!(leases.term(), 2);

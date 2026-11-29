@@ -90,7 +90,7 @@ use crate::{
         replication::NotLeading,
     },
     stages::registry::StageRegistry,
-    store::{GatewayId, Hand, LeasesStore, MemoryStore},
+    store::{GatewayId, Hand, MemoryStore},
     tracking::lease::ReleaseReason,
     worker_host::{Members, Objects},
 };
@@ -486,7 +486,7 @@ impl Shared {
         )
     }
 
-    /// The term of this state's store ([`LeasesStore::term`]).
+    /// The term of this state's store ([`MemoryStore::term`]).
     pub(crate) fn store_term(&self) -> u64 {
         self.store.term()
     }

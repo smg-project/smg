@@ -15,7 +15,7 @@ fn a_row_keeps_the_maker_its_registration_gave_it() {
             .expect("registered"),
     );
     assert_eq!(by_hand.maker, None);
-    let held = store.get(WorkerId(by_hand.id)).expect("the row");
+    let held = store.row(WorkerId(by_hand.id)).expect("the row");
     assert_eq!(held.maker, Registrant::Control);
     // A provider's registration makes the row its own, and the answer
     // shows whose it is.
@@ -52,7 +52,7 @@ fn a_row_keeps_the_maker_its_registration_gave_it() {
     );
     assert_ne!(again.id, made.id);
     assert_eq!(again.maker, shown);
-    let held = store.get(WorkerId(again.id)).expect("the row");
+    let held = store.row(WorkerId(again.id)).expect("the row");
     assert_eq!(held.maker, maker);
 }
 
@@ -126,7 +126,7 @@ fn a_caller_that_did_not_make_a_row_changes_nothing_of_it() {
     );
     // Nothing was written, and the maker's own call goes through.
     assert_eq!(store.epoch(), epoch);
-    let held = store.get(WorkerId(made.id)).expect("the row");
+    let held = store.row(WorkerId(made.id)).expect("the row");
     assert_eq!(held.revision, made.revision);
     door.relabel(&operator(), &maker, TERM, &patch)
         .expect("the maker patches its row");
@@ -279,7 +279,7 @@ fn a_provider_acting_as_maker_takes_only_its_own_guarded_row() {
         hosted.gone(by, URL, seen),
         Ok(MembershipWriteOutcome::Removed(made.id))
     );
-    assert!(store.get(made.id).is_none());
+    assert!(store.row(made.id).is_none());
     assert_eq!(store.epoch(), epoch + 1);
     // The old guard still names the previous row at this URL.
     hosted

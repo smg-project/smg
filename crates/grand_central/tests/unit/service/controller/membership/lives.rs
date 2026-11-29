@@ -76,7 +76,7 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
     let (store, door) = door_in(TERM);
     let hosted = ReplicaMembershipWriter::new(Arc::new(door), operator(), under(TERM));
     let state = |_: Option<&WorkerFacts>| {
-        store::LeasesStore::set_term(store.as_ref(), TERM + 1);
+        MemoryStore::set_term(store.as_ref(), TERM + 1);
         found_facts()
     };
     assert_eq!(hosted.found_one(&maker, URL, &state), refusal);
@@ -174,7 +174,7 @@ fn a_life_is_minted_only_under_a_term_its_log_leads() {
     assert_eq!(store.epoch(), 0, "a refused registration writes nothing");
     assert!(store.by_key(URL).is_none());
     // A take above every term the log has seen starts a lead again.
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     let row = row_of(
         &door
             .register(&operator(), under(TERM + 2), &ask(spec(URL), Mode::Add))
@@ -226,7 +226,7 @@ fn two_runs_under_one_term_number_a_urls_lives_apart() {
     // start: each run's door draws where its count starts.
     let run = || {
         let (store, feed) = journaled(&LeasePlace::Process, 1);
-        store::LeasesStore::set_term(store.as_ref(), 1);
+        MemoryStore::set_term(store.as_ref(), 1);
         let door = MembershipCalls::new(Arc::clone(&store), feed.log, holder(&store));
         let first = row_of(
             &door

@@ -1,5 +1,5 @@
-//! The contract tests of the store ingress, run over [`MemoryStore`] through
-//! the trait objects: what every implementation of a trait promises. A case
+//! The contract tests of the store ingress, run over [`MemoryStore`]: what
+//! its entries promise. A case
 //! that reads a row of the table, or the table whole, reads it by the
 //! cases' road, which is the memory store's own.
 
@@ -15,10 +15,9 @@ use std::{
 use super::{
     identity, identity_of,
     leases::{InFlightCounts, WorkerSlot},
-    AtWork, DecodeMark, DecodeSide, GatewayId, Hand, HealthSink, Journal, LeaseRecord,
-    LeaseRefused, LeaseState, LeasesStore, LookOutcome, MembershipChange, MemoryStore, PickRecord,
-    Position, Sides, StoreSnapshot, VetoWrite, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
-    WorkersStore,
+    AtWork, DecodeMark, DecodeSide, GatewayId, Hand, Journal, LeaseRecord, LeaseRefused,
+    LeaseState, LookOutcome, MembershipChange, MemoryStore, PickRecord, Position, Sides,
+    StoreSnapshot, VetoWrite, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
 };
 use crate::{
     document::spec,
@@ -66,7 +65,7 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
 fn ready(store: &MemoryStore, key: &str) -> WorkerId {
     let id = store.upsert(facts(key, 1)).id();
     store.publish_now();
-    let revision = store.get(id).expect("the row").revision;
+    let revision = store.row(id).expect("the row").revision;
     store
         .set_status(id, WorkerStatus::Ready, revision)
         .expect("ready");
@@ -112,13 +111,13 @@ fn manual_ruled(generation: u64, ttl_s: u32, sweep_s: u32) -> spec::AppliedSpec 
 fn followed(leader: &MemoryStore, follower: &MemoryStore, change: MembershipChange) {
     let row = match change {
         MembershipChange::Registered { id } | MembershipChange::Replaced { new: id, .. } => {
-            leader.get(id)
+            leader.row(id)
         }
         _ => None,
     };
-    let epoch = WorkersStore::epoch(leader);
+    let epoch = MemoryStore::epoch(leader);
     follower.follow(Position::default(), epoch, change, row);
-    assert_eq!(WorkersStore::epoch(follower), epoch, "the change landed");
+    assert_eq!(MemoryStore::epoch(follower), epoch, "the change landed");
 }
 
 /// What the leases on file book on each of `workers`, in their order.
@@ -164,7 +163,7 @@ fn pair(
 
 /// Files a pair's two parts by the pair's door.
 fn issue_pair(
-    leases: &dyn LeasesStore,
+    leases: &MemoryStore,
     (record, decode): (LeaseRecord, DecodeSide),
 ) -> Result<(), LeaseRefused> {
     leases.issue_pair(record, decode)
@@ -222,7 +221,7 @@ impl HostCount for Tally {
 
 /// The count a host keeps of the row `id` from here on: handed to the
 /// store, which steps it with each lease that books the row and each that
-/// books it no longer ([`WorkersStore::host_count`]). A count handed for a
+/// books it no longer ([`MemoryStore::host_count`]). A count handed for a
 /// row takes a step for each lease that books the row by then. `None` for
 /// a row that left: the store takes no count for it.
 fn handed_count(store: &MemoryStore, id: WorkerId) -> Option<Arc<AtomicU32>> {
@@ -346,7 +345,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 fn handed_bed(leases: u64, now: Instant) -> (Arc<MemoryStore>, WorkerId, Vec<LeaseId>) {
     let store = Arc::new(MemoryStore::new());
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let ids = (0..leases).map(|_| LeaseId(1 << 32 | issued_at(&store, a, now).0));
     let ids = ids.collect();
     drop(told());

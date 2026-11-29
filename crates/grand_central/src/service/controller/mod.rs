@@ -122,7 +122,7 @@ use self::{
 use crate::{
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
-    store::{MemoryStore, WorkersStore},
+    store::MemoryStore,
     worker_host::{KvFeed, KvTables, Members, Objects},
 };
 

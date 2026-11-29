@@ -13,7 +13,7 @@ fn a_registration_writes_the_row_its_caller_stated_and_answers_it_pending() {
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("registered");
     let id = numbered(URL, 0);
-    let stored = store.get(id).expect("the row is in the store");
+    let stored = store.row(id).expect("the row is in the store");
     assert_eq!(
         told,
         proto::WorkerEvent {
@@ -175,16 +175,16 @@ fn a_replace_wants_a_standing_row_and_makes_its_next_incarnation() {
 
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("registered");
-    let old = store.get(numbered(URL, 0)).expect("the first life");
+    let old = store.row(numbered(URL, 0)).expect("the first life");
     door.connect_row(old.id, old.revision, TERM);
-    let old = store.get(old.id).expect("the first life, ready");
+    let old = store.row(old.id).expect("the first life, ready");
 
     let told = door
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Replace))
         .expect("replaced");
     // Numbered at the epoch the two writes above left.
-    let new = store.get(numbered(URL, 2)).expect("the second life");
-    assert_eq!(store.get(old.id), None);
+    let new = store.row(numbered(URL, 2)).expect("the second life");
+    assert_eq!(store.row(old.id), None);
     assert_eq!(
         told.event,
         Some(Event::Replaced(proto::Replaced {
@@ -279,7 +279,7 @@ fn an_upsert_of_equal_facts_writes_nothing_and_answers_the_row_unmoved() {
     let (store, door) = door();
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Upsert))
         .expect("registered");
-    let stood = store.get(numbered(URL, 0)).expect("the row");
+    let stood = store.row(numbered(URL, 0)).expect("the row");
     for _ in 0..3 {
         let told = door
             .register(&operator(), under(TERM), &ask(spec(URL), Mode::Upsert))
@@ -295,7 +295,7 @@ fn an_upsert_of_equal_facts_writes_nothing_and_answers_the_row_unmoved() {
         );
     }
     assert_eq!(store.epoch(), 1);
-    assert_eq!(store.get(stood.id), Some(stood));
+    assert_eq!(store.row(stood.id), Some(stood));
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         (numbered(URL, 2).0, life(TERM, 2), 1)
     );
     assert_eq!(replaced.old.map(|old| old.id), Some(first.0));
-    assert_eq!(store.get(first), None);
+    assert_eq!(store.row(first), None);
 
     // The models alone, then the wire alone, then what the worker
     // states for a request's hard demands alone, then whether it takes
@@ -383,7 +383,7 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
             panic!("a change of {what} is a replacement: {told:?}");
         };
         assert_eq!(replaced.old.map(|old| old.id), Some(stood.id.0), "{what}");
-        assert_eq!(store.get(stood.id), None, "{what}");
+        assert_eq!(store.row(stood.id), None, "{what}");
     }
 
     // The row holds the block and the bit, and the same registration
@@ -511,7 +511,7 @@ fn an_answer_carries_the_place_of_its_calls_write_under_that_places_term() {
     assert_eq!(row_of(&told).status, proto::WorkerStatus::Ready as i32);
     // A call that writes nothing answers the place the log stands at:
     // here the start of the next term.
-    store::LeasesStore::set_term(store.as_ref(), TERM + 1);
+    MemoryStore::set_term(store.as_ref(), TERM + 1);
     let told = door
         .register(
             &operator(),
@@ -584,7 +584,7 @@ fn a_row_past_a_bound_is_refused_by_name_and_nothing_is_written() {
         "{}",
         refused.message()
     );
-    let stands = store.get(numbered(URL, 0)).expect("the row");
+    let stands = store.row(numbered(URL, 0)).expect("the row");
     assert_eq!(
         (stands.revision, stands.facts.labels.len(), store.epoch()),
         (1, 3, 1)

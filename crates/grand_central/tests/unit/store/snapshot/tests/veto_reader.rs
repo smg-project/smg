@@ -10,10 +10,7 @@ use std::time::{Duration, Instant};
 use super::{super::StandingVeto, admit, facts, member, StoreSnapshot, ASKER, MODEL};
 use crate::{
     engine::view::{Role, WorkerId},
-    store::{
-        GatewayId, HealthSink, LeasesStore, MembershipChange, MemoryStore, Reachability, VetoWrite,
-        WorkerFacts,
-    },
+    store::{GatewayId, MembershipChange, MemoryStore, Reachability, VetoWrite, WorkerFacts},
 };
 
 /// A gateway that asks beside [`ASKER`].
@@ -293,7 +290,7 @@ fn a_veto_that_left_is_read_no_more() {
     let all = [doubt(leaving), doubt(ending), doubt(staying)];
     assert_eq!(read(&store, MODEL, ASKER, t0), all);
 
-    let revision = store.get(leaving).expect("the row").revision;
+    let revision = store.row(leaving).expect("the row").revision;
     store.remove(leaving, revision).expect("removed");
     store.publish_now();
     assert_eq!(

@@ -18,7 +18,7 @@ use smg_grand_central::{
             GatewayFrame, Hello, LeaderRequest, RequestFacts,
         },
     },
-    store::{GatewayId, LeaseState, LeasesStore, WorkerFacts},
+    store::{GatewayId, LeaseState, MemoryStore, WorkerFacts},
     tracking::LeaseId,
 };
 use tokio::{
@@ -1395,7 +1395,7 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                             .await
                             .expect("a dispatch");
                         let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
-                        while !LeasesStore::get(&*store, gateway, LeaseId(lease_id)).is_some_and(
+                        while !MemoryStore::get(&store, gateway, LeaseId(lease_id)).is_some_and(
                             |record| matches!(record.state, LeaseState::Dispatched { .. }),
                         ) {
                             tokio::time::sleep(Duration::from_millis(3)).await;

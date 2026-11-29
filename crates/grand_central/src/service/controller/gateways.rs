@@ -72,7 +72,7 @@ use tracing::{info, warn};
 use crate::{
     engine::view::WorkerId,
     service::{elector::Fence, proto::gateway_veto::Kind},
-    store::{GatewayId, HealthSink, LeasesStore, MemoryStore, VetoWrite, WorkersStore},
+    store::{GatewayId, MemoryStore, VetoWrite},
 };
 
 /// A worker's ends, one a kind's number: most hold one or two.
@@ -596,7 +596,7 @@ impl Gateways {
 
     /// The sweep's task: a pass every tenth of the grace period until
     /// `stop`, on no stream's path. The leases' due ends ride it too
-    /// ([`LeasesStore::expire`]): a file of leases whose decider waits for
+    /// ([`MemoryStore::expire`]): a file of leases whose decider waits for
     /// a job issues nothing, so nothing else would end its due leases. So
     /// does the upkeep of the engine that decides under the store's
     /// standing document: that engine runs no task of its own.
@@ -614,7 +614,7 @@ impl Gateways {
                     // So do the leases past their dispatch deadline in
                     // a file whose decider waits for a job: one at work
                     // ends its own file's at its issues.
-                    drop(LeasesStore::expire(&*self.store, now));
+                    drop(self.store.expire(now));
                     // So does the upkeep of the standing document's engine,
                     // which that engine's own task runs in a gateway's
                     // process: a session key past its end leaves its
@@ -691,7 +691,7 @@ impl Gateways {
                         // the store is asked once an epoch, and a frame
                         // refused again under it asks nothing. The prune
                         // above walks the note only past its earliest end.
-                        let epoch = WorkersStore::epoch(&*self.store);
+                        let epoch = self.store.epoch();
                         if row.left_at != Some(epoch) {
                             row.left(&self.store, gateway, now);
                             row.left_at = Some(epoch);

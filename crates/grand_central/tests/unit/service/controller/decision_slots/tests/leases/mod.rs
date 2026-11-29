@@ -107,7 +107,7 @@ async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
     let gone = Said::Released(None, ReleaseReason::ClientGone);
     let hand = Hand::new(GATEWAY);
     bed.store.hand(&hand, LeaseId(lease_of(&first).id), gone);
-    let live = LeasesStore::live(&*bed.store, GATEWAY);
+    let live = MemoryStore::live(&bed.store, GATEWAY);
     assert_eq!(live, 1, "the hand leaves the release to the decider");
     go.send(()).expect("the decider holds the other end");
     let second = bed.answer().await;
@@ -134,7 +134,7 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
         (0, 1, 0)
     );
     assert_eq!(u128::from(lease.dispatch_ttl_ms), DISPATCH_TTL.as_millis());
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     let filed = store
         .get(GATEWAY, LeaseId(lease.id))
         .expect("the lease is on file");
@@ -159,7 +159,7 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
         (lease_of(&next).id, lease_of(&next).tokens),
         (1 << 32 | 2, 48)
     );
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!((store.live(GATEWAY), store.live(OTHER)), (2, 0));
     // The lease carries its request's session, on the wire as on file:
     // never zero for a request that states one.
@@ -340,7 +340,7 @@ async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     assert_eq!(bed.submit_at(frame(2, 1), GATEWAY, late), None);
     bed.answer().await;
     assert_eq!(*told.lock(), [(id(1), None), (id(2), None)]);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.get(GATEWAY, LeaseId(id(1))), None);
     assert_eq!(store.live(GATEWAY), 1);
 }
@@ -411,7 +411,7 @@ async fn a_pick_inside_its_workers_registration_window_books_its_count() {
         ..WorkerFacts::default()
     };
     let late = rewritten(&bed, facts);
-    let row = bed.store.get(late).expect("the row");
+    let row = bed.store.row(late).expect("the row");
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);

@@ -25,7 +25,7 @@ use smg_worker::{identity::basic::Worker, registry::Generation};
 use super::Objects;
 use crate::{
     engine::view::{Session, WorkerId},
-    store::WorkersStore,
+    store::MemoryStore,
     tracking::HostCount,
 };
 
@@ -67,7 +67,7 @@ impl<G: Generation> Objects<G> {
     /// one is held. The holder calls it behind each lay of an object and
     /// for each row a whole read finds standing: a store that took
     /// another's rows gives each a new place in its counts.
-    pub(super) fn counted<S: WorkersStore + ?Sized>(&self, store: &S, row: WorkerId) {
+    pub(super) fn counted(&self, store: &MemoryStore, row: WorkerId) {
         let object = {
             let held = self.held.read();
             let laid = held.objects.get(&row);

@@ -23,7 +23,7 @@ use crate::{
         replication::tests::journaled_from,
         Config,
     },
-    store::{self, MemoryStore, Registrant, WorkerStatus, WorkersStore},
+    store::{MemoryStore, Registrant, WorkerStatus},
 };
 
 const TERM: u64 = 3;
@@ -53,7 +53,7 @@ fn host_stating(
     overload: OverloadThresholds,
 ) -> (Arc<MemoryStore>, Arc<Jobs>) {
     let (store, feed) = journaled_from(&LeasePlace::Process, 0);
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
     let calls = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
     let leading = move || {

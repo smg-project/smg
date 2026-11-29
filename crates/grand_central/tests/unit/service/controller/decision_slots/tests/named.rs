@@ -11,7 +11,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::view::{Role, WireModes, WorkerId},
     service::proto::{self, busy::Reason, decision::Outcome},
-    store::{LeaseState, LeasesStore},
+    store::LeaseState,
     tracking::lease::{LeaseId, Side, DISPATCH_TTL},
 };
 

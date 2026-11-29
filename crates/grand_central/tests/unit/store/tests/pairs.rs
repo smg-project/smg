@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn a_pairs_record_stands_until_its_decode_side_completes() {
     let store = MemoryStore::new();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let now = Instant::now();
     let gateway = GatewayId(1);
     let pair = lease(gateway, 5, 0, now);
@@ -41,7 +41,7 @@ fn a_pairs_record_stands_until_its_decode_side_completes() {
 fn the_door_that_files_a_pair_clears_the_word_of_a_kept_request() {
     let store = MemoryStore::new();
     let [p, d] = ["p", "d"].map(|name| ready(&store, &format!("http://{name}:1")));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let kept = LeaseRecord {
@@ -61,7 +61,7 @@ fn the_door_that_files_a_pair_clears_the_word_of_a_kept_request() {
 
 /// Where each side of the pair's lease under `id` stands.
 fn sides(store: &MemoryStore, id: u64) -> Option<(LeaseState, LeaseState)> {
-    let found = LeasesStore::sides(store, GatewayId(1), LeaseId(id))?;
+    let found = MemoryStore::sides(store, GatewayId(1), LeaseId(id))?;
     Some((found.record.state, found.decode?.state))
 }
 
@@ -69,7 +69,7 @@ fn sides(store: &MemoryStore, id: u64) -> Option<(LeaseState, LeaseState)> {
 fn a_chosen_decode_side_books_nothing_and_waits_under_no_deadline() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
     let (record, decode) = chosen_pair(1, p, &[d], now);
@@ -91,7 +91,7 @@ fn a_chosen_decode_side_books_nothing_and_waits_under_no_deadline() {
 fn a_call_issues_the_chosen_side_afresh_and_books_it_once() {
     let store = MemoryStore::new().with_decision_slots(2);
     let [p, d0, d1] = ["http://p:1", "http://d0:1", "http://d1:1"].map(|key| ready(&store, key));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let (_, mut decode) = pair(0, p, &[d1, d0], now);
@@ -160,7 +160,7 @@ fn a_call_issues_the_chosen_side_afresh_and_books_it_once() {
 fn a_decode_side_keeps_its_own_session_verdict_on_file() {
     let store = MemoryStore::new();
     let [p, d0, d1] = ["http://p:1", "http://d0:1", "http://d1:1"].map(|key| ready(&store, key));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let claimed = |id| Some(SessionVerdict::Claimed(id));
@@ -201,7 +201,7 @@ fn a_decode_side_keeps_its_own_session_verdict_on_file() {
 fn the_call_starts_the_dispatch_deadline_again() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, id, t0) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
     issue_pair(leases, chosen_pair(1, p, &[d], t0)).expect("the key is free");
@@ -236,7 +236,7 @@ fn the_call_is_refused_by_name() {
 
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let (mut ended, decode) = chosen_pair(4, p, &[d], now);
@@ -300,7 +300,7 @@ fn the_call_is_refused_by_name() {
 fn a_dispatch_on_a_chosen_side_books_it_once_as_it_lands() {
     let store = MemoryStore::new();
     let [p, d0, d1] = ["http://p:1", "http://d0:1", "http://d1:1"].map(|key| ready(&store, key));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for (index, target, counts) in [(1, d1, [1, 0, 1]), (0, d0, [1, 1, 0])] {
@@ -346,7 +346,7 @@ fn a_dispatch_at_an_index_its_pick_holds_no_target_at_leaves_a_chosen_side_as_it
     let keys = ["p", "d0", "d1", "d2", "d3"].map(|name| format!("http://{name}:1"));
     let workers = keys.map(|key| ready(&store, &key));
     let [p, d0, d1, d2, d3] = workers;
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let at = now + Duration::from_secs(8);
@@ -403,7 +403,7 @@ fn a_dispatch_at_an_index_its_pick_holds_no_target_at_leaves_a_chosen_side_as_it
 fn a_chosen_side_ends_with_its_prefill() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
     issue_pair(leases, chosen_pair(1, p, &[d], now)).expect("the key is free");
@@ -432,7 +432,7 @@ fn a_chosen_side_ends_with_its_prefill() {
 fn a_chosen_side_dispatched_by_a_handed_frame_is_told_once() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (id, now) = (LeaseId(1), Instant::now());
     leases.set_term(1);
     store.tell_through(heard);
@@ -461,7 +461,7 @@ fn a_chosen_side_dispatched_by_a_handed_frame_is_told_once() {
 fn a_release_of_every_side_frees_a_chosen_side_s_place() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
     issue_pair(leases, chosen_pair(1, p, &[d], now)).expect("the key is free");
@@ -474,7 +474,7 @@ fn a_release_of_every_side_frees_a_chosen_side_s_place() {
 #[test]
 fn the_sweep_s_answer_tells_a_decode_side_that_completed_from_one_it_abandoned() {
     let store = MemoryStore::new();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     let (p, d) = (WorkerId(7), WorkerId(8));
     leases.set_term(1);
@@ -564,7 +564,7 @@ fn a_pair_with_both_sides_waiting_takes_one_place_of_the_queue() {
 fn a_pair_filed_with_an_ended_side_books_the_side_that_lives() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let ended = LeaseState::Completed;
@@ -625,7 +625,7 @@ fn a_side_s_lease_names_the_worker_its_record_books() {
 fn a_pairs_sides_are_dispatched_and_ended_each_by_its_own_frame() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, key, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
     issue_pair(leases, pair(1, p, &[d], now)).expect("the key is free");
@@ -665,7 +665,7 @@ fn a_pairs_sides_are_dispatched_and_ended_each_by_its_own_frame() {
 fn a_decodes_dispatch_on_an_alternate_moves_the_decodes_booking_alone() {
     let store = MemoryStore::new();
     let [p, d0, d1] = ["http://p:1", "http://d0:1", "http://d1:1"].map(|key| ready(&store, key));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, key, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
     issue_pair(leases, pair(1, p, &[d0, d1], now)).expect("the key is free");
@@ -691,7 +691,7 @@ fn a_decodes_dispatch_on_an_alternate_moves_the_decodes_booking_alone() {
 fn a_release_ends_the_side_it_names_and_with_no_side_every_side() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now, gone) = (GatewayId(1), Instant::now(), ReleaseReason::ClientGone);
     leases.set_term(1);
     issue_pair(leases, pair(1, p, &[d], now)).expect("the key is free");
@@ -720,7 +720,7 @@ fn a_release_ends_the_side_it_names_and_with_no_side_every_side() {
 fn a_pair_filed_with_its_decode_side_alone_waiting_is_asked_at_its_deadline() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let dispatched = LeaseState::Dispatched { at: now };
@@ -746,7 +746,7 @@ fn a_pair_filed_with_its_decode_side_alone_waiting_is_asked_at_its_deadline() {
 fn the_list_of_places_is_as_long_as_the_most_pairs_that_stood_at_once() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for id in 1..=3 {
@@ -765,7 +765,7 @@ fn the_list_of_places_is_as_long_as_the_most_pairs_that_stood_at_once() {
 fn the_dispatch_deadline_ends_each_side_that_waits_and_a_dispatched_side_stands() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     // Two pairs: the first's decode is dispatched, the second waits whole.
@@ -833,7 +833,7 @@ fn the_dispatch_deadline_ends_each_side_that_waits_and_a_dispatched_side_stands(
 fn the_dispatch_deadline_ends_no_decode_side_that_waits_behind_its_dispatched_prefill() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     // The first pair's sides are dispatched one by one, the second's
@@ -894,7 +894,7 @@ fn the_dispatch_deadline_ends_no_decode_side_that_waits_behind_its_dispatched_pr
 fn a_decode_side_has_a_whole_deadline_behind_its_prefills_end() {
     let store = MemoryStore::new();
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     // Two pairs sent prefill first: each prefill is dispatched and has
@@ -1008,7 +1008,7 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
         .issue(booking(gateway, 5, p, now))
         .expect("the key is free");
     let file = || {
-        let sides = [1, 2, 3, 4, 5].map(|id| LeasesStore::sides(&store, gateway, LeaseId(id)));
+        let sides = [1, 2, 3, 4, 5].map(|id| MemoryStore::sides(&store, gateway, LeaseId(id)));
         (sides, booked(&store, &[p, d0, d1, d2]), store.queued())
     };
     let held = |owner: GatewayId, id: u64| {
@@ -1064,8 +1064,8 @@ fn a_decodes_refusal_is_read_behind_what_was_handed_at_its_leases_file() {
     let store = Arc::new(MemoryStore::new());
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
     let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
-    LeasesStore::set_term(&*store, 1);
-    issue_pair(&*store, chosen_pair(id.0, p, &[d], now)).expect("the key is free");
+    MemoryStore::set_term(&store, 1);
+    issue_pair(&store, chosen_pair(id.0, p, &[d], now)).expect("the key is free");
     assert_eq!(store.decode_refused(gateway, id), Some(PrefillNotHeld));
     assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));
     assert_eq!(store.decode_refused(gateway, id), None);
@@ -1119,7 +1119,7 @@ fn an_undo_takes_back_its_own_issue_of_a_decode_side_and_no_other() {
     issue_pair(&store, chosen_pair(id.0, p, &[d0, d1], now)).expect("the key is free");
     assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));
     let file = || {
-        let sides = LeasesStore::sides(&store, gateway, id);
+        let sides = MemoryStore::sides(&store, gateway, id);
         (sides, booked(&store, &[p, d0, d1]))
     };
     let chosen = file();

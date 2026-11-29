@@ -1565,7 +1565,7 @@ impl Harness {
     pub fn leases(&self, gateway: &str) -> usize {
         let gateway = GatewayId(fingerprint(gateway.as_bytes()));
         // By the trait's path: in scope, its `get` would meet the rows' own.
-        smg_grand_central::store::LeasesStore::live(self.store.as_ref(), gateway)
+        MemoryStore::live(self.store.as_ref(), gateway)
     }
 
     /// Names the dispatch of the client's lease `lease` on its session, to
@@ -1606,7 +1606,7 @@ impl Harness {
         let gateway = GatewayId(fingerprint(gateway.as_bytes()));
         let store = self.store.as_ref();
         // By the trait's path, as `leases` reads the file.
-        smg_grand_central::store::LeasesStore::get(store, gateway, LeaseId(lease))
+        MemoryStore::get(store, gateway, LeaseId(lease))
             .is_some_and(|record| matches!(record.state, LeaseState::Dispatched { .. }))
     }
 

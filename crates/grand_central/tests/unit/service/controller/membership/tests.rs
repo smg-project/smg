@@ -30,7 +30,7 @@ use crate::{
     },
     store::{
         self, identity, GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow,
-        WorkerStatus, WorkersStore,
+        WorkerStatus,
     },
     worker_host::{
         tests::{
@@ -80,7 +80,7 @@ fn door() -> (Arc<MemoryStore>, MembershipCalls) {
 /// own, built as the controller builds one.
 fn door_in(term: u64) -> (Arc<MemoryStore>, MembershipCalls) {
     let (store, feed) = journaled_from(&LeasePlace::Process, 0);
-    store::LeasesStore::set_term(store.as_ref(), term);
+    MemoryStore::set_term(store.as_ref(), term);
     let objects = holder(&store);
     (
         Arc::clone(&store),
@@ -243,7 +243,7 @@ fn a_doors_patch_and_removal_are_decided_over_the_worker_objects() {
     });
     let handed = Arc::clone(&journal);
     let store = Arc::new(MemoryStore::journaled(handed).with_decision_slots(1));
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
     let calls = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
     let door = Arc::new(calls);
@@ -494,7 +494,7 @@ fn lost_its_lead_at(
         holds: AtomicUsize::new(held),
     });
     let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     let answer = door.register(&operator(), under(TERM), request);
@@ -630,7 +630,7 @@ fn leaving() -> (Arc<MemoryStore>, MembershipCalls, Arc<LeavesAtATelling>) {
     });
     let told: Arc<dyn store::Journal> = Arc::<LeavesAtATelling>::clone(&journal);
     let store = Arc::new(MemoryStore::journaled(told).with_decision_slots(1));
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     (store, door, journal)
@@ -661,7 +661,7 @@ fn a_connect_signal_whose_term_ends_at_its_telling(ends: usize) {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.get(id)), status(door.row(id))),
+        (status(store.row(id)), status(door.row(id))),
         (pending, pending),
         "{ends}"
     );
@@ -720,7 +720,7 @@ fn a_drain_whose_term_ends_at_its_telling(ends: usize) {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.get(id)), status(door.row(id))),
+        (status(store.row(id)), status(door.row(id))),
         (pending, pending),
         "{ends}"
     );
@@ -829,7 +829,7 @@ fn a_registration_whose_term_ends_at_its_telling(lays: Lays, ends: usize) {
         (stood.clone(), stood.clone()),
         "{said}"
     );
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     let mark = journal.log.head();
     let told = door
         .register(&operator(), under(TERM + 2), &request)
@@ -972,7 +972,7 @@ fn a_patch_whose_term_ends_at_its_telling(ends: usize) {
         revision: row.revision,
         ..Default::default()
     };
-    let stood = store.get(id);
+    let stood = store.row(id);
     let at = (store.epoch(), journal.log.head());
     journal.armed.store(ends, Ordering::Relaxed);
     let refused = door
@@ -980,14 +980,14 @@ fn a_patch_whose_term_ends_at_its_telling(ends: usize) {
         .expect_err("the term ended at the telling");
     left_at_its_telling((&store, &journal), &refused, at, &ends.to_string());
     assert_eq!(
-        (store.get(id), store.by_key(URL), door.row(id)),
+        (store.row(id), store.by_key(URL), door.row(id)),
         (stood.clone(), stood.clone(), stood),
         "{ends}"
     );
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     door.patch(&operator(), under(TERM + 2), &patch)
         .expect("patched under the term the store leads");
-    let patched = store.get(id).expect("the row");
+    let patched = store.row(id).expect("the row");
     assert_eq!(
         (patched.revision, patched.facts.labels.len()),
         (row.revision + 1, 1),
@@ -1047,7 +1047,7 @@ fn a_removal_whose_term_ends_at_its_telling(ends: usize) {
         revision: row.revision,
         drain: false,
     };
-    let stood = store.get(id);
+    let stood = store.row(id);
     let kept = object_kept(&door, id);
     let at = (store.epoch(), journal.log.head());
     journal.armed.store(ends, Ordering::Relaxed);
@@ -1057,14 +1057,14 @@ fn a_removal_whose_term_ends_at_its_telling(ends: usize) {
     left_at_its_telling((&store, &journal), &refused, at, &ends.to_string());
     kept();
     assert_eq!(
-        (store.get(id), store.by_key(URL), door.row(id)),
+        (store.row(id), store.by_key(URL), door.row(id)),
         (stood.clone(), stood.clone(), stood),
         "{ends}"
     );
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     door.deregister(&operator(), under(TERM + 2), &removal)
         .expect("removed under the term the store leads");
-    assert_eq!((store.get(id), door.row(id)), (None, None), "{ends}");
+    assert_eq!((store.row(id), door.row(id)), (None, None), "{ends}");
 }
 
 /// A removal whose term a later take ends, in the removal's own telling,
@@ -1138,7 +1138,7 @@ fn a_status_told_behind_a_change_in_place_goes_under_its_calls_term() {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.get(id)), status(door.row(id))),
+        (status(store.row(id)), status(door.row(id))),
         (pending, pending)
     );
     assert_eq!(store.epoch(), epoch + 1, "the patch alone");
@@ -1180,7 +1180,7 @@ fn a_status_told_behind_a_change_in_place_is_written_under_a_term_that_holds() {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let ready = Some(WorkerStatus::Ready);
     assert_eq!(
-        (status(store.get(id)), status(door.row(id))),
+        (status(store.row(id)), status(door.row(id))),
         (ready, ready)
     );
     assert_eq!(store.epoch(), epoch + 2, "the patch, then the status");
@@ -1229,7 +1229,7 @@ fn a_removal_refused_for_its_term_leaves_its_object_as_it_stood() {
     assert_eq!(refused.code(), Code::Unavailable);
     kept();
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
-    let read = || (status(store.get(id)), status(door.row(id)));
+    let read = || (status(store.row(id)), status(door.row(id)));
     // The table holds the status it was told, and the object the one the
     // later verdict left it in.
     let (ready, out) = (Some(WorkerStatus::Ready), Some(WorkerStatus::NotReady));

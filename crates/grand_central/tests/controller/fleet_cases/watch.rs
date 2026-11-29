@@ -141,7 +141,7 @@ async fn abreast(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
     use smg_grand_central::{
-        store::{GatewayId, LeaseRecord, LeaseState, LeasesStore, PickRecord},
+        store::{GatewayId, LeaseRecord, LeaseState, PickRecord},
         tracking::{Lease, LeaseId},
     };
 
@@ -217,7 +217,7 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
         // engine not ready. At one place the first holds what the second
         // holds.
         let store = Arc::new(MemoryStore::new());
-        let leases: &dyn LeasesStore = &*store;
+        let leases: &MemoryStore = &store;
         let gateway = GatewayId(1);
         let now = Instant::now();
         leases

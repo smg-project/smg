@@ -35,7 +35,7 @@ use crate::{
         proto,
     },
     stages::registry::StageRegistry,
-    store::{LeasesStore, MemoryStore},
+    store::MemoryStore,
     tracking::lease::{Lease, LeaseId, ReleaseReason},
     worker_host::{Members, Objects},
 };
@@ -150,7 +150,7 @@ fn a_served_encode_requests_key_follows_its_pins_with_an_item_and_with_none() {
         }
     }
     let e = member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let leased = |n: u8, items: u64| {
         let frame = keyed(encode_frame(n, items), 7);
@@ -238,7 +238,7 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
         }
     }
     let e = member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let leased = |n: u8| {
         counts.lock().clear();
@@ -324,7 +324,7 @@ fn a_served_encode_requests_keyed_lease_counts_its_key_on_each_sides_worker() {
     let [p0, p1] = side(Role::Prefill, ["p0", "p1"]);
     let [d0, d1] = side(Role::Decode, ["d0", "d1"]);
     member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     // What the workers' objects count, and what the pairs that stand make:
     // the two prefills, the two decodes, then the encoder.
@@ -349,7 +349,7 @@ fn a_served_encode_requests_keyed_lease_counts_its_key_on_each_sides_worker() {
     };
     let released = |lease: LeaseId| {
         let gone = ReleaseReason::ClientGone;
-        assert!(LeasesStore::released(&*store, GATEWAY, lease, None, gone));
+        assert!(MemoryStore::released(&store, GATEWAY, lease, None, gone));
     };
     let (_, keyless) = leased(1, None);
     assert_eq!(keys(), [0; 5], "a request with no key counts for none");
@@ -418,7 +418,7 @@ fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
     let [p0, p1] = side(Role::Prefill, ["p0", "p1"]);
     let [d0, d1] = side(Role::Decode, ["d0", "d1"]);
     member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     // The second prefill and the second decode hold a lease each: the rule
     // places a new key on the first of each side.
@@ -487,7 +487,7 @@ fn a_decode_call_behind_an_encode_request_hands_its_sides_key_on_at_its_rules_ca
     let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
     let decodes = ["d0", "d1"].map(|name| member(&store, &objects, name, Role::Decode, PUSHING));
     member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let leased = |n: u8, later: bool| {
         let mut frame = keyed(encode_frame(n, 1), 7);

@@ -13,7 +13,7 @@ use smg_grand_central::{
             GatewayFrame, Hello,
         },
     },
-    store::{GatewayId, LeaseRecord, LeaseState, LeasesStore, PickRecord},
+    store::{GatewayId, LeaseRecord, LeaseState, PickRecord},
     tracking::{Lease, LeaseId},
 };
 use tokio::{

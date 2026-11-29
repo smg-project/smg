@@ -58,7 +58,7 @@ use crate::{
             self, controller_frame, gateway_frame::Frame, grand_central_client::GrandCentralClient,
         },
     },
-    store::{HealthSink, LeaseState, LeasesStore, LookOutcome},
+    store::{LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,
 };
 
@@ -74,7 +74,7 @@ struct Bed {
     standing: watch::Sender<ElectionObservation>,
     shared: Arc<Shared>,
     /// The store the bed's own `journaled_at` made, which the state holds.
-    store: Arc<crate::store::MemoryStore>,
+    store: Arc<MemoryStore>,
     addr: SocketAddr,
     /// Aborted at its drop, at the case's end.
     _serving: JoinSet<Result<(), Error>>,
@@ -1128,8 +1128,7 @@ async fn the_lifecycles_three_frames_are_applied_by_the_session() {
         )
     );
     let behind = Instant::now();
-    let state =
-        |id: u64| LeasesStore::get(&*store, gateway, LeaseId(id)).map(|record| record.state);
+    let state = |id: u64| MemoryStore::get(&store, gateway, LeaseId(id)).map(|record| record.state);
     assert!(
         matches!(state(1), Some(LeaseState::Dispatched { at }) if t0 <= at && at <= behind),
         "{:?}",
@@ -1161,7 +1160,7 @@ async fn a_lifecycle_frame_under_a_closed_fence_is_not_applied() {
     assert_eq!(session.frame().await, not_leader(2, 1, ""));
     assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         Some(LeaseState::ISSUED),
         "a fenced replica releases nothing"
     );
@@ -1182,8 +1181,7 @@ async fn a_replaced_sessions_frame_is_not_applied() {
     for id in 1..=3 {
         store.issue(lease(gateway, id, now)).expect("a lease");
     }
-    let state =
-        |id: u64| LeasesStore::get(&*store, gateway, LeaseId(id)).map(|record| record.state);
+    let state = |id: u64| MemoryStore::get(&store, gateway, LeaseId(id)).map(|record| record.state);
     let seat = bed
         .shared
         .gateways
@@ -1279,7 +1277,7 @@ async fn a_lifecycle_frame_under_a_floor_above_the_term_is_not_applied() {
         )
     );
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         Some(LeaseState::ISSUED),
         "a frame the floor refuses is not applied"
     );
@@ -1332,7 +1330,7 @@ async fn a_hand_given_back_hands_on_for_its_gateway() {
     hand.back();
     hand.released(&a_released(1)).expect("the frame reads");
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         None,
         "the release reached the gateway's lease"
     );
@@ -1373,7 +1371,7 @@ async fn a_sessions_end_applies_its_frame_at_a_watched_file_while_its_decider_wa
     );
     assert_eq!(place.look(), LookOutcome::Quiet, "no frame waited");
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         None,
         "the release was applied"
     );

@@ -289,7 +289,7 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
             ..facts(key, 1)
         };
         let id = replica.register(stated, None);
-        let row = replica.store.get(id).expect("the registered row");
+        let row = replica.store.row(id).expect("the registered row");
         replica
             .objects
             .connect_row(&replica.store, id, row.revision);
@@ -413,7 +413,7 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
         panic!("the first registration is a join: {wrote:?}");
     };
     // Its checks are on: its connect signal makes the first life ready.
-    let row = replica.store.get(first).expect("the registered row");
+    let row = replica.store.row(first).expect("the registered row");
     replica
         .objects
         .connect_row(&replica.store, first, row.revision);

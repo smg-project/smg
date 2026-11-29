@@ -61,7 +61,7 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow, WorkersStore},
+    store::{MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
 };
 
 mod host_count;
@@ -566,7 +566,7 @@ impl<G: Generation> Objects<G> {
     /// Return how many objects were laid again: none where no keeper was
     /// handed in, where no row dials the address, or where each object
     /// there holds what its row takes.
-    pub fn lay_again<S: WorkersStore + ?Sized>(&self, store: &S, facts: &WorkerFacts) -> usize {
+    pub fn lay_again(&self, store: &MemoryStore, facts: &WorkerFacts) -> usize {
         let _turn = self.turn.lock();
         if self.credentials.is_none() {
             return 0;
@@ -717,9 +717,9 @@ impl<G: Generation> Objects<G> {
     /// ahead of `write` ([`RegistrationInFlight`]), and its caller tries
     /// again. A registration that states no worker keeps nothing and
     /// writes all the same, and so does one over a holder with no keeper.
-    pub(super) fn register_keeping<S: WorkersStore + ?Sized>(
+    pub(super) fn register_keeping(
         &self,
-        store: &S,
+        store: &MemoryStore,
         stated: Option<(&WorkerFacts, Option<String>)>,
         (url, over): (&str, Option<&Arc<dyn Worker>>),
         write: impl FnOnce() -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>,
@@ -948,7 +948,7 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
-    fn reconcile<S: WorkersStore + ?Sized>(&self, store: &S, rows: &[WorkerRow]) {
+    fn reconcile(&self, store: &MemoryStore, rows: &[WorkerRow]) {
         let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
         let gone: Vec<WorkerId> = self
             .held
@@ -1045,7 +1045,7 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Lay `row`'s object: one built from the row.
-    fn lay<S: WorkersStore + ?Sized>(&self, store: &S, row: &WorkerRow) {
+    fn lay(&self, store: &MemoryStore, row: &WorkerRow) {
         self.put(store, row, self.build(row));
     }
 
@@ -1113,7 +1113,7 @@ impl<G: Generation> Objects<G> {
     /// again under another address lays its rows in order: the first's
     /// object ends, and the last stands until a later row of the cut takes
     /// its address.
-    fn put<S: WorkersStore + ?Sized>(&self, store: &S, row: &WorkerRow, object: Arc<dyn Worker>) {
+    fn put(&self, store: &MemoryStore, row: &WorkerRow, object: Arc<dyn Worker>) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
