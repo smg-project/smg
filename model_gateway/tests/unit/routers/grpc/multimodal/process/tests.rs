@@ -409,11 +409,11 @@ fn video_sampling_reads_the_processors_config() {
     }
 }
 
-/// A count of frames the request states goes ahead of the engine start's for
-/// every family whose placement reads a frame budget, and moves no family
-/// whose placement reads none.
+/// A count of frames the request states lowers the frame budget in force (the
+/// engine start's, else the family's own) for every family sampled as
+/// [`FrameSampling::UpTo`], never raises it, and moves no other placement.
 #[test]
-fn a_requests_frame_count_goes_ahead_of_the_starts_budget() {
+fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
     let registry = ModelRegistry::new();
     let mut budgeted = 0;
     for name in registry.spec_names() {
@@ -432,13 +432,27 @@ fn a_requests_frame_count_goes_ahead_of_the_starts_budget() {
         let placement =
             |start, request| video_sampling(spec, &config, start, None, None, request).1;
         let own = placement(None, None);
+        let FrameSampling::UpTo {
+            max_frames: own_budget,
+        } = own
+        else {
+            // No budget a count lowers: no count moves the placement.
+            let started = placement(Some(16), None);
+            for request in [Some(1), Some(60_000)] {
+                assert_eq!(placement(Some(16), request), started, "{name}: {request:?}");
+            }
+            continue;
+        };
+        budgeted += 1;
 
         // (the start's budget, the request's count, the budget in force)
         for (start, request, budget) in [
             (Some(16), None, 16),
-            (None, Some(8), 8),
             (Some(16), Some(8), 8),
-            (Some(16), Some(64), 64),
+            (Some(16), Some(16), 16),
+            (Some(16), Some(64), 16),
+            (None, Some(1), 1),
+            (None, Some(60_000), own_budget.min(60_000)),
         ] {
             assert_eq!(
                 placement(start, request),
@@ -446,7 +460,6 @@ fn a_requests_frame_count_goes_ahead_of_the_starts_budget() {
                 "{name}: {start:?} {request:?}"
             );
         }
-        budgeted += usize::from(placement(None, Some(8)) != placement(None, Some(64)));
     }
     assert!(budgeted > 0, "no family's placement reads a frame budget");
 }

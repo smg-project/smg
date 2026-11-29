@@ -362,9 +362,12 @@ pub(crate) async fn process_multimodal_plan(
 /// the request states (`request_fps`) goes ahead of the rate the engine's
 /// start states (`start_fps`), and that ahead of the config's: it is the
 /// default of the plan's clips, and a part's own rate still wins. A count of
-/// frames the request states (`request_frames`) goes ahead of the engine
-/// start's (`frame_budget`) the same way, for the placements that read a
-/// budget ([`FrameSampling::with_frame_budget`]) and for no other.
+/// frames the request states (`request_frames`) lowers the budget in force
+/// (the engine start's `frame_budget`, else the family's own) of
+/// [`FrameSampling::UpTo`] and never raises it: a count at or above that
+/// budget changes nothing. [`FrameSampling::UpToThenRate`] keeps its budget:
+/// a lower one stops the rate from sampling a clip the loader kept whole,
+/// which can give more frames.
 fn video_sampling(
     spec: &dyn ModelProcessorSpec,
     model_config: &MultimodalModelConfig,
@@ -374,12 +377,22 @@ fn video_sampling(
     request_frames: Option<usize>,
 ) -> (Option<f64>, FrameSampling) {
     let config = preprocessor_config_for(model_config, Modality::Video);
+    let sampling = spec
+        .video_frame_sampling_with(config)
+        .with_frame_budget(frame_budget);
+    let lowered = match (&sampling, request_frames) {
+        (FrameSampling::UpTo { max_frames }, Some(count)) => (1..*max_frames).contains(&count),
+        _ => false,
+    };
     (
         request_fps
             .or(start_fps)
             .or_else(|| spec.default_video_sample_fps_with(config)),
-        spec.video_frame_sampling_with(config)
-            .with_frame_budget(request_frames.or(frame_budget)),
+        if lowered {
+            sampling.with_frame_budget(request_frames)
+        } else {
+            sampling
+        },
     )
 }
 
