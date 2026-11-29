@@ -241,10 +241,10 @@ impl Link {
     /// The answer rides the session that stands. With no session it is not
     /// sent and does not wait, also while a dial waits for its welcome: the
     /// next hello built states what the holder runs, and the controller
-    /// pushes again where that is not its own. A hello that left ahead of
-    /// the answer states the generation before it, so the holder can read a
-    /// push of the generation it already runs. An answer that meets a full
-    /// queue ends the session, as a report does.
+    /// pushes its document behind that hello's welcome, whatever the hello
+    /// states. So the holder can read a push of the generation it already
+    /// runs. An answer that meets a full queue ends the session, as a
+    /// report does.
     pub fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
         self.shared.spec_ack(generation, taken);
     }

@@ -93,7 +93,9 @@
 //!   engine over worker objects, and `worker-host`, so every controller
 //!   keeps its worker objects, probes them and reads cache events.
 //! - Behind the `client` feature, the gateway's side of the controller's
-//!   protocol (`client`). The reference client (`service::client::Client`) asks
+//!   protocol (`client`). `service::client::apply_pushes` has each policy
+//!   document a controller pushes put in force on the host's own engine.
+//!   The reference client (`service::client::Client`) asks
 //!   one request at a time, reports its lifecycle and watches workers'
 //!   rows, with a blocking form. A host's requests share `service::client::Link`
 //!   for concurrent asks on one decide stream and reports on one session.
