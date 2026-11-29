@@ -8,7 +8,8 @@
 //! three registration calls, the watch of the worker rows
 //! ([`watch_workers`]) and the operators' snapshot of those rows and of
 //! the spec's status ([`snapshot`]), and Explain reads its deciders' recent
-//! samples. A controller given a spec source serves
+//! samples. A standby serves that watch too, while it is synced with its
+//! leader's log. A controller given a spec source serves
 //! `GetPolicySpec` on the control scope, and `ApplyPolicySpec` and
 //! `RollbackPolicySpec` beside it where it leads. Every other call is
 //! refused:
@@ -105,8 +106,14 @@ const NO_TERM_LED: &str =
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
 
-/// A watch's refusal by a replica that does not lead.
-const FOLLOWS_NO_LOG: &str = "this replica does not lead and follows no leader's log";
+/// A watch's refusal by a replica that does not lead and is not synced
+/// with a leader's log: a standby behind its leader, and a replica that
+/// follows none.
+const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
+
+/// The operators' snapshot's refusal by a replica that does not lead.
+const STANDBY_SNAPSHOT: &str =
+    "this replica does not lead: a standby's snapshot is not served by this build";
 
 /// The path the transport routes the `Decide` call by.
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
@@ -403,6 +410,13 @@ impl Shared {
         self.lag.read(now)
     }
 
+    /// Whether this replica is synced with the leader it follows at `now`,
+    /// by that read of its lag ([`Self::sync`]): what a standby serves a
+    /// watch of the rows under, and its `Leader` answer says `synced` by.
+    pub(crate) fn synced(&self, now: Instant) -> bool {
+        self.sync(now).is_some_and(|(_, lapse)| lapse.synced())
+    }
+
     /// The term this replica leads under at `now`, once its store leads it
     /// ([`Leadership::led`]).
     ///
@@ -463,16 +477,17 @@ impl Shared {
     }
 
     /// Opens a watch of the worker rows for `by`, admitted under `term`,
-    /// from `start` and for `models`. The stream reads this state's store,
-    /// worker objects, feed and fence, and takes its place among the feed's
-    /// readers ([`watch_workers::open`]).
+    /// from `start` and for `models`: the term this replica leads, or none
+    /// on a standby that is synced with its leader's log. The stream reads
+    /// this state's store, worker objects, feed and fence, and takes its
+    /// place among the feed's readers ([`watch_workers::open`]).
     ///
     /// # Errors
     ///
     /// The readers' refusal of a watch past one of their ceilings.
     pub(crate) fn watch(
         &self,
-        term: u64,
+        term: Option<u64>,
         by: &Principal,
         start: Start,
         models: &[String],
@@ -738,6 +753,21 @@ pub(crate) fn not_leader(code: Code, message: impl Into<String>, leader_address:
     Status::with_details(code, message, details.encode_to_vec().into())
 }
 
+/// The status of a call that needs a led store and found none
+/// ([`Shared::led`]). A replica that does not lead refuses under `code`
+/// with `message`: the details are the `google.rpc.Status` that says both
+/// again and holds the `NotLeader` ([`not_leader`]). A replica whose store
+/// does not lead the term its fence shows answers `UNAVAILABLE`, by which
+/// of the three it is.
+fn not_led(refused: NotLed, code: Code, message: &'static str) -> Status {
+    match refused {
+        NotLed::Store(NotLeading::NotYet) => Status::unavailable(NOT_IN_TERM),
+        NotLed::Store(NotLeading::Follows(_)) => Status::unavailable(NO_TERM_LED),
+        NotLed::Store(NotLeading::Past(_)) => Status::unavailable(TAKE_OVER),
+        NotLed::Elsewhere { holder } => not_leader(code, message, holder),
+    }
+}
+
 /// One listener's instance of the service.
 pub(crate) struct Service {
     /// The scopes this listener mounts.
@@ -834,36 +864,45 @@ impl Service {
     /// told to retry.
     /// So a call that reads this guard is not served under a term the store
     /// does not lead: a membership write, a spec write, its dry run and a
-    /// rollback, a standby's stream and its snapshot here, a watch's open
-    /// and the operators' snapshot through [`Service::watched`]. A session
-    /// and a `Decide` read the fence alone.
+    /// rollback, a standby's stream and its snapshot here, the operators'
+    /// snapshot through [`Service::watched`] and a watch's open on a
+    /// replica that leads through [`Service::followed`]. A session and a
+    /// `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
         self.led(now, Code::FailedPrecondition, "this replica does not lead")
     }
 
-    /// The term a read of the rows is served under at `now`: a watch's
-    /// open, and the operators' snapshot. A standby serves one once it
-    /// follows the leader's log; none does in this build, so a replica that
-    /// does not lead is a standby not yet synced: `UNAVAILABLE`, with the
-    /// `NotLeader` a write's refusal carries, in the same form.
+    /// The term the operators' snapshot is served under at `now`. A standby
+    /// serves none in this build, so a replica that does not lead refuses
+    /// it as a standby not yet synced: `UNAVAILABLE`, with the `NotLeader`
+    /// a write's refusal carries, in the same form.
     fn watched(&self, now: Instant) -> Result<u64, Status> {
-        self.led(now, Code::Unavailable, FOLLOWS_NO_LOG)
+        self.led(now, Code::Unavailable, STANDBY_SNAPSHOT)
+    }
+
+    /// What a watch of the rows opens under at `now`: the term this replica
+    /// leads, once its store leads it, or none on a standby that is synced
+    /// with its leader's log ([`Shared::synced`]). A standby that is not
+    /// synced refuses the open under the code it refuses the operators'
+    /// snapshot under ([`Service::watched`]), and names the leader it knows.
+    fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
+        match self.shared.led(now) {
+            Ok(term) => Ok(Some(term)),
+            Err(NotLed::Elsewhere { .. }) if self.shared.synced(now) => Ok(None),
+            Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
+        }
     }
 
     /// The term this replica leads under at `now`, once its store leads it
     /// ([`Shared::led`]): one read of the log
     /// ([`Log::leads`](crate::service::replication::Log::leads)), whose
     /// refusal says whether it is a moment or the whole lead. A replica
-    /// that does not lead refuses under `code` with `message`: the details
-    /// are the `google.rpc.Status` that says both again and holds the
-    /// `NotLeader`.
+    /// that does not lead refuses under `code` with `message`
+    /// ([`not_led`]).
     fn led(&self, now: Instant, code: Code, message: &'static str) -> Result<u64, Status> {
-        self.shared.led(now).map_err(|refused| match refused {
-            NotLed::Store(NotLeading::NotYet) => Status::unavailable(NOT_IN_TERM),
-            NotLed::Store(NotLeading::Follows(_)) => Status::unavailable(NO_TERM_LED),
-            NotLed::Store(NotLeading::Past(_)) => Status::unavailable(TAKE_OVER),
-            NotLed::Elsewhere { holder } => not_leader(code, message, holder),
-        })
+        self.shared
+            .led(now)
+            .map_err(|refused| not_led(refused, code, message))
     }
 
     /// The `Leader` call's answer at `now`: [`Shared::leader`] under the
@@ -1042,7 +1081,7 @@ impl GrandCentral for Service {
         request: Request<proto::WatchWorkersRequest>,
     ) -> Result<Response<Self::WatchWorkersStream>, Status> {
         let by = self.admit(Call::WatchWorkers, &request)?;
-        let term = self.watched(Instant::now())?;
+        let term = self.followed(Instant::now())?;
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
@@ -1084,8 +1123,8 @@ impl GrandCentral for Service {
 
     /// The operators' read of what this replica holds ([`snapshot`]): the
     /// slices this build serves, redacted, under the term this replica
-    /// leads. A replica that does not lead refuses it as it refuses a
-    /// watch's open. The request's own rules come behind the lead, each
+    /// leads. A replica that does not lead refuses it, synced with its
+    /// leader or not. The request's own rules come behind the lead, each
     /// field refused by its name, the spec slice of a controller with no
     /// spec source among them, and a refused request takes no turn. One
     /// snapshot is taken at a time, off the runtime's workers

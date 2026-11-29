@@ -122,9 +122,10 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     assert!(status.workers.is_empty() && status.spec.is_some());
 }
 
-/// A replica that does not lead serves no snapshot: it refuses as it
-/// refuses a watch's open, with the `NotLeader` that names the holder,
-/// before it reads the request's fields.
+/// A replica that does not lead serves no snapshot: it refuses as a
+/// standby that is not synced refuses a watch's open, with the
+/// `NotLeader` that names the holder, before it reads the request's
+/// fields.
 #[tokio::test]
 async fn a_replica_that_does_not_lead_serves_no_snapshot() {
     use proto::snapshot_request::Slice;
@@ -138,7 +139,7 @@ async fn a_replica_that_does_not_lead_serves_no_snapshot() {
         let refused = control.get_snapshot(request).await.expect_err("refused");
         assert_eq!(
             (refused.code(), refused.message()),
-            (Code::Unavailable, super::super::FOLLOWS_NO_LOG)
+            (Code::Unavailable, super::super::STANDBY_SNAPSHOT)
         );
         let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
         let [detail] = details.details.as_slice() else {

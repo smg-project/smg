@@ -276,7 +276,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Any gRPC listener | `Leader` | The known leader, its address and its term. |
 | Gateway | `Session` | A gateway's session: its hello, then its dispatch, completion, release and veto frames. |
 | Gateway | `Decide` | A bidirectional stream of decisions for a present gateway. |
-| Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. |
+| Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
@@ -309,6 +309,12 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - Resume from a term and sequence. A position outside the retained history can require a new snapshot.
 - The service refuses `with_needs`.
+- A standby serves the watch while its `Leader` answer says `synced`. It tells the leader's rows and events at the leader's positions and terms, as it applies them.
+- A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
+- A watch that resumes from a position its standby has not applied yet is held until the standby applies it. A position that standby's log cannot reach gets `SnapshotRequired`.
+- A watch on a standby stays open while the standby falls behind or its leader changes. It ends with `SnapshotRequired` when the standby is restored from a snapshot.
+- A standby that is cut off from its leader tells its open watches nothing. A watcher cannot tell that silence from no change: it reads `synced` in the `Leader` answer of the replica it watches.
+- A standby that takes the lead keeps its open watches. They end with `ABORTED` when it stops leading, as a leader's do, and when the replica stops.
 
 **The worker calls.**
 

@@ -17,13 +17,14 @@
 //! so the case asks keys the ring places and gives each lease up as it
 //! goes.
 //!
-//! No call reads a following standby's rows from outside its process. The
-//! traffic runs until the standby reads synced and has applied, on two
+//! The traffic runs until the standby reads synced and has applied, on two
 //! readings a poll apart, a frame younger than the fleet's last
 //! registration: frames are applied in the log's order, so the fleet's rows
-//! stand behind them. The standby listens at a second loopback address,
-//! which a Linux host answers with no alias made: the binary is Linux's.
-//! The pair's replication port is one of the pairs' own numbers
+//! stand behind them. A gateway's watch at the standby then reads those
+//! rows, stands through the kill and the take, and is told the promoted
+//! standby's own registration. The standby listens at a second loopback
+//! address, which a Linux host answers with no alias made: the binary is
+//! Linux's. The pair's replication port is one of the pairs' own numbers
 //! ([`pair::ports`]): the leader's own bind takes it, where nothing holds
 //! it on the standby's address ([`pair::free`]).
 #![cfg(target_os = "linux")]
@@ -516,6 +517,38 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 
         let led = gateway.term_floor();
 
+        // A gateway that follows the standby holds the fleet there: the
+        // rows its leader registered, under the ids the leader gave them,
+        // at a place the leader wrote.
+        let channel = Channel::from_shared(format!("http://{}", standby.gateway))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the standby's gateway listener accepts");
+        let mut watch = Request::new(proto::WatchWorkersRequest::default());
+        watch
+            .metadata_mut()
+            .insert("x-smg-principal", AsciiMetadataValue::from_static(GATEWAY));
+        let mut followed = GrandCentralClient::new(channel)
+            .watch_workers(watch)
+            .await
+            .expect("a synced standby serves the watch")
+            .into_inner();
+        let mut told = async || {
+            tokio::time::timeout(ROOM, followed.message())
+                .await
+                .expect("an event inside the room")
+                .expect("the watch at the standby stands")
+                .expect("an event, not the stream's end")
+        };
+        let page = told().await;
+        let Some(Event::Snapshot(rows)) = &page.event else {
+            panic!("a snapshot first: {page:?}");
+        };
+        let held: HashSet<u64> = rows.workers.iter().map(|row| row.id).collect();
+        assert_eq!(held, workers.iter().copied().collect::<HashSet<u64>>());
+        assert!(rows.last && (1..=led).contains(&page.term), "{page:?}");
+
         // The kill, between two asks of the traffic: the leader's process
         // is gone with its lease unreleased, and the ask that follows is
         // answered by nobody.
@@ -607,6 +640,22 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             polled,
             "a promoted standby's own load monitor polls every engine"
         );
+
+        // The watch opened at the standby stood through the kill and the
+        // take: it tells the promoted standby's own registration, under
+        // the term that replica leads.
+        let (engine, stop) = mock_engine(1).await.expect("a mock engine");
+        served.push(stop);
+        let late = through_the_door(&mut door, engine)
+            .await
+            .expect("the promoted standby's door takes a worker");
+        let registered = loop {
+            let event = told().await;
+            if matches!(&event.event, Some(Event::Registered(row)) if row.id == late) {
+                break event;
+            }
+        };
+        assert_eq!(registered.term, gateway.term_floor());
 
         standby.terminate().expect("the stop's signal");
         let stopped = standby.exited().expect("the promoted standby stops");
