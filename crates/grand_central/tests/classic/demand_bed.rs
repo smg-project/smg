@@ -399,9 +399,10 @@ impl Bed {
     ///
     /// A host's rule is its whole test of a worker for the request, so the
     /// rule stated here takes a worker that `takes` names and that meets
-    /// `demands`. The engine is stated the demands too: a request they
-    /// leave nobody is shed under the demand's own name, and the rule is
-    /// not asked.
+    /// `demands`. `takes` holds one answer for each worker of the list, in
+    /// the list's order, and a rule of another length is refused. The
+    /// engine is stated the demands too: a request they leave nobody is
+    /// shed under the demand's own name, and the rule is not asked.
     ///
     /// The answer has the shape of [`Self::answer`]'s, over as many
     /// placements: the set of the workers they named, and not how often
@@ -420,6 +421,13 @@ impl Bed {
         let Kept::Standing(engine) = self.engine else {
             return Err("a request by rule on a bed whose engine does not stand".to_string());
         };
+        if takes.len() != self.list.len() {
+            return Err(format!(
+                "a rule of length {} on a list of length {}",
+                takes.len(),
+                self.list.len()
+            ));
+        }
         let mut constraints = Constraints::default();
         constraints.wire_modes = wires;
         constraints.demands = demands;
@@ -428,8 +436,7 @@ impl Bed {
             let place = self.list.iter().position(|own| own.url() == worker.url());
             place.is_some_and(|place| {
                 let facts = &self.facts[place];
-                takes.get(place).copied().unwrap_or(false)
-                    && demands.met_by(facts.vision, facts.demands)
+                takes[place] && demands.met_by(facts.vision, facts.demands)
             })
         };
         let mut placed = BTreeSet::new();

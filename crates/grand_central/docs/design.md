@@ -4115,9 +4115,9 @@ On main: 21 sheets, 539 lines.
 A replay of all seventeen decision sheets through `InProcess` over worker objects is in work and not on main yet. On main seven sheets and 31 lines of `prefix_hash` replay through it. The seven are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (52 lines), `pair_named` (23 lines) and `pair_sticky` (25 lines).
 
 The replay in work was run locally on 2026-11-22, on main (`096c0f5ea`), over the 408 lines that
-recorded a decision then. They are 397 of the 465 of point 1 below, and the 11 of a rank sheet that
-has left with its rule. The engine answers 286 as classic recorded and 28 differently, and 94
-cannot be asked yet.
+recorded a decision then. They are 397 of the 465 lines that point 1 below counts today, and the 11
+of a rank sheet that has left with its rule. The engine answers 286 as classic recorded and 28
+differently, and 94 cannot be asked yet.
 
 Of the 94, 25 are declined because the request states a hard demand, 16 need a
 word a request cannot state, 52 are encode requests and 1 is refused at validation. Runs with

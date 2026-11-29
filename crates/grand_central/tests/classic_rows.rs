@@ -820,6 +820,36 @@ fn the_classic_media_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+/// A replayed rule states one answer for each worker of its list. The bed
+/// refuses a rule of another length, a shorter one and a longer one, and
+/// answers a rule of the list's length by its places.
+#[test]
+fn a_replayed_rule_is_held_to_the_length_of_its_list() {
+    use classic::demand_bed::{pool_refusal, Answer, Bed, Pooled, State};
+    use smg_grand_central::engine::{DemandFacts, Demands, WireModes};
+
+    let pooled: Vec<Pooled> = (0..2)
+        .map(|_| Pooled {
+            wire_modes: WireModes::GRPC,
+            state: State::Free,
+            vision: false,
+            facts: DemandFacts::default(),
+        })
+        .collect();
+    let bed = Bed::standing(false, &pooled).expect("a bed of two workers");
+    let by_rule = |takes: &[bool]| {
+        bed.answer_by_rule(Demands::default(), WireModes::NONE, takes, pool_refusal)
+    };
+    for takes in [&[true][..], &[true, false, true][..]] {
+        let length = takes.len();
+        assert_eq!(
+            by_rule(takes),
+            Err(format!("a rule of length {length} on a list of length 2"))
+        );
+    }
+    assert_eq!(by_rule(&[false, true]), Ok(Answer::Placed([1].into())));
+}
+
 #[test]
 fn the_classic_context_window_rows_replay_answer_for_answer() {
     let (rows, defects) = replay_sheet(classic::context_window::INLINE, "the inline rows");

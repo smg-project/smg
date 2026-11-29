@@ -21,9 +21,14 @@ use super::super::classic_hard_demand_rows::{
     hinted_rows, media_pools_asked_hinted, recorded, Placer,
 };
 
-/// The code of the refusal a hinted request gets where no worker that may
-/// take its references applies hints.
+/// The code of the refusal a hinted request gets where workers may take
+/// its references and none of them applies hints.
 const HINTS_NOT_APPLIED: &str = "multimodal_hint_unsupported_in_worker_mode";
+
+/// A recorded object's list under `key`, empty where it holds none.
+fn list<'a>(of: &'a Value, key: &str) -> &'a [Value] {
+    of[key].as_array().map_or(&[][..], Vec::as_slice)
+}
 
 /// The media sheet as it is checked in.
 fn kept_sheet() -> Value {
@@ -39,10 +44,9 @@ fn kept_sheet() -> Value {
 /// on that apply no hints, how many were placed, and how many were refused
 /// with the hints' own 400.
 fn hinted_answers(row: &Value) -> (Vec<u64>, usize, usize) {
-    let list = |key: &str| row[key].as_array().map_or(&[][..], Vec::as_slice);
-    let workers = list("workers");
+    let workers = list(row, "workers");
     let (mut strays, mut placed, mut refused) = (Vec::new(), 0, 0);
-    for (request, answer) in list("requests").iter().zip(list("answers")) {
+    for (request, answer) in list(row, "requests").iter().zip(list(row, "answers")) {
         if request["hints"] != true {
             continue;
         }
@@ -104,7 +108,7 @@ async fn grand_central_answers_a_hinted_request_as_the_sheet_holds_it() {
 
 /// How many of a recorded row's answers hold `key`.
 fn answers_with(row: &Value, key: &str) -> usize {
-    let answers = row["answers"].as_array().map_or(&[][..], Vec::as_slice);
+    let answers = list(row, "answers");
     answers.iter().filter(|kept| !kept[key].is_null()).count()
 }
 
@@ -116,12 +120,15 @@ fn answers_with(row: &Value, key: &str) -> usize {
 /// and no other: the two are held to each other.
 ///
 /// A pool over on every worker a request may take is steered by a draw
-/// among them, as the sheet's own steered rows are: a request is placed
-/// often enough to reach each.
+/// among them, as the sheet's own steered rows are. Each answer is then a
+/// sample of one set: where this case steers a request between two
+/// workers, its 48 placements miss one of them with a chance of 2^-47.
 #[tokio::test]
 async fn grand_central_answers_a_hinted_request_over_each_media_pool_as_the_gateway_does() {
     let rows = media_pools_asked_hinted();
-    let pools = kept_sheet()["rows"].as_array().map_or(0, Vec::len);
+    let sheet = kept_sheet();
+    let kept = list(&sheet, "rows");
+    let pools = kept.len();
     assert!(pools > 2, "the pools of the media sheet");
     assert_eq!(rows.len(), 2 * pools, "each pool of the sheet, twice");
     let (mut placed, mut refused) = (0, 0);
@@ -131,13 +138,33 @@ async fn grand_central_answers_a_hinted_request_over_each_media_pool_as_the_gate
         let classic = recorded(row, Placer::Classic).await;
         let engine = recorded(row, Placer::Engine).await;
         assert_eq!(engine, classic, "{name} (pool {at}): with Grand Central on");
-        let list = |key: &str| classic[key].as_array().map_or(&[][..], Vec::as_slice);
-        let asked = list("requests");
+        let asked = list(&classic, "requests");
+        let pins: Vec<_> = asked
+            .iter()
+            .map(|request| request["references"].as_str())
+            .collect();
         assert!(
-            asked.len() == 3 && asked.iter().all(|request| request["hints"] == true),
-            "{name} (pool {at}): three hinted requests"
+            pins == [Some("any"), Some("only"), Some("never")]
+                && asked.iter().all(|request| request["hints"] == true),
+            "{name} (pool {at}): a hinted request under each pin, not {pins:?}"
         );
-        let workers = list("workers");
+        // Each pool stands twice, in the sheet's order: as its row states
+        // it, then with the hints' label on every worker.
+        let stated = &kept[at / 2];
+        assert_eq!(stated["name"], name, "pool {at}: in the sheet's order");
+        let workers = list(&classic, "workers");
+        let labelled = |worker: &Value| worker["mm_item_hints"] == "true";
+        if at % 2 == 0 {
+            assert_eq!(
+                classic["workers"], stated["workers"],
+                "{name} (pool {at}): the pool as its row states it"
+            );
+        } else {
+            assert!(
+                workers.iter().all(labelled),
+                "{name} (pool {at}): the hints' label on every worker"
+            );
+        }
         down |= workers.iter().any(|worker| worker["state"] == "down");
         over |= workers.iter().any(|worker| worker["state"] == "over");
         placed += answers_with(&classic, "placed");
