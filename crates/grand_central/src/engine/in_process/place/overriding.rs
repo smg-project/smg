@@ -49,6 +49,10 @@ impl InProcess {
     ///   name is empty and one no binding takes. So is one over a pair's
     ///   two lists or an encode request's three.
     ///
+    /// The call reads the document in force once. The name is looked up in
+    /// that document, and the request is decided under it. A document put
+    /// in force behind that read decides the calls that come after.
+    ///
     /// The placement names the profile that decided
     /// ([`Placement::profile`]), and so does a decision the engine kept of
     /// the request ([`Self::explained`]). A word of the request's lease
@@ -89,15 +93,13 @@ impl InProcess {
         let engine = document.spec.engine();
         let binding = engine.binding_position(request.model, request.phase());
         let named = match binding.map(|binding| document.named(binding, profile)) {
-            Some(Ok(Some(named))) => named,
+            Some(Ok(named)) => named,
             Some(Err(_)) => return Err(declined(PROFILE_OVERRIDE)),
-            // No binding takes the request, its binding is locked, or it
-            // names the binding's own profile.
-            None | Some(Ok(None)) => return self.place(request),
+            None => None,
         };
         // The fill of a list's cell stands under the engine's catch, as a
         // decision's does.
-        if let Some(list) = list {
+        if let (Some(_), Some(list)) = (named, list) {
             let in_force = self.under(&document);
             let read = self.caught(|| {
                 in_force.members_of(list);
@@ -105,9 +107,15 @@ impl InProcess {
             });
             read.map_err(Unplaced::Refused)?;
         }
-        let own = self.under(named);
+        // No binding takes the request, its binding is locked, or it names
+        // the binding's own profile: the document read above decides it, by
+        // the road [`Self::place`] takes under that document. A second read
+        // could find another document in force, whose binding names another
+        // profile.
+        let decides = named.unwrap_or(&document);
+        let own = self.under(decides);
         match list {
-            Some(list) if named.spec.names_target() => target::single(own, request, list),
+            Some(list) if decides.spec.names_target() => target::single(own, request, list),
             list => single(own, request, list, &mut Call::default()),
         }
     }

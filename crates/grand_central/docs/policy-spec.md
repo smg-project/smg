@@ -618,7 +618,7 @@ A request that names no profile is decided by `chat`.
 
 - A named request is decided as the same spec would decide it with the binding's `profile` written as that name.
 - The binding's `sessions`, `routing_key`, `overload` and `shadow` stay. A key keeps its pins under either profile.
-- A request may name any profile of the spec that the binding could name. It cannot name one the validator would refuse there, such as a profile that a binding names as its `shadow`.
+- A request may name any profile of the spec that the binding could name. It cannot name one the validator would refuse there, such as a profile that a binding names as its `shadow`. The validator says why for the same spec with the binding's `profile` written as that name.
 - A name the binding cannot take declines the request under `profile-override`. The request takes the profile it names or none.
 - An empty name names no profile, and so does the binding's own profile's name.
 - A placement and a kept decision name the profile that decided.

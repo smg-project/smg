@@ -396,7 +396,7 @@ pub struct StageRegistry {
     /// pair's side from its profile is in no build of that host.
     lifecycle: bool,
     /// Whether the host hands the engine the profile a request names
-    /// ([`Self::naming_profiles`]).
+    /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
@@ -481,7 +481,10 @@ impl StageRegistry {
     ///
     /// The validator takes a binding that says `override: allowed` over
     /// this catalog. Over any other it refuses the word as not in this
-    /// build, so no host takes a word it does not keep.
+    /// build, so no host takes a word it does not keep. A build without
+    /// the `in-process` feature has no call that takes a name, and no
+    /// catalog that says so.
+    #[cfg(feature = "in-process")]
     #[must_use]
     pub fn naming_profiles(mut self) -> Self {
         self.names_profiles = true;

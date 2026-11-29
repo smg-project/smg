@@ -2107,9 +2107,11 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
 
 /// A binding that says `override: allowed` validates under the single plan
 /// in the build of a host that hands the engine the profile a request
-/// names, as its catalog says ([`StageRegistry::naming_profiles`]). In that
+/// names, as its catalog says (`StageRegistry::naming_profiles`). In that
 /// build the word is refused by the field's path under each plan of a
-/// pair, where one name says no side, with that reason.
+/// pair, where one name says no side, with that reason. A build without
+/// the engine over worker lists has no call that takes a name, and no
+/// catalog that says so.
 ///
 /// A host that hands no name refuses the word under every plan, in the
 /// words it was refused in before. The stock catalog is such a host's, and
@@ -2132,13 +2134,20 @@ fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
         Ok(_) => None,
         Err(other) => panic!("{plan}: refused as {other:?}"),
     };
-    let naming = StageRegistry::builtin().naming_profiles();
-    assert_eq!(lacks("single", &naming), None);
     let at = || "bindings[0].override".to_owned();
-    let pair = "a request that names its profile under the pd-pair plan";
-    let three = "a request that names its profile under the epd plan";
-    assert_eq!(lacks("pd-pair", &naming), Some((at(), pair)));
-    assert_eq!(lacks("epd", &naming), Some((at(), three)));
+    #[cfg(feature = "in-process")]
+    {
+        let naming = StageRegistry::builtin().naming_profiles();
+        assert_eq!(lacks("single", &naming), None);
+        let pair = "a request that names its profile under the pd-pair plan";
+        let three = "a request that names its profile under the epd plan";
+        assert_eq!(lacks("pd-pair", &naming), Some((at(), pair)));
+        assert_eq!(lacks("epd", &naming), Some((at(), three)));
+        for plan in ["single", "pd-pair", "epd"] {
+            let locked = bound(plan, "locked").validate_in(&naming, &[]);
+            assert!(locked.is_ok(), "{plan}");
+        }
+    }
     // A host that hands no name: the words of the build before, whatever
     // the plan.
     let unnamed = "the profile override header";
@@ -2154,7 +2163,7 @@ fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
     let said = format!("bindings[0].override: {unnamed} is not in this build");
     assert_eq!(printed, Some(said));
     for plan in ["single", "pd-pair", "epd"] {
-        for catalog in [&stock, &some, &naming] {
+        for catalog in [&stock, &some] {
             let locked = bound(plan, "locked").validate_in(catalog, &[]);
             assert!(locked.is_ok(), "{plan}");
         }

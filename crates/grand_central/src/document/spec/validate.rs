@@ -445,7 +445,7 @@ struct BindingContext<'a> {
     /// ([`matches_requests`]).
     matches_requests: bool,
     /// Whether the host hands the engine the profile a request names
-    /// ([`StageRegistry::naming_profiles`]).
+    /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
 }
 

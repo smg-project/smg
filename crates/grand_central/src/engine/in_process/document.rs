@@ -155,6 +155,13 @@ pub(in crate::engine) struct InForce {
     /// ([`Self::named`]). Empty under a document none of whose bindings
     /// says so: no decision of [`InProcess::place`] reads it.
     named: Box<[Named]>,
+    /// The number a calling thread keeps what is its own under: its count
+    /// toward a sample ([`super::sample`]) and its run of lease ids
+    /// ([`super::single`]). It is the document's own number. A document
+    /// held for a profile a request names ([`Self::named`]) states the
+    /// number of the document it is held beside. So a thread that takes
+    /// plain and named requests in turn starts neither over.
+    pub(super) thread_keeps_under: u64,
 }
 
 /// One profile a request may name under a binding that says
@@ -180,12 +187,17 @@ impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
+        let applied = next_applied();
         // A named profile's document is held as any document is, under a
-        // number of its own: a list's value is made under each.
+        // number of its own: a list's value is made under each. What a
+        // thread keeps of its own, it keeps under this document's number.
         let named = spec.take_named().into_iter().map(|named| Named {
             binding: named.binding,
             name: named.name,
-            document: named.spec.map(Self::of),
+            document: named.spec.map(|spec| Self {
+                thread_keeps_under: applied,
+                ..Self::of(spec)
+            }),
         });
         let named = named.collect();
         let samples = spec.engine().explain_sample() != 0;
@@ -206,9 +218,10 @@ impl InForce {
             samples,
             kept: Mutex::default(),
             spec,
-            applied: next_applied(),
+            applied,
             shadow_tables: OnceLock::new(),
             named,
+            thread_keeps_under: applied,
         }
     }
 

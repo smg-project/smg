@@ -2,7 +2,11 @@
 //! ([`InProcess::place_overriding`]).
 
 use super::*;
-use crate::{document::spec::Override, engine::decision::PROFILE_OVERRIDE};
+use crate::{
+    document::spec::Override,
+    engine::{decision::PROFILE_OVERRIDE, in_process::single::ID_RUN},
+    tracking::lease::LeaseId,
+};
 
 /// The decline of a request that names a profile its binding cannot take.
 const DECLINED: Unplaced = Unplaced::Shed {
@@ -56,6 +60,19 @@ fn went(
         .iter()
         .position(|worker| Arc::ptr_eq(worker, &placement.worker));
     (at.expect("a worker of the list"), placement.profile)
+}
+
+/// The built-in `manual` preset with the rotation's profile beside its own,
+/// under a binding that says `override: allowed`. A keyed request takes a
+/// lease under either profile, for the session table's word.
+fn manual_allowed() -> PolicySpec {
+    let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+    document.generation = 1;
+    let turns = spec(r#"{ "profile": "turns" }"#).profiles.remove("turns");
+    let turns = turns.expect("the rotation's profile");
+    document.profiles.insert("turns".to_owned(), turns);
+    document.bindings[0].profile_override = Override::Allowed;
+    document
 }
 
 /// Whether `places` are the turns of one rotation over four workers: each
@@ -185,13 +202,7 @@ fn a_pair_that_is_handed_a_name_is_answered_as_place_answers_it() {
 /// profile, and a key such a request pinned by a plain one.
 #[test]
 fn a_named_profile_keeps_the_specs_stages_and_its_session_pins() {
-    let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-    document.generation = 1;
-    let turns = spec(r#"{ "profile": "turns" }"#).profiles.remove("turns");
-    let turns = turns.expect("the rotation's profile");
-    document.profiles.insert("turns".to_owned(), turns);
-    document.bindings[0].profile_override = Override::Allowed;
-    let engine = hosted(naming(&document));
+    let engine = hosted(naming(&manual_allowed()));
 
     let in_force = engine.in_force();
     let binding = in_force
@@ -319,4 +330,97 @@ fn a_request_that_names_its_worker_too_goes_to_that_worker() {
         assert_eq!(named, (at, "turns"));
         assert_eq!(went(&list, engine.place(&request)), (at, "first"));
     }
+}
+
+/// A request that names a profile is decided by it under the one spec its
+/// call read, whichever spec is put in force meanwhile. Two specs take
+/// turns in force here, one that binds `first` and one that binds `turns`,
+/// and each says `override: allowed`. A request that names `first` is
+/// decided by `first` under either: it is the binding's own profile under
+/// one and a named profile under the other.
+#[test]
+fn a_spec_put_in_force_mid_call_leaves_the_profile_a_request_named() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let stated = |generation: u64| {
+        let profile = if generation % 2 == 1 {
+            "first"
+        } else {
+            "turns"
+        };
+        let binding = format!(r#"{{ "profile": "{profile}", "override": "allowed" }}"#);
+        let mut document = spec(&binding);
+        document.generation = generation;
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        spec.expect("the document validates")
+    };
+    let engine = hosted(InProcess::new(stated(1)));
+    let next: Vec<_> = (2..=512).map(stated).collect();
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    thread::scope(|scope| {
+        let applier = scope.spawn(|| {
+            for spec in next {
+                let applied = engine.apply(spec);
+                applied.expect("a number above the standing one");
+            }
+        });
+        while !applier.is_finished() {
+            let placed = engine.place_overriding(&request, b"first");
+            assert_eq!(went(&list, placed).1, "first");
+        }
+    });
+}
+
+/// One count toward a sample runs across a thread's requests under a spec,
+/// whichever profile each names. Under `explain.sample: 3` every third
+/// decision is kept, where the requests name a profile and none in turn.
+#[test]
+fn one_sample_count_runs_across_the_profiles_a_threads_requests_name() {
+    let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
+    document.explain.sample = 3;
+    let engine = hosted(naming(&document));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ids = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"];
+    for (turn, id) in ids.into_iter().enumerate() {
+        let request = PlaceRequest {
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let name: &[u8] = if turn % 2 == 1 { b"turns" } else { b"" };
+        went(&list, engine.place_overriding(&request, name));
+    }
+    let kept = ids.map(|id| {
+        let record = engine.explained(id.as_bytes())?;
+        let names = record.names(engine.standing_spec().engine());
+        Some(names.expect("the record's names").profile)
+    });
+    let kept = kept.each_ref().map(|profile| profile.as_deref());
+    let (first, turns) = (Some("first"), Some("turns"));
+    let every_third = [None, None, first, None, None, turns, None, None, first];
+    assert_eq!(kept, every_third);
+}
+
+/// One run of lease ids serves a thread's requests under a spec, whichever
+/// profile each names. Eight keyed requests name a profile and none in
+/// turn, and each takes a lease. Their ids come of one run: the word every
+/// deciding thread shares is written once.
+#[test]
+fn one_run_of_lease_ids_serves_the_profiles_a_threads_requests_name() {
+    let engine = hosted(naming(&manual_allowed()));
+    let members = PublishedList::new(pool(16));
+    for turn in 0..8 {
+        let key = format!("talk-{turn}");
+        let headers = [(MANUAL_SESSION_HEADER, key.as_str())];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let name: &[u8] = if turn % 2 == 1 { b"turns" } else { b"" };
+        let placed = engine.place_overriding(&request, name);
+        placed.expect("a placement");
+    }
+    let taken = engine.leases.0.load(atomic::Ordering::Relaxed);
+    assert_eq!(taken, LeaseId::OWN + ID_RUN, "eight ids of one run");
 }
