@@ -107,7 +107,7 @@ impl PolicyLabelHost for Noted {
 fn started() -> (InProcess, PolicyLabels<Noted>) {
     let document = document(&BTreeMap::new(), 1);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
-    (InProcess::new(spec), PolicyLabels::default())
+    (InProcess::new(spec), PolicyLabels::new(Noted::default()))
 }
 
 fn generation(engine: &InProcess) -> u64 {

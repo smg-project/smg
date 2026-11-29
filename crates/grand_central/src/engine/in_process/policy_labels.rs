@@ -84,8 +84,10 @@ struct Decided {
     /// The preset its label named, the settings' own policy's too. `None`
     /// for no label and for a name that is no policy's.
     preset: Option<&'static str>,
-    /// Whether the host's maker took the label: it is handed again with
-    /// every later build. False for a label the maker refused.
+    /// Whether the label is in the spec in force: it is handed again with
+    /// every later build. False for a registration that named no policy,
+    /// for a label the host made no spec of, and for one whose apply the
+    /// engine refused.
     stands: bool,
 }
 
@@ -104,6 +106,17 @@ struct Decided {
 pub struct PolicyLabels<H> {
     decided: Mutex<BTreeMap<String, Decided>>,
     host: H,
+}
+
+impl<H> PolicyLabels<H> {
+    /// A table with no model decided, over `host`.
+    #[must_use]
+    pub fn new(host: H) -> Self {
+        Self {
+            decided: Mutex::default(),
+            host,
+        }
+    }
 }
 
 impl<H: PolicyLabelHost> PolicyLabels<H> {
@@ -203,10 +216,11 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
     /// one, and puts it in force on `engine`. The spec takes the number
     /// behind the standing one.
     ///
-    /// Answers two words: whether the host's maker took the labels, and
-    /// whether a spec was put in force. A spec that says what the standing
-    /// one says is not put in force: a label that binds nothing there
-    /// costs no stage its state.
+    /// Answers two words: whether the labels stand in the spec in force
+    /// behind the call, and whether a spec was put in force. Neither where
+    /// the host makes no spec, nor where the engine refuses the apply. A
+    /// spec that says what the standing one says is not put in force: a
+    /// label that binds nothing there costs no stage its state.
     ///
     /// The host is called ahead of the apply
     /// ([`PolicyLabelHost::before_apply`]), so what it lends stands under the
