@@ -7,9 +7,10 @@
 //! rows and worker jobs, `docs/extending.md` the page of a host's own
 //! stages and plugins, `docs/guarantees.md` the page of what a decision
 //! books and of a spec's update, `docs/metrics.md` the page of sampled
-//! decisions and the metrics and `docs/presets.md` the page of the presets,
-//! each cut out and held the same way. `REFERENCE.md` holds the rest of
-//! the detail. Fifteen things are read:
+//! decisions and the metrics, `docs/presets.md` the page of the presets and
+//! `docs/benchmarks.md` the page of the benchmarks and their gates, each
+//! cut out and held the same way. `REFERENCE.md` holds the rest of the
+//! detail. Sixteen things are read:
 //!
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
@@ -49,7 +50,14 @@
 //! - the guarantees page's table of limits shows the rows its case holds,
 //!   in a file of its own (`readme_cases/limits.rs`), and each row's
 //!   constants stand in the crate's source as written there;
-//! - the README and the nine pages cut out stay inside the bounds a person
+//! - the benchmarks page's tables of bench targets name the `[[bench]]`
+//!   entries its case reads in the manifest and no other, each under its
+//!   file's folder and with the features it requires; its table of gates
+//!   has a row for each gate file its case finds for this crate's benches,
+//!   with a bench target of the file and the thresholds read there; and
+//!   its commands name such entries, in a file of its own
+//!   (`readme_cases/benchmarks.rs`);
+//! - the README and the ten pages cut out stay inside the bounds a person
 //!   reads with ease: no sentence over 30 words, no paragraph over five
 //!   sentences or 100 words, no list item over 50 words, no table cell over
 //!   30 words, no heading over 30 words, and none of the filler words in a
@@ -61,7 +69,7 @@
 //!   them and passes one that stands at a bound, and the reading of a
 //!   page's blocks, headings and links is held to short texts the same
 //!   way;
-//! - every link of the eleven pages to a path of the checkout resolves, and
+//! - every link of the twelve pages to a path of the checkout resolves, and
 //!   a link that names a heading names one its page holds;
 //! - each command the README shows names what the checkout holds: this
 //!   package, features and an example of its manifest, a unit test of the
@@ -78,6 +86,9 @@ use smg_grand_central::{
     stages::StageRegistry,
     store::WorkerFacts,
 };
+
+#[path = "readme_cases/benchmarks.rs"]
+mod bench_targets;
 
 #[path = "readme_cases/limits.rs"]
 mod limits;
@@ -134,6 +145,10 @@ const METRICS_DOCUMENTS: usize = 0;
 /// The documents the presets' page shows running: one a preset.
 const PRESETS_DOCUMENTS: usize = 10;
 
+/// The documents the benchmarks page shows running: none. Its fenced
+/// blocks are commands.
+const BENCHMARKS_DOCUMENTS: usize = 0;
+
 /// The commands the README shows, counted as its documents are.
 const README_COMMANDS: usize = 4;
 
@@ -159,7 +174,7 @@ const SERIES: usize = 22;
 /// least: a walk that finds fewer has lost the shape of the manifest.
 const FEATURES: usize = 9;
 
-/// The most words a sentence of a short page holds: the README and the nine
+/// The most words a sentence of a short page holds: the README and the ten
 /// pages cut out of the reference are the short pages. Nothing but a
 /// sentence's end splits one, so a chain joined by semicolons is one
 /// sentence.
@@ -256,6 +271,12 @@ fn presets() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/presets.md")
 }
 
+/// The benchmarks page: what each bench target times, the regression
+/// gates and how a gate judges.
+fn benchmarks() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/benchmarks.md")
+}
+
 /// One fenced block of the page.
 struct Block<'a> {
     /// The fence's language: `yaml`, `text`, `rust` or `sh`.
@@ -340,6 +361,7 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
         ("guarantees page", guarantees(), GUARANTEES_DOCUMENTS),
         ("metrics page", metrics(), METRICS_DOCUMENTS),
         ("presets' page", presets(), PRESETS_DOCUMENTS),
+        ("benchmarks page", benchmarks(), BENCHMARKS_DOCUMENTS),
         ("reference", reference(), DOCUMENTS),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -398,6 +420,7 @@ fn a_refused_document_is_refused_in_the_words_the_page_shows() {
         ("guarantees page", guarantees()),
         ("metrics page", metrics()),
         ("presets' page", presets()),
+        ("benchmarks page", benchmarks()),
         ("reference", reference()),
     ] {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -1423,6 +1446,17 @@ fn the_presets_pages_prose_stays_inside_the_same_bounds() {
     );
 }
 
+#[test]
+fn the_benchmarks_pages_prose_stays_inside_the_same_bounds() {
+    let page = fs::read_to_string(benchmarks()).expect("the benchmarks page is readable");
+    let over = over_bounds(&page);
+    assert!(
+        over.is_empty(),
+        "the benchmarks page is held to the README's bounds, and it is over them:\n{}",
+        over.join("\n")
+    );
+}
+
 /// A sentence of `words` words: a capital first and a full stop last.
 fn sentence(words: usize) -> String {
     let mut sentence = String::from("One");
@@ -1661,6 +1695,7 @@ fn every_link_of_a_page_resolves_heading_and_all() {
         ("guarantees page", guarantees()),
         ("metrics page", metrics()),
         ("presets' page", presets()),
+        ("benchmarks page", benchmarks()),
         ("reference", reference()),
     ] {
         let dead = dead_links(&path);

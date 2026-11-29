@@ -176,7 +176,7 @@ A host can add stages of its own in three ways:
 - [Decisions and refusals](docs/guarantees.md#decisions-and-refusals) and [updating a policy spec](docs/guarantees.md#updating-a-spec)
 - [Explain and metrics](docs/metrics.md)
 - [Worker discovery](docs/service.md#worker-discovery) for the standalone service
-- [Cost and regression gates](REFERENCE.md#cost-and-regression-gates)
+- [Benchmarks and regression gates](docs/benchmarks.md)
 - [The design document](docs/design.md)
 
 ## Not built yet
