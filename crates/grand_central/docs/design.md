@@ -793,7 +793,7 @@ derived once for a `G` and a pairing mode, at the first ask, and stand with it.
 
 A controller knows no admission window of a gateway. So it reads a pair's admission open
 (`OpenAdmission`), as the rows its store builds state it. The gateway that asks is to gate
-capacity when it commits **[planned]**: no gateway asks a controller yet (section 11). The crate's
+capacity when it commits **[planned]**: no gateway asks for a pair yet (section 11). The crate's
 call for a pair reads that admission where it places the answer: of the target's two places
 (`Asked::place`). A host that queues a pair at an admission of its own reads the controller's
 refusal first (`Asked::refused`) and places it at once: a pair its controller refused takes no
@@ -3609,7 +3609,7 @@ Every classic route ends in one of four functions:
 
 | Function | Used by |
 |---|---|
-| `placement::select_single` | HTTP typed requests; the token-count route |
+| `placement::select_single` | HTTP typed requests, behind the read of who decides them (`placement::decider`, section 11); the token-count route |
 | `placement::select_single_of` | the gRPC regular stage; transcription |
 | `placement::select_pair` | the HTTP and gRPC prefill-decode routes |
 | the encode stage's own selection | the gRPC encode-prefill-decode stage |
@@ -3982,8 +3982,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 
 | Call | For | On main |
 |---|---|---|
-| `Decide` (stream) | a gateway asks for one placement | served; no gateway calls it |
-| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. A gateway under a controller's address says its hello on it, puts each pushed document in force and reports nothing |
+| `Decide` (stream) | a gateway asks for one placement | served; the gateway's regular HTTP router asks it for a single request |
+| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed |
 | `WatchWorkers` (stream) | a gateway follows the worker list | served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | served where the controller keeps a folder; under a watched file an apply answers read-only, and a controller with standbys must use a file |
@@ -4645,10 +4645,18 @@ document. Under the option a gateway follows the controller's list into its own 
 runs no discovery, no health checker and no load monitor. The option needs `--grand-central on`,
 and is refused beside worker URLs, a discovery provider or a mesh.
 
-No gateway asks a controller for a decision yet, and none reports a request. The gateway's own
-engine decides each request over the followed list, under the document in force on that engine:
-the last one its controller pushed, else its start's. That is the road of a gateway that gets no
-answer in time. The controller pushes its document on `Session` behind every welcome where it
+The regular HTTP router asks the controller for a single request's worker, for a typed request
+and for one it streams through. The gateway waits 5 ms for the answer: one constant, and no
+option. It takes the first of the answer's targets it can send to, and the request's dispatch and
+its end then go to the controller on `Session`, as the reports of the answer's lease. Where no
+session stands, where no answer comes in time, or where none of the targets holds, the gateway's
+own engine decides the request over the followed list, under the document in force on that
+engine (the last one its controller pushed, else its start's), and tells the controller nothing
+of it. No other request is asked yet: a pair, an encode request, every request on the gRPC
+routes, a multipart transcription and the pair router's token count are decided by the gateway's
+own engine.
+
+The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,
 and goes in force on the gateway's own engine under that engine's next number. A push the pass
 refuses is answered in the refusal's words, and the document in force stays. A session dialed
@@ -4660,8 +4668,11 @@ in one error line and is not started again: the document in force then stays unt
 starts again.
 
 At its shutdown the gateway leaves its controller behind the drain, so the worker list is
-followed while the requests in flight end. The reader and the keeper of the link end and are
-waited for, and the session ends there: the controller reads its end at the shutdown.
+followed while the requests in flight end, and each of them reports its end first. The gateway
+then lets go of the link its requests ask through: a request behind the leave is decided by the
+gateway's own engine. The reader and the keeper of the link end and are
+waited for, and the session ends there: the controller reads its end at the shutdown. A request
+the drain gave up keeps its own clone of the link until its last word, and the session with it.
 
 Two words a gateway's routes read of a document follow each push that goes in force: a pair's
 `pairing` and the overload block's `shed_when_all_vetoed`. They are written behind the engine's
@@ -4993,7 +5004,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and decides each request by itself; it asks for no decision and reports no request (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router; a pair, an encode request and every request on the gRPC routes are decided by the gateway's own engine (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the

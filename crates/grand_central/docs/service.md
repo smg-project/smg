@@ -1,6 +1,6 @@
 # Run the service
 
-Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and still decides by itself. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
+Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and asks the service for a single request's worker on its regular HTTP router. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
 The [README](../README.md#as-a-standalone-service) has the short start. [Embed the engine](embedding.md) covers a host that decides in its own process.
 
@@ -280,7 +280,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
-- It asks for no decision and reports no request yet. Its own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
+- Its regular HTTP router asks the service for a single request's worker and waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
+- With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
+- A pair, an encode request, a request on the gRPC routes, a multipart transcription and the pair router's token count are not asked yet. The gateway's own engine decides each.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
