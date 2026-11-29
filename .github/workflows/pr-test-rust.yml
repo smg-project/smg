@@ -9,23 +9,28 @@ on:
     branches: [ main, release/** ]
     types: [opened, synchronize, reopened]
   workflow_dispatch:
+    inputs:
+      benchmarks:
+        description: 'Also run the model benchmarks (nothing else starts them)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-# One group per pull request and one per branch (main, release/*). A pull
-# request's newer push cancels its superseded run (keep the pull request form
-# in sync with cancel-pr-workflows.yml). A branch run (push to main or
-# release/*, or workflow_dispatch) runs to completion instead of being killed
-# mid-matrix by the next merge: GitHub Actions keeps at most one in-progress
-# run and one pending run per group, so back-to-back merges never stack GPU
-# matrices on the runner pool — later pushes replace the single pending run at
-# zero compute cost while the active run finishes, records a branch verdict for
-# version-only inheritance and release checks, and saves the build-wheel Rust
-# cache on main.
+# One group per pull request, one per branch (main, release/*) and one per
+# manual run. A newer push cancels the superseded run of its pull request (keep
+# the pull request form in sync with cancel-pr-workflows.yml) or of its branch:
+# a branch tests its HEAD rather than every intermediate commit. A branch run
+# that ran to its end instead would hold the branch's one slot for as long as
+# one of its jobs waits for a runner, while every later push is dropped
+# untested from the single pending slot behind it. A manual run
+# (workflow_dispatch) has a group of its own: no push cancels it and it cancels
+# no push, so an intermediate commit or the model benchmarks run to their end.
 concurrency:
-  group: gateway-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: gateway-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.ref_name }}
+  cancel-in-progress: true
 
 env:
   GENAI_BENCH_IMAGE: ghcr.io/moirai-internal/genai-bench:0.0.4
@@ -675,20 +680,13 @@ jobs:
   # uploaded and summarized.
   benchmarks:
     needs: [build-wheel, detect-changes]
-    # Opt-in on pull requests via the `ci:bench` label (read from the event
-    # like `ci:full`, so labelling after a push takes effect on the next push
-    # or close/reopen) or automatically when the PR modifies the PR benchmark
-    # harness; runs on push and workflow_dispatch except for docs-only or
-    # version-only changes (whose numbers are the commit's it inherits the card
-    # tier from).
-    if: >-
-      needs.detect-changes.outputs.docs-only != 'true'
-      && needs.detect-changes.outputs.card-tier-from == ''
-      && (
-        github.event_name != 'pull_request'
-        || contains(github.event.pull_request.labels.*.name, 'ci:bench')
-        || needs.detect-changes.outputs.bench-harness == 'true'
-      )
+    # Never started by a push, a pull request, a label or a schedule: only a
+    # manual run of this workflow that sets its `benchmarks` input runs it
+    # (Actions, PR Test (SMG), Run workflow; or
+    # `gh workflow run pr-test-rust.yml --ref <branch> -f benchmarks=true`).
+    # A manual run takes neither the docs-only nor the version-only shortcut,
+    # so whoever asks for the numbers gets them, whatever the commit changed.
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmarks
     runs-on: ${{ vars.SMG_RUNNER_GPU_4 || '4-gpu-h100' }}
     container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
     continue-on-error: true
@@ -762,25 +760,19 @@ jobs:
         run: rm -rf "$SMG_PREBUILT_JOB_DIR"
 
   # Initial advisory AMD PR performance slice: same regular HTTP/gRPC test,
-  # four TP1 workers and thresholds as NVIDIA. Opt-in via the `ci:bench` label
-  # (or changes to the PR benchmark harness) like `benchmarks`, in addition to
-  # the AMD repo variables. PD performance remains separate.
+  # four TP1 workers and thresholds as NVIDIA. Started by hand alone, by the
+  # same input of a manual run as `benchmarks`, in addition to the AMD repo
+  # variables. PD performance remains separate.
   benchmarks-amd:
     needs: [build-wheel, detect-changes]
     if: >-
       !cancelled()
       && vars.SMG_RUN_AMD_LEGS == 'true'
-      && vars.SMG_RUN_AMD_ON_PRS == 'true'
       && vars.SMG_RUN_AMD_PR_BENCHMARK == 'true'
-      && github.event_name == 'pull_request'
-      && (
-        contains(github.event.pull_request.labels.*.name, 'ci:bench')
-        || needs.detect-changes.outputs.bench-harness == 'true'
-      )
+      && github.event_name == 'workflow_dispatch'
+      && inputs.benchmarks
       && needs.build-wheel.result == 'success'
       && needs.detect-changes.result == 'success'
-      && needs.detect-changes.outputs.docs-only != 'true'
-      && needs.detect-changes.outputs.card-tier-from == ''
     runs-on: ${{ vars.SMG_RUNNER_AMD_GPU_4 || '4-gpu-mi300x' }}
     container:
       image: lmsysorg/sglang:v0.5.21-rocm10-mi30x@sha256:4420a7e492fce623285c635b9a6a7e09ccf77a3c812006494e4414655d46662d
@@ -869,8 +861,6 @@ jobs:
       # request can affect (every shard on a push or a dispatch); '[]' skips the job.
       rust-shards: ${{ steps.rust-shards.outputs.rust-shards }}
       dependencies: ${{ steps.filter.outputs.dependencies }}
-      # Whether the pull request modifies the PR benchmark harness itself.
-      bench-harness: ${{ steps.filter.outputs.bench-harness }}
       # The GPU e2e lanes' decisions, one per area, from the tier table (the same step).
       skip-chat-one-engine: ${{ steps.lanes.outputs.skip-chat-one-engine }}
       skip-chat-completions: ${{ steps.lanes.outputs.skip-chat-completions }}
@@ -1104,16 +1094,6 @@ jobs:
               - '.cargo/audit.toml'
               - 'scripts/ci_cargo_audit.sh'
               - '.github/workflows/pr-test-rust.yml'
-            # The PR benchmark harness: automatically runs the advisory
-            # benchmark job(s) on PRs that modify the harness itself, excluding
-            # docs and the nightly-only / disabled Go benchmark scripts.
-            bench-harness:
-              - 'e2e_test/benchmarks/**'
-              - '!e2e_test/benchmarks/**/*.md'
-              - '!e2e_test/benchmarks/test_nightly_perf.py'
-              - '!e2e_test/benchmarks/nightly_summarize.py'
-              - '!e2e_test/benchmarks/test_go_bindings_perf.py'
-              - 'scripts/ci/validate_pr_benchmark.py'
 
       # The version-only shortcut: a change that moves nothing but the release version
       # carriers (scripts/ci_version_only.py: the manifests' version lines and workspace
