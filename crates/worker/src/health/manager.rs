@@ -555,9 +555,23 @@ async fn run_health_loop<G: Generation>(
             }
         }
 
-        let sleep_until = next_check.values().min().copied().unwrap_or_else(|| {
-            deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
-        });
+        // The loop sleeps until the earliest deadline its next pass can
+        // serve. A deadline at or behind the clock of this pass is served by
+        // a probe that ends, where its worker's probe is in flight or no
+        // slot is free, and that wakes the loop by its own branch. A sleep
+        // until such a deadline returns at once, and the loop turned without
+        // a wait for as long as the probe ran.
+        let slot_free = in_flight.len() < MAX_CONCURRENT_HEALTH_PROBES;
+        let sleep_until = next_check
+            .iter()
+            .filter(|(worker_id, deadline)| {
+                **deadline > now || (slot_free && !in_flight.contains(*worker_id))
+            })
+            .map(|(_, deadline)| *deadline)
+            .min()
+            .unwrap_or_else(|| {
+                deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
+            });
 
         tokio::select! {
             Some(completion) = probes.next(), if !probes.is_empty() => {
