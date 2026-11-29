@@ -237,29 +237,38 @@ async fn a_start_under_an_address_the_validator_refuses_ends_in_its_words() {
     );
 }
 
-/// The gateway states its host's name where a controller takes it for a
-/// name: one token of at most 253 bytes. For any other, and for a host that
-/// states none, it states a name of its own making, which a controller
-/// takes too, and two of those differ.
+/// The gateway states its host's name and its listen port where a
+/// controller takes the two for a name: one token of at most 253 bytes. For
+/// any other, and for a host that states none, it states a name of its own
+/// making, which a controller takes too, and two of those differ.
 #[test]
 fn the_gateway_states_its_hosts_name_where_a_controller_takes_it() {
-    let longest = "n".repeat(253);
+    // With the port's five digits and its dash the name is 253 bytes long.
+    let longest = "n".repeat(247);
     for taken in ["smg-router-7c9f4", longest.as_str()] {
-        assert_eq!(gateway_name(Some(taken.to_owned())), taken);
+        let stated = gateway_name(Some(taken.to_owned()), 30000);
+        assert_eq!(stated, format!("{taken}-30000"));
+        // The same over a restart, and apart for a second gateway of the
+        // host, which listens on another port.
+        assert_eq!(stated, gateway_name(Some(taken.to_owned()), 30000));
+        assert_ne!(stated, gateway_name(Some(taken.to_owned()), 30001));
     }
-    let too_long = "n".repeat(254);
-    for refused in [
-        None,
-        Some(""),
-        Some("two,names"),
-        Some("a name"),
-        Some(too_long.as_str()),
+    let too_long = "n".repeat(248);
+    for (refused, port) in [
+        (None, 30000),
+        (Some(""), 30000),
+        (Some("two,names"), 30000),
+        (Some("a name"), 30000),
+        (Some(too_long.as_str()), 30000),
+        // A port the system picks is a test's or a library host's: two of
+        // them on one host state two names.
+        (Some("smg-router-7c9f4"), 0),
     ] {
-        let made = gateway_name(refused.map(str::to_owned));
+        let made = gateway_name(refused.map(str::to_owned), port);
         assert!(
             made.starts_with("smg-") && token(&made),
-            "{refused:?}: {made}"
+            "{refused:?} on port {port}: {made}"
         );
-        assert_ne!(made, gateway_name(refused.map(str::to_owned)));
+        assert_ne!(made, gateway_name(refused.map(str::to_owned), port));
     }
 }

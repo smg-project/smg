@@ -377,14 +377,19 @@ fn shed_retry_after_secs(interval: Duration) -> u64 {
     interval.as_secs() + u64::from(interval.subsec_nanos() != 0)
 }
 
-/// The name this gateway states to its controller: `hostname`, the host's
-/// name as the environment gives it (a pod's name in a cluster), where a
-/// controller takes it for a name, else a random one. A controller keeps one
-/// session under a name, so two gateways that state one name end each
-/// other's session.
+/// The name this gateway states to its controller, made once at the start:
+/// `hostname`, the host's name as the environment gives it (a pod's name in
+/// a cluster), a dash and `port`, the port the gateway listens on, where a
+/// controller takes the whole for a name. Else a random one: with no host
+/// name, and under port 0, which a test or a library host binds, so that
+/// two of those state two names. A controller keeps one session under a
+/// name, so two gateways that state one name end each other's session. The
+/// port keeps two gateways of one host apart.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn gateway_name(hostname: Option<String>) -> String {
+fn gateway_name(hostname: Option<String>, port: u16) -> String {
     hostname
+        .filter(|host| !host.is_empty() && port != 0)
+        .map(|host| format!("{host}-{port}"))
         .filter(|name| name.len() <= 253 && smg_grand_central::store::token(name))
         .unwrap_or_else(|| format!("smg-{}", uuid::Uuid::now_v7()))
 }
@@ -1345,9 +1350,11 @@ impl AppContextBuilder {
                 .ok_or("worker_registry must be set before the worker follower")?;
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector));
-            let name = gateway_name(std::env::var("HOSTNAME").ok());
+            let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
+            info!(
+                "Grand Central: gateway {name} follows the workers of the controller at {address}"
+            );
             let settings = WorkerFollowerSettings::of(address.clone(), None, name);
-            info!("Grand Central: following the worker list of the controller at {address}");
             self.worker_follower = Some(Arc::new(ListFollower::start(
                 settings,
                 Arc::new(MemoryStore::new()),

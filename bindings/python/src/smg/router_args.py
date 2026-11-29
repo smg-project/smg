@@ -1053,8 +1053,8 @@ class RouterArgs:
                 " controller's gateway listener. The controller supplies the workers. The"
                 " gateway follows its worker list, and registers, discovers and health-checks"
                 " no worker of its own and polls no load. Its own engine places each request"
-                f" over that list. Needs --{prefix}grand-central on, and is refused beside"
-                " worker URLs, a discovery provider or a mesh. Linux and macOS."
+                f" over that list. Needs --{prefix}grand-central on and Linux or macOS, and is"
+                " refused beside worker URLs, a discovery provider or a mesh."
             ),
         )
         routing_group.add_argument(
