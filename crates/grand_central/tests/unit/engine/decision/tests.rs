@@ -821,16 +821,20 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 /// spells such a name there: a refusal reads a constant of the list or a
 /// stage's own name. A new word written at one of those places then enters
 /// by the list. No other file of the two folders declares a constant of
-/// one bare word but three, none a name of the engine's own: the names
-/// of the stock filter `has-capacity` and the stock picker `round-robin`,
-/// which the stock table holds, and a header's name.
+/// one bare word but four, none a name of the engine's own: the names
+/// of the stock filter `has-capacity` and the stock pickers `round-robin`
+/// and `manual`, which the stock table holds, and a header's name.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Each by its file and what the guard says of it behind the line.
-    const OTHER_WORDS: [(&str, &str); 3] = [
+    const OTHER_WORDS: [(&str, &str); 4] = [
         (
             "src/engine/framework.rs:",
             ": the constant TURNS_ITS_SET spells \"round-robin\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant PLACES_BY_ITS_RULE spells \"manual\"",
         ),
         (
             "src/engine/in_process/pair/mod.rs:",
