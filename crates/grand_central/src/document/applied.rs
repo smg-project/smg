@@ -6,8 +6,6 @@
 
 #[cfg(feature = "in-process")]
 use std::collections::BTreeMap;
-#[cfg(feature = "controller")]
-use std::sync::atomic::{self, AtomicBool};
 use std::sync::Arc;
 
 // The key source's block is named only by a doc link of this module.
@@ -113,11 +111,6 @@ pub struct AppliedSpec {
     /// The document's signals, resolved, in column order
     /// ([`AppliedSpec::signal_columns`]).
     signal_columns: Arc<[SignalColumn]>,
-    /// A start's document waits for the first lead of this store's
-    /// replica ([`AppliedSpec::mark_document_awaited`]): set on the unbound start
-    /// alone, and gone with it at the first publication.
-    #[cfg(feature = "controller")]
-    awaited: AtomicBool,
 }
 
 impl AppliedSpec {
@@ -202,8 +195,6 @@ impl AppliedSpec {
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             overload_switch: OverloadSwitch::of(&document.bindings),
             key_sources,
-            #[cfg(feature = "controller")]
-            awaited: AtomicBool::new(false),
         }
     }
 
@@ -232,8 +223,6 @@ impl AppliedSpec {
             key_sources: Box::default(),
             names_target: false,
             overload_switch: OverloadSwitch::On,
-            #[cfg(feature = "controller")]
-            awaited: AtomicBool::new(false),
         }
     }
 
@@ -252,25 +241,6 @@ impl AppliedSpec {
     #[cfg(feature = "in-process")]
     pub(crate) fn shared_signal_columns(&self) -> Arc<[SignalColumn]> {
         Arc::clone(&self.signal_columns)
-    }
-
-    /// Marks the unbound start of a replica whose start's document waits
-    /// for its first lead. Under the mark a request is no decision, and
-    /// its answer is `Busy` with no reason: the unbound start of a store
-    /// with no document sheds it by the binding, which would say here that
-    /// a document refuses what no document has read. The mark is no
-    /// generation: it takes no number and is told to no standby, and it
-    /// goes with the unbound start at the first publication.
-    #[cfg(feature = "controller")]
-    pub(crate) fn mark_document_awaited(&self) {
-        self.awaited.store(true, atomic::Ordering::Relaxed);
-    }
-
-    /// Whether a start's document waits for this generation's place
-    /// ([`AppliedSpec::mark_document_awaited`]).
-    #[cfg(feature = "controller")]
-    pub(crate) fn awaits_document(&self) -> bool {
-        self.awaited.load(atomic::Ordering::Relaxed)
     }
 
     /// The generation's number: the engine's own.

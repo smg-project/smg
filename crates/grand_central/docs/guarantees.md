@@ -86,7 +86,7 @@ This page says what a decision books and what the service refuses. It also cover
 
 - Five are a request's own: `queue_depth`, `no_credit`, `budget_gone_on_arrival`, `not_leader` and `unspecified`.
 - The five cover a full shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
-- They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a spec still awaited.
+- They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names. The side gets no lease.
 - That holds where no other reason ends the decision. A lost term, a spent budget and a decode call's lease that refuses the call can each end it first.
 - Four more answer a decode call its lease refuses: `decode_no_lease`, `decode_not_chosen`, `decode_prefill_not_held` and `decode_stands`.
@@ -252,7 +252,8 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - It validates its own file at startup, and watches without applying it while following.
 - On promotion it may apply its file after it settles. A file already observed running since the last change is skipped.
 - An unnumbered spec the standby never saw run can take effect on promotion even if its file is older. An explicit generation keeps a stale number from taking over.
-- A new leader awaiting its first spec can return `Busy`.
+- A controller that holds no spec decides nothing. It answers each request `Busy` with no reason, and the request's gateway decides it.
+- So it is for a controller with no spec source, for one whose spec store is empty, and for a new leader awaiting its first spec.
 
 **A file lease on slow storage.**
 

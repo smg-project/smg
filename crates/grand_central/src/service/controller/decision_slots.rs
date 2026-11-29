@@ -353,9 +353,10 @@ pub(crate) struct DecideStats {
     /// decision lost its term or its request's budget by its decider's
     /// last read leaves under that reason, and is not counted here.
     pub(crate) no_member: AtomicU64,
-    /// Requests no pick was made of while the start's document of a
-    /// replica under a shared lease waited for its first lead. Each leaves
-    /// as `Busy` with no reason: no decision is made under no document.
+    /// Requests no pick was made of under the unbound start: the
+    /// controller held no document, or its start's document waited for
+    /// its replica's first lead. Each leaves as `Busy` with no reason: no
+    /// decision is made under no document.
     pub(crate) awaited: AtomicU64,
     /// Requests their gateway said it asked again, holding no answer to
     /// the first ask: at 0 those that found no lease of the request
@@ -1169,12 +1170,15 @@ impl Deciding {
                     decode_alone(store, world, objects, &taken, term, theirs, caught)?
                 }
             };
-            // No pick, while the start's document of a replica under a
-            // shared lease waits for its first lead: a shed would say that
-            // a document refuses the request, and no document has landed.
-            // That is no decision. The mark is read behind a decision that
-            // booked nothing, and there alone: a pick pays nothing for it.
-            if matches!(filed, Ok(None)) && world.spec().awaits_document() {
+            // No pick under the unbound start, the generation of a store
+            // that holds no document: the controller was given no source,
+            // its spec store is empty, or its start's document waits for
+            // the replica's first lead. A shed would say that a document
+            // refuses the request, and none has read it. That is no
+            // decision, and the request is its gateway's to decide. The
+            // generation is read behind a decision that booked nothing,
+            // and there alone: a pick pays nothing for it.
+            if matches!(filed, Ok(None)) && world.spec().digest().is_none() {
                 counts.awaited.fetch_add(1, Ordering::Relaxed);
                 return Err(Reason::Unspecified);
             }

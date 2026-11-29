@@ -4262,6 +4262,10 @@ gateway                                           controller (leader)
   gone), the gateway decides by itself with the same engine, under the document the controller
   pushed, over the worker list it follows (decision 6). That list stops changing while the
   controller is gone.
+- A controller that holds no document decides nothing: it has no source, its spec store is
+  empty, or its start's document waits for its first lead. It answers each ask `Busy` with no
+  reason, and the gateway decides the request by itself, under its own start's document. A shed
+  is a document's word, and such a controller sheds nothing.
 - Open: where a gateway under a controller gets a worker's API key. The contract's worker entry
   has no field for one.
 

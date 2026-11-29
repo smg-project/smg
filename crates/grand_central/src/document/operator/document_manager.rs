@@ -684,8 +684,8 @@ impl DocumentManager {
     /// The whole step holds the apply lock, as an apply does. A spec store
     /// bound here refuses the source as a second one. Then `admit` runs the
     /// caller's pass against the generation that stands. Where it admits
-    /// and no generation stands, the store is marked as awaiting its
-    /// document.
+    /// and no generation stands, the store keeps its unbound start, under
+    /// which a controller makes no decision.
     #[cfg(feature = "controller")]
     pub(crate) fn admit_deferred(
         &self,
@@ -695,14 +695,7 @@ impl DocumentManager {
         if applying.is_some() {
             return Err(SpecRejected::SecondSource);
         }
-        let standing = self.standing();
-        admit(standing)?;
-        // Until the document lands a request is no decision: the unbound
-        // start says so, where the start of a store with no source sheds
-        // by the binding.
-        if standing.0 == 0 {
-            self.store.snapshot().spec().mark_document_awaited();
-        }
+        admit(self.standing())?;
         drop(applying);
         Ok(())
     }
