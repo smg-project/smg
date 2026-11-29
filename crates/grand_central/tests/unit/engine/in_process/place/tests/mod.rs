@@ -2,6 +2,7 @@ mod admission;
 #[cfg(feature = "client")]
 mod asked;
 mod encode;
+mod first_ask;
 mod lent_ring;
 mod lent_ring_shadows;
 mod no_hash_cell;

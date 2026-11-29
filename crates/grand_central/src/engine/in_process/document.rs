@@ -136,6 +136,20 @@ pub(in crate::engine) struct InForce {
     /// decision of a single request pays one test of it, and a place
     /// picked alone pays none.
     pub(super) any_second: bool,
+    /// Whether the first ask of the engine's own call may be answered the
+    /// rows a rank left in front, however few ([`super::single::decide`]):
+    /// a profile of the document decides by rank and may put rows in
+    /// front
+    /// ([`Engine::fronts_by_rank`](crate::engine::Engine::fronts_by_rank)),
+    /// no binding names a shadow, whose profile decides on the same borrow
+    /// of the thread's buffers, the document keeps no sample of its
+    /// decisions, and none of its stages takes a lease's issue: nobody
+    /// reads the best rows of such a decision's trace. Read once, here. A
+    /// whole decision of a single request pays one test of it. A request
+    /// its binding's canary decides is answered up to four all the same:
+    /// the word is not carried to that decision
+    /// ([`records::decide_by_canary`](crate::engine::records::decide_by_canary)).
+    pub(super) fronts_first_asks: bool,
     /// Whether the document keeps a sample of its decisions: its
     /// `explain.sample` is not zero
     /// ([`Engine::explain_sample`](crate::engine::Engine::explain_sample)).
@@ -213,6 +227,10 @@ impl InForce {
         let any_shadow = seat_flags & SHADOWS != 0;
         let any_second = seat_flags & (SHADOWS | CANARIES) != 0;
         let engine = spec.engine();
+        let fronts_first_asks = engine.fronts_by_rank()
+            && !any_shadow
+            && !samples
+            && !hears.contains(EventKind::Issued);
         Self {
             hears,
             hears_beside_table,
@@ -223,6 +241,7 @@ impl InForce {
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
             any_second,
+            fronts_first_asks,
             samples,
             kept: Mutex::default(),
             spec,

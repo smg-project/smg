@@ -1861,6 +1861,41 @@ scorer and under another picker.
 9. **Scorers and the picker.** Each scorer scores the survivors. The scores are combined by the
    document's weights. The picker orders up to four targets. No target is a refusal,
    `PolicyDeclined`, naming the picker.
+   A scorer that writes fixed levels and whose weight outweighs every stage behind it is a
+   rank: the workers at its top level come ahead of every other worker. Where every worker
+   holds a current load report and the picker takes the best score, a decision may ask the
+   stages behind a rank of the workers at its top level alone, while those are at most half of
+   the survivors and each of those stages orders a part of the workers as it orders them among
+   all. A decision that reads every worker of a list of 16 or more does so where they are four
+   or more.
+   The first decision of the one call (`InProcess::place`) for a single request does so where
+   they are one or more, at any size of the list, and names them as its targets: one to four
+   workers, and none behind them. One worker at the top level is that decision: no stage behind
+   the rank is asked of it, and no picker. That call reads its first decision's first target alone:
+   it sends to that worker, or gives the decision up and decides again. So under `cache_aware` a
+   prompt's one holder under its spill gate is that decision's one target. Every other decision
+   is named up to four: a later decision of the call, a request that states a rule of its
+   route, a request its binding's canary decides, a document that names a shadow, keeps a
+   sample of its decisions or holds a stage that takes a lease's issue, and every other entry
+   of the engine. Four things follow, for that first decision alone:
+   - Where the call can send to none of that decision's targets, it pays one decision more,
+     and one lease given up where the document issues one. A first decision that named fewer
+     than four workers is none of the call's three decisions, as a ring's first worker named
+     alone is none (step 5): three follow it, so the call reaches no fewer workers, and
+     fifteen at most.
+   - The stages behind the rank order two workers or more in front among themselves. Two holders
+     whose waits meet in one score beside the whole list's are ordered by their waits, where a
+     decision over every worker draws between them.
+   - A stage that says it orders a part of the workers (`Scorer::front_wise`) is not asked where
+     one worker stands at the top level. A host's own stage gives up two words there: its tie
+     band, under which a draw among the workers inside the band could follow, and its word that
+     it must be asked of every worker, under which four targets came with the same first. The
+     stock load stage says neither of one worker that holds a current report.
+   - Where every worker's expected wait lies within one microsecond, not all are equal and a
+     prompt's one holder waits the longest, that decision names the holder. Every other
+     decision draws there between the holder and the workers of the shortest wait. Classic's
+     `cache_aware` names the holder (`select_final_from_affinity` in
+     `model_gateway/src/policies/cache_aware.rs`).
 10. **The lease.** If the decision is a pick that has a lease (section 6), the engine issues it and
     tells the stages, unless a sessions rule keeps the pick from them.
 11. The answer is the decision with its lease.
@@ -2656,8 +2691,9 @@ the picked worker. If none holds, it decides again over what is left. The host s
 reason.
 
 Built so far, for a single request, a pair over its two lists and an encode request over its three: the key, the hashes, the decision, and its targets tried
-best first by health, circuit breaker and the route's rule. Where none holds, a lease the pick was issued is given up at once and the decision is made again, told to leave out the workers that could not be sent to, three decisions a call at most, and one more behind a first decision that named its ring's first worker alone; then the request has no worker
-(`NoWorkers`).
+best first by health, circuit breaker and the route's rule. Where none holds, a lease the pick was issued is given up at once and the decision is made again, told to leave out the workers that could not be sent to, three decisions a call at most, and one more behind a first decision that named fewer than four workers, its ring's first or those a rank left in front; then the request has no worker
+(`NoWorkers`). A single request's first decision may name fewer than four targets, down to one
+(section 5.6, step 9).
 
 A pair's target holds where both its workers can be sent to.
 
