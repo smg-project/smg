@@ -304,10 +304,11 @@ it the one size it has without it. A document of three sides the controller's ch
 not taken either, and the pair binding stands.
 
 The manual policy on a pair's two sides runs under the `epd` plan: its sessions rule places the
-pair, and an item goes to its encoder by its side's policy. Beside a main policy the sticky
-override places, the manual pair keeps that plan under its own rule, and the main policy's
-binding behind it takes the override's rule. The override's header list then holds the routing
-key header, or the settings are refused by that setting's name, as they were.
+pair, and an item goes to its encoder by its side's policy. On one side of the two it runs under
+that plan too: the rule names that side, and the other side is its own policy's. Beside a main
+policy the sticky override places, the manual pair keeps that plan under its own rule, and the
+main policy's binding behind it takes the override's rule. The override's header list then holds
+the routing key header, or the settings are refused by that setting's name, as they were.
 
 In a gateway of one router the second binding of a prefill-decode mode is
 there for one request, the token count. Over HTTP the gateway still places it as a single request,
@@ -2148,17 +2149,17 @@ The engine over worker lists keeps its session table across documents. A documen
 side out of the list leaves that side's pins there. The rule that left the side out follows and
 renews none of them. The sweep forgets each once its idle time has run out, as it forgets any pin.
 
-The routing settings name a side for one pair. With the sticky override on, a side under
+The routing settings name a side for two pairs. With the sticky override on, a side under
 `consistent_hashing` reads the routing key itself. A gateway's sticky map leaves that role to its
-policy, so the override's rule names the other side.
+policy, so the override's rule names the other side. And `manual` on one side of a pair has its
+rule written with that side named: the other side is placed by its own policy, as a gateway's
+routing places each side by its own.
 
-The settings still refuse three pairs:
+The settings still refuse two pairs:
 
 - `manual` on one side with the override on the other, which needs two rules on one binding;
 - `manual` on both sides under settings that differ as written: the two sides name two values, and
-  the document holds one for every side;
-- `manual` on one side beside a policy that has no rule, until the settings write its rule with
-  that side named.
+  the document holds one for every side.
 
 The session table takes no new key once it holds 4,194,304 keys. A request of such a key is
 placed with no pin, until keys leave the table.

@@ -1842,6 +1842,67 @@ fn a_side_the_rule_does_not_name_is_its_profiles_in_both_prefill_runs() {
     }
 }
 
+/// A picker that leaves the placement to the rule, on the one side the
+/// rule names, beside a side left to its profile: what the routing
+/// settings write for a pair with one `manual` side. The named side is
+/// the rule's, a request with a key and one with none alike. Under
+/// `min_load` it takes its fewest in flight, and a key stays on its
+/// worker past the loads. The other side goes where its profile says for
+/// both, and states no verdict.
+///
+/// The gateway's own routing places each side of a pair by that side's
+/// policy (`set_side_policy` in `model_gateway/src/policies/registry.rs`).
+/// Its manual policy places a request with no key by its assignment
+/// (`select_worker_impl` in `model_gateway/src/policies/manual.rs`).
+#[test]
+fn a_manual_side_the_rule_names_stands_beside_a_side_left_to_its_profile() {
+    for (sides, left) in ONE_SIDE {
+        let mut profiles = vec![manual_profile(), manual_profile()];
+        profiles[left] = least_requests_profile();
+        let rule = SessionRule {
+            sides,
+            assignment: Assignment::MinLoad,
+            inflight_cap: 0,
+            ..SESSIONS
+        };
+        let binding = Binding {
+            decode_profile: Some(1),
+            sessions: Some(rule),
+            ..pair_binding()
+        };
+        let engine = Engine::new(profiles, vec![binding], 1, Needs::default());
+        let mut scratch = Scratch::new();
+        // The fewest in flight are the second prefill and the third
+        // decode. The side the rule names claims its worker.
+        let first = two_sides(&[3, 1, 2], &[2, 3, 1]);
+        let keyed = pair_request(Some(7));
+        let (places, verdicts) = pair_placed(&engine, &keyed, &first, &mut scratch);
+        assert_eq!(places, (1, 2), "{sides:?}");
+        let claims = [
+            (SessionVerdict::None, DecodeVerdict::CLAIMED),
+            (SessionVerdict::Claimed(first[0][1].id), DecodeVerdict::NONE),
+        ];
+        assert_eq!(verdicts, claims[left], "{sides:?}");
+        // The loads now point to the first worker of each side. The
+        // named side keeps the key's worker, and the other follows them.
+        let moved = two_sides(&[0, 5, 2], &[1, 3, 9]);
+        let (places, verdicts) = pair_placed(&engine, &keyed, &moved, &mut scratch);
+        assert_eq!(places, [(0, 2), (1, 0)][left], "{sides:?}");
+        let pins = [
+            (SessionVerdict::None, DecodeVerdict::PINNED),
+            (SessionVerdict::Pinned, DecodeVerdict::NONE),
+        ];
+        assert_eq!(verdicts, pins[left], "{sides:?}");
+        // A request with no key follows the loads on both sides, on the
+        // named side by the rule's assignment, and pins nothing.
+        let plain = pair_request(None);
+        let (places, verdicts) = pair_placed(&engine, &plain, &moved, &mut scratch);
+        assert_eq!(places, (0, 0), "{sides:?}");
+        let none = (SessionVerdict::None, DecodeVerdict::NONE);
+        assert_eq!(verdicts, none, "{sides:?}");
+    }
+}
+
 /// A document that takes a side out of its rule's list leaves the pins
 /// that side held to the sweep. The engine of the new document reads
 /// the table of the one before it, as a host that keeps one table over
