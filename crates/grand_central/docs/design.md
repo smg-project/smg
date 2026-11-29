@@ -4666,9 +4666,9 @@ Then its policy picks.
 The engine reads fewer workers where it draws for such a request. Over a list of 16 workers or
 more it reads the worker the list's counter points at, with no turn taken. Where the filters keep
 that worker, it reads the workers the draw then takes and a worker that another request claimed
-for the key meanwhile (`Engine::decide_claimed` in `engine/framework.rs`). Where they keep the
-worker the draw's own turn lands on too, the decision's cost does not grow with the list. In the
-other cases, a worker the filters refuse at either of those two reads among them, the engine
+for the key meanwhile (`Engine::decide_claimed` in `engine/framework/decide.rs`). Where they keep
+the worker the draw's own turn lands on too, the decision's cost does not grow with the list. In
+the other cases, a worker the filters refuse at either of those two reads among them, the engine
 reads every worker, as classic does.
 
 So a tripped worker whose timeout has passed turns half-open at any session's first request under

@@ -32,8 +32,9 @@ use std::cell::OnceCell;
 use super::{
     carries_a_column, classed, counts_no_place, filter, held_to, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_profile, run_side, run_side_lent,
-    shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count, Engine, Filter, Half,
-    PairPools, Scratch, Set, ShedOver,
+    shed, target_missed,
+    vetoed::{self, AllVetoed, Count, Half},
+    with_lent, Buffers, Engine, Filter, PairPools, Scratch, Set, ShedOver,
 };
 #[cfg(feature = "in-process")]
 use super::{run_side_drawn_written, DrawnSide, Marks, PairDrawn};
