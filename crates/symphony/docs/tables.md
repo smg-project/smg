@@ -1184,6 +1184,13 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   pipeline reads them; every thought of a turn is kept, in order.
 - **The stop closes the last call.** `<|call|>` and `<|return|>` are stop tokens the stop decoder
   hides; a `<|start|>` inside a call's body ends the call where it stands.
+- **The tag keeps the exits of a call out of its JSON** (`Format::keeps_exits_out_of_json`): the
+  reader ends a call at `<|call|>`, `<|end|>` and `<|start|>` wherever the JSON of its arguments
+  stands, so the JSON node of the tag lists the three as `excludes`, and a backend that honours
+  the list writes no string or key that spells one. The Lark spelling has no rule for such a
+  list: it writes the node without it and says so in its notes. A turn written with no tag still
+  ends the call at such a spelling, as the reader of `kimi_k2` does (its section records that
+  cut, and its tag excludes nothing).
 - **The tag of a forced call writes what the gateway's Harmony pipeline holds that call to**
   (`Format::with_layout`): the commentary message to the tool,
   `<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>` and the arguments as one

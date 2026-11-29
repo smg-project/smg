@@ -598,7 +598,8 @@ mod tests {
         }
     }
 
-    /// The second spelling writes the JSON with its list too: the tag stays expressible there.
+    /// The second spelling has no rule for the list: the tag stays expressible there, its JSON
+    /// written without the list, and the spelling names that loosening in its notes.
     #[test]
     fn the_tag_with_its_list_has_a_lark_spelling() {
         let format = gpt_oss();
@@ -610,8 +611,9 @@ mod tests {
                 .zip(200_000u32..),
             Some(199_999),
         );
-        let lark = grammar.to_lark(&tokens);
-        assert!(lark.is_ok(), "{:?}", lark.err());
+        let note = "a JSON schema's excluded words are not held out of its strings";
+        let lark = grammar.to_lark(&tokens).expect("a Lark spelling");
+        assert!(lark.notes.iter().any(|n| n == note), "{:?}", lark.notes);
     }
 
     /// The mark is this table's own: the tag of every registered table is the one it was. The
