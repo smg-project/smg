@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use self::translation::{both_families, presets, three_sided, written, written_from, written_with};
+use self::translation::{
+    both_families, override_lands, presets, three_sided, written, written_from, written_with,
+};
 // The metric is named only by a doc link of this module and by its cases.
 #[cfg(any(test, doc))]
 use crate::policies::power_of_two::PowerOfTwoMetric;
@@ -81,9 +83,9 @@ use crate::{
 ///   themselves (`override_places` says why of each):
 ///   the override's own assignment and times, its two requests of a key a
 ///   worker, and the configured headers then the request's own id under
-///   `routing_key`. A rule with a cap runs under the single plan alone,
-///   so it has a document in a gateway of one router that serves single
-///   requests.
+///   `routing_key`. The rule runs under the single plan and under the
+///   pair's, in a gateway of one router and of many, and under no plan
+///   with an encode side.
 /// - A number that means never lands as the largest its place holds: a
 ///   balance threshold past the document's width, and the sweep interval of
 ///   an index the configuration never sweeps. The gateway's own policy
@@ -117,15 +119,22 @@ use crate::{
 /// document of both families, whatever it refuses: a main prefix ring the
 /// view carries no block for and a main policy setting the build does not
 /// run are two such. The mode's own document is checked where it is applied.
+/// Under the sticky override a gateway of many routers leaves a family out
+/// the same way in every mode, where the override places the main policy
+/// or a side of the pair: the controller's check refuses the document of
+/// both families, and the mode's own stands. Before the rule had a
+/// document under many routers such a gateway said that document, or none.
 /// A request of the family left out is refused.
 ///
 /// The encode side is left out of a gateway of many routers, outside the
 /// encode mode, where the plan of three sides has no document. The
 /// settings then say what they said before that plan, and an encode
 /// request meets no binding with an encode side. The sticky override's
-/// rule places single requests alone, so under a policy it places such a
-/// gateway is refused by the setting's name, as it was. A document of
-/// three sides the controller's check refuses is left out too.
+/// rule places a single request or the two sides of a pair, and no plan
+/// with an encode side. So where the override places a side of the pair,
+/// the pair's binding stands with the rule, ahead of the binding of every
+/// other request. A document of three sides the controller's check
+/// refuses is left out too.
 ///
 /// # What is not read
 ///
@@ -637,7 +646,10 @@ pub enum RoutingSettingsError {
 /// other family reads and that no document says leaves that plan. So does
 /// a document the controller's check refuses, for a plan that is `checked`:
 /// one that binds more than the gateway's document bound before it, so the
-/// binding costs the gateway no document that was taken.
+/// binding costs the gateway no document that was taken. The check is
+/// [`PolicySpec::validate`], over the stock stages and the built-in list
+/// of denied headers: a header its host alone denies is judged where the
+/// document is applied.
 fn taken(
     said: Result<PolicySpec, RoutingSettingsError>,
     checked: bool,
@@ -670,11 +682,20 @@ impl RoutingSettings {
     /// binding ahead of the main policy's own. Where a setting has no
     /// document under that plan, or the controller's check refuses the
     /// plan's document, the settings say what they said before it: no
-    /// gateway loses a document it has, and a refusal keeps its words. The
-    /// sticky override, under a policy it places, is refused by the
-    /// setting's name, as it was. Where the check refuses the document of
-    /// three sides the pair's plan stands, and an encode request meets no
-    /// binding with an encode side.
+    /// gateway loses a document it has, and a refusal keeps its words.
+    /// Under the sticky override, where it places a side of the pair, the
+    /// pair's binding stands ahead of the binding of every other request,
+    /// each with the override's rule where the override places its
+    /// requests. Where the check refuses the document of three sides the
+    /// pair's plan stands. Under either an encode request meets no binding
+    /// with an encode side. Where the override places the main policy or a
+    /// side of the pair, the plan of two families is checked as well:
+    /// where the check refuses its document the mode's own plan stands,
+    /// and in a pair mode a single request then meets no binding with a
+    /// single side. Such a gateway said that document, or none, before the
+    /// rule had one under many routers. The override's rule reads no
+    /// block: the plan of two families keeps under it the one size it has
+    /// without it.
     ///
     /// The manual policy on both sides of a pair runs under the plan of
     /// three sides, and under the encode mode's own plan. Its rule places
@@ -682,9 +703,11 @@ impl RoutingSettings {
     /// places an item by its own policy.
     ///
     /// A pure function of the settings. The document is not validated
-    /// here, a plan with an encode side in a gateway of many routers
-    /// apart: the controller validates a document where it is applied, and
-    /// names there a stage its build does not run yet.
+    /// here, two plans of a gateway of many routers apart: one with an
+    /// encode side, and the plan of two families where the sticky override
+    /// places one of the settings' policies. The controller validates a
+    /// document where it is applied, and names there a stage its build
+    /// does not run yet.
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
         refuse_unsupported(self)?;
         if let Some(three) = three_sided(&self.mode, &self.policy, self.enable_igw)? {
@@ -693,8 +716,13 @@ impl RoutingSettings {
             }
         }
         if let Some(both) = both_families(self)? {
+            // Checked where it binds more than the gateway's document bound
+            // before it: in the encode mode, and where the sticky override
+            // places a policy of the settings under many routers.
             let encode_mode = matches!(self.mode, ModeSettings::EncodePrefillDecode { .. });
-            if let Some(said) = taken(written(self, both), encode_mode) {
+            let overridden = self.routing_key_override.enabled;
+            let ruled = override_lands(&self.mode, &self.policy, overridden, self.enable_igw);
+            if let Some(said) = taken(written(self, both), encode_mode || ruled) {
                 return said;
             }
         }
