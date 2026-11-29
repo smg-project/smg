@@ -329,7 +329,8 @@ impl Placement<'_> {
 
     /// The placement of a controller's decision, which `held` holds over
     /// the host's link, with the target at `index` of its pick taken, best
-    /// first: `worker` is the host's own object of that target's worker.
+    /// first: `worker` is the host's own object of that target's worker,
+    /// and `decode` that of a pair's decode.
     /// The call that asks a controller for a request makes it
     /// ([`Asked::place`](crate::engine::Asked::place)).
     ///
@@ -339,9 +340,10 @@ impl Placement<'_> {
     /// ([`Placement::sides`]). A pick with no lease owes nothing: its
     /// guard goes here and says nothing.
     ///
-    /// The profile is `controller`: the trace's number is a position in
-    /// the controller's document, and the host's own may be another. The
-    /// placement states no overlap: an answer carries none.
+    /// The profile is `controller`, and a pair's decode profile too: the
+    /// trace's number is a position in the controller's document, and the
+    /// host's own may be another. The placement states no overlap: an
+    /// answer carries none.
     ///
     /// `None` where the decision picked no target at `index`. A lease the
     /// answer carried is then given up as a guard gives one up at its
@@ -352,6 +354,7 @@ impl Placement<'_> {
         held: Box<DecisionGuard<&'static InProcess>>,
         index: usize,
         worker: Arc<dyn Worker>,
+        decode: Option<Arc<dyn Worker>>,
     ) -> Option<Self> {
         let mut held = Held(held.lease().is_some().then_some(held));
         if let Some(held) = held.guard_mut() {
@@ -360,11 +363,11 @@ impl Placement<'_> {
         }
         Some(Self {
             worker,
-            decode: None,
+            decode_profile: decode.is_some().then_some(CONTROLLER),
+            decode,
             encoders: Encoders::default(),
             routing_key: None,
             profile: CONTROLLER,
-            decode_profile: None,
             overlap: Overlap::NONE,
             held,
         })
@@ -403,11 +406,16 @@ impl Placement<'_> {
         }
     }
 
-    /// The id of a pair's decode worker. `None` for a single request.
+    /// The id of a pair's decode worker: the host's own id of it, as
+    /// [`Self::id`] answers the prefill's. `None` for a single request.
     #[must_use]
     pub fn decode_id(&self) -> Option<WorkerId> {
         let decode = self.decode.as_deref()?;
-        let pair = self.held.guard().and_then(|held| held.target().pair);
+        let held = self.held.guard();
+        // A controller's target names its decode by its record's id.
+        #[cfg(feature = "client")]
+        let held = held.filter(|held| held.door().is_some());
+        let pair = held.and_then(|held| held.target().pair);
         Some(pair.map_or_else(|| worker_id(decode), |pair| pair.decode_id))
     }
 

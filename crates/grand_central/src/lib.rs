@@ -101,9 +101,9 @@
 //!   for concurrent asks on one decide stream and reports on one session.
 //! - Behind the same feature, a host's one call for a request under a
 //!   controller (`engine::InProcess::place_asked`, then
-//!   `engine::Asked::place`): a single request asked over the host's link
-//!   and placed on the host's own worker object, and decided by the
-//!   host's own engine where the controller gives no answer.
+//!   `engine::Asked::place`): a single request or a pair asked over the
+//!   host's link and placed on the host's own worker objects, and decided
+//!   by the host's own engine where the controller gives no answer.
 //! - Behind the same feature, the watcher (`watcher`): a gateway's copy of
 //!   the controller's workers. It takes the watch's events in their order
 //!   into a [`store::MemoryStore`] of its own, through the holder of the

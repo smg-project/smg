@@ -655,7 +655,9 @@ derived once for a `G` and a pairing mode, at the first ask, and stand with it.
 
 A controller knows no admission window of a gateway. So it reads a pair's admission open
 (`OpenAdmission`), as the rows its store builds state it. The gateway that asks is to gate
-capacity when it commits **[planned]**: no gateway calls a controller yet (section 11).
+capacity when it commits **[planned]**: no gateway calls a controller yet (section 11). The crate's
+call for a pair reads that admission where it places the answer: of the target's two places
+(`Asked::place`).
 
 All of it stands in a build with the `worker-host` and `in-process` features, as a controller's
 is. A controller's decision of a pair, at its prefill and at its decode call, reads it (section
@@ -4254,8 +4256,10 @@ The crate holds the gateway's call for a single request (`InProcess::place_asked
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
 the gateway states its request once for each half. One call asks the controller once. The route's
 own rule is asked of the answer's targets and crosses in no frame yet: where none of them can be
-sent to, the answer's lease is released and the gateway's own engine decides. A pair and an encode
-request are not asked yet.
+sent to, the answer's lease is released and the gateway's own engine decides. A pair is asked at
+its prefill, for both sides at once. What the gateway states beside a pair's lists crosses in no
+frame either, and is read of the answer's targets the same way: the places a side may take, the
+gateway's vetoes, its pair classes and its admission. An encode request is not asked yet.
 
 ## 12. User stages **[partly]**
 

@@ -65,9 +65,9 @@
 //! blocks hashed a second time.
 //!
 //! A host that runs under a controller asks the controller for a single
-//! request's worker over its link, in two halves around the wait
-//! (`InProcess::place_asked`, under the feature `client`), and this call
-//! decides the request where the controller gives no answer.
+//! request's worker and for a pair's over its link, in two halves around
+//! the wait (`InProcess::place_asked`, under the feature `client`), and
+//! this call decides the request where the controller gives no answer.
 
 #[cfg(feature = "client")]
 mod asked;
