@@ -923,11 +923,15 @@ fn check_canary(canary: &CanarySpec, cx: &BindingContext<'_>, at: &At) -> Result
     Ok(())
 }
 
+/// Why a canary of a hundred in a hundred is refused beside a shadow.
+const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
+    "under 100 beside a shadow: the canary would decide every request and the shadow none";
+
 /// What this build lacks for the canary of the binding `b`, by the path
 /// that asks it: `None` for a share of the requests of a binding of one
-/// profile that names no shadow, in a host that makes the lifecycle's
-/// calls. The engine takes that canary where its profile decides over what
-/// the binding's own is handed ([`Engine::decides_a_share`]).
+/// profile, in a host that makes the lifecycle's calls. The engine takes
+/// that canary where its profile decides over what the binding's own is
+/// handed ([`Engine::decides_a_share`]).
 fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
@@ -942,8 +946,6 @@ fn canary_lacks(
     }
     let lacks = if b.plan.unwrap_or_default() != PlanName::Single {
         "a canary under a pair plan"
-    } else if b.shadow.is_some() {
-        "a canary beside a shadow"
     } else if !cx.lifecycle {
         "a canary through a served controller"
     } else {
@@ -1073,6 +1075,11 @@ fn check_binding_rules(
     if let Some(canary) = &b.canary {
         let at = at.sub("canary");
         check_canary(canary, cx, &at)?;
+        // A shadow is asked beside the requests the binding's own profile
+        // decides: a canary of every request would leave it none.
+        if b.shadow.is_some() && canary.percent == Some(100) {
+            return Err(at.bad("percent", 100, EVERY_REQUEST_BESIDE_A_SHADOW));
+        }
         if let Some((path, what)) = canary_lacks(b, canary, cx, &at) {
             deferred.note(path, what);
         }

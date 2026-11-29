@@ -621,6 +621,7 @@ A `single` binding can name a second profile, as in `shadow: next`.
 - Under `pd-pair` and `epd` the field is a map of profiles by side: `prefill`, `decode` or both. A side the map leaves out is not shadowed, and the encode side takes none.
 - Request handling runs the live profile, and only its decision serves the request.
 - The engine over worker lists decides the shadow beside a live decision of that binding. It does so on the caller's thread, ahead of the decision's commit.
+- Beside a [canary](#a-canary-profile) on its binding, the shadow is asked for the requests the canary does not decide.
 - The shadow reads the rows, the counts and the session pins the live decision read. So a `single` binding's twin of the live profile agrees where its stages keep no state of their own.
 - A shadow profile's rotation takes its turn only where the shadow is asked.
 - A shadow issues no lease and tells no stage.
@@ -687,6 +688,10 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 - A canary's decision is a live decision: its lease is the one issued. Its words are told as every lease's are, to every stage of the spec that takes them, whichever profile decided. A shadow's decision issues no lease and tells no stage.
 - The decision's trace names the profile that decided. Under a kept sample, [an explain record](metrics.md#what-a-record-names) names the canary profile and its stages.
 - Every request of a binding that names a canary takes the engine's whole decision.
+- A binding can name a canary and a `shadow`. The shadow is asked beside the requests the canary does not decide. A request the canary decides asks no shadow and counts none.
+- A shadow names a profile no live decision uses, and a canary's profile decides live. To compare the canary's stages on the requests it does not serve, name a copy of its profile as the shadow.
+- So the shadow's counts add up to the requests the canary did not decide: under a canary of 5 in a hundred the shadow sees the other 95.
+- Beside a shadow a canary's `percent` stays under 100. A canary of every request would leave the shadow none, so the validator refuses it at `canary.percent`.
 
 **What a canary profile reads.** It decides over what the binding's own profile is handed:
 
@@ -699,7 +704,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 | Path | What is refused |
 |---|---|
 | `canary.tenants`, `canary.header` | A canary by tenants or by a header. |
-| `canary` | A canary under `pd-pair` or `epd`, beside a `shadow` on its binding, in a spec that matches on a fact of the request, or through the stock controller. |
+| `canary` | A canary under `pd-pair` or `epd`, in a spec that matches on a fact of the request, or through the stock controller. |
 | `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage. |
 
 **Limits.**

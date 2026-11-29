@@ -25,7 +25,7 @@ use super::super::{
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, SpecError},
     engine::{
-        decision::Decision,
+        decision::{Decision, ShadowKind},
         decision_engine::{Decided, Decides, DecisionEngine, Request},
         framework::{AloneAsks, InTheWay, Picker, Place},
         in_process::{
@@ -498,6 +498,88 @@ fn a_kept_canary_decisions_record_names_the_canary_profile_and_its_stages() {
     );
     assert_eq!(live.filters, next.filters);
     assert!(live.scorers.is_empty());
+}
+
+/// A binding that names a shadow beside its canary: the shadow is asked
+/// beside each request the binding's own profile decides, and counted by
+/// one of its kinds. A request the canary decides asks no shadow: it moves
+/// no kind, and its kept record names none. The shadow here is a copy of
+/// the canary's profile under a name of its own: a shadow names a profile
+/// no live decision uses.
+#[test]
+fn a_shadow_beside_a_canary_is_asked_for_the_requests_the_canary_leaves() {
+    let mut document = document(50, r#", "shadow": "twin""#);
+    let twin = document.profiles["next"].clone();
+    document.profiles.insert("twin".into(), twin);
+    document.explain.sample = 1;
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let counted = || engine.shadow_kinds(0).iter().sum::<u64>();
+    let (mut taken, mut left) = (0, 0);
+    for seed in 0..200 {
+        let before = counted();
+        let decision = whole(&engine, &members, stated(seed, None));
+        let record = engine.explained(b"request").expect("the decision is kept");
+        assert_eq!(record.decision, decision, "seed {seed}");
+        if drawn(seed, 50) {
+            assert_eq!(decision.trace().made_under(), Some(NEXT), "seed {seed}");
+            assert_eq!(counted(), before, "seed {seed}: a kind moved");
+            assert_eq!(record.shadow, None, "seed {seed}");
+            taken += 1;
+        } else {
+            assert_eq!(decision.trace().made_under(), Some(LIVE), "seed {seed}");
+            assert_eq!(counted(), before + 1, "seed {seed}: no kind moved");
+            // The shadow sends to the idle worker, and the binding's own
+            // profile takes the list's turn.
+            let agrees = first(&decision) == IDLE;
+            let said = if agrees {
+                ShadowKind::Agreed
+            } else {
+                ShadowKind::OtherTarget
+            };
+            assert_eq!(record.shadow, Some(said), "seed {seed}");
+            left += 1;
+        }
+    }
+    assert!(taken > 0 && left > 0, "{taken} taken, {left} left");
+    assert_eq!(counted(), left, "the kinds add up to the requests left");
+}
+
+/// A host is told the needs of all three profiles of a binding that names
+/// a shadow beside its canary: by the request's place, by its phase and in
+/// the rows of needs. The binding's own profile reads nothing here, its
+/// shadow reads the load reports and its canary the prompt's size.
+#[test]
+fn a_bindings_needs_hold_its_own_its_shadows_and_its_canarys() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
+    let needs = |name: &str| {
+        let spec = AppliedSpec::validate(&preset(name)).expect("the preset validates");
+        spec.engine().needs_for(MODEL, Phase::Single)
+    };
+    let (own, shadows, canarys) = (needs("round_robin"), needs("least_load"), needs("bucket"));
+    let all = own.or(shadows).or(canarys);
+    assert!(all != own.or(shadows) && all != own.or(canarys));
+
+    let mut document = preset("round_robin");
+    document.view = preset("bucket").view;
+    for name in ["least_load", "bucket"] {
+        document.profiles.extend(preset(name).profiles);
+    }
+    let binding = &mut document.bindings[0];
+    binding.shadow = serde_json::from_value(serde_json::json!("least_load")).ok();
+    let share = serde_json::json!({ "profile": "bucket", "percent": 5 });
+    binding.canary = serde_json::from_value(share).ok();
+    assert!(binding.shadow.is_some() && binding.canary.is_some());
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = spec.engine();
+    assert_eq!(engine.needs_for(MODEL, Phase::Single), all);
+    assert_eq!(engine.needs_for_phase(Phase::Single), all);
+    let rows = engine.needs_rows();
+    let row = rows.iter().find(|(_, phase, _)| *phase == Phase::Single);
+    assert_eq!(row.map(|(_, _, needs)| *needs), Some(all));
 }
 
 /// What this build does not decide is refused by the canary's own path:

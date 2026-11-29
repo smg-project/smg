@@ -2553,14 +2553,36 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             "a canary under a pair plan"
         )
     );
-    // A shadow names a profile no binding decides by: a third one.
+    // A binding names a shadow beside its canary: a third profile. The
+    // canary's own profile decides live, so no shadow names it. A canary
+    // of every request would leave the shadow none, and is refused at its
+    // share.
     let mut both = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"r",{canary}}}"#));
     let third = both.profiles["q"].clone();
     both.profiles.insert("r".into(), third);
+    assert_eq!(both.validate().err(), None);
+    let same = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"q",{canary}}}"#));
     assert_eq!(
-        not_in_build(&both),
-        ("bindings[0].canary".to_string(), "a canary beside a shadow")
+        same.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].shadow".into(),
+            value: "q".into(),
+            reason: "a profile unused by live decisions",
+        })
     );
+    let mut every = both.clone();
+    let share = every.bindings[0].canary.as_mut().expect("the canary");
+    share.percent = Some(100);
+    assert_eq!(
+        every.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.percent".into(),
+            value: "100".into(),
+            reason: "under 100 beside a shadow: the canary would decide every request and the shadow none",
+        })
+    );
+    let alone = r#"{"profile":"p","canary":{"profile":"q","percent":100}}"#;
+    assert_eq!(spec_with_binding(alone).validate().err(), None);
     // A host that makes some lifecycle calls only serves no canary yet.
     let served = StageRegistry::builtin().without_lifecycle();
     assert_eq!(

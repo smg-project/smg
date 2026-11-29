@@ -189,7 +189,7 @@ A host can add stages of its own in three ways:
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` beyond a share of a `single` binding's requests: by tenants or a header, on a pair, or in the standalone service.
-- A `canary` beside a shadow on its binding, or in a spec that matches on a prompt size, a header, a tenant or a priority.
+- A `canary` in a spec that matches on a prompt size, a header, a tenant or a priority.
 - A plugin loaded with no host code. A policy spec names a WebAssembly plugin that host code loaded, and no gRPC plugin yet.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).
