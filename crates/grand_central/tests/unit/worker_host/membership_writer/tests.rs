@@ -93,6 +93,7 @@ mod ranks;
 mod refresh;
 mod removal;
 mod term;
+mod window;
 
 #[cfg(feature = "controller")]
 pub(crate) use self::{
@@ -100,6 +101,7 @@ pub(crate) use self::{
     ranks::{check_one_row, check_rank_rows},
     refresh::check_refresh,
     removal::{check_guard, check_health_scope, check_maker, check_provider},
+    window::check_window,
 };
 
 /// A door over a store alone, with no election, no log and no holder:

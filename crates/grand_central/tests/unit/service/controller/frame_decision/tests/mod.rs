@@ -9,6 +9,7 @@
 //! - `sessions`: a pair's frame and a decode call under a sessions rule;
 //! - `demands`: a frame that states its request's hard demands;
 //! - `encode`: an encode request's frame;
+//! - `found`: a frame over workers a provider found;
 //! - `named`: a frame whose request names its worker.
 
 use std::{
@@ -78,6 +79,7 @@ use crate::{
 mod decode_call;
 mod demands;
 mod encode;
+mod found;
 mod named;
 mod pair;
 mod sessions;

@@ -38,11 +38,11 @@ use crate::{
 /// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none with no word of the row |
 ///
 /// Ten are not carried to the object: the incarnation, and the facts a
-/// decision or a collector reads of the row alone. Three of them have a
+/// decision or a collector reads of the row alone. Four of them have a
 /// place of the object's own that no row fills: its priority is unsigned,
-/// it derives its pairing facts at its build, and it reads its admission
-/// window off a label. The row's id and revision, who made it and when
-/// stand here too.
+/// it derives its pairing facts at its build, it reads its admission
+/// window off a label, and its cards state context windows of their own.
+/// The row's id and revision, who made it and when stand here too.
 ///
 /// It stays inside the crate: its readers are the crate's own, and a fact
 /// leaves it when the object gets a field that holds the fact as stated.
