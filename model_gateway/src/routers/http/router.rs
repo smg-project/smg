@@ -119,7 +119,7 @@ use crate::{
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantReservation},
-            usage::{self, StreamUsageObserver, TenantUsageTarget},
+            usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
         },
         BodyPolicy, RouterTrait,
     },
@@ -584,7 +584,7 @@ impl Router {
                 usage_target: usage_target.as_ref(),
             };
 
-            let response = if let Some(denied) = denial {
+            let mut response = if let Some(denied) = denial {
                 denied
             } else if lease.release_point() == ReleasePoint::AfterDispatch {
                 self.dispatch_once(&attempt, outcome.endpoint).await
@@ -592,6 +592,7 @@ impl Router {
                 self.dispatch_with_retries(&attempt, retry_config, outcome.endpoint)
                     .await
             };
+            InterruptedUsage::record_final(&mut response);
             let response = self
                 .resolve_tenant_reservation(reservation.as_ref(), route, is_stream, response)
                 .await;
@@ -1837,7 +1838,17 @@ impl Router {
                     mark_upstream_answer(&mut response);
                     response
                 }
-                Err(error_response) => error_response,
+                Err(mut error_response) => {
+                    // The worker's head promised a body the read did not
+                    // finish: the outcome stays with the answer until it
+                    // stands as the request's final one.
+                    if status.is_success() {
+                        if let Some(target) = usage {
+                            InterruptedUsage::mark(&mut error_response, target);
+                        }
+                    }
+                    error_response
+                }
             };
             header_utils::insert_routed_worker_id(
                 response.headers_mut(),
@@ -2798,7 +2809,7 @@ impl Router {
         let mut headers_with_trace = parts.headers;
         inject_trace_context_http(&mut headers_with_trace);
 
-        let response = self
+        let mut response = self
             .send_streamed_request(
                 &headers_with_trace,
                 body,
@@ -2808,6 +2819,7 @@ impl Router {
                 load_guard,
             )
             .await;
+        InterruptedUsage::record_final(&mut response);
 
         events::RequestReceivedEvent {}.emit();
         let status = response.status();

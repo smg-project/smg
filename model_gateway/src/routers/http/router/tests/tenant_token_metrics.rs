@@ -722,3 +722,119 @@ fn non_sse_stream_response_distinguishes_clean_unreported_from_interrupted_cut()
         "smg_tenant_token_usage_outcomes_total{tenant=\"tenant-json-cut\",model=\"m1\",endpoint=\"chat\",outcome=\"interrupted\"} 1",
     );
 }
+
+/// A buffered JSON body the worker cuts after its 200 head, counting hits.
+fn cut_json_app(hits: Arc<AtomicUsize>) -> axum::Router {
+    axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, AtomicOrdering::SeqCst);
+                let items: Vec<Result<Bytes, std::io::Error>> = vec![
+                    Ok(Bytes::from_static(
+                        br#"{"id":"c1","usage":{"prompt_tokens":10,"#,
+                    )),
+                    Err(std::io::Error::other("the engine went away")),
+                ];
+                let body = stream::iter(items).then(|item| async move {
+                    // Flush the 200 head and first chunk before the cut so the
+                    // failure lands in `read_worker_body_capped`, not pre-head.
+                    time::sleep(Duration::from_millis(20)).await;
+                    item
+                });
+                (
+                    [(CONTENT_TYPE, "application/json")],
+                    Body::from_stream(body),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
+#[test]
+fn buffered_body_cut_after_success_head_records_interrupted_only_when_it_stands() {
+    let lone_hits = Arc::new(AtomicUsize::new(0));
+    let retried_hits = Arc::new(AtomicUsize::new(0));
+    let rendered = run_metrics_test({
+        let lone_hits = Arc::clone(&lone_hits);
+        let retried_hits = Arc::clone(&retried_hits);
+        async move {
+            let ok_app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(|| async {
+                    (
+                        [(CONTENT_TYPE, "application/json")],
+                        r#"{"id":"c1","usage":{"prompt_tokens":18,"completion_tokens":6}}"#,
+                    )
+                        .into_response()
+                }),
+            );
+            let lone_cut_url = spawn_http_app(cut_json_app(lone_hits)).await;
+            let retried_cut_url = spawn_http_app(cut_json_app(retried_hits)).await;
+            let ok_url = spawn_http_app(ok_app).await;
+
+            let cases = [
+                (
+                    "tenant-cut-stands",
+                    vec![worker_with_model(&lone_cut_url, "m1")],
+                    fast_retry_config(1),
+                    StatusCode::BAD_GATEWAY,
+                ),
+                (
+                    "tenant-cut-retried",
+                    vec![
+                        worker_with_model(&retried_cut_url, "m1"),
+                        worker_with_model(&ok_url, "m1"),
+                    ],
+                    fast_retry_config(2),
+                    StatusCode::OK,
+                ),
+            ];
+            for (tenant_name, workers, retry_config, expected_status) in cases {
+                let router = metrics_router(workers, true, retry_config);
+                let tenant = named_tenant(tenant_name);
+                let req: ChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "m1",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                .unwrap();
+                let resp = router
+                    .route_typed_request(None, Some(&tenant), req, "/v1/chat/completions", "m1")
+                    .await;
+                assert_eq!(resp.status(), expected_status, "{tenant_name}");
+            }
+        }
+    });
+
+    assert_eq!(lone_hits.load(AtomicOrdering::SeqCst), 1, "lone cut worker");
+    assert_eq!(
+        retried_hits.load(AtomicOrdering::SeqCst),
+        1,
+        "retried cut worker"
+    );
+    assert_has_line(
+        &rendered,
+        "smg_tenant_token_usage_outcomes_total{tenant=\"tenant-cut-stands\",model=\"m1\",endpoint=\"chat\",outcome=\"interrupted\"} 1",
+    );
+    assert!(
+        !rendered
+            .contains("tenant=\"tenant-cut-stands\",model=\"m1\",endpoint=\"chat\",token_type="),
+        "{rendered}"
+    );
+    assert_has_line(
+        &rendered,
+        "smg_tenant_token_usage_outcomes_total{tenant=\"tenant-cut-retried\",model=\"m1\",endpoint=\"chat\",outcome=\"reported\"} 1",
+    );
+    assert_has_line(
+        &rendered,
+        "smg_tenant_tokens_total{tenant=\"tenant-cut-retried\",model=\"m1\",endpoint=\"chat\",token_type=\"input\"} 18",
+    );
+    assert!(
+        !rendered.contains(
+            "tenant=\"tenant-cut-retried\",model=\"m1\",endpoint=\"chat\",outcome=\"interrupted\""
+        ),
+        "{rendered}"
+    );
+}

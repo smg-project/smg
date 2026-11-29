@@ -224,6 +224,62 @@ fn sse_tracker_skips_oversized_event_and_parses_later_usage() {
 }
 
 #[test]
+fn sse_tracker_ends_lines_at_cr_lf_and_crlf_split_across_chunks() {
+    let chat_usage = ReportedUsage {
+        input_tokens: 10,
+        output_tokens: 2,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    let mut cr_only = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    cr_only.feed(b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\r\r");
+    assert_eq!(cr_only.finish_clean(), UsageOutcome::Reported(chat_usage));
+
+    // One byte per chunk splits every CRLF: each must stay one line end, or
+    // the blank line it fakes dispatches the first `data:` line alone and
+    // the JSON spread over both lines never parses.
+    let crlf = concat!(
+        "data: {\"usage\":{\"prompt_tokens\":10,\r\n",
+        "data: \"completion_tokens\":2}}\r\n\r\n",
+    );
+    let mut split = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    for byte in crlf.as_bytes().chunks(1) {
+        split.feed(byte);
+    }
+    assert_eq!(split.finish_clean(), UsageOutcome::Reported(chat_usage));
+}
+
+#[test]
+fn sse_tracker_discards_an_event_the_stream_ends_without_its_blank_line() {
+    let mut unterminated = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    unterminated.feed(b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}");
+    assert_eq!(unterminated.finish_clean(), UsageOutcome::Unreported);
+
+    let mut line_only = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    line_only.feed(b"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n");
+    assert_eq!(line_only.finish_clean(), UsageOutcome::Unreported);
+
+    let mut dispatched_then_cut = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    dispatched_then_cut.feed(
+        concat!(
+            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":9}}",
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        dispatched_then_cut.finish_clean(),
+        UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+}
+
+#[test]
 fn tenant_usage_target_renders_prometheus_series_cleanly() {
     let rendered = render_with_recorder(|| {
         let reported_target =

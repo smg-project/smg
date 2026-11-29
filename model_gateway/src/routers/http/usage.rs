@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use axum::response::Response;
 use openai_protocol::event_types::ResponseEvent;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Map, Value};
@@ -115,6 +116,26 @@ impl TenantUsageTarget {
     }
 }
 
+/// Response extension carried by the error answer to a buffered body whose
+/// read failed after a successful head. The outcome is recorded only where
+/// that answer is the request's final one, so a retried attempt drops it
+/// unrecorded.
+#[derive(Clone)]
+pub(crate) struct InterruptedUsage(TenantUsageTarget);
+
+impl InterruptedUsage {
+    pub(crate) fn mark(response: &mut Response, target: TenantUsageTarget) {
+        response.extensions_mut().insert(Self(target));
+    }
+
+    /// Record `interrupted` for a final answer that carries the mark.
+    pub(crate) fn record_final(response: &mut Response) {
+        if let Some(Self(target)) = response.extensions_mut().remove::<Self>() {
+            target.record(UsageOutcome::Interrupted);
+        }
+    }
+}
+
 /// Extract worker-reported usage from a buffered JSON response body.
 pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<ReportedUsage> {
     if !is_usage_route(route) {
@@ -204,6 +225,8 @@ pub(crate) struct SseUsageTracker {
     event_data: Vec<u8>,
     skip_line: bool,
     skip_event: bool,
+    /// The previous chunk ended on CR: a leading LF completes that CRLF.
+    after_cr: bool,
     latest: Option<ReportedUsage>,
     messages: MessagesStreamState,
 }
@@ -282,27 +305,39 @@ impl SseUsageTracker {
             event_data: Vec::new(),
             skip_line: false,
             skip_event: false,
+            after_cr: false,
             latest: None,
             messages: MessagesStreamState::default(),
         }
     }
 
+    /// Feed a body chunk. Lines end at CR, LF, or CRLF; a CRLF split across
+    /// chunks is one line end.
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
         let mut rest = chunk;
-        while let Some(newline_pos) = memchr::memchr(b'\n', rest) {
-            let segment = &rest[..newline_pos];
-            self.push_line_bytes(segment);
+        if self.after_cr && !rest.is_empty() {
+            self.after_cr = false;
+            rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+        }
+        while let Some(end) = memchr::memchr2(b'\n', b'\r', rest) {
+            self.push_line_bytes(&rest[..end]);
             self.finish_line();
-            rest = &rest[newline_pos + 1..];
+            let is_cr = rest[end] == b'\r';
+            rest = &rest[end + 1..];
+            if is_cr {
+                if rest.is_empty() {
+                    self.after_cr = true;
+                } else {
+                    rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+                }
+            }
         }
         self.push_line_bytes(rest);
     }
 
-    pub(crate) fn finish_clean(mut self) -> UsageOutcome {
-        if !self.line_buf.is_empty() || self.skip_line {
-            self.finish_line();
-        }
-        self.flush_event();
+    /// The outcome of a stream that ended cleanly. A trailing line or event
+    /// without its terminating blank line is discarded, as SSE requires.
+    pub(crate) fn finish_clean(self) -> UsageOutcome {
         let reported = match self.route {
             MESSAGES_ROUTE => self.messages.finish(),
             CHAT_COMPLETIONS_ROUTE | RESPONSES_ROUTE => self.latest,
@@ -333,7 +368,7 @@ impl SseUsageTracker {
             self.event_data.clear();
             return;
         }
-        let line = self.line_buf.strip_suffix(b"\r").unwrap_or(&self.line_buf);
+        let line = self.line_buf.as_slice();
         if line.is_empty() {
             self.flush_event();
         } else if !self.skip_event {
