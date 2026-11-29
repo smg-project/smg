@@ -374,6 +374,40 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 - The caller handles an unanswered request.
 
+## Placing a request under a controller
+
+A host that keeps the controller's workers as its own worker objects has one call for a request. It stands in two halves around the wait, each with the `PlaceRequest` the host fills for `InProcess::place`:
+
+```rust
+let asked = engine.place_asked(&link, &objects, &request, wait).await;
+// The request is not `Send`: state it again behind the await.
+let placement = asked.place(&request)?;
+```
+
+**The first half.**
+
+- It makes the request under the host's own policy spec, as `InProcess::place` does, and sends its frame over the link.
+- `wait` bounds the wait for the answer, and is the time the frame gives the controller to decide.
+- The future holds the frame and nothing of the request, so a handler that awaits it stays `Send`.
+- The frame names each tried worker by its row id, which the host's `Objects` holds.
+- The ask goes under the request's own id. A request with none goes under the id its host states for it, or else under a number of the call's own.
+
+**The second half.**
+
+- It takes the answer's first target whose worker stands in the request's list, is ready and passes the route's own rule.
+- The worker is the host's own object for the target's row. A row the watch has not told yet is passed over.
+- The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.
+- Its `profile` reads `controller`, and its `id` is the host's own id of the worker.
+- A controller's shed is the request's answer, as the engine's own shed is.
+
+**What the host decides itself.**
+
+- The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
+- It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
+- One call asks the controller once. The route's own rule crosses in no frame.
+- The call asks for a single request. The host's engine decides a pair and an encode request.
+- An `Asked` that is dropped unplaced releases the answer's lease.
+
 ## Following a controller's workers
 
 With the `client` feature, a host can keep a copy of the controller's worker rows in a `MemoryStore` through a `Watcher`.

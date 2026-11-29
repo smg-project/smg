@@ -1084,7 +1084,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// What a handle refuses of a request before anything is sent: a
     /// budget of 0, and a hard demand its controller would not hold
     /// ([`Self::demands_sendable`]).
-    fn sendable(link: &Link, request: &Request<'_>) -> Result<(), DecisionUnavailable> {
+    pub(crate) fn sendable(link: &Link, request: &Request<'_>) -> Result<(), DecisionUnavailable> {
         if request.facts.budget_micros == 0 {
             return Err(DecisionUnavailable::Late);
         }
@@ -1116,7 +1116,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// The frame `asked` sent over `link` and its answer held. `beside`
     /// reads what the answer carries beside its decision. An answer that
     /// it, or the handle, cannot read has its leases released as late.
-    async fn answered(
+    pub(crate) async fn answered(
         link: &Link,
         (asked, left_out): (proto::DecideRequest, usize),
         now: Instant,
