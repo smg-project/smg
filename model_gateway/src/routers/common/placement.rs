@@ -12,14 +12,16 @@
 //! refresh-on-miss that the provider and realtime paths use; this is the
 //! policy-registry path over the self-hosted routing pools.
 
-use std::{fmt, ops::Deref, sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use axum::{
     http::{header::RETRY_AFTER, HeaderMap, HeaderValue},
     response::Response,
 };
-use parking_lot::Mutex;
 use rand::RngExt;
+pub(crate) use smg_grand_central::tracking::{
+    Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
+};
 use smg_grand_central::{
     engine::{
         DecisionEngine, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, PairAdmission,
@@ -27,7 +29,7 @@ use smg_grand_central::{
         BINDING, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
-    tracking::{Outcome, Placement, PlacementSide, SideEnd, TransportClass},
+    tracking::{Placement, PlacementSide},
 };
 use smg_worker::{
     health::overload::{
@@ -144,45 +146,6 @@ pub(crate) type CandidateFilter<'a> = &'a (dyn Fn(&dyn Worker) -> bool + Sync);
 /// classic pair reads nothing, and so does a decode booked with its
 /// prefill.
 pub(crate) type PairsAgain<'a> = &'a dyn Fn() -> Arc<PdPairIndex>;
-
-/// What a route states of its request for Grand Central alone: the
-/// facts no classic policy reads, which [`PlacementInputs`] does not hold.
-/// A route hands a placement function a call that states them. The function
-/// hands the call on unmade to the engine's arm, which stands out of line
-/// and makes it, as it reads a pair index again ([`PairsAgain`]): a classic
-/// placement reads none of it, and the call's own reads of the body are
-/// not made for one. A route's call takes what it reads by value (`move`),
-/// or borrows what its route holds until the placement answers in any
-/// case, as a stage holds its request: nothing of the request is kept in
-/// memory for the call on the way to a classic placement.
-///
-/// A pair's decode keeps what its request stated ([`Placed::stated`]): a
-/// route that holds the body no more states it again from that answer,
-/// where it asks the decode again and where it retries the request.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stated {
-    /// The most tokens the request's answer may hold, as its body states
-    /// the limit: one answer's, whatever the request's count of samples or
-    /// prompts. Zero states none.
-    pub max_output_tokens: u32,
-}
-
-impl Stated {
-    /// Nothing stated: for a caller that parsed no body, and for a case.
-    #[inline]
-    pub(crate) fn nothing() -> Self {
-        Self::default()
-    }
-
-    /// The body's output limit as its reader answers it
-    /// (`GenerationRequest::max_output_tokens`), and nothing else.
-    #[inline]
-    pub(crate) fn of_limit(limit: Option<u32>) -> Self {
-        Self {
-            max_output_tokens: limit.unwrap_or(0),
-        }
-    }
-}
 
 /// Everything a single-worker placement reads from the request.
 #[derive(Clone, Copy, Default)]
@@ -413,91 +376,12 @@ pub(crate) struct Pair {
     pub runtime: RuntimeType,
 }
 
-/// A selected prefill/decode pair as the pair placement answers it
-/// ([`select_pair`]): each worker as a [`Placed`]. A route holds each
-/// side's load in the place it held one before. The prefill's is a plain
-/// guard of its worker under the route's key, made where the prefill's
-/// load is acquired, ahead of its send: what the prefill's answer owes
-/// that send goes with the load ([`Placed::unsent`]) and is said where the
-/// prefill goes out ([`Unsent::sent`]). The decode's, which a route makes
-/// ahead of the decode's send, is made by [`Placed::ahead`] with
-/// [`Placed::sent`] at that send.
-///
-/// Under the classic policies the two guards are the ones a route made
-/// before. Where Grand Central placed the pair (`grand_central:
-/// on`) and is owed its events, each guard keeps its own side of the
-/// engine's one placement: the engine hears a side's dispatch where that
-/// side is sent and its end where that side's guard is dropped, in
-/// whichever order the two fall. A pair it is owed nothing of keeps no
-/// side, and the engine hears nothing of it.
-pub(crate) struct PlacedPair {
-    pub prefill: Placed,
-    pub decode: Placed,
-    /// The selected prefill worker's runtime ([`Pair::runtime`]).
-    pub runtime: RuntimeType,
-}
-
 impl From<Pair> for PlacedPair {
     /// A pair the classic policies picked: the two handles, each with its
     /// one empty word.
     #[inline(always)]
     fn from(pair: Pair) -> Self {
-        Self {
-            prefill: pair.prefill.into(),
-            decode: pair.decode.into(),
-            runtime: pair.runtime,
-        }
-    }
-}
-
-impl PlacedPair {
-    /// The pair Grand Central placed: each worker with its own side of
-    /// the placement, both counted under the routing value the engine
-    /// names. The decode's answer keeps what the request stated for the
-    /// engine alone: it is the one asked again. `None` for a placement
-    /// that names no decode, which the engine answers no pair's lists with.
-    ///
-    /// A pair of which the engine is owed nothing keeps no side: its two
-    /// workers are taken in place, as a single request's worker is
-    /// ([`placed_by_engine`]).
-    fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
-        if !placement.owes_events() {
-            let Placement {
-                worker: prefill,
-                decode,
-                routing_key,
-                ..
-            } = placement;
-            let runtime = prefill.metadata().spec.runtime_type;
-            return Some(Self {
-                prefill: Placed::by_engine(prefill, None, routing_key),
-                decode: Placed::stating(decode?, routing_key, stated),
-                runtime,
-            });
-        }
-        let routing_key = placement.routing_key;
-        let prefill = Arc::clone(&placement.worker);
-        let decode = placement.decode.clone()?;
-        let runtime = prefill.metadata().spec.runtime_type;
-        // Each side goes into its box out of the pair as the engine hands
-        // it. Bound by itself first, or asked through `?`, a side is
-        // copied whole once more on the way.
-        let sides = placement.kept().sides();
-        let prefill_side = Box::new(sides.0);
-        #[expect(
-            clippy::question_mark,
-            reason = "asked through `?`, a side is copied whole once more on the way"
-        )]
-        let decode_side = match sides.1 {
-            Some(side) => Box::new(side),
-            None => return None,
-        };
-        Some(Self {
-            // A prefill's answer is asked nothing again.
-            prefill: Placed::by_side(prefill, prefill_side, routing_key, Stated::nothing()),
-            decode: Placed::by_side(decode, decode_side, routing_key, stated),
-            runtime,
-        })
+        Self::of(pair.prefill.into(), pair.decode.into(), pair.runtime)
     }
 }
 
@@ -544,716 +428,6 @@ pub(crate) fn accepted_by(
     let (passed, rest) = candidates.split_at(first);
     let rest = rest[1..].iter().filter(|w| accepts(w.as_ref()));
     Some(passed.iter().chain(rest).cloned().collect())
-}
-
-/// A handle on one request's end, for whoever reads the request's answer:
-/// the reader reports the answer's status through it ([`Self::report`]),
-/// and may hold it past the request's load guard.
-///
-/// A route asks it of the guard ([`Self::of`]) and tests nothing of who
-/// placed the request. The handle is empty for a guard that keeps no side
-/// of Grand Central's. A classic guard keeps none. A guard made ahead of
-/// its send keeps none until that send hands it the side: [`Placed::ahead`]
-/// until [`Placed::sent`], the load of a pair's prefill until
-/// [`Unsent::sent`]. A guard made of another keeps none
-/// ([`WorkerLoadGuard::replicate`]). A replica of a pair's prefill load is
-/// the exception: it keeps the first load's handle
-/// ([`Self::kept_by_replica_of`]). The handle is empty too where no stage
-/// of the engine's document takes an outcome. An empty handle holds
-/// nothing, and a report through it says nothing.
-///
-/// Where the handle is not empty, the engine hears the request's end once
-/// the guard and every handle are gone. It hears the status last reported,
-/// or the end as it heard it before where nobody reported (a client that
-/// left). A failure reported stands against a good answer reported behind
-/// it: a side several readers tell failed once one of them met a failure.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RequestEnd(SideEnd);
-
-impl RequestEnd {
-    /// The handle on the end of the request `guard` counts. A classic
-    /// guard pays one test of the word it keeps nothing in: the word is
-    /// compared where it lies, and read only for a guard that keeps
-    /// something.
-    #[inline]
-    pub(crate) fn of(guard: &WorkerLoadGuard) -> Self {
-        if guard.kept().is_none() {
-            return Self::default();
-        }
-        Self(kept_side_end(guard))
-    }
-
-    /// The request ended with `status`, as the reader of its answer took
-    /// it. `answered` says whether the worker itself answered the request:
-    /// at a route's account, whether the answer carries the worker's mark
-    /// ([`super::attempt_ledger::UpstreamAnswer`]) or is the route's
-    /// refusal of a body the worker gave over the limit.
-    ///
-    /// The outcome is made behind the handle's test: an empty handle pays
-    /// that test, and nothing is asked or classed for it.
-    #[inline]
-    pub(crate) fn report(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if !self.0.is_empty() {
-            reported(&self.0, status, answered());
-        }
-    }
-
-    /// [`Self::report`] for a reader that works its status out of what it
-    /// read: `read` is asked only behind the handle's test, and answers the
-    /// status and whether the worker itself answered the request. `None`
-    /// reports nothing: an end that says nothing about its worker.
-    #[inline]
-    pub(crate) fn report_with(&self, read: impl FnOnce() -> Option<(u16, bool)>) {
-        if !self.0.is_empty() {
-            if let Some((status, answered)) = read() {
-                reported(&self.0, status, answered);
-            }
-        }
-    }
-
-    /// Whether the handle is empty. A reader that would hold something for
-    /// its report alone asks first, and holds nothing for an empty handle.
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// A replica of `guard` that keeps the handle on `guard`'s end: asked
-    /// for its own handle, the replica then answers the same side
-    /// ([`Self::of`]). A fan-out's and a batch's prefill loads are such
-    /// replicas, and each child tells the one prefill side through its own.
-    /// A guard whose kept value is no side of Grand Central's leaves its
-    /// replica with nothing kept. Out of line: a guard that keeps nothing
-    /// is replicated where its load stands, and never comes here.
-    #[inline(never)]
-    pub(crate) fn kept_by_replica_of(guard: &WorkerLoadGuard) -> WorkerLoadGuard {
-        let end = Self::of(guard);
-        let replica = guard.replicate();
-        if end.0.is_empty() {
-            replica
-        } else {
-            replica.keeping(Box::new(end))
-        }
-    }
-}
-
-/// One request's end as several readers of its answers tell it: the streams
-/// of a batch, which is one placement. The first failure one of them meets
-/// takes the handle, told or not, so it stands against whatever a sibling
-/// meets behind it. A good end takes the handle for the last reader alone:
-/// the request ended well once every reader's stream did, and a stream
-/// dropped unread leaves the request untold, as a client that left does.
-pub(crate) struct SharedEnd(Mutex<(RequestEnd, usize)>);
-
-impl SharedEnd {
-    /// `end` for the readers of one request's answers. Each reader takes
-    /// its share by [`Self::reader`].
-    pub(crate) fn among(end: RequestEnd) -> Arc<Self> {
-        Arc::new(Self(Mutex::new((end, 0))))
-    }
-
-    /// One more reader's share of the end. The readers counted are the
-    /// ones that tell: a good end waits on each of them and on no other.
-    pub(crate) fn reader(self: &Arc<Self>) -> Arc<Self> {
-        self.0.lock().1 += 1;
-        Arc::clone(self)
-    }
-
-    /// The handle for a reader that met its end, `failed` or good: the
-    /// request's own for the first failure, told or not, and for the last
-    /// good end, the empty one for any other. A first failure the circuit
-    /// breaker takes no sample of tells nothing, and a sibling's failure
-    /// behind it is not told either: the request failed, whichever failure
-    /// its client is handed.
-    pub(crate) fn take(&self, failed: bool) -> RequestEnd {
-        let (end, open) = &mut *self.0.lock();
-        *open = open.saturating_sub(1);
-        if failed || *open == 0 {
-            std::mem::take(end)
-        } else {
-            RequestEnd::default()
-        }
-    }
-}
-
-/// [`RequestEnd::of`] for a guard that keeps something, out of line: a
-/// classic guard never comes here. It takes the guard and reads the kept
-/// value itself, so the caller's test loads nothing.
-#[inline(never)]
-fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
-    let Some(kept) = guard.kept() else {
-        return SideEnd::default();
-    };
-    if let Some(side) = kept.downcast_ref::<PlacementSide>() {
-        return side.side_end();
-    }
-    // A replica keeps the handle of the guard it was made of
-    // ([`RequestEnd::kept_by_replica_of`]): the same side.
-    kept.downcast_ref::<RequestEnd>()
-        .map_or_else(SideEnd::default, |end| end.0.clone())
-}
-
-/// [`RequestEnd::report`] through a handle a stage hears, out of line. No
-/// good answer is written over a failure told on the same side.
-#[inline(never)]
-fn reported(end: &SideEnd, status: u16, answered: bool) {
-    end.reported_unless_failed(Outcome::reported(status, transport_class(status, answered)));
-}
-
-/// The class of an end of `status`, the one mapping of the gateway: a
-/// status under 400 is a success, 408 and 504 a timeout, any other 4xx the
-/// client's error. A 5xx follows whether the worker answered the request.
-/// Where it did, the 5xx is the server's error, whoever wrote the status:
-/// the worker's own, the 502 the Decisions adapter makes of an answer it
-/// cannot map, or the 502 a route makes of a worker's body over its limit,
-/// which carries no mark and is known by its code. Where no answer of the
-/// worker stands, the 5xx is the router's own, on the Decisions route
-/// too, so it reads as a failed connection.
-///
-/// A gRPC route reads the word off the status itself
-/// (`TonicStatusExt::end_status`): a status the transport made, or one of
-/// the worker's side ending the call, is no answer of the worker's.
-fn transport_class(status: u16, answered: bool) -> TransportClass {
-    match status {
-        ..400 => TransportClass::Ok,
-        408 | 504 => TransportClass::Timeout,
-        400..500 => TransportClass::ClientError,
-        _ if answered => TransportClass::ServerError,
-        _ => TransportClass::ConnectFailed,
-    }
-}
-
-/// The worker a single-request placement picked, as the placement functions
-/// answer it: the request's worker, and what the request's load guard takes
-/// from the answer ([`Placed::guard`]).
-///
-/// It reads as the worker: a route calls the worker's methods on it, and
-/// takes the worker's shared handle by [`Placed::worker`]. A route makes the
-/// request's load guard from it, in the place it made one from the worker.
-///
-/// Under the classic policies that guard is the one a route made before,
-/// counted under the route's own key. Where Grand Central placed the
-/// request (`grand_central: on`), the guard is counted under the routing
-/// value the engine names, and under the route's own key where it names
-/// none. It keeps the engine's placement to the request's end: the engine
-/// hears the dispatch where the guard is made, and the end where the guard
-/// and every handle on that end are gone. It is told the outcome where its
-/// route reports it ([`Placed::ended`], [`RequestEnd`]), and otherwise only
-/// that the request ended.
-///
-/// A pair's prefill is the one answer whose guard is made of its worker
-/// alone, ahead of its send and under the route's key: what the answer
-/// owes that send goes on apart from the worker ([`Placed::unsent`]).
-///
-/// A classic answer is the worker's handle and one empty word: that word is
-/// all a classic placement pays for the engine's side of this type.
-#[derive(Debug)]
-pub(crate) struct Placed {
-    worker: Arc<dyn Worker>,
-    /// What the request's load guard takes where Grand Central placed
-    /// the request. `None` for a worker a classic policy picked, or no
-    /// policy at all. `None` too for an answer of the engine whose guard is
-    /// the classic one: the engine names no routing value for the request,
-    /// is owed none of its events, and the request stated nothing a retry
-    /// reads.
-    engine: Option<Box<ByEngine>>,
-}
-
-/// What a load guard takes from an answer of Grand Central.
-#[derive(Debug)]
-struct ByEngine {
-    /// The engine's side of the request, where the engine is owed the
-    /// request's events, until the request's load guard takes it. One that
-    /// no guard took tells the engine a release where the answer is
-    /// dropped.
-    side: Mutex<Option<Box<PlacementSide>>>,
-    /// A handle on that side's end, kept from the send where the route
-    /// made its guard by [`Placed::guard_keeping_end`]: the answer reports
-    /// the request's outcome through it ([`Placed::ended`]) and lets it go
-    /// there. Empty before that send, behind the report, and for a route
-    /// that reports nothing through its answer.
-    end: Mutex<SideEnd>,
-    /// The routing value the engine names for the request, which the guard
-    /// counts it under. `None` where the engine names none: a value it
-    /// keeps as a fingerprint alone, a document that reads no value. The
-    /// guard then counts under its route's key.
-    routing_key: Option<Box<str>>,
-    /// What the request stated for the engine alone at the decision that
-    /// made this answer, kept by the answer of a pair's decode. Asked again
-    /// behind its prefill, that decode states it again from here: its
-    /// route may hold the body no more by then. A retry of such a route
-    /// reads it too ([`Placed::stated`]), so the decode a request moved to
-    /// keeps what the first one kept.
-    stated: Stated,
-}
-
-impl From<Arc<dyn Worker>> for Placed {
-    /// A worker picked by a classic policy, or with no policy at all.
-    #[inline]
-    fn from(worker: Arc<dyn Worker>) -> Self {
-        Self {
-            worker,
-            engine: None,
-        }
-    }
-}
-
-/// A worker a case holds by its own type, as [`Placed`] answers a worker
-/// picked with no policy at all.
-#[cfg(test)]
-impl<W: Worker + 'static> From<Arc<W>> for Placed {
-    fn from(worker: Arc<W>) -> Self {
-        let worker: Arc<dyn Worker> = worker;
-        Self::from(worker)
-    }
-}
-
-impl Deref for Placed {
-    type Target = dyn Worker;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.worker.as_ref()
-    }
-}
-
-impl Placed {
-    /// The answer for a request Grand Central placed: its worker, the
-    /// engine's side of the request where the engine is owed the request's
-    /// events, and the routing value, copied out of the request's own
-    /// text. An answer that keeps neither is the answer of a classic pick.
-    fn by_engine(
-        worker: Arc<dyn Worker>,
-        side: Option<Box<PlacementSide>>,
-        routing_key: Option<&str>,
-    ) -> Self {
-        let routing_key = routing_key.map(Box::from);
-        if side.is_none() && routing_key.is_none() {
-            return Self::from(worker);
-        }
-        Self {
-            worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(side),
-                end: Mutex::default(),
-                routing_key,
-                // A single worker's answer is asked nothing again.
-                stated: Stated::nothing(),
-            })),
-        }
-    }
-
-    /// The answer for the decode of a pair Grand Central placed and is
-    /// owed nothing of: the worker, the routing value the engine names for
-    /// the pair and what the request stated for the engine alone, which a
-    /// retry of its route reads ([`Placed::stated`]). An answer that keeps
-    /// neither is the answer of a classic pick.
-    fn stating(worker: Arc<dyn Worker>, routing_key: Option<&str>, stated: Stated) -> Self {
-        if routing_key.is_none() && stated == Stated::nothing() {
-            return Self::from(worker);
-        }
-        Self {
-            worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(None),
-                end: Mutex::default(),
-                routing_key: routing_key.map(Box::from),
-                stated,
-            })),
-        }
-    }
-
-    /// The answer for one worker of a pair Grand Central placed: the
-    /// worker with its own side of the pair's placement, counted under the
-    /// routing value the engine names for the pair. `stated` is what the
-    /// request stated for the engine alone at that decision. The side comes
-    /// in the box the answer keeps it in: a decode that moved hands on the
-    /// box its first answer held.
-    fn by_side(
-        worker: Arc<dyn Worker>,
-        side: Box<PlacementSide>,
-        routing_key: Option<&str>,
-        stated: Stated,
-    ) -> Self {
-        Self {
-            worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(Some(side)),
-                end: Mutex::default(),
-                routing_key: routing_key.map(Box::from),
-                stated,
-            })),
-        }
-    }
-
-    /// The placed worker's shared handle: the one call that hands it. A
-    /// load guard made from the handle keeps no placement: the request's
-    /// guard is made by [`Self::guard`].
-    #[inline]
-    pub(crate) fn worker(&self) -> &Arc<dyn Worker> {
-        &self.worker
-    }
-
-    /// What the request stated for Grand Central alone ([`Stated`]) at
-    /// the decision that made this answer, where the answer is a pair's
-    /// decode the engine placed, or the decode such a request moved to.
-    /// Nothing for any other answer. A route whose retry holds the body no
-    /// more makes this call where the engine decides, off the answer of
-    /// the attempt before: a classic retry never makes it.
-    #[inline]
-    pub(crate) fn stated(&self) -> Stated {
-        self.engine
-            .as_ref()
-            .map_or_else(Stated::nothing, |engine| engine.stated)
-    }
-
-    /// The request's load guard on the placed worker: it raises the worker's
-    /// load now and lowers it where it is dropped.
-    ///
-    /// `key` is the route's own key for the request, which a classic
-    /// policy's answer is counted under. An answer of Grand Central is
-    /// counted under the routing value the engine names, and under `key`
-    /// where the engine names none: the count a classic policy that names
-    /// no key leaves on the worker. The first guard made from an engine's
-    /// answer takes the engine's side of the request and tells the engine
-    /// the dispatch. A later one is a plain guard under the same value.
-    #[inline]
-    pub(crate) fn guard(&self, key: Option<&str>) -> WorkerLoadGuard {
-        let worker = Arc::clone(&self.worker);
-        match &self.engine {
-            None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => engine.guard(worker, key),
-        }
-    }
-
-    /// [`Self::guard`] for a route that tells the request's outcome through
-    /// this answer ([`Self::ended`]): the answer keeps a handle on the
-    /// request's end from this send to its report. A classic answer keeps
-    /// nothing, and its guard is [`Self::guard`]'s.
-    ///
-    /// The end of a request waits for every handle on it. So an answer that
-    /// keeps one and outlives its guard holds that end back until it
-    /// reports or is dropped: a route that reports nothing through its
-    /// answer makes its guard by [`Self::guard`].
-    #[inline]
-    pub(crate) fn guard_keeping_end(&self, key: Option<&str>) -> WorkerLoadGuard {
-        let worker = Arc::clone(&self.worker);
-        match &self.engine {
-            None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => engine.guard_keeping_end(worker, key),
-        }
-    }
-
-    /// [`Self::guard`] for a caller that keeps nothing else of the answer:
-    /// the worker's handle moves into the guard. The decision bench's routes
-    /// and tests call it. A route keeps its answer and calls [`Self::guard`]
-    /// or [`Self::guard_keeping_end`].
-    #[cfg(any(test, feature = "test-util"))]
-    #[inline]
-    pub(crate) fn into_guard(self, key: Option<&str>) -> WorkerLoadGuard {
-        match self.engine {
-            None => WorkerLoadGuard::with_key(self.worker, key),
-            Some(engine) => engine.guard(self.worker, key),
-        }
-    }
-
-    /// This answer's load guard, made ahead of its send: the worker is
-    /// counted from now, under the key [`Self::guard`] counts under, and
-    /// the engine hears nothing yet. For a pair's decode, whose guard a
-    /// route makes at the selection and whose request goes out behind its
-    /// prefill. [`Self::sent`] says the send. A guard dropped unsent says
-    /// nothing: the answer's own drop lets its side go, which the engine
-    /// hears as a release.
-    #[inline]
-    pub(crate) fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
-        let worker = Arc::clone(&self.worker);
-        match &self.engine {
-            None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => WorkerLoadGuard::with_key(worker, engine.key(key)),
-        }
-    }
-
-    /// The request went out under `ahead`, a guard [`Self::ahead`] made:
-    /// the engine hears the dispatch now, and the guard keeps the
-    /// placement's side, so the guard's drop is the side's end.
-    /// [`Self::guard`] is `sent(ahead(key))`. A debug build stops where
-    /// `ahead` counts another worker than this answer's.
-    #[inline]
-    pub(crate) fn sent(&self, ahead: WorkerLoadGuard) -> WorkerLoadGuard {
-        debug_assert!(
-            ahead.counts(&self.worker),
-            "a guard is sent on the answer it was made ahead of"
-        );
-        match &self.engine {
-            None => ahead,
-            Some(engine) => engine.sent(ahead),
-        }
-    }
-
-    /// Whether a dispatch that sends this answer, a pair's decode, behind
-    /// its prefill owes it anything there: the ask ([`decode_again`]), and
-    /// its send said apart from its guard ([`Self::ahead`], [`Self::sent`]).
-    /// True where the answer keeps anything of Grand Central's: a side, a
-    /// routing value, or what the request stated. A classic answer is
-    /// owed neither, and neither is the answer of a pair the engine is
-    /// owed nothing of that keeps none of the three: asked again it
-    /// stands, and [`Self::guard`] makes its guard whole. An answer that
-    /// keeps no side is asked nothing by its ask: its first decode
-    /// stands. A route asks this where it decides its dispatch's
-    /// shape: it builds no ask for a decode that is owed nothing, and
-    /// sends it as it does with no engine.
-    #[inline]
-    pub(crate) fn owed_behind_prefill(&self) -> bool {
-        self.engine.is_some()
-    }
-
-    /// The handle on the end of the request this answer placed, for a
-    /// route whose guard lies under what rides with it. `ask` finds the
-    /// guard made from this answer and asks it ([`RequestEnd::of`]), and is
-    /// called only where Grand Central placed the request. A classic
-    /// answer tests its one word and hands the empty handle: nothing is
-    /// walked for it.
-    #[inline]
-    pub(crate) fn end_of(&self, ask: impl FnOnce() -> RequestEnd) -> RequestEnd {
-        match &self.engine {
-            None => RequestEnd::default(),
-            Some(_) => ask(),
-        }
-    }
-
-    /// Whether the request this answer placed tells Grand Central its
-    /// end: the one word [`Self::end_of`] tests. A route asks it where the
-    /// guard is not at hand, or where it would make something for the
-    /// report alone. A classic answer says no, and nothing is made for it.
-    #[inline]
-    pub(crate) fn tells_end(&self) -> bool {
-        self.engine.is_some()
-    }
-
-    /// The request this answer placed ended with `status`, as the route
-    /// that keeps the answer takes it at its attempt's account. `answered`
-    /// says whether the worker itself answered ([`RequestEnd::report`]):
-    /// it is asked only where Grand Central hears the outcome. A
-    /// classic answer pays the test of its one empty word.
-    ///
-    /// It needs the guard made by [`Self::guard_keeping_end`]: behind any
-    /// other guard the answer keeps no handle, and this says nothing.
-    #[inline]
-    pub(crate) fn ended(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if let Some(engine) = &self.engine {
-            engine.ended(status, answered);
-        }
-    }
-
-    /// This answer's worker, and what the answer still owes its send
-    /// ([`Unsent`]): for a pair's prefill, whose load is made ahead of its
-    /// send as a plain guard under the route's key, and whose handle goes
-    /// on behind that load. A move, with no test of the answer: a classic
-    /// answer owes nothing.
-    #[inline]
-    pub(crate) fn unsent(self) -> (Arc<dyn Worker>, Option<Unsent>) {
-        (self.worker, self.engine.map(Unsent))
-    }
-
-    /// The worker alone, for a caller that sends it no request: a bench's
-    /// placement, a test. An engine's side of the request is let go here,
-    /// which the engine hears as a release. A route never calls this: it
-    /// makes its guard by [`Self::guard`].
-    #[cfg(any(test, feature = "test-util"))]
-    #[inline]
-    pub(crate) fn into_worker(self) -> Arc<dyn Worker> {
-        self.worker
-    }
-
-    /// The worker of an answer whose load guard was made: the engine's
-    /// side of the request is the guard's by now, so the answer has nothing
-    /// left to give up, and the worker's handle moves on with no count. For
-    /// a route that hands a pair's decode on behind its guard. A debug
-    /// build stops where the answer still holds its side: the request
-    /// would go out under no guard of its own, and the engine would hear a
-    /// release.
-    #[inline]
-    pub(crate) fn into_guarded_worker(self) -> Arc<dyn Worker> {
-        debug_assert!(
-            self.engine
-                .as_ref()
-                .is_none_or(|engine| engine.side.lock().is_none()),
-            "a worker is handed on behind its guard"
-        );
-        self.worker
-    }
-}
-
-/// What is left of an answer's engine side when its worker's handle goes on
-/// ahead of the send ([`Placed::unsent`]): the engine's side of the request
-/// and the routing value the engine names. [`Self::sent`] says the send.
-/// Dropped unsent, it lets the side go, which the engine hears as a
-/// release.
-#[derive(Debug)]
-pub(crate) struct Unsent(Box<ByEngine>);
-
-impl Unsent {
-    /// The request went out under `guard`, a plain guard of the answer's
-    /// worker, made ahead of the send under its route's own key. The engine
-    /// hears the dispatch now, and the guard keeps the side, so the guard's
-    /// drop is the side's end. From here on the guard counts under the
-    /// routing value the engine names, where the engine names one: up to
-    /// the send the worker counted the request under the route's key. Out
-    /// of line: a classic answer leaves nothing unsent.
-    #[inline(never)]
-    pub(crate) fn sent(self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let guard = match self.0.routing_key.as_deref() {
-            Some(key) => guard.under_key(key),
-            None => guard,
-        };
-        self.0.sent(guard)
-    }
-}
-
-impl ByEngine {
-    /// The key a guard of this answer counts under: the routing value the
-    /// engine names, and the route's own `key` where it names none.
-    fn key<'a>(&'a self, key: Option<&'a str>) -> Option<&'a str> {
-        self.routing_key.as_deref().or(key)
-    }
-
-    /// The load guard of a request Grand Central placed, out of line:
-    /// a classic placement never comes here.
-    #[inline(never)]
-    fn guard(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        self.sent(WorkerLoadGuard::with_key(worker, self.key(key)))
-    }
-
-    /// [`Self::guard`] with a handle on the request's end kept by the
-    /// answer ([`Placed::guard_keeping_end`]), out of line as it is.
-    #[inline(never)]
-    fn guard_keeping_end(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        self.send(WorkerLoadGuard::with_key(worker, self.key(key)), true)
-    }
-
-    /// The send of a request Grand Central placed, out of line as
-    /// [`Self::guard`] is.
-    #[inline(never)]
-    fn sent(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        self.send(guard, false)
-    }
-
-    /// The first guard sent takes the engine's side of the request and
-    /// tells the engine the dispatch. With `keeping_end` the answer keeps a
-    /// handle on that side's end, for its own report.
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        match self.side.lock().take() {
-            Some(mut side) => {
-                side.sent();
-                if keeping_end {
-                    *self.end.lock() = side.side_end();
-                }
-                guard.keeping(side)
-            }
-            None => guard,
-        }
-    }
-
-    /// [`Placed::ended`] for a request Grand Central placed, out of
-    /// line: a classic placement never comes here. The handle leaves the
-    /// answer with the report, so an answer that outlives its request
-    /// holds no end back. A side that never went out has no handle: it
-    /// ends as a release. The status is classed behind the handle's test.
-    #[inline(never)]
-    fn ended(&self, status: u16, answered: impl FnOnce() -> bool) {
-        let end = std::mem::take(&mut *self.end.lock());
-        if !end.is_empty() {
-            reported(&end, status, answered());
-        }
-    }
-
-    /// [`decode_again`] for a decode Grand Central placed, out of line.
-    /// The engine decides the decode again on this answer's side of the
-    /// pair, which is held for the time of that decision: the route's rule
-    /// is asked under it, and touches neither of the pair's answers. What
-    /// the request stated for the engine alone at the first decision is
-    /// stated again as this answer kept it ([`Stated`]). A side
-    /// that a guard took already was sent: it is asked nothing, and the
-    /// pair index is not read. Nor is a side whose decode does not stand
-    /// chosen ([`PlacementSide::decode_chosen`]): the engine booked that
-    /// decode with its prefill, under a document that asks no decode again
-    /// or behind a hold of the request, and would refuse the call by name.
-    #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the pair placement's own arguments, the decode's guard and its claim"
-    )]
-    fn decode_again(
-        &self,
-        registry: &WorkerRegistry,
-        policies: &PolicyRegistry,
-        model_id: &str,
-        pairs: PairsAgain<'_>,
-        wire: Option<WireConstraint>,
-        inputs: PlacementInputs<'_>,
-        ahead: WorkerLoadGuard,
-        claimed: bool,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
-        let Some(engine) = policies.engine() else {
-            return (None, ahead);
-        };
-        let mut held = self.side.lock();
-        let Some(side) = held.as_mut() else {
-            return (None, ahead);
-        };
-        // A decode the engine booked with its prefill does not stand
-        // chosen: the document asks no decode again, or a hold of the
-        // request booked the pair whole. The engine would refuse the call
-        // by name, so none is made: the first decode stands.
-        if !side.decode_chosen() {
-            return (None, ahead);
-        }
-        let pairs = pairs();
-        let asked = with_pair_request(
-            engine,
-            registry,
-            policies,
-            model_id,
-            &pairs,
-            wire,
-            None,
-            claimed.then_some(&ahead),
-            inputs,
-            self.stated,
-            None::<NoEncode>,
-            |request| {
-                // `ahead` counts the request on its first decode across
-                // this decision: the engine reads that decode without it.
-                request.counted_on_decode = true;
-                side.decode_again(request)
-            },
-        );
-        let worker = match asked {
-            Ok(worker) if !ahead.counts(&worker) => worker,
-            Ok(_) => return (None, ahead),
-            Err(unplaced) => {
-                debug!(
-                    model_id,
-                    ?unplaced,
-                    "A pair's decode stands as first decided"
-                );
-                return (None, ahead);
-            }
-        };
-        let Some(side) = held.take() else {
-            return (None, ahead);
-        };
-        drop(held);
-        debug!(decode = %worker.redacted_url(), "A pair's decode moved behind its prefill");
-        let guard = ahead.onto(Arc::clone(&worker));
-        // The decode the request moved to is asked nothing again: the
-        // engine decides a pair's decode again once. Its answer keeps what
-        // the request stated all the same, for a retry that states it
-        // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = self.routing_key.as_deref();
-        let moved = Placed::by_side(worker, side, routing_key, self.stated);
-        (Some(moved), guard)
-    }
 }
 
 /// The model's hash ring as one request lends it to Grand Central
@@ -3628,12 +2802,44 @@ pub(crate) fn decode_again(
     ahead: WorkerLoadGuard,
     claimed: bool,
 ) -> (Option<Placed>, WorkerLoadGuard) {
-    match &decode.engine {
-        None => (None, ahead),
-        Some(first) => first.decode_again(
-            registry, policies, model_id, pairs, wire, inputs, ahead, claimed,
-        ),
+    let (moved, guard) = decode.decode_again(ahead, |side: &mut PlacementSide, stated, ahead| {
+        let engine = policies.engine()?;
+        let pairs = pairs();
+        let asked = with_pair_request(
+            engine,
+            registry,
+            policies,
+            model_id,
+            &pairs,
+            wire,
+            None,
+            claimed.then_some(ahead),
+            inputs,
+            stated,
+            None::<NoEncode>,
+            |request| {
+                // `ahead` counts the request on its first decode across
+                // this decision: the engine reads that decode without it.
+                request.counted_on_decode = true;
+                side.decode_again(request)
+            },
+        );
+        match asked {
+            Ok(worker) => Some(worker),
+            Err(unplaced) => {
+                debug!(
+                    model_id,
+                    ?unplaced,
+                    "A pair's decode stands as first decided"
+                );
+                None
+            }
+        }
+    });
+    if let Some(moved) = &moved {
+        debug!(decode = %moved.redacted_url(), "A pair's decode moved behind its prefill");
     }
+    (moved, guard)
 }
 
 /// Why a pass of the pair placement placed no pair.
@@ -8298,7 +7504,7 @@ pub(crate) mod tests {
         let placed = answered(&registry, &classic, PlacementInputs::default());
         let guard = placed.guard(None);
         let end = RequestEnd::of(&guard);
-        assert!(end.0.is_empty(), "a classic guard keeps nothing");
+        assert!(end.is_empty(), "a classic guard keeps nothing");
         end.report(200, || panic!("nothing is asked for a classic guard"));
         placed.ended(200, || panic!("nothing is asked for a classic answer"));
         drop((guard, placed));
@@ -8308,12 +7514,12 @@ pub(crate) mod tests {
         let placed = answered(&registry, &policies, PlacementInputs::default());
         let ahead = placed.ahead(None);
         assert!(
-            RequestEnd::of(&ahead).0.is_empty(),
+            RequestEnd::of(&ahead).is_empty(),
             "a guard made ahead keeps no side yet"
         );
         let sent = placed.sent(ahead);
         let end = RequestEnd::of(&sent);
-        assert!(!end.0.is_empty(), "the sent guard keeps the side");
+        assert!(!end.is_empty(), "the sent guard keeps the side");
         drop(placed);
         drop(sent);
         assert_eq!(
@@ -8410,35 +7616,6 @@ pub(crate) mod tests {
         placed.ended(200, || panic!("no stage takes this end"));
     }
 
-    /// The gateway's one mapping of a status to a class: under 400 a
-    /// success, 408 and 504 a timeout, any other 4xx the client's error, and
-    /// a 5xx the server's error where the worker answered the request, a
-    /// failed connection where it did not.
-    #[test]
-    fn a_status_is_classed_by_one_mapping() {
-        for (status, answered, class) in [
-            (200, true, TransportClass::Ok),
-            (204, false, TransportClass::Ok),
-            (399, true, TransportClass::Ok),
-            (400, true, TransportClass::ClientError),
-            (408, true, TransportClass::Timeout),
-            (429, true, TransportClass::ClientError),
-            (499, false, TransportClass::ClientError),
-            (500, true, TransportClass::ServerError),
-            (500, false, TransportClass::ConnectFailed),
-            (502, false, TransportClass::ConnectFailed),
-            (503, true, TransportClass::ServerError),
-            (504, true, TransportClass::Timeout),
-            (504, false, TransportClass::Timeout),
-        ] {
-            assert_eq!(
-                transport_class(status, answered),
-                class,
-                "{status}, answered by the worker: {answered}"
-            );
-        }
-    }
-
     /// An answer of the engine that no guard was made from gives its lease
     /// up where it is dropped.
     #[test]
@@ -8469,9 +7646,7 @@ pub(crate) mod tests {
             let stated = &stated;
             move || {
                 stated.set(stated.get() + 1);
-                Stated {
-                    max_output_tokens: tokens,
-                }
+                Stated::of_limit(Some(tokens))
             }
         };
 
@@ -8545,9 +7720,7 @@ pub(crate) mod tests {
             AppliedSpec::validate(&document).expect("a valid document"),
         );
         let place = |tokens: u32| {
-            let stated = move || Stated {
-                max_output_tokens: tokens,
-            };
+            let stated = move || Stated::of_limit(Some(tokens));
             let inputs = PlacementInputs::default();
             select_single(&registry, &policies, MODEL, pool, None, inputs, stated)
                 .expect("a worker is selectable")
@@ -11807,7 +10980,7 @@ pub(crate) mod tests {
             (pair.prefill.url(), pair.decode.url()),
             ("grpc://p:1", "grpc://d:1")
         );
-        assert!(pair.prefill.engine.is_none() && pair.decode.engine.is_none());
+        assert!(!pair.prefill.owed_behind_prefill() && !pair.decode.owed_behind_prefill());
         let prefill = pair.prefill.guard(Some("the route's own key"));
         let ahead = pair.decode.ahead(Some("the route's own key"));
         let decode = pair.decode.sent(ahead);
@@ -11815,20 +10988,20 @@ pub(crate) mod tests {
         drop((prefill, decode));
         assert_eq!((pair.prefill.load(), pair.decode.load()), (0, 0));
 
-        let limit = || Stated {
-            max_output_tokens: 64,
-        };
+        let limit = || Stated::of_limit(Some(64));
         let pairs = pairs_of(&registry, &policies);
         let inputs = PlacementInputs::default();
         let stated = select_pair(
             &registry, &policies, MODEL, &pairs, None, None, inputs, limit,
         );
         let stated = stated.expect("the engine places the pair");
-        assert!(stated.prefill.engine.is_none(), "asked nothing again");
+        assert!(!stated.prefill.owed_behind_prefill(), "asked nothing again");
         assert_eq!(stated.decode.stated(), limit());
-        let kept = stated.decode.engine.as_ref();
-        let kept = kept.expect("what the request stated");
-        assert!(kept.side.lock().is_none(), "and no side of the pair");
+        assert!(
+            stated.decode.owed_behind_prefill(),
+            "what the request stated"
+        );
+        assert!(!stated.decode.keeps_side(), "and no side of the pair");
     }
 
     /// A pair of the engine that no guard was made from gives each side up
@@ -12469,9 +11642,7 @@ pub(crate) mod tests {
     /// body no more by then.
     #[test]
     fn a_pairs_second_ask_reads_the_output_limit_its_first_decision_stated() {
-        let stated = || Stated {
-            max_output_tokens: 64,
-        };
+        let stated = || Stated::of_limit(Some(64));
         let inputs = PlacementInputs::default();
 
         // The decode picked with its prefill: the one decision reads it.
@@ -12519,9 +11690,7 @@ pub(crate) mod tests {
     /// of a classic pair does.
     #[test]
     fn a_pairs_decode_keeps_what_its_request_stated_through_a_move() {
-        let stated = || Stated {
-            max_output_tokens: 64,
-        };
+        let stated = || Stated::of_limit(Some(64));
         let fleet = || {
             pd_registry(&[
                 ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
