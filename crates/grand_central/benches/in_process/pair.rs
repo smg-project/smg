@@ -31,7 +31,9 @@
 //! takes every `--refused` but `limit`. `--entry place_ruled` and
 //! `--entry place_held` state a route's rule with it (the bench's `ruled`
 //! file). `--entry place_named` asks the one call with a pair that names
-//! its worker ([`NAMED`]). `--entry place_alone` states a rule that takes
+//! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
+//! keeps each side with its send and lets it go on another thread (the
+//! bench's `handed` file). `--entry place_alone` states a rule that takes
 //! every prefill behind the first and no decode, over a cell whose every
 //! such prefill is over its thresholds under a binding that sheds a list
 //! wholly over them: each request is shed, and a turn counts the shed.
@@ -92,8 +94,8 @@ use smg_worker::{
 use tokio::runtime::Builder;
 
 use super::{
-    encode, measure, place, plain, preset, published, reports, ruled, signals, Cell, Host, Run,
-    Shadowed, Stated, MODEL,
+    encode, handed, measure, place, plain, preset, published, reports, ruled, signals, Cell, Host,
+    Run, Shadowed, Stated, MODEL,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -400,7 +402,11 @@ impl Decodes {
     /// ([`ruled::admits`]), and with `named` the worker it names
     /// ([`NAMED`]). The call answers workers and no place of a list, so the
     /// place this says is the first.
-    fn called(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
+    ///
+    /// Under `HANDED` the placement that owes them is moved instead, into
+    /// its two sides, and let go on another thread ([`handed::over`]).
+    /// Every other run's turn is compiled without it.
+    fn called<const HANDED: bool>(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, self.lists(host));
         request.prompt.tokens = Some(&place::PROMPT);
         request.admits = ruled::admits(rule);
@@ -429,6 +435,13 @@ impl Decodes {
                 _ => None,
             };
             return (reason == Some(counted)).then_some(0);
+        }
+        if HANDED {
+            let placement = answer.ok()?;
+            if placement.owes_events() {
+                return handed::over(placement);
+            }
+            return Some(0);
         }
         let placement = answer.as_mut().ok()?;
         if placement.owes_events() {
@@ -672,8 +685,14 @@ pub(super) fn runs(run: &Run) -> bool {
         let named = run.entry == NAMED;
         NAMES.store(named, Ordering::Relaxed);
         let publish = || feed.publish(&loads);
+        if handed::stated(run) {
+            measure(run, &host, upkeep, publish, converted, |_| {
+                decode_side.called::<true>(&host, rule, named)
+            });
+            return true;
+        }
         measure(run, &host, upkeep, publish, converted, |_| {
-            decode_side.called(&host, rule, named)
+            decode_side.called::<false>(&host, rule, named)
         });
         return true;
     }

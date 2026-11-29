@@ -695,8 +695,7 @@ trait Beside<'a>: Copy {
 
     /// What those asks answered in a placement's stead (`unplaced`), as
     /// the request's answer ([`held_miss`]), behind the asks of `call`.
-    /// It is handed no placement: a placement is several hundred bytes,
-    /// and every hand of it is a copy.
+    /// It is handed no placement: every hand of a placement is a copy.
     fn held(self, unplaced: Unplaced, call: &Call) -> Unplaced;
 }
 

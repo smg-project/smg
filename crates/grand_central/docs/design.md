@@ -1695,6 +1695,10 @@ On the short path a decision allocates only for what is kept for later decisions
 - the calling thread's list of the eligible workers, where the engine reads the list once (step 1);
 - the sample's ring, at the first decision a document keeps (decision 7).
 
+The one call (`InProcess::place`) allocates once more for the pick it places, where that pick is
+leased, on either path: the guard of its lease. Its placement keeps the guard behind a pointer and
+frees it at the request's end (section 8.2).
+
 A draw that looked up load reports counts them toward its
 list's conversion where it takes the list's claim, which it tries and never waits for.
 
