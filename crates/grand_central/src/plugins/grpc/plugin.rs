@@ -36,7 +36,7 @@ use crate::{
     },
     plugins::shared::{
         config::{EventSet, Exposure, Failure, FrameBudget},
-        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Stage,
+        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Stage,
     },
     service::proto,
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
@@ -470,6 +470,25 @@ impl Plugin {
     /// set would forward the lifecycle.
     pub fn bind(self: &Arc<Self>) -> Arc<PluginBinding> {
         self.binder().bind()
+    }
+}
+
+/// The plugin as a stage catalog takes it: a document names it by the name
+/// its row gave it, and each engine build takes one binder of it.
+impl Loaded for Plugin {
+    type Bound = PluginBinding;
+
+    fn name(&self) -> &'static str {
+        Plugin::name(self)
+    }
+
+    fn observes(&self) -> EventSet {
+        Plugin::observes(self)
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PluginBinding>> {
+        let binder = self.binder();
+        Box::new(move || binder.bind())
     }
 }
 

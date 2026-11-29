@@ -1,8 +1,8 @@
-//! What a gRPC plugin row resolves to before the host connects to it. The
-//! spec's `plugins` section (a row naming an address beside a module's)
-//! deserializes into these; until that row lands a host builds them
-//! directly. The parts a row has whatever its kind are the shared ones of
-//! [`crate::plugins::shared`], re-exported here.
+//! What a host states of a gRPC plugin before it connects to it. A host
+//! builds these directly. A policy spec names a loaded plugin by its row's
+//! name ([`GrpcPluginSpec::name`]) and states nothing of the row: no
+//! address, no credential and no budget. The parts a row has whatever its
+//! kind are the shared ones of [`crate::plugins::shared`], re-exported here.
 
 use std::{fmt, path::PathBuf};
 

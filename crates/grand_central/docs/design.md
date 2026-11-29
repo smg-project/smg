@@ -4522,9 +4522,9 @@ such a request. The gateway reads why no answer came, ahead of the second half
 |---|---|
 | A stage compiled into the program by its builder | **[built]**: `StageRegistry`, and validation against that table |
 | A stage in WebAssembly | **[partly]**: the runtime stands under the feature `wasm`, which is on in the crate's default build; a document names a plugin that its host loaded and handed to the stage table (`StageRegistry::plugin`); no stock program loads one |
-| A stage served over gRPC | the client exists as library code under the feature `controller`; no document can name it |
+| A stage served over gRPC | **[partly]**: the client stands under the feature `controller`; a document names a plugin that its host loaded and handed to the stage table, as for a WebAssembly one; no stock program loads one |
 
-A document reaches the WebAssembly runtime. Its `plugins` block names a plugin by the name its
+A document reaches both runtimes. Its `plugins` block names a plugin by the name its
 host loaded it under, and a profile names it as a filter, a scorer or a picker. The block states
 no source. What code a process runs, and what address it dials, is said by the process's own
 operator at its start, and by no document: a document can come over the controller's wire. So an
@@ -4532,8 +4532,8 @@ apply, a dry run, a file read again and a replicated or pushed document load not
 nothing. They bind plugins that stand loaded, and a name the process does not hold is refused at
 `plugins.<name>`. Each process checks a document against its own plugins.
 
-No document reaches the gRPC runtime yet. Neither stock program takes a list of plugins yet: an
-option of each, with one start-up file, is **[planned]** (decision 8).
+Neither stock program takes a list of plugins yet: an option of each, with one start-up file,
+is **[planned]** (decision 8).
 
 ## 13. How it is proven
 
@@ -4760,7 +4760,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
 | A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list and decides each request by itself; it asks for no decision, reports no request and applies no pushed document (section 11) |
-| User stages in WebAssembly and over gRPC | **[partly]** | a document names a WebAssembly plugin that its host loaded in code (section 12); no document names a gRPC plugin, and no stock program takes a list of plugins |
+| User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
 worker crate's registry, loads and cache records, not a copy); the speed is classic's, by count;
@@ -4961,7 +4961,7 @@ proof of the ten policies.
 ### Decision 8: user stages in WebAssembly and over gRPC
 
 Two runtimes that no document reached: 16,039 lines when this was written. Since the `plugins`
-block a document reaches the WebAssembly one, through a plugin its host loaded (section 12).
+block a document reaches both, through a plugin its host loaded (section 12).
 
 | Option | Cost |
 |---|---|
