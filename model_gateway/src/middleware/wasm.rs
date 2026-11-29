@@ -14,6 +14,9 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use openai_protocol::validated::{
+    broken_gzip_message, gunzipped, under_gzip_alone, with_accept_encoding_identity,
+};
 use tracing::{error, warn};
 
 use super::request_id::{generate_request_id, RequestId};
@@ -77,7 +80,9 @@ enum RequestHook {
 /// taken apart (its extensions kept aside), its body read within the
 /// manager's body limit, each module shown the method, path, query, headers
 /// and body as the modules before it left them, and the request put back
-/// together with the modifications and its original extensions.
+/// together with the modifications and its original extensions. A body
+/// under `Content-Encoding: gzip` alone is decoded first, so the modules are
+/// shown the decoded bytes, no `Content-Encoding` and the decoded length.
 async fn run_request_hook(
     wasm_manager: &WasmModuleManager,
     request: Request<Body>,
@@ -94,6 +99,26 @@ async fn run_request_hook(
     if modules.is_empty() {
         return RequestHook::Run(request);
     }
+
+    // A body under `gzip` alone is decoded here, once, by the decode the
+    // JSON extractors read it with: the modules are shown the bytes the
+    // handler reads, and the request goes on plain, without the header that
+    // names the coding. A body under any other coding goes on as it came.
+    let decoded = under_gzip_alone(&request);
+    let request = if decoded {
+        match gunzipped(request) {
+            Ok(request) => request,
+            Err(message) => {
+                return RequestHook::Answer(with_accept_encoding_identity(error::create_error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "json_parse_error",
+                    &message,
+                )));
+            }
+        }
+    } else {
+        request
+    };
 
     // Decompose request to preserve extensions across reconstruction
     let (parts, body) = request.into_parts();
@@ -121,6 +146,11 @@ async fn run_request_hook(
             ));
         }
         Err(e) => {
+            // A body that is not the gzip stream its header names, or one
+            // past a bound of the decode: the JSON extractor's answer for it.
+            if let Some(message) = broken_gzip_message(&e) {
+                return RequestHook::Answer(error::bad_request("json_parse_error", message));
+            }
             error!("Failed to read request body for WASM processing: {}", e);
             return RequestHook::Answer(error::bad_request(
                 "wasm_request_body_unreadable",
@@ -128,6 +158,11 @@ async fn run_request_hook(
             ));
         }
     };
+    if decoded {
+        // The modules are shown a plain request: its length is the decoded
+        // body's, as the request that goes on declares it.
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body_bytes.len()));
+    }
 
     // Pre-compute strings once before the loop to avoid repeated allocations
     let method_str = method.to_string();

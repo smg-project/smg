@@ -790,6 +790,19 @@ impl std::error::Error for BrokenGzip {}
 #[cfg(feature = "axum")]
 const MOST_GZIP_MEMBERS: usize = 64;
 
+/// The most a gzip body may have decoded to for each byte of its wire read
+/// so far. Deflate makes about a thousand bytes of one, so the limit of the
+/// body, sized for bodies whose every byte is sent, would let a small upload
+/// be held as a large body; text compresses to a third or a tenth, far
+/// inside this.
+#[cfg(feature = "axum")]
+const MOST_INFLATE_RATIO: usize = 200;
+
+/// The decoded bytes a gzip body may hold above [`MOST_INFLATE_RATIO`] times
+/// the wire read so far: room for a small body of one repeated run.
+#[cfg(feature = "axum")]
+const INFLATE_SLACK: usize = 1024 * 1024;
+
 /// A gzip body decoded as its bytes arrive: each read of the wire is handed
 /// to the decoder a step at a time, and what the decoder gives back is the
 /// next frame of this body. Whoever reads the body under a limit therefore
@@ -811,6 +824,31 @@ struct Gunzipped {
     decoder: Option<flate2::write::GzDecoder<Vec<u8>>>,
     /// The members that ended with bytes behind them.
     members: usize,
+    /// The bytes of the wire read so far.
+    sent: usize,
+    /// The decoded bytes handed on so far.
+    decoded: usize,
+}
+
+#[cfg(feature = "axum")]
+impl Gunzipped {
+    /// The frame that hands `chunk` on, or the failure of a body that has
+    /// decoded past [`MOST_INFLATE_RATIO`] times the wire read so far plus
+    /// [`INFLATE_SLACK`]: it is refused as a broken stream, whatever the
+    /// limit of the body would still read.
+    fn frame(&mut self, chunk: Vec<u8>) -> Result<http_body::Frame<Bytes>, BoxError> {
+        self.decoded = self.decoded.saturating_add(chunk.len());
+        let most = self
+            .sent
+            .saturating_mul(MOST_INFLATE_RATIO)
+            .saturating_add(INFLATE_SLACK);
+        if self.decoded > most {
+            self.decoder = None;
+            let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+            return Err(BrokenGzip(std::io::Error::other(bound)).into());
+        }
+        Ok(http_body::Frame::data(Bytes::from(chunk)))
+    }
 }
 
 #[cfg(feature = "axum")]
@@ -835,6 +873,7 @@ impl http_body::Body for Gunzipped {
                     Some(Ok(frame)) => {
                         // A frame of trailers holds no byte of the stream.
                         if let Ok(read) = frame.into_data() {
+                            this.sent = this.sent.saturating_add(read.len());
                             this.read = read;
                         }
                         continue;
@@ -854,7 +893,7 @@ impl http_body::Body for Gunzipped {
                         return Poll::Ready(match ended {
                             Err(err) => Some(Err(BrokenGzip(err).into())),
                             Ok(()) if rest.is_empty() => None,
-                            Ok(()) => Some(Ok(http_body::Frame::data(Bytes::from(rest)))),
+                            Ok(()) => Some(this.frame(rest)),
                         });
                     }
                 }
@@ -883,14 +922,14 @@ impl http_body::Body for Gunzipped {
                     }
                     *decoder = flate2::write::GzDecoder::new(Vec::new());
                     if !chunk.is_empty() {
-                        return Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))));
+                        return Poll::Ready(Some(this.frame(chunk)));
                     }
                 }
                 Ok(taken) => {
                     bytes::Buf::advance(&mut this.read, taken);
                     let chunk = std::mem::take(decoder.get_mut());
                     if !chunk.is_empty() {
-                        return Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))));
+                        return Poll::Ready(Some(this.frame(chunk)));
                     }
                 }
                 Err(err) => {
@@ -908,9 +947,11 @@ impl http_body::Body for Gunzipped {
 /// `Content-Length` headers. The decoded bytes are counted by the limit
 /// the extractor reads a plain body under, so a body that decodes past it
 /// is refused as a plain body over it is, and so is one whose wire crosses
-/// the limit first; a body that is not a gzip stream, or one of more than
-/// 64 members, fails that read, see [`broken_gzip_message`]. The error is
-/// the message of the 415 for a
+/// the limit first; a body that is not a gzip stream, one of more than
+/// 64 members, or one that at any point of the read has decoded to more
+/// than 200 times the wire read so far plus 1 MiB (a body within that as a
+/// whole too, where its first reads decode past it), fails that read, see
+/// [`broken_gzip_message`]. The error is the message of the 415 for a
 /// header the gateway does not decode: [`content_encoding_message`] of the
 /// first coding that is neither `identity` nor `gzip` (`x-gzip` is `gzip`),
 /// or, where `gzip` alone is named more than once, that a body under more
@@ -930,16 +971,18 @@ pub fn gunzipped(req: Request) -> Result<Request, String> {
         read: Bytes::new(),
         decoder: Some(flate2::write::GzDecoder::new(Vec::new())),
         members: 0,
+        sent: 0,
+        decoded: 0,
     };
     Ok(Request::from_parts(parts, Body::new(decoded)))
 }
 
 /// The message of the 400 for a body that is not the gzip stream its
-/// `Content-Encoding` names, where `rejection` is the failed read of a body
-/// [`gunzipped`] decodes: the decoder's reason is named.
+/// `Content-Encoding` names, where `error` is the failed read of a body
+/// [`gunzipped`] decodes (an extractor's rejection, or the error of whoever
+/// else read that body): the decoder's reason is named.
 #[cfg(feature = "axum")]
-pub fn broken_gzip_message(rejection: &JsonRejection) -> Option<String> {
-    let mut error: &(dyn std::error::Error + 'static) = rejection;
+pub fn broken_gzip_message(mut error: &(dyn std::error::Error + 'static)) -> Option<String> {
     loop {
         if let Some(BrokenGzip(reason)) = error.downcast_ref::<BrokenGzip>() {
             return Some(format!(
@@ -1493,6 +1536,12 @@ mod tests {
             request = request.header("content-encoding", *encoding);
         }
         let request = request.body(Body::from(body)).unwrap_or_default();
+        extracted(request).await
+    }
+
+    /// The extractor's reading of `request`: the body it holds, or the
+    /// status and body of the answer that refuses it.
+    async fn extracted(request: Request) -> Result<BodyRequest, (StatusCode, Value)> {
         match ValidatedJson::<BodyRequest>::from_request(request, &()).await {
             Ok(ValidatedJson(body)) => Ok(body),
             Err(response) => {
@@ -1640,22 +1689,143 @@ mod tests {
         );
     }
 
+    /// Deflate makes about a thousand bytes of one, so the decoded bytes of
+    /// a gzip body are held to [`MOST_INFLATE_RATIO`] times the wire read so
+    /// far plus [`INFLATE_SLACK`]: a body past it is the 400 of a broken
+    /// stream that names the bound, although it stays within the limit of
+    /// the body and its plain twin is read.
+    #[tokio::test]
+    async fn a_gzip_body_that_decodes_past_the_ratio_bound_is_a_400_that_says_so() {
+        let text = format!(
+            r#"{{"value":0.5,"name":"x","tags":["{}"]}}"#,
+            " ".repeat(3 * 512 * 1024)
+        );
+        let wire = gzip(text.as_bytes());
+        assert!(
+            wire.len() * MOST_INFLATE_RATIO + INFLATE_SLACK < text.len(),
+            "{} bytes on the wire",
+            wire.len()
+        );
+        assert!(extract("application/json", text.as_bytes()).await.is_ok());
+
+        let (status, body) = extract_encoded(&["gzip"], wire)
+            .await
+            .err()
+            .unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
+    /// A JSON body of numbered tags: text that compresses far less than
+    /// the ratio bound allows.
+    fn numbered_tags(tags: usize) -> (Vec<String>, String) {
+        let tags: Vec<String> = (0..tags).map(|tag| format!("tag-{tag:07}")).collect();
+        let text = serde_json::json!({"value": 0.5, "name": "x", "tags": tags}).to_string();
+        (tags, text)
+    }
+
+    /// The ratio bound leaves ordinary JSON alone: a body of text far larger
+    /// than [`INFLATE_SLACK`] is read under gzip as it was sent.
+    #[tokio::test]
+    async fn a_gzip_body_of_ordinary_json_far_over_the_slack_is_read() {
+        let (tags, text) = numbered_tags(400_000);
+        assert!(
+            text.len() > 5 * INFLATE_SLACK,
+            "{} bytes of text",
+            text.len()
+        );
+        let wire = gzip(text.as_bytes());
+        assert!(
+            wire.len() * 2 < text.len(),
+            "{} bytes on the wire",
+            wire.len()
+        );
+
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(Body::from(wire))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * text.len()).apply(&mut request);
+        let read = ValidatedJson::<BodyRequest>::from_request(request, &()).await;
+        assert_eq!(
+            read.ok().and_then(|ValidatedJson(body)| body.tags),
+            Some(tags)
+        );
+    }
+
+    /// A body whose wire comes in the reads it is given, a frame each, as
+    /// the body of a connection comes.
+    struct Reads(std::collections::VecDeque<Bytes>);
+
+    impl http_body::Body for Reads {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            let read = self.0.pop_front();
+            std::task::Poll::Ready(read.map(|read| Ok(http_body::Frame::data(read))))
+        }
+    }
+
+    /// The ratio bound is held at every point of the read, against the wire
+    /// read so far: a body whose first megabytes are one run has decoded
+    /// past it while those are read and is the 400 of the bound, although
+    /// the whole body is within [`MOST_INFLATE_RATIO`] times its whole wire
+    /// plus [`INFLATE_SLACK`] and the limit of the body would read all of it.
+    #[tokio::test]
+    async fn a_gzip_body_within_the_ratio_bound_is_a_400_where_its_first_reads_decode_past_it() {
+        let (mut tags, _) = numbered_tags(40_000);
+        tags.insert(0, " ".repeat(4 * INFLATE_SLACK));
+        let text = serde_json::json!({"value": 0.5, "name": "x", "tags": tags}).to_string();
+        let wire = gzip(text.as_bytes());
+        assert!(
+            text.len() <= wire.len() * MOST_INFLATE_RATIO + INFLATE_SLACK,
+            "{} bytes on the wire",
+            wire.len()
+        );
+
+        let reads = wire.chunks(1024).map(Bytes::copy_from_slice).collect();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(Body::new(Reads(reads)))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * text.len()).apply(&mut request);
+        let (status, body) = extracted(request).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
     /// The decoded bytes are held to the limit a plain body is held to (no
     /// limit is set on these requests, so the framework's default of 2 MiB
-    /// is the limit): a few kilobytes on the wire that decode past it read
-    /// the 413 of a plain body of that size, and a body within the limit,
-    /// far larger decoded than on the wire, is read.
+    /// is the limit): a body whose wire is within it and whose decoded bytes
+    /// are past it reads the 413 of a plain body of that size, and a body
+    /// within the limit, far larger decoded than on the wire, is read.
     #[tokio::test]
     async fn a_gzip_body_that_decodes_past_the_body_limit_is_the_413_of_a_plain_body() {
-        let padded = |bytes: usize| {
-            format!(
-                r#"{{"value":0.5,"name":"x","tags":["{}"]}}"#,
-                " ".repeat(bytes)
-            )
-        };
-        let over = padded(3 * 1024 * 1024);
+        let (_, over) = numbered_tags(220_000);
         let wire = gzip(over.as_bytes());
-        assert!(wire.len() < 16 * 1024, "{} bytes on the wire", wire.len());
+        assert!(wire.len() < 1024 * 1024, "{} bytes on the wire", wire.len());
         let plain = extract("application/json", over.as_bytes()).await.err();
         assert_eq!(
             plain.as_ref().map(|(status, _)| *status),
@@ -1663,7 +1833,11 @@ mod tests {
         );
         assert_eq!(extract_encoded(&["gzip"], wire).await.err(), plain);
 
-        let within = gzip(padded(1024 * 1024).as_bytes());
+        let within = format!(
+            r#"{{"value":0.5,"name":"x","tags":["{}"]}}"#,
+            " ".repeat(1024 * 1024)
+        );
+        let within = gzip(within.as_bytes());
         assert!(extract_encoded(&["gzip"], within).await.is_ok());
     }
 

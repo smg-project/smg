@@ -2,10 +2,11 @@ use std::{io, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, Bytes},
-    extract::Request,
+    extract::{FromRequest, Request},
     http::{header, HeaderMap, StatusCode},
     response::Response,
 };
+use openai_protocol::validated::{ValidatedJson, ValueBody};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -606,4 +607,127 @@ async fn the_response_hook_names_a_streamed_body_over_the_cap() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(code, "wasm_response_body_too_large");
     assert_eq!(body["error"]["code"], "wasm_response_body_too_large");
+}
+
+/// A chat request as JSON.
+const CHAT: &[u8] = br#"{"model":"mock-model","messages":[{"role":"user","content":"hi"}]}"#;
+
+/// [`CHAT`] as a gzip stream (`gzip -9n`).
+const CHAT_GZIP: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0xcd, 0x4f, 0x49,
+    0xcd, 0x51, 0xb2, 0x52, 0xca, 0xcd, 0x4f, 0xce, 0xd6, 0x85, 0x70, 0x74, 0x94, 0x72, 0x53, 0x8b,
+    0x8b, 0x13, 0xd3, 0x53, 0x8b, 0x95, 0xac, 0xa2, 0xab, 0x95, 0x8a, 0xf2, 0x73, 0x52, 0x95, 0xac,
+    0x94, 0x4a, 0x8b, 0x53, 0x8b, 0x94, 0x74, 0x94, 0x92, 0xf3, 0xf3, 0x4a, 0x52, 0xf3, 0x4a, 0x94,
+    0xac, 0x94, 0x32, 0x32, 0x95, 0x6a, 0x63, 0x6b, 0x01, 0x89, 0xf0, 0x71, 0x20, 0x42, 0x00, 0x00,
+    0x00,
+];
+
+/// A JSON POST of `body` under the `Content-Encoding` `coding`.
+fn encoded(coding: &str, body: Vec<u8>) -> Request {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_ENCODING, coding)
+        .header(header::CONTENT_LENGTH, body.len())
+        .body(Body::from(body))
+        .expect("a request")
+}
+
+/// With a module attached, a body under `gzip` alone is decoded ahead of
+/// the modules: the buffer each is shown, which is the buffer that goes on,
+/// holds the decoded JSON, and the request names no `Content-Encoding` and
+/// the decoded length, so a module judges the bytes the handler reads. A
+/// body under a coding the gateway does not decode goes on as it came.
+#[tokio::test]
+async fn the_request_hook_decodes_a_gzip_body_ahead_of_the_modules() {
+    let manager = manager_with_an_inert_module();
+    let request = encoded("gzip", CHAT_GZIP.to_vec());
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req").await else {
+        panic!("the hook forwards the request");
+    };
+    assert!(!request.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(
+        request.headers()[header::CONTENT_LENGTH],
+        CHAT.len().to_string()
+    );
+    assert_eq!(body_of(request.into_body()).await, CHAT);
+
+    let request = encoded("br", CHAT_GZIP.to_vec());
+    let RequestHook::Run(request) = run_request_hook(&manager, request, "req").await else {
+        panic!("the hook forwards the request");
+    };
+    assert_eq!(request.headers()[header::CONTENT_ENCODING], "br");
+    assert_eq!(body_of(request.into_body()).await, CHAT_GZIP);
+}
+
+/// A chat request whose one message is 1.5 MiB of the letter `a`, as a gzip
+/// stream (`gzip -9n`): 1,616 bytes on the wire, a run of 1,523 zero bytes
+/// between a head and a tail, that decode to 1,572,928.
+fn chat_of_one_long_run_gzip() -> Vec<u8> {
+    const HEAD: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xed, 0xc7, 0xb1, 0x0d, 0xc2,
+        0x30, 0x00, 0x04, 0xc0, 0x5d, 0xbe, 0x0e, 0x0b, 0x78, 0x15, 0x44, 0x11, 0x05, 0x8b, 0x82,
+        0x38, 0x96, 0xe2, 0x50, 0x45, 0xd9, 0x9d, 0x82, 0x19, 0xe8, 0xee, 0xba, 0x3b, 0xd3, 0xfa,
+        0xb3, 0xae, 0x29, 0x69, 0x7d, 0x79, 0xdf, 0x7e, 0x99, 0xd2, 0xea, 0x18, 0xf3, 0xab, 0x8e,
+        0x94, 0xfb, 0x99, 0xbd, 0xaf, 0x35, 0x25, 0x9f, 0x51, 0xf7, 0x4c, 0x59, 0xfa, 0x76, 0xd4,
+        0xed, 0x48, 0xc9, 0x0c,
+    ];
+    const TAIL: &[u8] = &[
+        0xf0, 0x67, 0xb9, 0x1e, 0xd7, 0x17, 0xd8, 0xf3, 0x1e, 0x91, 0x40, 0x00, 0x18, 0x00,
+    ];
+    let mut wire = HEAD.to_vec();
+    wire.resize(HEAD.len() + 1523, 0);
+    wire.extend_from_slice(TAIL);
+    wire
+}
+
+/// A body under `gzip` that the decode refuses reads the same status, code
+/// and message with a module attached, where the hook's read of it fails,
+/// as without one, where the JSON extractor's read fails: a body that is no
+/// gzip stream, a stream cut short, one past the bound on members, and one
+/// that decodes past the bound on its ratio, so no module is shown decoded
+/// what the handler's read refuses.
+#[tokio::test]
+async fn a_broken_gzip_body_reads_the_same_answer_with_a_module_as_without() {
+    let manager = manager_with_an_inert_module();
+    // An empty gzip member (`gzip -9n` of nothing).
+    let empty: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0x02, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let cut = CHAT_GZIP[..CHAT_GZIP.len() - 9].to_vec();
+    let mut members = CHAT_GZIP.to_vec();
+    members.extend(empty.repeat(64));
+    const BROKEN: &str = "not a valid gzip stream";
+    for (what, says, body) in [
+        ("no gzip stream", BROKEN, CHAT.to_vec()),
+        ("a stream cut short", BROKEN, cut),
+        ("past the bound on members", BROKEN, members),
+        (
+            "past the bound on the ratio",
+            "it decodes to more than 200 times its size",
+            chat_of_one_long_run_gzip(),
+        ),
+    ] {
+        let request = encoded("gzip", body.clone());
+        let unhooked = match ValidatedJson::<ValueBody>::from_request(request, &()).await {
+            Ok(_) => panic!("{what}: the extractor reads the body"),
+            Err(response) => envelope_of(response).await,
+        };
+        let request = encoded("gzip", body);
+        let RequestHook::Answer(response) = run_request_hook(&manager, request, "req").await else {
+            panic!("{what}: the hook forwards the request");
+        };
+        let hooked = envelope_of(response).await;
+        assert_eq!(hooked.0, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(hooked.0, unhooked.0, "{what}");
+        for field in ["code", "message"] {
+            assert_eq!(
+                hooked.2["error"][field], unhooked.2["error"][field],
+                "{what}"
+            );
+        }
+        let message = hooked.2["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(says), "{what}: {message}");
+    }
 }

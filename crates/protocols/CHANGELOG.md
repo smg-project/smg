@@ -129,7 +129,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   plain body is held to (a body that decodes past it is the `413` of a plain body over it), and a
   body that is not a gzip stream is a `400` (`error.code` `json_parse_error`, the decoder's reason
   in the message), as is a body of more than 64 gzip members (each costs a decoder however few
-  bytes it holds). A body under any other coding, or under more than one (in whichever field of a
+  bytes it holds) and one that at any point of the read has decoded to more than 200 times the
+  wire read so far plus 1 MiB, a body within that as a whole too where its first reads decode
+  past it (the limit of the body, sized for bytes that are sent, does not bound what a small upload
+  decodes to). A body under any other coding, or under more than one (in whichever field of a
   repeated header or position of a comma-separated list it stands), is refused before it is read,
   as a `415` in the gateway's JSON error envelope (`error.code` `json_parse_error`, the first
   coding that is neither `identity` nor `gzip` named in the message, at most 64 characters of it,
