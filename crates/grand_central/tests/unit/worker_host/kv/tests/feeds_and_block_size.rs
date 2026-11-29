@@ -52,9 +52,12 @@ fn a_store_the_index_passes_over_names_no_block_size() {
     assert_eq!(f.tables.block_size(MODEL), Some(16));
 }
 
-/// A registration that names a wider size behind a stored block is put
-/// right by the next stored block, a prefix entry too: the engine's word
-/// only rises. A model that left learns its size anew.
+/// A registration that names a wider size behind a stored block names
+/// nothing: the size of record stays the engines' own, which only rises.
+/// Another model's registration names its own size all the same. A model
+/// that left names its size anew: a registration's, until a stored block.
+/// A size raised at the tables themselves is put back by the next stored
+/// block, a prefix entry too.
 #[test]
 fn a_stored_block_keeps_the_size_of_record_the_engines_own() {
     let f = Fixture::single(None);
@@ -71,20 +74,69 @@ fn a_stored_block_keeps_the_size_of_record_the_engines_own() {
     };
     assert_eq!(stored(16), Some(16));
     // Another worker of the model registers and states a wider size.
-    f.tables.set_block_size(MODEL, 64);
-    assert_eq!(f.tables.block_size(MODEL), Some(64));
+    sink.set_block_size(MODEL, 64);
+    assert_eq!(f.tables.block_size(MODEL), Some(16));
+    // A model with no stored block beside it takes its registration's.
+    sink.set_block_size("n", 64);
+    assert_eq!(f.tables.block_size("n"), Some(64));
     assert_eq!(stored(16), Some(16));
     // The model leaves, and comes back with a registration's size.
     host.model_left(MODEL);
     assert_eq!(f.tables.block_size(MODEL), None);
-    f.tables.set_block_size(MODEL, 64);
+    sink.set_block_size(MODEL, 64);
+    assert_eq!(f.tables.block_size(MODEL), Some(64));
     assert_eq!(stored(16), Some(16));
     // A wider block raises it.
     assert_eq!(stored(32), Some(32));
-    // A prefix entry behind a wider registration puts the engine's block
-    // back, not its own width.
+    // A wider registration names nothing behind the engines' block.
+    sink.set_block_size(MODEL, 64);
+    assert_eq!(f.tables.block_size(MODEL), Some(32));
+    // A size raised at the tables, as another host over them raises it, is
+    // put back by the next stored block, a prefix entry too: to the
+    // engines' block, not the entry's width.
     f.tables.set_block_size(MODEL, 64);
+    assert_eq!(f.tables.block_size(MODEL), Some(64));
     assert_eq!(stored(8), Some(32));
+}
+
+/// A worker that registers behind a stored block names no size: the size
+/// of record stays the engines' own, whether the stored block replaced the
+/// first worker's stated size or was of that very width. A stated size
+/// stood only while no stored block had named one.
+#[test]
+fn a_registration_behind_a_stored_block_names_no_size() {
+    const SECOND: &str = "http://b:8000";
+    for stated in [64, 16] {
+        let f = Fixture::single(Some(stated));
+        let (host, sink) = opened(&f);
+        assert_eq!(f.tables.block_size(MODEL), Some(stated));
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &wide(1, 16)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(f.tables.block_size(MODEL), Some(16));
+        // A second worker of the model registers and states 64.
+        let second = WorkerFacts {
+            key: SECOND.into(),
+            engine: SECOND.into(),
+            incarnation: 1,
+            models: vec![MODEL.into()],
+            dp_rank: 0,
+            dp_size: 1,
+            kv_block_size: Some(64),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        let written = host.objects.upsert(&f.store, second, Registrant::Control);
+        assert!(written.is_some(), "the store takes the write");
+        let registry = host.objects.registry();
+        let other = registry.get_by_url(SECOND).expect("the second's object");
+        assert!(host.enroll(&other, MODEL).is_ok());
+        assert_eq!(f.tables.block_size(MODEL), Some(16), "stated: {stated}");
+    }
 }
 
 #[test]
@@ -842,4 +894,106 @@ fn a_models_departure_holds_the_learnings_lock_through_both_removals() {
     assert_eq!(held, Some(true), "let go ahead of the tables");
     assert_eq!(f.tables.block_size(MODEL), None);
     assert!(sink.sizes.lock().is_empty());
+}
+
+/// A registration reads the model's word and writes its size in one hold
+/// of the lock a learning holds, so no learning writes the tables and
+/// keeps its word between the two. The table's own lock is the probe: the
+/// case holds it, and the registration cannot get past its write there.
+#[test]
+fn a_registration_holds_the_learnings_lock_at_the_tables() {
+    let f = Fixture::single(None);
+    let (_host, sink) = opened(&f);
+    // The lock of sizes, looked at while the registration stands at the
+    // tables. Free at a look: the registration has not begun, or holds no
+    // lock there. Held at every look over a quarter second, which is long
+    // against a registration's own hold: it holds the lock at the tables.
+    let held_at_the_tables = || {
+        let window = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            if sink.sizes.try_lock().is_some() {
+                return false;
+            }
+            if std::time::Instant::now() >= window {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let held = std::thread::scope(|scope| {
+        f.tables.locked(|| {
+            scope.spawn(|| sink.set_block_size(MODEL, 64));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if held_at_the_tables() {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            }
+        })
+    });
+    assert!(held, "the lock of sizes is held at the tables");
+    assert_eq!(f.tables.block_size(MODEL), Some(64));
+}
+
+/// What a case's own subscriber read at each line of a learned size:
+/// whether the lock of sizes was free. Where it was, the subscriber named
+/// a size on the same adapter, as a host's handler for the line may.
+struct AtTheLearnedLine {
+    sink: Arc<KvAdapter>,
+    free: Arc<Mutex<Vec<bool>>>,
+}
+
+impl tracing::Subscriber for AtTheLearnedLine {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::INFO && metadata.fields().field("block_size").is_some()
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        let free = self.sink.sizes.try_lock().is_some();
+        if free {
+            // Under a held lock this registration would never return.
+            self.sink.set_block_size(MODEL, 64);
+        }
+        self.free.lock().push(free);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A learning says its log line with the lock of sizes let go, so a
+/// subscriber whose handler for the line names a size on the same adapter
+/// returns. The case's subscriber reads the lock at the line and names
+/// its size only where the lock is free: a line said under the hold fails
+/// the case and hangs nothing. Its size comes behind the stored block, so
+/// it is passed over. A second block of that width moves no size and says
+/// no line.
+#[test]
+fn a_learning_says_its_log_line_behind_its_hold() {
+    let f = Fixture::single(None);
+    let (_host, sink) = opened(&f);
+    let free = Arc::new(Mutex::new(Vec::new()));
+    let heard = AtTheLearnedLine {
+        sink: Arc::clone(&sink),
+        free: Arc::clone(&free),
+    };
+    // A second subscriber stays registered beside the case's own: with one
+    // alone a line is on or off by the thread that reaches it first, and a
+    // case beside this one reaches it under none.
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let stored = || {
+        let first = sink.admit(f.row, 0, facts(1), &wide(1, 16));
+        (first, sink.admit(f.row, 0, facts(2), &wide(2, 16)))
+    };
+    let outcomes = tracing::subscriber::with_default(heard, stored);
+    assert_eq!(outcomes, (BatchOutcome::Applied, BatchOutcome::Applied));
+    assert_eq!(*free.lock(), [true], "one line, said with the lock free");
+    assert_eq!(f.tables.block_size(MODEL), Some(16));
 }
