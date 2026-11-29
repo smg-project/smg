@@ -781,7 +781,7 @@ The table's read and write are classic's own two functions (`live_holders_in`, `
 still differs from classic lies in what the engine asks around them. A route's own rule on a
 worker is asked behind the pick, where classic narrows its workers by it ahead of its read: a
 deepest head whose one kept holder the rule refuses is not passed for the next, and the request
-goes to the pick's next target where it has one.
+goes to the first of the pick's targets the rule admits, where there is one.
 A document of an operator's own can list two soft filters, a room rule beside the retry's. The
 holder test does not run the pass, so it has a limit there. Where no worker passes both filters,
 the pass can drop the named holder, and the request is decided with nobody named, where an exact

@@ -455,10 +455,21 @@ fn by_facts<const RETRY: bool>(
         Some(keyed) => handed_on(
             own, members, records, facts, maker, late, keyed, leaves, now,
         ),
+        // No binding of the phase reads who holds a prompt: the whole pass,
+        // asked here. The lookup below asks the same first, but its call
+        // lays its arguments ahead of that, the holders' test among them,
+        // and a decision that reads none of them is not to pay for them.
+        // The lookup's own check of the phase's needs is kept here.
+        None if !engine.needs_for_phase(facts.phase).affinity => {
+            debug_assert!(
+                !engine.needs_for(facts.model, facts.phase).affinity,
+                "a phase's needs hold the needs of each of its decisions"
+            );
+            whole.decide(engine, records, workers, live, facts, cx)
+        }
         // A profile whose stages read who holds the prompt is named its
         // rows from the gateway's own data, at the decision's instant the
-        // keyed entry wrote, and its pick is recorded behind it; any other
-        // passes straight to the whole pass.
+        // keyed entry wrote, and its pick is recorded behind it.
         None => overlap::decide_hashed(
             &own.affinity,
             members.affinity(),
@@ -509,7 +520,11 @@ fn by_facts<const RETRY: bool>(
 /// reason to pass its own head.
 ///
 /// Out of line: its code stays off the path of a head one of whose
-/// holders passes every filter at its first read.
+/// holders passes every filter at its first read. A head that comes here
+/// reads more records: those of its holders again, up to the first the
+/// hard filters keep, and then those of the other workers the request may
+/// take, up to the first that passes every filter. Where the hard filters
+/// refuse every holder no other worker is read.
 #[inline(never)]
 fn refused(
     test: &RowTest<'_>,
