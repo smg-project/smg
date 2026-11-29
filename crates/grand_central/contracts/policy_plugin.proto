@@ -697,9 +697,9 @@ message Signal {
 // lease id here is the controller's (bit 63 clear): a gateway-minted fallback
 // id is re-minted when the controller first learns the lease, its origin kept
 // LOCAL. Under an engine in a gateway's own process the ids that engine mints
-// are that gateway's own (bit 63 set). Under an engine in a gateway's own
-// process an id that gateway makes itself reaches a plugin as made, its
-// origin and term read off its bits.
+// are that gateway's own (bit 63 set). An id that a gateway makes itself,
+// under an engine in that gateway's own process, stands in an event as made,
+// its origin and term read off its bits.
 message LifecycleEvent {
   // Monotonic for one load of the plugin by one controller, across every
   // Observe stream of that load; a new load starts again at one. The host
