@@ -833,14 +833,15 @@ pub struct DecideOutcome {
     pub decision: Decision,
     /// The lease issued for a pick, with the target index it books. For
     /// a pair this is the prefill side. `None` for a decision that
-    /// picks no worker.
+    /// picks no worker, and for a pick that takes no lease: a single
+    /// request's, or a pair's first, of which the engine is owed no word.
     pub lease: Option<Leased>,
     /// A pair's session under the decode phase: the decode side's lease
     /// carries it, and it cannot be told from the prefill side's. A guard
     /// lends it back with each word
     /// ([`HeldDecision`]).
-    /// [`Session::NONE`] for a single, for a pair with no key, and from an
-    /// engine whose file of leases holds the decode side whole.
+    /// [`Session::NONE`] for a single, for a pair with no key or no lease,
+    /// and from an engine whose file of leases holds the decode side whole.
     pub decode_session: Session,
 }
 

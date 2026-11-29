@@ -3,8 +3,10 @@
 //!
 //! The engine of a gateway's own process answers a request in two shapes
 //! ([`Decided`](crate::engine::Decided)): a place of which nothing is owed,
-//! or a whole decision, whose pick is leased where a stage of the document
-//! takes a word of a request, and always for a pair. A [`Placement`] is the
+//! or a whole decision, whose pick is leased where the document takes a word
+//! of a lease (by a stage, a count of sends or its session table), where a
+//! pair's request states a later decode, and always for an encode request.
+//! A [`Placement`] is the
 //! one value for both. It names the worker the request goes to, and a
 //! pair's decode worker, as the host's own worker objects. Where the pick
 //! is leased it holds the lease behind a [`DecisionGuard`], and its host
@@ -213,9 +215,11 @@ pub struct Placement<'a> {
     /// So too for a place of which nothing is owed, and for a single request
     /// that goes to a later target of its pick.
     pub overlap: Overlap,
-    /// The pick's lease: a pair's always, a single request's where a stage
-    /// of the document takes a word of a request. It holds no guard for an
-    /// answer of which nothing is owed.
+    /// The pick's lease, where the pick has one: an encode request's
+    /// always, a pair's and a single request's where the document takes a
+    /// word of a lease (by a stage, a count of sends or its session
+    /// table), and a pair's too where its request states a later decode.
+    /// It holds no guard for an answer of which nothing is owed.
     pub(super) held: Held,
 }
 
@@ -433,7 +437,9 @@ impl Placement<'_> {
     /// - [`Unplaced::Refused`] with [`DecisionRefused::Decode`]: the call
     ///   came out of turn, and no decision was made. The guard refuses by
     ///   name, in this order ([`DecisionGuard::decide_decode`]). A single
-    ///   request has no decode side ([`DecodeRefused::NotChosen`]). A pair
+    ///   request has no decode side ([`DecodeRefused::NotChosen`]), and a
+    ///   pair that holds no lease is answered the same, whatever of it
+    ///   ended: its decode was booked with its prefill. A pair
     ///   neither of whose sides is owed anything is gone: both ended, or
     ///   the prefill's end was said with the decode still chosen
     ///   ([`DecodeRefused::NoLease`]). A decode side that ended beside a
@@ -456,7 +462,8 @@ impl Placement<'_> {
         &mut self,
         request: &PlaceRequest<'_>,
     ) -> Result<&Arc<dyn Worker>, Unplaced> {
-        // An answer of which nothing is owed is a single request's.
+        // An answer of which nothing is owed: a single request's, or a
+        // pair's that holds no lease.
         let Some(held) = self.held.guard_mut() else {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));

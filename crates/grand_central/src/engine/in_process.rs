@@ -1597,8 +1597,9 @@ impl DecisionEngine for InProcess {
         // dispatch may carry its decode's issue: where the document hears
         // any word of a lease, every word of a pair goes to the rule of a
         // lease's words, which says what its stages hear. Where it hears
-        // none of them, a pair's word is told to nobody either. Both rules
-        // are of a lease the document in force issued.
+        // none of them, a pair's word is told to nobody either: such a pair
+        // holds its lease for a decode decided later, or is an encode
+        // request's. Both rules are of a lease the document in force issued.
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,

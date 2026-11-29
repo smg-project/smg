@@ -1909,7 +1909,8 @@ exists only where the document takes a lease event. Where a stage or a count of 
 every pick has a lease. Where the session table alone takes one, a pick the table is told nothing
 of has none, a request with no session key among them. The short path's pick is one of them where
 its worker reads ready a second time, and has a lease where it does not (section 5.6). A pair's
-pick always has one.
+first pick has one where the document takes a lease event, or where its request states a later
+decode. An encode request's pick always has one.
 On a controller every pick it answers has one on file: the leases on file are its count of
 requests in flight (section 4.2).
 
@@ -2518,7 +2519,7 @@ pub struct Placement<'a> {               // built, see part 3
     pub profile: &'static str,           // the label of the profile that picked, for the host's own counts
     pub decode_profile: Option<&'static str>, // a pair's decode side's profile, by its label
     pub overlap: Overlap,                // how much of the request the worker it goes to holds, of how much: leading blocks, or a lent tree's tokens or characters
-    // private: the lease: a pair's always, a single request's only where the document takes a lease event (section 6)
+    // private: the lease, where the pick has one (section 6): an encode request's always
 }
 
 pub enum Unplaced {
@@ -3117,11 +3118,13 @@ What a placement holds, and so what these calls do, depends on the request:
 - **A single request.** Its placement holds a lease only where its pick has one (section 6). With
   no lease, `sent` and `ended` tell the engine nothing. `decode_again` refuses a single request with
   a lease or without one: it has no decode side.
-- **A pair.** Its placement always holds a lease (section 6).
-- **An encode request.** Its placement always holds a lease too: it reports its pair's two sides
-  as a pair does, and nothing of an encode side. No lease stands for an encoder, so `sent` and
-  `ended` under the encode side tell no stage and end no side. The host that sends an encode
-  call counts it on the worker itself, as the gateway's encode stage does.
+- **A pair.** Its placement holds a lease only where its first pick has one (section 6). That is
+  where the document takes a word of a lease, or the request states a later decode. With no
+  lease, `sent` and `ended` tell the engine nothing.
+- **An encode request.** Its placement always holds a lease: it reports its pair's two sides as
+  a pair under a lease does, and nothing of an encode side. No lease stands for an encoder, so
+  `sent` and `ended` under the encode side tell no stage and end no side. The host that sends an
+  encode call counts it on the worker itself, as the gateway's encode stage does.
 
 `place` answers a single request, a pair and an encode request with a placement, and no host
 makes one itself.
@@ -3206,12 +3209,14 @@ allocation and no lock. Under one that does, a side shares its placement with it
 allocation a side. The document asked is the one the placement was decided under, whichever is
 in force when its host splits it.
 
-A pair's two sides share the pair's one placement behind a lock of that one request. The
+A leased pair's two sides share the pair's one placement behind a lock of that one request. The
 crate keeps the order of a pair's words itself: a prefill side let go while the decode still
 stands chosen holds its word back until the decode side speaks, and says it then as it stood.
 A prefill that went out says its end, with the outcome reported or with the instant of its own
 drop. One that never went out is released. So a host that sends a pair's decode and no prefill
 orders nothing by hand.
+
+A pair with no lease shares nothing: each side keeps its own worker alone and tells nothing.
 
 A host that keeps sides asks the decode again on the pair's decode side, once the prefill
 side's send was said. It asks first whether the decode still stands chosen (`decode_chosen`),
