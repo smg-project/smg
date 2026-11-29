@@ -1936,11 +1936,43 @@ What an event does:
 
 A count of sends holds a send until one of four ends: a load report of the worker sampled at or
 after the send (later by `sent_report_delay_ms`, where the profile sets it), the age `sent_ttl_ms`
-where the profile sets it, a newer send once the worker's rank holds 8,192, or a membership
-change the count is told. The changes that end a worker's sends are its removal, its replacement
+where the profile sets it, a membership change the count is told, or the rank's far bound. The
+changes that end a worker's sends are its removal, its replacement
 under another id and, where a controller's store tells it, a change of its data-parallel width.
 A list of the ids that stand
 (section 8.1) ends the sends of each worker it leaves out.
+
+A rank folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two
+folds hold the older ones. A fold is dated at its newest send. A folded send counts on, and a
+fold's sends end together, when a report or the age reaches that newest send. Classic's history
+folds by the same rule (Decision 16), and the two part in these places:
+
+- A rank whose folds hold 49,152 sends folds no more: where it would fold, it lets go the oldest
+  sends outside its folds, down to 8,192 of them. Classic counts on.
+- Sends that two threads date at one microsecond fold in the order of the threads' lanes, where
+  classic folds them as they were booked. A copy keeps each send in its lane, and so folds as the
+  rank it copies.
+- A read that releases through the clock's origin reads as one of no report and seals no fold:
+  its report was sampled there, or no later than `sent_report_delay_ms` behind it.
+- A read that crosses a rank's first send past 8,192 can count that send and leave the fold's
+  seal to the next read.
+- A send can land behind a read made after its date: classic dates and books a send in one step.
+  Such sends, where dated before a sealed fold's newest send, join that fold: the oldest first,
+  one for each entry the rank holds past 8,192, while the folds have room.
+- A fold that such sends joined can end sooner or later than classic ends the same sends.
+
+These limits stand beside those places. Each stood before the folds, the last at 57,344
+threads:
+
+- An instant is a whole microsecond, so a report reaches a send dated later in its own
+  microsecond.
+- A decision that reads a rank while it lets sends go can price the sends of no stated size
+  among them at no tokens, for that read. A rank lets sends go at a release, and at its far
+  bound at a settle.
+- Two ranks whose waits round to the same 32-bit float tie.
+- A send's size is held under 2^31 tokens.
+- The word that counts a rank's sends has room while fewer than 7,168 threads record a send into
+  that rank at one instant.
 
 A sessions rule places some requests alone, behind the profile's filters and with no scorer or
 picker of the profile asked: it follows a pin of the request's key, or its own assignment places

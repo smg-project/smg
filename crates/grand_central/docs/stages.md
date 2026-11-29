@@ -214,12 +214,13 @@ For example, `terms: { load.queued: 11, candidate.in_flight: 2.5 }` adds 11 for 
 
 For example, `terms: { load.queued: 11, sent.requests: 11 }` prices a request just sent like one the report already shows queued.
 
-**When a send stops counting.** A send stops counting at the first of these events:
+**When a send stops counting.** A send with an entry of its own stops counting at the first of these events, or where the far bound below lets it go:
 
 - A report sampled at or after the send. Where the profile sets `sent_report_delay_ms`, the report is at least that long after it.
 - The profile's `sent_ttl_ms`.
 - The worker is removed, joins again, is replaced or changes its number of ranks.
-- As a rule a row keeps 8,192 sends, and a send past them lets the row's oldest go.
+
+A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones. A folded send stops counting when the newest send of its fold does. A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
 These rules hold for the reports:
 

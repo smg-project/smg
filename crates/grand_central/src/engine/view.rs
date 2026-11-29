@@ -816,7 +816,8 @@ pub struct Candidate {
     /// The sample instant of `load` on the host's clock, in microseconds since
     /// the host's origin: dispatches made at or before it are the engine's by
     /// now and leave a load scorer's credit, or those made a profile's
-    /// `sent_report_delay_ms` before it where the profile sets one.
+    /// `sent_report_delay_ms` before it where the profile sets one. A
+    /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
     /// The session key of the request is pinned to this worker. A host

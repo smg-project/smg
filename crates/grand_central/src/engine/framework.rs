@@ -6018,12 +6018,16 @@ impl Engine {
     /// count under two settings that no standing count has shares none: a
     /// standing count has let go what its own settings ended. It takes a
     /// copy of the sends that stand, of each rank those of the standing
-    /// count that holds the most there, each at its instant and its size,
-    /// and its own reads let go what its own settings end. The engine
-    /// records a send in every count and a count lets go a prefix by
-    /// time, so the fullest holds what the others hold, but for a send
-    /// that an earlier copy missed. A count starts empty where no count
-    /// stands.
+    /// count that holds the most there, each at its instant and its size
+    /// and a folded send in its fold, and its own reads let go what its
+    /// own settings end. The engine records a send in every count, and a
+    /// count lets go by time: a send at its own instant, a folded one
+    /// with its fold. The fullest is the count that holds the most at its
+    /// own read, and no more is said of it: it can lack a send another
+    /// count still holds. One an earlier copy missed, one a rank with
+    /// 49,152 folded sends let go, or one it let go where a count under
+    /// other settings keeps it, alone or in a fold. A count starts empty
+    /// where no count stands.
     ///
     /// Three limits stand for a count that takes a copy. A send every
     /// standing count has let go is gone for it too, though its own

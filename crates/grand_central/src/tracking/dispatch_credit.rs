@@ -77,16 +77,20 @@ pub(crate) struct SentSettings {
 ///
 /// Two stages of a decision read under the same row sample and clock. With
 /// the same membership, their reads can still differ: a send can land
-/// between them, a send to a full row can let one go, and another read
-/// can release sends. The later read has the newer count.
+/// between them, a send to a row whose folds are full can let sends go,
+/// and another read can release sends. The later read has the newer count.
 ///
 /// A report sampled at or after a send ends it, as do the profile's time
 /// limit and the row's removal. Under a report delay the report that ends
 /// a send is one sampled that long after the send, or longer: a report
-/// sampled sooner behind it leaves it counted. When a send arrives with
-/// 8,192 or more held on a row, the tally lets one of the row's sends go
-/// to bound the count, or none: as a rule the oldest, at any age. None
-/// goes where the row, the new send counted, holds no more than 8,192.
+/// sampled sooner behind it leaves it counted. A row folds what stands
+/// past 8,192 entries: its newest sends keep an entry each, and one or
+/// two folds hold the older ones, each dated at the newest send it holds.
+/// A folded send counts on, and a fold's sends end together: at a report
+/// sampled at or after that newest send, or when it reaches the time
+/// limit. So a folded send can count for longer than it would alone. A
+/// row whose folds hold 49,152 sends folds no more: where it would fold,
+/// it lets go the oldest sends outside its folds, down to 8,192 of them.
 #[derive(Debug)]
 pub struct DispatchCredit {
     /// The rows' entries of this count's own: what every word of it reads
@@ -177,7 +181,8 @@ impl DispatchCredit {
     /// Takes a copy of the sends the `standing` counts hold, none of them
     /// under this count's two settings: of each row, the sends of the
     /// standing count that holds the most there, each at its instant and
-    /// its size ([`Credits::copy_fullest`]). The count shares no entry
+    /// its size, and a folded send in its fold
+    /// ([`Credits::copy_fullest`]). The count shares no entry
     /// with them: a read of it releases its own alone, and it starts
     /// empty where no count stands. An engine alone calls this, with its
     /// own count and a standing engine's own.
@@ -331,8 +336,10 @@ impl DispatchCreditPass<'_> {
     }
 
     /// Calls `each` with the instant and the stated prompt tokens of every
-    /// send of the row that still counts: the sends [`Self::of`] counts,
-    /// one call a send. The instant is the one the count dates the send
+    /// send that has an entry of its own: the sends [`Self::of`] counts,
+    /// one call a send, but for the older sends that a row past 8,192 has
+    /// folded, which keep no instant and no size of their own
+    /// ([`DispatchCredit`]). The instant is the one the count dates the send
     /// by: its lease's issue instant plus the time its host reported from
     /// the decision to the dispatch, in microseconds of the engine's
     /// clock. A send of no stated size states no tokens. The sends come

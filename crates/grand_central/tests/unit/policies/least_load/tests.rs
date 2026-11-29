@@ -33,13 +33,33 @@ impl LeastLoad {
             })
     }
 
-    /// A retirement for the rank row, as a dispatch that found the row at
-    /// its bound runs it.
-    fn retire_oldest_of(&self, worker: WorkerId, dp_rank: u16) {
+    /// A settle for the rank row, as one dispatch in a batch past the
+    /// bound runs it.
+    fn settle_of(&self, worker: WorkerId, dp_rank: u16) {
         if let Some(since) = self.sent.credits().tally.load().get(&(worker, dp_rank)) {
-            since.retire_for_test();
+            since.settle_for_test();
         }
     }
+
+    /// The dispatches the rank row's lanes hold, and the ones each of its
+    /// two folds holds.
+    fn lanes_and_folds_at(&self, worker: WorkerId, dp_rank: u16) -> (usize, [u32; 2]) {
+        let tally = self.sent.credits().tally.load();
+        tally.get(&(worker, dp_rank)).map_or((0, [0, 0]), |since| {
+            let ([first, second], _) = since.folds_for_test();
+            (since.singles_for_test(), [first.1, second.1])
+        })
+    }
+}
+
+/// Tells `ll` of one send of `tokens` to `row`, dated at `at_micros`.
+fn send_to(ll: &LeastLoad, row: &Candidate, at_micros: u64, tokens: u32) {
+    let lease = Lease {
+        issued_micros: at_micros,
+        tokens,
+        ..Lease::default()
+    };
+    ll.on_dispatched(&lease, &target_of(row), Side::Single, 0);
 }
 
 #[test]
@@ -580,9 +600,9 @@ fn two_ranks_of_one_worker_are_credited_and_released_apart() {
 #[test]
 fn a_lane_filling_after_another_keeps_its_recent_credits_past_a_partial_release() {
     // One lane books a bound's worth of dispatches, then a second lane
-    // books a thousand newer ones: the overflows retire the row's oldest
-    // dispatches, in the first lane, never the second lane's own
-    // previous ones. A sample past the first batch then leaves the
+    // books a thousand newer ones: the row counts every one, and folds
+    // its oldest dispatches, in the first lane, never the second lane's
+    // own previous ones. A sample past the first lane's then leaves the
     // thousand recent credits, as one deque per row did.
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut pool: Vec<Candidate> = vec![candidate(0, 0)];
@@ -594,18 +614,15 @@ fn a_lane_filling_after_another_keeps_its_recent_credits_past_a_partial_release(
             s.spawn(|| {
                 take_lane(lane);
                 for n in 0..count {
-                    let lease = Lease {
-                        issued_micros: from + n,
-                        tokens,
-                        ..Lease::default()
-                    };
-                    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+                    send_to(&ll, &pool[0], from + n, tokens);
                 }
             });
         });
     };
     book(0, 2_000, RANK_CREDIT_KEPT, 7);
     book(1, 20_000, 1_000, 70);
+    let every = RANK_CREDIT_KEPT + 1_000;
+    assert_eq!(ll.held(pool[0].id) as u64, every, "every one counts");
     let mut scores = vec![0.0f32; 1];
     let mut sampled = pool.clone();
     sampled[0].load_sampled_at_micros = 15_000;
@@ -619,12 +636,11 @@ fn a_lane_filling_after_another_keeps_its_recent_credits_past_a_partial_release(
 }
 
 #[test]
-fn a_dispatch_past_the_bound_leaves_its_row_level_with_a_peer_at_the_bound() {
-    // Two rows hold the bound. A dispatch that lands on the first lets
-    // that row's one oldest go, so the row holds the bound still and
-    // scores as its peer does: the next send is a tie between them.
-    // Dispatches that land on it together from every lane each let one
-    // go, and the row holds the bound once they are through.
+fn a_dispatch_past_the_bound_is_counted_and_its_row_reads_heavier_than_a_peer() {
+    // Two rows hold the bound. A dispatch that lands on the first is
+    // counted as every other, so the row reads one dispatch heavier than
+    // its peer and the next send goes to the peer. Dispatches that land
+    // on it together from every lane are each counted.
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut pool: Vec<Candidate> = vec![candidate(0, 0), candidate(1, 0)];
     for row in &mut pool {
@@ -635,12 +651,7 @@ fn a_dispatch_past_the_bound_leaves_its_row_level_with_a_peer_at_the_bound() {
     let book = |row: usize, lane: usize, from: u64, count: u64| {
         take_lane(lane);
         for n in 0..count {
-            let lease = Lease {
-                issued_micros: from + n,
-                tokens: 7,
-                ..Lease::default()
-            };
-            ll.on_dispatched(&lease, &target_of(&pool[row]), Side::Single, 0);
+            send_to(&ll, &pool[row], from + n, 7);
         }
     };
     std::thread::scope(|s| {
@@ -652,22 +663,25 @@ fn a_dispatch_past_the_bound_leaves_its_row_level_with_a_peer_at_the_bound() {
     std::thread::scope(|s| {
         s.spawn(|| book(0, 2, 30_000, 1));
     });
-    let bound = RANK_CREDIT_KEPT;
-    assert_eq!(ll.held(pool[0].id), bound as usize, "the one oldest went");
-    assert_eq!(ll.held_word_at(pool[0].id, 0), (bound * 7, bound));
+    let past = RANK_CREDIT_KEPT + 1;
+    assert_eq!(ll.held(pool[0].id) as u64, past, "the one past it counts");
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (past * 7, past));
+    assert_eq!(ll.held(pool[1].id) as u64, RANK_CREDIT_KEPT);
     let mut scores = vec![0.0f32; 2];
     ll.score(&RequestFacts::default(), &pool, &[0, 1], &mut scores);
-    assert_eq!(scores[0], scores[1], "level with its peer at the bound");
+    assert!(scores[1] > scores[0], "the peer at the bound reads lighter");
     std::thread::scope(|s| {
         for lane in 0..8 {
             s.spawn(move || book(0, lane, 40_000, 500));
         }
     });
-    assert_eq!(ll.held(pool[0].id), bound as usize, "each let one go");
-    assert_eq!(ll.held_word_at(pool[0].id, 0), (bound * 7, bound));
+    let past = past + 4_000;
+    assert_eq!(ll.held(pool[0].id) as u64, past, "each one counts");
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (past * 7, past));
     // Reports release the row's older dispatches while every lane books
-    // past the bound: each one let go is older than these, so the row
-    // holds them all once a sample has reached the rest.
+    // past the bound: each one a report takes is older than these, folded
+    // or not, so the row holds them all once a sample has reached the
+    // rest.
     std::thread::scope(|s| {
         for lane in 0..8 {
             s.spawn(move || book(0, lane, 50_000, 500));
@@ -688,13 +702,75 @@ fn a_dispatch_past_the_bound_leaves_its_row_level_with_a_peer_at_the_bound() {
 }
 
 #[test]
-fn an_overflow_retires_the_rows_oldest_by_instant_across_interleaved_lanes() {
+fn two_rows_past_the_bound_share_small_sends_evenly() {
+    // The example of the gateway's own least-load policy past its
+    // bound: two workers with equal reports, each past the bound with
+    // sends of 1,024 tokens, then 64 requests of one token. Every send
+    // counts, so the row a request went to reads one token heavier and
+    // the next request goes to its peer: each takes 32. A row that let
+    // its oldest send go for the new one read 1,023 tokens lighter
+    // behind it, and took all 64.
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    for row in &mut pool {
+        row.load = Some(report(0, 0));
+        row.load_sampled_at_micros = 1_000;
+    }
+    for n in 0..=RANK_CREDIT_KEPT {
+        send_to(&ll, &pool[0], 2_000 + n, 1_024);
+        send_to(&ll, &pool[1], 2_000 + n, 1_024);
+    }
+    let mut took = [0u32; 2];
+    let mut scores = [0.0f32; 2];
+    for n in 0..64 {
+        ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+        // The row that scores higher, and the first of two that score alike.
+        let row = usize::from(scores[1] > scores[0]);
+        took[row] += 1;
+        send_to(&ll, &pool[row], 20_000 + n, 1);
+    }
+    assert_eq!(took, [32, 32]);
+}
+
+#[test]
+fn a_row_past_the_bound_still_weighs_its_oldest_send() {
+    // Two rows with equal reports. The first took one send of 1,024
+    // tokens and then 8,192 of 16, the second one of 32 and then 8,191
+    // of 16: 132,096 tokens against 131,088. The first reads heavier,
+    // by its oldest send, and the next request goes to the second. A row
+    // that let that send go at its bound read 131,072 and took the
+    // request.
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [candidate(0, 0), candidate(1, 0)];
+    for row in &mut pool {
+        row.load = Some(report(0, 0));
+        row.load_sampled_at_micros = 1_000;
+    }
+    send_to(&ll, &pool[0], 2_000, 1_024);
+    send_to(&ll, &pool[1], 2_000, 32);
+    for n in 1..=RANK_CREDIT_KEPT {
+        send_to(&ll, &pool[0], 2_000 + n, 16);
+        if n < RANK_CREDIT_KEPT {
+            send_to(&ll, &pool[1], 2_000 + n, 16);
+        }
+    }
+    assert_eq!(ll.held_word_at(pool[0].id, 0), (132_096, 8_193));
+    assert_eq!(ll.held_word_at(pool[1].id, 0), (131_088, 8_192));
+    let mut scores = [0.0f32; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert!(scores[1] > scores[0], "the second reads lighter");
+}
+
+#[test]
+fn a_fold_takes_the_rows_oldest_by_instant_across_interleaved_lanes() {
     // One lane holds one old dispatch and a hundred recent ones, a
     // second the rest of the bound between them; a third lane's
-    // dispatch overflows the row. The one that goes is the row's oldest
-    // by instant, the old one, so a sample that reaches it alone
-    // releases nothing. The front of another lane retired in its place
-    // would have left the old one to that sample.
+    // dispatch takes the row past its bound. The row's two oldest by
+    // instant are folded, the old one and the second lane's first, and
+    // the fold is dated at the later of them: a sample that reaches the
+    // old one alone releases nothing, and one that reaches the fold
+    // takes both. The front of another lane folded in the old one's
+    // place would have left the old one to the first sample.
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut pool: Vec<Candidate> = vec![candidate(0, 0)];
     pool[0].load = Some(report(0, 0));
@@ -705,12 +781,7 @@ fn an_overflow_retires_the_rows_oldest_by_instant_across_interleaved_lanes() {
             s.spawn(|| {
                 take_lane(lane);
                 for n in 0..count {
-                    let lease = Lease {
-                        issued_micros: from + n,
-                        tokens: 7,
-                        ..Lease::default()
-                    };
-                    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+                    send_to(&ll, &pool[0], from + n, 7);
                 }
             });
         });
@@ -723,20 +794,32 @@ fn an_overflow_retires_the_rows_oldest_by_instant_across_interleaved_lanes() {
     let mut sampled = pool.clone();
     sampled[0].load_sampled_at_micros = 2_000;
     ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
-    let left = RANK_CREDIT_KEPT;
+    let every = RANK_CREDIT_KEPT + 1;
     assert_eq!(
-        ll.held(pool[0].id),
-        left as usize,
-        "the old dispatch went ahead of the sample"
+        ll.held_word_at(pool[0].id, 0),
+        (every * 7, every),
+        "the old dispatch stands in the fold, past the sample"
     );
-    assert_eq!(ll.held_word_at(pool[0].id, 0), (left * 7, left));
+    let in_lanes = RANK_CREDIT_KEPT as usize - 1;
+    assert_eq!(ll.lanes_and_folds_at(pool[0].id, 0), (in_lanes, [2, 0]));
+    sampled[0].load_sampled_at_micros = 3_000;
+    ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
+    let left = RANK_CREDIT_KEPT - 1;
+    assert_eq!(
+        ll.held_word_at(pool[0].id, 0),
+        (left * 7, left),
+        "the fold went whole at its own instant"
+    );
+    assert_eq!(ll.lanes_and_folds_at(pool[0].id, 0), (in_lanes, [0, 0]));
 }
 
 #[test]
-fn a_release_past_the_overflow_check_leaves_the_newer_credits() {
-    // A dispatch reads the bound, a load report's release then takes the
-    // row's older dispatches, and the retirement runs after it: the row
-    // is below the bound, so the newer credits stay.
+fn a_settle_of_a_row_under_its_bound_moves_none() {
+    // A settle is right at any call. The row took its bound less one and
+    // a hundred newer dispatches: 99 past the bound, short of a batch, so
+    // no dispatch settled. A load report's release takes the older ones.
+    // A settle behind it finds the row under its bound: it moves none, no
+    // fold is born and the newer credits stay.
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut pool: Vec<Candidate> = vec![candidate(0, 0)];
     pool[0].load = Some(report(0, 0));
@@ -747,12 +830,7 @@ fn a_release_past_the_overflow_check_leaves_the_newer_credits() {
             s.spawn(|| {
                 take_lane(lane);
                 for n in 0..count {
-                    let lease = Lease {
-                        issued_micros: from + n,
-                        tokens: 7,
-                        ..Lease::default()
-                    };
-                    ll.on_dispatched(&lease, &target_of(&pool[0]), Side::Single, 0);
+                    send_to(&ll, &pool[0], from + n, 7);
                 }
             });
         });
@@ -764,11 +842,12 @@ fn a_release_past_the_overflow_check_leaves_the_newer_credits() {
     sampled[0].load_sampled_at_micros = 15_000;
     ll.score(&RequestFacts::default(), &sampled, &kept, &mut scores);
     assert_eq!(ll.held(pool[0].id), 100, "the release past the older lane");
-    ll.retire_oldest_of(pool[0].id, 0);
+    assert_eq!(ll.lanes_and_folds_at(pool[0].id, 0), (100, [0, 0]));
+    ll.settle_of(pool[0].id, 0);
     assert_eq!(
-        ll.held(pool[0].id),
-        100,
-        "a retirement below the bound retires nothing"
+        ll.lanes_and_folds_at(pool[0].id, 0),
+        (100, [0, 0]),
+        "it folds no dispatch of a row under its bound"
     );
     assert_eq!(ll.held_word_at(pool[0].id, 0), (100 * 7, 100));
 }
