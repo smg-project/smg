@@ -110,6 +110,8 @@ mod conversations;
 mod counting_alloc;
 #[path = "in_process/encode.rs"]
 mod encode;
+#[path = "in_process/handed.rs"]
+mod handed;
 #[path = "in_process/indexed.rs"]
 mod indexed;
 #[path = "in_process/pair.rs"]
@@ -1202,9 +1204,16 @@ fn main() {
             });
             return;
         }
+        if handed::stated(&run) {
+            measure(&run, &host, upkeep, publish, converted, |_| {
+                ask(beside);
+                place::one::<true>(&host, rule, ring)
+            });
+            return;
+        }
         measure(&run, &host, upkeep, publish, converted, |_| {
             ask(beside);
-            place::one(&host, rule, ring)
+            place::one::<false>(&host, rule, ring)
         });
         return;
     }

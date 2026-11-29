@@ -105,10 +105,6 @@ pub struct PlacementSide {
 }
 
 /// How a side keeps the placement it speaks of.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a single request's side is its placement: its host boxes the side once, and a box here would be a second one"
-)]
 enum Kept {
     /// By itself: no stage takes an end, so no handle reports one.
     Own(Of),
@@ -117,10 +113,6 @@ enum Kept {
 }
 
 /// The placement a side speaks of.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a single request's side is its placement: its host boxes the side once, and a box here would be a second one"
-)]
 enum Of {
     /// A single request's, which its one side owns.
     Whole(Placement<'static>),
@@ -166,7 +158,7 @@ fn say(placement: &mut Placement<'static>, side: Side, end: End) {
         placement.reported(side, outcome, end.at);
         return;
     }
-    let Some(held) = &mut placement.held else {
+    let Some(held) = placement.held.guard_mut() else {
         return;
     };
     match side {
@@ -197,11 +189,11 @@ impl Pair {
     /// instant.
     fn ended(&mut self, side: Side, end: End) {
         if side != Side::Decode {
-            if let (Some(_), Some(held)) = (end.outcome, &mut self.placement.held) {
+            if let (Some(_), Some(held)) = (end.outcome, self.placement.held.guard_mut()) {
                 held.dispatched(end.at);
             }
         }
-        let lease = self.placement.held.as_ref();
+        let lease = self.placement.held.guard();
         if side != Side::Decode && lease.is_some_and(|held| held.end_takes_decode()) {
             self.held_end = Some(end);
             return;
@@ -308,7 +300,7 @@ impl Placement<'static> {
     #[must_use]
     pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
         let profile = self.profile;
-        let lease = self.held.as_ref();
+        let lease = self.held.guard();
         let pair = lease.is_some_and(|held| held.target().pair.is_some());
         debug_assert_eq!(
             pair,

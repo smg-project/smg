@@ -12,9 +12,10 @@
 //! dispatch and its completion handed to the file,
 //! and the sweep's pass. A host in process is pinned
 //! too, in a build
-//! with the `in-process` feature: a request held from its decision to its
-//! completion allocates nothing after the first ones, and neither does one
-//! decided inside a placement map its host lends. A keeper of worker
+//! with the `in-process` feature: after the first ones, a request held from
+//! its decision to its completion allocates nothing where it has no lease,
+//! and its lease's guard, once, where it has one. One decided inside a
+//! placement map its host lends allocates no more. A keeper of worker
 //! objects is pinned in a build with the `worker-host` feature: a status
 //! tell copies each id of its worker's models once, and only for a store
 //! that tells a journal. A read of a row copies no model card. A separate
@@ -1025,17 +1026,23 @@ mod in_process {
         Box::leak(Box::new(InProcess::new(spec)))
     }
 
-    /// A request a host in process holds from its decision to its completion
-    /// allocates nothing once the list's first requests have sized the
+    /// What a request a host in process holds from its decision to its
+    /// completion allocates, once the list's first requests have sized the
     /// thread's scratch and the list's records: the one call that places
-    /// it, the word that it went out and the word of its end. Under the
-    /// preset alone a place answers the request, and nothing is owed of it.
-    /// Under a stage that takes every word of a lease the pick is leased:
-    /// the decision with its lease, the take, the dispatch and the
-    /// completion, each word told where it is said.
+    /// it, the word that it went out and the word of its end. With no lease
+    /// it allocates nothing: under the preset alone a place answers the
+    /// request, and nothing is owed of it. With a lease it allocates its
+    /// guard, once: under a stage that takes every word of a lease the pick
+    /// is leased, and the decision with its lease, the take, the dispatch
+    /// and the completion are each told where they are said. A pair holds
+    /// one guard for its two sides, under either document: its two
+    /// dispatches and its two ends allocate that one guard. Each request
+    /// is counted alone, so a second allocation of any one fails.
     #[test]
-    fn a_request_held_from_its_decision_to_its_completion_allocates_nothing() {
+    fn a_held_request_allocates_its_guard_once_and_nothing_with_no_lease() {
+        let ok = || Outcome::reported(200, TransportClass::Ok);
         for leased in [false, true] {
+            let a_request = usize::from(leased);
             for n in [8usize, 64] {
                 let told = Arc::new(Told::default());
                 let engine = engine_of(leased.then_some(&told));
@@ -1049,22 +1056,62 @@ mod in_process {
                     let mut placement = engine.place(&request).expect("a worker of the list");
                     assert_eq!(placement.owes_events(), leased);
                     placement.sent(Side::Single);
-                    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+                    placement.ended(Side::Single, ok());
                 };
                 // A rotation's first round names every worker once.
                 (0..2 * n).for_each(|_| serve());
                 let before = told.read();
-                let ((), allocations) = allocations_during(|| (0..256).for_each(|_| serve()));
-                assert_eq!(
-                    allocations, 0,
-                    "{n} workers, leased {leased}: a held request allocated"
-                );
+                for _ in 0..256 {
+                    let ((), allocations) = allocations_during(serve);
+                    assert_eq!(
+                        allocations, a_request,
+                        "{n} workers, leased {leased}: what a held request allocated"
+                    );
+                }
                 // What the stage was told of the 256 requests: each one's
                 // issue, dispatch and completion, and no release.
-                let (after, each) = (told.read(), if leased { 256 } else { 0 });
+                let (after, each) = (told.read(), 256 * a_request);
                 let since = [0, 1, 2, 3].map(|word| after[word] - before[word]);
                 assert_eq!(since, [each, each, each, 0], "{n} workers");
             }
+        }
+        for hears in [false, true] {
+            let told = Arc::new(Told::default());
+            let document = PolicySpec::pair_presets("round_robin", "round_robin");
+            let document = document.expect("the pair presets");
+            let takes = hears.then_some((&told, EventSet::LEASE));
+            let engine = engine_under(document, "decode", takes);
+            let prefills: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://prefill:9000", WorkerType::Prefill)]);
+            let decodes: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://decode:9000", WorkerType::Decode)]);
+            let (prefill_cell, decode_cell) = (ListCell::default(), ListCell::default());
+            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+            let lists = PairLists::of(
+                LentList::of(&prefills, &prefill_cell),
+                LentList::of(&decodes, &decode_cell),
+                &classes,
+                &Open,
+            );
+            let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
+            let serve = || {
+                let mut placement = engine.place(&request).expect("a pair of the lists");
+                assert!(placement.owes_events(), "a pair's pick is leased");
+                placement.sent(Side::Prefill);
+                placement.sent(Side::Decode);
+                placement.ended(Side::Prefill, ok());
+                placement.ended(Side::Decode, ok());
+            };
+            (0..16).for_each(|_| serve());
+            let before = told.read();
+            for _ in 0..256 {
+                let ((), allocations) = allocations_during(serve);
+                assert_eq!(allocations, 1, "hears {hears}: what a held pair allocated");
+            }
+            // Each side's issue is told once, and none is released.
+            let after = told.read();
+            let since = [0, 3].map(|word| after[word] - before[word]);
+            assert_eq!(since, [512 * usize::from(hears), 0], "hears {hears}");
         }
     }
 
@@ -1145,13 +1192,15 @@ mod in_process {
     const SENDS_KEPT: usize = 8_192;
 
     /// Places `request`, holds it to its end, and says the place in `list`
-    /// of the worker it went to.
+    /// of the worker it went to. The preset's load stages count sends, so
+    /// the request holds a lease, and allocates its guard.
     fn served(
         engine: &'static InProcess,
         request: &PlaceRequest<'_>,
         list: &[Arc<dyn Worker>],
     ) -> usize {
         let mut placement = engine.place(request).expect("a worker of the list");
+        assert!(placement.owes_events(), "a count takes its dispatch");
         let went = placement.worker.url();
         let at = list.iter().position(|worker| worker.url() == went);
         placement.sent(Side::Single);
@@ -1183,7 +1232,8 @@ mod in_process {
     }
 
     /// Under a hash index a request decided inside the placement map its
-    /// host lends allocates nothing once its prompt has a holder. The read
+    /// host lends allocates its lease's guard, once, and nothing more once
+    /// its prompt has a holder. The read
     /// names the holder, the pass's own test keeps it, the decision follows
     /// it, and the write touches it where it stands. The first requests
     /// size the thread's buffers and write the holder at both of the
@@ -1193,7 +1243,7 @@ mod in_process {
     /// ([`SENDS_KEPT`]). The count is of a run no table is read in
     /// ([`warm`]).
     #[test]
-    fn a_request_decided_inside_a_lent_placement_map_allocates_nothing() {
+    fn a_request_decided_inside_a_lent_placement_map_allocates_its_guard_alone() {
         for n in [8usize, 64] {
             let map = Arc::new(PlacementMap::default());
             let (engine, host) = engine_inside(&map);
@@ -1214,20 +1264,21 @@ mod in_process {
                 (0..256).for_each(|_| assert_eq!(served(engine, &request, &list), holder));
             });
             assert_eq!(
-                allocations, 0,
-                "{n} workers: a request decided inside the map allocated"
+                allocations, 256,
+                "{n} workers: a request decided inside the map, beyond its guard"
             );
             assert_eq!(map.len(), 2, "{n} workers: no key was added");
         }
     }
 
     /// A request whose deepest head's one holder left the ready workers is
-    /// decided at its next head, where another holder stands. It allocates
-    /// what the map's write of that holder at the deepest head keeps, the
-    /// holder's address, and nothing more: the store's own write of a new
-    /// holder beside one keeps as much (`crates/kv_index/src/placements.rs`,
-    /// `record_in`). The requests behind it find that holder at the
-    /// deepest head and allocate nothing. The worker that stays has its
+    /// decided at its next head, where another holder stands. Beside its
+    /// lease's guard it allocates what the map's write of that holder at
+    /// the deepest head keeps, the holder's address, and nothing more: the
+    /// store's own write of a new holder beside one keeps as much
+    /// (`crates/kv_index/src/placements.rs`, `record_in`). The requests
+    /// behind it find that holder at the deepest head and allocate their
+    /// guards alone. The worker that stays has its
     /// count of sends full ahead of the request ([`SENDS_KEPT`]). Three
     /// prompts pass a head so, once each. Each count is held to the
     /// write's, but one a table's read fell into ([`between_tables`]).
@@ -1237,7 +1288,7 @@ mod in_process {
     /// boundary the request reaches (`select_worker_hash`,
     /// `model_gateway/src/policies/cache_aware.rs`).
     #[test]
-    fn a_head_passed_for_the_next_allocates_its_new_holders_write_alone() {
+    fn a_head_passed_for_the_next_allocates_its_new_holders_write_beside_its_guard() {
         let map = Arc::new(PlacementMap::default());
         let (engine, host) = engine_inside(&map);
         let list = ready_list(8);
@@ -1292,12 +1343,12 @@ mod in_process {
         });
         let counted: Vec<usize> = passed.into_iter().flatten().collect();
         assert!(!counted.is_empty(), "a table was read inside each request");
-        let own = vec![written; counted.len()];
-        assert_eq!(counted, own, "the decision's own allocations");
+        let own = vec![written + 1; counted.len()];
+        assert_eq!(counted, own, "the decision's own, and its guard");
         let allocations = warm(&host, || {
             (0..256).for_each(|_| assert_eq!(served(engine, &asked[0], &list), stays));
         });
-        assert_eq!(allocations, 0, "behind the write of the new holder");
+        assert_eq!(allocations, 256, "a guard each behind the new holder");
         assert_eq!(map.len(), 5, "no key was added");
     }
 

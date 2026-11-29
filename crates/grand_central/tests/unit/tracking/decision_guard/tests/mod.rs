@@ -208,16 +208,17 @@ fn a_handle_is_the_size_it_has_in_a_build_with_no_link() {
     const HELD: usize = 504;
     assert_eq!(size_of::<DecisionGuard<Arc<InProcess>>>(), HELD);
     assert_eq!(size_of::<DecisionGuard<&InProcess>>(), HELD);
-    // A placement is the handle and what its host reads of the answer:
-    // two worker pointers, the routing key, the profile's label, the
-    // label of a pair's decode side, one pointer to an encode request's
-    // encoders, and what its pick states of the worker taken: six
-    // bytes, in a word of their own.
-    assert_eq!(size_of::<crate::tracking::Placement<'_>>(), HELD + 96);
+    // A placement is one pointer to the handle and what its host reads
+    // of the answer: two worker pointers, the routing key, the profile's
+    // label, the label of a pair's decode side, one pointer to an encode
+    // request's encoders, and what its pick states of the worker taken:
+    // six bytes, in a word of their own. A placement goes on by value,
+    // and the handle behind the pointer is not copied with it.
+    assert_eq!(size_of::<crate::tracking::Placement<'_>>(), 8 + 96);
     // A host boxes a single request's side once, and that side is its
     // placement with three words of its own: the box stays within the
-    // 640 bytes of the allocation class it had.
-    assert!(size_of::<crate::tracking::PlacementSide>() <= 640);
+    // 128 bytes of its allocation class.
+    assert!(size_of::<crate::tracking::PlacementSide>() <= 128);
     // The lease the handle keeps states its request's text's two
     // lengths beside its token count: eight bytes more, the handle's
     // too. The second length sits in the padding the first left. The

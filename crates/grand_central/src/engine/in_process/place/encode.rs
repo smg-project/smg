@@ -72,7 +72,8 @@ use crate::{
 
 thread_local! {
     /// Where a thread's encode decisions put each item's encoder. Its room
-    /// is kept: a placement allocates for the encoders it names alone.
+    /// is kept: beside its lease's guard, a placement allocates for the
+    /// encoders it names alone.
     pub(super) static PLACED: RefCell<EncodePlaced> = RefCell::new(EncodePlaced::new());
 }
 
