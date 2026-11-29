@@ -406,9 +406,11 @@ fn taken_of<'a>(
 /// entry a place. A world can hold a veto on a worker it names no slot
 /// for, one written inside the worker's registration window. Where that
 /// worker is no member the hold states its place, and its veto is passed
-/// over. Out of line and cold: a decision that read no such write holds
-/// no part of it. This road pays one lookup, or two, a worker of the
-/// list, and the same again a standing veto.
+/// over. Each worker is asked once whether it is a member: the store's
+/// lookup reads what stands, and a removal's build moves it under a
+/// decision. Out of line and cold: a decision that read no such write
+/// holds no part of it. This road pays one lookup, or two, a worker of
+/// the list, and one allocation where a worker of the list is no member.
 #[cold]
 #[inline(never)]
 fn taken_of_members<'a>(
@@ -418,16 +420,16 @@ fn taken_of_members<'a>(
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
-    let ids = records.ids();
     let member = |id| world.booked_of(id).is_some() || store.filed_slot(id).is_some();
-    // The hold names each such worker by its place: the ids go by place.
-    let left = (0_u32..).zip(ids).filter(|&(_, &id)| !member(id));
-    let left = left.map(|(place, _)| StandingVeto { place, held: true });
+    // The places of the workers that are no member, read once and ahead
+    // of the vetoes. The ids go by place: the places rise.
+    let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
+    let left: Vec<u32> = left.map(|(place, _)| place).collect();
     // A veto on a worker the hold names is passed over: the hold states
     // that place.
-    let id_at = |place: u32| usize::try_from(place).ok().and_then(|at| ids.get(at));
-    let vetoes = vetoes.filter(|veto| id_at(veto.place).is_some_and(|&id| member(id)));
-    places.taken(reach, asking, vetoes.chain(left))
+    let vetoes = vetoes.filter(|veto| left.binary_search(&veto.place).is_err());
+    let hold = left.iter().map(|&place| StandingVeto { place, held: true });
+    places.taken(reach, asking, vetoes.chain(hold))
 }
 
 /// `decision` with what the lease of its pick takes of its request, read
