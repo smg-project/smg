@@ -50,9 +50,10 @@
 //!    under a millisecond of its dispatch span left at that read: the span
 //!    counts from the first read, and the answer's lease carries what is
 //!    left of it. The lease of an answer that does not leave is given up
-//!    at once: the store's release door first, then the engine told, as
-//!    abandoned under a closed fence and as a late decision past the
-//!    budget or the span.
+//!    at once, by the store's own door, which tells the engine
+//!    ([`MemoryStore::give_up`]): as abandoned under a closed fence and as
+//!    a late decision past the budget or the span. A decode call's answer
+//!    that does not leave takes back its one issue instead ([`take_back`]).
 //!
 //! A pick or shed past the last read can be sampled for Explain. Each
 //! decider counts its own answers and takes its ring's lock only to keep
@@ -225,7 +226,6 @@ use crate::{
         elector::term_said,
         proto::{self, busy::Reason},
     },
-    stages::lifecycle::Lifecycle,
     store::{
         AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome, MemoryStore, StoreSnapshot,
     },
@@ -1222,9 +1222,10 @@ impl Deciding {
             if let Ok(Some(lease)) = filed {
                 let gateway = taken.gateway;
                 match beside {
-                    FiledBeside::Alone => give_up(store, world, gateway, &lease, None, ended),
-                    FiledBeside::Decode(decode) => {
-                        give_up(store, world, gateway, &lease, Some(&decode), ended);
+                    // The file tells of the sides it held: a decode filed
+                    // chosen leaves with its prefill.
+                    FiledBeside::Alone | FiledBeside::Decode(_) => {
+                        store.give_up(world, gateway, lease.id, ended);
                     }
                     FiledBeside::Issue(issue) => {
                         take_back(store, world, gateway, &lease, issue, ended);
@@ -1342,8 +1343,8 @@ enum Entry {
 type Filed = Result<Option<Lease>, LeaseRefused>;
 
 /// What a decision's lease was filed with, beside it: the thread's form of
-/// [`wire::Beside`], with a pair's decode side's whole lease, which a
-/// give-up tells of.
+/// [`wire::Beside`], with a pair's decode side's whole lease. A give-up
+/// reads none of it: the leases' file tells of the sides it held.
 #[derive(Clone, Copy)]
 enum FiledBeside {
     /// A single's lease, a pair's prefill side's whose decode comes later,
@@ -1554,31 +1555,6 @@ fn take_back(
     if store.unissue_decode(gateway, lease.id, issue) {
         if let Some(engine) = issuing(world, lease) {
             engine.released(lease, reason);
-        }
-    }
-}
-
-/// Gives up the lease of a decision whose answer does not leave: the
-/// store's release door first ([`crate::store::LeasesStore::released`],
-/// which applies what is handed ahead of it), then the engine that heard
-/// the issue, told once where the store held the lease: once a side of a
-/// pair's that was issued, which is given up whole. A lease the store no
-/// longer holds was ended by another hand, and nothing is told of it here.
-/// A pair's lease that hand ended one side of still stands, and each of
-/// its issued sides is told here: no gateway names a lease ahead of its
-/// answer.
-fn give_up(
-    store: &MemoryStore,
-    world: &StoreSnapshot,
-    gateway: GatewayId,
-    lease: &Lease,
-    decode: Option<&Lease>,
-    reason: ReleaseReason,
-) {
-    if crate::store::LeasesStore::released(store, gateway, lease.id, None, reason) {
-        let engine = world.spec().engine();
-        for side in std::iter::once(lease).chain(decode) {
-            engine.on_released(side, reason);
         }
     }
 }

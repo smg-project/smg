@@ -15,15 +15,16 @@ use crate::{
 ///
 /// A served controller tells a lease's issue, its dispatch, its completion
 /// and its release while it holds the turn of the lease's file, and the
-/// release of a lease its decision gives up right after that turn: those
-/// hooks are bounded, and call no door of the leases' store. A hook that
-/// panics at a dispatch, a completion or a release that a frame brings,
-/// or at a dispatch deadline's end, is held there: the lease's
+/// release of a decode call's issue its decision takes back right after
+/// that turn: those hooks are bounded, and call no door of the leases'
+/// store. A hook that panics at a dispatch, a completion or a release that
+/// a frame brings, at a dispatch deadline's end, or at the release of a
+/// lease its decision gives up, is held there: the lease's
 /// event stands as applied, and so does one that panics at the issue a
 /// dispatch or a decode call brings: that call still hands its host the
 /// pick on file. One that panics at another decision's issue, or at the
-/// release of a lease its decision gives up, costs that request its
-/// decision.
+/// release of a decode call's issue its decision takes back, costs that
+/// request its decision.
 ///
 /// The engine of a gateway's own process tells every word of a lease
 /// under a catch, the issue of a first decision among them. A hook that

@@ -39,8 +39,8 @@ use crate::{
                 tests::{
                     busy,
                     encode::{encode_plan_in, frame_of, member_of, ENCODED, PUSHING},
-                    fleet, followed, frame, frame_for, gone, hearing, lease_of, picked, preset,
-                    settled, unserved, Script, Step, BUDGET, PATIENCE,
+                    fleet, followed, frame, frame_for, gone, hearing, lease_of, picked, pins_of,
+                    preset, settled, unserved, Script, Step, BUDGET, PATIENCE,
                 },
                 Clock, DecideStats, DecisionSlots, Job, Reads,
             },
@@ -1065,6 +1065,17 @@ async fn two_queued(
     at_read: std_mpsc::Receiver<()>,
     release: &std_mpsc::SyncSender<()>,
 ) -> (Frames, ByHand) {
+    two_queued_of(bed, at_read, release, |id| frame(id, 1)).await
+}
+
+/// [`two_queued`], with the frame of each of the two requests made by
+/// `made` from its id.
+async fn two_queued_of(
+    bed: &Bed,
+    at_read: std_mpsc::Receiver<()>,
+    release: &std_mpsc::SyncSender<()>,
+    made: impl Fn(u8) -> proto::DecideRequest,
+) -> (Frames, ByHand) {
     let gateway = told(NAME);
     let (frames, inbound) = mpsc::channel(4);
     let mut stream = match serve(
@@ -1077,7 +1088,7 @@ async fn two_queued(
     };
     for id in [1, 2] {
         frames
-            .send(Ok(frame(id, 1)))
+            .send(Ok(made(id)))
             .await
             .expect("the stream's side is open");
     }
@@ -1369,6 +1380,63 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
     assert_eq!(heard.lock()[3..], [late]);
     assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), 1);
     assert_eq!(bed.counts().outlasted.load(Ordering::Relaxed), 0);
+}
+
+/// A decision sent with under a millisecond of its lease's dispatch span
+/// left gives its key's claim back with the lease: that is no span to
+/// hand over. Under a sessions rule the decisions of two new keys each
+/// claimed a worker. The one sent with a millisecond left keeps its claim
+/// for its dispatch. The one sent a microsecond later leaves as `Busy`.
+/// Its stream hands its release to its file at the send, and its key
+/// holds no pin once that release is applied.
+#[tokio::test]
+async fn a_decision_sent_with_under_a_millisecond_of_its_span_takes_its_keys_claim_back() {
+    use crate::engine::sticky_sessions::SessionVerdict;
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let ruled = bed.store.apply(preset("manual", 2));
+    ruled.expect("a later generation");
+    let _seat = bed.welcomed(NAME, 1);
+    let keyed = |id: u8| {
+        let mut frame = frame(id, 1);
+        let facts = frame.facts.as_mut();
+        facts.expect("the case's frame has facts").session_key = Some(proto::Identity {
+            form: Some(Form::Hash(u64::from(id))),
+        });
+        frame
+    };
+    let (_frames, mut stream) = two_queued_of(&bed, at_read, &release, keyed).await;
+    let gateway = told(NAME).gateway();
+    let store: &dyn LeasesStore = bed.store.as_ref();
+    // Both decisions wait in the queue: each lease is on file, and each
+    // key holds its decision's claim.
+    let filed = |count: u64| {
+        let filed = store.get(gateway, LeaseId(1 << 32 | count));
+        filed.expect("the lease is on file").lease
+    };
+    let (first, second) = (filed(1), filed(2));
+    let pins = |session| pins_of(&bed.store, session);
+    let claim = |verdict: SessionVerdict| {
+        let SessionVerdict::Claimed(worker) = verdict else {
+            panic!("a new key's decision claims its worker: {verdict:?}");
+        };
+        Some([worker, WorkerId(0)])
+    };
+    let claims = (claim(first.session_verdict), claim(second.session_verdict));
+    assert_eq!((pins(first.session), pins(second.session)), claims);
+    let mut next = async || match timeout(PATIENCE, stream.next()).await {
+        Ok(Some(Ok(answer))) => answer,
+        other => panic!("an answer within the case's patience: {other:?}"),
+    };
+    bed.at(DISPATCH_TTL - MS);
+    assert_eq!(lease_of(&next().await).id, first.id.0);
+    bed.at(DISPATCH_TTL - MS + Duration::from_micros(1));
+    assert_eq!(busy(&next().await), Reason::BudgetGoneOnArrival);
+    // The lease's release was handed at the send: its file's decider
+    // applies it as it leaves its work, or this read does.
+    settled(|| store.get(gateway, second.id).is_none()).await;
+    assert_eq!(pins(first.session), claims.0, "a millisecond left");
+    assert_eq!(pins(second.session), Some([WorkerId(0); 2]), "given up");
 }
 
 /// The controller stops for a deciding thread that ended. Until it has,

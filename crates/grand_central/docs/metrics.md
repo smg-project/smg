@@ -82,8 +82,8 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 - It is read from the store at each scrape and counted over every engine the store built. So it never starts again at a new policy spec.
 - `decision` is a decision that panicked, a shadow's beside a live decision among them. A live decision's panic also counts as `fault` in `smg_grand_central_decide_no_decision_total`.
 - `event` is a stage that panicked at a change of membership.
-- A stage's panic at a lease's word is held by the controller itself. It counts as `fault` where it unwinds the decision that told the word. That is the issue of a single request's or a pair's lease, or the release of a lease the decision gives up.
-- At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
+- A stage's panic at a lease's word is held by the controller itself. It counts as `fault` where it unwinds the decision that told the word. That is the issue of a single request's or a pair's lease, or the release of a decode call's issue the decision takes back.
+- At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them. So does one at the release of a lease a decision gives up.
 - `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep.
 
 ## Plugin stats

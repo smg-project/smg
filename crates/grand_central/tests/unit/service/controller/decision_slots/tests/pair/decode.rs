@@ -547,6 +547,47 @@ async fn a_decode_call_that_outlasts_its_budget_gives_its_issue_back() {
     assert_eq!(told.lock()[heard..], issue);
 }
 
+/// A decode call cut for its budget gives back the claim it made for its
+/// key: its issue is taken back as a late decision. The pair's first
+/// frame stated no key, so the call's key is new, and its decision claims
+/// the one decode. The answer leaves as `Busy`, the side stands chosen
+/// again on the first pick's decode, and the key holds no pin. Behind
+/// that `Busy` the contract has the gateway send the decode the first
+/// pick named, on the pair's own side, which states no key.
+#[tokio::test]
+async fn a_decode_call_cut_for_its_budget_takes_its_keys_claim_back() {
+    let short = Duration::from_secs(1);
+    let spec = ruled_pair_plan(&StageRegistry::builtin(), "random");
+    let mut bed = bed(Some(spec), true, (1, 8), []);
+    let decode = side_of(&bed, Role::Decode);
+    let answer = bed.ask(pair_frame(1, true)).await;
+    let id = lease_of(&answer).id;
+    let at = bed.script.taken;
+    let prefill = sent(Side::Prefill);
+    assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+    let mut call = budgeted(call(2, id), short);
+    let facts = call.facts.as_mut().expect("the case's frame has facts");
+    facts.session_key = Some(proto::Identity {
+        form: Some(proto::identity::Form::Hash(9)),
+    });
+    // The call's session key, as its frame's own reader states it: a
+    // frame that names a lease is read at the decode phase.
+    let key = {
+        let request = checked(call.clone());
+        let mut lists = wire::Lists::default();
+        let read = lists.of(&request);
+        request.facts(&read, 0, 0).session()
+    };
+    assert_eq!(pins_of(&bed.store, key), None, "a new key");
+    let steps = [Step::At(Duration::ZERO), Step::At(short)];
+    bed.script.steps.lock().extend(steps);
+    let answer = bed.ask(call).await;
+    assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
+    assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, decode));
+    let none = Some([WorkerId(0); 2]);
+    assert_eq!(pins_of(&bed.store, key), none, "the call's claim goes");
+}
+
 /// A repeat of the call frees the lost issue and issues the side anew
 /// under the same lease id. The word takes back the first call's
 /// issue, ahead of the repeat's own decision, and the engine hears
@@ -751,7 +792,9 @@ fn queued(lease: LeaseId, beside: wire::Beside, at: Instant) -> wire::Leased {
 /// gives it up: the word waits in the file's ring. The decider applies
 /// it at its next take, ahead of its own decision: the issue goes back
 /// and the engine hears its release there, so no stage hears a word of
-/// a lease beside its decider at work.
+/// a lease beside its decider at work. A take-back in place and a
+/// give-up of the lease whole are that decider's alone: each refuses the
+/// other thread.
 #[tokio::test]
 async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
     let (mut bed, told, prefill) = later_bed();
@@ -773,8 +816,10 @@ async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
         .expect("the decider reads the clock");
     let hand = Hand::new(GATEWAY);
     let late = ReleaseReason::LateDecision;
-    // A take-back in place is refused beside the decider at work.
+    // A take-back in place is refused beside the decider at work, and
+    // so is a give-up of the lease whole.
     assert!(!store.take_back_decode(GATEWAY, lease, late));
+    store.with_snapshot(|world| store.give_up(world, GATEWAY, lease, late));
     answer.given_up(&store, &hand, late);
     assert_eq!(told.lock().len(), heard, "left to the decider at work");
     go.send(()).expect("the decider holds the other end");
