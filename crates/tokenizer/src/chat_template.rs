@@ -3601,14 +3601,12 @@ pub(crate) fn root_messages_as_system(
 /// is the first one; otherwise one system message at the front carrying the
 /// non-empty system texts joined by blank lines (a parts list contributes its
 /// text parts joined by newlines), then the other messages in their order.
+/// [`rendered_message_order`] plays this merge over the places of the
+/// messages: the two change together.
 fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     let is_system =
         |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("system");
-    if !messages
-        .iter()
-        .enumerate()
-        .any(|(index, m)| index > 0 && is_system(m))
-    {
+    if !system_behind_first(&messages, is_system) {
         return messages;
     }
     let mut system_texts: Vec<String> = Vec::new();
@@ -3639,6 +3637,112 @@ fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_js
     }
     let merged = serde_json::json!({"role": "system", "content": system_texts.join("\n\n")});
     iter::once(merged).chain(others).collect()
+}
+
+/// Whether the merge of [`consolidate_system_messages`] changes a list: a
+/// system item stands behind the first place. The merge and
+/// [`rendered_message_order`] both ask it, so the answer merges exactly
+/// where the render does.
+fn system_behind_first<T>(items: &[T], is_system: impl Fn(&T) -> bool) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .any(|(index, item)| index > 0 && is_system(item))
+}
+
+/// The roles a renderer hands its template as `system` messages; each
+/// rewrite ends in the merge of [`consolidate_system_messages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SystemRewrites {
+    /// `root` messages ([`root_messages_as_system`]); this step runs first.
+    pub(crate) root: bool,
+    /// `developer` messages ([`developer_messages_as_system`]).
+    pub(crate) developer: bool,
+}
+
+/// One message of the list a rewrite step hands to the next: a request
+/// message at its place, or the merged front message with the places whose
+/// texts it carries, in the order they are joined.
+enum Rendered<'a> {
+    Message { role: &'a str, place: usize },
+    Merged(Vec<usize>),
+}
+
+/// The places of the request messages whose media the prompt holds, in the
+/// order the prompt holds them, for a renderer that runs `rewrites` over
+/// messages with these `roles`: the steps of the renderer played over the
+/// roles alone (the root step, then the developer step; a step runs only
+/// where a message has its role, and ends in the merge of
+/// [`consolidate_system_messages`], played here over the places: a change
+/// of that merge is a change of this play).
+///
+/// The merged front message keeps the texts of its messages alone. Where a
+/// message reaches the template as one string, its media are written in
+/// that text before the render (`media_in_text`), so the media of the merged
+/// messages stand first, in the order of the merged texts; where the content
+/// stays a parts list, the media of a merged message reach no prompt and
+/// their places are left out. `None` when the prompt holds the media in
+/// request order.
+pub(crate) fn rendered_message_order(
+    roles: &[&str],
+    rewrites: SystemRewrites,
+    media_in_text: bool,
+) -> Option<Vec<usize>> {
+    let steps = [(rewrites.root, "root"), (rewrites.developer, "developer")];
+    if !steps
+        .iter()
+        .any(|(runs, role)| *runs && roles.contains(role))
+    {
+        return None;
+    }
+    let mut list: Vec<Rendered<'_>> = roles
+        .iter()
+        .enumerate()
+        .map(|(place, &role)| Rendered::Message { role, place })
+        .collect();
+    for (runs, rewritten) in steps {
+        let mut found = false;
+        for item in &mut list {
+            if let Rendered::Message { role, .. } = item {
+                if runs && *role == rewritten {
+                    *role = "system";
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            continue;
+        }
+        let is_system = |item: &Rendered<'_>| match item {
+            Rendered::Message { role, .. } => *role == "system",
+            Rendered::Merged(_) => true,
+        };
+        if !system_behind_first(&list, is_system) {
+            continue;
+        }
+        let mut merged = Vec::new();
+        let mut others = Vec::with_capacity(list.len());
+        for item in list {
+            match item {
+                Rendered::Merged(places) => merged.extend(places),
+                Rendered::Message {
+                    role: "system",
+                    place,
+                } => merged.push(place),
+                message @ Rendered::Message { .. } => others.push(message),
+            }
+        }
+        list = iter::once(Rendered::Merged(merged)).chain(others).collect();
+    }
+    let mut order = Vec::with_capacity(roles.len());
+    for item in list {
+        match item {
+            Rendered::Message { place, .. } => order.push(place),
+            Rendered::Merged(places) if media_in_text => order.extend(places),
+            Rendered::Merged(_) => {}
+        }
+    }
+    (!order.iter().copied().eq(0..roles.len())).then_some(order)
 }
 
 /// The marker transformers appends to the continued text before rendering;
@@ -4707,6 +4811,26 @@ impl ChatTemplateState {
     /// the template it resolved for the request.
     pub fn content_format_for_tools(&self, has_tools: bool) -> ChatTemplateContentFormat {
         self.template_for_tools(has_tools).content_format
+    }
+
+    /// [`rendered_message_order`] for the template a request renders through
+    /// (`template_for_tools`): the render hands that template as `system`
+    /// messages the roles it has no branch for, and a message reaches it as
+    /// one string under the string content format.
+    pub(crate) fn rendered_message_order(
+        &self,
+        roles: &[&str],
+        has_tools: bool,
+    ) -> Option<Vec<usize>> {
+        let template = self.template_for_tools(has_tools);
+        rendered_message_order(
+            roles,
+            SystemRewrites {
+                root: !template.root_role_supported,
+                developer: !template.developer_role_supported,
+            },
+            template.content_format == ChatTemplateContentFormat::String,
+        )
     }
 
     fn render_with_continuation(

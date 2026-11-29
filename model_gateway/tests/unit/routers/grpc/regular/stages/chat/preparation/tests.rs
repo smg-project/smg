@@ -180,3 +180,165 @@ async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_thro
         }
     }
 }
+
+/// The stage reads how the road of a request lists its media. On the regular
+/// road a system image is taken: the plan follows the rendered prompt. Where
+/// the list was built ahead of the stage, in request order (the
+/// prepared-input road), the stage refuses it at its door, and a tool image
+/// is taken on both roads. An assistant image is refused on both: no plan
+/// lists it.
+#[tokio::test]
+async fn a_system_image_is_refused_where_the_media_were_listed_in_request_order() {
+    use std::sync::Arc;
+
+    use llm_tokenizer::{chat_template::ChatTemplateContentFormat, mock::MockTokenizer};
+
+    use crate::routers::grpc::{
+        common::stages::encode, regular::stages::testing::components_forwarding_media_of,
+    };
+
+    let tokenizer = MockTokenizer::new()
+        .with_deferred_chat_ids(vec![1, 2, 3])
+        .with_content_format(ChatTemplateContentFormat::OpenAI);
+    let (_dir, components) = components_forwarding_media_of("m", Arc::new(tokenizer)).await;
+    for (role, listed_ahead, refused) in [
+        ("system", false, None),
+        ("system", true, Some("unsupported_content_part")),
+        ("tool", false, None),
+        ("tool", true, None),
+        ("assistant", false, Some("unsupported_content_part")),
+        ("assistant", true, Some("unsupported_content_part")),
+    ] {
+        let mut message = json!({"role": role, "content": [
+            {"type": "text", "text": "You see the attached image."},
+            {"type": "image_url", "image_url": {"url": "https://a/1.png"}}
+        ]});
+        if role == "tool" {
+            message["tool_call_id"] = json!("call_1");
+        }
+        // No plan lists an assistant image, so a request is listed ahead of
+        // the stage only where another message holds media: the user message
+        // of that row carries an image of its own.
+        let question = if role == "assistant" && listed_ahead {
+            json!([
+                {"type": "text", "text": "Describe it."},
+                {"type": "image_url", "image_url": {"url": "https://a/2.png"}}
+            ])
+        } else {
+            json!("Describe it.")
+        };
+        let body = json!({
+            "model": "m",
+            "messages": [message, {"role": "user", "content": question}]
+        });
+        let mut ctx = RequestContext::for_chat(
+            Arc::new(request(body)),
+            None,
+            "m".into(),
+            components.clone(),
+        );
+        if listed_ahead {
+            // As the pipeline does ahead of the stage for a request with media.
+            let prepared = encode::plan_prepared_input(&ctx)
+                .ok()
+                .flatten()
+                .expect("a request with media is prepared");
+            ctx.state.encode_outputs = Some(EncodeOutputs::PreparedInput(Box::new(prepared)));
+        }
+        let refused_with = ChatPreparationStage::new(&[])
+            .prepare(&mut ctx)
+            .await
+            .err()
+            .map(|response| {
+                let code = response
+                    .headers()
+                    .get("x-smg-error-code")
+                    .and_then(|code| code.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                (response.status().as_u16(), code)
+            });
+        assert_eq!(
+            refused_with
+                .as_ref()
+                .map(|(status, code)| (*status, code.as_str())),
+            refused.map(|code| (400, code)),
+            "{role}, listed ahead: {listed_ahead}"
+        );
+    }
+}
+
+/// A template that takes a parts list and has no branch for a developer
+/// message: the renderer hands such a message on as a system message and
+/// merges the system messages at the front, keeping their texts alone.
+const PARTS_TEMPLATE: &str = "{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<IMG>{% elif part['type'] == 'text' %}{{ part['text'] }}{% endif %}{% endfor %}{% endif %}<|end|>{% endfor %}";
+
+/// A media part in a message the rendered prompt leaves out is refused at
+/// the stage, before the registries are read: the template takes that
+/// message as text alone, so no prompt would hold its media. The road whose
+/// workers process the media of a model without a media spec and the road
+/// of a model with one answer alike.
+#[tokio::test]
+async fn a_media_part_the_rendered_prompt_leaves_out_is_refused_on_every_road() {
+    use std::sync::Arc;
+
+    use llm_tokenizer::{traits::Tokenizer as _, TiktokenModel, TiktokenTokenizer};
+
+    use crate::routers::grpc::regular::stages::testing::components_forwarding_media_of;
+
+    let mut answers = Vec::new();
+    for media_spec in [false, true] {
+        let mut tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
+        tokenizer
+            .set_chat_template(PARTS_TEMPLATE.to_string())
+            .unwrap();
+        let (dir, components) = components_forwarding_media_of("m", Arc::new(tokenizer)).await;
+        if media_spec {
+            // The config of a family with a media spec, which the first
+            // request with media reads: its anchors are then counted.
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"model_type":"phi3_v","image_token_index":32044}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("preprocessor_config.json"),
+                r#"{"image_processor_type":"Phi3VImageProcessor"}"#,
+            )
+            .unwrap();
+        }
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "developer", "content": [
+                    {"type": "text", "text": "You see the attached image."},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}}
+                ]},
+                {"role": "user", "content": "Describe it."}
+            ]
+        });
+        let mut ctx = RequestContext::for_chat(
+            Arc::new(request(body)),
+            None,
+            "m".into(),
+            components.clone(),
+        );
+        let refused_with = ChatPreparationStage::new(&[])
+            .prepare(&mut ctx)
+            .await
+            .err()
+            .map(|response| {
+                let code = response
+                    .headers()
+                    .get("x-smg-error-code")
+                    .and_then(|code| code.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                (response.status().as_u16(), code)
+            });
+        answers.push((media_spec, refused_with));
+    }
+    let refused = || Some((400, "unsupported_content_part".to_owned()));
+    assert_eq!(answers, [(false, refused()), (true, refused())]);
+}

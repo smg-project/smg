@@ -33,7 +33,7 @@ use crate::{
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
             apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
-            RenderedXtml,
+            RenderedXtml, SYSTEM_REWRITES,
         },
         marks, PromptSegment, RendererProfile, TemplateAnswers,
     },
@@ -1940,6 +1940,20 @@ impl TokenizerTrait for TiktokenTokenizer {
         has_tools: bool,
     ) -> ChatTemplateContentFormat {
         self.template_answers().content_format_for_tools(has_tools)
+    }
+
+    fn rendered_message_order(&self, roles: &[&str], has_tools: bool) -> Option<Vec<usize>> {
+        match self.renderer {
+            Renderer::Jinja | Renderer::KimiK25Tools => {
+                self.chat_template.rendered_message_order(roles, has_tools)
+            }
+            Renderer::KimiXtml(_) => crate::chat_template::rendered_message_order(
+                roles,
+                SYSTEM_REWRITES,
+                self.chat_template_content_format_for_request(has_tools)
+                    == ChatTemplateContentFormat::String,
+            ),
+        }
     }
 
     fn thinking_toggle(&self) -> ThinkingToggle {

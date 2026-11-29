@@ -308,6 +308,14 @@ fn tool_call(out: &mut String, call: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The role rewrites [`render`] runs before it writes the prompt, for the
+/// order the prompt holds the request messages in (see
+/// [`chat_template::rendered_message_order`]).
+pub(crate) const SYSTEM_REWRITES: chat_template::SystemRewrites = chat_template::SystemRewrites {
+    root: true,
+    developer: true,
+};
+
 /// Render through the same role normalization and continuation contract as
 /// the HF path, while interpreting no Jinja on the request path.
 pub(crate) fn render(
@@ -465,6 +473,31 @@ mod tests {
     #[derive(Deserialize)]
     struct Cases {
         cases: Vec<Case>,
+    }
+
+    /// The rewrites this renderer names are those the template road runs for
+    /// its two templates, so both roads answer one order of the messages.
+    #[test]
+    fn the_rewrites_named_are_those_of_the_templates() {
+        use crate::chat_template::{ChatTemplateContentFormat, ChatTemplateState};
+        for template in [TEXT_TEMPLATE, FLASH_TEMPLATE] {
+            let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+            let media_in_text = state.content_format() == ChatTemplateContentFormat::String;
+            for roles in [
+                ["developer", "user", "system"],
+                ["root", "user", "system"],
+                ["user", "developer", "root"],
+            ] {
+                let named =
+                    chat_template::rendered_message_order(&roles, SYSTEM_REWRITES, media_in_text);
+                assert!(named.is_some(), "{roles:?}");
+                assert_eq!(
+                    state.rendered_message_order(&roles, false),
+                    named,
+                    "{roles:?}"
+                );
+            }
+        }
     }
 
     /// The PR's corpus covers sorting failures, missing outputs, deferred tool
