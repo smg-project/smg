@@ -534,7 +534,11 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
   worker is registered) and advertises it as
-  `disaggregation_bootstrap_port`.
+  `disaggregation_bootstrap_port`. A test that serves a gRPC worker
+  in-process can bind that port itself and hand the listener over
+  (`grpc::serve_with_listeners_until`), so the number is never free between
+  the pick and the bind; a listener on another port than the worker numbers
+  stops the worker.
   With `--prefill-engine true` a realistic gRPC prefill worker first runs
   the prompt on its engine as a request of no output, as a regular worker
   prefills it: the prefix cache holds the prompt, `/admin/requests` records

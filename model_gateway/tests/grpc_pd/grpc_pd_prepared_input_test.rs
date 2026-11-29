@@ -19,7 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::grpc_harness::{grpc_router, grpc_router_config, serve_mock_worker_with};
+use common::grpc_harness::{
+    grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+};
 use llm_tokenizer::{
     chat_template::ChatTemplateContentFormat, traits::Tokenizer, MockTokenizer, TokenizerRegistry,
 };
@@ -33,6 +35,7 @@ use smg::{
     workflow::Job,
 };
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
+use tokio::net::TcpListener;
 
 use crate::common;
 
@@ -54,15 +57,6 @@ const ROLES: [(Role, &str, WorkerType); 3] = [
     (Role::Prefill, "prefill", WorkerType::Prefill),
     (Role::Decode, "decode", WorkerType::Decode),
 ];
-
-/// A free loopback port: bound, read and released. The prefill worker binds
-/// it as its bootstrap port right after.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free loopback port")
-        .port()
-}
 
 /// The capability a worker reports in its server info under the name `role`,
 /// the JSON text its engine writes there: the three share every contract,
@@ -96,10 +90,16 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
 /// server info what its engine reports in that role; returns its port. The
 /// encode worker reports that it processes media references itself and the
 /// URL schemes it fetches; the prefill and the decode worker report the key
-/// they pair by, and the prefill worker binds `bootstrap_port` and
-/// advertises it.
-async fn worker(role: Role, name: &str, bootstrap_port: Option<u16>) -> u16 {
-    let port = serve_mock_worker_with(|port| Config {
+/// they pair by, and the prefill worker answers the `bootstrap` listener
+/// its caller bound and advertises its port.
+async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
+    let bootstrap_port = bootstrap.as_ref().map(|listener| {
+        listener
+            .local_addr()
+            .expect("the bootstrap listener's address")
+            .port()
+    });
+    let configure = |port| Config {
         http_count: 0,
         grpc_base_port: port,
         grpc_count: 1,
@@ -113,8 +113,11 @@ async fn worker(role: Role, name: &str, bootstrap_port: Option<u16>) -> u16 {
         realistic: false,
         supports_vision: Some(true),
         ..Config::default()
-    })
-    .await;
+    };
+    let port = match bootstrap {
+        Some(bootstrap) => serve_mock_worker_with_bootstrap(bootstrap, configure).await,
+        None => serve_mock_worker_with(configure).await,
+    };
     let mut info = serde_json::Map::new();
     info.insert(
         "sglang_prepared".to_owned(),
@@ -190,10 +193,26 @@ async fn chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, Va
 /// the encode worker reports that it processes references itself.
 #[tokio::test]
 async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
-    let bootstrap = free_port();
+    // The prefill worker's bootstrap port, bound ahead of every worker and
+    // of the gateway and handed over as it stands: a number read from a
+    // listener that was released could go to another worker's own port
+    // before the prefill worker bound it.
+    let bootstrap_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the bootstrap port");
+    let bootstrap = bootstrap_listener
+        .local_addr()
+        .expect("the bootstrap listener's address")
+        .port();
+    let mut bootstrap_listener = Some(bootstrap_listener);
     let mut ports = [0_u16; 3];
     for (port, (role, name, _)) in ports.iter_mut().zip(ROLES) {
-        *port = worker(role, name, (role == Role::Prefill).then_some(bootstrap)).await;
+        let handed = if role == Role::Prefill {
+            bootstrap_listener.take()
+        } else {
+            None
+        };
+        *port = worker(role, name, handed).await;
     }
     let [encode, prefill, decode] = ports;
     // A port the system hands out again carries what another test's
