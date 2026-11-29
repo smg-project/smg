@@ -93,14 +93,16 @@ not process the media and refuses the request with `multimodal_not_supported`.
 On the SGLang wire the encode worker serves the engine's encoder service on
 the scheduler's port: `Encode` takes the media references of one modality
 (`image` or `video` in any case; a part that names none is an image part) as
-one part of a request's parts and counts in `encodes`; a prefill worker handed
+one part of a request's one or two parts, with the host of its prefill worker,
+and counts in `encodes`; a prefill worker handed
 a prepared control answers its layout before any frame, and a decode worker
 takes its prompt from that layout. A worker refuses the prepared request its
 engine refuses: a prefill worker one that its control does not name as the
 prefill side, that carries a layout, or whose control counts media and names
-no endpoint of the encoder; a decode worker one whose layout is missing or
-names another request; either one that still carries raw media; a worker with
-no role every request with a prepared control.
+no endpoint of the encoder; a decode worker one whose layout is missing,
+names another request, or carries another version or binding than its
+control; either one that still carries raw media, or a layout with no
+control; a worker with no role every request with a prepared control.
 What a gateway reads of such a worker at registration is set through the
 admin API's info patch: the capability (the `sglang_prepared` server arg) and,
 on the encode worker, the server args by which the engine's encoder says that

@@ -1273,6 +1273,14 @@ async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gat
             part_idx: 1,
             ..part.clone()
         },
+        sg_enc::EncodeRequest {
+            prefill_host: String::new(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            num_parts: 3,
+            ..part.clone()
+        },
     ] {
         let status = client
             .encode_native(refused, bound)
