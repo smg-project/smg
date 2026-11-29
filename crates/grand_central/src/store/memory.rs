@@ -2566,7 +2566,7 @@ impl Leases {
             return None;
         }
         let counter = self.minted.mint(blocks, term, file)?;
-        Some(LeaseId(term << 32 | u64::from(counter)))
+        Some(LeaseId(term << LeaseId::MINTED_UNDER | u64::from(counter)))
     }
 
     /// Files `record` under `key` with `booked`, the slot of the count it

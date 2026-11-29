@@ -34,7 +34,6 @@ impl LeaseId {
     /// Where a controller's id holds the term that minted it: the bits
     /// from this one up, under the bit of a gateway's own ids and over the
     /// term's counter.
-    #[cfg(feature = "controller")]
     pub(crate) const MINTED_UNDER: u32 = 32;
 }
 
