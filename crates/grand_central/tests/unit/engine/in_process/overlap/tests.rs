@@ -28,6 +28,7 @@ mod column;
 mod hash_index;
 mod index;
 mod kept_writes;
+mod keying;
 mod leaves;
 mod placement_map;
 mod places;
