@@ -399,21 +399,44 @@ struct Watched {
     calls: Mutex<Vec<Call>>,
 }
 
-impl LoadBalancingPolicy for Watched {
-    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+impl Watched {
+    /// Records one pick of the policy inside and hands it on.
+    fn told(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+        picked: Option<usize>,
+    ) -> Option<usize> {
         let key = info
             .headers
             .and_then(|headers| headers.get("x-smg-routing-key"))
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let picked = self.inner.select_worker(workers, info);
         self.calls.lock().expect("the calls").push(Call {
             offered: workers.iter().map(|w| w.url().to_string()).collect(),
             key,
             picked,
         });
         picked
+    }
+}
+
+impl LoadBalancingPolicy for Watched {
+    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+        self.told(workers, info, self.inner.select_worker(workers, info))
+    }
+
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        self.told(
+            workers,
+            info,
+            self.inner.select_worker_bounded(workers, info),
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -536,7 +559,7 @@ impl Bed {
                 runtime: runtime(worker).as_str(),
                 handoff: match PdProtocol::encode_handoff(runtime(worker)) {
                     Some(EncodeHandoff::PreparedInput) => {
-                        prepared_input::capability(worker.as_ref()).map(|_| "prepared_input")
+                        worker.prepared_input().map(|_| "prepared_input")
                     }
                     Some(EncodeHandoff::Push) => Some("push"),
                     Some(EncodeHandoff::Rendezvous) => Some("rendezvous"),

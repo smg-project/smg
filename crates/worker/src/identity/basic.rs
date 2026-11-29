@@ -40,7 +40,7 @@ use crate::{
     identity::error::{WorkerError, WorkerResult},
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
-    pd::pairing::PdPairing,
+    pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
         routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
@@ -422,6 +422,12 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// decode.
     fn pd_pairing(&self) -> &PdPairing {
         &self.metadata().pd_pairing
+    }
+
+    /// The prepared-input capability the worker carries, parsed once when
+    /// the worker was built. A worker that holds none answers `None`.
+    fn prepared_input(&self) -> Option<&PreparedInputCapability> {
+        None
     }
 
     /// Worker-reported in-flight capacity, if available.
@@ -1096,6 +1102,11 @@ pub trait RequestCompletionSink: Send + Sync + fmt::Debug {
 /// Basic worker implementation
 pub struct BasicWorker {
     pub metadata: WorkerMetadata,
+    /// The prepared-input capability among the worker's labels, parsed once
+    /// by the builder beside the pairing descriptor; `Worker::prepared_input`
+    /// reads it, so nothing on a request path parses the label. Labels
+    /// written into a built worker in place are not read again.
+    pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
     pub runtime: ArcSwap<WorkerRuntime>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
     /// Lazily initialized engine connection (gRPC or ZMQ) for local workers.
@@ -1161,6 +1172,7 @@ impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
             metadata: self.metadata.clone(),
+            prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             runtime: ArcSwap::from(self.runtime.load_full()),
@@ -1608,6 +1620,10 @@ impl Worker for BasicWorker {
 
     fn metric_handles(&self) -> Option<&WorkerHandles> {
         Some(&self.metric_handles)
+    }
+
+    fn prepared_input(&self) -> Option<&PreparedInputCapability> {
+        self.prepared_input.as_deref()
     }
 
     fn url(&self) -> &str {

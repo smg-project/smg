@@ -23,6 +23,7 @@ use smg_worker::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
+    pd::prepared_input,
 };
 use tracing::{debug, error, warn};
 
@@ -39,8 +40,8 @@ use crate::{
         metrics::{metrics_labels, Metrics},
     },
     policies::{
-        hash_ring::HashRing, policy_reads_hash_ring, CacheNamespace, ConsistentHashingPolicy,
-        LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
+        hash_ring::HashRing, policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy,
+        PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
     },
     routers::{
         common::{
@@ -69,7 +70,6 @@ use crate::{
                 RoutingSnapshot, WireConstraint, WorkerSelection,
             },
             multimodal::{self, pipeline_admits},
-            sglang_epd as prepared_input,
         },
         prefill_queue_full, prefill_queue_timeout,
     },
@@ -3146,9 +3146,7 @@ impl WorkerSelectionStage {
             WireConstraint::admits(demand.wire, worker.as_ref())
                 && media.accepts(worker.as_ref())
                 && match PdProtocol::encode_handoff(worker.metadata().spec.runtime_type) {
-                    Some(EncodeHandoff::PreparedInput) => {
-                        prepared_input::capability(worker.as_ref()).is_some()
-                    }
+                    Some(EncodeHandoff::PreparedInput) => worker.prepared_input().is_some(),
                     Some(EncodeHandoff::Push) => ec_role(worker.as_ref(), "ec_producer"),
                     Some(EncodeHandoff::Rendezvous) => !media.media_refs,
                     None => false,
@@ -3257,9 +3255,14 @@ impl WorkerSelectionStage {
             }
             return Err(EpdSelectionFailure::EcIncompatible);
         }
-        let vision_pair_exists = pair_admitted_by(&pairs, demand.wire, &|worker| {
-            registered_ec(worker) && decode_vision(worker)
-        });
+        // The pairs are walked for this answer only where a line below reads it:
+        // the refusal reads it under the decode's vision demand, the preference
+        // under a media reference with vision.
+        let vision_pair_exists = (demand.decode_vision
+            || (demand.encode.media_refs && demand.encode.vision))
+            && pair_admitted_by(&pairs, demand.wire, &|worker| {
+                registered_ec(worker) && decode_vision(worker)
+            });
         if demand.decode_vision && ec_pair_exists && !vision_pair_exists {
             return Err(EpdSelectionFailure::DecodeVisionUnsupported);
         }
@@ -3292,8 +3295,12 @@ impl WorkerSelectionStage {
                 .cloned()
                 .collect();
         }
+        // A request that asks neither a vision decoder nor an encoder admits
+        // every worker: that is read once here, not once a worker.
+        let any_worker = !prefer_vision && !needs_encode;
         let eligible = |worker: &dyn Worker| {
-            eligible_for(&available_encode, worker)
+            any_worker
+                || eligible_for(&available_encode, worker)
                 || (!fallback_encode.is_empty() && eligible_for(&fallback_encode, worker))
         };
         let pair = placement::select_pair(
@@ -3490,6 +3497,23 @@ fn media_ref_routing_hash(item: &smg_grpc_client::vllm_proto::MediaRef) -> Vec<u
     hash.finalize().as_bytes().to_vec()
 }
 
+/// Per-encoder in-flight load threshold below which multi-image prompts fan out across
+/// distinct encoders. Once encoders are saturated at or above this load, prompts collapse
+/// onto a single encoder to avoid multiplying RPC/RDMA/admission overhead.
+const FANOUT_MAX_ENCODER_LOAD: usize = 2;
+
+/// Start index of each contiguous chunk when partitioning `num_items` items across
+/// `num_chunks` encoders (`1 <= num_chunks <= num_items`).
+fn chunk_anchor_indices(num_items: usize, num_chunks: usize) -> Vec<usize> {
+    if num_items == 0 || num_chunks == 0 {
+        return Vec::new();
+    }
+    let chunks = num_chunks.min(num_items);
+    let base = num_items / chunks;
+    let rem = num_items % chunks;
+    (0..chunks).map(|c| c * base + c.min(rem)).collect()
+}
+
 /// Select distinct lightly-loaded encoders for multi-item `PreparedInput` fan-out.
 ///
 /// When at least two compatible encoders are below the fan-out load threshold, chooses
@@ -3505,7 +3529,7 @@ fn assign_prepared_encode_workers(
     hash_ring: Option<Arc<HashRing>>,
     overload_lifted: bool,
 ) -> Option<Vec<EncodeWorkerAssignment>> {
-    let max_load = prepared_input::FANOUT_MAX_ENCODER_LOAD;
+    let max_load = FANOUT_MAX_ENCODER_LOAD;
     let mut candidates: Vec<Arc<dyn Worker>> = encode_workers
         .iter()
         .filter(|worker| {
@@ -3541,7 +3565,7 @@ fn assign_prepared_encode_workers(
     }
 
     let num_chunks = item_hashes.len().min(candidates.len());
-    let anchors = prepared_input::chunk_anchor_indices(item_hashes.len(), num_chunks);
+    let anchors = chunk_anchor_indices(item_hashes.len(), num_chunks);
     let mut assignments = Vec::with_capacity(num_chunks);
     for (part_index, anchor_idx) in anchors.into_iter().enumerate() {
         let routing_headers = encode_routing_headers(&item_hashes[anchor_idx]);
@@ -3557,13 +3581,7 @@ fn assign_prepared_encode_workers(
             overload_lifted,
             named: None,
         };
-        let picked =
-            if let Some(ch_policy) = policy.as_any().downcast_ref::<ConsistentHashingPolicy>() {
-                ch_policy.select_worker_bounded(&candidates, &info)
-            } else {
-                policy.select_worker(&candidates, &info)
-            };
-        let Some(worker_idx) = picked else {
+        let Some(worker_idx) = policy.select_worker_bounded(&candidates, &info) else {
             // A concurrent status change made the remaining fan-out candidates unselectable;
             // discard provisional assignments and fall back to one encoder from the full pool.
             return assign_encode_workers(
@@ -3593,8 +3611,8 @@ fn assign_prepared_encode_workers(
     Some(assignments)
 }
 
-/// Assign encode workers per item hash, using bounded-load consistent hashing only for
-/// SGLang managed EPD (`bounded_ch = true`) so vLLM/TokenSpeed preserve standard CH affinity.
+/// Assign encode workers per item hash. `bounded_ch` asks the bounded pick of the policy
+/// (the prepared-input road alone): every other road keeps the plain pick and its affinity.
 fn assign_encode_workers(
     encode_workers: &[Arc<dyn Worker>],
     item_hashes: &[Vec<u8>],
@@ -3628,11 +3646,7 @@ fn assign_encode_workers(
                 named: None,
             };
             let worker_idx = if bounded_ch {
-                if let Some(ch_policy) = policy.as_any().downcast_ref::<ConsistentHashingPolicy>() {
-                    ch_policy.select_worker_bounded(encode_workers, &info)?
-                } else {
-                    policy.select_worker(encode_workers, &info)?
-                }
+                policy.select_worker_bounded(encode_workers, &info)?
             } else {
                 policy.select_worker(encode_workers, &info)?
             };
@@ -6514,6 +6528,15 @@ mod tests {
                 self.inner.select_worker(workers, info)
             }
 
+            fn select_worker_bounded(
+                &self,
+                workers: &[Arc<dyn Worker>],
+                info: &SelectWorkerInfo,
+            ) -> Option<usize> {
+                self.asked.fetch_add(1, Ordering::Relaxed);
+                self.inner.select_worker_bounded(workers, info)
+            }
+
             fn name(&self) -> &'static str {
                 self.inner.name()
             }
@@ -8674,7 +8697,10 @@ mod tests {
     /// A mismatched P must not hide a usable E/P/D pipeline, even with pairing disabled.
     #[tokio::test]
     async fn prepared_epd_filters_encoder_contract_before_pair_selection() {
-        use crate::routers::grpc::sglang_epd::test_capability;
+        use crate::{
+            routers::grpc::common::stages::encode::test_capability,
+            server::health::prepared_pipeline_ready,
+        };
 
         let registry = Arc::new(WorkerRegistry::new());
         for (port, role, backend) in [
@@ -8775,16 +8801,12 @@ mod tests {
             }
         }
         let workers = registry.get_all();
-        assert!(prepared_input::pipeline_ready(
-            &workers,
-            Default::default(),
-            false
-        ));
+        assert!(prepared_pipeline_ready(&workers, Default::default(), false));
         let mismatched: Vec<_> = workers
             .into_iter()
             .filter(|w| !w.url().ends_with(":8962"))
             .collect();
-        assert!(!prepared_input::pipeline_ready(
+        assert!(!prepared_pipeline_ready(
             &mismatched,
             Default::default(),
             false
@@ -9385,7 +9407,7 @@ mod tests {
             make("grpc://enc-3:30000"),
         ];
         let ring = Arc::new(HashRing::new(encoders.iter().map(|w| w.url())));
-        let policy = ConsistentHashingPolicy::new();
+        let policy = crate::policies::ConsistentHashingPolicy::new();
 
         // Single-item anchor vs 2-item fan-out: item 0 stays on Turn 1's home encoder and
         // item 1 always lands on a distinct encoder.
@@ -9431,7 +9453,7 @@ mod tests {
         assert_eq!(unique_urls.len(), 4);
 
         // Under saturation (all encoders at load >= max_load), collapses to 1 encoder.
-        let max_load = prepared_input::FANOUT_MAX_ENCODER_LOAD;
+        let max_load = FANOUT_MAX_ENCODER_LOAD;
         let _sat_guards: Vec<_> = encoders
             .iter()
             .flat_map(|w| (0..max_load).map(|_| WorkerLoadGuard::with_key(Arc::clone(w), None)))
@@ -9709,6 +9731,126 @@ mod tests {
                 error::extract_error_code_from_response(&response),
                 "no_compatible_pd_pair"
             );
+        }
+    }
+
+    /// The decode's vision refusal and the preference for a vision decode,
+    /// over the table of the three demand words that reach them: the
+    /// decode's vision demand, a media reference, the encoder's vision
+    /// demand. The pairs are walked for a vision pair under the decode's
+    /// demand or a reference with vision alone, and both answers hold.
+    #[test]
+    fn epd_refuses_and_prefers_by_the_vision_pair_over_the_three_demand_words() {
+        const PLAIN: &str = "grpc://127.0.0.1:8832";
+        const SEEING: &str = "grpc://127.0.0.1:8834";
+        let model = "epd-vision-pair";
+        let fleet = |decodes: &[(u16, bool)]| {
+            let registry = Arc::new(WorkerRegistry::new());
+            let ec = "ECCPUConnector";
+            let mut workers = vec![
+                (8830, WorkerType::Encode, ec, "ec_producer", true),
+                (8831, WorkerType::Prefill, ec, "ec_consumer", true),
+            ];
+            workers.extend(
+                decodes
+                    .iter()
+                    .map(|&(port, vision)| (port, WorkerType::Decode, "", "", vision)),
+            );
+            for (port, role, connector, ec_role, vision) in workers {
+                registry
+                    .register(Arc::new(
+                        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                            .model(ModelCard::new(model))
+                            .worker_type(role)
+                            .runtime_type(RuntimeType::Vllm)
+                            .connection_mode(ConnectionMode::Grpc)
+                            .health_config(no_health_check())
+                            .label("supports_ec_transfer", "true")
+                            .label("mm_processor", "inprocess")
+                            .label("mm_media_ref_schemes", "http,https,data")
+                            .label("ec_connector", connector)
+                            .label("ec_role", ec_role)
+                            .label("supports_vision", vision.to_string())
+                            .label("kv_connector", "NixlConnector")
+                            .build(),
+                    ))
+                    .unwrap();
+            }
+            WorkerSelectionStage::new(
+                registry,
+                Arc::new(epd_policies(None, false, false)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            )
+        };
+        // The decode a request with one item is placed on, by its address.
+        let decode_of = |stage: &WorkerSelectionStage, words: [bool; 3]| {
+            let [decode_vision, media_refs, vision] = words;
+            stage
+                .select_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    &[vec![1]],
+                    EpdDemands {
+                        wire: None,
+                        encode: MediaDemands {
+                            media_refs,
+                            vision,
+                            ..MediaDemands::NONE
+                        },
+                        decode_vision,
+                        image_fanout: false,
+                    },
+                    None,
+                )
+                .map(|(_, _, decode, _)| decode.url().to_string())
+        };
+        // No vision decode stands in the first fleet. The second holds one
+        // among three, and the sides of its pair run under round robin.
+        let no_vision_decode = fleet(&[(8832, false)]);
+        let one_vision_decode = fleet(&[(8832, false), (8833, false), (8834, true)]);
+        for words in [
+            [false, false, false],
+            [false, false, true],
+            [false, true, false],
+            [false, true, true],
+            [true, false, false],
+            [true, false, true],
+            [true, true, false],
+            [true, true, true],
+        ] {
+            let [decode_vision, media_refs, vision] = words;
+            let row = format!("decode_vision={decode_vision} refs={media_refs} vision={vision}");
+
+            // The refusal: the decode's demand alone is refused by name where
+            // no vision pair stands. A reference with vision is served by
+            // the plain decode there, as every other request is.
+            let alone = decode_of(&no_vision_decode, words);
+            if decode_vision {
+                assert!(
+                    matches!(alone, Err(EpdSelectionFailure::DecodeVisionUnsupported)),
+                    "{row}"
+                );
+            } else {
+                assert!(alone.is_ok_and(|decode| decode == PLAIN), "{row}");
+            }
+
+            // The preference: where a vision pair stands, the decode's
+            // demand and a reference with vision take the vision decode
+            // every time. Any other request is spread over all three.
+            let placed: Vec<Option<String>> = (0..6)
+                .map(|_| decode_of(&one_vision_decode, words).ok())
+                .collect();
+            let seeing = placed
+                .iter()
+                .filter(|decode| decode.as_deref() == Some(SEEING))
+                .count();
+            if decode_vision || (media_refs && vision) {
+                assert_eq!(seeing, placed.len(), "{row}: {placed:?}");
+            } else {
+                assert!(placed.iter().all(Option::is_some), "{row}: {placed:?}");
+                assert!(seeing < placed.len(), "{row}: {placed:?}");
+            }
         }
     }
 
@@ -15711,7 +15853,7 @@ mod tests {
         WorkerSelectionStage,
         Vec<Arc<dyn Worker>>,
     ) {
-        use crate::routers::grpc::sglang_epd::test_capability;
+        use crate::routers::grpc::common::stages::encode::test_capability;
 
         let registry = Arc::new(WorkerRegistry::new());
         registry.set_overload_shed(overload_shed);
