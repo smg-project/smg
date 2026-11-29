@@ -192,6 +192,13 @@ fn sse_messages_tracker_combines_start_and_delta_and_marks_interrupted() {
     let mut incomplete = SseUsageTracker::new(MESSAGES_ROUTE);
     incomplete.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n");
     assert_eq!(incomplete.finish_clean(), UsageOutcome::Unreported);
+
+    let mut malformed_delta = SseUsageTracker::new(MESSAGES_ROUTE);
+    malformed_delta.feed(concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":1}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":\"bad\"}\n\n",
+    ).as_bytes());
+    assert_eq!(malformed_delta.finish_clean(), UsageOutcome::Unreported);
 }
 
 #[test]

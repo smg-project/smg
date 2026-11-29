@@ -206,11 +206,6 @@ where
         RequestEnd::default()
     };
     let mut usage = if good_head { usage } else { None };
-    if good_head && !upstream_sse {
-        if let Some(observer) = usage.take() {
-            observer.record_unreported();
-        }
-    }
 
     // The relay runs under the request's span, so a failure after
     // the head went out is logged with the request's id.
@@ -251,8 +246,10 @@ where
                             // h2 DATA frame toward the client.
                             Some(Ok(bytes)) if bytes.is_empty() => {}
                             Some(Ok(bytes)) => {
-                                if let Some(observer) = usage.as_mut() {
-                                    observer.feed(&bytes);
+                                if upstream_sse {
+                                    if let Some(observer) = usage.as_mut() {
+                                        observer.feed(&bytes);
+                                    }
                                 }
                                 let (bytes, last) = match &mut mode {
                                     ChunkMode::Plain => (bytes, false),

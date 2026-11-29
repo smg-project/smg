@@ -1,6 +1,7 @@
 //! End-to-end HTTP router tests for opt-in per-tenant token usage metrics.
 
 use std::{
+    future::Future,
     sync::{
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
         Arc,
@@ -9,7 +10,10 @@ use std::{
 };
 
 use axum::{
-    http::{header::CONTENT_TYPE, StatusCode},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        Request, StatusCode,
+    },
     response::IntoResponse,
 };
 use http_body_util::BodyExt;
@@ -72,6 +76,16 @@ fn assert_has_line(rendered: &str, expected: &str) {
         rendered.lines().any(|line| line == expected),
         "missing `{expected}` in:\n{rendered}"
     );
+}
+
+fn run_metrics_test<F: Future<Output = ()>>(f: F) -> String {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    render_with_recorder(|| {
+        runtime.block_on(f);
+    })
 }
 
 #[test]
@@ -543,5 +557,168 @@ fn retry_after_503_counts_selected_response_once() {
     assert_has_line(
         &rendered,
         "smg_tenant_token_usage_outcomes_total{tenant=\"team-retry\",model=\"m1\",endpoint=\"chat\",outcome=\"reported\"} 1",
+    );
+}
+
+#[test]
+fn streamed_passthrough_records_json_and_sse_usage_for_chat_and_messages() {
+    let rendered = run_metrics_test(async {
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(|body: Json<Value>| async move {
+                    if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
+                            "data: [DONE]\n\n",
+                        );
+                        ([(CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                    } else {
+                        (
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"id":"c1","usage":{"prompt_tokens":18,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":8}}}"#,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/messages",
+                axum::routing::post(|body: Json<Value>| async move {
+                    if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                        let sse = concat!(
+                            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":4,\"output_tokens\":1}}}\n\n",
+                            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":8}}\n\n",
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                        );
+                        ([(CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                    } else {
+                        (
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"id":"m1","usage":{"input_tokens":10,"cache_read_input_tokens":30,"cache_creation_input_tokens":5,"output_tokens":6}}"#,
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let url = spawn_http_app(app).await;
+        let router = metrics_router(
+            vec![worker_with_model(&url, "m1")],
+            true,
+            RetryConfig {
+                max_retries: 1,
+                ..RetryConfig::default()
+            },
+        );
+        let tenant = named_tenant("team-stream-pass");
+
+        for (route, payload) in [
+            (
+                "/v1/chat/completions",
+                br#"{"model":"m1","stream":false,"messages":[{"role":"user","content":"hi"}]}"#
+                    .as_slice(),
+            ),
+            (
+                "/v1/chat/completions",
+                br#"{"model":"m1","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+                    .as_slice(),
+            ),
+            (
+                "/v1/messages",
+                br#"{"model":"m1","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#
+                    .as_slice(),
+            ),
+            (
+                "/v1/messages",
+                br#"{"model":"m1","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+                    .as_slice(),
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(route)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, payload.len().to_string())
+                .body(Body::from(payload))
+                .unwrap();
+            req.extensions_mut().insert(tenant.clone());
+            let resp = router
+                .route_streaming_request(req, route, false)
+                .await
+                .expect("single-model pure-forward request must take streamed pass-through");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+    });
+
+    for expected in [
+        "smg_tenant_tokens_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"chat\",token_type=\"input\"} 30",
+        "smg_tenant_tokens_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"chat\",token_type=\"cached\"} 12",
+        "smg_tenant_tokens_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"chat\",token_type=\"output\"} 10",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"chat\",outcome=\"reported\"} 2",
+        "smg_tenant_tokens_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"messages\",token_type=\"input\"} 75",
+        "smg_tenant_tokens_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"messages\",token_type=\"cached\"} 50",
+        "smg_tenant_tokens_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"messages\",token_type=\"cache_write\"} 9",
+        "smg_tenant_tokens_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"messages\",token_type=\"output\"} 14",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"team-stream-pass\",model=\"m1\",endpoint=\"messages\",outcome=\"reported\"} 2",
+    ] {
+        assert_has_line(&rendered, expected);
+    }
+}
+
+#[test]
+fn non_sse_stream_response_distinguishes_clean_unreported_from_interrupted_cut() {
+    let rendered = run_metrics_test(async {
+        let clean_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                (
+                    [(CONTENT_TYPE, "application/json")],
+                    r#"{"id":"c1","usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+                )
+                    .into_response()
+            }),
+        );
+        let clean_url = spawn_http_app(clean_app).await;
+        let cut_url = spawn_cut_stub(
+            "/v1/chat/completions",
+            "application/json",
+            &[r#"{"id":"c1","usage":{"prompt_tokens":10,"#],
+            true,
+        )
+        .await;
+
+        for (tenant_name, url) in [
+            ("tenant-json-clean", clean_url),
+            ("tenant-json-cut", cut_url),
+        ] {
+            let router = metrics_router(
+                vec![worker_with_model(&url, "m1")],
+                true,
+                RetryConfig::default(),
+            );
+            let tenant = named_tenant(tenant_name);
+            let req: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m1",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .unwrap();
+            let resp = router
+                .route_typed_request(None, Some(&tenant), req, "/v1/chat/completions", "m1")
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await;
+        }
+    });
+
+    assert_has_line(
+        &rendered,
+        "smg_tenant_token_usage_outcomes_total{tenant=\"tenant-json-clean\",model=\"m1\",endpoint=\"chat\",outcome=\"unreported\"} 1",
+    );
+    assert_has_line(
+        &rendered,
+        "smg_tenant_token_usage_outcomes_total{tenant=\"tenant-json-cut\",model=\"m1\",endpoint=\"chat\",outcome=\"interrupted\"} 1",
     );
 }

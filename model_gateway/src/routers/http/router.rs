@@ -119,7 +119,7 @@ use crate::{
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantReservation},
-            usage::{self, StreamUsageObserver, TenantUsageTarget, UsageOutcome},
+            usage::{self, StreamUsageObserver, TenantUsageTarget},
         },
         BodyPolicy, RouterTrait,
     },
@@ -562,20 +562,12 @@ impl Router {
                 .as_ref()
                 .unwrap_or(&self.retry_config);
             let outcome = self.begin_route(route, model_id, is_stream);
-            let usage_target = (self.tenant_token_metrics_enabled && usage::is_usage_route(route))
-                .then(|| {
-                    tenant_meta
-                        .and_then(|meta| meta.extension::<AuthenticatedTenantId>())
-                        .map(|tenant_id| {
-                            TenantUsageTarget::new(
-                                Arc::clone(tenant_id.arc()),
-                                outcome.model_label.as_ref(),
-                                route,
-                                outcome.endpoint,
-                            )
-                        })
-                })
-                .flatten();
+            let usage_target = self.usage_target(
+                tenant_meta,
+                outcome.model_label.as_ref(),
+                route,
+                outcome.endpoint,
+            );
             let (reservation, denial) = tenant_rate_limit::reserve(estimate, model_id).await;
             // The state the attempts share; `TypedAttempt` names each piece.
             let tried = parking_lot::Mutex::new(Vec::new());
@@ -602,9 +594,6 @@ impl Router {
             };
             let response = self
                 .resolve_tenant_reservation(reservation.as_ref(), route, is_stream, response)
-                .await;
-            let response = self
-                .record_buffered_tenant_usage(usage_target.as_ref(), is_stream, response)
                 .await;
             outcome.answered_typed(&response, start);
             response
@@ -769,35 +758,27 @@ impl Router {
         .await
     }
 
-    async fn record_buffered_tenant_usage(
+    fn usage_target(
         &self,
-        usage_target: Option<&TenantUsageTarget>,
-        is_stream: bool,
-        response: Response,
-    ) -> Response {
-        let Some(target) = usage_target else {
-            return response;
-        };
-        if is_stream || !response.status().is_success() || !is_upstream_answer(&response) {
-            return response;
-        }
-        let (parts, body) = response.into_parts();
-        let bytes = match to_bytes(body, self.max_payload_size).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                target.record(UsageOutcome::Interrupted);
-                return error::internal_error(
-                    "read_response_body_failed",
-                    format!("Failed to get response body: {e}"),
-                );
-            }
-        };
-        let outcome = match usage::extract_buffered_usage(target.route(), &bytes) {
-            Some(reported) => UsageOutcome::Reported(reported),
-            None => UsageOutcome::Unreported,
-        };
-        target.record(outcome);
-        Response::from_parts(parts, Body::from(bytes))
+        tenant_meta: Option<&TenantRequestMeta>,
+        model_label: &str,
+        route: &'static str,
+        endpoint: &'static str,
+    ) -> Option<TenantUsageTarget> {
+        (self.tenant_token_metrics_enabled && usage::is_usage_route(route))
+            .then(|| {
+                tenant_meta
+                    .and_then(|meta| meta.extension::<AuthenticatedTenantId>())
+                    .map(|tenant_id| {
+                        TenantUsageTarget::new(
+                            Arc::clone(tenant_id.arc()),
+                            model_label,
+                            route,
+                            endpoint,
+                        )
+                    })
+            })
+            .flatten()
     }
 
     /// One attempt of a typed request as a sequence of named stages: the
@@ -1845,6 +1826,11 @@ impl Router {
             .await
             {
                 Ok(body) => {
+                    if status.is_success() {
+                        if let Some(target) = usage {
+                            target.record_buffered(&body);
+                        }
+                    }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
                     *response.headers_mut() = response_headers;
@@ -1877,6 +1863,7 @@ impl Router {
         headers: &HeaderMap,
         body: Body,
         route: &'static str,
+        usage: Option<TenantUsageTarget>,
         source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response {
@@ -1958,7 +1945,7 @@ impl Router {
             StreamRelayMode {
                 is_stream,
                 rechunk: None,
-                usage: None,
+                usage,
             },
             source,
             load_guard,
@@ -2801,6 +2788,13 @@ impl Router {
         .emit();
 
         let (parts, body) = req.into_parts();
+        let usage_model_label = self.worker_registry.metric_model_label(worker.model_id());
+        let usage_target = self.usage_target(
+            parts.extensions.get::<TenantRequestMeta>(),
+            usage_model_label,
+            route,
+            endpoint,
+        );
         let mut headers_with_trace = parts.headers;
         inject_trace_context_http(&mut headers_with_trace);
 
@@ -2809,6 +2803,7 @@ impl Router {
                 &headers_with_trace,
                 body,
                 route,
+                usage_target,
                 RelaySource::new(model_id, route, Arc::clone(worker)),
                 load_guard,
             )

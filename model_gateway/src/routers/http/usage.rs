@@ -6,9 +6,15 @@ use std::sync::Arc;
 
 use openai_protocol::event_types::ResponseEvent;
 use serde::Deserialize;
-use serde_json::{value::RawValue, Value};
+use serde_json::{value::RawValue, Map, Value};
 
 use crate::observability::metrics::{metrics_labels, Metrics};
+
+#[derive(Deserialize)]
+struct UsageOnly<'a> {
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
+}
 
 pub(crate) const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
 pub(crate) const RESPONSES_ROUTE: &str = "/v1/responses";
@@ -75,6 +81,14 @@ impl TenantUsageTarget {
         self.route
     }
 
+    pub(crate) fn record_buffered(&self, body: &[u8]) {
+        let outcome = match extract_buffered_usage(self.route, body) {
+            Some(reported) => UsageOutcome::Reported(reported),
+            None => UsageOutcome::Unreported,
+        };
+        self.record(outcome);
+    }
+
     pub(crate) fn record(&self, outcome: UsageOutcome) {
         let outcome_label = match outcome {
             UsageOutcome::Reported(usage) => {
@@ -106,11 +120,6 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
     if !is_usage_route(route) {
         return None;
     }
-    #[derive(Deserialize)]
-    struct UsageOnly<'a> {
-        #[serde(borrow)]
-        usage: Option<&'a RawValue>,
-    }
 
     let raw_usage = serde_json::from_slice::<UsageOnly<'_>>(body).ok()?.usage?;
     let usage: Value = serde_json::from_str(raw_usage.get()).ok()?;
@@ -118,32 +127,30 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
 }
 
 fn parse_route_usage(route: &str, usage: &Value) -> Option<ReportedUsage> {
+    let map = usage.as_object()?;
     match route {
         CHAT_COMPLETIONS_ROUTE => parse_openai_usage(
-            usage,
+            map,
             "prompt_tokens",
             "completion_tokens",
             "prompt_tokens_details",
         ),
-        RESPONSES_ROUTE => parse_openai_usage(
-            usage,
-            "input_tokens",
-            "output_tokens",
-            "input_tokens_details",
-        ),
-        MESSAGES_ROUTE => parse_messages_usage(usage),
+        RESPONSES_ROUTE => {
+            parse_openai_usage(map, "input_tokens", "output_tokens", "input_tokens_details")
+        }
+        MESSAGES_ROUTE => parse_messages_usage(map),
         _ => None,
     }
 }
 
 fn parse_openai_usage(
-    usage: &Value,
+    usage: &Map<String, Value>,
     input_key: &str,
     output_key: &str,
     details_key: &str,
 ) -> Option<ReportedUsage> {
-    let input_tokens = as_u64(usage.get(input_key)?)?;
-    let output_tokens = as_u64(usage.get(output_key)?)?;
+    let input_tokens = usage.get(input_key)?.as_u64()?;
+    let output_tokens = usage.get(output_key)?.as_u64()?;
     let cached_tokens = optional_nested_u64(usage, details_key, "cached_tokens")?
         .map(|cached| cached.min(input_tokens));
     Some(ReportedUsage {
@@ -154,9 +161,9 @@ fn parse_openai_usage(
     })
 }
 
-fn parse_messages_usage(usage: &Value) -> Option<ReportedUsage> {
-    let raw_input = as_u64(usage.get("input_tokens")?)?;
-    let output_tokens = as_u64(usage.get("output_tokens")?)?;
+fn parse_messages_usage(usage: &Map<String, Value>) -> Option<ReportedUsage> {
+    let raw_input = usage.get("input_tokens")?.as_u64()?;
+    let output_tokens = usage.get("output_tokens")?.as_u64()?;
     let cache_read = optional_u64(usage, "cache_read_input_tokens")?;
     let cache_write = optional_u64(usage, "cache_creation_input_tokens")?;
     let input_tokens = raw_input
@@ -170,30 +177,23 @@ fn parse_messages_usage(usage: &Value) -> Option<ReportedUsage> {
     })
 }
 
-fn optional_nested_u64(object: &Value, nested_key: &str, field_key: &str) -> Option<Option<u64>> {
-    match object.get(nested_key) {
+fn optional_nested_u64(
+    map: &Map<String, Value>,
+    nested_key: &str,
+    field_key: &str,
+) -> Option<Option<u64>> {
+    match map.get(nested_key) {
         None | Some(Value::Null) => Some(None),
-        Some(Value::Object(details)) => optional_map_u64(details, field_key),
+        Some(Value::Object(details)) => optional_u64(details, field_key),
         Some(_) => None,
     }
 }
 
-fn optional_u64(object: &Value, key: &str) -> Option<Option<u64>> {
-    match object.get(key) {
-        None | Some(Value::Null) => Some(None),
-        Some(value) => as_u64(value).map(Some),
-    }
-}
-
-fn optional_map_u64(map: &serde_json::Map<String, Value>, key: &str) -> Option<Option<u64>> {
+fn optional_u64(map: &Map<String, Value>, key: &str) -> Option<Option<u64>> {
     match map.get(key) {
         None | Some(Value::Null) => Some(None),
-        Some(value) => as_u64(value).map(Some),
+        Some(value) => value.as_u64().map(Some),
     }
-}
-
-fn as_u64(value: &Value) -> Option<u64> {
-    value.as_u64()
 }
 
 /// Incremental SSE scanner that extracts final worker-reported usage without
@@ -222,10 +222,14 @@ struct MessagesStreamState {
 
 impl MessagesStreamState {
     fn apply_usage(&mut self, usage: &Value, require_input: bool) {
-        let input = optional_u64(usage, "input_tokens");
-        let output = optional_u64(usage, "output_tokens");
-        let cache_read = optional_u64(usage, "cache_read_input_tokens");
-        let cache_write = optional_u64(usage, "cache_creation_input_tokens");
+        let Some(map) = usage.as_object() else {
+            self.invalid = true;
+            return;
+        };
+        let input = optional_u64(map, "input_tokens");
+        let output = optional_u64(map, "output_tokens");
+        let cache_read = optional_u64(map, "cache_read_input_tokens");
+        let cache_write = optional_u64(map, "cache_creation_input_tokens");
 
         let (Some(input), Some(output), Some(cache_read), Some(cache_write)) =
             (input, output, cache_read, cache_write)
@@ -285,7 +289,7 @@ impl SseUsageTracker {
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
         let mut rest = chunk;
-        while let Some(newline_pos) = rest.iter().position(|&b| b == b'\n') {
+        while let Some(newline_pos) = memchr::memchr(b'\n', rest) {
             let segment = &rest[..newline_pos];
             self.push_line_bytes(segment);
             self.finish_line();
@@ -368,16 +372,11 @@ impl SseUsageTracker {
         if data == b"[DONE]" {
             return;
         }
-        let has_usage = contains_bytes(data, b"usage");
+        let has_usage = memchr::memmem::find(data, b"usage").is_some();
         match self.route {
             CHAT_COMPLETIONS_ROUTE => {
                 if !has_usage {
                     return;
-                }
-                #[derive(Deserialize)]
-                struct UsageOnly<'a> {
-                    #[serde(borrow)]
-                    usage: Option<&'a RawValue>,
                 }
                 let Ok(frame) = serde_json::from_slice::<UsageOnly<'_>>(data) else {
                     return;
@@ -401,11 +400,6 @@ impl SseUsageTracker {
                     event_type: Option<&'a str>,
                     #[serde(borrow)]
                     response: Option<&'a RawValue>,
-                }
-                #[derive(Deserialize)]
-                struct UsageOnly<'a> {
-                    #[serde(borrow)]
-                    usage: Option<&'a RawValue>,
                 }
                 let Ok(frame) = serde_json::from_slice::<ResponseFrame<'_>>(data) else {
                     return;
@@ -432,7 +426,7 @@ impl SseUsageTracker {
                 }
             }
             MESSAGES_ROUTE => {
-                if !has_usage && !contains_bytes(data, b"message_stop") {
+                if !has_usage && memchr::memmem::find(data, b"message_stop").is_none() {
                     return;
                 }
                 #[derive(Deserialize)]
@@ -441,11 +435,6 @@ impl SseUsageTracker {
                     event_type: Option<&'a str>,
                     #[serde(borrow)]
                     message: Option<&'a RawValue>,
-                    #[serde(borrow)]
-                    usage: Option<&'a RawValue>,
-                }
-                #[derive(Deserialize)]
-                struct UsageOnly<'a> {
                     #[serde(borrow)]
                     usage: Option<&'a RawValue>,
                 }
@@ -489,12 +478,6 @@ impl SseUsageTracker {
     }
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
 /// Streaming usage observer owned by `stream_relay::Relay`.
 pub(crate) struct StreamUsageObserver {
     target: TenantUsageTarget,
@@ -517,10 +500,6 @@ impl StreamUsageObserver {
 
     pub(crate) fn finish_interrupted(self) {
         self.target.record(UsageOutcome::Interrupted);
-    }
-
-    pub(crate) fn record_unreported(self) {
-        self.target.record(UsageOutcome::Unreported);
     }
 }
 
