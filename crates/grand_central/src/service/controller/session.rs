@@ -48,10 +48,11 @@
 //! names no document across two starts. From there the session pushes each
 //! generation that enters while it stands, once, under the fence's verdict
 //! at that instant ([`push`]). A generation whose document the door does
-//! not hold is not pushed, and a store that runs none pushes nothing. The
-//! gateway answers a push with a `SpecAck`, which the session keeps with
-//! its seat and which ends nothing ([`acked`]). The controller waits for
-//! no answer: a gateway that reads no push is pushed all the same.
+//! not hold is pushed once the door holds it: the session is told then.
+//! A store that runs none pushes nothing. The gateway answers a push with
+//! a `SpecAck`, which the session keeps with its seat and which ends
+//! nothing ([`acked`]). The controller waits for no answer: a gateway that
+//! reads no push is pushed all the same.
 //!
 //! The session's loop is polled with the stream it answers on, so no task
 //! outlives its stream: a gateway that stops reading its stream stops its

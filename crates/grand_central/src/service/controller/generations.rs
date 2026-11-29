@@ -216,10 +216,13 @@ pub(crate) struct Generations {
     /// again at a retry is refused from here: no second pass and no second
     /// warning.
     unfollowed: Mutex<Option<Unfollowable>>,
-    /// The number of the generation that entered last, told behind each
-    /// entry by the door's hook ([`Generations::stating`]): the wake of a
-    /// gateway's session, which pushes the document that took force
-    /// ([`Generations::entries`]). A door built with no hook tells none.
+    /// The number of the generation whose document the door told last:
+    /// the wake of a gateway's session, which pushes the document that
+    /// took force ([`Generations::entries`]). The door's hook tells it
+    /// behind each entry ([`Generations::stating`]), and a source's apply
+    /// tells it where the door comes to hold the bytes of a generation the
+    /// store runs already ([`tell_sessions`]). A door built with no hook
+    /// tells none behind an entry.
     entered: watch::Sender<u64>,
 }
 
@@ -296,6 +299,23 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
     })
 }
 
+/// Tells the sessions that wait on the door's document the number of the
+/// generation whose bytes the door holds now, where it is not the number
+/// told last: a session wakes once a generation, whichever word comes
+/// first. The door's hook says it behind an entry. A source's apply says
+/// it under the lock of the bytes held: where an entry keeps them, and
+/// where a document the store runs already is shown to a door that held
+/// none of it. That replica's store took the generation by another road
+/// than its door, so a session it welcomed since was pushed nothing, and
+/// is pushed now.
+fn tell_sessions(entered: &watch::Sender<u64>, generation: u64) {
+    entered.send_if_modified(|told| {
+        let news = *told != generation;
+        *told = generation;
+        news
+    });
+}
+
 impl Generations {
     /// The door of a replica that keeps worker objects. Its pass refuses a
     /// document whose bindings differ on the overload switch
@@ -337,7 +357,10 @@ impl Generations {
         let entered = watch::Sender::new(0);
         let told = entered.clone();
         let hook: Entered = Box::new(move |store: &MemoryStore| {
-            told.send_replace(store.with_snapshot(|world| world.spec().generation()));
+            tell_sessions(
+                &told,
+                store.with_snapshot(|world| world.spec().generation()),
+            );
             states(store);
         });
         Self {
@@ -363,9 +386,11 @@ impl Generations {
 
     /// The generations that enter after this call, for a gateway's session:
     /// the receiver changes behind each one, once its document is held
-    /// ([`DocumentManager::document`]). A session takes the receiver ahead
-    /// of its read of the standing document, so a generation that enters
-    /// between the two is shown by the read or told by the wake.
+    /// ([`DocumentManager::document`]). It changes too where the door comes
+    /// to hold the document of a generation the store ran already. A
+    /// session takes the receiver ahead of its read of the standing
+    /// document, so a generation that enters between the two is shown by
+    /// the read or told by the wake.
     pub(crate) fn entries(&self) -> watch::Receiver<u64> {
         self.entered.subscribe()
     }
@@ -433,7 +458,12 @@ impl Generations {
                     }
                 }
             },
-            |generation, digest| self.stands(generation, digest),
+            |generation, digest| {
+                self.stands(generation, digest);
+                // The bytes of `generation` are held from here on, by an
+                // entry or by a document the store ran already.
+                tell_sessions(&self.entered, generation);
+            },
         )
     }
 

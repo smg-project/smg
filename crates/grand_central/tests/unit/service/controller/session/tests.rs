@@ -34,6 +34,7 @@ use super::{
     LEADER_POLL, LISTED_MAX, OUT_QUEUE, PRESENT_MAX, RELEASE_MAX,
 };
 use crate::{
+    document::{AppliedSpec, PolicySpec},
     engine::view::WorkerId,
     service::{
         controller::{
@@ -2022,4 +2023,33 @@ async fn a_generation_that_enters_under_a_closed_fence_ends_the_session() {
     applied(&bed, &spec(false));
     assert_eq!(session.frame().await, not_leader(2, 1, ""));
     assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
+}
+
+/// A session welcomed where the store runs a generation whose bytes the
+/// door does not hold is pushed nothing behind its welcome, which states
+/// the generation. When a source shows the door that document, the door
+/// keeps its bytes and the session is pushed them. Shown once more, the
+/// document tells nothing: the session's next frame is the next
+/// generation's push.
+#[tokio::test]
+async fn a_session_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_they_arrive() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let (first, second) = (spec(false), spec(true));
+    // The store takes the document by its own entry, which passes no door.
+    let mut running: PolicySpec = serde_yaml::from_str(&first).expect("a document");
+    running.generation = 1;
+    let running = AppliedSpec::validate(&running).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+
+    let mut session = open(bed.addr).await;
+    assert_eq!(session.welcomed(1).await.generation, 1);
+
+    // The frames are numbered in a row: the push is the session's second
+    // frame, so nothing left between the welcome and it.
+    applied(&bed, &first);
+    pushed(&mut session, 2, 1, &first).await;
+    applied(&bed, &first);
+    applied(&bed, &second);
+    pushed(&mut session, 3, 2, &second).await;
 }
