@@ -509,7 +509,8 @@ mod a_followed_worker {
     /// job, from the row's labels. Readiness holds the gateway at its
     /// tokenizer rule until that load, and is ready behind it. An HTTP
     /// worker the controller tells gets no tokenizer, as one registered here
-    /// gets none.
+    /// gets none. Once the controller removes the gRPC worker, its model's
+    /// tokenizer leaves with it.
     #[tokio::test]
     async fn a_followed_grpc_workers_tokenizer_loads_and_readiness_turns_ready() {
         const MODEL: &str = "followed-model";
@@ -558,6 +559,7 @@ mod a_followed_worker {
                 .id();
             let revision = holder.read_row(id).expect("the row stands").revision;
             holder.connect_row(&store, id, revision);
+            id
         };
         let followed = async {
             assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
@@ -588,7 +590,7 @@ mod a_followed_worker {
             // The HTTP worker first: the task reads its event ahead of the
             // gRPC worker's.
             tell(&plain_url, PLAIN_MODEL, WireModes::HTTP);
-            tell(&url, MODEL, WireModes::GRPC);
+            let id = tell(&url, MODEL, WireModes::GRPC);
             let healthy = || {
                 let workers = app.worker_registry.get_all();
                 workers.iter().filter(|worker| worker.is_healthy()).count()
@@ -626,6 +628,20 @@ mod a_followed_worker {
                 !app.tokenizer_registry.contains(PLAIN_MODEL),
                 "an HTTP worker's model gets no tokenizer here"
             );
+
+            // The controller removes the gRPC worker: its model's tokenizer
+            // leaves with its last worker, as a removal here releases one.
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder
+                .remove(&store, id, revision)
+                .expect("the controller's store takes the removal");
+            tokio::time::timeout(WAIT, async {
+                while app.tokenizer_registry.contains(MODEL) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the tokenizer leaves with the worker");
             stop.send(()).expect("the controller serves");
         };
         let (served, ()) = tokio::join!(serve, followed);
