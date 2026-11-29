@@ -111,8 +111,9 @@ use crate::{
 /// has no worker, and moves to no other. `side` is the side of a pair the
 /// worker was missed on: the side whose count the number reached nobody of
 /// ([`ReachedPair::NoWorker`]), the side the decision held to the worker's
-/// place was left with nobody on, or the side the call's last ask could
-/// not send to ([`held`]).
+/// place was left with nobody on, the side the call's last ask could not
+/// send to ([`held`]), or the side of the list the route's rule then took
+/// no worker of ([`again`](super::pair::again)).
 const fn missed(side: Option<PairSide>) -> Unplaced {
     Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -140,8 +141,10 @@ fn held<'a>(
 /// call: where it named no worker because of the worker (no worker for
 /// the call's asks, its own shed with no endpoint, or for workers over
 /// their thresholds), the request is shed under [`TARGET_WORKER`]. The
-/// shed is on the side that decision's shed names: none where the route's
-/// rule took no worker of a list behind the call's first ask
+/// shed is on the side that decision's shed names. Where the route's rule
+/// took no worker of a list behind the call's first ask, that is the
+/// list's side for a pair held to its named prefill alone, the named
+/// prefill's first, and none for an encode request the pass is laid for
 /// ([`again`](super::pair::again)). Where the call had no worker for its
 /// asks it is on `unsent`, the side its last ask could not send to
 /// ([`Call::unsent`]): none for a single request, and none for an encode
@@ -1040,8 +1043,15 @@ fn held_pair<'a, B: Beside<'a>>(
     // the pair it cannot send to no second one is made. An encode
     // request's call decides again behind an encoder alone, held as it
     // was. Held to its prefill alone, the call asks again as any pair's
-    // does, and its rule is asked of that one place.
-    call.named_pair = decode.is_some();
+    // does, and its rule is asked of that one place: a rule that then
+    // takes no worker of a list sheds the request on that list's side,
+    // the named prefill's first, and on none where the encode pass is
+    // laid for it.
+    call.named = if decode.is_some() {
+        super::Named::Both
+    } else {
+        super::Named::Prefill
+    };
     let placed = beside.asks(engine, request, held_to, &mut call);
     placed.map_err(|unplaced| beside.held(unplaced, &call))
 }

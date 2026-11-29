@@ -293,7 +293,7 @@ pub(super) fn asks<'a>(
     // The pair a request names on both sides is the call's one pair, and
     // an item's encoder is no part of that name: behind an ask given up
     // for an encoder alone the call asks again, held as it was.
-    if call.named_pair && shed.is_none() && call.past_encoder {
+    if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
         return call.again(|call| next(lent, call));
     }
     pair::again(request, &lists.pair, lent, call, shed, &next)
