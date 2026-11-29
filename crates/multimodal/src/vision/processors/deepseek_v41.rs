@@ -23,7 +23,7 @@ use crate::{
     encoder_inputs::{
         EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
-    pixel_convert::WireWriter,
+    pixel_convert::{PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
@@ -294,8 +294,32 @@ impl DeepseekV41Processor {
 
     /// [`Self::patchify_into`] in a wire dtype: the same elements in the same
     /// order, each written once through `writer` into `band`, the bytes of
-    /// exactly this image's patches.
+    /// exactly this image's patches: by the writer's vector formula for a
+    /// patch layout where it holds one, by [`Self::patchify_through_tables`]
+    /// elsewhere.
     fn patchify_into_wire(
+        &self,
+        image: &RgbImage,
+        plan: &GridPlan,
+        writer: &WireWriter,
+        band: &mut [u8],
+    ) {
+        let layout = PatchGrid {
+            image: (plan.best_width, plan.best_height),
+            grid: (plan.n_vit_w, plan.n_vit_h),
+            patch: self.patch_size,
+        };
+        if !writer.write_patches(band, image.as_raw(), &layout) {
+            self.patchify_through_tables(image, plan, writer, band);
+        }
+    }
+
+    /// [`Self::patchify_into_wire`] through `writer`'s tables, a patch row at
+    /// a time: the road of every dtype and core the vector formula does not
+    /// serve. Out of line: its loops are compiled alone, so what the caller
+    /// holds beside them does not move their registers.
+    #[inline(never)]
+    fn patchify_through_tables(
         &self,
         image: &RgbImage,
         plan: &GridPlan,
@@ -793,6 +817,29 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The two roads of a band write the same bytes: the tables' walk, which
+    /// every core runs for `float16` and a core without the vector unit for
+    /// `bfloat16`, and the road the writer picks on this host, over an image
+    /// the plan resizes and pads.
+    #[test]
+    fn the_tables_walk_writes_the_band_of_the_picked_road() {
+        let processor = DeepseekV41Processor::new();
+        let norm = wire_norm(processor.patch_size);
+        let image = gradient(640, 480, 3);
+        let plan = processor.plan_image_grid(image.width(), image.height());
+        let transformed = processor.transform(&image, &plan).unwrap();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+            let writer = WireWriter::new(&norm, dtype).unwrap();
+            let p = processor.patch_size;
+            let band_bytes = plan.n_vit_h * plan.n_vit_w * 3 * p * p * writer.element_size();
+            let mut picked = vec![0xAAu8; band_bytes];
+            processor.patchify_into_wire(&transformed, &plan, &writer, &mut picked);
+            let mut by_tables = vec![0x55u8; band_bytes];
+            processor.patchify_through_tables(&transformed, &plan, &writer, &mut by_tables);
+            assert!(picked == by_tables, "{dtype}");
         }
     }
 
