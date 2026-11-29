@@ -2685,6 +2685,7 @@ impl WorkerSelectionStage {
                     None => restated(),
                     budget => placement::Stated::of_limit(budget),
                 },
+                None,
             )
         })?;
         Ok((pair.prefill, pair.decode, pair.runtime))
@@ -3095,6 +3096,7 @@ impl WorkerSelectionStage {
                     || stated.stated,
                     Some(encode),
                     |placement| encoders.extend_from_slice(placement.encoders.workers()),
+                    None,
                 )?;
                 let counted_under = self.policy_registry.side_policy_name(Side::Encode);
                 let assigned = |(item_index, worker)| {
@@ -3424,6 +3426,7 @@ impl WorkerSelectionStage {
             // request that carries no item, and of one the engine placed
             // nobody for.
             || stated().stated,
+            None,
         )
         .map_err(EpdSelectionFailure::Placement)?;
         if again.is_some() {
@@ -16571,6 +16574,7 @@ mod tests {
             None,
             inputs,
             Stated::nothing,
+            None,
         );
         let Ok(pair) = pair else {
             panic!("the engine places the pair");

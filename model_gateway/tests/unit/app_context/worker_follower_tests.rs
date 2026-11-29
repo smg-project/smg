@@ -1277,6 +1277,7 @@ fn pairs(app: &AppContext) -> bool {
         None,
         PlacementInputs::default(),
         Stated::nothing,
+        None,
     );
     match placed {
         Ok(_) => true,

@@ -816,8 +816,9 @@ it leaves. The classes are
 derived once for a `G` and a pairing mode, at the first ask, and stand with it.
 
 A controller knows no admission window of a gateway. So it reads a pair's admission open
-(`OpenAdmission`), as the rows its store builds state it. The gateway that asks is to gate
-capacity when it commits **[planned]**: no gateway asks for a pair yet (section 11). The crate's
+(`OpenAdmission`), as the rows its store builds state it. The gateway that asks gates capacity
+when it commits: the HTTP pair router places the answer under its prefill admission's read
+(section 11). No pair on the gRPC routes is asked yet. The crate's
 call for a pair reads that admission where it places the answer: of the target's two places
 (`Asked::place`). A host that queues a pair at an admission of its own reads the controller's
 refusal first (`Asked::refused`) and places it at once: a pair its controller refused takes no
@@ -4105,7 +4106,7 @@ and states no items. A frame of the encode phase that does not state `DecideRequ
 decode request that names no lease under a pair plan, are answered `Busy`. By the contract the
 gateway decides such a request locally
 (`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway asks for a
-pair or an encode request yet.
+pair's later decode or an encode request yet.
 
 The crate's own client states the items. A handle asked over a link takes an encode request at the
 prefill phase, as the engine's entry takes it in process, with its items
@@ -4735,10 +4736,34 @@ own engine decides the request over the followed list, under the document in for
 engine (the last one its controller pushed, else its start's). Decided so under a session that
 stands, the request tells the controller its end as above, and no dispatch. With no session it
 tells nothing. Every answer is placed over the model's list as it stands behind the wait. A
-transcription's route reads that list itself, and judges its refusal from the same read. No
-other request is asked yet: a pair, an encode request, every request on the gRPC routes and the
-pair router's token count are decided by the gateway's own engine. So is a realtime session's
-set-up: the controller is not asked, holds no lease of it and counts no send of it.
+transcription's route reads that list itself, and judges its refusal from the same read.
+
+The HTTP pair router asks the controller for both workers of a pair, once, with the same wait.
+The ask goes out ahead of the route's prefill admission, which selects under a lock and waits
+for nobody. The answer is read as the pair arrives at that admission, over the pair index as it
+stands then and under the admission's read. A refusal, by a shed or a queue, is the pair's
+answer there, and the pair takes no place in the queue. A pick is placed where a target holds
+and its prefill has a slot. The first target both of whose workers hold is taken, and each
+side's dispatch and end are reported. No answer is held across the admission's wait.
+
+Under a document that picks the decode after the prefill, the pair's ask states the later
+decode, and the answer comes under the prefill's lease alone. The route asks the controller for
+no decode again yet. Its ask behind the prefill's answer is the gateway's own engine's call,
+which refuses a placement a controller's answer made. So the decode the answer named is sent,
+and its send books it.
+
+Where no target holds, the gateway's own engine decides the pair in the answer's placing. Under
+a session that stands such a pair tells the controller each side's end, as a single request
+does. A pair that must wait for a prefill's slot is the gateway's own too. Its controller's
+pick is given up as a commit that failed, and the gateway's own engine decides the pair at the
+queue's head: that pair tells the controller nothing. The admission hides its capacity
+from a pair that arrives while another waits, so no pick holds for such a pair. While a queue
+stands, every pair the controller picks for is the gateway's own, and costs the controller one
+decision and one release. The pair of the route's deep health probe is the gateway's own too.
+No other request is asked yet: an encode request, every request on the gRPC routes and the
+pair router's token count are decided by the gateway's own engine.
+So is a realtime session's set-up: the controller is not asked, holds no lease of it and counts no
+send of it.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,
@@ -4765,7 +4790,8 @@ of the one before. Each is the pushed document's alone: a document with no pair 
 binding with no block, say the document's defaults, and the gateway's own options
 (`--pd-pairing-mode`, `--worker-overload-shed`) are read no more. Until the first push the two
 are the start's. A route derives a pair's classes under the pairing it reads at the request, and
-a membership keeps the classes of each mode apart.
+a membership keeps the classes of each mode apart. A pair the controller answers is held to
+those classes too.
 
 A start refuses a document whose bindings differ on an overload word, and one whose block is on
 while the gateway has no threshold. A push holds neither refusal: such a document goes in force.
@@ -5105,7 +5131,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router; a pair, an encode request, a realtime session's set-up and every request on the gRPC routes are decided by the gateway's own engine (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router and for a pair's two on the HTTP pair router; an encode request, a realtime session's set-up and every request on the gRPC routes are decided by the gateway's own engine (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the

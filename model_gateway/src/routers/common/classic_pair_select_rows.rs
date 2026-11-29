@@ -420,6 +420,7 @@ impl Bed {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             ));
         };
         let mut answer = None;
@@ -439,6 +440,7 @@ impl Bed {
                     Some(capacity),
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 answer = Some(self.answer(&placed));
                 match placed {
