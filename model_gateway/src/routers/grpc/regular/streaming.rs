@@ -497,6 +497,10 @@ struct GenerateStreamContext {
     dispatch_wait: context::DispatchWait,
 }
 
+/// The chat stream's frame buffer: the size of the block every chat stream's
+/// frames are written into, laid before the stream's first frame
+/// ([`ChatStream::lay_frame_block`]).
+const CHAT_FIRST_BLOCK: usize = 4096;
 /// The Messages stream's event buffer: every event is split off it to the
 /// connection, and its block is reused in place once those frames are dropped
 /// or replaced by a new block of this size while they are still held. A 16 KiB
@@ -3813,7 +3817,7 @@ impl<'a> ChatStream<'a> {
     /// ([`Self::write_usage_chunk`]).
     fn lay_frame_block(&mut self) {
         if self.sse_buffer.capacity() == 0 {
-            self.sse_buffer = BytesMut::with_capacity(4096);
+            self.sse_buffer = BytesMut::with_capacity(CHAT_FIRST_BLOCK);
         }
     }
 
