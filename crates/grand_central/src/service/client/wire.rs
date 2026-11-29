@@ -275,6 +275,9 @@ pub(crate) enum Asks {
     /// carry the prefill's lease alone, and its decode then stands chosen.
     /// A controller that predates the word issues both sides.
     Later,
+    /// The decode side of the lease under this id
+    /// (`DecideRequest.decode_of`): a pick carries that side's one lease.
+    DecodeOf(u64),
 }
 
 /// The controller's decision as the door's own record, told at `now`.
@@ -426,7 +429,8 @@ fn targets(told: &[proto::Target]) -> Result<Targets, Unread> {
 }
 
 /// Checks the leases a pick carries before keeping its own side's record,
-/// with whether a pair's decode stands chosen.
+/// with whether a pair's decode stands chosen. A decode call's pick keeps
+/// the decode side's record, which comes under the id the call named.
 fn pick_lease(
     told: &[proto::Lease],
     targets: &Targets,
@@ -437,9 +441,10 @@ fn pick_lease(
     if targets.iter().any(|target| target.pair.is_some() != paired) {
         return Err(unread("pick.targets.pair", "mixed single and pair targets"));
     }
+    let first = !matches!(asks, Asks::DecodeOf(_));
     match (paired, told) {
-        (false, []) => Ok((None, false)),
-        (false, [single]) => {
+        (false, []) if first => Ok((None, false)),
+        (false, [single]) if first => {
             let single = leased(single, Side::Single, targets, now)?;
             Ok((Some(single), false))
         }
@@ -447,7 +452,14 @@ fn pick_lease(
             let prefill = leased(prefill, Side::Prefill, targets, now)?;
             Ok((Some(prefill), true))
         }
-        (true, [prefill, decode]) => {
+        (true, [decode]) if !first => {
+            let decode = leased(decode, Side::Decode, targets, now)?;
+            if asks != Asks::DecodeOf(decode.lease.id.0) {
+                return Err(unread("leases.id", "not the lease the call named"));
+            }
+            Ok((Some(decode), false))
+        }
+        (true, [prefill, decode]) if first => {
             let prefill = leased(prefill, Side::Prefill, targets, now)?;
             let decode = leased(decode, Side::Decode, targets, now)?;
             if prefill.lease.id != decode.lease.id {
