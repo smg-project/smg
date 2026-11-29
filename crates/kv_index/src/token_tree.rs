@@ -2215,4 +2215,5 @@ impl RadixTree for TokenTree {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/token_tree/tests.rs"]
 mod tests;

@@ -106,6 +106,7 @@ use crate::{
 mod arena;
 mod slab;
 #[cfg(test)]
+#[path = "../tests/unit/chain_index/tests.rs"]
 pub(crate) mod tests;
 mod walk;
 
