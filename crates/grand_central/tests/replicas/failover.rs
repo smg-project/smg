@@ -867,3 +867,100 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
         .await
         .expect("the case ends inside its outer bound");
 }
+
+/// An operator's `StepDown` at the leader of a pair. The standby follows
+/// the leader's log and has acknowledged its head, so the call's wait is
+/// met well inside its bound. The leader lets the lease go and answers once
+/// it leads no more, and the standby takes the lease under a higher term.
+/// The replica that stepped down then refuses the call: it does not lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head() {
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let lease = dir.path().join("lease");
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, DOCUMENT).expect("the leader's file");
+        let flags = flags(&spec);
+        let own = dir.path().join("standby.yaml");
+        std::fs::write(&own, DOCUMENT).expect("the standby's file");
+        let following = self::flags(&own);
+
+        let (mut leader, port) = first_of_the_pair(&lease, &flags);
+        let gateway = session_at(&leader).await.expect("the first replica leads");
+        let led = gateway.term_floor();
+        drop(gateway);
+        let mut standby = Replica::start_on(
+            "fleet-standby",
+            (STANDBY, port),
+            Lease::File(&lease),
+            ElectionSettings::default(),
+            &following,
+        )
+        .expect("the standby starts");
+        assert!(
+            standby.logs(|replica| replica.logged(FOLLOWING)).await,
+            "the standby follows its leader's log: {}",
+            standby.log()
+        );
+
+        // One worker registers at the leader: an event the standby applies
+        // and acknowledges.
+        let (engine, _served) = mock_engine(1).await.expect("a mock engine");
+        let channel = Channel::from_shared(format!("http://{}", leader.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut door = GrandCentralClient::new(channel);
+        through_the_door(&mut door, engine)
+            .await
+            .expect("the door takes a worker");
+        let registered = Instant::now();
+        while !applied_since(&standby, registered).await.unwrap_or(false) {
+            assert!(
+                registered.elapsed() < ROOM,
+                "the standby applies a frame behind the registration inside the room"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+
+        // The wait is far longer than the answer takes: a standby stands
+        // at the head.
+        let wait = Duration::from_secs(30);
+        let asked = Instant::now();
+        let down = proto::StepDownRequest {
+            successor: String::new(),
+            wait_ms: 30_000,
+        };
+        let answered = door.step_down(stating(down)).await;
+        let answered = answered.expect("the leader steps down");
+        assert_eq!(answered.into_inner(), proto::Ack::default());
+        assert!(
+            asked.elapsed() < wait / 2,
+            "the standby at the head met the wait: {:?}",
+            asked.elapsed()
+        );
+
+        // The standby takes the lease the leader let go, under a higher
+        // term, and the replica that stepped down leads no more.
+        let promoted = session_at(&standby)
+            .await
+            .expect("the standby leads inside the room");
+        assert!(promoted.term_floor() > led, "a take above term {led}");
+        let again = door
+            .step_down(stating(proto::StepDownRequest::default()))
+            .await;
+        let refused = again.expect_err("the replica that stepped down does not lead");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+
+        drop(promoted);
+        for replica in [&mut leader, &mut standby] {
+            replica.terminate().expect("the stop's signal");
+            let stopped = replica.exited().expect("the replica stops");
+            assert!(stopped.success(), "a clean stop: {stopped}");
+        }
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
