@@ -461,9 +461,10 @@ tokio::task_local! {
 
 /// Runs `test` with `stages` lent to the Grand Central of every context it
 /// builds by [`create_test_context`] or one of its siblings in this file,
-/// which [`AppTestContext`] and the gRPC harness call. The builders of
-/// `test_app` start no engine and read no table. Where a context's
-/// configuration runs Grand Central
+/// which [`AppTestContext`] and the gRPC harness call. The contexts of
+/// `test_app` read no table: where the run's value starts their engine
+/// ([`GRAND_CENTRAL_ENV`]), it stands over the stock one inside this call
+/// too. Where a context's configuration runs Grand Central
 /// (`grand_central: true`), this harness starts the engine by the
 /// gateway's own start, over the document in force (a supplied one,
 /// `policy_spec`, too) validated against `stages`. It is the table a host
