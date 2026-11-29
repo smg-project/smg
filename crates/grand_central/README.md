@@ -187,6 +187,5 @@ A host can add stages of its own in three ways:
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
 - The `bucket` scorer in the standalone service. The library runs it.
 - The `best-with-temperature` picker.
-- Worker discovery in the stock image.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

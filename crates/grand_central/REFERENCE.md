@@ -109,5 +109,4 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - Flags for the timing of a discovery registration, and a found worker's cache-event word written again at an apply.
 - A client identity and a private CA for the dial of a found worker.
 - A registration that ends ahead of its dial where another maker holds the worker's row.
-- Discovery in the stock image, which does not build the feature.
 - A gateway that asks a standalone controller for its decisions.
