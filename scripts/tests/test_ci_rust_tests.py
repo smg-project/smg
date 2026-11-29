@@ -528,12 +528,16 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(
             forced["if"], "startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'"
         )
-        gateway = [row["shard"] for row in shard_table() if row["shard"].startswith("gateway-")]
-        self.assertIn("gateway-unit", gateway)
-        integration = [shard for shard in gateway if shard != "gateway-unit"]
+        gateway = [row for row in shard_table() if row["shard"].startswith("gateway-")]
+        self.assertIn("gateway-unit", [row["shard"] for row in gateway])
+        integration = [row for row in gateway if row["shard"] != "gateway-unit"]
         self.assertTrue(integration)
-        for shard in integration:
-            self.assertEqual(script("packages", shard).split(), ["smg"], shard)
+        for row in integration:
+            self.assertEqual(script("packages", row["shard"]).split(), ["smg"], row["shard"])
+            # The step sets none of the values the plain run sets where a
+            # shard installs a tool: the two runs differ in the one value
+            # only while these shards install none.
+            self.assertEqual(row["needs"], "-", row["shard"])
 
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()

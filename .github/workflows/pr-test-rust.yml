@@ -549,12 +549,11 @@ jobs:
           bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}
 
       # The gateway's integration tests once more, with Grand Central placing
-      # the requests. The value turns Grand Central on in each context that
-      # create_test_context and its siblings build (model_gateway/test_harness),
-      # the ones AppTestContext and the gRPC harness call. A case built on the
-      # builders of test_app reads no value and runs on the classic policies
-      # here too. Nothing is built again. The unit shard is left out: no unit
-      # test builds such a context.
+      # the requests. The value turns Grand Central on in each context the
+      # test harness builds for a test (model_gateway/test_harness): the ones
+      # of create_test_context and its siblings, and the ones of test_app.
+      # Nothing is built again. The unit shard is left out: no unit test
+      # builds such a context.
       - name: Run the gateway's tests with Grand Central on
         if: startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'
         timeout-minutes: ${{ matrix.test_timeout }}
