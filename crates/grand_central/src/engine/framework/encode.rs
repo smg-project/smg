@@ -794,6 +794,9 @@ struct Wanted<'a> {
     /// What each encoder states for a demand, by its place
     /// ([`EncodePool::demands`]).
     stated: &'a [DemandFacts],
+    /// The request carries several items: an encoder that takes a prepared
+    /// input takes no such request ([`Self::spreads_none`]).
+    several: bool,
 }
 
 impl<'a> Wanted<'a> {
@@ -813,6 +816,7 @@ impl<'a> Wanted<'a> {
             demands,
             held: reads_entries(demands),
             stated: encode.demands,
+            several: items.keys.len() > 1,
         }
     }
 
@@ -850,20 +854,37 @@ impl<'a> Wanted<'a> {
     }
 
     /// Whether the encoder takes the request: its references, its vision
-    /// and its wire. The one test of an encoder for a request, so an
-    /// encoder it refuses is left out of every pass. It answers what the
-    /// three parts answer together ([`Self::references`], [`Self::vision`],
-    /// [`Self::on_wire`]), written out so that a request with no demand
-    /// reads no entry: a change to one part is made here too. Inlined by
-    /// force: each pass asks it once an encoder, and its tests cost less
-    /// than a call. A request that states no demand pays one test for it,
-    /// behind the others.
+    /// and its wire ([`Self::takes_an_item`]), and its form where the
+    /// request carries several items ([`Self::spreads_none`]). The one test
+    /// of an encoder for a request, so an encoder it refuses is left out of
+    /// every pass. Inlined by force: each pass asks it once an encoder, and
+    /// its tests cost less than a call.
     #[inline(always)]
     fn takes(&self, at: usize, row: &Candidate, of: EncoderFacts) -> bool {
+        self.takes_an_item(at, row, of) && !self.spreads_none(of)
+    }
+
+    /// Whether the encoder takes one item of the request: its references,
+    /// its vision and its wire. It answers what the three parts answer
+    /// together ([`Self::references`], [`Self::vision`],
+    /// [`Self::on_wire`]), written out so that a request with no demand
+    /// reads no entry: a change to one part is made here too. A request
+    /// that states no demand pays one test for it, behind the others.
+    #[inline(always)]
+    fn takes_an_item(&self, at: usize, row: &Candidate, of: EncoderFacts) -> bool {
         (!self.references || of.references)
             && self.vision(row)
             && dialed(self.wires, row)
             && (!self.held || self.meets(at))
+    }
+
+    /// Whether the encoder is left out for the count of the request's
+    /// items: it takes a prepared input, and the request carries several.
+    /// The pass spreads no items of that form, so such an encoder opens no
+    /// class for the request, and its pair goes to a class of another form.
+    #[inline(always)]
+    fn spreads_none(&self, of: EncoderFacts) -> bool {
+        self.several && of.handoff == EncodeHandoff::PreparedInput
     }
 
     /// Whether the encoder meets the demand's runtime and its references.
@@ -1142,10 +1163,11 @@ impl Engine {
     /// at it. Among equals it goes to the first in the encoders' order
     /// from the key's place: the place it states on the lent ring, or its
     /// own fingerprint, modulo their number. Under any other profile the
-    /// item is placed over the encoders offered, with no bound. A request
-    /// that carries several items for such a class is declined under
-    /// `encode-items`, behind its pair, whose claims are taken back: the
-    /// pass spreads no items of that form.
+    /// item is placed over the encoders offered, with no bound. No encoder
+    /// of such a class takes a request that carries several items: the
+    /// pass spreads no items of that form, and the pair goes to a class of
+    /// another form. Where no other encoder takes the request it is
+    /// declined under `encode-items`.
     ///
     /// What this side cannot read truly is declined. A request with items
     /// names `encode-column` when a column of the encode pool is not one
@@ -1438,6 +1460,17 @@ impl Engine {
             // A request the places hold off has no open encoder at them, and
             // its answer waits: the gap of no open encoder is not its own.
             if !side.encoders.any_open() && !held_off {
+                // No encoder takes the request, and one would take an item
+                // of it: an encoder left out for the count of the items
+                // alone. The pass spreads no items of a prepared input, and
+                // declines the request by that name.
+                let rows = || encode.encoders.iter().zip(encode.facts).enumerate();
+                let but_its_items = |(at, (row, of)): (usize, (&Candidate, &EncoderFacts))| {
+                    of.class != 0 && wanted.takes_an_item(at, row, *of)
+                };
+                if wanted.several && !any_member && rows().any(but_its_items) {
+                    return declined(ENCODE_ITEMS);
+                }
                 // Encoders the overload veto left none of are a saturated
                 // fleet where the binding sheds a pool the veto empties, and
                 // the shed says so. Where it steers no encoder is steered
@@ -1690,15 +1723,11 @@ impl Engine {
         let one = items.one.filter(|_| form == EncodeHandoff::Push);
         placed.one = one.is_some();
         let keys = one.as_ref().map_or(items.keys, std::slice::from_ref);
-        // A class that takes a prepared input places one item here. The
-        // items of a request that carries several are not spread yet: the
-        // request is declined behind its pair, whose claims go with it, and
-        // no item is placed on an encoder.
+        // A class that takes a prepared input places one item here: none
+        // of its encoders takes a request that carries several
+        // ([`Wanted::spreads_none`]), so no such class is chosen for one.
         let prepared = form == EncodeHandoff::PreparedInput;
-        if prepared && keys.len() > 1 {
-            self.withdraw(facts, pick);
-            return declined(ENCODE_ITEMS);
-        }
+        debug_assert!(!prepared || keys.len() <= 1, "one item a prepared input");
         // What the ring lent for the items is asked for a key's text, by
         // the encode profile's word: the engine's two questions of the
         // profiles a request is placed by on a lent ring, asked of this
