@@ -173,7 +173,7 @@ worker of a row is as young as the row, and no index holds a thousand blocks).
 The rows of `encode_pair.json` are sequence rows of their own shape. A row is a fleet: its encoders, its prefill
 workers and its decode workers, each named by its place in its list, with what the gateway reads of it from its
 registration and the requests the router holds on it (`in_flight`). An encoder has its `runtime`, the `handoff` its
-runtime hands an encoded item to a prefill worker in (`push`, `rendezvous`, or none), whether it states the
+runtime hands an encoded item to a prefill worker in (one of three forms, or none), whether it states the
 producer role of a `connector` (`ec_producer`), whether it takes `images`, whether it processes `references` itself
 and whether it is ready (`open`). A prefill worker has its consumer role and connector and its `partners`, the
 decode workers the gateway pairs it with. A decode worker has whether its registration says it takes images; the
@@ -188,6 +188,9 @@ refused placement of the pair adds the `role` it names and `why`). Without `fano
 request's items as one key, a hash of them, so such an answer has one key however many items the request has. Under
 `consistent_hashing` a key's encoder is the owner the gateway's ring gives it among the encoders offered; another
 ring gives the same key another of them.
+
+A `handoff` is `push`, `rendezvous` or `prepared_input`. This crate's encode rule reads the first two. A row with an
+encoder of the third loads with its sheet and is not replayed: the replay names the row as a defect.
 
 The rows of `pair_select.json` are sequence rows and drawn rows whose pick is a pair. A row names the policy each
 pool runs under (`power_of_two` carries its load metric after a colon), whether shedding is on and, when the row
@@ -489,6 +492,8 @@ fails once the reason no longer holds.
 - `encode_pair.json`: all 52 rows replay. In the nine that place items by consistent hashing a key's encoder is
   not held to the recorded one: two rings place no key alike. The replay holds each key to the encoders it was
   offered and equal keys to one encoder.
+
+  No row has an encoder of the `prepared_input` form, which the replay does not decide.
 - `pair_select.json`: none. All 40 rows replay, a refusal by its reason and its role. The pair's decision judges
   one list for its refusal, as the gateway's selection does.
 
