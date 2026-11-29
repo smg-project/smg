@@ -93,8 +93,10 @@ not process the media and refuses the request with `multimodal_not_supported`.
 On the SGLang wire the encode worker serves the engine's encoder service on
 the scheduler's port: `Encode` takes the media references of one modality
 (`image` or `video` in any case; a part that names none is an image part) as
-one part of a request's one or two parts, with the host of its prefill worker,
-and counts in `encodes`; a prefill worker handed
+one part of a request's parts, under an index below their count (the engine
+also holds that count to its bound of images; the mock holds no such bound),
+with the host of its prefill worker, and counts in `encodes`; a prefill
+worker handed
 a prepared control answers its layout before any frame, and a decode worker
 takes its prompt from that layout. A worker refuses the prepared request its
 engine refuses: a prefill worker one that its control does not name as the
