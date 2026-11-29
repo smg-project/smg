@@ -497,9 +497,10 @@ struct GenerateStreamContext {
     dispatch_wait: context::DispatchWait,
 }
 
-/// The chat stream's frame buffer: the size of the block every chat stream's
-/// frames are written into, laid before the stream's first frame
-/// ([`ChatStream::lay_frame_block`]).
+/// The chat stream's frame buffer: the first size of the block its frames are
+/// written into, laid before the stream's first frame
+/// ([`ChatStream::lay_frame_block`]). The first size, not a bound: a burst's
+/// frame takes `CHAT_BURST_ROOM`.
 const CHAT_FIRST_BLOCK: usize = 4096;
 /// The Messages stream's event buffer: every event is split off it to the
 /// connection, and its block is reused in place once those frames are dropped
