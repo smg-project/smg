@@ -184,7 +184,10 @@ impl WorkerRow {
 impl WorkerPatch {
     /// Writes the patch over `facts`: each fact it names, and no other.
     /// Every field is named: one more stops the build here until it says
-    /// which fact it moves. A patch moves no part of a worker's offer.
+    /// which fact it moves. A patch moves no part of the offer a row
+    /// states. Its labels are another matter: a host that keeps worker
+    /// objects reads pairing facts of them, a prepared-input contract
+    /// among those, so a patch of labels can move whom a worker pairs with.
     pub(crate) fn laid_on(self, facts: &mut WorkerFacts) {
         let Self {
             labels,

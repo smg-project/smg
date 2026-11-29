@@ -353,8 +353,15 @@ fn answered(built: &dyn Worker) -> HttpVersion {
 /// build, and a gateway's own pair index reads the same descriptor. So the
 /// fields are mapped here and no label is read: one rule says what a worker
 /// reports. A layout fact the store keeps no slot for is left out, since
-/// its rule could not read it. `None` where the worker reports nothing, as
-/// the rule reads a row with no descriptor.
+/// its rule could not read it. `None` where the worker reports none of
+/// these facts, as the rule reads a row with no descriptor.
+///
+/// The mapping states every pairing fact but one: the prepared-input
+/// contract the worker states. A holder of worker objects reads that
+/// contract of the worker object and of no row, so a row laid with this
+/// descriptor states none. A host that derives its pair classes itself
+/// reads the contract through the worker crate's reader
+/// (`PdPairing::prepared`), into the descriptor its member hands the rule.
 ///
 /// A host that tells a worker it keeps no row of states them over
 /// [`facts`]' reading of the worker alone.
@@ -374,6 +381,46 @@ pub fn pairing_descriptor(worker: &dyn Worker) -> Option<Arc<PairingDescriptor>>
     }
     descriptor.normalize();
     (descriptor != PairingDescriptor::default()).then(|| Arc::new(descriptor))
+}
+
+/// What the pair rule reads of `worker` where a pairing fact is its worker
+/// object's to state, by the rule of
+/// [`Objects::pair_classes`](super::Objects::pair_classes). `stated` is the
+/// descriptor the row states. Where the row states none, every fact is the
+/// object's: what `worker` offers ([`pairing_descriptor`]). Either is read
+/// with the prepared-input contract `worker` states in place of its own,
+/// a contract or none: that one fact is the worker object's alone. It is
+/// read through the worker crate's reader, and no label is read. That
+/// crate reads a contract past the blanks around it and states no blank
+/// one, so the descriptor made here is normalized as `stated` is.
+///
+/// `None` where the rule reads what the row states as it stands. Either
+/// the row states no descriptor and `worker` offers nothing, no contract
+/// either. Or `stated` and `worker` state one contract, or neither states
+/// any, and no copy is made of `stated`.
+#[cfg(feature = "in-process")]
+pub(super) fn left_to_object(
+    stated: Option<&PairingDescriptor>,
+    worker: &dyn Worker,
+) -> Option<Arc<PairingDescriptor>> {
+    let prepared = worker.pd_pairing().prepared();
+    let Some(stated) = stated else {
+        // The mapping's descriptor has this one owner, so the contract is
+        // written into it where it stands.
+        let mut offered = pairing_descriptor(worker);
+        if let Some(prepared) = prepared {
+            let offered = offered.get_or_insert_with(Arc::default);
+            Arc::make_mut(offered).prepared_input = Some(prepared.to_owned());
+        }
+        return offered;
+    };
+    if stated.prepared_input.as_deref() == prepared {
+        return None;
+    }
+    Some(Arc::new(PairingDescriptor {
+        prepared_input: prepared.map(str::to_owned),
+        ..stated.clone()
+    }))
 }
 
 /// Convert the worker's seconds to the policy's milliseconds, up to the

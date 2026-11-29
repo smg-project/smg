@@ -19,7 +19,10 @@
 //! holder the map newly writes. A keeper of worker
 //! objects is pinned in a build with the `worker-host` feature: a status
 //! tell copies each id of its worker's models once, and only for a store
-//! that tells a journal. A read of a row copies no model card. A separate
+//! that tells a journal. A read of a row copies no model card. With the
+//! `in-process` feature beside it, the keeper's first ask for a model's pair
+//! classes copies the prepared-input contract of each worker whose row
+//! states no descriptor, once. A separate
 //! executable, so it can declare the counting allocator the pins need.
 //!
 //! Two pins read frees: a decision that spans a write frees nothing on its
@@ -1772,5 +1775,88 @@ mod row_reads {
     fn a_row_read_copies_a_models_id_and_no_card() {
         let (built, filled) = (a_row_read(false), a_row_read(true));
         assert_eq!(filled, built, "ids alone against filled cards");
+    }
+}
+
+/// What a first ask for a model's pair classes copies of the prepared-input
+/// contracts of workers whose rows state no descriptor, through a host's
+/// call on the keeper of its worker objects.
+#[cfg(all(feature = "in-process", feature = "worker-host"))]
+mod pair_derivations {
+    use std::sync::Arc;
+
+    use smg_grand_central::{
+        document::Pairing,
+        engine::Role,
+        store::{MemoryStore, Registrant, WorkerFacts},
+        worker_host::{Members, Objects},
+    };
+    use smg_worker::registry::WorkerRegistry;
+
+    use super::allocations_during;
+
+    /// The allocation calls of the first ask for the pair classes of one
+    /// prefill and one decode whose rows state no descriptor, and of the
+    /// ask behind it. Each worker's labels report the transport `transport`
+    /// and state the prepared-input contract `contract`, each where one is
+    /// given. The two workers pair.
+    fn two_asks(transport: Option<&str>, contract: Option<&str>) -> [usize; 2] {
+        let store = MemoryStore::new();
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        for (name, role) in [("p", Role::Prefill), ("d", Role::Decode)] {
+            let key = format!("http://{name}:8000");
+            let label = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+            let transport = transport.map(|name| label("disaggregation_transfer_backend", name));
+            let contract = contract.map(|contract| label("sglang_prepared_key", contract));
+            let facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role,
+                engine_kind: "sglang".to_owned(),
+                models: vec!["m".to_owned()],
+                dp_size: 1,
+                labels: transport.into_iter().chain(contract).collect(),
+                ..WorkerFacts::default()
+            };
+            let laid = objects.upsert(&store, facts, Registrant::Control);
+            laid.expect("a registration");
+        }
+        let registry = objects.registry();
+        let generation = registry
+            .model_generation("m")
+            .expect("the model's generation");
+        let ask = || {
+            objects
+                .pair_classes(&generation, Pairing::Lenient)
+                .pairs(0, 0)
+        };
+        [(); 2].map(|()| {
+            let (pairs, allocations) = allocations_during(ask);
+            assert!(pairs, "one contract on both sides, or none");
+            allocations
+        })
+    }
+
+    /// Over rows that state no descriptor, the first ask for the pair
+    /// classes copies the contract of each worker that states one, once,
+    /// into the descriptor the rule reads of it: one allocation a worker. A
+    /// worker whose one pairing fact is its contract takes that descriptor
+    /// too: two a worker. The ask behind it reads the classes that stand
+    /// and allocates nothing.
+    ///
+    /// A row that states a descriptor is not counted here. Where descriptor
+    /// and worker state one contract, or neither states any, nothing is
+    /// copied. Where the two differ, the descriptor is copied whole.
+    #[test]
+    fn a_first_ask_for_the_pair_classes_copies_each_contract_once() {
+        let [bare, again] = two_asks(Some("nixl"), None);
+        let [stating, later] = two_asks(Some("nixl"), Some("c1"));
+        assert_eq!(stating, bare + 2, "a contract beside a transport");
+        let [silent, quiet] = two_asks(None, None);
+        let [alone, still] = two_asks(None, Some("c1"));
+        assert_eq!(alone, silent + 4, "a contract alone");
+        let behind = [again, later, quiet, still];
+        assert_eq!(behind, [0; 4], "an ask behind the first");
     }
 }

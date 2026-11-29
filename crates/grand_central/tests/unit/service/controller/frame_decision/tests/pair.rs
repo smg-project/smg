@@ -6,8 +6,12 @@
 use super::*;
 use crate::{
     document::spec::{Bounds, ShadowSpec},
-    engine::explain::shadow::{ShadowSide, ShadowsRead},
-    store::LeaseRefused,
+    engine::{
+        decision::PARTNERED,
+        explain::shadow::{ShadowSide, ShadowsRead},
+    },
+    store::{LeaseRefused, WorkerPatch},
+    worker_host::tests::PREPARED,
 };
 
 /// A pair at its prefill is decided over its model's two lists, and each
@@ -572,13 +576,55 @@ pub(super) fn paired_member(
     written_ready(store, objects, facts)
 }
 
+/// A ready member `name` of [`PAIRED`] on `role`'s side, as [`side_member`]
+/// lays one, whose row states no descriptor and whose labels state the
+/// prepared-input contract `contract`: the row a controller's door lays.
+fn contract_member(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    name: &str,
+    role: Role,
+    contract: &str,
+) -> WorkerId {
+    let key = format!("http://{name}:8000");
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role,
+        wire_modes: WireModes::HTTP,
+        models: vec![PAIRED.to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        labels: [(PREPARED.to_owned(), contract.to_owned())].into(),
+        ..WorkerFacts::default()
+    };
+    written_ready(store, objects, facts)
+}
+
 /// A pair's two sides pair by the classes of the document's own pairing, at
 /// the pair's first decision and at its decode call. Under the pairing of
 /// the stock plan a decode on another KV transport than the prefill's is no
-/// partner: no pick and no call names it. Under a plan that pairs on
-/// nothing every decode is a partner.
+/// partner: no pick and no call names it. Under a plan whose pairing is
+/// off every decode is a partner: no worker there states a prepared-input
+/// contract.
+///
+/// A decode whose labels state another prepared-input contract than the
+/// prefill's is no partner under either pairing, off among them. Where no
+/// decode states the prefill's, the frame is answered no pick: the shed
+/// names the stage that found no partner, and says nothing of a contract.
+///
+/// A decode's call pairs its held prefill by the class the prefill's worker
+/// has at that call: the lease keeps no pairing fact. So once the prefill's
+/// labels are patched to state another contract, the call names a decode of
+/// that contract and not the first decode, under either pairing. A defect,
+/// its cure owed: the first decode takes what the prefill prepared.
 #[test]
 fn a_pair_and_its_decode_call_pair_by_the_classes_of_the_documents_pairing() {
+    /// What lays a member that states `a` or `b` of itself: its KV
+    /// transport ([`transport_member`]) or its prepared-input contract
+    /// ([`contract_member`]).
+    type Stating = fn(&MemoryStore, &Objects<Members>, &str, Role, &str) -> WorkerId;
     let plan = |pairing: Option<&str>| {
         let plans = pairing.map_or_else(String::new, |mode| {
             format!(r#""plans": {{ "pd-pair": {{ "pairing": "{mode}" }} }},"#)
@@ -602,32 +648,81 @@ fn a_pair_and_its_decode_call_pair_by_the_classes_of_the_documents_pairing() {
     let now = Instant::now();
     let unread = Arc::new(LoadSnapshot::default());
     // The decodes the pair's first decisions name, and those its decode
-    // calls name behind the one prefill.
-    let named = |pairing: Option<&str>| {
+    // calls name behind the one prefill. That prefill and one decode state
+    // `a` by `member`, and one decode states `b`. Each decision is a pick,
+    // and each call names a decode.
+    let named = |pairing: Option<&str>, member: Stating| {
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
         store.apply(plan(pairing)).expect("above the unbound start");
-        let p = transport_member(&store, &objects, "p0", Role::Prefill, "a");
-        let same = transport_member(&store, &objects, "d0", Role::Decode, "a");
-        let other = transport_member(&store, &objects, "d1", Role::Decode, "b");
+        let p = member(&store, &objects, "p0", Role::Prefill, "a");
+        let same = member(&store, &objects, "d0", Role::Decode, "a");
+        let other = member(&store, &objects, "d1", Role::Decode, "b");
         let mut firsts = BTreeSet::new();
         let mut calls = BTreeSet::new();
         for n in 1..=32 {
             let frame = at_prefill(n, WireModes::NONE, None);
-            let first = served_pair(&store, &objects, frame, GATEWAY, now);
-            firsts.extend(pairs_of(&first).into_iter().map(|pair| pair.1));
+            let first = pairs_of(&served_pair(&store, &objects, frame, GATEWAY, now));
+            assert!(!first.is_empty(), "frame {n} is answered a pick");
+            firsts.extend(first.into_iter().map(|pair| pair.1));
             let frame = at_call(n, LeaseId(1), WireModes::NONE, None);
             let (asked, given) = ((GATEWAY, now), (&unread, None));
             let call = served_call(&store, &objects, frame, asked, (p, None), given);
-            calls.extend(pairs_of(&call).into_iter().map(|pair| pair.1));
+            let call = pairs_of(&call);
+            assert!(!call.is_empty(), "call {n} names a decode");
+            calls.extend(call.into_iter().map(|pair| pair.1));
         }
         ([firsts, calls], same, other)
     };
-    let (sides, same, _) = named(None);
+    let (sides, same, _) = named(None, transport_member);
     assert_eq!(sides, [BTreeSet::from([same]), BTreeSet::from([same])]);
-    let (sides, same, other) = named(Some("off"));
+    let (sides, same, other) = named(Some("off"), transport_member);
     let both = BTreeSet::from([same, other]);
     assert_eq!(sides, [both.clone(), both]);
+
+    for pairing in [None, Some("off")] {
+        // Two contracts: the decode that states the prefill's, alone.
+        let (sides, same, _) = named(pairing, contract_member);
+        let one = [BTreeSet::from([same]), BTreeSet::from([same])];
+        assert_eq!(sides, one, "{pairing:?}");
+        // No decode states the prefill's contract: no pick.
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store.apply(plan(pairing)).expect("above the unbound start");
+        contract_member(&store, &objects, "p0", Role::Prefill, "a");
+        contract_member(&store, &objects, "d1", Role::Decode, "b");
+        let frame = at_prefill(1, WireModes::NONE, None);
+        let answer = served_pair(&store, &objects, frame, GATEWAY, now);
+        let shed = Some((ShedReason::NoEndpoints, PARTNERED));
+        assert_eq!(shed_of(&answer), shed, "{pairing:?}");
+
+        // A contract patched between a pair's first decision and its
+        // decode's call. The prefill and its first decode state `a`. The
+        // prefill's labels then state `b`, and a decode of `b` joins: the
+        // call names that decode alone.
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store.apply(plan(pairing)).expect("above the unbound start");
+        let p = contract_member(&store, &objects, "p0", Role::Prefill, "a");
+        let first = contract_member(&store, &objects, "d0", Role::Decode, "a");
+        let frame = at_prefill(1, WireModes::NONE, None);
+        let sent = pairs_of(&served_pair(&store, &objects, frame, GATEWAY, now));
+        assert_eq!(BTreeSet::from_iter(sent), BTreeSet::from([(p, first)]));
+        let row = objects.read_row(p).expect("the prefill's row");
+        let patch = WorkerPatch {
+            labels: Some([(PREPARED.to_owned(), "b".to_owned())].into()),
+            ..WorkerPatch::default()
+        };
+        let patched = objects.patch(&store, row.id, patch, row.revision);
+        assert!(patched.is_some(), "the store takes the patch");
+        let later = contract_member(&store, &objects, "d1", Role::Decode, "b");
+        let frame = at_call(1, LeaseId(1), WireModes::NONE, None);
+        let (asked, given) = ((GATEWAY, now), (&unread, None));
+        let held = (p, Some((first, 0)));
+        let call = pairs_of(&served_call(&store, &objects, frame, asked, held, given));
+        let called = BTreeSet::from_iter(call);
+        assert_eq!(called, BTreeSet::from([(p, later)]), "{pairing:?}");
+    }
 }
 
 /// A ready member `name` of [`PAIRED`] on `role`'s side, on the gRPC wire,

@@ -7,7 +7,7 @@ use std::{
 use super::*;
 use crate::{
     service::replication::tests::ascends,
-    store::{Registrant, WorkerFacts},
+    store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
 };
 
 thread_local! {
@@ -181,10 +181,12 @@ fn a_slot_is_at_most_120_bytes_and_a_membership_row_stands_apart() {
     // The log's bound in bytes is told from these: a ring's slots, and
     // apart from its slot a membership event's rows (two for a
     // replacement), each with its strings. A provider's key stands
-    // apart from its row, behind a pointer's two counts.
+    // apart from its row, behind a pointer's two counts. A pairing
+    // descriptor stands apart from its row too.
     assert!(size_of::<Entry>() <= 120);
     assert!(size_of::<WorkerRow>() <= 376);
     assert!(size_of::<crate::store::ProviderKey>() + 2 * size_of::<usize>() <= 64);
+    assert!(size_of::<PairingDescriptor>() <= 192);
 }
 
 #[test]
