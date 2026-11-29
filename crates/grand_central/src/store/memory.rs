@@ -37,7 +37,9 @@ use crate::{
             LeaseState, LeasesStore, Sides, WorkerSlot,
         },
         membership::same_worker,
-        snapshot::{left_models, micros, OutsideLists, StoreSnapshot, Writer, PUBLISH_WINDOW},
+        snapshot::{
+            as_stated, left_models, micros, OutsideLists, StoreSnapshot, Writer, PUBLISH_WINDOW,
+        },
         workers::{MembershipChange, WorkerFacts, WorkerRow, WorkerStatus, WorkersStore},
         GatewayId, StaleGeneration,
     },
@@ -173,13 +175,22 @@ impl MemoryStore {
     /// instant never ends: a build is then paid by the ask
     /// alone ([`MemoryStore::publish_now`]).
     pub fn with_publish_window(window: Duration) -> Self {
+        Self::built(window, as_stated)
+    }
+
+    /// A store with no member and no journal, whose publication window is
+    /// `window` ([`Self::with_publish_window`]). Its writer is made with
+    /// `runtime_name`: for the store's life, each member's runtime name is
+    /// read through it before a generation's list of engine families is
+    /// asked for the name ([`Self::outside_lists`]).
+    fn built(window: Duration, runtime_name: fn(&str) -> &str) -> Self {
         let now = Instant::now();
         // An hour before the store was made, where the host's clock reaches
         // that far: a sample older than the store keeps an instant of its
         // own.
         let history = Duration::from_millis(u64::from(LOAD_REPORT_CLOCK_HISTORY_MS));
         let origin = now.checked_sub(history).unwrap_or(now);
-        let writer = Writer::new(window, origin);
+        let writer = Writer::new(window, origin, runtime_name);
         let world = ArcSwap::new(writer.world());
         // The leases' file writes the counts the writer's shapes name, and
         // a membership write gives a joining member its slot in them.
@@ -204,28 +215,30 @@ impl MemoryStore {
     /// status, and the term), each inside the write's own critical
     /// section: a store a standby or a watcher of its rows can follow.
     pub fn journaled(journal: Arc<dyn Journal>) -> Self {
-        let mut store = Self::default();
-        store.workers.get_mut().journal = Some(Arc::clone(&journal));
-        store.journal = Some(journal);
-        store
+        Self::default().telling(journal)
     }
 
-    /// The store, reading each member's runtime name through `read` before
-    /// it asks a generation's list of engine families for the name
-    /// ([`Self::outside_lists`]): its host's reading of a name, in place of
-    /// the row's own text. A store built without the call compares the
-    /// name as the row states it. `read` is asked about each member the
-    /// store reads under lists that name an engine family, whatever the
-    /// row states.
-    ///
-    /// For a store with no member, as its host builds it. What a member
-    /// read before the call stands until the member is read again: where
-    /// its row moves, where a generation of other lists is applied, or
-    /// where a snapshot is restored.
+    /// A journaled store ([`Self::journaled`]) that reads each member's
+    /// runtime name through `read` before it asks a generation's list of
+    /// engine families for the name ([`Self::outside_lists`]): its host's
+    /// reading of a name, in place of the row's own text. `read` is asked
+    /// about each member the store reads under lists that name an engine
+    /// family, whatever the row states. A store of another maker compares
+    /// the name as the row states it.
     #[cfg(feature = "controller")]
-    #[must_use]
-    pub(crate) fn with_runtime_names(mut self, read: fn(&str) -> &str) -> Self {
-        self.loads.get_mut().writer.read_runtime_names_by(read);
+    pub(crate) fn journaled_with_runtime_names(
+        journal: Arc<dyn Journal>,
+        read: fn(&str) -> &str,
+    ) -> Self {
+        Self::built(PUBLISH_WINDOW, read).telling(journal)
+    }
+
+    /// The store, telling `journal` its replicated writes
+    /// ([`Self::journaled`]): a maker's last step, on a store that holds
+    /// no member yet.
+    fn telling(mut self, journal: Arc<dyn Journal>) -> Self {
+        self.workers.get_mut().journal = Some(Arc::clone(&journal));
+        self.journal = Some(journal);
         self
     }
 

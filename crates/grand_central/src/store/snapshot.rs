@@ -640,7 +640,7 @@ impl Held {
 
 /// A member's runtime name as its row states it: how a store reads the name
 /// where its host handed it no reading of its own.
-fn as_stated(runtime: &str) -> &str {
+pub(super) fn as_stated(runtime: &str) -> &str {
     runtime
 }
 
@@ -710,8 +710,9 @@ pub(super) struct Writer {
     /// The standing members outside the standing generation's lists.
     outside: OutsideLists,
     /// How a member's runtime name is read before the list of engine
-    /// families is asked for it: as the row states it ([`as_stated`]),
-    /// unless the store was built with its host's own reading.
+    /// families is asked for it, as the writer was made with it
+    /// ([`Self::new`]): as the row states it ([`as_stated`]), unless the
+    /// store was built with its host's own reading.
     runtime_name: fn(&str) -> &str,
     /// What each member reads under the standing generation's lists, in id
     /// order, beside the revision of its row it was read at. A
@@ -733,8 +734,10 @@ pub(super) struct Writer {
 
 impl Writer {
     /// The write side of a store with no member, whose clock starts at
-    /// `origin`.
-    pub(super) fn new(window: Duration, origin: Instant) -> Self {
+    /// `origin`. It reads a member's runtime name through `runtime_name`
+    /// before it asks a list of engine families for the name
+    /// ([`Held::read`]), for the writer's life.
+    pub(super) fn new(window: Duration, origin: Instant, runtime_name: fn(&str) -> &str) -> Self {
         Self {
             window,
             origin,
@@ -749,22 +752,12 @@ impl Writer {
             spec: Arc::new(Applied::unbound(origin)),
             retired: None,
             outside: OutsideLists::default(),
-            runtime_name: as_stated,
+            runtime_name,
             listed: Vec::new(),
             listed_spare: Vec::new(),
             last_window: None,
             owed: None,
         }
-    }
-
-    /// Read a member's runtime name through `read` from here on, before the
-    /// list of engine families is asked for it. For a writer with no
-    /// member: what a member read before the call stands until the member
-    /// is read again ([`Self::relist`], [`Self::list`],
-    /// [`Self::clear_listed`]).
-    #[cfg(feature = "controller")]
-    pub(super) fn read_runtime_names_by(&mut self, read: fn(&str) -> &str) {
-        self.runtime_name = read;
     }
 
     /// The store's counts of the leases on file, for the leases' file to

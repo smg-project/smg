@@ -471,7 +471,9 @@ fn a_store_built_with_no_reading_holds_a_runtime_name_as_its_row_states_it() {
 /// is read under lists that name an engine family, whatever the member's
 /// row states, and asks the list for what the reading answers. The case
 /// reads members at an apply of other lists and at a build that holds a
-/// new row. Under lists of zones alone the store asks for no name.
+/// new row. Under lists of zones alone the store asks for no name. The
+/// case's store comes from the one maker that takes a reading, so it
+/// tells a journal: the case reads nothing of it.
 #[cfg(feature = "controller")]
 #[test]
 fn a_reading_is_asked_once_a_member_read_under_lists_that_name_a_family() {
@@ -493,7 +495,7 @@ fn a_reading_is_asked_once_a_member_read_under_lists_that_name_a_family() {
         zone: Some("west".to_owned()),
         ..facts(key, 1)
     };
-    let store = MemoryStore::new().with_runtime_names(counted);
+    let store = MemoryStore::journaled_with_runtime_names(Arc::new(Log::new(8)), counted);
     apply_lists(&store, 1, &["east"], &[]);
     store.upsert(member("http://a:8000"));
     store.upsert(member("http://b:8000"));
@@ -529,30 +531,27 @@ fn a_reading_is_asked_once_a_member_read_under_lists_that_name_a_family() {
     assert_eq!(store.outside_lists().engines, 3);
 }
 
-/// A reading handed to a store that holds members is asked at their next
-/// read. What a member read before the call stands until then: here until
-/// a generation of other lists is applied.
+/// The maker that takes a reading makes the store that
+/// [`MemoryStore::journaled`] makes, but for the reading. It holds one
+/// file of leases until its host lays more, and it tells its journal a
+/// registration.
 #[cfg(feature = "controller")]
 #[test]
-fn a_reading_handed_to_a_store_that_holds_members_is_asked_at_their_next_read() {
-    // A reading that takes every name for one family.
-    fn listed(_: &str) -> &str {
-        "family-a"
+fn the_maker_that_takes_a_reading_makes_a_journaled_store_of_one_lease_file() {
+    // A reading that hands a name back as it stands.
+    fn stated(name: &str) -> &str {
+        name
     }
-    let store = MemoryStore::new();
-    apply_lists(&store, 1, &[], &["family-a"]);
-    store.upsert(WorkerFacts {
-        engine_kind: "family-b".to_owned(),
-        ..facts("http://a:8000", 1)
-    });
-    store.publish_now();
-    assert_eq!(store.outside_lists().engines, 1);
-    // The member's last read stands behind the call.
-    let store = store.with_runtime_names(listed);
-    assert_eq!(store.outside_lists().engines, 1);
-    // An apply of other lists reads the member again, by the reading.
-    apply_lists(&store, 2, &[], &["family-a", "family-c"]);
-    assert_eq!(store.outside_lists().engines, 0);
+    let log = Arc::new(Log::new(8));
+    let journal: Arc<Log> = Arc::clone(&log);
+    let store = MemoryStore::journaled_with_runtime_names(journal, stated);
+    assert_eq!(store.decision_slots(), 1);
+    let told = log.head().seq;
+    store.upsert(facts("http://a:8000", 1));
+    assert!(
+        log.head().seq > told,
+        "the journal is told the registration"
+    );
 }
 
 /// What an apply holds the store's two locks for, measured. Three instants

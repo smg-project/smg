@@ -106,8 +106,9 @@ pub(crate) fn journaled(
 /// the store with a file of leases a decider, `deciders` of them
 /// ([`MemoryStore::with_decision_slots`]): the one place the two are built.
 /// The store reads a member's runtime name as the replica's worker host
-/// does ([`MemoryStore::with_runtime_names`]), so a leader and a standby
-/// count the members outside a list of engine families by one reading.
+/// does ([`MemoryStore::journaled_with_runtime_names`]), so a leader and
+/// a standby count the members outside a list of engine families by one
+/// reading.
 ///
 /// The log tells one listener, and that listener is made here: one
 /// callback that wakes the feed's one task. The callback runs on the
@@ -132,9 +133,8 @@ pub(super) fn journaled_at(
     };
     let feed = watch_workers::Feed::of(Arc::new(log), landed);
     let journal: Arc<dyn Journal> = Arc::<Log>::clone(&feed.log);
-    let store = MemoryStore::journaled(journal)
-        .with_runtime_names(runtime)
-        .with_decision_slots(deciders);
+    let store =
+        MemoryStore::journaled_with_runtime_names(journal, runtime).with_decision_slots(deciders);
     (Arc::new(store), feed)
 }
 
