@@ -160,7 +160,7 @@ impl WireWriter {
 
     /// The writer of `table` narrowed to `dtype`, through the tables alone:
     /// for values no [`PixelNorm`] describes.
-    fn of_table(table: &[[f32; 256]; 3], dtype: EncoderDtype) -> Option<Self> {
+    pub(crate) fn of_table(table: &[[f32; 256]; 3], dtype: EncoderDtype) -> Option<Self> {
         let half = |convert: fn(f32) -> u16| Self::Half {
             tables: Box::new(table.map(|channel| channel.map(convert))),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

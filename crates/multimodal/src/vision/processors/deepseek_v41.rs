@@ -423,8 +423,10 @@ fn value_table() -> [f32; 256] {
 /// less 127.5, over 127.5, the same for the three channels. In `f32` it
 /// rounds once where the reference rounds twice, so half of its `float32`
 /// values are not the reference's; narrowed to `bfloat16` or `float16`,
-/// every byte's value is the reference's value narrowed, which is why the
-/// one-pass wire is written in those two dtypes only.
+/// every byte's value is the reference's value narrowed. So the one-pass
+/// wire is written with this normalization in those two dtypes, and with
+/// [`value_table`] itself in `float32`; it names this normalization in all
+/// three.
 fn wire_norm(patch_size: usize) -> PixelNorm {
     PixelNorm {
         scale: 1.0,
@@ -527,20 +529,26 @@ impl VisionPreProcessor for DeepseekV41Processor {
         Ok(with_spans(images, &plans, encoder_input.into()))
     }
 
-    /// The batch written once in `dtype` through the crate's writer, for
-    /// `bfloat16` and `float16`: every byte's value there is the float
-    /// path's value narrowed. `None` for `float32`, where the values of the
-    /// normalization a wire carries are not the reference's (the two-pass
-    /// path serves them), and for `uint8` (the processor emits floats).
+    /// The batch written once in `dtype` through the crate's writer. For
+    /// `bfloat16` and `float16` the writer is that of the normalization the
+    /// wire carries: every byte's value there is the float path's value
+    /// narrowed. In `float32` the values of that normalization are not the
+    /// reference's, so the writer is that of `value_table` itself: every
+    /// element is the four bytes of the float path's value, and neither the
+    /// float tensor nor its copy into bytes is made. `None` for `uint8` (the
+    /// processor emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        if !matches!(dtype, EncoderDtype::BFloat16 | EncoderDtype::Float16) {
-            return None;
-        }
-        let writer = WireWriter::new(&wire_norm(self.patch_size), dtype)?;
+        let writer = match dtype {
+            EncoderDtype::BFloat16 | EncoderDtype::Float16 => {
+                WireWriter::new(&wire_norm(self.patch_size), dtype)?
+            }
+            EncoderDtype::Float32 => WireWriter::of_table(&[value_table(); 3], dtype)?,
+            EncoderDtype::Uint8 => return None,
+        };
         Some(self.preprocess_into_wire(images, dtype, &writer))
     }
 
@@ -772,8 +780,10 @@ mod tests {
     /// The one-pass wire against the two-pass bytes (`preprocess`, then the
     /// write in the wire's dtype): single images and a batch of different
     /// sizes, resized and padded (640x480, 1920x1080, 96x48) and at the
-    /// plan's own size (546x546), in both dtypes the wire is written in.
-    /// The outputs beside the patches are the two-pass path's.
+    /// plan's own size (546x546), in the three dtypes the wire is written
+    /// in: the two narrow ones and `float32`, whose wire holds the four
+    /// bytes of every value of the float tensor. The outputs beside the
+    /// patches are the two-pass path's.
     #[test]
     fn the_wire_equals_the_two_pass_bytes() {
         let processor = DeepseekV41Processor::new();
@@ -785,7 +795,11 @@ mod tests {
         ];
         let own_size = processor.plan_image_grid(546, 546);
         assert_eq!((own_size.best_width, own_size.best_height), (546, 546));
-        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
             for refs in [
                 vec![&images[0]],
                 vec![&images[3]],
@@ -843,12 +857,14 @@ mod tests {
         }
     }
 
-    /// Why the wire is written in two dtypes only. Narrowed to `bfloat16` or
-    /// `float16`, the writer's value of every byte is the float path's value
-    /// narrowed. In `float32` the normalization a wire carries rounds once
-    /// where the reference rounds twice, and half of the bytes differ: that
-    /// dtype is left to the two-pass path, as `uint8` is (the processor
-    /// emits floats). The empty batch answers as `preprocess` does.
+    /// Why the `float32` wire is written with the float path's own table.
+    /// Narrowed to `bfloat16` or `float16`, the writer's value of every byte
+    /// is the float path's value narrowed. In `float32` the normalization a
+    /// wire carries rounds once where the reference rounds twice, and half
+    /// of the bytes differ: the writer of that dtype is the one of the float
+    /// path's table, which writes the four bytes of its every value. `uint8`
+    /// is not offered (the processor emits floats). The empty batch answers
+    /// as `preprocess` does.
     #[test]
     fn the_wire_is_written_only_where_its_values_are_the_float_paths() {
         let processor = DeepseekV41Processor::new();
@@ -880,13 +896,21 @@ mod tests {
             "float32 values that are not the reference's"
         );
 
-        let image = gradient(64, 48, 1);
-        for dtype in [EncoderDtype::Float32, EncoderDtype::Uint8] {
-            assert!(
-                processor.preprocess_wire(&[&image], dtype).is_none(),
-                "{dtype}"
-            );
+        let own = WireWriter::of_table(&[reference; 3], EncoderDtype::Float32).unwrap();
+        let expected: Vec<u8> = reference
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        for channel in 0..3 {
+            let mut written = [0u8; 1024];
+            own.write_channel(&mut written, &pixels, channel);
+            assert!(written[..] == expected[..], "float32, channel {channel}");
         }
+
+        let image = gradient(64, 48, 1);
+        assert!(processor
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
         assert!(matches!(
             processor.preprocess_wire(&[], EncoderDtype::BFloat16),
             Some(Err(TransformError::EmptyBatch))
