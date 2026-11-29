@@ -36,6 +36,7 @@ mod leaves;
 mod placement_map;
 mod places;
 mod record;
+mod standing;
 mod stated;
 mod string_tree;
 mod table;
@@ -924,10 +925,16 @@ impl Bed {
         facts: &RequestFacts<'_>,
         phase: Phase,
     ) -> (Vec<AffinityFacts>, Option<PrefixRead>) {
-        let mut filled = vec![AffinityFacts {
+        // The thread's copy stands for no table and holds an entry of
+        // another fill: the fill writes over it.
+        let stale = AffinityFacts {
             overlap_blocks: 99,
             ..AffinityFacts::default()
-        }];
+        };
+        let mut filled = Column {
+            entries: vec![stale],
+            ..Column::default()
+        };
         let read = column(
             &self.affinity,
             &self.pool,
@@ -938,7 +945,7 @@ impl Bed {
             facts,
             &mut filled,
         );
-        (filled, read)
+        (filled.rows().to_vec(), read)
     }
 }
 
@@ -3187,7 +3194,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
         } else {
             (&prefills.pool, &prefills.spec)
         };
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &prefills.affinity,
             pool,
@@ -3199,7 +3206,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
             &mut filled,
         );
         let read = read.expect("the record speaks for the third prefill");
-        (filled, read, pool)
+        (filled.rows().to_vec(), read, pool)
     };
     let record = |(filled, read, pool): (Vec<AffinityFacts>, PrefixRead, &PoolAffinity)| {
         record_by_column(pool, Phase::Prefill, &facts, read, &filled, prefills.ids[1]);
@@ -3291,7 +3298,7 @@ fn a_decode_asked_alone_reads_no_record_beside_a_pairs_side() {
         ..paired
     };
     let side = || {
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &decodes.affinity,
             &decodes.pool,
@@ -3302,7 +3309,8 @@ fn a_decode_asked_alone_reads_no_record_beside_a_pairs_side() {
             &paired,
             &mut filled,
         );
-        (filled, read.expect("the record speaks to the side"))
+        let read = read.expect("the record speaks to the side");
+        (filled.rows().to_vec(), read)
     };
     let holds = || held(&side().0);
 
@@ -3399,7 +3407,7 @@ fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
         ..paired
     };
     let side = || {
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &decodes.affinity,
             &decodes.pool,
@@ -3410,7 +3418,8 @@ fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
             &paired,
             &mut filled,
         );
-        (filled, read.expect("the record speaks to the side"))
+        let read = read.expect("the record speaks to the side");
+        (filled.rows().to_vec(), read)
     };
     let holds = || held(&side().0);
 
@@ -4376,12 +4385,13 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
     let record = table.record.as_ref().expect("the model's record");
     assert_eq!(record.predictor.read().len(), 4, "the text's four windows");
     let reads = |prompt: &PromptHashes| {
-        let (mut buffers, mut column) = (Buffers::new(), Vec::new());
+        let (mut buffers, mut column) = (Buffers::new(), Column::default());
         let read = table.fill(
             &request(prompt, 7, NOW),
             table.alone,
             &mut buffers,
             &mut column,
+            table.column.len(),
         );
         (read.is_some(), buffers.keys.len())
     };

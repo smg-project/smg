@@ -1097,12 +1097,17 @@ struct Table {
     /// One entry a worker of the list, in the list's order: its age at the
     /// read, the blocks the index held for it and what they gained since
     /// its admission, and nothing held. A decision that takes a column
-    /// copies it, brings the ages to its own instant and writes its
-    /// request's holders over it. A decision reads these here, and not from
-    /// the index and the worker objects, because that costs a lookup a
-    /// worker where this costs one copy of the list. Empty where the stages
+    /// reads a copy its thread keeps ([`Column`]): the ages brought to its
+    /// own instant and its request's holders written over it. A decision
+    /// reads these here, and not from the index and the worker objects,
+    /// because that costs a lookup a worker where this costs a thread one
+    /// copy of the list while the table stands. Empty where the stages
     /// read no affinity.
     column: Box<[AffinityFacts]>,
+    /// The table's own number among every table this process read, never
+    /// zero and never given twice: a thread's copy of the column says by it
+    /// which table it stands for ([`Column::stand`]).
+    serial: u64,
     /// The model's index of cache events, where its host handed one. It is
     /// kept while it holds no block too: its word is asked again where a
     /// decision takes the table ([`Self::stands_by_index`]).
@@ -1265,6 +1270,10 @@ fn millis(micros: u64) -> u32 {
     u32::try_from(micros / 1_000).unwrap_or(u32::MAX)
 }
 
+/// How many tables this process has read: the next table's number is one
+/// more ([`Table::serial`]).
+static TABLES_READ: AtomicU64 = AtomicU64::new(0);
+
 /// A count as a row's 32 bits, saturating.
 fn count(blocks: usize) -> u32 {
     u32::try_from(blocks).unwrap_or(u32::MAX)
@@ -1321,6 +1330,7 @@ impl Table {
             reads,
             states: engine.profile_reads_affinity(model, phase),
             column: Box::default(),
+            serial: TABLES_READ.fetch_add(1, Ordering::Relaxed) + 1,
             index: None,
             holds: false,
             decides: false,
@@ -2183,9 +2193,13 @@ impl Table {
         warming.sort_unstable();
     }
 
-    /// Fills `column`, one entry a worker of the list in the list's order:
-    /// what the table read of each worker, its age brought to the request's
-    /// instant, and over it what the request's holders hold.
+    /// Fills `column`, one entry a worker of the list of `rows` workers in
+    /// the list's order: what the table read of each worker, its age
+    /// brought to the request's instant, and over it what the request's
+    /// holders hold. The thread's copy of the table's column stands from
+    /// its last decision where that decision took this table
+    /// ([`Column::stand`]): the list is copied once a thread while the
+    /// table stands, and not once a decision.
     ///
     /// The index says what the rows it speaks for hold, every holder with
     /// its own depth, in one lookup. The record of sent prefixes says it
@@ -2207,7 +2221,8 @@ impl Table {
         facts: &RequestFacts<'_>,
         alone: bool,
         buffers: &mut Buffers,
-        column: &mut Vec<AffinityFacts>,
+        column: &mut Column,
+        rows: usize,
     ) -> Option<PrefixRead> {
         let Buffers {
             kept,
@@ -2216,14 +2231,8 @@ impl Table {
             waiting,
             ..
         } = buffers;
-        column.clear();
-        column.extend_from_slice(&self.column);
         let later = millis(facts.now_micros.saturating_sub(self.read_at));
-        if later > 0 {
-            for entry in column.iter_mut() {
-                entry.admitted_age_ms = entry.admitted_age_ms.saturating_add(later);
-            }
-        }
+        column.stand(self.serial, &self.column, rows, later);
         if facts.block_hashes.is_empty() {
             return None;
         }
@@ -2235,7 +2244,7 @@ impl Table {
                 facts.block_hashes,
                 facts.block_size,
                 &self.within,
-                column.len(),
+                self.column.len(),
                 &mut |_| 0,
                 kept,
             );
@@ -2246,7 +2255,7 @@ impl Table {
             }
             for &(number, blocks) in kept.iter() {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
-                if let Some(entry) = column.get_mut(row as usize) {
+                if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
                 }
             }
@@ -2259,7 +2268,7 @@ impl Table {
             let Some(row) = self.spoken_row(id, facts.hash_kind, alone) else {
                 continue;
             };
-            if let Some(entry) = column.get_mut(row as usize) {
+            if let Some(entry) = column.write(row) {
                 entry.predicted_blocks = blocks;
             }
         }
@@ -2277,6 +2286,119 @@ fn is_set(mask: &[u64], at: usize) -> bool {
 /// every row is, for a request that states none.
 fn among(places: Option<&[u32]>, row: u32) -> bool {
     places.is_none_or(|places| places.binary_search(&row).is_ok())
+}
+
+/// One list's column as a thread keeps it from one decision to the next:
+/// the copy of a table's column a decision reads ([`Table::fill`]). The
+/// copy stands while the thread's next decision takes the same table: that
+/// decision puts back the rows the last request's holders were written
+/// into and moves every age by the time since, where it once copied the
+/// list again. A decision that takes another table, a list of another
+/// length or an earlier instant copies the table's column whole.
+///
+/// The entries a decision reads are the ones a copy made at its own
+/// instant holds: a row put back is the table's own entry at the age the
+/// copy stood at, and an age moved twice has moved by the sum, the adds
+/// saturating as one add does.
+#[derive(Debug, Default)]
+pub(super) struct Column {
+    /// One entry a row of the list the last fill was asked for.
+    entries: Vec<AffinityFacts>,
+    /// The table the entries stand for ([`Table::serial`]): zero for none.
+    of: u64,
+    /// How many of the table's entries stand at the head of `entries`: the
+    /// rows behind them hold nothing, as a list longer than its table's
+    /// column reads.
+    read: usize,
+    /// The milliseconds past the table's read the entries' ages stand at.
+    later: u32,
+    /// The rows the last fill wrote what its request's holders hold into.
+    wrote: Vec<u32>,
+    /// Whether the thread's last decision read the column: a side whose
+    /// phase reads no affinity shows no row ([`Self::rest`]).
+    shown: bool,
+}
+
+impl Column {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            of: 0,
+            read: 0,
+            later: 0,
+            wrote: Vec::new(),
+            shown: false,
+        }
+    }
+
+    /// The rows the thread's last decision read here: none where its side
+    /// read no affinity.
+    pub(super) fn rows(&self) -> &[AffinityFacts] {
+        if self.shown {
+            &self.entries
+        } else {
+            &[]
+        }
+    }
+
+    /// Shows no row to a decision whose side reads no affinity. The copy
+    /// stands on: nothing is cleared.
+    pub(super) fn rest(&mut self) {
+        self.shown = false;
+    }
+
+    /// Brings the entries to the column of the table numbered `serial`,
+    /// `table`, for a list of `rows` workers, each age `later`
+    /// milliseconds past the table's read, and nothing of a request
+    /// written. A row past the table's column holds nothing, just
+    /// admitted, and an entry past the list is dropped.
+    fn stand(&mut self, serial: u64, table: &[AffinityFacts], rows: usize, later: u32) {
+        self.shown = true;
+        let stands = self.of == serial && self.entries.len() == rows && self.later <= later;
+        if stands {
+            // The rows the last request's holders were written into, put
+            // back as the copy held them: the table's entry, at the age
+            // the copy stands at.
+            let aged = self.later;
+            for &row in &self.wrote {
+                let at = row as usize;
+                if let (Some(entry), Some(read)) = (self.entries.get_mut(at), table.get(at)) {
+                    *entry = AffinityFacts {
+                        admitted_age_ms: read.admitted_age_ms.saturating_add(aged),
+                        ..*read
+                    };
+                }
+            }
+            Self::age(&mut self.entries[..self.read], later - aged);
+        } else {
+            self.entries.clear();
+            self.entries.extend_from_slice(table);
+            Self::age(&mut self.entries, later);
+            self.entries.resize(rows, AffinityFacts::default());
+            self.of = serial;
+            self.read = table.len().min(rows);
+        }
+        self.later = later;
+        self.wrote.clear();
+    }
+
+    /// Moves every age of `entries` on by `by` milliseconds, saturating.
+    fn age(entries: &mut [AffinityFacts], by: u32) {
+        if by > 0 {
+            for entry in entries {
+                entry.admitted_age_ms = entry.admitted_age_ms.saturating_add(by);
+            }
+        }
+    }
+
+    /// The entry of `row` for a write of what a request's holder holds,
+    /// noted so that the thread's next decision puts the row back; none
+    /// for a row the table's column does not hold or the list has lost.
+    fn write(&mut self, row: u32) -> Option<&mut AffinityFacts> {
+        let entry = self.entries[..self.read].get_mut(row as usize)?;
+        self.wrote.push(row);
+        Some(entry)
+    }
 }
 
 /// A naming's buffers, the calling thread's own across decisions.
@@ -2298,7 +2420,7 @@ struct Buffers {
     within: Vec<u64>,
     /// The column a single decision is handed where its profile is named
     /// no row.
-    column: Vec<AffinityFacts>,
+    column: Column,
     waiting: Waiting,
 }
 
@@ -2313,7 +2435,7 @@ impl Buffers {
             picked: Vec::new(),
             live: Vec::new(),
             within: Vec::new(),
-            column: Vec::new(),
+            column: Column::new(),
             waiting: Waiting::new(),
         }
     }
@@ -2858,7 +2980,7 @@ fn column(
     ids: &[WorkerId],
     phase: Phase,
     facts: &RequestFacts<'_>,
-    column: &mut Vec<AffinityFacts>,
+    column: &mut Column,
 ) -> Option<PrefixRead> {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
@@ -2870,15 +2992,14 @@ fn column(
         phase,
         now: facts.now_micros,
     };
-    let read = with_buffers(|buffers| {
-        pool.with_table(&asked, |table| {
-            table.fill(facts, table.side_alone, buffers, column)
-        })
-    });
     // The table of a place whose stages read no affinity holds an empty
-    // column: every worker reads as holding nothing, just admitted.
-    column.resize(workers.len(), AffinityFacts::default());
-    read
+    // column: the fill is asked for an entry a worker of the list, and
+    // every worker reads as holding nothing, just admitted.
+    with_buffers(|buffers| {
+        pool.with_table(&asked, |table| {
+            table.fill(facts, table.side_alone, buffers, column, workers.len())
+        })
+    })
 }
 
 /// One list of a pair, as its side's column is read from it: what is kept
@@ -2906,8 +3027,8 @@ pub(super) struct SideList<'a> {
 /// Each side whose phase reads affinity is handed its own list's column,
 /// read at the side's phase and by the side's own profile's word of the
 /// record ([`column()`]), which the list's table read. A side whose phase
-/// reads none pays one test and keeps an empty column. `decide` is the
-/// decision over the two columns.
+/// reads none pays one test and is shown an empty column ([`Column::rest`]).
+/// `decide` is the decision over the two columns.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
 /// the prefills' column and ahead of each side's word and write: a pair
@@ -2941,19 +3062,20 @@ pub(super) fn decide_by_columns<'a>(
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
-    columns: &mut [Vec<AffinityFacts>; 2],
+    columns: &mut [Column; 2],
     sends_to: impl Fn(&Target) -> bool,
     decide: impl FnOnce(&[AffinityFacts], &[AffinityFacts]) -> Decision,
     turn: impl FnOnce(&mut Decision, &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
-    let fill = |list: SideList<'_>, phase, column_of: &mut Vec<AffinityFacts>| {
+    let fill = |list: SideList<'_>, phase, column_of: &mut Column| {
         let SideList { pool, workers, ids } = list;
         column(affinity, pool, spec, workers, ids, phase, facts, column_of)
     };
     let [prefill_column, decode_column] = columns;
-    prefill_column.clear();
-    decode_column.clear();
+    // A side that reads no affinity shows no row: its copy stands on.
+    prefill_column.rest();
+    decode_column.rest();
     let prefill_read = match &prefill {
         Some(list) if reads(Phase::Prefill) => fill(list(), Phase::Prefill, prefill_column),
         _ => None,
@@ -2963,6 +3085,7 @@ pub(super) fn decide_by_columns<'a>(
     } else {
         None
     };
+    let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
     let mut decision = decide(prefill_column, decode_column);
     turn(&mut decision, prefill_column);
     let told = |side| lease_events::stages_hear(&decision, side);
@@ -3601,13 +3724,18 @@ impl Table {
         // The column leaves the buffers while the fill writes the others.
         // A single decision reads by the word its table read.
         let mut column = mem::take(&mut buffers.column);
-        let read = self.fill(facts, self.alone, buffers, &mut column);
+        let read = self.fill(facts, self.alone, buffers, &mut column, self.column.len());
         let mut decision = decide(&mut RequestFacts {
-            affinity: &column,
+            affinity: column.rows(),
             ..*facts
         });
         if self.states {
-            state(&mut decision, Feed::Column(&column), facts, self.block);
+            state(
+                &mut decision,
+                Feed::Column(column.rows()),
+                facts,
+                self.block,
+            );
         }
         buffers.column = column;
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
@@ -3618,7 +3746,7 @@ impl Table {
         let Some(target) = sent.filter(|to| self.recorded(kind, alone, Some(to.position))) else {
             return decision;
         };
-        let sent = buffers.column.get(target.position as usize);
+        let sent = buffers.column.rows().get(target.position as usize);
         let held = sent.is_some_and(|sent| read.found(sent));
         if record.repeats(read.read, held) {
             buffers.waiting.write_on(read.read.tick);

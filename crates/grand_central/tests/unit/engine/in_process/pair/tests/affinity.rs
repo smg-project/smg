@@ -993,18 +993,21 @@ fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
     assert_eq!(decodes.len(), 4, "{decodes:?}");
 }
 
-/// How many entries each of the calling thread's two columns holds, the
+/// How many entries each of the calling thread's two columns shows, the
 /// prefills' first, as its last decision of a pair left them.
 fn column_lengths() -> [usize; 2] {
-    BUFFERS.with(|buffers| buffers.borrow().columns.each_ref().map(Vec::len))
+    BUFFERS.with(|buffers| {
+        let columns = &buffers.borrow().columns;
+        columns.each_ref().map(|column| column.rows().len())
+    })
 }
 
-/// A side whose phase reads no affinity keeps an empty column: its fill
+/// A side whose phase reads no affinity is shown an empty column: its fill
 /// stops at one test. The side that reads holds an entry a worker of its
 /// list. The first three decisions run on one thread: each side's column
 /// goes from read to not read once, and what the decision before left in
-/// it is emptied. A pair that its two draws decide runs no fill, and
-/// leaves both columns empty behind a decision that filled both.
+/// it is shown no more. A pair that its two draws decide runs no fill, and
+/// shows both columns empty behind a decision that filled both.
 #[test]
 fn a_side_that_reads_no_affinity_keeps_an_empty_column() {
     for (prefill, decode, lengths) in [
@@ -1028,8 +1031,8 @@ fn a_side_that_reads_no_affinity_keeps_an_empty_column() {
 }
 
 /// The decode asked again is handed no column of the prefills: the one
-/// its thread's decision before it filled is emptied, and the decodes'
-/// is filled anew.
+/// its thread's decision before it filled is shown no more, and the
+/// decodes' is filled for it.
 #[test]
 fn the_decode_asked_again_is_handed_no_column_of_the_prefills() {
     let host = host_under("cache_aware", "cache_aware");
@@ -1063,7 +1066,9 @@ fn a_pairs_prefill_is_recorded_ahead_of_its_decode() {
     host.picked(&decide_prompt(&host, &sent, 2, None));
     let recorded = BUFFERS.with(|buffers| {
         let columns = &buffers.borrow().columns;
-        columns.each_ref().map(|column| column[0].predicted_blocks)
+        columns
+            .each_ref()
+            .map(|column| column.rows()[0].predicted_blocks)
     });
     assert_eq!(recorded, [1, 0]);
 }
@@ -1344,7 +1349,11 @@ fn the_decode_asked_again_writes_by_the_word_of_the_pair_that_holds_it() {
     decide(&sent, None, None);
     let recorded: Vec<u32> = BUFFERS.with(|buffers| {
         let column = &buffers.borrow().columns[1];
-        column.iter().map(|held| held.predicted_blocks).collect()
+        column
+            .rows()
+            .iter()
+            .map(|held| held.predicted_blocks)
+            .collect()
     });
     assert_eq!(recorded, [0]);
 }
