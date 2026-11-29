@@ -406,8 +406,9 @@ async fn a_controllers_shed_is_the_requests_answer() {
 
 /// Where the controller gives no answer, the host's engine decides the
 /// request: the controller says it is busy, no answer comes within the
-/// wait, the wait is zero, the request is a pair's, or no session stands.
-/// A request the call does not ask is sent nothing of.
+/// wait, the wait is zero, the request states items over one list or is a
+/// pair's, or no session stands. A request the call does not ask is sent
+/// nothing of.
 #[tokio::test(start_paused = true)]
 async fn the_host_decides_where_its_controller_gives_no_answer() {
     let mut peer = Peer::new(2);
@@ -432,6 +433,21 @@ async fn the_host_decides_where_its_controller_gives_no_answer() {
     let placement = no_wait.await.place(&host.request());
     assert!(host.decided_itself(&placement.expect("a placement")));
     assert!(unsent(&mut peer), "a request with no time is not sent");
+
+    // A request the engine's own call declines is its to decline.
+    let keys = [Identity::NONE];
+    let with_items = PlaceRequest {
+        encode: Some(EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        }),
+        ..host.request()
+    };
+    let asked = host.ask(&with_items).await;
+    assert!(unsent(&mut peer), "items over one list are not asked");
+    let declined = host.engine.place(&with_items).err();
+    assert!(declined.is_some());
+    assert_eq!(asked.place(&with_items).err(), declined);
 
     let classes = PartnerClasses::number(3, [&[0_u32, 1, 2][..]; 3]);
     let pair = PlaceRequest {
@@ -481,10 +497,11 @@ impl PromptEntry for Unnamed {
 /// the request's own id, else under the id its host states for it, else
 /// under the value of the header its host names, else under a number of
 /// the call's own; an id longer than a frame carries goes as its
-/// fingerprint.
+/// fingerprint, and the longest one a frame carries as it is. A wait past
+/// the range of the frame's field states the field's longest time.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_request_as_a_controller_reads_it() {
-    let mut peer = Peer::new(8);
+    let mut peer = Peer::new(9);
     peer.read_hello().await;
     let host = Host::of(preset("cache_aware"), 3, &peer);
     let tokens = (0..600).collect::<Vec<u32>>();
@@ -540,6 +557,28 @@ async fn the_frame_states_the_request_as_a_controller_reads_it() {
     };
     let sent = host.frame(&mut peer, &over);
     assert_eq!(sent.request_id, fingerprint(long.as_bytes()).to_be_bytes());
+    // The longest id a frame carries goes as it is.
+    let whole = PlaceRequest {
+        request_id: Some(&long[..256]),
+        ..host.request()
+    };
+    let sent = host.frame(&mut peer, &whole);
+    assert_eq!(sent.request_id, long.as_bytes()[..256]);
+
+    // A wait past the field's range states the longest time the field holds.
+    let days = Duration::from_secs(86_400);
+    let patient = PlaceRequest {
+        request_id: Some("\u{3}"),
+        ..host.request()
+    };
+    let ask = host
+        .engine
+        .place_asked(&host.link, &host.objects, &patient, days);
+    assert!(poll(pin!(ask)).is_pending(), "the ask waits");
+    let Poll::Ready(Some(sent)) = poll(pin!(peer.requests.next())) else {
+        panic!("an ask went out");
+    };
+    assert_eq!(sent.facts.map(|facts| facts.budget_micros), Some(u32::MAX));
 }
 
 /// Under a document whose binding names a target source, as the stock
@@ -563,4 +602,59 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
         ..host.request()
     };
     assert_eq!(host.frame(&mut peer, &unnamed).named_worker, None);
+}
+
+/// While no session stands on the link, nothing of the request is made in
+/// the first half: no header is read for it, and the host's engine makes
+/// it once, in its own call.
+#[tokio::test(start_paused = true)]
+async fn nothing_of_a_request_is_made_while_no_session_stands() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::of(preset("consistent_hashing"), 3, &peer);
+    let carried = [(target::TARGET, "1")];
+    let standing = target::Counted::of(&carried);
+    fn asked_with<'a>(host: &'a Host, headers: &'a dyn HeaderRead) -> PlaceRequest<'a> {
+        PlaceRequest {
+            headers,
+            ..host.request()
+        }
+    }
+    assert_eq!(
+        host.frame(&mut peer, &asked_with(&host, &standing))
+            .named_worker,
+        Some(1)
+    );
+    assert!(
+        standing.reads.get() > 0,
+        "the request was made for its frame"
+    );
+
+    peer.end_session().await;
+    let away = target::Counted::of(&carried);
+    let asked = host.ask(&asked_with(&host, &away)).await;
+    assert_eq!(away.reads.get(), 0, "nothing of the request was made");
+    let placement = asked.place(&asked_with(&host, &away)).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    assert_eq!(placement.profile, "consistent_hashing");
+    assert!(away.reads.get() > 0, "the host's own call made it");
+}
+
+/// A controller's placement names the routing value the host's document
+/// derives for the request stated again, as the engine's own placement
+/// does, and the frame stated that value's fingerprint to the controller.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_placement_names_its_requests_routing_value() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::of(keyed(), 2, &peer);
+    let told = pick_of(&[host.rows[1]]);
+    let (facts, asked) = host.asked(&mut peer, &host.request(), told).await;
+    assert!(facts.session_key.is_some() && facts.session_key_from_rid);
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert_eq!(
+        (placement.profile, placement.routing_key),
+        ("controller", Some(ID))
+    );
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
 }
