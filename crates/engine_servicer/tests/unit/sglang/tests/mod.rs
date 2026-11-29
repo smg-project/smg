@@ -34,7 +34,7 @@ use futures::StreamExt;
 use prost_types::value::Kind;
 use smg_grpc_client::{
     common_proto as common,
-    sglang_managed::proto::InputBinding,
+    sglang_managed::proto::{InputBinding, PrefillStart},
     sglang_proto::{self as sg, sglang_scheduler_client::SglangSchedulerClient},
 };
 use tonic::{transport::Channel, Code};
@@ -5369,7 +5369,7 @@ async fn prepared_prefill_abort_before_layout_and_decode_generate_roundtrip() {
         ..Default::default()
     };
     let mut decode_req = generate_request("decode-rid", false, Vec::new());
-    decode_req.prepared_control = proto::PrefillStart {
+    decode_req.prepared_control = PrefillStart {
         version: VERSION,
         timeout_ms: 30_000,
         binding: Some(binding),
@@ -5630,4 +5630,152 @@ fn prepared_definitely_unsubmitted_matches_pre_enqueue_errors() {
     assert!(!native::definitely_unsubmitted(
         &tonic::Status::unavailable("unknown")
     ));
+}
+
+/// A prefill request whose prepared control is `plan` under the version, the
+/// timeout and the binding of `rid`.
+fn prefill_request(rid: &str, plan: PrefillStart) -> sg::GenerateRequest {
+    use prost::Message;
+    use smg_grpc_client::sglang_managed::VERSION;
+
+    let mut request = generate_request(rid, true, Vec::new());
+    request.tokenized.as_mut().unwrap().original_text = "image prompt".into();
+    request.prepared_control = PrefillStart {
+        version: VERSION,
+        timeout_ms: 30_000,
+        binding: Some(prepared_binding(rid, "decode-rid")),
+        ..plan
+    }
+    .encode_to_vec();
+    request
+}
+
+/// Sends `plan` through `Generate` of a prefill servicer and returns the frame
+/// its scheduler receives for it.
+async fn prefill_frame(rid: &str, plan: PrefillStart) -> TokenizedGenerateReqInput {
+    let Harness {
+        server,
+        mut engine_in,
+        mut engine_out,
+        mut client,
+        _dir,
+        ..
+    } = managed_harness("prefill").await;
+    let mut stream = client
+        .generate(prefill_request(rid, plan))
+        .await
+        .unwrap()
+        .into_inner();
+    let add = recv_add(&mut engine_in).bounded().await;
+    assert_eq!(add.rid, rid);
+    // The scheduler ends the request, so nothing of it lingers.
+    let mut ended = batch(rid, vec![], 0, Some("abort"), None);
+    ended.finished_messages = vec![Some("ended by the test".into())];
+    ended.finished_status = vec![Some(400)];
+    send(&mut engine_out, &ended).await;
+    assert_eq!(
+        stream.message().bounded().await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
+    add
+}
+
+/// A control of the form before the split plan, one endpoint and no lists,
+/// still reaches the scheduler as one encoder with every item.
+#[tokio::test]
+async fn prepared_prefill_control_without_lists_reaches_the_engine_as_one_encoder() {
+    let add = prefill_frame(
+        "prefill-one-endpoint",
+        PrefillStart {
+            encoder_receive_endpoint: "http://127.0.0.1:5000".into(),
+            image_count: 2,
+            video_count: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(add.need_wait_for_mm_inputs, Some(true));
+    assert_eq!(
+        add.encoder_urls,
+        Some(vec!["http://127.0.0.1:5000".to_string()])
+    );
+    assert_eq!(
+        add.num_items_assigned,
+        Some(BTreeMap::from([(1, vec![2]), (2, vec![1])]))
+    );
+}
+
+/// A control with the endpoint list and both count lists reaches the scheduler
+/// with the three lists as given.
+#[tokio::test]
+async fn prepared_prefill_control_with_lists_reaches_the_engine_as_given() {
+    let endpoints = vec![
+        "http://127.0.0.1:5000".to_string(),
+        "http://127.0.0.1:5001".to_string(),
+    ];
+    let add = prefill_frame(
+        "prefill-two-endpoints",
+        PrefillStart {
+            encoder_receive_endpoints: endpoints.clone(),
+            image_count: 4,
+            video_count: 1,
+            encoder_image_counts: vec![2, 2],
+            encoder_video_counts: vec![1, 0],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(add.need_wait_for_mm_inputs, Some(true));
+    assert_eq!(add.encoder_urls, Some(endpoints));
+    assert_eq!(
+        add.num_items_assigned,
+        Some(BTreeMap::from([(1, vec![2, 2]), (2, vec![1, 0])]))
+    );
+}
+
+/// A control with no media names no encoder to the scheduler.
+#[tokio::test]
+async fn prepared_prefill_control_without_media_names_no_encoder() {
+    let add = prefill_frame("prefill-text", PrefillStart::default()).await;
+    assert_eq!(
+        (
+            add.need_wait_for_mm_inputs,
+            add.num_items_assigned,
+            add.encoder_urls
+        ),
+        (None, None, None)
+    );
+}
+
+/// A plan the servicer refuses ends `Generate` before the scheduler hears of it.
+#[tokio::test]
+async fn prepared_prefill_refuses_an_invalid_encode_plan_before_the_engine() {
+    let Harness {
+        server,
+        mut engine_in,
+        mut client,
+        _dir,
+        ..
+    } = managed_harness("prefill").await;
+    // Two endpoints and three images, in lists that sum to two.
+    let plan = PrefillStart {
+        encoder_receive_endpoints: vec![
+            "http://127.0.0.1:5000".into(),
+            "http://127.0.0.1:5001".into(),
+        ],
+        image_count: 3,
+        encoder_image_counts: vec![1, 1],
+        ..Default::default()
+    };
+    let status = client
+        .generate(prefill_request("prefill-bad-plan", plan))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), "invalid prepared encode plan");
+    assert_scheduler_idle(&mut engine_in).await;
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
 }

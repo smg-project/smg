@@ -1134,3 +1134,42 @@ fn pre_decode_cache_generation_prevents_stale_eviction_after_reinsert() {
     assert!(cache.lookup_all(&[Some(k_b)]).is_none());
     assert!(cache.lookup_all(&[Some(k_c)]).is_some());
 }
+
+/// An encoder whose image bound is one still takes a part of a request split
+/// in two, and no part of a request split in three.
+#[tokio::test]
+async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
+    let config = EncoderConfig {
+        max_images: 1,
+        ..test_config()
+    };
+    let mut h = EncoderHarness::start_with_config(config, true, CANCEL_RECEIPT_GRACE, None).await;
+    h.mark_ready().await;
+
+    let mut req = encode_request("part-1-of-2");
+    req.num_parts = 2;
+    req.part_idx = 1;
+    let task = tokio::spawn({
+        let rt = h.runtime.clone();
+        async move { rt.encode(req, Duration::from_secs(5)).await }
+    });
+    let exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(
+        (&exec["num_parts"], &exec["part_idx"]),
+        (&json!(2), &json!(1))
+    );
+    h.send_reply(json!({"sequence": exec["sequence"], "result": {"released": true}}))
+        .await;
+    task.await.unwrap().unwrap();
+
+    let mut third = encode_request("part-0-of-3");
+    third.num_parts = 3;
+    assert_eq!(
+        h.runtime
+            .encode(third, Duration::from_secs(5))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+}
