@@ -483,7 +483,7 @@ impl ResidentWork {
     /// the tally, or the mark of a row costed after the reporting peers'
     /// baseline is known. A report releases the dispatches it reflects
     /// whatever the score reads of them: a rank whose report counts no
-    /// resident tokens would hold its credit at the bound. The row's
+    /// resident tokens would hold its credit for good. The row's
     /// requests in flight are asked for where the row is costed, and of no
     /// row that is marked. Inlined into the row loop of the score: as a
     /// call it read 19 instructions a row more.
@@ -501,8 +501,8 @@ impl ResidentWork {
         };
         let credit = tally.get(&(row.id, row.dp_rank));
         let HeldCredit { tokens, requests } = credit.map_or(HeldCredit::NONE, |since| {
-            // A row that holds no dispatch at or before its sample reads
-            // the word alone: the release is a call.
+            // A row whose release has no work loads its oldest instant
+            // and the word: the release is a call.
             if since.reaches(row.load_sampled_at_micros) {
                 return Self::release(since, row);
             }

@@ -71,13 +71,15 @@ score:
 
 A profile can keep a *tally of sends*: what the host sent each worker since that worker's last load report. A stage reads the tally through `StageBuild::dispatch_credit`.
 
-A send leaves the tally at the first of these events:
+A send with an entry of its own leaves the tally at the first of these events, or where the far bound below lets it go:
 
 - A load report of the worker, sampled at or after the send. Where the profile sets `sent_report_delay_ms`, the sample must come at least that long after the send.
 - The worker is removed, joins again, is replaced or changes its number of ranks.
 - The end of `sent_ttl_ms`, where the profile sets it.
 
-As a rule the tally keeps 8,192 sends for a worker, and for each rank of a data-parallel worker: one more send lets the oldest of them go. That holds whether or not the profile sets `sent_ttl_ms`.
+The tally counts every send to a worker, and to each rank of a data-parallel worker, until one of these ends it or the far bound below lets it go. For each it folds what stands past 8,192 entries: the newest sends keep an entry each, and one or two folds hold the older ones. Folded sends end together: at a report sampled at or after the newest of them, or when that one reaches `sent_ttl_ms`. So a folded send can count for longer than it would alone.
+
+The far bound is 49,152 folded sends, counted for each rank of a worker by itself: a worker of one rank has one count. A rank that holds them folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
 A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages reads the tally. Of the built-in stages, these read it:
 

@@ -261,7 +261,9 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 ### Sends across specs
 
-A profile's tally of sends holds the host's sends to each row that still count (`StageBuild::dispatch_credit`). A read applies its own spec's limits. It lets go the sends made `sent_report_delay_ms` before the row's report sample or longer, and those made `sent_ttl_ms` before the read or longer, where the spec sets it. When a send arrives with 8,192 or more held on a row, the tally lets one of the row's sends go, or none: as a rule the oldest. A read at a request clock of zero (`RequestFacts::now_micros`) applies no `sent_ttl_ms`.
+A profile's tally of sends holds the host's sends to each row that still count (`StageBuild::dispatch_credit`). A read applies its own spec's limits. It lets go the sends made `sent_report_delay_ms` before the row's report sample or longer, and those made `sent_ttl_ms` before the read or longer, where the spec sets it. A folded send goes when the newest send of its fold does. A read at a request clock of zero (`RequestFacts::now_micros`) applies no `sent_ttl_ms`.
+
+A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones. A folded send counts on. A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
 - The tally carries over to the next spec, when both have a stage that reads it.
 - A `least-load` in the new spec keeps the dispatches held under the standing one. So its estimate does not restart at a new spec.
