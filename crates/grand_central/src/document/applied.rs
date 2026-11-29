@@ -12,7 +12,9 @@ use std::sync::Arc;
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
-use crate::document::spec::{index_matching, IndexSpec, Override, ProfileSpec, SignalSpec};
+use crate::document::spec::{
+    index_matching, IndexSpec, NamedPlugin, Override, ProfileSpec, SignalSpec,
+};
 #[cfg(feature = "in-process")]
 use crate::engine::sticky_sessions::SessionTable;
 use crate::{
@@ -33,13 +35,14 @@ use crate::{
 };
 
 /// What a spec's profiles were built from: each profile's block by its
-/// name, and the two blocks every profile's build reads beside its own.
+/// name, and the three blocks every profile's build reads beside its own.
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
 struct BuiltFrom {
     profiles: BTreeMap<String, ProfileSpec>,
     view: ViewSpec,
     signals: BTreeMap<String, SignalSpec>,
+    plugins: BTreeMap<String, NamedPlugin>,
 }
 
 /// One profile a request may name under a binding that says
@@ -219,6 +222,7 @@ impl AppliedSpec {
                 profiles: document.profiles.clone(),
                 view: document.view.clone(),
                 signals: document.signals.clone(),
+                plugins: document.plugins.clone(),
             },
             digest: Some(digest),
             depth: depth.read,
@@ -437,9 +441,15 @@ impl AppliedSpec {
     /// Keeps `standing`'s stage objects, and with them what the stages
     /// hold, for each profile whose name and text did not change
     /// ([`Engine::keep_from`]). A profile's build reads three blocks of its
-    /// spec: its own, the spec's `view` and its `signals`. So a new spec
-    /// that changes `signals` builds every profile anew, and so does one
-    /// that changes `view`, with one exception.
+    /// spec whole: its own, the spec's `view` and its `signals`. So a new
+    /// spec that changes `signals` builds every profile anew, and so does
+    /// one that changes `view`, with one exception.
+    ///
+    /// Of the spec's `plugins` it reads the entry of each plugin it names.
+    /// So a changed entry builds anew the profiles that name its plugin,
+    /// and no other. A plugin's stage built anew takes over the hearing of
+    /// the standing stage of its name: its plugin hears a lease issued
+    /// before to its end.
     ///
     /// The exception is a view that differs in its header list alone
     /// ([`ViewSpec::same_but_for_headers`]). No stage is built from that
@@ -461,9 +471,15 @@ impl AppliedSpec {
     pub(crate) fn keep_from(&mut self, standing: &Self) {
         let (new, old) = (&self.built_from, &standing.built_from);
         let read_alike = new.view.same_but_for_headers(&old.view) && new.signals == old.signals;
+        let moved = |stage: &str| new.plugins.get(stage) != old.plugins.get(stage);
         let same = |name: &str| {
             let block = new.profiles.get(name);
-            read_alike && block.is_some() && block == old.profiles.get(name)
+            let names_moved = block.is_some_and(|p| {
+                let filters = p.filter.iter().map(|stage| stage.name());
+                let scorers = p.score.iter().map(|stage| stage.name());
+                filters.chain(scorers).chain([p.pick.name()]).any(moved)
+            });
+            read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
         self.engine.keep_from(&standing.engine, same);
     }

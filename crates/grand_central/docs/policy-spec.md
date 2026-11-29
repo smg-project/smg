@@ -37,6 +37,7 @@ These rules hold for the whole spec:
 | `view` | What a decision may read. See [The view](#the-view). | See there |
 | `index` | Prefix index settings by model. See [Index](#index). | Empty |
 | `signals` | Named values of a worker's report. See [Signals](#signals). | Empty |
+| `plugins` | The plugins the profiles name, each loaded by the host. See [Plugins](#plugins). | Empty |
 | `plans.pd-pair` | The rules of a pair. See [Prefill and decode](#prefill-and-decode). | See there |
 | `bindings` | The bindings, in order. See [Bindings](#bindings). | Empty |
 | `explain.sample` | Each deciding thread keeps every Nth pick or shed it counts, for explain. The count can start over: see [Explain](metrics.md#explain). N is 0 to 4294967295. | `0`: keeps none |
@@ -195,6 +196,48 @@ The crate's engine reads `kind`, `max_size` and `ttl_s`, for a pool whose profil
 - A spec with no signals is unchanged, and so is its digest.
 
 See also [Signals a decision can read](embedding.md#signals-a-decision-can-read).
+
+## Plugins
+
+`plugins` names the plugins the spec's profiles run, each by the name its host loaded it under. An entry states no source. A spec loads no code and dials no address.
+
+| Field | What it holds | Default |
+|---|---|---|
+| `failure` | What the plugin's stage does when the plugin cannot answer: `open` or `closed`. | `open` |
+
+- A profile names a plugin as it names a stage: under `filter`, `score` or `pick`. The place says which stage the plugin serves.
+- A filter entry and a pick entry are the plugin's bare name. A score entry is the bare name, or `{ name: { weight: 2 } }`.
+- A profile names one plugin at one place.
+- A plugin hears lifecycle events through one place: its first under `score` or `pick`, with the profiles taken in name order. The validator refuses a plugin that hears events where the spec names it under `filter` alone.
+- Under `open` a failed filter keeps its workers, a failed scorer scores flat and a failed picker ranks the combined scores.
+- Under `closed` a failed filter keeps no worker and a failed picker names none. The request is then shed under the plugin's name.
+- A scorer scores flat under both words. The validator refuses `closed` for a plugin that a profile names under `score`.
+- The validator refuses a name that no loaded plugin bears, and an entry that no profile names.
+- It also refuses a profile that names a loaded plugin where `plugins` leaves the plugin out.
+- A later spec that changes an entry builds anew the profiles that name its plugin, and no other. Where it builds anew the place a plugin hears through, the plugin still hears a request in flight to its end.
+- A spec with no plugins is unchanged, and so is its digest.
+
+The stock stage catalog holds no plugin, so it refuses this spec:
+
+<!-- refused -->
+```yaml
+apiVersion: smg.policy/v1
+plugins:
+  team-scorer: { failure: open }
+profiles:
+  default:
+    filter: [healthy, not-tried]
+    score:
+      - least-load
+      - team-scorer: { weight: 2 }
+    pick: best
+```
+
+```text
+plugins.team-scorer: no plugin of that name is loaded in this process
+```
+
+A host that loaded `team-scorer` runs the spec. See [Name a plugin in a spec](extending.md#name-a-plugin-in-a-spec).
 
 ## Bindings
 

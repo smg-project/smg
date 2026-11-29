@@ -7027,7 +7027,8 @@ impl Engine {
     ///
     /// It is written for an earlier generation alone. Asked the engine's
     /// own generation or one above it, it answers every stage the engine
-    /// kept and no stage its own build made.
+    /// kept, and of a stage its own build made no more than the part that
+    /// hears on.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn stood_by(&self, generation: u64) -> Stood<'_> {

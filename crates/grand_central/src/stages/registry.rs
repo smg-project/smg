@@ -20,6 +20,12 @@
 //! A stage in code is the host's own binary, trusted as a built-in is: no
 //! sandbox and no budget. A policy that must change without a rebuild is a
 //! plugin.
+//!
+//! The catalog also holds the plugins its host loaded
+//! ([`StageRegistry::plugin`]), in the stages' namespace. A document names
+//! one in its `plugins` block and at a place of a profile, and the
+//! validator asks here for the stage of that place. A document states no
+//! source of a plugin: what the catalog holds is all a document can name.
 
 use std::{
     convert::Infallible,
@@ -33,8 +39,10 @@ use std::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+#[cfg(any(feature = "wasm", feature = "controller"))]
+use crate::plugins::shared::{BuildHold, Loaded};
 use crate::{
-    document::spec::{Needs, SpecError, SCORERS},
+    document::spec::{Needs, PluginFailure, SpecError, SCORERS},
     engine::{
         decision::KEPT,
         framework::{Filter, Picker, Scorer},
@@ -71,6 +79,23 @@ type FilterBuild = Build<dyn Filter, Box<FilterFactory>>;
 pub(crate) type PickerFactory =
     dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync;
 type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
+
+/// One engine build's hold on a plugin the catalog holds, whatever the
+/// plugin's kind: the stage of each place the build's document names the
+/// plugin at. A filter and a picker fail as the document's word says. A
+/// scorer has no such word: it scores flat under either.
+pub(crate) trait PluginHold {
+    /// Whether the plugin's row lists a lifecycle event. A scorer's stage
+    /// or a picker's is told the events, and a filter's is told none.
+    fn listens(&self) -> bool;
+    fn filter(&self, failure: PluginFailure) -> Box<dyn Filter>;
+    fn scorer(&self) -> Box<dyn Scorer>;
+    fn picker(&self, failure: PluginFailure) -> Box<dyn Picker>;
+}
+
+/// Takes one build's hold on a plugin: once for each validation of a
+/// document that names the plugin.
+type PluginHolder = Box<dyn Fn() -> Box<dyn PluginHold> + Send + Sync>;
 
 /// How a held name becomes a stage.
 enum Build<T: ?Sized, F = Infallible> {
@@ -361,6 +386,9 @@ pub enum StageRegistryError {
         name: &'static str,
         answers: &'static str,
     },
+    /// The name is held already, by a plugin the catalog was handed.
+    #[error("stage name {name:?} is already a plugin's")]
+    HeldByPlugin { name: &'static str },
 }
 
 /// The stages a build knows by name. [`StageRegistry::builtin`] is the stock
@@ -389,6 +417,9 @@ pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
     pickers: Vec<(&'static str, PickerBuild)>,
+    /// The plugins the host loaded and handed over, by the name each was
+    /// loaded under ([`Self::plugin`]).
+    plugins: Vec<(&'static str, PluginHolder)>,
     /// Whether the host states each request's tenant
     /// ([`Self::stating_tenants`]).
     states_tenants: bool,
@@ -450,6 +481,7 @@ impl StageRegistry {
                 ("manual", of(|| Box::new(Manual))),
                 ("best-with-temperature", Build::Typed),
             ],
+            plugins: Vec::new(),
             states_tenants: false,
             states_priorities: false,
             lifecycle: true,
@@ -589,9 +621,7 @@ impl StageRegistry {
     where
         F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Filter>, StageError> + Send + Sync + 'static,
     {
-        if let Some(held) = self.held(name) {
-            return Err(StageRegistryError::Held { name, held });
-        }
+        self.free(name)?;
         self.filters.push((name, Build::With(Box::new(build))));
         Ok(self.added())
     }
@@ -633,9 +663,7 @@ impl StageRegistry {
     where
         F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Scorer>, StageError> + Send + Sync + 'static,
     {
-        if let Some(held) = self.held(name) {
-            return Err(StageRegistryError::Held { name, held });
-        }
+        self.free(name)?;
         self.scorers.push((name, Build::With(Box::new(build))));
         Ok(self.added())
     }
@@ -678,10 +706,38 @@ impl StageRegistry {
     where
         F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync + 'static,
     {
-        if let Some(held) = self.held(name) {
-            return Err(StageRegistryError::Held { name, held });
-        }
+        self.free(name)?;
         self.pickers.push((name, Build::With(Box::new(build))));
+        Ok(self.added())
+    }
+
+    /// Adds a loaded plugin under the name it was loaded under. A document
+    /// names it in its `plugins` block and at one place of a profile, under
+    /// `filter`, `score` or `pick`: the place says which stage the plugin
+    /// serves. Refused when a stage or a plugin holds the name.
+    ///
+    /// The stages are the adapters a host builds in code
+    /// ([`PluginFilter`](crate::plugins::shared::PluginFilter),
+    /// [`PluginScorer`](crate::plugins::shared::PluginScorer) and
+    /// [`PluginPicker`](crate::plugins::shared::PluginPicker)), with no
+    /// fallback stage: where the plugin does not answer, the document's
+    /// `failure` word decides. Each validation takes one hold on the
+    /// plugin, so the profiles of one engine share one observer of the
+    /// lifecycle. A scorer's stage or a picker's is told the events the
+    /// plugin's row lists, and a filter's is told none: validation refuses
+    /// a document that names such a plugin under `filter` alone.
+    ///
+    /// Validation refuses a document that names a plugin under a name the
+    /// engine refuses requests under.
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub fn plugin<P: Loaded>(&mut self, plugin: &Arc<P>) -> Result<&mut Self, StageRegistryError> {
+        let name = plugin.name();
+        self.free(name)?;
+        let plugin = Arc::clone(plugin);
+        let hold = move || -> Box<dyn PluginHold> {
+            Box::new(BuildHold(plugin.hold(), !plugin.observes().is_empty()))
+        };
+        self.plugins.push((name, Box::new(hold)));
         Ok(self.added())
     }
 
@@ -699,6 +755,29 @@ impl StageRegistry {
     /// The pickers' names, ordered as [`Self::filters`] is.
     pub fn pickers(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.pickers.iter().map(|(name, _)| *name)
+    }
+
+    /// The plugins' names, in the order the host handed them over.
+    pub fn plugins(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.plugins.iter().map(|(name, _)| *name)
+    }
+
+    /// One build's hold on the plugin held under `name`, if one is.
+    pub(crate) fn plugin_hold(&self, name: &str) -> Option<Box<dyn PluginHold>> {
+        let (_, hold) = self.plugins.iter().find(|(held, _)| *held == name)?;
+        Some(hold())
+    }
+
+    /// Whether `name` is free: no stage of any kind holds it, and no
+    /// plugin. The refusal names its holder.
+    fn free(&self, name: &'static str) -> Result<(), StageRegistryError> {
+        if self.plugins().any(|held| held == name) {
+            return Err(StageRegistryError::HeldByPlugin { name });
+        }
+        match self.held(name) {
+            Some(held) => Err(StageRegistryError::Held { name, held }),
+            None => Ok(()),
+        }
     }
 
     /// The kind that holds `name`, if any does.
@@ -723,9 +802,7 @@ impl StageRegistry {
         name: &'static str,
         answers: impl FnOnce() -> &'static str,
     ) -> Result<(), StageRegistryError> {
-        if let Some(held) = self.held(name) {
-            return Err(StageRegistryError::Held { name, held });
-        }
+        self.free(name)?;
         let answers = answers();
         if answers != name {
             return Err(StageRegistryError::Misnamed {
@@ -784,16 +861,18 @@ fn find<'a, T: ?Sized, B, F>(
     })
 }
 
-/// The names by kind, what the host says of itself, and the table's number.
-/// The host says whether it states a request's tenant and its priority
-/// band, whether it makes the lifecycle's calls and whether it hands the
-/// engine a profile's name. A factory has nothing to print.
+/// The names by kind, the plugins' names, what the host says of itself, and
+/// the table's number. The host says whether it states a request's tenant
+/// and its priority band, whether it makes the lifecycle's calls and
+/// whether it hands the engine a profile's name. A factory has nothing to
+/// print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
             .field("filters", &self.filters().collect::<Vec<_>>())
             .field("scorers", &self.scorers().collect::<Vec<_>>())
             .field("pickers", &self.pickers().collect::<Vec<_>>())
+            .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
             .field("lifecycle", &self.lifecycle)

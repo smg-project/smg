@@ -19,6 +19,7 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
         catalog: &catalog,
         reports: LoadReportReader::new(None),
         signals: &[],
+        plugins: &BTreeMap::new(),
     };
     let Scored::Typed(stage) = scored(
         entry,
@@ -95,6 +96,7 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
             catalog: &catalog,
             reports: LoadReportReader::new(limit_ms),
             signals: &[],
+            plugins: &BTreeMap::new(),
         };
         let Scored::Typed(stage) = scored(
             &spec.profiles["p"].score[0],
@@ -159,6 +161,7 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
         catalog: &catalog,
         reports: LoadReportReader::new(None),
         signals: &[],
+        plugins: &BTreeMap::new(),
     };
     let Scored::Typed(stage) = scored(
         &spec.profiles["p"].score[0],

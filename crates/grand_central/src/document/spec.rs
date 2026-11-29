@@ -1530,10 +1530,40 @@ const MAX_SIGNAL_UNIT: usize = 31;
 /// schema's length is the one `validate::check_signals` takes.
 const SIGNAL_UNIT_PATTERN: &str = "^[!-~]*$";
 
+/// What a stage does when its plugin cannot answer (a trap, an exhausted
+/// budget, a decline without a fallback stage, an open breaker).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum PluginFailure {
+    /// The stage steps aside: a filter keeps every row, a scorer writes a
+    /// flat score, a picker ranks by the combined scores.
+    #[default]
+    Open,
+    /// The decision sheds, naming the stage: a filter empties the pool, a
+    /// picker declines. A scorer has no shed path and writes a flat score
+    /// under either policy.
+    Closed,
+}
+
+/// One plugin the document names: a plugin its process holds loaded. The
+/// entry states no source: a document loads no code and dials no address.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct NamedPlugin {
+    /// What the plugin's stage does when the plugin cannot answer. Absent:
+    /// `open`. `closed` holds for a filter or a picker: it is refused for a
+    /// plugin that a profile names as a scorer.
+    #[serde(skip_serializing_if = "is_default")]
+    pub failure: PluginFailure,
+}
+
 /// The policy specification, version `smg.policy/v1`: what the host builds
 /// into the view, the per-model index settings, the signals its stages
-/// read, the profiles with their stages, the plans' rules and the ordered
-/// bindings. An unknown field at any level is refused by name. The JSON
+/// read, the plugins its profiles name, the profiles with their stages, the
+/// plans' rules and the ordered bindings. An unknown field at any level is
+/// refused by name. The JSON
 /// schema generated from these types does not hold every rule of
 /// validation: a binding can pass the schema while it names a profile the
 /// document never declares, so a document the schema admits can still be
@@ -1586,6 +1616,17 @@ pub struct PolicySpec {
         "propertyNames" = { "pattern": SIGNAL_NAME_PATTERN }
     ))]
     pub signals: BTreeMap<String, SignalSpec>,
+    /// The plugins the document's profiles name, by the name each was
+    /// loaded under in this process. A profile names a plugin as it names
+    /// a stage, at one place: under `filter`, `score` or `pick`, and the
+    /// place says which stage the plugin serves. A name no loaded plugin
+    /// bears is refused, and so is an entry no profile names.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub plugins: BTreeMap<String, NamedPlugin>,
     /// From 1 to 65535 profiles by name, each name of at least one character.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
@@ -1698,6 +1739,15 @@ pub enum SpecError {
     HashIndexNeedsBoundaries { model: String },
     #[error("{path}: {reason}")]
     Reserved { path: String, reason: &'static str },
+    /// A refusal about one entry of the document's `plugins` block. `field`
+    /// is empty where it is about the entry as a whole, and a field of the
+    /// entry behind a dot otherwise.
+    #[error("plugins.{name}{field}: {reason}")]
+    Plugin {
+        name: String,
+        field: &'static str,
+        reason: &'static str,
+    },
     #[error("binding {index}: sessions {name} is not {reason}")]
     BadSessions {
         index: usize,
@@ -1757,7 +1807,18 @@ impl SpecError {
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
             | Self::Reserved { path, .. } => path.clone(),
+            Self::Plugin { name, field, .. } => format!("plugins.{name}{field}"),
             Self::UnknownPreset(_) | Self::NoCanonicalForm(_) => String::new(),
+        }
+    }
+
+    /// The plugin the error is about, where it is about an entry of the
+    /// document's `plugins` block: what a `SpecIssue` carries beside the
+    /// path.
+    pub fn plugin(&self) -> Option<&str> {
+        match self {
+            Self::Plugin { name, .. } => Some(name),
+            _ => None,
         }
     }
 }
@@ -1903,6 +1964,7 @@ impl PolicySpec {
             view: ViewSpec::default(),
             index: BTreeMap::new(),
             signals: BTreeMap::new(),
+            plugins: BTreeMap::new(),
             profiles,
             plans: PlansSpec::default(),
             bindings: Vec::new(),

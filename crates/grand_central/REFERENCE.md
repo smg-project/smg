@@ -105,7 +105,7 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A count of the controller's probes in its own metrics. The worker crate counts each probe in a recorder the controller does not install.
 - A probe schedule kept across a change of leader. A new leader probes at once each worker that has no verdict on that replica, and each other worker after its own interval.
 - A driver for the leader's own doubt of a worker. The store takes no such write, and a standalone controller's decision reads a worker's stalled bit on the worker's own object and in the asking gateway's vetoes. The object's bit is written by the worker crate's liveness check, which runs with its load monitor: a replica runs that monitor while it leads. A host says a veto of either kind over its link with `Link::veto`. No SMG gateway says one yet.
-- A plugin named in the document. The format has no field for one.
+- A plugin that a stock program loads. The document's `plugins` block names a WebAssembly plugin that a host loaded in code. Neither the gateway nor the stock controller takes a list of plugins yet, and no document names a gRPC plugin yet.
 - Four of the nine slices of the snapshot call, `GetSnapshot`. The stock controller serves the worker rows, their health, their load reports, the leases in flight and the spec's status. It refuses a request for any other slice by the slice's name, and a request that names no slice asks for all nine. It also refuses a request for identifiers in clear. A health row's `probe_failures` and `since_ms` read zero: the stock controller tells neither.
 - The audit mode of the apply call.
 - `StepDown` to a named successor. The election hands the lease to no named replica, and the call answers a name as not served.
