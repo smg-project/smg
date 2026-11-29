@@ -16,8 +16,12 @@ use axum::http::{header::CONTENT_TYPE, StatusCode};
 use openai_protocol::generate::GenerateRequest;
 use smg_grand_central::{
     engine::Role,
-    service::controller::{Config, Controller, Listener, Scope, State},
-    store::{token, HealthPolicy, Registrant, WorkerFacts},
+    service::{
+        controller::{Config, Controller, Listener, Scope, State},
+        worker_follower::WorkerFollowerSettings,
+    },
+    store::{token, HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+    worker_host::Objects,
 };
 use tokio::sync::oneshot;
 
@@ -271,4 +275,49 @@ fn the_gateway_states_its_hosts_name_where_a_controller_takes_it() {
         );
         assert_ne!(made, gateway_name(refused.map(str::to_owned), port));
     }
+}
+
+/// A served controller takes the longest name this gateway makes: the
+/// follower that states it is told the first list. The bound is the
+/// contract's, 253 bytes, and each side writes it: this case fails where
+/// the controller's falls under the gateway's.
+#[tokio::test]
+async fn a_served_controller_takes_the_longest_name_the_gateway_makes() {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let longest = gateway_name(Some("n".repeat(247)), 30000);
+        assert_eq!(longest.len(), 253);
+        let settings = WorkerFollowerSettings::of(address.to_string(), None, longest);
+        let registry = Arc::new(WorkerRegistry::new());
+        let follower = ListFollower::start(
+            settings,
+            Arc::new(MemoryStore::new()),
+            Arc::new(Objects::new(registry)),
+            || {},
+        );
+        until("the first list under the longest name", || {
+            follower.has_first_snapshot()
+        })
+        .await;
+        follower.stop().await;
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
 }

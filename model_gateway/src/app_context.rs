@@ -380,11 +380,12 @@ fn shed_retry_after_secs(interval: Duration) -> u64 {
 /// The name this gateway states to its controller, made once at the start:
 /// `hostname`, the host's name as the environment gives it (a pod's name in
 /// a cluster), a dash and `port`, the port the gateway listens on, where a
-/// controller takes the whole for a name. Else a random one: with no host
-/// name, and under port 0, which a test or a library host binds, so that
-/// two of those state two names. A controller keeps one session under a
-/// name, so two gateways that state one name end each other's session. The
-/// port keeps two gateways of one host apart.
+/// controller takes the whole for a name: one token of at most 253 bytes,
+/// the bound the controller's contract gives a stated name. Else a random
+/// one: with no host name, and under port 0, which a test or a library host
+/// binds, so that two of those state two names. A controller keeps one
+/// session under a name, so two gateways that state one name end each
+/// other's session. The port keeps two gateways of one host apart.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn gateway_name(hostname: Option<String>, port: u16) -> String {
     hostname
