@@ -2079,9 +2079,10 @@ async fn start_workflow_engines(
         info!("Startup tokenizer job submitted (will complete in background)");
     }
 
-    // A worker that no workflow registers or removes here (a mesh peer's)
-    // gets its model's tokenizer job and the close of its pooled encode
-    // connections from the registry's events.
+    // A worker that no workflow registers or removes here (a mesh peer's,
+    // or one a controller's worker list told) gets its model's tokenizer
+    // job and the close of its pooled encode connections from the
+    // registry's events.
     spawn_worker_event_reactions(app_context);
 
     info!(
@@ -3056,6 +3057,13 @@ pub async fn startup_with(
 
     info!("HTTP server stopped. Starting component cleanup...");
 
+    // A gateway under a controller leaves it first: behind the drain, so
+    // the worker list was followed while the requests in flight ended, and
+    // ahead of the rest of the cleanup. Its session has ended on its own
+    // side before this call returns to a library host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    leave_the_controller(&app_context).await;
+
     drop(discovery_tasks);
 
     // This triggers background task cancellation, waits for tools, and denies approvals
@@ -3101,6 +3109,23 @@ impl ShutdownBudget {
             settle,
             drain: grace.saturating_sub(settle),
         }
+    }
+}
+
+/// Leaving the controller: a gateway under one ends its side of it and
+/// waits for that ([`crate::app_context::ListFollower::stop`]): the reader
+/// of the pushed specs, then the keeper of its one link, whose last clone
+/// goes with them. The controller then reads the session's end at the
+/// shutdown, not at a context's last drop some time behind the start's
+/// return. With no controller there is nothing to leave.
+///
+/// The wait is for what the reader holds: one push at most, with its check
+/// and its apply. The keeper's task ends at its word. Neither waits for
+/// the controller.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn leave_the_controller(app_context: &AppContext) {
+    if let Some(follower) = &app_context.worker_follower {
+        follower.stop().await;
     }
 }
 

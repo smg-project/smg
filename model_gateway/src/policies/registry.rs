@@ -545,7 +545,9 @@ impl PolicyRegistry {
         } else {
             Self::with_override(policy, routing_key_override)
         };
-        registry.supplied_document = decides && config.policy_spec.is_some();
+        // Under a controller the spec that runs is the one it pushes.
+        let supplied = config.policy_spec.is_some() || config.grand_central_address.is_some();
+        registry.supplied_document = decides && supplied;
         registry.with_pd_pairing_mode(config.pd_pairing_in_force())
     }
 
@@ -980,6 +982,43 @@ impl PolicyRegistry {
         self.refresh_text_needs();
     }
 
+    /// Puts in force a spec this gateway's controller pushed: `spec`, the
+    /// checked form of `document`, on `engine`, the gateway's own, with the
+    /// three steps a spec a worker's label builds takes
+    /// ([`trees_under`](super::labels::trees_under) states them). For a
+    /// label's spec the label host's hooks take them
+    /// ([`Host`](super::labels::Host)). A gateway under a controller is
+    /// handed no maker of specs, so no hook runs there, and they are taken
+    /// here, over `workers`' lists.
+    ///
+    /// A refused apply is answered as the engine answers it. The trees go
+    /// back under the document they followed, and the spec before stands.
+    /// The engine refuses a number that is not above its standing one,
+    /// which takes a second applier beside this call. Under a controller's
+    /// address the reader of the pushes is the engine's one applier: no
+    /// worker's label builds a spec there ([`Self::label_engine`]).
+    ///
+    /// Only a gateway under a controller calls it, on the two targets that
+    /// build the controller's client.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn put_pushed(
+        &self,
+        engine: &InProcess,
+        workers: &WorkerRegistry,
+        document: PolicySpec,
+        spec: AppliedSpec,
+    ) -> Result<(), smg_grand_central::store::StaleGeneration> {
+        let trees = &self.lent_trees;
+        let followed = super::labels::trees_under(trees, workers, document, &spec);
+        if let Err(stale) = engine.apply(spec) {
+            super::labels::trees_back(trees, followed);
+            return Err(stale);
+        }
+        workers.publish_again();
+        self.read_spec_again(engine);
+        Ok(())
+    }
+
     /// Hands the registry the maker of every later spec of this process,
     /// once, with the engine at the start
     /// ([`Respec`](super::labels::Respec)). A worker's `policy` label is
@@ -1023,7 +1062,9 @@ impl PolicyRegistry {
     /// traced request's decision record reads none of them. False for a
     /// registry made of settings alone, as a classic one is, and beside a
     /// document's path whose document was not loaded: that configuration
-    /// runs the settings' document.
+    /// runs the settings' document. True under a controller's address,
+    /// from the start: the spec that runs there is the one the controller
+    /// pushes, and until its first push no row names a policy.
     pub(crate) fn runs_supplied_document(&self) -> bool {
         self.supplied_document
     }
