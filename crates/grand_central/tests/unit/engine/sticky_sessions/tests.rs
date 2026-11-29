@@ -3,6 +3,7 @@ use super::*;
 mod claims;
 mod expiry;
 mod membership;
+mod room_back;
 mod shards;
 
 /// A session of the table's own cases, by its value.
