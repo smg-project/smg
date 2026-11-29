@@ -9,9 +9,6 @@ use super::{
     eof::{dispatch, processor, CharacterTokenizer},
 };
 
-/// The size of the block every chat stream's frames are written into.
-const FRAME_BLOCK: usize = 4096;
-
 /// The spec of a streamed chat request whose client asked for the usage
 /// chunk.
 fn spec_with_usage() -> ChatResponseSpec {
@@ -61,7 +58,7 @@ async fn a_chat_stream_holds_no_frame_block_until_its_first_choice_opens() {
 
     stream.open_choice(0).await.expect("the role chunk");
     assert!(!stream.sse_buffer.is_empty(), "the role chunk is written");
-    assert_eq!(stream.sse_buffer.capacity(), FRAME_BLOCK);
+    assert_eq!(stream.sse_buffer.capacity(), CHAT_FIRST_BLOCK);
 }
 
 #[tokio::test]
@@ -88,7 +85,7 @@ async fn an_echoed_prompt_leaves_in_its_own_frame_and_the_block_is_laid_behind_i
     );
     assert_eq!(
         stream.sse_buffer.capacity(),
-        FRAME_BLOCK,
+        CHAT_FIRST_BLOCK,
         "the delta behind the prompt chunk finds the block"
     );
 }
@@ -105,5 +102,5 @@ async fn the_usage_chunk_of_a_stream_no_choice_opened_finds_the_frame_block() {
         !stream.sse_buffer.is_empty(),
         "the stream closes with a usage chunk"
     );
-    assert_eq!(stream.sse_buffer.capacity(), FRAME_BLOCK);
+    assert_eq!(stream.sse_buffer.capacity(), CHAT_FIRST_BLOCK);
 }
