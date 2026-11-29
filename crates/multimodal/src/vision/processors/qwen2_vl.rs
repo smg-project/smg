@@ -38,8 +38,9 @@ pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 /// CLIP normalization std values used by Qwen2-VL models.
 pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
-/// Default minimum pixels (256 * 28 * 28 = 200,704)
-pub(crate) const DEFAULT_MIN_PIXELS: usize = 256 * 28 * 28;
+/// Default minimum pixels of an image (56 * 56 = 3,136), the reference image
+/// processor's own.
+pub(crate) const DEFAULT_MIN_PIXELS: usize = 56 * 56;
 
 /// Default maximum pixels (1280 * 28 * 28 = 1,003,520)
 pub(crate) const DEFAULT_MAX_PIXELS: usize = 1280 * 28 * 28;
@@ -60,6 +61,13 @@ pub(crate) const DEFAULT_VIDEO_MIN_PIXELS: usize = 128 * 28 * 28;
 /// The video processor's own maximum pixels per frame, for a config that
 /// names none (768 * 28 * 28 = 602,112).
 pub(crate) const DEFAULT_VIDEO_MAX_PIXELS: usize = 768 * 28 * 28;
+
+/// The least volume of a clip handed to the processor built for images
+/// (`new`, `from_preprocessor_config`), for a config that names no minimum
+/// (256 * 28 * 28 = 200,704). The reference reads a clip through its video
+/// processor alone, so none of its defaults covers this road and the bound
+/// stands apart from the image minimum.
+const DEFAULT_CLIP_VOLUME_MIN_PIXELS: usize = 256 * 28 * 28;
 
 /// Qwen2-VL image processor.
 ///
@@ -85,7 +93,7 @@ impl Qwen2VLProcessor {
     /// Defaults:
     /// - patch_size: 14
     /// - merge_size: 2
-    /// - min_pixels: 200,704 (256 * 28 * 28)
+    /// - min_pixels: 3,136 (56 * 56)
     /// - max_pixels: 1,003,520 (1280 * 28 * 28)
     /// - temporal_patch_size: 2
     /// - normalization: CLIP mean/std
@@ -96,7 +104,7 @@ impl Qwen2VLProcessor {
                 merge_size: DEFAULT_MERGE_SIZE,
                 min_pixels: DEFAULT_MIN_PIXELS,
                 max_pixels: DEFAULT_MAX_PIXELS,
-                video_min_pixels: DEFAULT_MIN_PIXELS,
+                video_min_pixels: DEFAULT_CLIP_VOLUME_MIN_PIXELS,
                 video_max_pixels: DEFAULT_MAX_PIXELS,
                 video_resize_mode: QwenVideoResizeMode::TotalVolume,
                 temporal_patch_size: DEFAULT_TEMPORAL_PATCH_SIZE,
@@ -137,10 +145,7 @@ impl Qwen2VLProcessor {
     /// and transforms once. The pixel bounds are `min_pixels` / `max_pixels`,
     /// else the `size` edges the reference saves them under today.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        let min_pixels = config
-            .min_pixels
-            .or_else(|| config.get_shortest_edge())
-            .unwrap_or(DEFAULT_MIN_PIXELS);
+        let named_min = config.min_pixels.or_else(|| config.get_shortest_edge());
         let max_pixels = config
             .max_pixels
             .or_else(|| config.get_longest_edge())
@@ -150,9 +155,9 @@ impl Qwen2VLProcessor {
                 QwenVLConfig {
                     patch_size: config.get_patch_size(DEFAULT_PATCH_SIZE),
                     merge_size: config.merge_size.unwrap_or(DEFAULT_MERGE_SIZE),
-                    min_pixels,
+                    min_pixels: named_min.unwrap_or(DEFAULT_MIN_PIXELS),
                     max_pixels,
-                    video_min_pixels: min_pixels,
+                    video_min_pixels: named_min.unwrap_or(DEFAULT_CLIP_VOLUME_MIN_PIXELS),
                     video_max_pixels: max_pixels,
                     video_resize_mode: QwenVideoResizeMode::TotalVolume,
                     temporal_patch_size: config
@@ -314,7 +319,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        test_support::{assert_two_image_batch, create_test_image},
+        test_support::{assert_two_image_batch, create_test_image, lcg_rgb_image},
         vision::{preprocessor_config::PatchSize, processor::ModelSpecificValue},
     };
 
@@ -582,7 +587,7 @@ mod tests {
         .unwrap();
         let processor = Qwen2VLProcessor::from_preprocessor_config(&config);
 
-        // 4x4 and 214x286 patches; the defaults would give 32x32 and 60x82.
+        // 4x4 and 214x286 patches; the default maximum would give the second 60x82.
         assert_eq!(processor.smart_resize(64, 64).unwrap(), (56, 56));
         assert_eq!(processor.smart_resize(3000, 4000).unwrap(), (2996, 4004));
     }
@@ -656,5 +661,32 @@ mod tests {
         let processor = Qwen2VLProcessor::new();
         assert_eq!(processor.default_mean(), CLIP_MEAN);
         assert_eq!(processor.default_std(), CLIP_STD);
+    }
+
+    /// With no minimum named (a config that names none, or no config at
+    /// all) a small image is not scaled up: the reference image processor
+    /// holds a minimum of 56 * 56 by its defaults. There a seeded 224x224
+    /// image is 256 patches and 64 tokens, and a 70x100 one 32 patches and 8
+    /// tokens. A clip handed to this form keeps its own minimum; the
+    /// reference reads a clip through its video processor alone.
+    #[test]
+    fn an_image_with_no_minimum_named_is_sized_as_the_reference_sizes_it() {
+        let unnamed = Qwen2VLProcessor::from_preprocessor_config(&PreProcessorConfig::default());
+        for processor in [Qwen2VLProcessor::new(), unnamed] {
+            // (width, height, seed, patches, tokens)
+            for (width, height, seed, patches, tokens) in
+                [(224, 224, 7, 256, 64), (70, 100, 31, 32, 8)]
+            {
+                let image = lcg_rgb_image(width, height, seed);
+                let result = processor.preprocess(&[&image]).unwrap();
+                assert_eq!(result.encoder_input.shape(), &[patches, 1176]);
+                assert_eq!(result.feature_token_counts, vec![tokens]);
+                assert_eq!(
+                    processor.calculate_num_tokens(width, height).unwrap(),
+                    tokens
+                );
+            }
+            assert_eq!(processor.video_min_pixels(), 256 * 28 * 28);
+        }
     }
 }
