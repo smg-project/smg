@@ -151,9 +151,11 @@ enum Commands {
 // launcher's `RouterArgs`: --cache-match-threshold (--cache-threshold),
 // --spill-abs-threshold (--balance-abs-threshold), --spill-rel-threshold
 // (--balance-rel-threshold), --sticky-key-idle-secs (--max-idle-secs),
-// --sticky-sessions (--routing-key-override) and --worker-auto-recovery
-// (--remove-unhealthy-workers); the hidden ones: --model (--model-path),
-// --runtime (--backend), and `start` for the `launch` subcommand.
+// --sticky-sessions (--routing-key-override), --worker-auto-recovery
+// (--remove-unhealthy-workers) and --policy-controller (--grand-central;
+// --policy-controller is the switch's name before #8451); the hidden ones:
+// --model (--model-path), --runtime (--backend), and `start` for the
+// `launch` subcommand.
 // Keep clap's generated construction functions on sibling stack frames. In
 // debug builds, deriving all flags together exceeds a 2 MiB thread stack.
 // Add flags to their responsibility's group so construction stays bounded;
@@ -734,6 +736,7 @@ struct RoutingArgs {
     /// start says so once
     #[arg(
         long,
+        visible_alias = "policy-controller",
         value_parser = ["on", "off"],
         default_value = "off",
         help_heading = "Routing Policy"
@@ -2255,6 +2258,8 @@ mod tests {
             (&[][..], false),
             (&["--grand-central", "on"][..], true),
             (&["--grand-central", "off"][..], false),
+            (&["--policy-controller", "on"][..], true),
+            (&["--policy-controller", "off"][..], false),
         ] {
             let config = cli_args_from(flags)
                 .to_router_config(vec![], vec![])
@@ -2265,6 +2270,17 @@ mod tests {
             .expect_err("the switch takes only on and off");
         assert_eq!(refusal.kind(), ErrorKind::InvalidValue);
         assert!(refusal.to_string().contains("--grand-central"));
+    }
+
+    /// `--help` names the switch's earlier spelling beside it, so a launch
+    /// check that reads the help for the flags it passes finds it.
+    #[test]
+    fn the_help_names_the_switchs_earlier_spelling() {
+        use clap::CommandFactory;
+
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--grand-central"), "{help}");
+        assert!(help.contains("[alias: --policy-controller]"), "{help}");
     }
 
     fn policy_file(
