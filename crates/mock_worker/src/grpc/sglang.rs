@@ -632,9 +632,16 @@ enum Prepared {
 /// a layout that carries the binding and its own prompt ids. A decode
 /// worker's request comes with its input ids cleared and the layout its
 /// prefill side exported: one with no layout, or with a layout that names
-/// another decode request, is refused.
+/// another decode request or carries another version or binding than its
+/// control, is refused. A worker with a role refuses a layout that comes
+/// with no control; a worker with no role reads no layout.
 fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, Status> {
     if req.prepared_control.is_empty() {
+        if role.is_some() && !req.prepared_input.is_empty() {
+            return Err(Status::failed_precondition(
+                "mock-worker: a prepared layout comes with its control, got none",
+            ));
+        }
         return Ok(Prepared::None);
     }
     let Some(role) = role else {
@@ -716,6 +723,12 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                     req.request_id
                 )));
             }
+            if layout.version != control.version || layout.binding != control.binding {
+                return Err(Status::invalid_argument(
+                    "mock-worker: the prepared layout carries another version or binding than \
+                     its control",
+                ));
+            }
             Ok(Prepared::Import(layout.unpadded_ids))
         }
         // An encode worker's `Generate` is refused before this read.
@@ -763,12 +776,19 @@ impl SglangEncoder for MockScheduler {
                 req.modality
             )));
         };
-        if req.part_idx >= req.num_parts {
+        // The engine's encoder takes a request of one or two parts, one a
+        // modality, and the host of the prefill worker a part is handed to.
+        if !(1..=2).contains(&req.num_parts) || req.part_idx >= req.num_parts {
             return Err(Status::invalid_argument(format!(
-                "mock-worker: an encode request is one part of its request's parts, got part \
-                 {} of {}",
+                "mock-worker: an encode request is one part of its request's one or two parts, \
+                 got part {} of {}",
                 req.part_idx, req.num_parts
             )));
+        }
+        if req.prefill_host.is_empty() {
+            return Err(Status::invalid_argument(
+                "mock-worker: an encode request names the host of its prefill worker",
+            ));
         }
         // The realistic engine's fault and admission hooks apply as to the
         // prefill role, and the request counts in flight until its answer; an
@@ -2018,6 +2038,68 @@ mod tests {
         );
     }
 
+    /// A decode worker refuses the prepared request its engine refuses: one
+    /// whose layout carries another binding or another version than its
+    /// control, and a layout that comes with no control; a worker with no
+    /// role reads no layout.
+    #[tokio::test]
+    async fn a_decode_worker_refuses_a_prepared_request_its_engine_refuses() {
+        let (decode, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Decode),
+                grpc_wire: SchedulerWire::Sglang,
+                ..Config::default()
+            },
+            65_396,
+        );
+        let start = prepared_start("sw-e7", "127.0.0.1:9000");
+        let layout = epd::PreparedDecodeInput {
+            version: start.version,
+            binding: start.binding.clone(),
+            unpadded_ids: vec![1, 2, 3],
+            ..Default::default()
+        };
+        let mut take = disaggregated(request("sw-e7-d", &[], false), 8996);
+        take.prepared_control = start.encode_to_vec();
+        take.prepared_input = layout.encode_to_vec();
+        let mut foreign = take.clone();
+        foreign.prepared_control = prepared_control("sw-e8");
+        let mut aged = take.clone();
+        aged.prepared_control = epd::PrefillStart {
+            version: 2,
+            ..start
+        }
+        .encode_to_vec();
+        for (what, refused) in [
+            ("the control of another pair", foreign),
+            ("a control of another version", aged),
+        ] {
+            let status = decode
+                .generate(Request::new(refused))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
+            assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status:?}");
+        }
+        let mut bare = take.clone();
+        bare.prepared_control.clear();
+        assert!(
+            matches!(prepared(None, &bare), Ok(Prepared::None)),
+            "a worker with no role reads no layout, as its engine"
+        );
+        let status = decode
+            .generate(Request::new(bare))
+            .await
+            .err()
+            .expect("a layout with no control, not a stream");
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        let taken = prepared(Some(Role::Decode), &take);
+        assert!(
+            matches!(&taken, Ok(Prepared::Import(ids)) if ids[..] == [1, 2, 3]),
+            "the request its control and its layout bind is taken"
+        );
+    }
+
     /// A worker with no role takes no prepared input, as its engine: a
     /// request with a prepared control went to the wrong pool.
     #[tokio::test]
@@ -2085,6 +2167,14 @@ mod tests {
             },
             enc::EncodeRequest {
                 part_idx: 1,
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                prefill_host: String::new(),
+                ..part.clone()
+            },
+            enc::EncodeRequest {
+                num_parts: 3,
                 ..part.clone()
             },
         ] {
