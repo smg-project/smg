@@ -4359,10 +4359,13 @@ end each other's session in turn, each with `ABORTED`, "a newer session of this 
 this one's place". That is one host name and one port on two machines, or on two processes of
 one host that overlap. No option names a gateway.
 
-Of the list itself four things are not built. The dial is plain. Under TLS the contract holds
+Of the list itself five things are not built. The dial is plain. Under TLS the contract holds
 the name to the certificate's subject, and the change that brings TLS settles the name there.
 A followed worker is dialed with the worker crate's own client and breaker settings, not the
-gateway's. The admin routes still take a worker write. Readiness waits for no first list.
+gateway's. No tokenizer is loaded for a followed gRPC worker's model. Where the gateway holds
+none for that model, a request for it is refused, and readiness stays 503 unless tokenizer
+autoload is off. The admin routes still take a worker write. Readiness waits for no first
+list.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:

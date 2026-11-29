@@ -274,6 +274,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
 - It asks for no decision and reports no request yet. Its own engine decides over the followed list.
 - Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
+- No tokenizer is loaded for a followed gRPC worker's model yet. Where the gateway holds none, a request for that model is refused, and readiness stays 503 unless tokenizer autoload is off.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
 
