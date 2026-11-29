@@ -2,6 +2,7 @@ mod completion_failure;
 mod delta_slicing;
 pub(crate) mod eof;
 mod failure;
+mod frame_buffer;
 mod generate_bytes;
 mod generate_decode;
 mod generate_finish;
