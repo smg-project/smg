@@ -81,9 +81,9 @@ fn selection(names: &Names) -> Selection {
 /// Whether `names`, one source's, select nothing (no name at all, or a reasoning name alone that no
 /// table answers to, `passthrough` excepted, or that gives way), so that [`decision`] passes them
 /// over for the next source: a worker labeled so is read by the registry's table, as an unlabeled
-/// one is.
+/// one is. Names that hold a table the cards mark select it: [`decision`] reads it first.
 pub(crate) fn labels_select_nothing(names: &Names) -> bool {
-    matches!(selection(names), Selection::Nothing)
+    names.table.is_none() && matches!(selection(names), Selection::Nothing)
 }
 
 /// Why the legacy parsers read a request Symphony was configured for: the precedence among the
@@ -162,8 +162,21 @@ fn nothing_reason(names: &ModelNames<'_>) -> Fallback {
 /// as before its table came, and its table reads the model where the legacy parsers would read
 /// with the name: neither source selects anything, and it is the reasoning name in force, the
 /// labels' before the flags'. The registry is asked once per path, as before the flags came
-/// apart: the path that reaches the aliases reads what the start recorded of them.
+/// apart: the path that reaches the aliases reads what the start recorded of them. Ahead of every
+/// name stands the table the facts of the model's cards mark
+/// (`symphony::formats::table_for_card`), when they mark one: it reads the model whatever the
+/// labels and the flags name, with the model's own turn opener where the registry gives the model
+/// the same table.
 pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
+    // The table the facts of the model's cards mark reads the model ahead of every name, the
+    // registry's own format of it where the registry gives `model` the same table, as a
+    // name's table is taken ([`decided_by`]).
+    if let Some(table) = names.labels.table {
+        return Decision::Table(match for_model_shared(model) {
+            Some(format) if table_for(model) == Some(table) => format,
+            _ => table.shared(),
+        });
+    }
     if let Some(decided) = decided_by(&names.labels, model) {
         return decided;
     }

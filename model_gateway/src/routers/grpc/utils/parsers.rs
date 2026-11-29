@@ -80,10 +80,12 @@ impl ParserResolver {
         reasoning: &ReasoningParserFactory,
     ) -> Self {
         let flags = Names {
+            table: None,
             tool: configured_tool_parser,
             reasoning: configured_reasoning_parser,
         };
         let legacy_flags = Names {
+            table: None,
             tool: flags.tool.clone().filter(|name| tools.has_parser(name)),
             reasoning: flags
                 .reasoning
@@ -124,6 +126,7 @@ impl ParserResolver {
         configured_reasoning_parser: Option<String>,
     ) -> Self {
         let flags = Names {
+            table: None,
             tool: configured_tool_parser,
             reasoning: configured_reasoning_parser,
         };
@@ -271,14 +274,29 @@ impl ParserResolver {
     pub(crate) fn card_names_among(workers: &[Arc<dyn Worker>], model: &str) -> Names {
         let mut tool = CardPick::default();
         let mut reasoning = CardPick::default();
+        // The table the cards' facts mark: the card of the model where a worker holds one, the
+        // worker's own id where it holds none. One row of the registry says marks, so two
+        // workers cannot mark two tables; the first found in the walk's order stands.
+        let mut table = None;
         for worker in workers {
             let Some(card) = worker.metadata().spec.models.find(model) else {
+                table = table.or_else(|| {
+                    symphony::formats::table_for_card::<&str>(&[], None, worker.model_id())
+                });
                 continue;
             };
+            table = table.or_else(|| {
+                symphony::formats::table_for_card(
+                    &card.architectures,
+                    card.hf_model_type.as_deref(),
+                    &card.id,
+                )
+            });
             tool.offer(ParserKind::Tool.of(card));
             reasoning.offer(ParserKind::Reasoning.of(card));
         }
         Names {
+            table,
             tool: tool.chosen(model, ParserKind::Tool.label()),
             reasoning: reasoning.chosen(model, ParserKind::Reasoning.label()),
         }
@@ -374,10 +392,14 @@ impl<'a> CardPick<'a> {
 pub(crate) struct Names {
     pub tool: Option<String>,
     pub reasoning: Option<String>,
+    /// The table the facts of the model's cards mark (`symphony::formats::table_for_card`): it
+    /// reads the model ahead of every name. `None` in the flags, and where no card marks one.
+    pub table: Option<symphony::formats::Table>,
 }
 
 /// No names at all.
 static NO_NAMES: Names = Names {
+    table: None,
     tool: None,
     reasoning: None,
 };

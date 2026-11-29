@@ -130,6 +130,7 @@ pub(crate) fn prepare(
     // start at request building.
     let labels = together(ctx, model, ModelLabels::clone);
     let names = ctx.components.parser_resolver.names_of(Names {
+        table: labels.table,
         tool: labels.tool_parser,
         reasoning: labels.reasoning_parser,
     });
@@ -300,8 +301,13 @@ fn forced_call_schema(
 /// answers.
 fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels) -> T) -> T {
     let read = |workers: &[Arc<dyn Worker>]| {
-        let Names { tool, reasoning } = utils::ParserResolver::card_names_among(workers, model);
+        let Names {
+            tool,
+            reasoning,
+            table,
+        } = utils::ParserResolver::card_names_among(workers, model);
         ModelLabels {
+            table,
             tool_parser: tool,
             reasoning_parser: reasoning,
             grammar_start: symphony::grammar_start_of(workers),
@@ -857,6 +863,68 @@ mod tests {
         );
     }
 
+    /// A model whose card marks a table (`symphony::formats::table_for_card`) is read by that
+    /// table on a chat request and on a Messages request alike, by each fact of the card alone
+    /// and whatever parser name the card carries beside it.
+    #[test]
+    fn the_table_the_cards_mark_reads_a_chat_and_a_messages_request_whatever_names_stand() {
+        fn read(ctx: &mut RequestContext, asks: Asks<'_>) -> Option<String> {
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            decide(ctx, asks, &[], PROMPT, Ok(symphony::Prepared::None), |_| {
+                panic!("the policy is requested: no auto tag")
+            })
+            .map_err(|response| response.status())
+            .expect("nothing refused")
+            .assignment
+            .map(|assignment| assignment.format.name().to_string())
+        }
+        for card in [
+            ModelCard::new(SERVED).with_architectures(vec!["GptOssForCausalLM".to_string()]),
+            ModelCard::new(SERVED).with_hf_model_type("gpt_oss"),
+            ModelCard::new(SERVED)
+                .with_hf_model_type("gpt_oss")
+                .with_tool_parser("kimi_k2"),
+            ModelCard::new(SERVED)
+                .with_hf_model_type("gpt_oss")
+                .with_reasoning_parser("qwen3"),
+        ] {
+            let components = pool_of(card, &[]);
+            let chat: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(
+                    json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]}),
+                )
+                .expect("chat request"),
+            );
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            assert_eq!(
+                read(&mut ctx, Asks::Chat(&chat)).as_deref(),
+                Some("gpt_oss")
+            );
+            let messages: Arc<CreateMessageRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": SERVED, "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .expect("messages request"),
+            );
+            let mut ctx = RequestContext::for_messages_carrying_its_tools(
+                Arc::clone(&messages),
+                None,
+                SERVED.into(),
+                components,
+            );
+            assert_eq!(
+                read(&mut ctx, Asks::for_messages(&messages, false)).as_deref(),
+                Some("gpt_oss")
+            );
+        }
+    }
+
     /// A chat request and a Messages request that ask the same of the table decide the same,
     /// through the one function: the registry's table reads both (the state records Symphony
     /// for the header), replaying the same part of the prompt, and nothing constrains either.
@@ -909,6 +977,7 @@ mod tests {
         );
         let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, MODEL.into(), components());
         ctx.state.parser_names = Some(Names {
+            table: None,
             tool: Some("kimi_k2".to_string()),
             reasoning: None,
         });
@@ -947,6 +1016,7 @@ mod tests {
         );
         // The kept decision stands in place of a fourth one over the same names.
         let kimi = Names {
+            table: None,
             tool: Some("kimi_k2".to_string()),
             reasoning: None,
         };
@@ -1713,6 +1783,7 @@ mod tests {
                 .expect("kept under the request's spelling")
         };
         let inkling = Names {
+            table: None,
             tool: None,
             reasoning: Some("inkling".to_string()),
         };
@@ -1720,6 +1791,7 @@ mod tests {
         assert_eq!(
             kept(),
             ModelLabels {
+                table: None,
                 tool_parser: None,
                 reasoning_parser: Some("inkling".to_string()),
                 grammar_start: ::symphony::grammar::GrammarStart::FirstToken,
@@ -1747,6 +1819,7 @@ mod tests {
         assert_eq!(
             kept(),
             ModelLabels {
+                table: None,
                 tool_parser: joined.tool,
                 reasoning_parser: joined.reasoning,
                 grammar_start: ::symphony::grammar::GrammarStart::Either,

@@ -545,6 +545,7 @@ impl AppContextBuilder {
         // (`regular::symphony::check_names`). A name whose factory is absent is not checked,
         // as before.
         let names = Names {
+            table: None,
             tool: configured_tool_parser.clone(),
             reasoning: configured_reasoning_parser.clone(),
         };

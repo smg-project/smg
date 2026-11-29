@@ -148,6 +148,78 @@ fn a_workers_registration_resolves_the_table_whose_failure_classes_are_published
     );
 }
 
+/// A card that marks a table (`symphony::formats::table_for_card`) resolves that table at the
+/// registration of a gRPC or ZMQ worker, by each of its facts alone and whatever parser its
+/// labels name; an HTTP worker and the legacy parser choice resolve none, as for every model.
+#[test]
+fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_worker_alone() {
+    let table = |card: &ModelCard, parser, connection_mode| {
+        symphony_table_of(card, parser, connection_mode, &Names::default(), &[])
+    };
+    let mut labeled = ModelCard::new("openai/gpt-oss-20b");
+    labeled.tool_parser = Some("kimi_k2".to_string());
+    for card in [
+        ModelCard::new("served").with_architectures(vec!["GptOssForCausalLM".to_string()]),
+        ModelCard::new("served").with_hf_model_type("gpt_oss"),
+        ModelCard::new("openai/gpt-oss-20b"),
+        labeled,
+    ] {
+        for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
+            assert_eq!(
+                table(&card, ParserChoice::Symphony, connection_mode),
+                Some("gpt_oss"),
+                "{}",
+                card.id
+            );
+        }
+        assert_eq!(
+            table(&card, ParserChoice::Symphony, ConnectionMode::Http),
+            None,
+            "{}",
+            card.id
+        );
+        assert_eq!(
+            table(&card, ParserChoice::Legacy, ConnectionMode::Grpc),
+            None,
+            "{}",
+            card.id
+        );
+    }
+}
+
+/// A card that marks a table is read by that table ahead of the flags and the registry, so the
+/// registration of its worker says nothing of the registry's table over the flags, also under a
+/// served name the registry knows.
+#[test]
+fn the_table_the_cards_mark_leaves_nothing_to_say_of_the_registrys_table_over_the_flags() {
+    let flags = Names {
+        table: None,
+        tool: None,
+        reasoning: Some("qwen3".to_string()),
+    };
+    let registry = WorkerRegistry::new();
+    let known = ModelCard::new("stepfun-ai/Step-3.5-Flash");
+    assert!(registry_reads_over_the_flags(
+        &known,
+        "grpc://a:1",
+        ParserChoice::Symphony,
+        &flags,
+        &registry
+    )
+    .is_some());
+    let marked = known.with_hf_model_type("gpt_oss");
+    assert_eq!(
+        registry_reads_over_the_flags(
+            &marked,
+            "grpc://a:1",
+            ParserChoice::Symphony,
+            &flags,
+            &registry
+        ),
+        None
+    );
+}
+
 /// The table a worker's registration resolves is published by the registration step, once the
 /// worker is in the registry: under `--parser symphony` a gRPC worker of a model the registry
 /// knows resolves the registry's table in the check step, a registration the registration
@@ -247,6 +319,7 @@ fn grpc_worker_context(
 #[test]
 fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
     let flags = Names {
+        table: None,
         tool: None,
         reasoning: Some("qwen3".to_string()),
     };
@@ -332,6 +405,7 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
     );
     // A tool-call name puts the flags before the registry: nothing is set aside.
     let tool_named = Names {
+        table: None,
         tool: Some("mistral_v13".to_string()),
         reasoning: None,
     };
@@ -455,6 +529,7 @@ fn the_alias_that_gives_a_models_table_is_said_once_per_model_at_registration() 
     assert_eq!(set_aside, None);
 
     let flag = Names {
+        table: None,
         tool: Some("mistral_v13".to_string()),
         reasoning: None,
     };

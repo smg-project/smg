@@ -110,6 +110,7 @@ fn the_reasoning_parser_named(
     move |workers| {
         readings.fetch_add(1, Ordering::Relaxed);
         ModelLabels {
+            table: None,
             tool_parser: None,
             reasoning_parser: workers.iter().find_map(|worker| {
                 let card = worker.models().into_iter().find(|card| card.id == "qwen")?;

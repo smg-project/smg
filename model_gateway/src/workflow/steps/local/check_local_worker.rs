@@ -86,6 +86,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         );
 
         let flags = Names {
+            table: None,
             tool: app_context.router_config.tool_call_parser.clone(),
             reasoning: app_context.router_config.reasoning_parser.clone(),
         };
@@ -269,6 +270,11 @@ pub(super) fn validate_parser_overrides(
 /// The overrides creation resolved from the worker's card and labels.
 fn card_names(card: &ModelCard) -> Names {
     Names {
+        table: symphony::formats::table_for_card(
+            &card.architectures,
+            card.hf_model_type.as_deref(),
+            &card.id,
+        ),
         tool: card.tool_parser.clone(),
         reasoning: card.reasoning_parser.clone(),
     }

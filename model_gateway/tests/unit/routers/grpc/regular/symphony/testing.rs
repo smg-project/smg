@@ -53,6 +53,7 @@ pub(super) const PROMPT: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>ass
 /// One source's names.
 pub(super) fn pair(tool: Option<&str>, reasoning: Option<&str>) -> Names {
     Names {
+        table: None,
         tool: tool.map(str::to_string),
         reasoning: reasoning.map(str::to_string),
     }

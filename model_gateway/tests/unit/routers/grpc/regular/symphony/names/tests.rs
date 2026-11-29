@@ -1321,3 +1321,83 @@ fn the_table_label_a_model_counts_under_is_known_from_its_names() {
         None
     );
 }
+
+#[test]
+fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
+    // The table the facts of a model's cards mark reads the model whatever names stand: over
+    // the flags another model of the fleet set, over a label of the worker itself that names a
+    // parser (a legacy one too), and over the registry's table for the served name. With no
+    // mark every tier reads as before.
+    let known = "Qwen/Qwen3-8B";
+    let unknown = "acme/served-name";
+    assert_eq!(table_for(known), Some(Table::Qwen3));
+    assert_eq!(table_for(unknown), None);
+    let read = |names: &ModelNames<'_>, model: &str| {
+        reads(ParserChoice::Symphony, names, model, &templates())
+            .map(|format| format.map(|format| format.name().to_string()))
+    };
+    let table = |name: &str| Ok(Some(name.to_string()));
+    let marked = |tool: Option<&str>, reasoning: Option<&str>| Names {
+        table: Some(Table::GptOss),
+        ..pair(tool, reasoning)
+    };
+    let v13 = pair(Some("mistral_v13"), None);
+    let no_flags = Names::default();
+    fn labeled<'a>(labels: Names, flags: &'a Names) -> ModelNames<'a> {
+        ModelNames {
+            labels,
+            flags,
+            by_alias: &[],
+        }
+    }
+
+    // Over the flags of another model.
+    assert_eq!(
+        read(&labeled(marked(None, None), &v13), unknown),
+        table("gpt_oss")
+    );
+    // Over a label that names a table, and over labels that name the legacy parsers.
+    assert_eq!(
+        read(
+            &labeled(marked(Some("mistral_v13"), None), &no_flags),
+            unknown
+        ),
+        table("gpt_oss")
+    );
+    assert_eq!(
+        read(
+            &labeled(marked(Some("pythonic"), Some("passthrough")), &v13),
+            unknown
+        ),
+        table("gpt_oss")
+    );
+    // Over the registry's table for the served name.
+    assert_eq!(
+        read(&labeled(marked(None, None), &no_flags), known),
+        table("gpt_oss")
+    );
+    // No mark: the labels read as before.
+    assert_eq!(
+        read(&labeled(v13.clone(), &no_flags), known),
+        table("mistral_v13")
+    );
+}
+
+#[test]
+fn under_the_legacy_parser_choice_a_table_the_cards_mark_reads_nothing() {
+    // The legacy choice is asked before any name or mark: the legacy parsers read the model.
+    let no_flags = Names::default();
+    let names = ModelNames {
+        labels: Names {
+            table: Some(Table::GptOss),
+            ..pair(Some("mistral_v13"), None)
+        },
+        flags: &no_flags,
+        by_alias: &[],
+    };
+    for model in ["acme/served-name", "Qwen/Qwen3-8B"] {
+        let read = reads(ParserChoice::Legacy, &names, model, &templates())
+            .map(|format| format.map(|format| format.name().to_string()));
+        assert_eq!(read, Ok(None), "{model}");
+    }
+}
