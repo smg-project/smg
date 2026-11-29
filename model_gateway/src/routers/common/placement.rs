@@ -425,9 +425,11 @@ pub(crate) struct Pair {
 ///
 /// Under the classic policies the two guards are the ones a route made
 /// before. Where Grand Central placed the pair (`grand_central:
-/// on`), each guard keeps its own side of the engine's one placement: the
-/// engine hears a side's dispatch where that side is sent and its end where
-/// that side's guard is dropped, in whichever order the two fall.
+/// on`) and is owed its events, each guard keeps its own side of the
+/// engine's one placement: the engine hears a side's dispatch where that
+/// side is sent and its end where that side's guard is dropped, in
+/// whichever order the two fall. A pair it is owed nothing of keeps no
+/// side, and the engine hears nothing of it.
 pub(crate) struct PlacedPair {
     pub prefill: Placed,
     pub decode: Placed,
@@ -454,7 +456,25 @@ impl PlacedPair {
     /// names. The decode's answer keeps what the request stated for the
     /// engine alone: it is the one asked again. `None` for a placement
     /// that names no decode, which the engine answers no pair's lists with.
+    ///
+    /// A pair of which the engine is owed nothing keeps no side: its two
+    /// workers are taken in place, as a single request's worker is
+    /// ([`placed_by_engine`]).
     fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
+        if !placement.owes_events() {
+            let Placement {
+                worker: prefill,
+                decode,
+                routing_key,
+                ..
+            } = placement;
+            let runtime = prefill.metadata().spec.runtime_type;
+            return Some(Self {
+                prefill: Placed::by_engine(prefill, None, routing_key),
+                decode: Placed::stating(decode?, routing_key, stated),
+                runtime,
+            });
+        }
         let routing_key = placement.routing_key;
         let prefill = Arc::clone(&placement.worker);
         let decode = placement.decode.clone()?;
@@ -733,8 +753,9 @@ pub(crate) struct Placed {
     /// What the request's load guard takes where Grand Central placed
     /// the request. `None` for a worker a classic policy picked, or no
     /// policy at all. `None` too for an answer of the engine whose guard is
-    /// the classic one: the engine names no routing value for the request
-    /// and is owed none of its events.
+    /// the classic one: the engine names no routing value for the request,
+    /// is owed none of its events, and the request stated nothing a retry
+    /// reads.
     engine: Option<Box<ByEngine>>,
 }
 
@@ -818,6 +839,26 @@ impl Placed {
                 routing_key,
                 // A single worker's answer is asked nothing again.
                 stated: Stated::nothing(),
+            })),
+        }
+    }
+
+    /// The answer for the decode of a pair Grand Central placed and is
+    /// owed nothing of: the worker, the routing value the engine names for
+    /// the pair and what the request stated for the engine alone, which a
+    /// retry of its route reads ([`Placed::stated`]). An answer that keeps
+    /// neither is the answer of a classic pick.
+    fn stating(worker: Arc<dyn Worker>, routing_key: Option<&str>, stated: Stated) -> Self {
+        if routing_key.is_none() && stated == Stated::nothing() {
+            return Self::from(worker);
+        }
+        Self {
+            worker,
+            engine: Some(Box::new(ByEngine {
+                side: Mutex::new(None),
+                end: Mutex::default(),
+                routing_key: routing_key.map(Box::from),
+                stated,
             })),
         }
     }
@@ -952,9 +993,13 @@ impl Placed {
     /// Whether a dispatch that sends this answer, a pair's decode, behind
     /// its prefill owes it anything there: the ask ([`decode_again`]), and
     /// its send said apart from its guard ([`Self::ahead`], [`Self::sent`]).
-    /// True where Grand Central placed the request. A classic answer is
-    /// owed neither: asked again it stands, and [`Self::guard`] makes its
-    /// guard whole. A route asks this where it decides its dispatch's
+    /// True where the answer keeps anything of Grand Central's: a side, a
+    /// routing value, or what the request stated. A classic answer is
+    /// owed neither, and neither is the answer of a pair the engine is
+    /// owed nothing of that keeps none of the three: asked again it
+    /// stands, and [`Self::guard`] makes its guard whole. An answer that
+    /// keeps no side is asked nothing by its ask: its first decode
+    /// stands. A route asks this where it decides its dispatch's
     /// shape: it builds no ask for a decode that is owed nothing, and
     /// sends it as it does with no engine.
     #[inline]
@@ -11564,6 +11609,57 @@ pub(crate) mod tests {
         drop(decode);
         assert_eq!(said()[4..], ["completed Cancelled", "completed Cancelled"]);
         assert_eq!(workers.map(|worker| worker.load()), [0, 0]);
+    }
+
+    /// Hands `policies` an engine under the stock pair document as it
+    /// stands: none of its stages takes a word of a lease.
+    fn stock_pairs_on(policies: &PolicyRegistry) {
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = document.expect("the pair presets");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document);
+        engine_on(policies, spec.expect("a valid document"));
+    }
+
+    /// A pair the engine placed under a document that takes no word of a
+    /// lease holds none, and the gateway keeps no side of it. Where the
+    /// engine names no routing value and the request stated nothing, each
+    /// worker's answer is a classic pick's, and each guard counts its
+    /// worker as a classic pair's does. What the request stated is kept by
+    /// the decode's answer alone, with no side, for the retry that states
+    /// it again. Before, every pair held a lease and each answer a side.
+    #[test]
+    fn a_pair_the_engine_is_owed_nothing_of_keeps_no_side() {
+        let registry = one_pair();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        stock_pairs_on(&policies);
+        let pair = pair_from(&registry, &policies).expect("the engine places the pair");
+        assert_eq!(
+            (pair.prefill.url(), pair.decode.url()),
+            ("grpc://p:1", "grpc://d:1")
+        );
+        assert!(pair.prefill.engine.is_none() && pair.decode.engine.is_none());
+        let prefill = pair.prefill.guard(Some("the route's own key"));
+        let ahead = pair.decode.ahead(Some("the route's own key"));
+        let decode = pair.decode.sent(ahead);
+        assert_eq!((pair.prefill.load(), pair.decode.load()), (1, 1));
+        drop((prefill, decode));
+        assert_eq!((pair.prefill.load(), pair.decode.load()), (0, 0));
+
+        let limit = || Stated {
+            max_output_tokens: 64,
+        };
+        let pairs = pairs_of(&registry, &policies);
+        let inputs = PlacementInputs::default();
+        let stated = select_pair(
+            &registry, &policies, MODEL, &pairs, None, None, inputs, limit,
+        );
+        let stated = stated.expect("the engine places the pair");
+        assert!(stated.prefill.engine.is_none(), "asked nothing again");
+        assert_eq!(stated.decode.stated(), limit());
+        let kept = stated.decode.engine.as_ref();
+        let kept = kept.expect("what the request stated");
+        assert!(kept.side.lock().is_none(), "and no side of the pair");
     }
 
     /// A pair of the engine that no guard was made from gives each side up

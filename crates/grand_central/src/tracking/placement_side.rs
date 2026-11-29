@@ -34,7 +34,10 @@
 //! report and at its drop. The document asked is the one the placement
 //! was decided under, whichever is in force when its host splits it.
 //!
-//! **A pair's two sides** share the pair's one placement behind a lock.
+//! **A pair's two sides** share the pair's one placement behind a lock,
+//! where the pair holds a lease. A pair with no lease shares nothing: each
+//! side keeps a placement of its own worker alone, of which nothing is
+//! owed, and neither takes a lock.
 //! The lock is one request's own: its two sides alone take it, each for
 //! the time of one call or of its end, and no other request ever waits
 //! on it. The decode side holds it through its second decision
@@ -114,9 +117,10 @@ enum Kept {
 
 /// The placement a side speaks of.
 enum Of {
-    /// A single request's, which its one side owns.
+    /// A single request's, which its one side owns. Each side of a pair
+    /// that holds no lease owns one too, of its own worker alone.
     Whole(Placement<'static>),
-    /// A pair's, which its two sides share.
+    /// A pair's that holds a lease, which its two sides share.
     Shared(Arc<Mutex<Pair>>),
 }
 
@@ -283,13 +287,14 @@ impl Placement<'static> {
     /// The placement as the sides its host sends, each an owned value to
     /// keep with that side's send: the side of [`Placement::worker`], which
     /// is a single request's one side or a pair's prefill, and a pair's
-    /// decode side. A placement is a pair's where its lease is a pair's: a
-    /// pair always holds one.
+    /// decode side. A placement is a pair's where it names a decode worker,
+    /// under a lease or under none. A pair with no lease answers two sides
+    /// that owe the engine nothing.
     ///
     /// Its host reads the placement's workers before this call and leaves
-    /// them as placed: a side names none. A debug build stops on a pair's
-    /// placement whose decode worker was taken out, and on any other that
-    /// a decode worker was written into.
+    /// them as placed: a side names none. A debug build stops on a leased
+    /// pair's placement whose decode worker was taken out, and on any other
+    /// leased placement that a decode worker was written into.
     ///
     /// Where a stage of the document the placement was decided under
     /// takes an end, each side shares the placement with the handles on
@@ -298,15 +303,15 @@ impl Placement<'static> {
     /// force since the decision changes neither: a word of the placement's
     /// lease goes to the stages that stood at its issue.
     #[must_use]
-    pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
+    pub fn sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
         let profile = self.profile;
         let lease = self.held.guard();
-        let pair = lease.is_some_and(|held| held.target().pair.is_some());
-        debug_assert_eq!(
-            pair,
-            self.decode.is_some(),
-            "a placement names a decode worker where it is a pair's, and nowhere else"
+        let pair = self.decode.is_some();
+        debug_assert!(
+            lease.is_none_or(|held| held.target().pair.is_some() == pair),
+            "a leased placement names a decode worker where it is a pair's, and nowhere else"
         );
+        let leased = lease.is_some();
         let told = lease.is_some_and(|held| held.takes_end());
         if !pair {
             if !told {
@@ -324,6 +329,23 @@ impl Placement<'static> {
             return (whole, None);
         }
         let decode_profile = self.decode_profile.unwrap_or(profile);
+        if !leased {
+            // A pair of which nothing is owed shares nothing: no value is
+            // allocated and no lock is taken. Each side keeps a placement
+            // of its own worker alone, as a single request's side does:
+            // the decode worker goes from the pair's placement to its own.
+            let decode = self.decode.take().map(|worker| PlacementSide {
+                side: Side::Decode,
+                profile: decode_profile,
+                kept: Kept::Own(Of::Whole(Self::alone(worker, decode_profile))),
+            });
+            let prefill = PlacementSide {
+                side: Side::Prefill,
+                profile,
+                kept: Kept::Own(Of::Whole(self)),
+            };
+            return (prefill, decode);
+        }
         let pair = Arc::new(Mutex::new(Pair {
             placement: self,
             held_end: None,
@@ -412,8 +434,9 @@ impl PlacementSide {
     /// request's one side. The host of a pair's decode side asks it ahead
     /// of [`Self::decode_again`]: where it answers `false` that call is
     /// refused by name with no decision made, so the host states no request
-    /// again and sends the decode it holds. It is read under the pair's
-    /// lock, as that call is.
+    /// again and sends the decode it holds. A leased pair's is read under
+    /// the pair's lock, as that call is. A pair with no lease holds no
+    /// lock, and answers `false`.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         match &self.kept {

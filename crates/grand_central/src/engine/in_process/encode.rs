@@ -922,5 +922,6 @@ pub(super) fn decided(
         sends_to_encoder,
         counted,
     );
-    issued(own, request, decision, None, now)
+    // An encode request's pair always takes its lease.
+    issued(own, request, decision, None, now, true)
 }

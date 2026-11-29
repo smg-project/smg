@@ -3,9 +3,9 @@
 //! A cell named `pair_...` is run here ([`runs`]), by the bench's own
 //! measuring. Its host hands the engine two lists of `--workers` workers
 //! each, the prefills and the decodes, every pair open, and a caller asks
-//! the one entry a host asks for a request ([`InProcess::decide_at`]). A
-//! pair's decision is leased: its guard is told both dispatches and each
-//! side's end. A request that states the later decode has it decided again
+//! the one entry a host asks for a request ([`InProcess::decide_at`]).
+//! Where a pair's decision is leased, its guard is told both dispatches and
+//! each side's end. A request that states the later decode has it decided again
 //! behind the prefill's dispatch (`pair_round_robin_later`). The cell
 //! `pair_round_robin_three_sided` places the same pair under a document of
 //! three sides, whose encode side places nothing of a pair.
