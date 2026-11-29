@@ -497,9 +497,20 @@ impl Controller {
         let (standing, stood) = watch::channel(ElectionObservation::default());
         let steps = stood.clone();
         let journal = replication::journaled(&config.election.lease, config.decide_shards);
+        // The key of the workers this replica's discovery finds, where its
+        // start gave one: every replica holds it by its own start, so the
+        // object of a found row takes it whichever replica found the row.
+        #[cfg(feature = "discovery")]
+        let found = config
+            .discovery
+            .as_ref()
+            .and_then(DiscoverySettings::worker_key);
+        #[cfg(not(feature = "discovery"))]
+        let found = None;
         let workers = Arc::new(worker_objects::WorkerObjects::stating(
             Arc::clone(&journal.0),
             config.worker_overload,
+            found,
         ));
         let kv_feed = KvFeed::new(workers.holder());
         // The engine reads the index the feed's streams write: the store is

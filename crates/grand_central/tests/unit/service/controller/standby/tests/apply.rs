@@ -4,6 +4,7 @@
 //! ignored case measures an apply and a restore.
 
 use super::*;
+use crate::{service::controller::Config, store::Registrant, worker_host::DISCOVERY};
 
 /// A standby's applier over a replica's store and log, with the holder
 /// of its worker objects as a controller keeps one.
@@ -176,6 +177,43 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     let generation = generation.expect("the model's generation");
     let lenient = follower.objects.pair_classes(&generation, Pairing::Lenient);
     assert_eq!([lenient.pairs(0, 0), lenient.pairs(1, 0)], [false, true]);
+}
+
+/// A standby started with the worker key builds the object of a row its
+/// leader's discovery made with that key, at the apply: the replica that
+/// takes the lead behind it calls the worker with the key, and learns
+/// none. A control call's row takes none. A standby started with no key
+/// builds the found row's object with none.
+#[test]
+fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() {
+    const KEY: &str = "found-key";
+    const FOUND: &str = "http://found:8000";
+    const CALLED: &str = "http://called:8000";
+    let (leader, led) = replica();
+    leader.set_term(1);
+    let leading = WorkerObjects::new(Arc::clone(&leader)).holder();
+    let maker = Registrant::provider(DISCOVERY, FOUND).expect("a whole maker");
+    let found = leading.upsert(leader.as_ref(), facts(FOUND, 1), maker);
+    let called = leading.upsert(leader.as_ref(), facts(CALLED, 1), Registrant::Control);
+    assert!(
+        found.is_some() && called.is_some(),
+        "the leader's two writes"
+    );
+
+    for started_with in [Some(KEY), None] {
+        let (store, log) = replica();
+        let key = started_with.map(str::to_owned);
+        let overload = Config::DEFAULT_WORKER_OVERLOAD;
+        let objects = WorkerObjects::stating(Arc::clone(&store), overload, key).holder();
+        let follower = Follower::new(Arc::clone(&store), log, Arc::clone(&objects));
+        follow(&follower, &led, Instant::now());
+        let key_at = |url: &str| {
+            let object = objects.registry().get_by_url(url).expect("an object");
+            object.api_key().cloned()
+        };
+        assert_eq!(key_at(FOUND).as_deref(), started_with);
+        assert_eq!(key_at(CALLED), None);
+    }
 }
 
 /// What the applier's way through the holder is for: a replica that

@@ -39,6 +39,87 @@ fn a_holder_handed_no_keeper_builds_objects_without_a_credential() {
     assert_eq!(objects.lay_again(&store, &facts(A, 1)), 0);
 }
 
+/// The maker of a row the host's own discovery wrote for `key`.
+fn found_by_discovery(key: &str) -> Registrant {
+    Registrant::provider(DISCOVERY, key).expect("a whole maker")
+}
+
+/// A holder handed the found credential builds the object of each row
+/// its host's discovery made with it, whoever wrote the row: here every
+/// row is laid by a write of the holder, as a door's and a standby's
+/// applier lay one. A control call's row takes none, and neither does
+/// the row of another provider. A holder handed none builds a found
+/// row's object with none.
+#[test]
+fn a_found_rows_object_takes_the_hosts_found_credential_and_no_other_row_does() {
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_found_credential(KEY_A.to_owned());
+    let store = MemoryStore::new();
+    let stranger = Registrant::provider("cluster", C).expect("a whole maker");
+    objects.upsert(&store, facts(A, 1), found_by_discovery(A));
+    objects.upsert(&store, facts(B, 1), Registrant::Control);
+    objects.upsert(&store, facts(C, 1), stranger);
+    // The ranks of a found engine are rows of that maker too.
+    objects.upsert(&store, rank_facts(D, F, 0), found_by_discovery(D));
+    objects.upsert(&store, rank_facts(E, F, 1), found_by_discovery(E));
+    let key_at = |url: &str| {
+        registry
+            .get_by_url(url)
+            .expect("an object")
+            .api_key()
+            .cloned()
+    };
+    for found in [A, D, E] {
+        assert_eq!(key_at(found).as_deref(), Some(KEY_A), "{found}");
+    }
+    assert_eq!(key_at(B), None, "a control call's row");
+    assert_eq!(key_at(C), None, "another provider's row");
+
+    let bare = Arc::new(WorkerRegistry::<Members>::new());
+    let unkeyed = Objects::new(Arc::clone(&bare));
+    unkeyed.upsert(&MemoryStore::new(), facts(A, 1), found_by_discovery(A));
+    let laid = bare.get_by_url(A).expect("the found row's object");
+    assert!(laid.api_key().is_none());
+}
+
+/// A credential a registration kept for a found row stands over the
+/// found one, and a found row no registration here stated takes the
+/// found one. Laying an address again reads the same two: an object that
+/// holds the found credential holds what its row takes, and is not built
+/// again.
+#[test]
+fn a_kept_credential_stands_over_the_found_one_and_laying_again_reads_both() {
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let credentials = Arc::new(Credentials::new());
+    let objects = Objects::new(Arc::clone(&registry))
+        .with_credentials(Arc::clone(&credentials))
+        .with_found_credential(KEY_A.to_owned());
+    let store = MemoryStore::new();
+    let key_at = |url: &str| {
+        registry
+            .get_by_url(url)
+            .expect("an object")
+            .api_key()
+            .cloned()
+    };
+
+    // A registration of this host states a credential of its own.
+    let kept = credentials.keep(&facts(A, 1), Some(KEY_B.to_owned()));
+    let kept = kept.expect("no registration in flight at the address");
+    let written = objects.upsert(&store, facts(A, 1), found_by_discovery(A));
+    let row = written.expect("the store takes the write").id();
+    if kept.accepted(row) {
+        objects.lay_again(&store, &facts(A, 1));
+    }
+    assert_eq!(key_at(A).as_deref(), Some(KEY_B));
+    assert_eq!(objects.lay_again(&store, &facts(A, 1)), 0);
+
+    // A found row that another replica registered: no keep here.
+    objects.upsert(&store, facts(B, 1), found_by_discovery(B));
+    assert_eq!(key_at(B).as_deref(), Some(KEY_A));
+    assert_eq!(objects.lay_again(&store, &facts(B, 1)), 0);
+}
+
 #[test]
 fn each_rank_row_of_an_engine_holds_the_engines_credential() {
     let replica = Replica::new();

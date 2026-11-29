@@ -154,7 +154,7 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | `--discovery-provider` | unset | One of `kubernetes`, `file`, `slurm` and `consul`. With neither this nor `--service-discovery`, the controller runs no provider. |
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
 | `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. |
-| `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | A key for discovered workers, or a file that holds it alone. Refused today: see [the worker key](#the-worker-key). |
+| `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | The key the controller calls discovered workers with, or a file that holds it alone: see [the worker key](#the-worker-key). |
 | `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | Kubernetes: the label selectors of encode, prefill and decode pods. Under any provider they select the roles too. |
 
 - The check interval is refused with no provider. So is a key flag.
@@ -217,7 +217,11 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - The controller reads a key for discovered workers from `--api-key` or `SMG_API_KEY`, or from a file named by `--api-key-file` or `SMG_API_KEY_FILE`.
 - Each flag beats its own variable. A key and a key file together are refused, from any source. The key never prints.
 - The key is read only when a provider is selected. A key flag with no provider is refused.
-- With a provider a key from any source is refused at the start today, under `--api-key`. The controller keeps no key of a worker it finds, and it drops none in silence.
+- The controller calls every worker its discovery finds with the key: the registration's reads, the health probes and the load polls of an HTTP worker. A gRPC call carries no key. A worker that a `RegisterWorker` call registered is called with none.
+- A registration's first call carries no key: its reach check of `/health`, as a gateway's registration sends it. An engine must answer `/health` without the key, or it is not registered.
+- The key stays in the process. No row, log, watch, snapshot or replication frame holds it.
+- Start every replica with the same key. A standby builds the object of each found worker's row with the key its own start gave. So the replica that takes the lead calls those workers with it at once, and registers none again.
+- A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls. While such a replica leads, the load polls of those workers fail and no new one is registered.
 
 ### What a pass writes
 
@@ -543,7 +547,7 @@ The holder forgets by itself.
 - A write call of the holder that the store takes drops from the keeper the row it takes out. A removal a standby applies from its watch leaves the keeper's row for a snapshot or `lay_again`.
 - `lay_again` drops each bound row that has no object.
 
-The keeper lives in the host's process and starts empty at restart. The keeper's credentials go into no membership row and no watch. The stock controller builds its worker objects without a keeper.
+The keeper lives in the host's process and starts empty at restart. The keeper's credentials go into no membership row and no watch. The stock controller builds its worker objects without a keeper. It hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
 
 ### The registration line
 

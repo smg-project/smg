@@ -74,6 +74,13 @@ impl DiscoverySettings {
     pub(super) fn credential(&self) -> Option<&Credential> {
         self.0.credential.as_ref()
     }
+
+    /// The key the replica calls the workers its discovery finds with,
+    /// where its start gave one: what the replica's holder hands the
+    /// object of each such worker's row.
+    pub(super) fn worker_key(&self) -> Option<String> {
+        self.credential().map(|key| key.value().to_owned())
+    }
 }
 
 impl fmt::Debug for DiscoverySettings {
@@ -117,9 +124,13 @@ impl Discovery {
     /// overload thresholds the replica's start states, which a registration's
     /// own object states too.
     ///
-    /// A configured worker key is refused. The replica keeps no key of a
-    /// worker it finds yet: dropped, it would leave the worker's object
-    /// calling its engine with none.
+    /// A configured worker key is stamped on each worker a pass finds, so
+    /// its registration calls the worker with it. No row holds the key:
+    /// the replica's holder hands it to the object of each row a
+    /// discovery made
+    /// ([`WorkerObjects::stating`](super::worker_objects::WorkerObjects::stating)),
+    /// on the replica that found the worker and on every other one that
+    /// was started with the key.
     pub(crate) fn registering(
         settings: &DiscoverySettings,
         objects: &Arc<Objects<Members>>,
@@ -127,14 +138,10 @@ impl Discovery {
         fence: Arc<Fence>,
         overload: OverloadThresholds,
     ) -> Result<Self, ConfigError> {
-        if settings.credential().is_some() {
-            return Err(refuse(
-                "--api-key",
-                "a controller keeps no key of a worker its discovery finds yet: start it with no \
-                 worker key",
-            ));
-        }
-        let host = Arc::new(Host::new(Arc::clone(objects.registry()), None));
+        let host = Arc::new(Host::new(
+            Arc::clone(objects.registry()),
+            settings.credential().cloned(),
+        ));
         let jobs = Jobs::new(objects, door, overload).map_err(|error| {
             refuse(
                 "--discovery-provider",

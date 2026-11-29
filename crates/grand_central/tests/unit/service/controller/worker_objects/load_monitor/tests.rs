@@ -216,6 +216,7 @@ impl Replica {
             Arc::clone(&store),
             dials,
             overload,
+            None,
         ));
         let monitor = LoadMonitor::new(&workers, EVERY);
         let loads = monitor.loads();

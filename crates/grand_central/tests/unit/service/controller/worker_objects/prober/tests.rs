@@ -90,6 +90,7 @@ impl Replica {
             Arc::clone(&store),
             dials,
             Config::DEFAULT_WORKER_OVERLOAD,
+            None,
         ));
         let elector = Elector::alone("replica", lasting())?;
         let prober = Arc::new(Prober::new(Arc::clone(&workers), elector.fence()));
