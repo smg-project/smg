@@ -41,6 +41,18 @@ fn own(profile: &mut Arc<Profile>) -> &mut Profile {
     Arc::get_mut(profile).expect("a profile held once")
 }
 
+/// The engine's fold of each profile's filters, taken again from the
+/// profiles as they stand ([`RowTests::of`]). An engine takes the fold
+/// where it is built, and a pair's side asks it ahead of the stages: a
+/// case that changes a built engine's filters calls this behind the
+/// change, or the side is asked the filters the engine was built with.
+fn refold(engine: &mut Engine) {
+    use crate::stages::filters::RowTests;
+
+    let fold = |profile: &Arc<Profile>| RowTests::of(&profile.filters);
+    engine.row_tests = engine.profiles.iter().map(fold).collect();
+}
+
 /// The document of [`engine`]: the `epd` plan with every side taking the row
 /// that holds fewer requests.
 fn document() -> PolicySpec {
@@ -505,6 +517,7 @@ fn noting(engine: &mut Engine) -> Notes {
         engine.marks[profile] =
             framework::Marks::of(&engine.profiles[profile], engine.orders[profile]);
     }
+    refold(engine);
     notes
 }
 
