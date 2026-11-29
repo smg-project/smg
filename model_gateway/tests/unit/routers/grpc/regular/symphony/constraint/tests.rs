@@ -2851,7 +2851,8 @@ fn a_choice_forbids_exactly_the_calls_outside_its_callable_tools() {
     for choice in choices {
         let request = request(json!({"tools": tools.clone(), "tool_choice": choice.clone()}));
         let declared = request.tools.as_deref().expect("the declared tools");
-        let forbids = Asks::Chat(&request).forbids_for(ProviderProfile::for_model(&request.model));
+        let forbids =
+            Asks::Chat(&request).forbids_for(ProviderProfile::for_model(&request.model), false);
         let callable = callable(request.tool_choice.as_ref(), declared);
         for function in ["save_note", "delete_file", "lookup", "undeclared"] {
             let is = |tools: &[Tool]| tools.iter().any(|tool| tool.function.name == function);
@@ -2884,7 +2885,8 @@ fn a_messages_choice_forbids_as_its_chat_form() {
             "tools": [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
             "tool_choice": choice
         }));
-        Asks::for_messages(&request, false).forbids_for(ProviderProfile::for_model(&request.model))
+        Asks::for_messages(&request, false)
+            .forbids_for(ProviderProfile::for_model(&request.model), false)
     };
     assert_eq!(
         forbids(json!({"type": "tool", "name": "lookup"})),

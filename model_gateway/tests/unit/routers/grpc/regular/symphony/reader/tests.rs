@@ -1066,6 +1066,63 @@ fn the_requests_asks_take_a_variant_of_the_table_and_do_not_switch_the_reader() 
 }
 
 #[test]
+fn the_calls_stay_where_the_table_reads_them_without_tools() {
+    // The third sayer of the rule: a table whose model writes a call whatever the request
+    // declares (`Format::reads_calls_without_tools`). No tool is declared and the profile
+    // reads calls only with them, yet the table keeps its calls, and a `tool_choice` of
+    // `none` forbids every one for the reader to drop; a table without the word goes without
+    // its calls for the same request.
+    let undeclared = request(json!({"messages": retry_messages()}));
+    let refused = request(json!({"messages": retry_messages(), "tool_choice": "none"}));
+    let provider = ProviderProfile::for_model(&undeclared.model);
+    assert!(!scans_for_tool_calls_for(&undeclared, provider, false));
+    assert!(scans_for_tool_calls_for(&undeclared, provider, true));
+    let assigned = |table: &Format, asks: Asks<'_>| {
+        assign_for(
+            Reading::Table(Arc::new(table.clone()), false),
+            asks,
+            None,
+            PROMPT,
+            provider,
+            || GrammarStart::Unknown,
+        )
+        .expect("a table decision is an assignment")
+    };
+    // The table as the request's reasoning leaves it, its calls kept or not.
+    let read = |table: &Format, calls: bool, asks: Asks<'_>| {
+        let table = if calls {
+            table.clone()
+        } else {
+            table.clone().without_calls()
+        };
+        if asks.no_reasoning() {
+            table.without_reasoning()
+        } else {
+            table
+        }
+    };
+    let own = ::symphony::formats::gpt_oss();
+    assert!(own.reads_calls_without_tools());
+    let kept = assigned(&own, Asks::Chat(&undeclared));
+    assert_eq!(*kept.format, read(&own, true, Asks::Chat(&undeclared)));
+    assert_eq!(kept.forbids_calls, Forbids::Nothing);
+    let forbidden = assigned(&own, Asks::Chat(&refused));
+    assert_eq!(
+        *forbidden.format,
+        read(&own, true, Asks::Chat(&refused)),
+        "none keeps the calls the table reads; the reader drops them"
+    );
+    assert_eq!(forbidden.forbids_calls, Forbids::Every);
+    let other = Table::Qwen3.format();
+    assert!(!other.reads_calls_without_tools());
+    assert_eq!(
+        *assigned(&other, Asks::Chat(&undeclared)).format,
+        read(&other, false, Asks::Chat(&undeclared)),
+        "a table that reads calls only with tools"
+    );
+}
+
+#[test]
 fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
     // The legacy path scans a response for calls when the request declares tools, an empty
     // list included, or when the model's provider reads calls without any; the table keeps
@@ -1074,7 +1131,8 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
     let retry = request(json!({"model": "MiniMax-M3", "messages": retry_messages()}));
     assert!(scans_for_tool_calls_for(
         &retry,
-        ProviderProfile::for_model(&retry.model)
+        ProviderProfile::for_model(&retry.model),
+        false
     ));
     assert_eq!(
         assigned_format(&retry),
@@ -1101,7 +1159,8 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
     let declared_none = request(json!({"tools": []}));
     assert!(scans_for_tool_calls_for(
         &declared_none,
-        ProviderProfile::for_model(&declared_none.model)
+        ProviderProfile::for_model(&declared_none.model),
+        false
     ));
     assert_eq!(
         assigned_format(&declared_none),
@@ -1111,7 +1170,8 @@ fn the_calls_stay_wherever_the_legacy_path_runs_a_tool_parser() {
     let undeclared = request(json!({"messages": retry_messages()}));
     assert!(!scans_for_tool_calls_for(
         &undeclared,
-        ProviderProfile::for_model(&undeclared.model)
+        ProviderProfile::for_model(&undeclared.model),
+        false
     ));
     assert_eq!(
         *assigned_format(&undeclared),

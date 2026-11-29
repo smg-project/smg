@@ -604,10 +604,11 @@ impl<'a> Asks<'a> {
     /// that declares no tools, an empty list being a declaration). A `tool_choice` of `none` is
     /// not this: the table keeps its calls and the reader delivers none of them
     /// ([`Asks::forbids_for`]). `provider` is the chat model's profile as the request's
-    /// preparation derived it once.
-    pub(super) fn no_calls_for(self, provider: ProviderProfile) -> bool {
+    /// preparation derived it once; `table_reads` is the word of the table at hand
+    /// (`Format::reads_calls_without_tools`), which the chat rule reads beside them.
+    pub(super) fn no_calls_for(self, provider: ProviderProfile, table_reads: bool) -> bool {
         match self {
-            Self::Chat(request) => !scans_for_tool_calls_for(request, provider),
+            Self::Chat(request) => !scans_for_tool_calls_for(request, provider, table_reads),
             Self::Messages { has_tools, .. } => !has_tools,
         }
     }
@@ -620,8 +621,9 @@ impl<'a> Asks<'a> {
     /// it, as the engine's own server reads a call under `none` and withholds it. Under `none`
     /// the prompt declares the tools as under `auto` (`utils::request_as_rendered`), so the
     /// model may well write one. `provider` is the chat model's profile as the request's
-    /// preparation derived it once.
-    pub(super) fn forbids_for(self, provider: ProviderProfile) -> Forbids {
+    /// preparation derived it once, `table_reads` the word of the table at hand, as for
+    /// [`Asks::no_calls_for`].
+    pub(super) fn forbids_for(self, provider: ProviderProfile, table_reads: bool) -> Forbids {
         let choice = self.choice();
         let forbids = match choice.as_deref() {
             None | Some(ToolChoice::Value(ToolChoiceValue::Auto)) => return Forbids::Nothing,
@@ -639,7 +641,7 @@ impl<'a> Asks<'a> {
             ),
         };
         let scanned = match self {
-            Self::Chat(request) => scans_for_tool_calls_for(request, provider),
+            Self::Chat(request) => scans_for_tool_calls_for(request, provider, table_reads),
             Self::Messages { has_tools, .. } => has_tools,
         };
         if scanned {

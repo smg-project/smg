@@ -1212,6 +1212,11 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   the layout writes after it. The table says so, and `Format::thought_closed` answers `false` for
   every prompt of it, as before the layout: behind a thought the model wrote, a grammar that
   starts there is given `<|start|>assistant` and then the forced call.
+- **A call is read whatever the request declares.** The model writes a call with no tool declared
+  too. The table says so (`Format::reads_calls_without_tools`), and a caller that reads a
+  response for calls only where the request declares a tool reads it beside the declaration: it
+  keeps the table's calls there, where every other table goes without them
+  (`Format::without_calls`).
 
 What it leaves open: the forced header is the pipeline's spelling, with no space before
 `<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,
