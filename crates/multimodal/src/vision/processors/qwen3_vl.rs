@@ -533,6 +533,42 @@ mod tests {
         assert_eq!(grid(&batched), expected_grid);
     }
 
+    /// The reference tests a clip's volume with the frame count rounded half
+    /// to even to the temporal patch, so five, nine, thirteen and twenty-five
+    /// frames count as four, eight, twelve and twenty-four and these clips
+    /// keep the size the reference keeps. Seven and seventeen frames round up
+    /// on both sides. The sizes are the reference's own `smart_resize`.
+    #[test]
+    fn a_frame_count_one_above_a_multiple_of_four_takes_the_references_volume() {
+        let processor = Qwen3VLProcessor::new();
+        for (frames, height, width, expected) in [
+            (13, 1080, 1920, (1088, 1920)),
+            (9, 1440, 2048, (1440, 2048)),
+            (25, 800, 1280, (800, 1280)),
+            (7, 1080, 1920, (1088, 1920)),
+            (17, 1080, 1920, (896, 1600)),
+        ] {
+            assert_eq!(
+                processor
+                    .inner
+                    .smart_resize_video(frames, height, width)
+                    .unwrap(),
+                expected,
+                "{frames} frames of {width} x {height}"
+            );
+        }
+
+        let config = PreProcessorConfig::from_value(serde_json::json!({
+            "size": {"shortest_edge": 4096, "longest_edge": 400_000}
+        }))
+        .unwrap();
+        let named = Qwen3VLProcessor::from_config_for(&config, Modality::Video);
+        assert_eq!(
+            named.inner.smart_resize_video(5, 240, 320).unwrap(),
+            (256, 320)
+        );
+    }
+
     #[test]
     fn test_qwen3_vl_preprocess_video() {
         let config = PreProcessorConfig {
