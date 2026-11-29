@@ -346,9 +346,9 @@ fn an_adapter_request_goes_to_the_family_that_can_serve_it() {
 }
 
 /// The adapter draw sees the request's media. It counts only SGLang
-/// workers, and SGLang has no encode role, so the EPD router cannot use the
-/// ready encode worker. An adapter request with media goes to the regular
-/// family, and the EPD family still takes text.
+/// workers. These state no prepared contract (`sglang_prepared`), so the EPD
+/// router cannot use the ready encode worker. An adapter request with media
+/// goes to the regular family, and the EPD family still takes text.
 #[test]
 fn an_adapter_request_with_media_needs_an_encode_worker_the_epd_router_can_use() {
     let registry = Arc::new(WorkerRegistry::new());

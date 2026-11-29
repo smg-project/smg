@@ -38,11 +38,12 @@ use crate::routers::{
     common::retry::mark_non_retryable, error, grpc::proto_wrapper::VLLM_MROPE_GRID_KEYS,
 };
 
-/// Whether the prepared images or videos of `model_id` carry the grid
-/// tensors of [`MultimodalIntermediate::has_mrope_grids`]: its spec, found
+/// Whether the prepared images or videos of `model_id` carry mRoPE grids,
+/// so that a decode worker without a vision encoder cannot take them
+/// ([`MultimodalIntermediate::decode_side_needs_grids`]). Its spec, found
 /// from its `tokenizer` and `config` as the pipeline finds it, lays out a
-/// grid field ([`VLLM_MROPE_GRID_KEYS`]) for one of them. `None` if no spec
-/// matches the model.
+/// grid field ([`VLLM_MROPE_GRID_KEYS`]) for one of them, and its language
+/// model reads the grids. `None` if no spec matches the model.
 pub(crate) fn model_media_carries_mrope_grids(
     specs: &ModelRegistry,
     model_id: &str,
@@ -61,7 +62,10 @@ pub(crate) fn model_media_carries_mrope_grids(
         let mut fields = layouts.model_specific.keys();
         fields.any(|field| VLLM_MROPE_GRID_KEYS.contains(&field.as_str()))
     };
-    Some(lays_out_grids(Modality::Image) || lays_out_grids(Modality::Video))
+    Some(
+        spec.language_model_reads_grids()
+            && (lays_out_grids(Modality::Image) || lays_out_grids(Modality::Video)),
+    )
 }
 
 /// Bridges the gateway's tokenizer to the model registry's local tokenizer

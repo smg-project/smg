@@ -3308,12 +3308,10 @@ impl WorkerSelectionStage {
             // these lines places them: the pair is let go. The engine
             // reads no encoder of a pair that takes a prepared input, and
             // that pair's request is refused by name.
-            let prepared =
-                PdProtocol::encode_handoff(pair.runtime) == Some(EncodeHandoff::PreparedInput);
-            return Err(if prepared {
-                EpdSelectionFailure::EncodeUnderGrandCentral
-            } else {
+            return Err(if engine_places_encoders(pair.runtime) {
                 EpdSelectionFailure::Unavailable
+            } else {
+                EpdSelectionFailure::EncodeUnderGrandCentral
             });
         }
         let handoff = PdProtocol::encode_handoff(pair.runtime);
@@ -3468,6 +3466,14 @@ pub(crate) fn decode_takes_vision(worker: &dyn Worker) -> bool {
     worker.metadata().spec.runtime_type != RuntimeType::Vllm
         || worker.worker_type() != &WorkerType::Decode
         || vision_capable(worker)
+}
+
+/// Whether Grand Central places the encode workers of a request with media
+/// on a pair of `runtime`. It places none for a runtime that hands on a
+/// prepared input ([`encode_offer`]), so the EPD selection refuses that
+/// request by name. The gateway's family draw uses this rule too.
+pub(crate) fn engine_places_encoders(runtime: RuntimeType) -> bool {
+    PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
 }
 
 /// EC producers and consumers must speak the same transfer protocol.
