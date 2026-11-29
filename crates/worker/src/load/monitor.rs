@@ -116,7 +116,7 @@ use crate::{
     connection::engine::LoadSource,
     health::liveness,
     identity::{
-        basic::{ConnectionMode, Worker},
+        basic::{try_http_client, ConnectionMode, Worker},
         endpoint::Endpoint,
     },
     load::{
@@ -2447,7 +2447,11 @@ impl<G: Generation> WorkerMonitor<G> {
     /// path permanently.
     async fn probe_native_loads(worker: &Arc<dyn Worker>, path: NativeLoadsPath) -> NativeLoads {
         let url = path.probe_url(worker);
-        Self::read_native_loads(Self::authed_request(worker, &url)).await
+        match Self::authed_request(worker, &url) {
+            Ok(request) => Self::read_native_loads(request).await,
+            // The host's own failure says nothing about the route.
+            Err(no_client) => NativeLoads::Inconclusive(no_client),
+        }
     }
 
     /// One read of the engine-native load route of the HTTP engine of
@@ -2567,22 +2571,30 @@ impl<G: Generation> WorkerMonitor<G> {
             .ok_or(FetchFailure::NoLoad)
     }
 
-    /// Shared authenticated GET builder with the standard timeout.
-    fn authed_request(worker: &Arc<dyn Worker>, url: &str) -> reqwest::RequestBuilder {
-        let req = worker.http_client().get(url).timeout(REQUEST_TIMEOUT);
-        match worker.api_key() {
+    /// Shared authenticated GET builder with the standard timeout. A worker
+    /// the host built no client for has none: the read is the host's failure
+    /// ([`FetchFailure::Client`]), counted as any other, and the tick goes on
+    /// to the next worker.
+    fn authed_request(
+        worker: &Arc<dyn Worker>,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, FetchFailure> {
+        let client = try_http_client(&**worker).map_err(|_| FetchFailure::Client)?;
+        let req = client.get(url).timeout(REQUEST_TIMEOUT);
+        Ok(match worker.api_key() {
             Some(key) => req.bearer_auth(key),
             None => req,
-        }
+        })
     }
 
     /// The body of a shared authenticated GET with the standard timeout. A
     /// status that is no success, or a body past [`MAX_LOAD_ANSWER_BYTES`],
     /// is the engine's answer. A request the timeout ended is a deadline, at
-    /// the send or in the body. Any other failure is the transport's.
+    /// the send or in the body. A worker with no client is the host's
+    /// failure. Any other failure is the transport's.
     async fn authed_text(worker: &Arc<dyn Worker>, url: &str) -> Result<String, FetchFailure> {
         let failed = |error: reqwest::Error| Self::request_failure(&error);
-        let response = Self::authed_request(worker, url)
+        let response = Self::authed_request(worker, url)?
             .send()
             .await
             .map_err(failed)?;
@@ -5722,7 +5734,8 @@ mod native_loads_tests {
         let worker = gauge_worker(&url);
         let read = |declared: bool, length: usize| {
             let url = format!("{url}/answer/{declared}/{length}");
-            let request = WorkerMonitor::authed_request(&worker, &url);
+            let request =
+                WorkerMonitor::authed_request(&worker, &url).expect("the worker's client");
             async move {
                 let answer = request.send().await.expect("the answer's head");
                 let body = WorkerMonitor::load_answer(answer, SIZE).await;
