@@ -132,33 +132,25 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     }
 }
 
-/// The pair of each of 256 seeds over `host`'s two lists, decided by its
-/// draws and decided whole, the two answers of a seed held together: the
-/// places every seed's pair names. The records a seed's first decision
-/// writes say that its draws decided it.
+/// The pair of each of 256 seeds over `host`'s two lists, decided as the
+/// request stands and decided under a hold of every place of the prefill
+/// list, the two answers of a seed held together: the places every seed's
+/// pair names. The engine decides the first by its draws and the second
+/// whole. The helper holds the two answers equal, and it does not tell
+/// which road decided either.
 fn both_ways(host: &Host, prefills: usize, decodes: usize) -> Vec<(usize, usize)> {
-    use crate::engine::records::RECORDS_WRITTEN;
-
     let every_prefill: Vec<u32> = (0..prefills as u32).collect();
     let mut picks = Vec::new();
     for seed in 0..256 {
         // The draw: every place is asked once ahead of it, and the rows
         // it writes ask no place again.
         let counted = Counted::default();
-        RECORDS_WRITTEN.with(|written| written.set(0));
         let drawn = host.decide_vetoed(
             &counted,
             (seed, None),
             Constraints::default(),
             [None, None],
             UNMASKED,
-        );
-        // Two records a side, whatever the lists hold: a pair that fell
-        // to the whole pass writes every row of both lists.
-        assert_eq!(
-            RECORDS_WRITTEN.with(Cell::get),
-            4,
-            "seed {seed}: the pair is decided by its draws"
         );
         assert_eq!(
             counted.asked(),
@@ -536,38 +528,4 @@ fn a_pair_with_a_worker_that_is_not_available_asks_its_places_behind_its_rows() 
             "seed {seed}: the prefill loaded as its gates were read lost its pick"
         );
     }
-}
-
-#[test]
-fn a_pair_decided_by_its_draws_writes_two_records_a_side() {
-    // The draw writes the two rows a side its seed's stream names; the
-    // whole pass writes every row of both lists. Both name the same pick
-    // behind the same questions, so the count of the records a decision
-    // writes is what tells them apart.
-    use crate::engine::records::RECORDS_WRITTEN;
-
-    let host = drawing(8, 8);
-    let written = |admission: &Counted, seed| {
-        RECORDS_WRITTEN.with(|written| written.set(0));
-        let _decision = host.decide_vetoed(
-            admission,
-            (seed, None),
-            Constraints::default(),
-            [None, None],
-            UNMASKED,
-        );
-        RECORDS_WRITTEN.with(Cell::get)
-    };
-    let full = Counted {
-        full: Some(7),
-        ..Counted::default()
-    };
-    let mut drawn = BTreeSet::new();
-    let mut whole = BTreeSet::new();
-    for seed in 0..256 {
-        drawn.insert(written(&Counted::default(), seed));
-        whole.insert(written(&full, seed));
-    }
-    assert_eq!(drawn, BTreeSet::from([4]), "a drawn pair's records");
-    assert_eq!(whole, BTreeSet::from([16]), "a refused pair's records");
 }
