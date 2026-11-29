@@ -328,10 +328,11 @@ impl SessionPlace {
     }
 
     /// Keeps the gateway's answer to a pushed policy spec with its row,
-    /// while this session is the gateway's standing one. A replaced
-    /// session's answer is not kept.
-    pub(crate) fn answered(&self, answer: SpecAnswer) {
-        self.gateways.answer(self.gateway, self.session, answer);
+    /// while this session is the gateway's standing one, and says whether
+    /// the row's answer changed. A replaced session's answer is not kept,
+    /// and an answer the row holds already changes nothing.
+    pub(crate) fn answered(&self, answer: SpecAnswer) -> bool {
+        self.gateways.answer(self.gateway, self.session, answer)
     }
 
     /// The gateway's standing vetoes as its `Hello` lists them, whole: a
@@ -742,12 +743,18 @@ impl Gateways {
 
     /// An answer of the session `session` of `gateway` to a pushed policy
     /// spec, under the table's lock: kept with the row where that session
-    /// stands.
-    fn answer(&self, gateway: GatewayId, session: u64, answer: SpecAnswer) {
+    /// stands. Whether the row's answer changed: not where the session
+    /// does not stand, and not where the row held the same answer.
+    fn answer(&self, gateway: GatewayId, session: u64, answer: SpecAnswer) -> bool {
         let mut table = self.table.lock();
-        if let Some(row) = Self::standing(&mut table, gateway, session) {
+        let Some(row) = Self::standing(&mut table, gateway, session) else {
+            return false;
+        };
+        let changed = row.answered.as_ref() != Some(&answer);
+        if changed {
             row.answered = Some(answer);
         }
+        changed
     }
 
     /// Each present gateway's last answer to a pushed policy spec, by its

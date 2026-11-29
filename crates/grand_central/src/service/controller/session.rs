@@ -231,29 +231,32 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
 /// [`ANSWER_ERROR_MAX`] bytes of it, ended on a character's boundary. The
 /// spec read call lists it. One the gateway refused is logged too: the
 /// gateway's own engine keeps the document it ran before, and decides
-/// under that one where it decides by itself. The reason is the gateway's
-/// own text: the line carries it as a field, escaped, and never as its
-/// words. The session stands behind either answer: a refusal is an answer
-/// in the stream, and no status.
+/// under that one where it decides by itself. The line is written only
+/// where the refusal changed the row's answer: a gateway chooses how many
+/// frames it sends, so a refusal said again writes nothing, and neither
+/// does one of a session that no longer stands. The reason is the
+/// gateway's own text: the line carries it as a field, escaped, and never
+/// as its words. The session stands behind either answer: a refusal is an
+/// answer in the stream, and no status.
 fn acked(subject: &str, seat: &SessionPlace, ack: &proto::SpecAck) {
     let mut cut = ack.error.len().min(ANSWER_ERROR_MAX);
     while !ack.error.is_char_boundary(cut) {
         cut -= 1;
     }
-    let answer = SpecAnswer {
+    let reason = &ack.error[..cut];
+    let changed = seat.answered(SpecAnswer {
         generation: ack.generation,
         accepted: ack.accepted,
-        error: ack.error[..cut].to_owned(),
-    };
-    if !answer.accepted {
+        error: reason.to_owned(),
+    });
+    if changed && !ack.accepted {
         warn!(
             gateway = %subject,
-            generation = answer.generation,
-            reason = ?answer.error,
+            generation = ack.generation,
+            reason = ?reason,
             "a gateway refused a pushed policy spec: its own engine keeps the spec it ran before"
         );
     }
-    seat.answered(answer);
 }
 
 /// The status of a `Hello` the presence table refused.

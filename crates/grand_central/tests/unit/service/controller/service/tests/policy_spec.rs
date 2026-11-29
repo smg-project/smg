@@ -669,7 +669,9 @@ fn a_write_call_that_found_no_place_is_told_to_ask_again() {
 /// The read call lists the gateways that answered a pushed document: one
 /// row for each gateway whose standing session said a `SpecAck`, in the
 /// gateways' order, with the generation its answer names. A gateway that
-/// answered nothing has no row, and a session's end takes its row.
+/// answered nothing has no row, and a session's end takes its row. An
+/// answer changes its row once: one said again changes nothing, and
+/// neither does the answer of a session a newer one replaced.
 #[tokio::test]
 async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document() {
     use crate::service::controller::gateways::SpecAnswer;
@@ -700,26 +702,33 @@ async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document(
 
     // One took the standing generation and one refused another: a row
     // carries the generation its own answer names.
-    ahead.answered(SpecAnswer {
+    let took = SpecAnswer {
         generation: 1,
         accepted: true,
         error: String::new(),
-    });
-    behind.answered(SpecAnswer {
+    };
+    let refusal = SpecAnswer {
         generation: 7,
         accepted: false,
         error: "no such stage".to_owned(),
-    });
+    };
+    assert!(ahead.answered(took));
+    assert!(behind.answered(refusal.clone()));
     let refused = row("gateway-a", 7, false, "no such stage");
-    assert_eq!(
-        rows().await,
-        [refused.clone(), row("gateway-b", 1, true, "")]
-    );
+    let both = [refused.clone(), row("gateway-b", 1, true, "")];
+    assert_eq!(rows().await, both);
+
+    // An answer the row holds changes nothing: its session logs a refusal
+    // once. Nor does the answer of a session a newer one replaced.
+    assert!(!behind.answered(refusal.clone()));
+    let (replaced, newer) = (silent, seat("gateway-c"));
+    assert!(!replaced.answered(refusal));
+    assert_eq!(rows().await, both);
 
     // A session's end takes its row: the gateway's next session answers
     // for itself.
     drop(ahead);
     assert_eq!(rows().await, [refused]);
-    drop((behind, silent));
+    drop((behind, replaced, newer));
     assert_eq!(rows().await, []);
 }
