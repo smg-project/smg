@@ -7506,8 +7506,9 @@ impl Engine {
         pick.session_verdict = SessionVerdict::Pinned;
         match self.sessions.claim(key, pins, first, facts.now_micros) {
             Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
-            // A full table records nothing of the key.
-            Claim::NoRoom => {}
+            // A full table records nothing of the key: the pick says no
+            // verdict, and its commit passes the table by.
+            Claim::NoRoom => pick.session_verdict = SessionVerdict::None,
             Claim::Standing(owner, _) => {
                 // The first row of the standing worker the pass kept, in
                 // the pool's order. Behind a draw that widened the rows
@@ -8169,8 +8170,9 @@ impl Engine {
                 match claim {
                     Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
                     // A full table records nothing of the key: the
-                    // placement stands as the profile made it.
-                    Claim::NoRoom => {}
+                    // placement stands as the profile made it, with no
+                    // verdict, and its commit passes the table by.
+                    Claim::NoRoom => pick.session_verdict = SessionVerdict::None,
                     // The table took no claim of this decision's: another
                     // request's stands, the pins moved under the
                     // decision, or its worker is a pin of the key already,

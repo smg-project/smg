@@ -3,6 +3,17 @@
 
 use super::*;
 
+impl SessionTable {
+    /// Leaves the table one key under the 4,194,304 it holds, for a case
+    /// of a full table, here or through an engine: the count stands for
+    /// the keys no test inserts, and the next new key takes the last
+    /// room. The count is written out and not read from the table's
+    /// bound, so a case of a full table holds the bound itself.
+    pub(crate) fn one_room_left(&self) {
+        self.held.0.store(4_194_303, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn a_table_of_any_size_keeps_every_key_and_is_sized_by_a_power_of_two() {
     for (asked, shards) in [(0, 1), (1, 1), (3, 4), (16, 16), (1_000, 1_024)] {
@@ -61,9 +72,9 @@ fn a_full_table_records_no_further_key_and_answers_the_keys_it_holds() {
         table.lookup(s(key), 10, &RULE);
         table.dispatched(s(key), SessionVerdict::Pinned, WorkerId(1), 0);
     }
-    // One key under the 4,194,304 a table holds: the count stands for
-    // the keys no test inserts, and key 9 takes the last room.
-    table.held.0.store(4_194_303, Ordering::Relaxed);
+    // One key under the 4,194,304 a table holds: key 9 takes the last
+    // room.
+    table.one_room_left();
     table.lookup(s(9), 10, &RULE);
     table.dispatched(s(9), SessionVerdict::Pinned, WorkerId(1), 0);
     assert_eq!(table.held.0.load(Ordering::Relaxed), KEYS);
