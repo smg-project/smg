@@ -166,7 +166,7 @@ fn just_under_the_margin() {
         "a write began {closest:?} after the one before it"
     );
     assert!(
-            closest < takes + period / 2,
-            "the closest two writes began {closest:?} apart: a step of {takes:?} was not followed at once"
-        );
+        closest < takes + period / 2,
+        "the closest two writes began {closest:?} apart: a step of {takes:?} was not followed at once"
+    );
 }

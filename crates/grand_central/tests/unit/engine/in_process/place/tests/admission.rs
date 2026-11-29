@@ -4,7 +4,7 @@
 //! decisions at most, and which workers its later decisions are held to.
 
 use super::*;
-use crate::engine::sticky_sessions::SessionVerdict;
+use crate::{engine::sticky_sessions::SessionVerdict, tracking::lease::LeaseId};
 
 /// A worker can be sent to while it is ready and its circuit breaker lets
 /// requests through: either one alone holds a send back. The overload veto
@@ -136,7 +136,7 @@ fn a_place_under_a_document_that_takes_no_word_stands_where_its_worker_turned() 
         "the worker the pick turned"
     );
     let ids = engine.leases.0.load(atomic::Ordering::Relaxed);
-    assert_eq!(ids, 0, "no id taken");
+    assert_eq!(ids, LeaseId::OWN, "no id taken");
 }
 
 /// A retry states the worker it tried: it is decided whole and placed on

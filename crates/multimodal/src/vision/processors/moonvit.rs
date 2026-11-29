@@ -25,6 +25,7 @@ use image::{DynamicImage, GenericImageView};
 use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
+    pixel_convert::{PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -42,9 +43,9 @@ pub(crate) struct MoonVitParams {
     pub in_patch_limit: usize,
     /// Maximum patches along one spatial dimension.
     pub patch_limit_on_one_side: usize,
-    /// Normalization mean (the config's, else CLIP's).
+    /// Normalization mean (the config's, else the processor's compiled-in default).
     pub mean: [f64; 3],
-    /// Normalization std (the config's, else CLIP's).
+    /// Normalization std (the config's, else the processor's compiled-in default).
     pub std: [f64; 3],
 }
 
@@ -73,8 +74,17 @@ impl MoonVitParams {
                 .get_extra::<usize>("patch_limit_on_one_side")
                 .unwrap_or(self.patch_limit_on_one_side)
                 .max(1),
-            mean: config.get_image_mean(),
-            std: config.get_image_std(),
+            // A config that names no mean or no std keeps the family's own.
+            mean: if config.image_mean.is_some() {
+                config.get_image_mean()
+            } else {
+                self.mean
+            },
+            std: if config.image_std.is_some() {
+                config.get_image_std()
+            } else {
+                self.std
+            },
         }
     }
 
@@ -261,7 +271,9 @@ fn write_patches(
 
 /// [`write_patches`] for a wire of two-byte elements: the same walk, and
 /// `cells` takes the grid's elements in the same order, each as the bytes of
-/// its level on the wire.
+/// its level on the wire. Out of line: its loops are compiled alone, so what
+/// the caller holds beside them does not move their registers.
+#[inline(never)]
 fn write_wire_patches(
     rgb: &[u8],
     (image_w, image_h): (usize, usize),
@@ -354,6 +366,9 @@ fn wire_norm(params: &MoonVitParams) -> PixelNorm {
 /// differ in `float32`. So the wire is written in the two narrow dtypes, and
 /// only when every level of every channel is its norm's; `None` otherwise,
 /// which leaves the caller the float tensor and its write.
+///
+/// Where the converter holds a vector formula for a patch layout it writes
+/// the patches, in the same words; the tables' walk is the road elsewhere.
 pub(crate) fn preprocess_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
@@ -373,6 +388,10 @@ pub(crate) fn preprocess_wire(
     if levels != on_wire(norm.table_f32()) {
         return None;
     }
+    // The converter's vector formula for the patches, where it holds one: its
+    // words are the norm's levels on the wire, the reference's by the check
+    // above.
+    let formula = WireWriter::for_patches(&norm, dtype);
     let patch = params.patch_size;
     let written = Cell::new(0);
     Some(batch(
@@ -384,8 +403,19 @@ pub(crate) fn preprocess_wire(
         |elements| buffer_pool::try_take(elements.saturating_mul(2)).map_err(refused),
         |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
             let elements = grid.0 * grid.1 * 3 * patch * patch;
-            let (cells, _) = wire[2 * written.get()..][..2 * elements].as_chunks_mut::<2>();
-            write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            let cells = &mut wire[2 * written.get()..][..2 * elements];
+            let layout = PatchGrid {
+                image: size,
+                grid,
+                patch,
+            };
+            let by_formula = formula
+                .as_ref()
+                .is_some_and(|formula| formula.write_patches(cells, rgb, &layout));
+            if !by_formula {
+                let (cells, _) = cells.as_chunks_mut::<2>();
+                write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            }
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
@@ -857,6 +887,46 @@ mod tests {
                     "{dtype}"
                 );
             }
+        }
+    }
+
+    /// The two roads of a wire write the same bytes: the tables' walk, which
+    /// every core runs for `float16` and a core without the vector unit for
+    /// `bfloat16`, and the road the wire picks on this host, over a batch of
+    /// two images whose grids pad, inside a patch and by whole patches.
+    #[test]
+    fn the_tables_walk_writes_the_wire_of_the_picked_road() {
+        let small = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(28, 14, generated_bytes(28 * 14 * 3, 3)).unwrap(),
+        );
+        let large = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(60, 40, generated_bytes(60 * 40 * 3, 7)).unwrap(),
+        );
+        let params = params_with_a_budget_of_three_patches();
+        let patch = params.patch_size;
+        let dtypes = [EncoderDtype::BFloat16, EncoderDtype::Float16];
+        let narrow: [fn(f32) -> u16; 2] = [f32_to_bf16_bits, f32_to_f16_bits];
+        for (dtype, narrow) in dtypes.into_iter().zip(narrow) {
+            let levels = normalized_levels(&params.mean, &params.std)
+                .map(|channel| channel.map(|level| narrow(level).to_le_bytes()));
+            let mut by_tables = Vec::new();
+            let mut padded = 0;
+            for image in [&small, &large] {
+                let (width, height) = image.dimensions();
+                let cfg = params.compute_resize_config(width as usize, height as usize);
+                append_patches(image, &cfg, patch, None, |rgb, size, grid| {
+                    let mut cells = vec![[0x55u8; 2]; grid.0 * grid.1 * 3 * patch * patch];
+                    write_wire_patches(rgb, size, grid, patch, &levels, &mut cells);
+                    by_tables.extend_from_slice(cells.as_flattened());
+                    padded += usize::from(grid.0 * patch > size.0 || grid.1 * patch > size.1);
+                })
+                .unwrap();
+            }
+            assert_eq!(padded, 2, "{dtype}: both grids reach beyond their image");
+            let picked = preprocess_wire(params, &[&small, &large], None, dtype)
+                .unwrap()
+                .unwrap();
+            assert!(picked.encoder_input.write_as(dtype) == by_tables, "{dtype}");
         }
     }
 

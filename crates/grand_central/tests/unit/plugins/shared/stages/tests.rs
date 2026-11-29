@@ -272,9 +272,9 @@ fn a_profile_that_holds_a_plugins_stage_is_named_no_rows() {
     // its rows under.
     let named = |catalog: &StageRegistry, stages: &str| {
         let document: PolicySpec = serde_json::from_str(&format!(
-                r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{{stages},"pick":{{"best":{{"sample":16}}}}}}}}}}"#
-            ))
-            .expect("a well-formed document");
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{{stages},"pick":{{"best":{{"sample":16}}}}}}}}}}"#
+        ))
+        .expect("a well-formed document");
         let engine = document
             .validate_in(catalog, &[])
             .expect("a document of this build");

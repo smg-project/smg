@@ -451,13 +451,13 @@ async fn a_stream_is_refused_at_its_open_where_no_session_of_its_gateway_stands(
     // Another gateway's session is not this one's.
     let _other = bed.welcomed(OTHER, 1);
     assert_eq!(
-            bed.refused(NAME).await,
-            (
-                Code::FailedPrecondition,
-                "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)"
-                    .to_owned()
-            )
-        );
+        bed.refused(NAME).await,
+        (
+            Code::FailedPrecondition,
+            "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)"
+                .to_owned()
+        )
+    );
     let mut theirs = bed.opened(OTHER).await;
     bed.decides(&mut theirs, 1, 1).await;
 }

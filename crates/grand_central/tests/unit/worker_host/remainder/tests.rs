@@ -34,15 +34,15 @@ fn at(key: &str) -> WorkerFacts {
 /// name, then the two whole.
 fn same(read: &WorkerRow, stood: &WorkerRow, case: &str) {
     macro_rules! fact {
-            ($($name:ident),+) => {
-                $(assert_eq!(
-                    read.facts.$name,
-                    stood.facts.$name,
-                    "{case}: {}",
-                    stringify!($name)
-                );)+
-            };
-        }
+        ($($name:ident),+) => {
+            $(assert_eq!(
+                read.facts.$name,
+                stood.facts.$name,
+                "{case}: {}",
+                stringify!($name)
+            );)+
+        };
+    }
     fact!(
         key,
         engine,

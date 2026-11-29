@@ -34,13 +34,16 @@
 //! that finishes the request, so a per-thread pool would never see its
 //! buffers again. The lock is held for one push or pop per buffer.
 //!
-//! At rest: the pool has no clock and no task of its own. A host calls
-//! [`trim_if_quiet`] on a period, and at the second call in a row with no
-//! take between them the idle buffers are freed, so a process at rest behind
-//! a burst of images gives back what the burst left; the requests after that
-//! take fresh buffers once. A take pays one add under the lock it already
-//! holds. A host that never calls it keeps the idle buffers for the life of
-//! the process.
+//! Behind a burst: the pool has no clock and no task of its own. A host
+//! calls [`trim_if_quiet`] on a period; each call sets the buffers idle at
+//! that moment aside and frees the ones the call before it set aside that no
+//! take needed since. So a buffer no request needed for a whole period is
+//! given back at the next call: behind a burst of images the pool comes down
+//! to what the requests of the last period used, and a process at rest gives
+//! back everything at the second call. A take pays nothing for this while
+//! its class holds a buffer; one that finds its class empty takes a buffer
+//! set aside before it allocates. A host that never calls it keeps the idle
+//! buffers for the life of the process.
 //!
 //! In a debug build a plain take is handed out filled with [`SENTINEL`]
 //! rather than a previous request's bytes, so a producer that left a byte
@@ -80,15 +83,15 @@ pub(crate) struct BufferPool {
 }
 
 struct Idle {
-    /// The idle buffers of each class, each with the class's capacity.
+    /// The idle buffers of each class that came back since the last call of
+    /// [`BufferPool::trim_if_quiet`], each with the class's capacity.
     classes: [Vec<Vec<u8>>; CLASSES],
-    /// The capacity of every idle buffer below the top class together.
+    /// The idle buffers that call set aside, by class: a take reads them
+    /// when its class holds none, and the next call frees what is left.
+    aside: [Vec<Vec<u8>>; CLASSES],
+    /// The capacity of every idle buffer below the top class together, the
+    /// ones set aside among them.
     held: usize,
-    /// The takes so far, served or not: what two calls of
-    /// [`BufferPool::trim_if_quiet`] compare.
-    takes: u64,
-    /// `takes` as the last such call read it; `None` before the first.
-    seen: Option<u64>,
 }
 
 /// The process's pool.
@@ -157,9 +160,8 @@ impl BufferPool {
         Self {
             inner: Mutex::new(Idle {
                 classes: [const { Vec::new() }; CLASSES],
+                aside: [const { Vec::new() }; CLASSES],
                 held: 0,
-                takes: 0,
-                seen: None,
             }),
         }
     }
@@ -236,14 +238,25 @@ impl BufferPool {
         Ok(buf)
     }
 
-    /// The idle buffer of the class of `capacity`, when it keeps one.
+    /// The idle buffer of the class of `capacity`, when it keeps one: the
+    /// one that came back last or, where none came back since the last trim,
+    /// one that trim set aside.
     fn kept(&self, capacity: usize) -> Option<Vec<u8>> {
         let index = (capacity / SMALLEST).trailing_zeros() as usize;
         let mut idle = self.idle();
-        idle.takes = idle.takes.wrapping_add(1);
-        let kept = idle.classes[index].pop();
-        if kept.is_some() && capacity != LARGEST {
-            idle.held -= capacity;
+        // Two arms, so that a take whose class holds a buffer runs what it
+        // ran before a trim set buffers aside: the second list is read only
+        // where the class holds none.
+        let mut kept = idle.classes[index].pop();
+        if kept.is_some() {
+            if capacity != LARGEST {
+                idle.held -= capacity;
+            }
+        } else {
+            kept = idle.aside[index].pop();
+            if kept.is_some() && capacity != LARGEST {
+                idle.held -= capacity;
+            }
         }
         kept
     }
@@ -261,10 +274,11 @@ impl BufferPool {
             let mut idle = self.idle();
             // The top class stays out of the bound, where one of its buffers
             // would take the room of many smaller ones, and keeps a single
-            // idle buffer, since the pool frees what it keeps only at rest.
+            // idle buffer, set aside or not: a second one would stand for a
+            // whole period before a trim frees it.
             let top = capacity == LARGEST;
             let full = if top {
-                !idle.classes[index].is_empty()
+                !idle.classes[index].is_empty() || !idle.aside[index].is_empty()
             } else {
                 idle.held + capacity > BOUND
             };
@@ -281,21 +295,33 @@ impl BufferPool {
         drop(turned_away);
     }
 
-    /// Frees every idle buffer when no take came since the call before this
-    /// one and returns the bytes of capacity freed; otherwise notes the takes
-    /// so far and returns 0, as the first call always does.
+    /// Frees the idle buffers the call before this one set aside that no
+    /// take needed since, sets the buffers idle now aside in their place and
+    /// returns the bytes of capacity freed: 0 at the first call and whenever
+    /// every buffer set aside was taken again.
     pub(crate) fn trim_if_quiet(&self) -> usize {
-        // The buffers are freed after the lock is released.
-        let freed = {
+        // The lock is held for moving the buffers' handles; the buffers are
+        // freed after it is released.
+        let stale = {
             let mut idle = self.idle();
-            let takes = idle.takes;
-            if idle.seen.replace(takes) != Some(takes) {
-                return 0;
+            let Idle {
+                classes,
+                aside,
+                held,
+            } = &mut *idle;
+            let mut stale = Vec::with_capacity(aside.iter().map(Vec::len).sum());
+            for (index, (came_back, left)) in classes.iter_mut().zip(aside).enumerate() {
+                if index + 1 != CLASSES {
+                    *held -= left.len() * (SMALLEST << index);
+                }
+                stale.append(left);
+                // The two lists change places with their room, so a buffer
+                // that comes back behind this call allocates no entry.
+                std::mem::swap(came_back, left);
             }
-            idle.held = 0;
-            std::mem::take(&mut idle.classes)
+            stale
         };
-        freed.iter().flatten().map(Vec::capacity).sum()
+        stale.iter().map(Vec::capacity).sum()
     }
 
     /// The capacity held below the top class.
@@ -331,19 +357,23 @@ pub fn recycle(buf: Vec<u8>) {
     shared().recycle(buf);
 }
 
-/// Frees what the process's pool holds idle once the pool has been quiet,
-/// for a host to call on a period. At the second call in a row with no take
-/// between them every idle buffer is freed, the top class's one too, and the
-/// bytes of capacity freed are returned; any other call returns 0. A take
-/// of a pooled length reads no clock for this: it counts itself under the
-/// lock it already holds. The requests after a trim take fresh buffers once,
-/// and what the pool keeps under load (up to [`BOUND`] below the top class
-/// and one buffer of it) is unchanged. A host that never calls this keeps
-/// the idle buffers for the life of the process.
+/// Frees what the process's pool holds idle and no request needed for a
+/// whole period, for a host to call on a period. Each call sets the buffers
+/// idle at that moment aside and frees the ones the call before it set aside
+/// that no take needed since, the top class's one too; it returns the bytes
+/// of capacity freed, 0 at the first call. So behind a burst the pool comes
+/// down to what the requests of the last period used, and a process at rest
+/// gives back every idle buffer at the second call. A take of a pooled
+/// length reads no clock and counts nothing for this: it takes a buffer set
+/// aside only when its class holds none, where it would allocate otherwise.
+/// A buffer a later, higher peak needs again is allocated fresh once. The
+/// buffers set aside count in what the pool keeps (up to [`BOUND`] below the
+/// top class and one buffer of it). A host that never calls this keeps the
+/// idle buffers for the life of the process.
 ///
-/// Two calls in a row are compared whoever makes them, so a process calls
-/// this from one place: a second caller on a period of its own would cut the
-/// quiet of the first short.
+/// Two calls in a row are read as a period apart whoever makes them, so a
+/// process calls this from one place: a second caller on a period of its own
+/// would cut the period of the first short.
 pub fn trim_if_quiet() -> usize {
     shared().trim_if_quiet()
 }
@@ -569,7 +599,7 @@ mod tests {
         drop(pool.take(SMALLEST));
         pool.recycle(Vec::with_capacity(SMALLEST));
         pool.recycle(Vec::with_capacity(LARGEST));
-        // The first call only notes the takes so far.
+        // The first call only sets them aside.
         assert_eq!(pool.trim_if_quiet(), 0);
         assert_eq!(pool.held(), SMALLEST);
         assert_eq!(pool.trim_if_quiet(), SMALLEST + LARGEST);
@@ -581,20 +611,73 @@ mod tests {
     }
 
     #[test]
-    fn a_take_between_two_trims_keeps_the_idle_buffers() {
+    fn a_light_stream_behind_a_burst_keeps_its_buffer_and_the_rest_is_freed() {
+        let pool = BufferPool::new();
+        // What a burst left idle: eight buffers of one class.
+        let burst: Vec<_> = (0..8).map(|_| pool.take(SMALLEST)).collect();
+        burst.into_iter().for_each(|buf| pool.recycle(buf));
+        assert_eq!(pool.held(), 8 * SMALLEST);
+        assert_eq!(pool.trim_if_quiet(), 0);
+        // One request at a time goes on: it needs one buffer.
+        for _ in 0..4 {
+            pool.recycle(pool.take(SMALLEST));
+        }
+        // The seven no take needed since the last trim are freed; the one in
+        // use stays and serves the stream on, whatever the trims after it.
+        assert_eq!(pool.trim_if_quiet(), 7 * SMALLEST);
+        assert_eq!(pool.held(), SMALLEST);
+        for _ in 0..3 {
+            let served = pool.take(SMALLEST);
+            assert_eq!(pool.held(), 0);
+            pool.recycle(served);
+            assert_eq!(pool.trim_if_quiet(), 0);
+            assert_eq!(pool.held(), SMALLEST);
+        }
+    }
+
+    #[test]
+    fn a_buffer_out_with_a_request_is_kept_through_the_trims_of_its_use() {
         let pool = BufferPool::new();
         pool.recycle(Vec::with_capacity(SMALLEST));
         pool.recycle(Vec::with_capacity(SMALLEST));
         assert_eq!(pool.trim_if_quiet(), 0);
-        // One of the two is taken: the other stays for the takes that follow.
-        drop(pool.take(SMALLEST));
-        assert_eq!(pool.trim_if_quiet(), 0);
-        assert_eq!(pool.held(), SMALLEST);
-        // A take the pool could not serve counts as well: it is in use.
-        drop(pool.take(2 * SMALLEST));
-        assert_eq!(pool.trim_if_quiet(), 0);
-        assert_eq!(pool.held(), SMALLEST);
+        // One of the two is out for longer than two periods.
+        let out = pool.take(SMALLEST);
         assert_eq!(pool.trim_if_quiet(), SMALLEST);
+        assert_eq!(pool.trim_if_quiet(), 0);
+        assert_eq!(pool.held(), 0);
+        // It comes back and is kept: only a whole period with no take that
+        // needs it frees it.
+        let address = out.as_ptr();
+        pool.recycle(out);
+        assert_eq!(pool.trim_if_quiet(), 0);
+        assert_eq!(pool.held(), SMALLEST);
+        let again = pool.take(SMALLEST);
+        assert_eq!(again.as_ptr(), address);
+    }
+
+    #[test]
+    fn the_buffers_set_aside_count_in_the_bound_and_in_the_top_class() {
+        let pool = BufferPool::new();
+        let class = LARGEST / 2;
+        for _ in 0..BOUND / class {
+            pool.recycle(Vec::with_capacity(class));
+        }
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.trim_if_quiet(), 0);
+        // Set aside, they still fill the bound and the top class.
+        assert_eq!(pool.held(), BOUND);
+        pool.recycle(Vec::with_capacity(SMALLEST));
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.held(), BOUND);
+        assert!(pool.idle().classes.iter().all(Vec::is_empty));
+        // A take of one makes its room.
+        drop(pool.take(class));
+        pool.recycle(Vec::with_capacity(SMALLEST));
+        assert_eq!(pool.held(), BOUND - class + SMALLEST);
+        drop(pool.take(LARGEST));
+        pool.recycle(Vec::with_capacity(LARGEST));
+        assert_eq!(pool.idle().classes[CLASSES - 1].len(), 1);
     }
 
     #[test]

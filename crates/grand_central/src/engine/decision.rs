@@ -625,7 +625,9 @@ pub enum OverlapSource {
 /// statement, so nothing is stated of the decode. A decision given no rows
 /// states nothing. Neither does a pair's decode decided again, an encode
 /// request's pair, or a pick the binding's sessions rule keeps from the
-/// profile.
+/// profile. A single request decided inside a placement map its host
+/// lends under a hash index states no share, as the classic policy
+/// observes no match ratio under that index.
 /// [`Engine::decide`](crate::engine::Engine::decide) itself states nothing.
 ///
 /// A request decided inside a tree its host lends is given the rows the
@@ -755,10 +757,11 @@ impl Overlap {
 /// (`lease_events::stages_hear`): by the front in a gateway's own process,
 /// and by a controller where it files the pick's lease. Under `untold` no
 /// stage hears the issue or the dispatch of such a single request, the
-/// record of sent prompts takes no entry behind it and a lent tree
-/// stores no prompt for it, as a gateway's sticky map keeps a request it
-/// places from the gateway's policy. Under `told`, the default, the stages
-/// hear both and where the prompt went is kept as behind any pick. The
+/// record of sent prompts takes no entry behind it, and a lent tree or
+/// placement map stores no prompt for it, as a gateway's sticky map keeps
+/// a request it places from the gateway's policy. Under `told`, the
+/// default, each of the two is heard by the stages that name it, and
+/// where the prompt went is kept as behind any pick. The
 /// session table hears the dispatch under either. Each side of a pair is
 /// placed by a decision of its own and states its own word: the pick the
 /// prefill side's, and its pairs the decode side's
@@ -948,9 +951,19 @@ pub struct Shed {
     /// side it reaches nobody on, the prefills' first. A pair whose named
     /// workers cannot be sent to after all names the decode side where a
     /// pair of the call's last decision lost its decode alone, and the
-    /// prefill side otherwise: that selection asks the prefill first. It
-    /// names none where the route's rule is asked then and takes no worker
-    /// of a list: the call ends on the rule's refusal. A call's shed as
+    /// prefill side otherwise: that selection asks the prefill first.
+    /// A pair held to its named prefill alone, whose route's rule is
+    /// asked then and takes no worker of a list, names that list's
+    /// side: the call ends on the rule's refusal. It names the prefill
+    /// side where the rule refuses the named prefill, whatever the rule
+    /// would say of the decodes: no decode is asked behind it. That
+    /// selection judges every prefill it can pair. There it can place
+    /// the pair on another prefill, by its fallback over a veto too.
+    /// Where another prefill is open and none left pairs with an open
+    /// decode, it refuses for the decode's role, unless that fallback
+    /// finds a pair.
+    /// An encode request the pass is laid for names none there. A
+    /// call's shed as
     /// saturated that stands behind a route's rule names the side of the
     /// list that selection judges among the rule's workers: the prefill
     /// side where none of the rule's prefills can take the request,
@@ -965,7 +978,8 @@ pub struct Shed {
     /// encoders or an item, for the pairs they serve, for the decodes
     /// that take its images, for a list's places), for a call's shed
     /// with no endpoint that stands
-    /// behind a route's rule, whose lists the rule narrowed, and for a
+    /// behind a route's rule, whose lists the rule narrowed (a pair held
+    /// to its named prefill alone apart, as above), and for a
     /// refusal that came over a link: the protocol's message has no field
     /// for it. A shed made where no prefill of the lists pairs with any
     /// decode keeps its side under a route's rule: the rule is not asked

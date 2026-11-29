@@ -23,6 +23,21 @@ use crate::{
 #[expect(clippy::exhaustive_structs, reason = "its one value is the record")]
 pub struct LeaseId(pub u64);
 
+impl LeaseId {
+    /// The bit of a gateway's own ids: an engine in a gateway's own process
+    /// starts its counter of ids at it, and a controller's id never carries
+    /// it. The plugin contract reads who minted an id off it
+    /// (`LeaseOrigin`).
+    #[cfg(feature = "in-process")]
+    pub(crate) const OWN: u64 = 1 << 63;
+
+    /// Where a controller's id holds the term that minted it: the bits
+    /// from this one up, under the bit of a gateway's own ids and over the
+    /// term's counter.
+    #[cfg(feature = "controller")]
+    pub(crate) const MINTED_UNDER: u32 = 32;
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LeaseKind {

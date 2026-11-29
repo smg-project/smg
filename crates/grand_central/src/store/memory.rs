@@ -210,6 +210,25 @@ impl MemoryStore {
         store
     }
 
+    /// The store, reading each member's runtime name through `read` before
+    /// it asks a generation's list of engine families for the name
+    /// ([`Self::outside_lists`]): its host's reading of a name, in place of
+    /// the row's own text. A store built without the call compares the
+    /// name as the row states it. `read` is asked about each member the
+    /// store reads under lists that name an engine family, whatever the
+    /// row states.
+    ///
+    /// For a store with no member, as its host builds it. What a member
+    /// read before the call stands until the member is read again: where
+    /// its row moves, where a generation of other lists is applied, or
+    /// where a snapshot is restored.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn with_runtime_names(mut self, read: fn(&str) -> &str) -> Self {
+        self.loads.get_mut().writer.read_runtime_names_by(read);
+        self
+    }
+
     /// The term the journal followed where the store's last take started
     /// no term in it: the journal had seen that term or a later one, so
     /// the store's writes stand under no term and no standby follows them
@@ -1226,8 +1245,19 @@ impl MemoryStore {
 
     /// How many members of the standing membership name an engine family
     /// or a zone that the standing generation's list does not hold, by the
-    /// list. Such a worker is admitted and reads position 0 in that field;
-    /// a generation that declares no list counts none.
+    /// list. A generation that declares no list counts none.
+    ///
+    /// A family is a member's runtime name by the reading the store was
+    /// built with. A controller's store reads the name as its worker host
+    /// does, so the spellings that host knows of one runtime are one
+    /// family. A store built with no reading compares the name as the row
+    /// states it.
+    ///
+    /// A counted worker is admitted. Under a controller its candidate
+    /// reads position 0 in that field: a candidate takes its worker
+    /// object's runtime, and that object holds the same name or none.
+    /// Under another host it reads 0 where the host looks a candidate's
+    /// position up by the row's own text.
     pub fn outside_lists(&self) -> OutsideLists {
         self.stats().outside
     }

@@ -33,9 +33,9 @@ async fn the_read_call_answers_the_standing_document_once_a_source_applied_one()
     let older = control.get_policy_spec(read(4)).await.expect_err("refused");
     assert_eq!(older.code(), Code::NotFound);
     assert_eq!(
-            older.message(),
-            "no document is held for generation 4: the spec source's document is generation 1, generation 1 stands, and the standing generation's document alone is retained"
-        );
+        older.message(),
+        "no document is held for generation 4: the spec source's document is generation 1, generation 1 stands, and the standing generation's document alone is retained"
+    );
 
     let unplaced = control
         .get_policy_spec(Request::new(proto::GetPolicySpecRequest::default()))
@@ -187,8 +187,8 @@ async fn a_dry_run_names_the_field_a_registered_filters_factory_refuses() {
     let standing = control.shared.generations.standing();
     let dry_run = |slots: u32| {
         let document = format!(
-                "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, {{ min-free: {{ slots: {slots} }} }}]\n    pick: random\n"
-            );
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, {{ min-free: {{ slots: {slots} }} }}]\n    pick: random\n"
+        );
         apply(proto::ApplyMode::DryRun, document, "yaml", "")
     };
 
@@ -241,9 +241,9 @@ async fn the_write_call_names_the_binding_that_differs_on_the_overload_switch() 
         };
         assert_eq!(issue.field_path, FIELD);
         assert_eq!(
-                issue.message,
-                format!("{FIELD} = true is not the false bindings[0] says, by its block or the block's default: a controller builds its workers with one default set of overload thresholds, so the bindings of its document say one word")
-            );
+            issue.message,
+            format!("{FIELD} = true is not the false bindings[0] says, by its block or the block's default: a controller builds its workers with one default set of overload thresholds, so the bindings of its document say one word")
+        );
     }
     assert_eq!(control.shared.generations.generation(), 1);
 }
@@ -649,9 +649,9 @@ async fn a_rollback_under_a_spec_store_runs_a_generation_on_file_again() {
     for refused in gone {
         assert_eq!(refused.code(), Code::NotFound);
         assert_eq!(
-                refused.message(),
-                "no document is held for generation 9: the spec store has 3 on file, from generation 1 to generation 3"
-            );
+            refused.message(),
+            "no document is held for generation 9: the spec store has 3 on file, from generation 1 to generation 3"
+        );
     }
     assert_eq!(control.shared.generations.generation(), 3);
 }

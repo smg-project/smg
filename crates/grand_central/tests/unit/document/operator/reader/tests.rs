@@ -406,69 +406,69 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         )
     };
     for (document, refused) in [
-            (
-                binding("123"),
-                format!("bindings[0].match.model: invalid type: integer `123`, expected a string: {QUOTES}"),
-            ),
-            (
-                binding("true"),
-                format!("bindings[0].match.model: invalid type: boolean `true`, expected a string: {QUOTES}"),
-            ),
-            (
-                binding("~"),
-                format!("bindings[0].match.model: invalid type: null, expected a string: {NO_TEXT}"),
-            ),
-            (
-                document("{pick: random, score: }", ""),
-                format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY}"),
-            ),
-            (
-                document("{pick: random}", "signals:\n"),
-                format!("signals: invalid type: null, expected a map: {EMPTY}"),
-            ),
-            (
-                document("{pick: random}", "view:\n  headers: [~]\n"),
-                format!("view.headers[0]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
-            ),
-            (
-                document("{pick: random}", "view:\n  headers:\n  - x-tenant\n  -\n"),
-                format!("view.headers[1]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
-            ),
-            (
-                document("{pick: random}", "bindings:\n-\n"),
-                format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_ITEM}"),
-            ),
-            // A key with nothing under it inside a list's item is a key's.
-            (
-                document("{pick: random}", "bindings:\n- profiles:\n"),
-                format!("bindings[0].profiles: invalid type: null, expected a map: {EMPTY}"),
-            ),
-            // No cure where neither text, a list nor a map stands.
-            (
-                document("{pick: random}", "view:\n  boundaries: [~]\n"),
-                "view.boundaries[0]: invalid type: null, expected u32".to_owned(),
-            ),
-            (
-                binding("!mine batch"),
-                "bindings[0].match.model: the tag `!mine` is none JSON writes: take the tag out at line 5 column 18".to_owned(),
-            ),
-            // A key's local tag is refused under its map's name, at the place
-            // where the map begins. The root has neither: the tag is named.
-            (
-                document("{!mine pick: random}", ""),
-                "profiles.default: the tag `!mine` is none JSON writes: take the tag out at line 3 column 12".to_owned(),
-            ),
-            (
-                document("{pick: random}", "!mine generation: 1\n"),
-                "the tag `!mine` is none JSON writes: take the tag out".to_owned(),
-            ),
-        ] {
-            assert_eq!(
-                refusal(Format::Yaml, document.as_bytes()),
-                format!("not a policy spec in yaml: {refused}"),
-                "{document}"
-            );
-        }
+        (
+            binding("123"),
+            format!("bindings[0].match.model: invalid type: integer `123`, expected a string: {QUOTES}"),
+        ),
+        (
+            binding("true"),
+            format!("bindings[0].match.model: invalid type: boolean `true`, expected a string: {QUOTES}"),
+        ),
+        (
+            binding("~"),
+            format!("bindings[0].match.model: invalid type: null, expected a string: {NO_TEXT}"),
+        ),
+        (
+            document("{pick: random, score: }", ""),
+            format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY}"),
+        ),
+        (
+            document("{pick: random}", "signals:\n"),
+            format!("signals: invalid type: null, expected a map: {EMPTY}"),
+        ),
+        (
+            document("{pick: random}", "view:\n  headers: [~]\n"),
+            format!("view.headers[0]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
+        ),
+        (
+            document("{pick: random}", "view:\n  headers:\n  - x-tenant\n  -\n"),
+            format!("view.headers[1]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
+        ),
+        (
+            document("{pick: random}", "bindings:\n-\n"),
+            format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_ITEM}"),
+        ),
+        // A key with nothing under it inside a list's item is a key's.
+        (
+            document("{pick: random}", "bindings:\n- profiles:\n"),
+            format!("bindings[0].profiles: invalid type: null, expected a map: {EMPTY}"),
+        ),
+        // No cure where neither text, a list nor a map stands.
+        (
+            document("{pick: random}", "view:\n  boundaries: [~]\n"),
+            "view.boundaries[0]: invalid type: null, expected u32".to_owned(),
+        ),
+        (
+            binding("!mine batch"),
+            "bindings[0].match.model: the tag `!mine` is none JSON writes: take the tag out at line 5 column 18".to_owned(),
+        ),
+        // A key's local tag is refused under its map's name, at the place
+        // where the map begins. The root has neither: the tag is named.
+        (
+            document("{!mine pick: random}", ""),
+            "profiles.default: the tag `!mine` is none JSON writes: take the tag out at line 3 column 12".to_owned(),
+        ),
+        (
+            document("{pick: random}", "!mine generation: 1\n"),
+            "the tag `!mine` is none JSON writes: take the tag out".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            refusal(Format::Yaml, document.as_bytes()),
+            format!("not a policy spec in yaml: {refused}"),
+            "{document}"
+        );
+    }
     // A refusal that is no plain word's keeps the reader's own words.
     let unknown = refusal(
         Format::Yaml,
@@ -480,9 +480,9 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
     // cures are a YAML writer's.
     let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"bindings":[{"match":{"model":123},"profile":"default"}]}"#;
     assert_eq!(
-            refusal(Format::Json, json),
-            "not a policy spec in json: bindings[0].match.model: invalid type: integer `123`, expected a string"
-        );
+        refusal(Format::Json, json),
+        "not a policy spec in json: bindings[0].match.model: invalid type: integer `123`, expected a string"
+    );
 }
 
 /// A binding's six blocks are optional, and the key of one with nothing
@@ -509,9 +509,9 @@ fn a_bindings_block_with_nothing_under_it_reads_as_the_key_left_out() {
     };
     let json = |more: &str| {
         format!(
-                "{{\"apiVersion\":\"smg.policy/v1\",\"profiles\":{{\"default\":{{\"pick\":\"random\"}}}},\
+            "{{\"apiVersion\":\"smg.policy/v1\",\"profiles\":{{\"default\":{{\"pick\":\"random\"}}}},\
                  \"bindings\":[{{\"match\":{{\"model\":\"m\"}},\"profile\":\"default\"{more}}}]}}"
-            )
+        )
     };
     // What a document reads as, once its check passed.
     let checked = |format: Format, document: String| {

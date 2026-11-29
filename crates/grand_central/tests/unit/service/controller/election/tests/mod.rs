@@ -149,13 +149,13 @@ struct Late(String);
 /// `assert!` for a bound on the real clock: the try unwinds as [`Late`]
 /// with no line of the panic hook's, and [`unheld`] says its words.
 macro_rules! bound {
-        ($met:expr, $($said:tt)+) => {
-            if !$met {
-                let said = format!("{}:{}: {}", file!(), line!(), format_args!($($said)+));
-                std::panic::resume_unwind(Box::new(Late(said)));
-            }
-        };
-    }
+    ($met:expr, $($said:tt)+) => {
+        if !$met {
+            let said = format!("{}:{}: {}", file!(), line!(), format_args!($($said)+));
+            std::panic::resume_unwind(Box::new(Late(said)));
+        }
+    };
+}
 // The cases stand in child modules declared above: this line gives the
 // macro a path, and their `use super::*` takes it.
 use bound;

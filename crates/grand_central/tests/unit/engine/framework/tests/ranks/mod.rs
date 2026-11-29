@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(debug_assertions)]
+mod debug_stops;
+
 /// A decision over a pool whose host says that every row holds a
 /// report ([`PoolFacts::reported`]): what a profile is asked by rank
 /// under.
@@ -784,85 +787,6 @@ fn a_tie_band_wider_than_a_ranks_room_asks_every_row_every_stage() {
         led.push(positions(&decision)[0]);
     }
     assert!(led.contains(&4), "{led:?}");
-}
-
-/// A rank of the tests that says `1` of the scores `0`, which its
-/// first rows read; every other row reads nothing.
-#[cfg(debug_assertions)]
-#[derive(Debug)]
-struct Says(Vec<f32>, ScoreFront);
-
-#[cfg(debug_assertions)]
-impl Lifecycle for Says {}
-
-#[cfg(debug_assertions)]
-impl Scorer for Says {
-    fn name(&self) -> &'static str {
-        "says"
-    }
-
-    fn score(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-    ) -> TieBand {
-        self.score_front(facts, candidates, kept, kept, out).0
-    }
-
-    fn spread(&self) -> ScoreSpread {
-        ScoreSpread::Levels(0.5)
-    }
-
-    fn score_front(
-        &self,
-        _: &RequestFacts<'_>,
-        _: &[Candidate],
-        _: &[u32],
-        _: &[u32],
-        out: &mut [f32],
-    ) -> (TieBand, ScoreFront) {
-        out.fill(0.0);
-        out[..self.0.len()].copy_from_slice(&self.0);
-        (TieBand(0.0), self.1)
-    }
-}
-
-/// A decision over twelve rows under a rank that says `said` of
-/// `scores`, ahead of a stage that answers for a front alone: the
-/// profile is decided by rank, so the engine reads the word.
-#[cfg(debug_assertions)]
-fn told(scores: &[f32], said: ScoreFront) {
-    let stages = vec![
-        WeightedScorer {
-            scorer: Box::new(Says(scores.to_vec(), said)),
-            weight: 4.0,
-        },
-        valued(&[0.5; 12], 0.0),
-    ];
-    let engine = staged(stages, Box::new(Best));
-    let pool = ranked_pool(12);
-    reported(&engine, &request(1), &pool);
-}
-
-/// A rank that says a count of ceilings its scores do not hold fails a
-/// debug build at the engine's check of the word: its author's case,
-/// never a wrong decision in the field.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "says said At(5) of scores that read otherwise")]
-fn a_rank_that_miscounts_its_front_fails_a_debug_build() {
-    told(&[1.0, 1.0, 1.0, 1.0], ScoreFront::At(5));
-}
-
-/// And so does one whose row stands within a step of the ceiling: the
-/// rows behind a front lie a step of the spread under it.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "says said At(4) of scores that read otherwise")]
-fn a_rank_with_a_row_within_a_step_of_its_ceiling_fails_a_debug_build() {
-    told(&[1.0, 1.0, 1.0, 1.0, 0.75], ScoreFront::At(4));
 }
 
 /// The cache-aware preset by rank is its weighted sum. Over pools of 4
@@ -1823,154 +1747,6 @@ fn a_picker_is_handed_a_front_by_its_word_and_not_by_its_name() {
     assert_eq!(handed.lock().expect("the probe's rows").len(), 8);
 }
 
-/// A stage of the tests that says it orders nothing and returns a band.
-#[cfg(debug_assertions)]
-#[derive(Debug)]
-struct Banded;
-
-#[cfg(debug_assertions)]
-impl Lifecycle for Banded {}
-
-#[cfg(debug_assertions)]
-impl Scorer for Banded {
-    fn name(&self) -> &'static str {
-        "banded"
-    }
-
-    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
-        out.fill(1.0);
-        TieBand(0.5)
-    }
-
-    fn spread(&self) -> ScoreSpread {
-        ScoreSpread::Alike
-    }
-}
-
-/// A stage that says it orders nothing returns no band
-/// ([`ScoreSpread::Alike`]): a decision by rank does not ask it, so a band
-/// of its own would widen the whole pass's ties and no other's. One that
-/// returns a band fails a debug build where it is asked: its author's case,
-/// never two decisions in the field.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "banded orders nothing and returned a band")]
-fn a_stage_that_orders_nothing_and_returns_a_band_fails_a_debug_build() {
-    let lead: Vec<f32> = (0..16).map(|i| if i < 8 { 1.0 } else { 0.5 }).collect();
-    let stages = vec![
-        rank(&lead, 4.0, true),
-        WeightedScorer {
-            scorer: Box::new(Banded),
-            weight: 1.0,
-        },
-    ];
-    let engine = staged(stages, Box::new(Best));
-    let pool: Vec<Candidate> = (0..16).map(|i| candidate(i, 0)).collect();
-    whole_pass(&engine, &request(17), &pool);
-}
-
-/// The stage of the case above behind a stage that orders the rows: by
-/// rank it is asked, and the decision ends at its band.
-#[cfg(debug_assertions)]
-fn banded_behind(levels: &[f32]) {
-    let stages = vec![
-        rank(levels, 8.0, true),
-        WeightedScorer {
-            scorer: Box::new(Asked(Arc::default())),
-            weight: 1.0,
-        },
-        WeightedScorer {
-            scorer: Box::new(Banded),
-            weight: 1.0,
-        },
-    ];
-    let engine = staged(stages, Box::new(Best));
-    assert_eq!(engine.orders[0].ranks, 1);
-    reported(&engine, &request(7), &ranked_pool(9));
-}
-
-/// Behind a stage that orders the rows, a stage that says it orders
-/// nothing is asked by rank: of the rows in front where four of nine
-/// stand at the rank's ceiling. A band of its own fails a debug build
-/// there too.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "banded orders nothing and returned a band")]
-fn a_band_from_a_stage_that_orders_nothing_fails_a_debug_build_behind_a_front() {
-    banded_behind(&[1.0, 0.5, 1.0, 0.0, 1.0, 0.5, 1.0, 0.0, 0.5]);
-}
-
-/// And of every row where three of nine stand at the rank's ceiling,
-/// fewer than a decision's targets.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "banded orders nothing and returned a band")]
-fn a_band_from_a_stage_that_orders_nothing_fails_a_debug_build_where_every_row_is_asked_on() {
-    banded_behind(&[1.0, 0.5, 1.0, 0.0, 1.0, 0.5, 0.0, 0.0, 0.5]);
-}
-
-/// A stage of the tests that says it orders nothing and returns no band
-/// where every row is asked. Handed a front, it returns a band beside
-/// the word that it must be asked whole.
-#[cfg(debug_assertions)]
-#[derive(Debug)]
-struct BandedWhole;
-
-#[cfg(debug_assertions)]
-impl Lifecycle for BandedWhole {}
-
-#[cfg(debug_assertions)]
-impl Scorer for BandedWhole {
-    fn name(&self) -> &'static str {
-        "banded-whole"
-    }
-
-    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
-        out.fill(1.0);
-        TieBand(0.0)
-    }
-
-    fn spread(&self) -> ScoreSpread {
-        ScoreSpread::Alike
-    }
-
-    fn score_front(
-        &self,
-        _: &RequestFacts<'_>,
-        _: &[Candidate],
-        _: &[u32],
-        _: &[u32],
-        out: &mut [f32],
-    ) -> (TieBand, ScoreFront) {
-        out.fill(1.0);
-        (TieBand(0.5), ScoreFront::Whole)
-    }
-}
-
-/// The check stands ahead of the way out of the rows in front. A stage
-/// that says it orders nothing and answers that it must be asked whole
-/// fails a debug build for the band beside that word, although that
-/// band is not read and its answer where every row is asked holds none.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "banded-whole orders nothing and returned a band")]
-fn a_band_beside_the_word_to_be_asked_whole_fails_a_debug_build() {
-    let stages = vec![
-        rank(&[1.0, 0.5, 1.0, 0.0, 1.0, 0.5, 1.0, 0.0, 0.5], 8.0, true),
-        WeightedScorer {
-            scorer: Box::new(Asked(Arc::default())),
-            weight: 1.0,
-        },
-        WeightedScorer {
-            scorer: Box::new(BandedWhole),
-            weight: 1.0,
-        },
-    ];
-    let engine = staged(stages, Box::new(Best));
-    assert_eq!(engine.orders[0].ranks, 1);
-    reported(&engine, &request(7), &ranked_pool(9));
-}
-
 /// A leading rank that says it must be asked whole was handed every
 /// row: it is asked again plainly, and the decision is the weighted
 /// sum's.
@@ -1998,4 +1774,130 @@ fn a_leading_rank_that_must_be_asked_whole_is_asked_plainly() {
     // The five at the ceiling in the order of the stage behind.
     let led = positions(&reported(&ranked, &request(0), &pool));
     assert_eq!(led, vec![5, 8, 6, 2]);
+}
+
+/// A rank of the tests that has written a score for every row asked by
+/// the time it says that it must be asked whole: its `front` scores, one
+/// at the least, in the buffer's order and over again. Its plain answer
+/// writes a row's level where that level is above zero, and leaves a row
+/// of level zero unwritten.
+#[derive(Debug)]
+struct Begun {
+    levels: Vec<f32>,
+    front: Vec<f32>,
+}
+
+impl Lifecycle for Begun {}
+
+impl Scorer for Begun {
+    fn name(&self) -> &'static str {
+        "begun"
+    }
+
+    fn score(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        for (o, &row) in out.iter_mut().zip(kept) {
+            let level = self.levels[candidates[row as usize].position as usize];
+            if level > 0.0 {
+                *o = level;
+            }
+        }
+        TieBand(0.0)
+    }
+
+    fn spread(&self) -> ScoreSpread {
+        ScoreSpread::Levels(0.5)
+    }
+
+    fn score_front(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &[Candidate],
+        _: &[u32],
+        _: &[u32],
+        out: &mut [f32],
+    ) -> (TieBand, ScoreFront) {
+        assert!(!self.front.is_empty(), "a front ask writes every row");
+        for (o, &begun) in out.iter_mut().zip(self.front.iter().cycle()) {
+            *o = begun;
+        }
+        (TieBand(0.0), ScoreFront::Whole)
+    }
+}
+
+/// A row that a leading rank's plain answer leaves unwritten reads
+/// nothing, as in the zeroed buffer the whole pass hands, where the rank
+/// wrote scores before it said that it must be asked whole: the decision
+/// is the weighted sum's, and so are its trace's scores.
+///
+/// First a walk, under a front ask that wrote the ceiling and a half
+/// turn about and under one that wrote the ceiling alone. One row stands
+/// at the rank's half and the plain answer leaves every other row
+/// unwritten. Each row in turn is the unwritten one the stage behind
+/// values most: the row at the half leads and that row follows it. There
+/// a second ask over the first one's scores would stand an unwritten row
+/// in front. Then drawn pools: the rows, the scores the front ask wrote,
+/// the levels and the values.
+#[test]
+fn a_row_a_leading_rank_leaves_unwritten_reads_nothing_of_its_front_ask() {
+    let engines = |levels: &[f32], values: &[f32], front: &[f32]| {
+        let begun = WeightedScorer {
+            scorer: Box::new(Begun {
+                levels: levels.to_vec(),
+                front: front.to_vec(),
+            }),
+            weight: 3.0,
+        };
+        let ranked = staged(vec![begun, valued(values, 0.0)], Box::new(Best));
+        assert_ne!(ranked.marks[0].0 & Marks::RANKED, 0);
+        let stages = vec![rank(levels, 3.0, false), valued(values, 0.0)];
+        (ranked, staged(stages, Box::new(Best)))
+    };
+    let pool = ranked_pool(10);
+    let facts = request(0);
+    for front in [[1.0, 0.5], [1.0, 1.0]] {
+        for unwritten in 0..10 {
+            let half = (unwritten + 1) % 10;
+            let mut levels = [0.0; 10];
+            levels[half] = 0.5;
+            let mut values = [0.1, 0.9, 0.3, 0.8, 0.2, 0.7, 0.4, 0.6, 0.5, 0.0];
+            values[unwritten] = 1.0;
+            let (ranked, summed) = engines(&levels, &values, &front);
+            let by_rank = reported(&ranked, &facts, &pool);
+            assert_eq!(
+                positions(&by_rank)[..2],
+                [half as u32, unwritten as u32],
+                "front {front:?}, row {unwritten}"
+            );
+            assert_eq!(
+                by_rank,
+                reported(&summed, &facts, &pool),
+                "front {front:?}, row {unwritten}"
+            );
+        }
+    }
+    let mut draw = Draw::new(0x5eed);
+    for round in 0..300 {
+        let rows = 1 + draw.below(24) as u32;
+        let levels: Vec<f32> = (0..rows)
+            .map(|_| [0.0, 0.0, 0.5, 1.0][draw.below(4)])
+            .collect();
+        let values: Vec<f32> = (0..rows).map(|_| draw.below(9) as f32 / 8.0).collect();
+        let front: Vec<f32> = (0..1 + draw.below(3))
+            .map(|_| draw.below(9) as f32 / 8.0)
+            .collect();
+        let (ranked, summed) = engines(&levels, &values, &front);
+        let pool = ranked_pool(rows);
+        let facts = request(round);
+        assert_eq!(
+            reported(&ranked, &facts, &pool),
+            reported(&summed, &facts, &pool),
+            "round {round}: levels {levels:?}, values {values:?}, front {front:?}"
+        );
+    }
 }

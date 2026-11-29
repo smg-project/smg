@@ -114,12 +114,6 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-/// Tonic URIs use HTTP schemes; SMG registration uses a plain `grpc://` hint.
-pub(crate) fn worker_registration_url(url: &str) -> String {
-    url.strip_prefix("http://")
-        .map_or_else(|| url.to_owned(), |address| format!("grpc://{address}"))
-}
-
 /// Read capabilities obtained by the ordinary worker registration workflow.
 pub(crate) fn capability(worker: &dyn Worker) -> Option<proto::Capabilities> {
     serde_json::from_str(worker.metadata().spec.labels.get(CAPABILITY)?).ok()
@@ -238,6 +232,12 @@ pub(crate) fn prepare(ctx: &RequestContext) -> Result<Option<PreparedInput>, Pre
     }
     check_forwarded_references(&plan).map_err(PrepareError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PrepareError::MediaRefs)?;
+    // The prepared-input wire carries a reference's URL and detail alone:
+    // an item's per-item hints have no field there, so a hinted request is
+    // refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_item_hints) {
+        return Err(PrepareError::MediaRefs(MmRefsError::HintUnsupported));
+    }
     let mut total_bytes: usize = 0;
     for item in &refs.items {
         total_bytes = total_bytes.saturating_add(item.url.len());
@@ -819,6 +819,37 @@ mod tests {
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn prepared_input_keeps_openai_detail_and_rejects_unsupported_item_hints() {
+        let context = |image_url| {
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": image_url}]
+                }]
+            }))
+            .unwrap();
+            RequestContext::for_chat(
+                Arc::new(request),
+                None,
+                "test-model".into(),
+                test_components(),
+            )
+        };
+        let url = "data:image/png;base64,AAAA";
+        let detailed = context(serde_json::json!({"url": url, "detail": "low"}));
+        let prepared = prepare(&detailed).unwrap().unwrap();
+        assert_eq!(prepared.details, [Some(ImageDetail::Low)]);
+        assert_eq!(prepared.hashes().len(), 1);
+
+        let hinted = context(serde_json::json!({"url": url, "max_long_side_pixel": 504}));
+        assert!(matches!(
+            prepare(&hinted),
+            Err(PrepareError::MediaRefs(MmRefsError::HintUnsupported))
+        ));
     }
 
     #[test]

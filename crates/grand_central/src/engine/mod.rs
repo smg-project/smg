@@ -11,27 +11,24 @@
 //!
 //! The session table that a `sessions` rule reads lives in this folder too.
 //! So does the warm-up ruling: a stage applies it, and a host names a pool's
-//! warming rows by it. And so does the encode class rule
-//! ([`EncodeClasses`]): a host derives by it which encoders hand to which
+//! warming rows by it. The encode class rule ([`EncodeClasses`]) lives
+//! under `framework`: a host derives by it which encoders hand to which
 //! prefills of the lists it lends.
 
 pub(crate) mod decision;
 pub(crate) mod decision_engine;
 pub(crate) mod decision_slot;
 pub(crate) mod demands;
-pub(crate) mod encode_classes;
 pub(crate) mod explain;
 pub(crate) mod framework;
 #[cfg(feature = "in-process")]
 pub(crate) mod in_process;
 #[cfg(feature = "in-process")]
 pub(crate) mod lease_events;
-pub(crate) mod pair_classes;
 pub(crate) mod prefix_pass;
 pub(crate) mod prompt_hashes;
 #[cfg(feature = "in-process")]
 pub(crate) mod records;
-pub(crate) mod shadow;
 pub(crate) mod sticky_sessions;
 pub(crate) mod view;
 pub(crate) mod warm_up;
@@ -49,9 +46,13 @@ pub use decision_engine::{
 pub use decision_engine::{TextKey, TokenKey};
 pub use decision_slot::{DecisionSlot, DecisionSlotGuard};
 pub use demands::{DemandFacts, Demands, References, UnmetDemand};
-pub use encode_classes::{hands_to, EncodeClasses, EncodeMember};
-pub use explain::{DecisionNames, DecisionRecord};
+pub use explain::{
+    shadow::{ShadowCount, ShadowSide, SHADOW_ROWS},
+    DecisionNames, DecisionRecord,
+};
 pub use framework::{
+    encode_classes::{hands_to, EncodeClasses, EncodeMember},
+    pair_classes::PartnerClasses,
     AloneProfile, Binding, DecisionScope, DrawUnit, EncodeItems, EncodePlaced, EncodePool,
     EncoderFacts, Engine, Filter, FirstPartners, FirstPartnersError, InTheWay, NotAlone, PairPools,
     PairTable, PairTableError, Picker, Place, Plan, PoolRows, PoolWord, Profile, ScoreFront,
@@ -77,11 +78,9 @@ pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_FAULT_KINDS,
 };
-pub use pair_classes::PartnerClasses;
 pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
-pub use shadow::{ShadowCount, ShadowSide, SHADOW_ROWS};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,
     SessionVerdict, ABSENT_WORKER_PIN_TTL_MICROS,

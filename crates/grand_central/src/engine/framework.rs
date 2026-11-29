@@ -2,13 +2,31 @@
 //! picker; plans that sequence profiles; the engine that resolves a request
 //! to its binding and decides. A scorer or picker allocates nothing per
 //! decision: scratch lives in the per-thread [`Scratch`] the host keeps.
+//!
+//! Its child modules:
+//! - `alone`: which places of a document one pick of a picker decides.
+//! - `builder`: what a document's build gathers for the engine it makes.
+//! - `encode`: the encode side of a pair decision under the `epd` plan.
+//! - `encode_classes`: which encoders hand an encoded item to which prefills.
+//! - `engines`: the engine as a pick's unit.
+//! - `issuing`: the words an engine hears, and how it tells them to its stages.
+//! - `keyed`: a keyed decision over rows read one at a time.
+//! - `pair`: a pair's decision: how the engine places a request on a prefill and a decode.
+//! - `pair_classes`: the pair classes of two lists of workers.
+//! - `pair_pools`: a pair's two pools and the table of the classes that pair.
+//! - `places`: a request held to places of its pool.
+//! - `profiles`: the engine's profiles, as the engine answers for them.
+//! - `vetoed`: what a decision does when the overload veto leaves it no worker.
 
 use std::{
     any::Any,
     collections::HashMap,
     fmt::Debug,
+    ops::Range,
     sync::{atomic::AtomicU64, Arc},
 };
+
+use rustc_hash::FxHashMap;
 
 // `Membership` is named only by doc links of this module.
 #[cfg(doc)]
@@ -49,10 +67,12 @@ use crate::{
 mod alone;
 mod builder;
 mod encode;
+pub(crate) mod encode_classes;
 mod engines;
 mod issuing;
 mod keyed;
 mod pair;
+pub(crate) mod pair_classes;
 mod pair_pools;
 mod places;
 mod profiles;
@@ -1995,7 +2015,10 @@ fn combine_ranked(
             .scorer
             .score_front(facts, candidates, kept, kept, stage);
         if said == ScoreFront::Whole {
-            // It was handed every row: its plain answer is its word.
+            // It was handed every row: its plain answer is its word. A row
+            // that answer leaves unwritten reads nothing, as in the zeroed
+            // buffer the whole pass hands: not a score the front ask wrote.
+            stage.fill(0.0);
             stage_band = weighted.scorer.score(facts, candidates, kept, stage);
             said = ScoreFront::Unsaid;
         }
@@ -2083,8 +2106,10 @@ fn combine_ranked(
 /// puts fewer in front where they still fill the targets ([`fewer`]) and no
 /// stage has parted them since they stood in front. The profile's tie band
 /// comes back, and how many rows stand in front at the
-/// end: their sums are written among the rows' then, and a row a later rank
-/// left behind keeps what the ranks asked of every row gave it. Until then
+/// end: their sums are written among the rows' then. A row a later rank
+/// left behind keeps the sum it first stood in front with: what the leading
+/// stages gave it through the rank that parted the rows, the share of a
+/// stage that orders nothing among them, unasked. Until then
 /// each row in front holds its sum in the stage's buffer, behind the scores
 /// a stage writes of those rows: room the rank's own ask took. A stage
 /// asked here is shown `kept` beside the rows in front, the rows the ranks
@@ -4040,8 +4065,8 @@ impl Pattern<'_> {
 
 /// What a binding's model pattern asks of a model id ([`Pattern`]), with
 /// the text a suffix or a prefix compares. The engine reads it once when
-/// it is built ([`Entry`]), so a walk of the bindings reads no pattern's
-/// stars.
+/// it is built ([`Entry`]), so the lookup of a request's binding reads no
+/// pattern's stars.
 #[derive(Debug)]
 enum Glob {
     Any,
@@ -4100,7 +4125,9 @@ impl NamedBy {
     /// Whether a profile named by `other` is named the rows this one is:
     /// by one cap, one ruling and one reading of the record. A naming
     /// that fills its cap is held to its profile's own test of a row. So
-    /// under a cap that can fill, the two are held to one test too.
+    /// under a cap that can fill, the two are held to one test too. A
+    /// host that holds a naming to that test under any cap asks whether
+    /// the two are held alike itself ([`Engine::shadow_held_alike`]).
     fn names_as(&self, other: &Self) -> bool {
         let fills = self.cap != u32::MAX;
         (self.cap, self.rule) == (other.cap, other.rule)
@@ -4384,6 +4411,12 @@ pub struct Engine {
     /// The bindings in the spec's order, each beside what the build derived
     /// from it ([`Entry`]).
     bindings: Vec<Entry>,
+    /// The bindings' places by the models their patterns ask for
+    /// ([`ByModel`]), where more of the document's bindings name an id
+    /// than a walk is asked to pass ([`WALKED_ID_BINDINGS`]): the
+    /// engine's lookup of a request's binding then reads it
+    /// ([`Self::entry`], [`Self::binding_position`], a shadow's run).
+    by_model: Option<Box<ByModel>>,
     /// A shadow's placing assignment beside each binding, in the same
     /// order. Empty when no binding names a shadow.
     shadow_placing: Box<[Option<Assignment>]>,
@@ -5136,6 +5169,119 @@ const fn placed_by(assignment: Assignment, by_assignment: bool) -> Assignment {
     }
 }
 
+/// A document with this many bindings that name an id, or fewer, holds
+/// no table of its bindings ([`ByModel`]): a request's binding is found
+/// by a walk of them ([`Engine::entry`], [`Engine::walked`],
+/// [`Engine::shadow`]). A table costs each lookup a question of it, and
+/// lets the lookup pass the bindings that name another id: so few leave
+/// little to pass. A pattern's binding is read under a table as on a
+/// walk, so a document of patterns alone holds none.
+const WALKED_ID_BINDINGS: usize = 3;
+
+/// The places of an engine's bindings by the models their patterns ask
+/// for ([`Glob`]): the bindings of one id under that id, and the others,
+/// a prefix's, a suffix's and every id's, in the document's order. A
+/// request's binding is found by it with no read of a binding that names
+/// another id ([`Self::find`]). It is made once, at the engine's build.
+///
+/// The table's keys are the document's alone: a request's id is looked up
+/// and never put in. The table's hash is not a keyed one, and no request
+/// chooses a key of it.
+#[derive(Debug)]
+struct ByModel {
+    /// By an id, where the places of its bindings stand in `places`.
+    ids: FxHashMap<Box<str>, Range<usize>>,
+    /// The places of the bindings whose pattern is one id
+    /// ([`Glob::Exact`]): an id's together, in the document's order.
+    places: Box<[usize]>,
+    /// The places of the other bindings, in the document's order: each
+    /// one's pattern is a prefix, a suffix or every id.
+    patterns: Box<[usize]>,
+}
+
+impl ByModel {
+    /// The table of `bindings`, where more of them name an id than a walk
+    /// is asked to pass ([`WALKED_ID_BINDINGS`]). The count reads the
+    /// bindings up to the first that names an id past that number, and no
+    /// further.
+    fn of(bindings: &[Entry]) -> Option<Box<Self>> {
+        let names_an_id = |entry: &&Entry| matches!(entry.glob, Glob::Exact);
+        let past = bindings.iter().filter(names_an_id).nth(WALKED_ID_BINDINGS);
+        past.map(|_| Box::new(Self::over(bindings)))
+    }
+
+    /// The table of `bindings`, whatever their count.
+    fn over(bindings: &[Entry]) -> Self {
+        let places = bindings.iter().enumerate();
+        let (ids, patterns): (Vec<_>, Vec<_>) =
+            places.partition(|(_, entry)| matches!(entry.glob, Glob::Exact));
+        // An id's bindings together, in the document's order: the sort
+        // keeps the order of the bindings of one id.
+        let ids = ids.into_iter();
+        let ids = ids.map(|(at, entry)| (entry.binding.model.as_str(), at));
+        let mut ids: Vec<(&str, usize)> = ids.collect();
+        ids.sort_by_key(|&(id, _)| id);
+        let mut by_id = FxHashMap::default();
+        let mut from = 0;
+        for of_one in ids.chunk_by(|(a, _), (b, _)| a == b) {
+            by_id.insert(of_one[0].0.into(), from..from + of_one.len());
+            from += of_one.len();
+        }
+        Self {
+            ids: by_id,
+            places: ids.iter().map(|&(_, at)| at).collect(),
+            patterns: patterns.into_iter().map(|(at, _)| at).collect(),
+        }
+    }
+
+    /// The place of the first of `bindings` that matches a request of
+    /// `model` at `phase`, in the document's order: `bindings` are the
+    /// ones this table was made over. No binding of another id can match.
+    /// So the bindings read are the ones that name `model` whole and the
+    /// patterns', by turns in the document's order, up to the first that
+    /// matches: each is a binding the walk reads too, in the walk's order.
+    fn find(&self, bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
+        let own = self.ids.get(model);
+        let mut own = own.map_or(&[][..], |of_id| &self.places[of_id.clone()]);
+        let mut patterns = &self.patterns[..];
+        loop {
+            // The next place in the document's order: the id's own next
+            // binding where it stands ahead of the next pattern's.
+            let (at, named) = match (own.split_first(), patterns.split_first()) {
+                (Some((&id, rest)), pattern) if pattern.is_none_or(|(&next, _)| id < next) => {
+                    own = rest;
+                    (id, true)
+                }
+                (_, Some((&pattern, rest))) => {
+                    patterns = rest;
+                    (pattern, false)
+                }
+                (_, None) => return None,
+            };
+            let entry = &bindings[at];
+            // A binding of the id names the model whole: its phase list is
+            // all that is left to ask.
+            let matches = if named {
+                entry.binding.covers(phase)
+            } else {
+                entry.binding.matches_as(&entry.glob, model, phase)
+            };
+            if matches {
+                return Some(at);
+            }
+        }
+    }
+
+    /// The binding [`Self::find`] answers the place of. It stands out of
+    /// line: the engine's lookup under a document it walks then holds the
+    /// walk alone ([`Engine::entry`]).
+    #[inline(never)]
+    fn entry<'a>(&self, bindings: &'a [Entry], model: &str, phase: Phase) -> Option<&'a Entry> {
+        let at = self.find(bindings, model, phase)?;
+        bindings.get(at)
+    }
+}
+
 /// A binding as the engine holds it: the binding as the spec declared it,
 /// which is what [`Engine::binding`] answers, and beside it what the build
 /// derived from it for the engine's own decisions.
@@ -5426,8 +5572,10 @@ pub(crate) struct RowTest<'a> {
 }
 
 impl RowTest<'_> {
-    /// Whether the pass keeps `row`. In its caller's loop: the folded test
-    /// is a few bits of the row.
+    /// Whether every filter of the profile keeps `row`: such a row the
+    /// pass keeps. A row a soft filter alone refuses the pass keeps too,
+    /// where that filter steps aside ([`Self::keeps_hard`]). In its
+    /// caller's loop: the folded test is a few bits of the row.
     #[inline(always)]
     pub(crate) fn keeps(&self, row: &Candidate) -> bool {
         match self.tests {
@@ -5436,6 +5584,33 @@ impl RowTest<'_> {
                     && !(self.masked && self.cx.masks(row.position))
             }
             None => self.each(row),
+        }
+    }
+
+    /// Whether the profile's hard filters keep `row`: [`Self::keeps`] less
+    /// the soft filters. The staged pass lets a soft filter step aside
+    /// where it would leave no row ([`filter`]), and that filter then drops
+    /// none. So a row the hard filters keep stays where every soft filter
+    /// that refuses it steps aside. Whether one steps aside is a word on
+    /// every row the pass is run over: none does where one of those rows
+    /// passes [`Self::keeps`].
+    #[cfg_attr(
+        not(any(test, feature = "in-process")),
+        expect(
+            dead_code,
+            reason = "The engine in process alone asks a holder's test before it names the holder."
+        )
+    )]
+    pub(crate) fn keeps_hard(&self, row: &Candidate) -> bool {
+        match self.tests {
+            Some(tests) => {
+                tests.hard().keeps(self.facts, row, self.cx)
+                    && !(self.masked && self.cx.masks(row.position))
+            }
+            None => {
+                let mut hard = self.filters.iter().filter(|filter| !filter.soft());
+                hard.all(|filter| filter.keep(self.facts, row, self.cx))
+            }
         }
     }
 
@@ -5772,12 +5947,14 @@ impl Engine {
                     binding,
                 }
             })
-            .collect();
+            .collect::<Vec<Entry>>();
+        let by_model = ByModel::of(&bindings);
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
             profiles: profiles.into_iter().map(Arc::new).collect(),
             bindings,
+            by_model,
             shadow_placing: shadow_placing.into_boxed_slice(),
             shadow_rows: shadow_rows.into_boxed_slice(),
             shadow_sides: shadow_sides.into_boxed_slice(),
@@ -6589,19 +6766,39 @@ impl Engine {
     }
 
     /// The first binding that matches, beside what the build derived from
-    /// it: the engine's own lookup.
+    /// it: the engine's own lookup. By the table where the engine holds
+    /// one ([`ByModel`]), and by a walk of the bindings where it holds
+    /// none: the two answer alike for every model and phase. Under a
+    /// document the engine walks ([`WALKED_ID_BINDINGS`]) it is one test
+    /// and the walk: the table's lookup stands out of line
+    /// ([`ByModel::entry`]).
     fn entry(&self, model: &str, phase: Phase) -> Option<&Entry> {
-        self.bindings
-            .iter()
-            .find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+        match &self.by_model {
+            Some(by_model) => by_model.entry(&self.bindings, model, phase),
+            None => {
+                let mut bindings = self.bindings.iter();
+                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+            }
+        }
     }
 
-    /// The position of the first matching binding in this generation.
+    /// The position of the first matching binding in this generation: by
+    /// the table where the engine holds one ([`ByModel::find`]), and by a
+    /// walk of the bindings where it holds none ([`Self::walked`]).
     pub(crate) fn binding_position(&self, model: &str, phase: Phase) -> Option<u32> {
-        self.bindings
-            .iter()
-            .position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
-            .and_then(|at| u32::try_from(at).ok())
+        let at = match &self.by_model {
+            Some(by_model) => by_model.find(&self.bindings, model, phase),
+            None => self.walked(model, phase),
+        };
+        at.and_then(|at| u32::try_from(at).ok())
+    }
+
+    /// The place of the first binding that matches a request of `model`
+    /// at `phase`, by a walk of the bindings in the document's order.
+    #[inline(always)]
+    fn walked(&self, model: &str, phase: Phase) -> Option<usize> {
+        let mut bindings = self.bindings.iter();
+        bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
     }
 
     pub(crate) fn binding_at(&self, at: u32) -> Option<&Binding> {
@@ -6686,6 +6883,34 @@ impl Engine {
         self.shadow_at(self.binding_position(model, phase)?)
     }
 
+    /// Whether the single shadow of the binding at `at` is known to be
+    /// held to the test of a row its live profile is held to
+    /// ([`Self::keeps_for`]): the two profiles' tests are one as far as
+    /// the build can tell ([`Held::same_test`]), and both stand under the
+    /// key's mark or neither does. Two profiles whose filters are asked
+    /// by a call each are told apart, two of one rule too
+    /// ([`Held::Called`]). The shadow's word ([`ShadowRows::of`]) compares
+    /// the two tests under a cap that can fill alone, where a naming is
+    /// held to its profile's test. A host that holds a naming to that
+    /// test under any cap asks this beside the word. `false` where the
+    /// binding names no single shadow.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn shadow_held_alike(&self, at: u32) -> bool {
+        let Some(entry) = self.bindings.get(at as usize) else {
+            return false;
+        };
+        let Some(shadow) = entry.binding.single_shadow().map(usize::from) else {
+            return false;
+        };
+        let live = usize::from(entry.binding.profile);
+        let held = |at: usize| self.named_by.get(at).map(|by| by.held);
+        let keyed = |at: usize| self.marks.get(at).map(|marks| marks.keyed());
+        let (Some(own), Some(others)) = (held(live), held(shadow)) else {
+            return false;
+        };
+        own.same_test(others) && keyed(live) == keyed(shadow)
+    }
+
     /// The profile a request resolves to for its phase; `None` when no
     /// binding matches or the binding's plan has no side for the phase.
     pub fn profile_for(&self, model: &str, phase: Phase) -> Option<(u16, &Profile)> {
@@ -6747,9 +6972,10 @@ impl Engine {
     /// reads cache events
     /// keeps the index's holders first, whatever another reads: under a
     /// cap it would lose them. For a single request of token ids under a
-    /// model whose index holds a block they are the only holders named. A
-    /// stage that reads cache events for a row's warm-up reads no holder
-    /// and turns nothing here.
+    /// model whose index holds a block they are the only holders named,
+    /// but where its host lends a placement map under a hash index: that
+    /// map then names it alone. A stage that reads cache events for a
+    /// row's warm-up reads no holder and turns nothing here.
     /// Kept at the build, as [`Self::reads_sent_for`] is.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reads_sent_alone_for(&self, model: &str, phase: Phase) -> bool {
@@ -6884,11 +7110,20 @@ impl Engine {
     /// function reads nothing of the request's key. The profile's own part
     /// is said once at the build ([`Profile::asked_by_row`]). `None` too
     /// where no binding matches.
+    ///
+    /// A row the test keeps is a row the pass keeps. A row it refuses the
+    /// pass keeps all the same where a soft filter alone refuses it and
+    /// steps aside, which no test of one row says. So a host that would
+    /// pass a holder over for the test's refusal asks the hard filters of
+    /// it too ([`RowTest::keeps_hard`]).
+    ///
+    /// The engine in process asks it of the holders a lent placement map
+    /// names, ahead of the decision.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "in-process")),
         expect(
             dead_code,
-            reason = "No host asks a holder's test before it names the holder yet."
+            reason = "The engine in process alone asks a holder's test before it names the holder."
         )
     )]
     pub(crate) fn keeps_for<'a>(
@@ -6945,9 +7180,9 @@ impl Engine {
         })
     }
 
-    /// The binding a request resolves to, with its profile for the phase: one
-    /// walk of the bindings per decision; `None` when no binding matches or
-    /// the binding's plan has no side for the phase.
+    /// The binding a request resolves to, with its profile for the phase,
+    /// by the engine's lookup ([`Self::entry`]); `None` when no binding
+    /// matches or the binding's plan has no side for the phase.
     fn resolve(&self, model: &str, phase: Phase) -> Option<(&Entry, u16, &Profile)> {
         let entry = self.entry(model, phase)?;
         let index = profile_index(&entry.binding, phase)?;
@@ -7271,8 +7506,9 @@ impl Engine {
         pick.session_verdict = SessionVerdict::Pinned;
         match self.sessions.claim(key, pins, first, facts.now_micros) {
             Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
-            // A full table records nothing of the key.
-            Claim::NoRoom => {}
+            // A full table records nothing of the key: the pick says no
+            // verdict, and its commit passes the table by.
+            Claim::NoRoom => pick.session_verdict = SessionVerdict::None,
             Claim::Standing(owner, _) => {
                 // The first row of the standing worker the pass kept, in
                 // the pool's order. Behind a draw that widened the rows
@@ -7543,11 +7779,19 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Option<Decision> {
         let (model, phase) = (facts.model, facts.phase);
-        let (entry, placing) = self
-            .bindings
-            .iter()
-            .zip(&self.shadow_placing)
-            .find(|(entry, _)| entry.binding.matches_as(&entry.glob, model, phase))?;
+        // The request's own binding and its shadow's placing beside it: by
+        // the table where the engine holds one, and by a walk of the two
+        // together where it holds none.
+        let (entry, placing) = match &self.by_model {
+            Some(by_model) => {
+                let at = by_model.find(&self.bindings, model, phase)?;
+                (self.bindings.get(at)?, self.shadow_placing.get(at)?)
+            }
+            None => {
+                let mut bound = self.bindings.iter().zip(&self.shadow_placing);
+                bound.find(|(entry, _)| entry.binding.matches_as(&entry.glob, model, phase))?
+            }
+        };
         let placing = (*placing)?;
         let index = entry.binding.shadow?;
         let profile = &self.profiles[usize::from(index)];
@@ -7926,8 +8170,9 @@ impl Engine {
                 match claim {
                     Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
                     // A full table records nothing of the key: the
-                    // placement stands as the profile made it.
-                    Claim::NoRoom => {}
+                    // placement stands as the profile made it, with no
+                    // verdict, and its commit passes the table by.
+                    Claim::NoRoom => pick.session_verdict = SessionVerdict::None,
                     // The table took no claim of this decision's: another
                     // request's stands, the pins moved under the
                     // decision, or its worker is a pin of the key already,

@@ -2261,10 +2261,14 @@ mod tests {
     /// holds them to, as the request's own media fault the Router answers a
     /// 400 `invalid_multimodal_request` for: a video's rate outside 0.2 to
     /// 5 fps, a frame cap outside 150 to 3584 pixels or off the 28-pixel
-    /// grid, an image cap off that grid.
+    /// grid, an image cap off that grid. A process with no video decoder
+    /// refuses a video part up front, so the video cases run where ffmpeg
+    /// and ffprobe are installed and skip elsewhere; the image case runs on
+    /// every host.
     #[tokio::test]
     async fn a_hint_out_of_the_pipelines_bounds_is_the_requests_media_fault() {
         let (_dir, pipeline) = glm_video_test_pipeline().await;
+        let videos_decode = video_tools_available();
         let video = |hinted| WorkerMediaItem {
             hints: hinted,
             ..testsrc_video_item()
@@ -2302,6 +2306,9 @@ mod tests {
                 32000,
             ),
         ] {
+            if item.modality == Modality::Video && !videos_decode {
+                continue;
+            }
             let error = pipeline
                 .process(vec![1, prompt, 2], vec![item], false)
                 .await

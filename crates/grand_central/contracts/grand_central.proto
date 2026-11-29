@@ -1637,7 +1637,8 @@ message ReplicationSnapshot {
   repeated LoadSample loads = 5;
   // The generation that stands at the leader when the part is sent, with its
   // document, on the snapshot's first part: at the snapshot's place or
-  // after it, never before. Unset where the leader holds no document. A
+  // after it, never before. Unset where the leader holds no document. No
+  // later part states one, and a standby refuses a part that does. A
   // standby restored from the snapshot runs the document under this number;
   // the event of the same generation, where it follows, changes nothing.
   GenerationEvent generation = 6;

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from infra import constants, mcp_readiness
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 
 
 class Clock:

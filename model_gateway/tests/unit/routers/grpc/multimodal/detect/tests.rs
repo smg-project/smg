@@ -471,3 +471,110 @@ fn a_requests_video_rate_is_carried_beside_the_parts() {
         None
     );
 }
+
+/// A plan that holds an image or a video part carries the long-side caps the
+/// request states (`mm_processor_kwargs`), beside its parts and not in them:
+/// the request is routed as it is without the key, and a part takes the cap
+/// of its modality only for the gateway's own pipeline. A word of another
+/// type, a word the processor refuses and a modality whose own scope is
+/// stated give no cap, and a plan without an image or a video part reads no
+/// key.
+#[test]
+fn a_requests_size_words_are_carried_beside_the_parts() {
+    let plan = |part: Value, mm_processor_kwargs: Value| {
+        let request: openai_protocol::chat::ChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "checkpoint",
+                "mm_processor_kwargs": mm_processor_kwargs,
+                "messages": [{"role": "user", "content": [part]}]
+            }))
+            .unwrap();
+        media_plan_chat(&request.messages, &request.other)
+    };
+    // The cap the one part of a plan is sized under in the gateway's pipeline.
+    let cap = |plan: MediaPlan| match plan.into_parts(true).pop() {
+        Some(
+            MediaContentPart::ImageUrl {
+                max_long_side_pixel,
+                ..
+            }
+            | MediaContentPart::VideoUrl {
+                max_long_side_pixel,
+                ..
+            },
+        ) => max_long_side_pixel,
+        _ => None,
+    };
+    let image = || serde_json::json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}});
+    let video = || serde_json::json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}});
+
+    let stated = plan(video(), serde_json::json!({"detail": "low"}));
+    assert!(stated.is_forwardable(), "the caps are no hint of a part");
+    assert_eq!(cap(stated), Some(504));
+    assert_eq!(
+        cap(plan(image(), serde_json::json!({"detail": "low"}))),
+        Some(672)
+    );
+    let both = || serde_json::json!({"max_long_side_pixel": 1008, "detail": null});
+    assert_eq!(cap(plan(image(), both())), Some(1008));
+    assert_eq!(cap(plan(video(), both())), Some(1008));
+    let scoped = || serde_json::json!({"detail": "high", "videos_kwargs": {"detail": "low"}});
+    assert_eq!(cap(plan(image(), scoped())), Some(3584));
+    assert_eq!(cap(plan(video(), scoped())), None);
+    for no_cap in [
+        serde_json::json!({"detail": "LOW"}),
+        serde_json::json!({"detail": 1}),
+        serde_json::json!({"max_long_side_pixel": "672"}),
+        serde_json::json!({"max_long_side_pixel": 672.5}),
+        serde_json::json!({"max_long_side_pixel": -672}),
+        serde_json::json!({"detail": "low", "max_long_side_pixel": true}),
+        serde_json::json!({"num_frames": 8}),
+        serde_json::json!("low"),
+    ] {
+        assert_eq!(cap(plan(image(), no_cap.clone())), None, "{no_cap}");
+    }
+    let text = serde_json::json!({"type": "text", "text": "words"});
+    let _unread = plan(text, serde_json::json!({"detail": "low"})).with_request_words(
+        || panic!("no video part reads the rate"),
+        || panic!("no image or video part reads the key"),
+    );
+}
+
+/// Where the family sizes a part by a long-side cap, an image or video part
+/// that names none takes the cap the request states for its modality; a
+/// part's own cap wins, and under another family the parts stay as written.
+#[test]
+fn a_part_without_a_cap_takes_the_requests() {
+    let caps = |sized_by_cap: bool| {
+        let request: openai_protocol::chat::ChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "checkpoint",
+                "mm_processor_kwargs": {"detail": "low"},
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                    {"type": "image_url", "image_url": {
+                        "url": "https://example.com/b.png", "max_long_side_pixel": 1008
+                    }},
+                    {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
+                ]}]
+            }))
+            .unwrap();
+        media_plan_chat(&request.messages, &request.other)
+            .into_parts(sized_by_cap)
+            .into_iter()
+            .map(|part| match part {
+                MediaContentPart::ImageUrl {
+                    max_long_side_pixel,
+                    ..
+                }
+                | MediaContentPart::VideoUrl {
+                    max_long_side_pixel,
+                    ..
+                } => max_long_side_pixel,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(caps(true), [Some(672), Some(1008), Some(504)]);
+    assert_eq!(caps(false), [None, Some(1008), None]);
+}

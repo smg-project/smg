@@ -10,7 +10,8 @@ use tokio_postgres::{error::SqlState, types::ToSql, IsolationLevel, NoTls, Row, 
 
 use crate::{
     common::{
-        build_response_select_base, describe_error, extra_column_defs, resolve_extra_column_values,
+        bound_count, build_response_select_base, describe_error, extra_column_defs,
+        resolve_extra_column_values,
     },
     config::PostgresConfig,
     context::current_extra_columns,
@@ -949,7 +950,7 @@ impl ConversationItemStorage for PostgresConversationItemStorage {
         let i_id = si.col("id");
 
         let cid = conversation_id.0.as_str();
-        let limit: i64 = params.limit as i64;
+        let limit: i64 = bound_count(params.limit);
         let order_desc = matches!(params.order, SortOrder::Desc);
 
         let after_key: Option<(DateTime<Utc>, String)> = if let Some(ref aid) = params.after {
@@ -1981,7 +1982,7 @@ impl ResponseStorage for PostgresResponseStorage {
         }
 
         let col_safety = s.col("safety_identifier");
-        let limit_i64: Option<i64> = limit.map(|l| l as i64);
+        let limit_i64: Option<i64> = limit.map(bound_count);
 
         let mut sql = format!("{} WHERE {col_safety} = $1", self.select_base);
         let mut params: Vec<&(dyn ToSql + Sync)> = vec![&identifier];

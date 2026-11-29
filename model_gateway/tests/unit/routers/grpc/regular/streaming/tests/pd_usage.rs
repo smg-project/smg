@@ -85,10 +85,10 @@ async fn stream_pd(
         .process_prefill_decode_streaming_chunks(
             prefill,
             decode,
-            dispatch(),
+            &dispatch(),
             Arc::new(CharacterTokenizer::default()),
             (None, None, false, false, false),
-            spec(continuous_usage),
+            &mut spec(continuous_usage),
             &tx,
             pd_timing(),
             None,

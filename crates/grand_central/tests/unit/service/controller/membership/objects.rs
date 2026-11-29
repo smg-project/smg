@@ -2,6 +2,8 @@
 //! acknowledged call reads the fleet the call left, a call builds a row's
 //! object at its write, its status behind it, and the holder pairs two
 //! registered rows by the worker crate's reading of their runtime names.
+//! The store counts the rows outside a list of engine families by the
+//! same reading.
 
 use super::*;
 
@@ -179,4 +181,126 @@ fn two_registrations_that_spell_one_runtime_two_ways_pair() {
             "{mode:?}"
         );
     }
+}
+
+/// The generation `number`, whose list of engine families holds `listed`.
+fn listing(number: u64, listed: &[&str]) -> crate::document::AppliedSpec {
+    use crate::document::{AppliedSpec, PolicySpec};
+
+    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.generation = number;
+    document.view.engines = listed.iter().map(|&name| name.to_owned()).collect();
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// How many of the rows that register `names` as their runtimes stand
+/// outside a generation's list of engine families that holds `listed`, in
+/// the store a controller builds. Each row keeps its name as written.
+fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
+    let (store, door) = door();
+    store
+        .apply(listing(1, listed))
+        .expect("above the unbound start");
+    for (at, &name) in names.iter().enumerate() {
+        let url = format!("grpc://10.0.4.{at}:8000");
+        let stated = proto::WorkerSpec {
+            runtime: name.to_owned(),
+            ..unchecked(&url)
+        };
+        door.register(&operator(), under(TERM), &ask(stated, Mode::Add))
+            .expect("one row");
+        let row = store.by_key(&url).expect("the registered row");
+        assert_eq!(row.facts.engine_kind, name, "{url}");
+    }
+    // The members are read under the lists at the build a join owes.
+    store.publish_now();
+    store.outside_lists().engines
+}
+
+/// The store a controller builds counts the members outside a list of
+/// engine families by the worker crate's reading of a row's runtime name,
+/// the reading the holder's objects are built by. Two registrations that
+/// spell a listed runtime two ways both stand inside the list.
+#[test]
+fn two_registrations_that_spell_a_listed_runtime_two_ways_stand_inside_its_list() {
+    use smg_worker::worker::RuntimeType;
+
+    let name = RuntimeType::Generic.as_str();
+    let spelled = name.to_uppercase();
+    let spelled = spelled.as_str();
+    assert_eq!(outside_engines(&[name], &[spelled, name]), 0);
+    // A runtime the list does not hold is outside it in either spelling.
+    assert_eq!(outside_engines(&["another"], &[spelled, name]), 2);
+}
+
+/// What the same count reads of the other names. A list's entry in another
+/// spelling than the worker crate's names no member. Where the list holds
+/// no entry in that crate's own spelling, every row of the runtime is
+/// outside it, the row that writes the entry to the letter too. A list
+/// that holds both spellings holds the runtime, and neither row is
+/// counted. The worker crate's word for no runtime states none, so a row
+/// that writes it is outside no list. A name the worker crate does not
+/// know is compared as written: inside where the list holds it to the
+/// letter, and outside in another spelling.
+#[test]
+fn the_count_outside_a_list_reads_every_other_name_as_the_holder_does() {
+    use smg_worker::worker::RuntimeType;
+
+    let name = RuntimeType::Generic.as_str();
+    let spelled = name.to_uppercase();
+    let spelled = spelled.as_str();
+    assert_eq!(outside_engines(&[spelled], &[spelled, name]), 2);
+    assert_eq!(outside_engines(&[spelled, name], &[spelled, name]), 0);
+    let none = RuntimeType::default().as_str();
+    let shouted = none.to_uppercase();
+    assert_eq!(outside_engines(&[name], &[none, shouted.as_str()]), 0);
+    assert_eq!(outside_engines(&["made-up"], &["made-up"]), 0);
+    assert_eq!(outside_engines(&["made-up"], &["MADE-UP"]), 1);
+}
+
+/// The reading holds wherever a member is read under the lists, past its
+/// first read. An apply of other lists reads the standing rows again by
+/// it. A build reads by it a row that a registration wrote again in
+/// place.
+#[test]
+fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
+    use smg_worker::worker::RuntimeType;
+
+    let name = RuntimeType::Generic.as_str();
+    let spelled = name.to_uppercase();
+    let url = "grpc://10.0.5.1:8000";
+    let (store, door) = door();
+    let register = |labels: &[(&str, &str)], mode: Mode| {
+        let stated = proto::WorkerSpec {
+            runtime: spelled.clone(),
+            labels: labels
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+            ..unchecked(url)
+        };
+        door.register(&operator(), under(TERM), &ask(stated, mode))
+            .expect("the door takes the row");
+        store.by_key(url).expect("the registered row")
+    };
+    store
+        .apply(listing(1, &["another"]))
+        .expect("above the unbound start");
+    let first = register(&[], Mode::Add);
+    store.publish_now();
+    assert_eq!(store.outside_lists().engines, 1);
+    // The next generation lists the runtime as the worker crate names it:
+    // its apply reads the standing row again.
+    store
+        .apply(listing(2, &[name]))
+        .expect("the next generation");
+    assert_eq!(store.outside_lists().engines, 0);
+    // A registration that states a label more writes the row again in
+    // place: the next build reads the row's name again.
+    let again = register(&[("tier", "a")], Mode::Upsert);
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.facts.engine_kind, spelled);
+    assert!(again.revision > first.revision);
+    store.publish_now();
+    assert_eq!(store.outside_lists().engines, 0);
 }

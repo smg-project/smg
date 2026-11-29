@@ -562,7 +562,10 @@ fn a_lone_spinner_on_an_armed_thread_is_charged_and_the_failure_rule_opens_it() 
 /// picker runs out under what is left. The decision's budget is spent, the
 /// picker's instance goes, and the picker's breaker is untouched. A call is
 /// late by the wall clock: a try whose thread was held off the CPU reads a
-/// late call that nothing read, and is made again.
+/// late call that nothing read, and is made again. So is a try in which the
+/// host says it ended the close's rebuild at the init frame's deadline: the
+/// rebuild is an `init`, on the wall clock, and an ended one is counted as
+/// no lazy instantiation.
 #[test]
 fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent() {
     tried(an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_try);
@@ -580,7 +583,13 @@ fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_
         guest::record_guest(),
         mode::BURN_IN_STAGES,
     );
-    let mut picker_spec = spec("picker", guest::record_guest(), mode::BURN_IN_STAGES);
+    // A name no other case loads: the host's warning of an ended rebuild is
+    // read by the plugin's name.
+    let mut picker_spec = spec(
+        "picker-under-a-clamp",
+        guest::record_guest(),
+        mode::BURN_IN_STAGES,
+    );
     picker_spec.fuel_per_micro = SLOW_CALIBRATION;
     picker_spec.budget_micros = SLOW_FRAME_MICROS;
     let fuel_per_micro = picker_spec.fuel_per_micro;
@@ -636,6 +645,12 @@ fn an_exhaustion_under_another_plugins_clamp_is_the_decisions_budget_spent_in_a_
         && (p.instantiations, p.lazy_instantiations) == (2, 1)
         && p.breaker_opens == 0;
     if held_counts_are_made_again(CASE, stood, held, made) {
+        return false;
+    }
+    // The close's rebuild is an `init`, on the wall clock: one the host ended
+    // at the init frame's deadline is one lazy instantiation short, whatever
+    // the thread's clock read.
+    if !the_close_rebuilt(CASE, &picker, held, made) {
         return false;
     }
     assert_eq!(

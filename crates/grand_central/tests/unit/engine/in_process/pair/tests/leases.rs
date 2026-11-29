@@ -758,9 +758,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     }
     // The leasing form took an id a pair and told each side's issue, and
     // neither for a decline: the decision alone took none and told nobody.
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 5);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 5
+    );
     assert_eq!(leasing.words().len(), 10);
-    assert_eq!(alone.engine.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(alone.engine.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(alone.words().is_empty(), "no stage heard a word");
 }
 
@@ -830,9 +833,12 @@ fn a_pair_without_a_lease_is_decided_as_the_leasing_entry_decides_it() {
     assert_ne!(decode, chosen, "a decode that is ready at the call");
     // The leasing entry took an id a pair and told each side's issue.
     // The other took none and told nobody.
-    assert_eq!(leasing.engine.leases.0.load(Ordering::Relaxed), 7);
+    assert_eq!(
+        leasing.engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN + 7
+    );
     assert_eq!(leasing.words().len(), 14);
-    assert_eq!(bare.engine.leases.0.load(Ordering::Relaxed), 0);
+    assert_eq!(bare.engine.leases.0.load(Ordering::Relaxed), LeaseId::OWN);
     assert!(bare.words().is_empty(), "no stage heard a word");
 }
 
@@ -1501,5 +1507,38 @@ fn a_count_of_sends_takes_a_sides_dispatch_by_the_sides_own_word() {
             let told = kept != Some(RulePlaced::Untold);
             assert_eq!(counted, told, "{prefill:?}, {decode:?}: {side:?}");
         }
+    }
+}
+
+/// A picker that picks as [`Best`] and panics at the issue of the side
+/// it names.
+#[derive(Debug)]
+struct StopsAt(Side);
+
+impl Lifecycle for StopsAt {
+    fn on_decision_issued(&self, lease: &Lease, _: &Decision) {
+        assert!(lease.side != self.0, "this stage panics there");
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::of([EventKind::Issued])
+    }
+}
+
+impl Picker for StopsAt {
+    fn name(&self) -> &'static str {
+        "stops-at"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        rows: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Best.pick(facts, rows, kept, scores, band, out);
     }
 }

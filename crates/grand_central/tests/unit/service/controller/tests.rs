@@ -34,9 +34,9 @@ use super::{
     principal::{tests::told, Layer},
     readiness::{
         tests::{detached, fenced},
-        Phase,
+        Phase, State,
     },
-    standby::Lag,
+    standby::{Lag, Lapse},
     tell_readiness, tell_role, unnamed_port, Bound, ConfigError, Controller, Error, NoFollow,
     Scope, Service,
 };
@@ -791,9 +791,9 @@ async fn a_serve_under_a_grace_period_the_clock_cannot_hold_leaves_with_its_leas
         }
         let record = lease.read().expect("a read").expect("a record");
         assert!(
-                record.holder.is_empty(),
-                "the lease is released when the serve has returned (by an error: {by_error}): {record:?}"
-            );
+            record.holder.is_empty(),
+            "the lease is released when the serve has returned (by an error: {by_error}): {record:?}"
+        );
     }
 }
 
@@ -806,7 +806,7 @@ async fn the_role_is_told_at_each_change_and_as_left_at_the_stop() {
     let mut elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
         .expect("the default settings are in order");
     let (steps, stepped) = watch::channel(ElectionObservation::default());
-    let (phase, readiness) = detached(elector.fence(), stepped, Arc::new(Lag::new(Duration::ZERO)));
+    let (phase, readiness) = detached(elector.fence(), stepped, Lag::new(Duration::ZERO).1);
     let (stop, stopped) = watch::channel(false);
     let (told, mut role) = watch::channel(None);
     let mut teller = JoinSet::new();
@@ -864,7 +864,7 @@ async fn the_role_is_told_where_the_clock_alone_closes_the_fence() {
     let mut elector =
         Elector::alone("controller-0@127.0.0.1:1", settings).expect("the settings are in order");
     let (steps, stepped) = watch::channel(ElectionObservation::default());
-    let (phase, readiness) = detached(elector.fence(), stepped, Arc::new(Lag::new(Duration::ZERO)));
+    let (phase, readiness) = detached(elector.fence(), stepped, Lag::new(Duration::ZERO).1);
     let (_stop, stopped) = watch::channel(false);
     let (told, mut role) = watch::channel(None);
     let mut teller = JoinSet::new();
@@ -926,7 +926,7 @@ async fn a_step_under_a_standing_leader_tells_the_watches_nothing() {
     let mut elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
         .expect("the default settings are in order");
     let (steps, stepped) = watch::channel(ElectionObservation::default());
-    let (phase, readiness) = detached(elector.fence(), stepped, Arc::new(Lag::new(Duration::ZERO)));
+    let (phase, readiness) = detached(elector.fence(), stepped, Lag::new(Duration::ZERO).1);
     let (_stop, stopped) = watch::channel(false);
     let (told, mut role) = watch::channel(None);
     let mut teller = JoinSet::new();
@@ -971,7 +971,7 @@ async fn a_take_under_another_term_between_two_reads_is_another_word() {
     let mut elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
         .expect("the default settings are in order");
     let (steps, stepped) = watch::channel(ElectionObservation::default());
-    let (phase, readiness) = detached(elector.fence(), stepped, Arc::new(Lag::new(Duration::ZERO)));
+    let (phase, readiness) = detached(elector.fence(), stepped, Lag::new(Duration::ZERO).1);
     let (_stop, stopped) = watch::channel(false);
     let (told, mut role) = watch::channel(None);
     let mut teller = JoinSet::new();
@@ -1009,7 +1009,7 @@ async fn a_take_under_a_serve_still_starting_is_told_as_its_term() {
     let mut elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
         .expect("the default settings are in order");
     let (steps, stepped) = watch::channel(ElectionObservation::default());
-    let (phase, readiness) = detached(elector.fence(), stepped, Arc::new(Lag::new(Duration::ZERO)));
+    let (phase, readiness) = detached(elector.fence(), stepped, Lag::new(Duration::ZERO).1);
     let (_stop, stopped) = watch::channel(false);
     let (told, mut role) = watch::channel(None);
     let mut teller = JoinSet::new();
@@ -1098,8 +1098,7 @@ impl Unstepped {
         )
         .expect("the settings are in order");
         let (steps, stepped) = watch::channel(ElectionObservation::default());
-        let (phase, readiness) =
-            detached(elector.fence(), stepped, Arc::new(Lag::new(Duration::ZERO)));
+        let (phase, readiness) = detached(elector.fence(), stepped, Lag::new(Duration::ZERO).1);
         let (stop, stopped) = watch::channel(false);
         let (told, role) = watch::channel(None);
         let mut teller = JoinSet::new();
@@ -1245,8 +1244,18 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
         .of(Scope::Replication)
         .map(|addr| addr.port());
     assert_eq!(replica.follows().ok(), port);
-    // Synced reads the configured poll interval, not the stock one.
-    assert_eq!(replica.shared.lag.within(), Duration::from_secs(30));
+    // The bind's writer writes the lag that the readiness and the shared
+    // state read. The standby's word, said through it, turns the readiness.
+    replica.phase.send_replace(Phase::Serving);
+    assert_eq!(replica.readiness.read().0, State::Follower);
+    replica.lag.follow();
+    assert_eq!(replica.readiness.read().0, State::Syncing);
+    // Synced reads the configured poll interval, not the stock one: a frame
+    // written through it lapses that interval on, by the shared state's read.
+    let at = Instant::now();
+    replica.lag.applied(at);
+    let (age, lapse) = replica.shared.sync(at).expect("a frame applied");
+    assert_eq!(lapse, Lapse::At(at - age + Duration::from_secs(30)));
 }
 
 /// The bind builds the document door under the replica's fence wherever
@@ -1354,8 +1363,8 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     // A standby under a bound short enough to wait out, and long
     // beside a slow host's pauses.
     let bound = Duration::from_secs(1);
-    let lag = Arc::new(Lag::new(bound));
-    lag.follow();
+    let (writer, lag) = Lag::new(bound);
+    writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, role) = detached(elector.fence(), stepped, Arc::clone(&lag));
     phase.send_replace(Phase::Serving);
@@ -1370,13 +1379,13 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     told(&mut teller, &service, Word::NotServing).await;
     // A frame: the lag tells the turn and the word follows.
     let first = Instant::now();
-    lag.applied(first);
+    writer.applied(first);
     told(&mut teller, &service, Word::Serving).await;
     // No further frame: the word lapses with the sync by the clock
     // alone, with no step of the election and no move of the run loop.
     told(&mut teller, &service, Word::NotServing).await;
     // An apply that straddled the lapse: its frame is dated inside the
     // bound and written after the word turned. The word follows it.
-    lag.applied(first + bound - Duration::from_millis(1));
+    writer.applied(first + bound - Duration::from_millis(1));
     told(&mut teller, &service, Word::Serving).await;
 }

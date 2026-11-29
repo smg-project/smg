@@ -163,6 +163,13 @@ pub(super) fn parse_json_value(raw: Option<String>) -> Result<Value, String> {
     parse_json_or(raw, || Value::Array(Vec::new()))
 }
 
+/// The count of a list read as the signed value a statement binds. A count past the
+/// largest signed value is bound as that value, which no table holds, so the read
+/// answers every row; cast unchecked it wraps negative.
+pub(super) fn bound_count(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]
 mod tests;

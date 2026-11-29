@@ -1,15 +1,16 @@
 //! The rules the cases share, held by cases of their own: a load the host
-//! ended is made again and one refused for another reason is made once, and
-//! a try reads the host's lines since it began.
+//! ended is made again and one refused for another reason is made once, a
+//! try reads the host's lines since it began, and a try an instance short
+//! is made again at the init frame and before the last.
 
 use std::sync::Arc;
 
 use smg_grand_central::plugins::wasm::LoadError;
 
 use crate::{
-    loaded, loaded_by, runtime, said, spec,
+    a_slow_try_an_instance_short_is_made_again, loaded, loaded_by, runtime, said, spec,
     support::wasm_guest::{self as guest, mode},
-    the_frame_ended_the_rebuild, tried, LOADS,
+    the_frame_ended_the_rebuild, tried, INIT_FRAME, LOADS,
 };
 
 /// An `init` the host ended at the frame's deadline, as a load says it.
@@ -98,4 +99,21 @@ fn a_try_reads_the_hosts_lines_since_it_began() {
         );
         true
     });
+}
+
+/// A try that is an instance short is made again only where it took the
+/// init frame or more on the wall clock, and never the last: the rule apart
+/// from the host.
+#[test]
+fn a_try_an_instance_short_is_made_again_at_the_frame_and_not_the_last() {
+    let again = |counts, took, last| {
+        a_slow_try_an_instance_short_is_made_again("the rule of a try", counts, took, last)
+    };
+    let short_of_it = INIT_FRAME - std::time::Duration::from_micros(1);
+    assert!(again((1, 0), INIT_FRAME, false), "one begun and none made");
+    assert!(again((64, 63), INIT_FRAME * 2, false), "one of many");
+    assert!(!again((1, 0), short_of_it, false), "short of the frame");
+    assert!(!again((1, 1), INIT_FRAME, false), "no instance short");
+    assert!(!again((0, 0), INIT_FRAME, false), "nothing begun");
+    assert!(!again((1, 0), INIT_FRAME, true), "the last asserts");
 }
