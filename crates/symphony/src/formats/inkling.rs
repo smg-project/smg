@@ -74,7 +74,8 @@ mod tests {
     use crate::{
         engine::Engine,
         event::{Event, Text},
-        testing::{arguments_of, bytes, content, drive, dropped, names, reasoning},
+        formats::inkling2,
+        testing::{arguments_of, bytes, calls, content, drive, dropped, names, reasoning},
         Declared,
     };
 
@@ -355,6 +356,117 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 0, .. })
         ));
+    }
+
+    #[test]
+    fn a_text_handed_on_without_its_thought_reads_its_answer_and_calls_as_recorded() {
+        // Recorded turns, each read twice with no prompt, as two readers in a row read a whole
+        // text: the first takes the thought and hands on its content, the second reads the
+        // answer and the calls of what it was handed. Inkling's prompt opens the turn; Inkling 2
+        // opens it itself, by the marker its table reads again inside a thought.
+        let call = |name: &str, args: &str| {
+            format!(
+                "<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":\"{name}\",\"args\":{args}}}<|end_message|>"
+            )
+        };
+        let long = "Paris sits on the Seine. ".repeat(20);
+        let paris = ("get_weather", "{\"city\":\"Paris\"}");
+        let rome = ("get_weather", "{\"city\":\"Rome\"}");
+        let turns = [
+            (
+                "",
+                "Let me check.".to_string(),
+                vec![("get_weather", "{\"city\":\"Paris\",\"unit\":\"celsius\"}")],
+            ),
+            ("", format!("{long}Checking now."), vec![paris]),
+            (
+                "",
+                String::new(),
+                vec![paris, ("get_stock_price", "{\"ticker\":\"AAPL\"}")],
+            ),
+            (
+                "",
+                String::new(),
+                vec![paris, rome, ("get_stock_price", "{\"ticker\":\"MSFT\"}")],
+            ),
+            // A thought first: it alone is taken out, with the marker that opens it.
+            ("The user asks about Paris.", String::new(), vec![paris]),
+        ];
+        let malformed = |events: &[Event]| {
+            let mut events = events.iter();
+            events.any(|event| matches!(event, Event::Malformed { .. }))
+        };
+        let tables = [
+            ("inkling", inkling as fn() -> Format, ""),
+            ("inkling2", inkling2, PROMPT),
+        ];
+        for (table, format, opener) in tables {
+            for (thought, answer, asked) in &turns {
+                let mut rest = format!("<|content_text|>{answer}<|end_message|>");
+                for (name, args) in asked {
+                    rest.push_str(&call(name, args));
+                }
+                let (thinking, closed) = if thought.is_empty() {
+                    (String::new(), "")
+                } else {
+                    let thinking = format!("<|content_thinking|>{thought}");
+                    (thinking, "<|end_message|><|message_model|>")
+                };
+                let output = format!("{opener}{thinking}{closed}{rest}");
+                let written = format!("{opener}{closed}{rest}");
+                let first = format().without_calls_as_written();
+                let prompt = first.unprompted(&output);
+                let events = drive(
+                    &mut Engine::new(first, Declared::default()),
+                    &prompt,
+                    &[output.as_str()],
+                );
+                assert_eq!(reasoning(&events), *thought, "{table}");
+                assert!(!malformed(&events), "{table}: {events:?}");
+                let handed = content(&events);
+                assert_eq!(
+                    handed, written,
+                    "{table}: every byte but the thought is handed on"
+                );
+                let second = format().without_reasoning();
+                let prompt = second.unprompted(&handed);
+                let events = drive(
+                    &mut Engine::new(second, Declared::default()),
+                    &prompt,
+                    &[handed.as_str()],
+                );
+                assert_eq!(content(&events), *answer, "{table}");
+                let read: Vec<(String, String)> = asked
+                    .iter()
+                    .map(|(name, args)| ((*name).to_string(), (*args).to_string()))
+                    .collect();
+                assert_eq!(calls(&events), read, "{table}");
+                assert!(!malformed(&events), "{table}: {events:?}");
+            }
+        }
+        // The opener Inkling 2 reads again inside a thought is framing of the thought and goes
+        // with it: the text handed on holds the message's own opener and its close alone, and
+        // the second reader meets one empty message.
+        let again = "<|message_model|><|content_thinking|>one<|message_model|>two<|end_message|>";
+        let first = inkling2().without_calls_as_written();
+        let prompt = first.unprompted(again);
+        let events = drive(
+            &mut Engine::new(first, Declared::default()),
+            &prompt,
+            &[again],
+        );
+        assert_eq!(reasoning(&events), "onetwo");
+        let handed = content(&events);
+        let second = inkling2().without_reasoning();
+        let prompt = second.unprompted(&handed);
+        let events = drive(
+            &mut Engine::new(second, Declared::default()),
+            &prompt,
+            &[handed.as_str()],
+        );
+        assert!(!malformed(&events), "{events:?}");
+        assert_eq!(handed, "<|message_model|><|end_message|>");
+        assert_eq!(content(&events), "");
     }
 
     #[test]
