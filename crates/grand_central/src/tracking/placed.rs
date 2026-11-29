@@ -835,6 +835,9 @@ impl Placed {
     /// that worker. Where the first decode stands, the answer is none and
     /// `ahead` as it came: an answer of the host's own pick pays the test
     /// of its one empty word.
+    ///
+    /// The answer's side stays locked while `ask` runs: `ask` must not call
+    /// back into this answer.
     #[inline]
     pub fn decode_again(
         &self,
