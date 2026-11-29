@@ -292,9 +292,11 @@ A gateway you host can call the standalone service. Use the generated client or 
 **`Session`.**
 
 - Start with `Hello` naming the caller and a protocol range containing 1 or 2.
-- `Welcome` returns identity and limits. Its spec generation is 0 and it leaves needs and hashing unset.
+- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none. It leaves needs and hashing unset.
 - A new session replaces the earlier one for that gateway. Hello can restore vetoes.
-- Lease and pin restoration via `HelloPage`, `SpecAck` and pushing new specs to gateway sessions are unserved.
+- The controller pushes its policy spec behind every `Welcome` where it holds one, and again at each generation that enters. It waits for no `SpecAck`.
+- A `SpecAck` ends nothing. The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
+- Lease and pin restoration via `HelloPage` is unserved.
 
 **`Decide`.**
 

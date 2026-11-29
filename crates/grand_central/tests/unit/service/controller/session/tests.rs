@@ -43,8 +43,9 @@ use crate::{
             floor::{FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH},
             gateways::{
                 tests::{lease, PATIENT},
-                Gateways, Refused, KINDS_MAX, VETOES_MAX,
+                Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX, VETOES_MAX,
             },
+            generations::{tests::switched, Format},
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
             principal::{tests::told, Layer, ENTRY},
             replication::journaled_at,
@@ -725,11 +726,6 @@ async fn a_kind_no_step_serves_yet_is_refused_by_its_name() {
             Frame::HelloPage(proto::HelloPage::default()),
             Code::Unimplemented,
             "HelloPage is not served by this build",
-        ),
-        (
-            Frame::SpecAck(proto::SpecAck::default()),
-            Code::Unimplemented,
-            "SpecAck is not served by this build",
         ),
         (
             Frame::Hello(proto::Hello::default()),
@@ -1876,4 +1872,154 @@ async fn a_veto_frame_of_a_session_replaced_since_the_question_ends_it_the_same_
         )
     );
     assert!(!vetoed(&bed, w), "a replaced session writes no veto");
+}
+
+/// The policy spec a case applies through the controller's own door: its
+/// first document, or a second one that differs from it.
+fn spec(second: bool) -> String {
+    if second {
+        switched(Some(false), Some(false))
+    } else {
+        switched(None, None)
+    }
+}
+
+/// `document` applied as the controller's next generation.
+fn applied(bed: &Bed, document: &str) {
+    bed.shared
+        .generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect("the document validates");
+}
+
+/// The session's next frame is the push of `generation` over `document`,
+/// numbered `seq` under term 1.
+async fn pushed(session: &mut Opened, seq: u64, generation: u64, document: &str) {
+    let answer = session.frame().await;
+    assert_eq!((answer.seq, answer.term), (seq, 1), "{answer:?}");
+    let Some(controller_frame::Frame::Spec(push)) = answer.frame else {
+        panic!("a SpecPush is the next frame: {answer:?}");
+    };
+    assert_eq!(push.generation, generation);
+    assert_eq!(push.document, document.as_bytes());
+    assert_eq!(push.format, "yaml");
+    assert!(!push.digest.is_empty());
+    assert_eq!(push.needs, None);
+}
+
+/// The welcome states the generation the store runs, and that generation's
+/// document follows it. A hello that states the same number is pushed the
+/// document all the same: a controller that starts again counts anew, so a
+/// number names no document across two starts.
+#[tokio::test]
+async fn a_welcome_states_the_generation_in_force_and_its_document_follows() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let first = spec(false);
+    applied(&bed, &first);
+
+    let mut session = open(bed.addr).await;
+    let mut said = hello(GATEWAY);
+    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
+        hello.generation = 1;
+    }
+    session.send(said).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers a Hello: {answer:?}");
+    };
+    assert_eq!(welcome.generation, 1);
+    pushed(&mut session, 2, 1, &first).await;
+}
+
+/// A session welcomed where the store runs no document is pushed nothing
+/// behind its welcome. Each generation that enters while it stands is
+/// pushed, in the order they entered.
+#[tokio::test]
+async fn a_standing_session_is_pushed_each_generation_that_enters() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let mut session = open(bed.addr).await;
+    assert_eq!(session.welcomed(1).await.generation, 0);
+
+    // The frames are numbered in a row: the first push is the session's
+    // second frame, so nothing left between the welcome and it.
+    let (first, second) = (spec(false), spec(true));
+    applied(&bed, &first);
+    pushed(&mut session, 2, 1, &first).await;
+    applied(&bed, &second);
+    pushed(&mut session, 3, 2, &second).await;
+}
+
+/// A `SpecAck` ends nothing, taken or refused. The gateway's row keeps the
+/// last one its standing session said, its reason cut to
+/// [`ANSWER_ERROR_MAX`] bytes on a character's boundary, and the gateway's
+/// next session starts with none.
+#[tokio::test]
+async fn a_spec_ack_is_kept_with_the_seat_and_ends_nothing() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let (first, second) = (spec(false), spec(true));
+    applied(&bed, &first);
+    let mut session = open(bed.addr).await;
+    session.welcomed(1).await;
+    pushed(&mut session, 2, 1, &first).await;
+    assert_eq!(bed.shared.gateways.answers(), []);
+
+    let ack = |accepted: bool, error: &str| {
+        let ack = proto::SpecAck {
+            generation: 1,
+            accepted,
+            error: error.to_owned(),
+        };
+        frame(0, Some(Frame::SpecAck(ack)))
+    };
+    session.send(ack(true, "")).await;
+    // A reason longer than the row keeps, with a character of two bytes
+    // across the cut: the kept text ends ahead of that character.
+    let long = format!("{}\u{e9} and more", "x".repeat(ANSWER_ERROR_MAX - 1));
+    session.send(ack(false, &long)).await;
+    let kept = SpecAnswer {
+        generation: 1,
+        accepted: false,
+        error: "x".repeat(ANSWER_ERROR_MAX - 1),
+    };
+    // A session's frames are read in their order: the row shows the
+    // second answer once both were read.
+    let shown = async {
+        while bed.shared.gateways.answers() != [(GATEWAY.to_owned(), kept.clone())] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), shown)
+        .await
+        .expect("the row shows the session's last answer");
+
+    // The session stands behind both answers: the next generation is its
+    // next frame.
+    applied(&bed, &second);
+    pushed(&mut session, 3, 2, &second).await;
+
+    // The gateway's next session has answered nothing yet.
+    let mut again = open(bed.addr).await;
+    again.welcomed(1).await;
+    assert_eq!(bed.shared.gateways.answers(), []);
+}
+
+/// A generation that enters while the fence stands closed is not pushed:
+/// the wake asks the fence first, and the session ends as at an election's
+/// step, its `NotLeader` ahead of the status.
+#[tokio::test]
+async fn a_generation_that_enters_under_a_closed_fence_ends_the_session() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let mut session = open(bed.addr).await;
+    session.welcomed(1).await;
+
+    // The lease is given up and no step is published: the wake is the
+    // session's first word of it.
+    assert!(bed.elector.release().expect("the release"));
+    applied(&bed, &spec(false));
+    assert_eq!(session.frame().await, not_leader(2, 1, ""));
+    assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
 }
