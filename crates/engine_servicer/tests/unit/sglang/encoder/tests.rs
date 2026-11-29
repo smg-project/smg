@@ -18,6 +18,7 @@ fn test_config() -> EncoderConfig {
         served_model_name: "model".into(),
         model_type: "qwen3_vl".into(),
         mm_item_limits: String::new(),
+        item_cache_bytes: None,
         capabilities: Capabilities {
             role: "encoder".into(),
             model_revision: "rev1".into(),
@@ -602,6 +603,63 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
     h.send_reply(json!({"sequence": cmd5["sequence"], "result": {"released": true}}))
         .await;
     t5.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_host_whose_item_cache_is_off_keeps_no_pre_decode_entry() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_proc = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_modality, items| {
+        calls_proc.fetch_add(1, Ordering::SeqCst);
+        let count = items.len();
+        Box::pin(async move {
+            let hashes = (0..count).map(|i| format!("{i:064x}")).collect();
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4 * count as u32, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8 * count,
+                        grid_thw: vec![[1, 2, 2]; count],
+                        placeholder_lengths: vec![4; count],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        item_hashes: hashes,
+                    }],
+                    shm_name: None,
+                    shm_nbytes: 0,
+                    shm_guard: None,
+                    inline_pixels: Some(Bytes::from(vec![0u8; 8 * count])),
+                },
+                embedding_tokens: 4 * count as u64,
+            })
+        })
+    });
+    let mut config = test_config();
+    config.item_cache_bytes = Some(0);
+    let mut h =
+        EncoderHarness::start_with_config(config, true, CANCEL_RECEIPT_GRACE, Some(processor))
+            .await;
+    h.mark_ready().await;
+
+    // Both requests carry the same inline image and each receipt names a resident key. A host
+    // that reports no item cache keeps no entry for it, so the second request is decoded again.
+    for (rid, decodes) in [("off-1", 1), ("off-2", 2)] {
+        let task = tokio::spawn({
+            let rt = h.runtime.clone();
+            async move { rt.encode(encode_request(rid), Duration::from_secs(5)).await }
+        });
+        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        assert_eq!(cmd["artifact_v2"]["kind"], "compact");
+        assert_eq!(calls.load(Ordering::SeqCst), decodes);
+        h.send_reply(json!({
+            "sequence": cmd["sequence"],
+            "result": {"released": true, "cache_resident": ["11".repeat(32)]}
+        }))
+        .await;
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
