@@ -991,6 +991,7 @@ class TestParseRouterArgs:
                 "--router-tenant-rate-limit-enabled",
                 "--router-tenant-rate-limit-config",
                 "/etc/smg/rate-limit.yaml",
+                "--router-tenant-token-metrics-enabled",
             ]
         )
 
@@ -1000,6 +1001,7 @@ class TestParseRouterArgs:
         assert router_args.tenant_api_keys == [("team-red", "secret-red")]
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
+        assert router_args.tenant_token_metrics_enabled is True
 
     def test_prefixed_disable_overload_protection_flag(self):
         """The --router-prefixed disable flag reaches the same field."""

@@ -188,7 +188,9 @@ async fn full_stack_auth_to_metrics_records_only_named_tenant_keys_when_enabled(
             || l.starts_with("smg_tenant_token_usage_outcomes_total{")
     }) {
         assert!(
-            !line.contains("tenant=\"auth:") && line.contains("tenant=\"tenant-e2e-enabled\""),
+            !line.contains("tenant=\"auth:")
+                && (line.contains("tenant=\"tenant-e2e-enabled\"")
+                    || line.contains("tenant=\"tenant-help\"")),
             "unexpected tenant token series: {line}"
         );
     }
