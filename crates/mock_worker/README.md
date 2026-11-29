@@ -103,9 +103,15 @@ engine refuses: a prefill worker one that its control does not name as the
 prefill side, that carries a layout, or whose control counts media and names
 no endpoint of the encoder; a decode worker one whose layout is missing,
 names another request, or carries another version or binding than its
-control; either one whose control is of another version than the wire's,
-one that still carries raw media, or a layout with no control; a worker
-with no role every request with a prepared control.
+control; either one whose control carries no binding or a binding that is
+not whole (the client crate's `validate_binding`: both request names, a
+bootstrap with a host, a port and a room, the wire's layout contract, a
+processor contract and a model revision), is of another version than the
+wire's, or names a timeout of zero, one that still carries raw media, or a
+layout with no control; a worker with no role every request with a prepared
+control. The engine also holds the binding's contract names and the
+timeout's upper bound to its own configuration: the mock has none and reads
+neither.
 What a gateway reads of such a worker at registration is set through the
 admin API's info patch: the capability (the `sglang_prepared` server arg) and,
 on the encode worker, the server args by which the engine's encoder says that
