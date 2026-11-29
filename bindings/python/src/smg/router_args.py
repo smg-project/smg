@@ -465,6 +465,9 @@ class RouterArgs:
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
     grand_central: str = "off"
+    # The gateway listener (HOST:PORT) of the Grand Central controller this
+    # gateway is under; it then follows the controller's worker list
+    grand_central_address: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -1039,6 +1042,19 @@ class RouterArgs:
                 f" Under a provider backend alone (such as --{prefix}backend openai, without"
                 f" --{prefix}enable-igw) the gateway places by no routing policy: on without a"
                 " policy document moves nothing there, and the start says so once."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-address",
+            metavar="HOST:PORT",
+            default=RouterArgs.grand_central_address,
+            help=(
+                "Put this gateway under a Grand Central controller: the address of the"
+                " controller's gateway listener. The controller supplies the workers. The"
+                " gateway follows its worker list, and registers, discovers and health-checks"
+                " no worker of its own and polls no load. Its own engine places each request"
+                f" over that list. Needs --{prefix}grand-central on, and is refused beside"
+                " worker URLs, a discovery provider or a mesh. Linux and macOS."
             ),
         )
         routing_group.add_argument(

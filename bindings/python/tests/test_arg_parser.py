@@ -2791,6 +2791,23 @@ class TestGrandCentral:
         assert keywords["grand_central"] == "on"
         assert keywords["policy_spec"] == "routing.yaml"
 
+    def test_a_controllers_address_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_address is None
+        assert _rust_router_kwargs()["grand_central_address"] is None
+
+    def test_a_controllers_address_survives_parsing(self):
+        address = "controller:30100"
+        parsed = parse_router_args(["--grand-central-address", address])
+        assert parsed.grand_central_address == address
+        prefixed = _prefixed(["--router-grand-central-address", address])
+        assert prefixed.grand_central_address == address
+
+    def test_a_controllers_address_reaches_the_native_constructor(self):
+        address = "controller:30100"
+        keywords = _rust_router_kwargs(grand_central="on", grand_central_address=address)
+        assert keywords["grand_central_address"] == address
+
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None
         assert _prefixed([]).policy is None

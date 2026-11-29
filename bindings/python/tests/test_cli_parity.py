@@ -52,7 +52,6 @@ def test_the_executable_takes_the_stock_allocator_in_one_line():
 # Flags of the Rust CLI the launcher does not take, with the reason.
 CLI_ONLY = {
     "--disable-audit-logging": "the launcher's switch is --control-plane-audit-enabled",
-    "--grand-central-address": "the binary alone starts a gateway under a controller so far",
     "--print-policy-spec": "the binary prints its policy document and exits; the launcher does not",
 }
 
