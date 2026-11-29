@@ -329,6 +329,20 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 **`Replicate`.** Automatic following uses the advertised leader host and the same fixed replication port on each replica. A replica that follows refuses port 0 on its replication listener. It runs in cleartext with `--identity-as-told replication`.
 
+### A pushed policy spec
+
+Where a controller pushes its policy spec over a session, `apply_pushes` reads each push and has it put in force on the engine a host keeps beside the link.
+
+- It runs until its future is dropped, and ends nowhere else. Spawn it with a clone of the link. A panic of the host's function unwinds out of it.
+- The check and the host's function run on the thread that polls it, and a check takes tens of milliseconds. Poll it on a blocking thread to keep the request threads free.
+- Race a reader on a blocking thread against your shutdown signal: a blocking task cannot be aborted, and a runtime's drop waits for it.
+- Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
+- A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write. The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.
+- A spec the engine runs already is answered as taken and is not applied again. The test is the spec's digest, never a number.
+- Any other spec is handed to the host's function with the generation it validated into. A host with nothing to do around the apply passes `|_, spec| engine.apply(spec)`.
+- A push that the pass or the host's function refuses is answered as refused, in the refusal's own words. The spec in force stays, and nothing is tried again: the controller's next push is the retry.
+- Use one reader a link. It reads one push at a time. A reader that starts behind a push reads the last one first, and a push another replaced unread is answered by nothing.
+
 ### Health and admin
 
 - The controller exposes the gRPC health service on each gRPC listener.
