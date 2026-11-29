@@ -277,7 +277,8 @@ capture on, and they are independent of each other. A request header asks for it
     none: the settings name nothing that runs there.
   - The last entry is not always the response's `x-smg-routed-worker-id`. Under a document that
     picks a pair's decode behind its prefill, that decode may be decided again after the record is
-    written: the record holds the prefill's entry alone.
+    written: the record holds the prefill's entry alone. A decode the engine booked with its
+    prefill has its entry too.
 - A request that carries the header `x-smg-cache-trace: 1` gets the same response header whatever
   the two switches say: one request's evidence on a running gateway, without a restart. The header
   alone writes no log line; `SMG_CACHE_TRACE=1` keeps logging every dispatch, the opted-in ones

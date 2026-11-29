@@ -87,7 +87,7 @@ pub(crate) use assemble::{
 };
 pub(crate) use capability::{
     decode_takes_media_identity, ensure_backend_supports_modalities, ensure_model_accepts_media,
-    fleet_reads_format, prefill_returns_media_identity, request_needs_vision,
+    fleet_reads_format, media_counts, prefill_returns_media_identity, request_needs_vision,
     worker_language_model_only, worker_takes_stripped_refs_side, MediaFacts,
 };
 #[cfg(test)]

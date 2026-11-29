@@ -333,7 +333,17 @@ pub enum ModeSettings {
     },
     /// An encode worker ahead of a pair.
     EncodePrefillDecode {
-        /// The encode side's own policy.
+        /// The encode side's own policy. A gateway's configuration takes
+        /// three policies on this side: consistent hashing, round robin and
+        /// random. The profile written for consistent hashing is held to
+        /// the encoder the gateway's own policy of that name answers for
+        /// an item. The profiles written for round robin and random are
+        /// held to the shape of the gateway's picks, each item on a ready
+        /// encoder, and not to its sequence: round robin can start at
+        /// another encoder, and a random draw is the item's own. A manual
+        /// encode side is refused by its setting's name: no rule places an
+        /// item. Any other policy lands on its preset as it does on every
+        /// side, and no answer of a gateway holds that profile.
         encode_policy: Option<PolicySettings>,
         /// The prefill side's own policy.
         prefill_policy: Option<PolicySettings>,
