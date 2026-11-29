@@ -11,7 +11,8 @@ use super::{super::StandingVeto, admit, facts, member, StoreSnapshot, ASKER, MOD
 use crate::{
     engine::view::{Role, WorkerId},
     store::{
-        GatewayId, HealthSink, LeasesStore, MemoryStore, Reachability, VetoWrite, WorkerFacts,
+        GatewayId, HealthSink, LeasesStore, MembershipChange, MemoryStore, Reachability, VetoWrite,
+        WorkerFacts,
     },
 };
 
@@ -350,6 +351,94 @@ fn a_veto_written_inside_its_workers_registration_window_pays_the_owed_build_onc
     let mut vetoed = [hold(listed), hold(first), doubt(second)];
     vetoed.sort_unstable_by_key(|veto| veto.id);
     assert_eq!(read(&store, MODEL, ASKER, t0), vetoed);
+}
+
+/// A listed worker written again under its id with one more model stands in
+/// that model's pool when the write returns, under each veto that stands on
+/// it: the write pays its own build. A veto written behind the write stands
+/// in the new pool too, and pays no build. A write in place that adds no
+/// model and takes none off leaves its build owed.
+#[test]
+fn a_write_in_place_that_adds_a_model_pays_its_build_and_carries_the_vetoes() {
+    const ADDED: &str = "model-b";
+    let store = MemoryStore::new();
+    let t0 = Instant::now();
+    let until = t0 + 3_600 * S;
+    let key = "http://a:8000";
+    let id = member(&store, key);
+    store.gateway_veto(ASKER, id, Some(until));
+    assert_eq!(read(&store, MODEL, ASKER, t0), [hold(id)]);
+    let builds = store.membership_builds();
+    let state = || {
+        let built = store.membership_builds() - builds;
+        (built, store.publish_due().is_some())
+    };
+    let in_place = MembershipChange::Relabelled { id };
+
+    let refreshed = WorkerFacts {
+        max_running: Some(8),
+        ..facts(key, Role::Single, &[MODEL])
+    };
+    assert_eq!(store.upsert(refreshed.clone()), in_place);
+    assert_eq!(state(), (0, true), "a refresh owes its build");
+
+    let added = WorkerFacts {
+        models: vec![MODEL.to_owned(), ADDED.to_owned()],
+        ..refreshed
+    };
+    assert_eq!(store.upsert(added), in_place);
+    assert_eq!(state(), (1, false), "the write that adds a model pays");
+    assert_eq!(
+        read(&store, ADDED, ASKER, t0),
+        [hold(id)],
+        "a veto that stood"
+    );
+
+    store.gateway_veto(ASKER, id, None);
+    assert_eq!(read(&store, ADDED, ASKER, t0), []);
+    store.gateway_veto(ASKER, id, Some(until));
+    assert_eq!(state(), (1, false), "a veto behind the write pays none");
+    assert_eq!(read(&store, MODEL, ASKER, t0), [hold(id)]);
+    assert_eq!(
+        read(&store, ADDED, ASKER, t0),
+        [hold(id)],
+        "a veto behind it"
+    );
+}
+
+/// The write pays for the model it names whatever else it changes, and by
+/// the names it lists, not by their count: one that puts a new name in a
+/// doubled name's place, then one that widens its worker too.
+#[test]
+fn a_model_named_in_place_pays_in_a_doubles_place_and_under_a_new_width() {
+    let store = MemoryStore::new();
+    let t0 = Instant::now();
+    let until = t0 + 3_600 * S;
+    let key = "http://a:8000";
+    let id = admit(&store, facts(key, Role::Single, &["one", "one"]));
+    store.gateway_veto(ASKER, id, Some(until));
+    let builds = store.membership_builds();
+    let state = || {
+        let built = store.membership_builds() - builds;
+        (built, store.publish_due().is_some())
+    };
+
+    // The list keeps its length: the second `one` gives its place to `two`.
+    let swapped = facts(key, Role::Single, &["one", "two"]);
+    let in_place = MembershipChange::Relabelled { id };
+    assert_eq!(store.upsert(swapped.clone()), in_place);
+    assert_eq!(state(), (1, false), "a new name in a double's place");
+    assert_eq!(read(&store, "two", ASKER, t0), [hold(id)]);
+
+    // The width moves with the third model.
+    let wider = WorkerFacts {
+        dp_size: 2,
+        models: vec!["one".to_owned(), "two".to_owned(), "three".to_owned()],
+        ..swapped
+    };
+    assert_eq!(store.upsert(wider), MembershipChange::Resized { id });
+    assert_eq!(state(), (2, false), "a new name under a new width");
+    assert_eq!(read(&store, "three", ASKER, t0), [hold(id)]);
 }
 
 /// A pool names a worker another gateway alone reaches, and a gateway can

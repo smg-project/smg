@@ -2537,7 +2537,10 @@ on each.
 A pair's first decision that sheds the request as saturated has the rule asked the same
 way: it judged the overload over the whole lists, and the next decision judges it over the workers
 the rule takes. So has a pair's first decision that sheds the request with no endpoint for a side
-of the pair. An encode request the encode pass is not laid for is its pair's alone, and has it too.
+of the pair. So has one that says the wait for room on the prefill side, for a pair that names no
+worker, or that names its decode alone where no prefill the rule takes opens the pair: its number
+is not read. The next decision says the wait again where the rule's prefills stand at their limit.
+An encode request the encode pass is not laid for is its pair's alone, and has it too.
 
 Workers that stand in the whole lists and that the rule refuses keep the pair's default from the
 workers the rule takes. Among those alone the default crosses a liveness doubt.
@@ -2589,8 +2592,8 @@ the decision's own side, but the prefill side where none of the rule's prefills 
 request, whichever list the decision said.
 
 The fourth case stands where the rule takes a prefill and no decode, and no shed as saturated
-stands. So it is behind a first decision that picked, behind one that shed the request with no
-endpoint, and behind a shed as saturated that does not stand. The
+stands. So it is behind a first decision that picked, shed the request with no endpoint or said
+the wait. It is also behind a shed as saturated that does not stand. The
 request states no hard demand, its host states no places of the prefills or the decodes, and no
 encode pass is laid for it. One decision more is then held to the rule's prefills, with no decode
 lent.
@@ -2651,8 +2654,10 @@ names that limit for a prefill with an open partner that stands but for its limi
 where the pair's default takes a prefill at its limit, under a profile that lists the limit as a
 hard filter.
 
-The wait can answer a call ahead of the route's rule. So a host can wait for a prefill its rule
-refuses, where the gateway's own selection asks its route's test first.
+A rule the request states is asked before the call waits. A pair that names a worker has it asked
+at its count, ahead of its first decision. An encode request the pass is laid for, where it names
+no worker, is the exception: it is answered the wait with the rule asked of no worker. A host can
+wait there for a prefill its rule refuses.
 
 Behind the pair's default and its question of saturation, where no prefill at the request's places
 stands but for its limit, the limit names no shed. The prefill side's stage is read there with the
@@ -3056,7 +3061,7 @@ Two things keep the short path of section 5.6 as cheap as it is today. The route
 of the one picked worker. It is asked of a whole list only behind a decision that leaves its call
 no placement. That is one none of whose picks can be sent to, or an encode request's whose encoder
 cannot be. So is the first of a pair's or of an encode request's that sheds the request for its
-pair: as saturated, or with no endpoint as the text above says.
+pair, in the three cases the text above names.
 
 A rule that is the same for every request of a route belongs to the list itself. And a plain
 request touches neither the load snapshot nor the
@@ -3319,8 +3324,8 @@ request ──> route (HTTP or gRPC, any family)
   A pair's route answers by the engine's word. It is told to wait for a slot where the prefill
   side's filters leave its run nobody and a prefill with an open partner stands but for its
   admission limit. It is told so too where the pair's default takes a prefill at that limit, under
-  a profile that lists it as a hard filter. That word can come ahead of the route's own test,
-  where classic asks that test first.
+  a profile that lists it as a hard filter. The route's own test is asked before that word is
+  said, as classic asks it.
 
   A pair the policy spec in force binds no pair plan for is refused with a 501 under the code
   `no_policy_plan_for_model`, with no retry hint.

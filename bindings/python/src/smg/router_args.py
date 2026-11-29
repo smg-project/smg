@@ -1027,6 +1027,8 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}grand-central",
+            # The option's name before #8451, kept as a second spelling.
+            f"--{prefix}policy-controller",
             choices=["on", "off"],
             default=RouterArgs.grand_central,
             help=(

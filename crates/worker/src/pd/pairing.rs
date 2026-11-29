@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 pub use crate::settings::PdPairingMode;
 use crate::{
     identity::basic::MORIIO_MODE_LABEL,
+    pd::prepared_input::PAIRING_KEY_LABEL,
     worker::{RuntimeType, WorkerSpec},
 };
 
@@ -187,7 +188,7 @@ impl PdPairing {
         Self {
             runtime: spec.runtime_type,
             explicit,
-            prepared: non_empty(labels.get("sglang_prepared_key")),
+            prepared: non_empty(labels.get(PAIRING_KEY_LABEL)),
             transport,
             profile,
             version: non_empty(labels.get("version")),

@@ -28,7 +28,10 @@
 //! ([`InProcess::place`]): the model, the two lists and a prompt of the
 //! plain request's size, with both dispatches and each side's end said of
 //! the placement. Such a request states no later decode, and its run
-//! takes every `--refused` but `limit`. `--entry place_ruled` and
+//! takes every `--refused`. Under `limit` each request is answered the
+//! wait for a prefill's room, and a turn counts that wait: where the run
+//! states a rule, the rule is asked of both lists before the call waits,
+//! and one decision more says the wait. `--entry place_ruled` and
 //! `--entry place_held` state a route's rule with it (the bench's `ruled`
 //! file). `--entry place_named` asks the one call with a pair that names
 //! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
@@ -421,6 +424,11 @@ impl Decodes {
         if self.alone {
             return matches!(answer, Err(Unplaced::Shed { .. })).then_some(0);
         }
+        // A run whose every prefill holds its limit counts the turns
+        // answered the wait for a prefill's room.
+        if self.refused == Refused::Limit {
+            return matches!(answer, Err(Unplaced::PrefillsFull)).then_some(0);
+        }
         // A run whose every decode is over its thresholds counts the turns
         // shed as saturated, and one whose every decode is out of service
         // the turns shed with no endpoint.
@@ -670,11 +678,6 @@ pub(super) fn runs(run: &Run) -> bool {
     let converted = || host.conversions() + engine.conversions(decode_side.list.lent());
     // The one call a host makes for a request, where the run asks it.
     if place::asked_with_lists(run, true) {
-        let answered = run.refused != Refused::Limit;
-        assert!(
-            answered,
-            "the one call's pair is open, or shed by its decodes"
-        );
         // The one call answers workers and no trace: nothing there says
         // which pairs the default made.
         assert!(

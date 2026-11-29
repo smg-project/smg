@@ -342,11 +342,11 @@ fn a_generation_that_builds_no_membership_leaves_a_joiners_slot_on_file() {
 }
 
 /// A member filed with no model stands in no pool, and the world of the
-/// build behind its write names its slot all the same: a lease on it
-/// inside the window of the refresh that gives it a model books its
-/// count.
+/// build behind its write names its slot all the same. The refresh that
+/// gives it its first model pays its own build, and a lease on the
+/// member books its count.
 #[test]
-fn a_member_given_its_first_model_books_a_lease_inside_that_window() {
+fn a_member_given_its_first_model_pays_that_build_and_books_a_lease() {
     let store = MemoryStore::new();
     let built = ready(&store, "http://a:1");
     let bare = WorkerFacts {
@@ -357,17 +357,18 @@ fn a_member_given_its_first_model_books_a_lease_inside_that_window() {
     store.publish_now();
     assert_eq!(store.filed_members(), 0, "the build named it, in no pool");
     // The same incarnation with a model: the row and its slot stay.
+    let builds = store.membership_builds();
     assert_eq!(store.upsert(facts("http://b:1", 1)).id(), owed);
+    let paid = (store.membership_builds() - builds, store.publish_due());
+    assert_eq!(paid, (1, None), "the refresh paid its build");
     let revision = store.get(owed).expect("the row").revision;
     store
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
-    assert!(store.publish_due().is_some(), "the refresh owes its build");
     let leases: &dyn LeasesStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, owed, now)), Ok(()));
-    store.publish_now();
     let mut rows = [(built, 0), (owed, 1)];
     rows.sort_unstable();
     assert_eq!(in_flight(&store), rows);
@@ -459,8 +460,8 @@ fn a_generation_that_builds_no_membership_still_names_a_member_in_no_pool() {
 
 /// A standby follows the refresh as its leader wrote it: its restored
 /// world names the slot of the member given its first model, the
-/// followed refresh files nothing, and a lease on the member before the
-/// standby's build books its count.
+/// followed refresh pays its own build and files nothing, and a lease on
+/// the member books its count.
 #[test]
 fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
     let leader = MemoryStore::new();
@@ -477,21 +478,24 @@ fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
     let standby = MemoryStore::new();
     assert!(standby.restore_from(leader.checkpoint()));
     assert_eq!(standby.filed_members(), 0, "the restore built its world");
+    let restored = standby.snapshot().booked_of(owed);
+    assert!(restored.is_some(), "the restored world names its slot");
     // The leader gives the member its first model and the standby follows.
     let unjournaled = Position::default();
     let refresh = leader.upsert(facts("http://b:1", 1));
     let row = leader.get(owed);
+    let builds = standby.membership_builds();
     standby.follow(unjournaled, WorkersStore::epoch(&leader), refresh, row);
+    let built = standby.membership_builds() - builds;
     assert_eq!(
-        (standby.publish_due().is_some(), standby.filed_members()),
-        (true, 0),
-        "the followed refresh owes its build and files nothing"
+        (built, standby.publish_due(), standby.filed_members()),
+        (1, None, 0),
+        "the followed refresh pays its build and files nothing"
     );
     let leases: &dyn LeasesStore = &standby;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, owed, now)), Ok(()));
-    standby.publish_now();
     assert_eq!(in_flight(&standby), [(owed, 1)]);
 }
 

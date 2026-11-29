@@ -586,8 +586,23 @@ fn a_declined_score_has_no_veto_under_either_failure_mode() {
     }
 }
 
+/// Two traps open the breaker at its threshold of two, and the third
+/// decision is bypassed: it reaches no guest and makes no instance.
+///
+/// The first trap is short of the threshold, so its decision's close
+/// rebuilds the slot: an `init`, on the wall clock. One the host ended at
+/// the init frame's deadline leaves the slot cold, where the second decision
+/// would begin an instantiation of its own, one more than the case counts.
+/// Such a try says so and is made again ahead of that decision
+/// ([`the_close_rebuilt`]).
 #[test]
 fn the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest() {
+    tried(the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest_in_a_try(made: u32) -> bool {
+    const CASE: &str = "the breaker opens on the failure threshold";
     let runtime = runtime();
     let mut spec = spec("breaking", guest::record_guest(), mode::TRAP_IN_FILTER);
     spec.breaker = BreakerSpec::default();
@@ -597,7 +612,12 @@ fn the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest() {
     let plugin = loaded(&runtime, spec);
     let engine = plugin_engine(&plugin);
     let candidates = pool(4);
+    let (wall, cpu) = (std::time::Instant::now(), bound_clock());
     decide(&engine, &candidates, 1);
+    let held = off_cpu_since(wall, cpu);
+    if !the_close_rebuilt(CASE, &plugin, held, made) {
+        return false;
+    }
     decide(&engine, &candidates, 2);
     let stats = plugin.stats();
     assert_eq!(
@@ -612,9 +632,10 @@ fn the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest() {
     );
     assert_eq!(
         stats.instantiations, 2,
-        "no instance made for a bypassed decision"
+        "no instance made for a bypassed decision (try {made})"
     );
     assert_eq!(stats.traps, 2);
+    true
 }
 
 /// An opening is otherwise silent (the stages take their fallback): under

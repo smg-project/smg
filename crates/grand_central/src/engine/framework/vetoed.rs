@@ -460,10 +460,10 @@ pub(super) fn emptied(
 ///
 /// Where a whole pass handed its fold with the set ([`Set::fold`]) and the
 /// set is the plan's whole pool, the pass is one pass of the test
-/// ([`Buffers::keep_folded`]) where a front row passes it ([`leads`]), and
-/// the stages run only where it keeps no row. The fold is the one the
-/// engine made at its build: no decision makes one. The pass that lifts
-/// the liveness veto is staged.
+/// ([`Buffers::keep_folded`]) where the fold's lead asks it ([`leads`]).
+/// The stages run where the lead does not, and where that pass keeps no
+/// row. The fold is the one the engine made at its build: no decision
+/// makes one. The pass that lifts the liveness veto is staged.
 #[inline(always)]
 fn overload_pass(
     profile: &Profile,
@@ -473,16 +473,15 @@ fn overload_pass(
     set: Set<'_>,
 ) -> Option<&'static str> {
     if set.plain() {
-        if let Some(tests) = set.fold {
-            let tests = tests.asked(whole, cx);
-            if leads(tests, whole, set.candidates, cx) {
-                // The fold's pass asks for every buffer's room, as the
-                // whole pass does: no pass of another kind behind it
-                // grows a list.
-                buf.reserve(set.candidates.len());
-                if buf.keep_folded(tests, whole, set.candidates, cx) {
-                    return None;
-                }
+        let led = set
+            .fold
+            .and_then(|tests| leads(tests, whole, set.candidates, cx));
+        if let Some(tests) = led {
+            // The fold's pass asks for every buffer's room, as the whole
+            // pass does: no pass of another kind behind it grows a list.
+            buf.reserve(set.candidates.len());
+            if buf.keep_folded(tests, whole, set.candidates, cx) {
+                return None;
             }
         }
     }

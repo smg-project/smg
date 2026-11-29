@@ -108,8 +108,15 @@ fn draw_flat(
             rank += 1;
             at += 1;
         }
-        ranks.copy_within(at..slot, at + 1);
-        slots.copy_within(at..slot, at + 1);
+        // The ranks behind it move up a place, each with its slot: three at
+        // the most, moved one by one. By count a call that moves a range
+        // costs more than every move here.
+        let mut gap = slot;
+        while gap > at {
+            ranks[gap] = ranks[gap - 1];
+            slots[gap] = slots[gap - 1];
+            gap -= 1;
+        }
         ranks[at] = rank;
         slots[at] = slot;
     }

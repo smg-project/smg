@@ -30,6 +30,21 @@
 //! The HTTP relay drives [`SseRechunker`] inline; the gRPC pipeline wraps
 //! its own channel in `rechunk_stream`.
 //!
+//! Under continuous usage every delta carries a cumulative usage snapshot.
+//! A snapshot is not a barrier: the stage remembers the latest one it saw
+//! and writes it after the choices of every slice it emits, where the
+//! engine's events carry it, so a split repeats the same snapshot and
+//! nothing is summed or derived from character counts. A snapshot on an
+//! empty delta updates what the held text will carry and makes no event of
+//! its own, unless nothing is held, when the event is written whole. Text
+//! flushed ahead of a structural frame (a role, a tool call's identity, a
+//! finish) carries the snapshot it was held with, and the frame its own.
+//! The final usage frame (`choices: []`) stays a barrier: the held text
+//! leaves first, then the frame written whole. `usage: null` is not a
+//! snapshot: it is the placeholder of a stream that states its usage once,
+//! at its end. The slices made of such chunks carry the placeholder, and
+//! the usage object of the event that closes the stream stays on that event.
+//!
 //! Every slice the stage emits, text or tool-call arguments, is shown to a
 //! [`DeltaObserver`] first, in the pieces the client will see and on both
 //! relays. What the stage forwards whole passes the observer by: events with
@@ -98,16 +113,9 @@ pub struct SseRechunker<O = NoopObserver> {
     partial: Vec<u8>,
     /// Bytes of `partial` already searched for a delimiter.
     scanned: usize,
-    /// Top-level fields of the latest event except `choices`, `usage` and
-    /// `prompt_text` (the rendered prompt a request asked back, which the
-    /// event that brought it carries alone), serialized as the start of an
-    /// object (`{"id":"x",`), so synthesized events look like the upstream
-    /// ones.
-    envelope: Vec<u8>,
-    /// The latest text-bearing event carried the `usage: null` placeholder
-    /// (a usage object, which closes the stream, leaves the flag as it was):
-    /// every synthesized slice writes the placeholder after its choices.
-    usage_null: bool,
+    /// What every synthesized event is wrapped in: the latest event's head,
+    /// the usage snapshot it carries and the `usage: null` placeholder.
+    envelope: Envelope,
     scratch: Vec<u8>,
     fields: [Pending; PAYLOAD_FIELDS.len()],
     tool_args: BTreeMap<Option<u64>, Pending>,
@@ -226,8 +234,11 @@ impl<O: DeltaObserver> SseRechunker<O> {
             policy,
             partial: Vec::new(),
             scanned: 0,
-            envelope: b"{".to_vec(),
-            usage_null: false,
+            envelope: Envelope {
+                head: b"{".to_vec(),
+                usage: Vec::new(),
+                usage_null: false,
+            },
             scratch: Vec::new(),
             fields: Default::default(),
             tool_args: BTreeMap::new(),
@@ -421,6 +432,21 @@ impl<O: DeltaObserver> SseRechunker<O> {
             .as_ref()
             .and_then(|choice| choice.get("delta"))
             .and_then(parse_object);
+        // The event ends the stream's text: no choice, no delta, or a finish.
+        let ends = choice.is_none()
+            || delta.is_none()
+            || choice
+                .as_ref()
+                .and_then(|choice| choice.get("finish_reason"))
+                .is_some_and(|finish| !is_null(finish));
+        // A stream whose chunks carry the `usage: null` placeholder states
+        // its usage once, on the event that ends it: the object stays on
+        // that event, and the text ahead of it keeps the placeholder. Any
+        // other usage object is a snapshot.
+        let usage = event
+            .get("usage")
+            .filter(|usage| !is_null(usage))
+            .filter(|_| !(ends && self.usage_arrives_once()));
         if choice.as_ref().is_some_and(has_choice_metadata) {
             // logprobs and choice-level usage describe this event's own text,
             // so the event stays whole.
@@ -433,17 +459,17 @@ impl<O: DeltaObserver> SseRechunker<O> {
             }
             self.forward(frame, out);
             self.forwarded_unknown += 1;
+            // The text held before it left with the snapshot it was held
+            // with; the slices after it carry this event's, so the usage the
+            // client reads never goes back.
+            self.remember_usage(usage);
             return;
         }
 
+        // A usage snapshot closes nothing: it rides the slices (see the
+        // module docs); the final usage frame has no choice and closes.
         let mut shape = Shape {
-            closes: choice.is_none()
-                || delta.is_none()
-                || event.get("usage").is_some_and(|usage| !is_null(usage))
-                || choice
-                    .as_ref()
-                    .and_then(|choice| choice.get("finish_reason"))
-                    .is_some_and(|finish| !is_null(finish)),
+            closes: ends,
             ..Shape::default()
         };
         if let Some(delta) = &delta {
@@ -456,10 +482,13 @@ impl<O: DeltaObserver> SseRechunker<O> {
             choice: choice.as_ref(),
             delta: delta.as_ref(),
             shape: &shape,
+            snapshot: usage.is_some(),
         };
         // Text already buffered goes out before an event that opens
         // something; an event that closes something goes out after its own
-        // text, so nothing is split.
+        // text, so nothing is split. Text flushed ahead of a frame carries
+        // the snapshot it was held with; the event's own snapshot is
+        // remembered for the text it carries and for what follows.
         // An event that brings the rendered prompt and would leave as
         // synthesized text alone goes out as an opening one: an event of
         // its own carries the key, ahead of the event's text.
@@ -467,6 +496,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
         match (opens, shape.closes) {
             (true, true) => {
                 self.flush(out);
+                self.remember_usage(usage);
                 self.write_structural(&structural, Variant::Opening, out);
                 self.push_text(&shape, out);
                 self.flush(out);
@@ -474,20 +504,61 @@ impl<O: DeltaObserver> SseRechunker<O> {
             }
             (true, false) => {
                 self.flush(out);
+                self.remember_usage(usage);
                 self.write_structural(&structural, Variant::Whole, out);
                 self.push_text(&shape, out);
                 self.drain_ready(out);
             }
             (false, true) => {
-                self.push_text(&shape, out);
-                self.flush(out);
+                if shape.carries_text() {
+                    self.remember_usage(usage);
+                    self.push_text(&shape, out);
+                    self.flush(out);
+                } else {
+                    self.flush(out);
+                    self.remember_usage(usage);
+                }
                 self.write_structural(&structural, Variant::Whole, out);
             }
             (false, false) => {
+                self.remember_usage(usage);
+                if usage.is_some() && !shape.carries_text() && !self.holds_text() {
+                    // A snapshot with nothing to ride on: the event goes out
+                    // whole, so the client still sees it.
+                    self.write_structural(&structural, Variant::Whole, out);
+                    return;
+                }
                 self.push_text(&shape, out);
                 self.drain_ready(out);
             }
         }
+    }
+
+    /// Keeps `usage` as the snapshot the next slices carry; `None` (no
+    /// usage, or `usage: null`) keeps the one standing. Nothing is kept
+    /// after a stop: no slice follows it.
+    fn remember_usage(&mut self, usage: Option<&RawValue>) {
+        if self.stopped.is_some() {
+            return;
+        }
+        if let Some(usage) = usage {
+            self.envelope.usage.clear();
+            self.envelope
+                .usage
+                .extend_from_slice(usage.get().as_bytes());
+        }
+    }
+
+    /// Whether the stream states its usage once, at its end: its chunks carry
+    /// the `usage: null` placeholder and no snapshot has arrived.
+    fn usage_arrives_once(&self) -> bool {
+        self.envelope.usage_null && self.envelope.usage.is_empty()
+    }
+
+    /// Whether any buffer holds text.
+    fn holds_text(&self) -> bool {
+        self.fields.iter().any(|pending| pending.chars > 0)
+            || self.tool_args.values().any(|pending| pending.chars > 0)
     }
 
     /// Sorts the delta's fields into buffered text and the parts that must
@@ -522,11 +593,13 @@ impl<O: DeltaObserver> SseRechunker<O> {
         }
     }
 
-    /// Keeps the envelope, and the placeholder flag, in step with the latest
-    /// event. A usage object leaves the flag as it was: that event closes the
-    /// stream and goes out whole after the flush, so the flag keeps describing
-    /// the text buffered before it. Returns whether the event brought the
-    /// rendered prompt (`prompt_text`), which stays out of the envelope.
+    /// Keeps the envelope's head, and its placeholder flag, in step with the
+    /// latest event. A usage object leaves the flag as it was: it is a
+    /// snapshot, which `remember_usage` keeps, or the usage a once-only stream
+    /// states on its closing event, which goes out whole after the flush, so
+    /// the flag keeps describing the text buffered before it. Returns whether
+    /// the event brought the rendered prompt (`prompt_text`), which stays out
+    /// of the envelope.
     fn update_envelope(&mut self, event: &RawObject<'_>) -> bool {
         self.scratch.clear();
         self.scratch.push(b'{');
@@ -549,11 +622,11 @@ impl<O: DeltaObserver> SseRechunker<O> {
             self.scratch.extend_from_slice(value.get().as_bytes());
             self.scratch.push(b',');
         }
-        if self.scratch != self.envelope {
-            std::mem::swap(&mut self.scratch, &mut self.envelope);
+        if self.scratch != self.envelope.head {
+            std::mem::swap(&mut self.scratch, &mut self.envelope.head);
         }
         if let Some(usage_null) = usage_null {
-            self.usage_null = usage_null;
+            self.envelope.usage_null = usage_null;
         }
         brings_prompt
     }
@@ -601,7 +674,6 @@ impl<O: DeltaObserver> SseRechunker<O> {
                 emit_text(
                     policy,
                     &self.envelope,
-                    self.usage_null,
                     &mut self.observer,
                     field,
                     pending,
@@ -616,7 +688,6 @@ impl<O: DeltaObserver> SseRechunker<O> {
                 emit_arguments(
                     policy,
                     &self.envelope,
-                    self.usage_null,
                     &mut self.observer,
                     *index,
                     pending,
@@ -655,7 +726,6 @@ impl<O: DeltaObserver> SseRechunker<O> {
                     emit_text(
                         policy,
                         &self.envelope,
-                        self.usage_null,
                         &mut self.observer,
                         field,
                         pending,
@@ -670,7 +740,6 @@ impl<O: DeltaObserver> SseRechunker<O> {
                     emit_arguments(
                         policy,
                         &self.envelope,
-                        self.usage_null,
                         &mut self.observer,
                         *index,
                         pending,
@@ -692,6 +761,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
         }
         self.tool_args.clear();
         self.last = None;
+        self.envelope.usage.clear();
         write_error_event(&stop, out);
         self.stopped = Some(stop);
     }
@@ -703,8 +773,9 @@ struct Shape<'a> {
     /// Something later text attaches to (a role, a tool-call identity): it
     /// must be written before that text.
     opens: bool,
-    /// Something that ends earlier text (finish_reason, usage, a field this
-    /// module does not merge): it must be written after that text.
+    /// Something that ends earlier text (finish_reason, an event without a
+    /// choice or a delta, a field this module does not merge): it must be
+    /// written after that text. A usage snapshot ends nothing.
     closes: bool,
     /// The event carries the stream's first `role`; later roles are dropped.
     first_role: bool,
@@ -713,6 +784,47 @@ struct Shape<'a> {
     /// Buffered text per `PAYLOAD_FIELDS` position.
     texts: [Option<Text<'a>>; PAYLOAD_FIELDS.len()],
     tool_calls: Vec<ToolCall<'a>>,
+}
+
+impl Shape<'_> {
+    /// Whether the event carried text or tool-call arguments to buffer.
+    fn carries_text(&self) -> bool {
+        self.texts.iter().any(Option::is_some)
+            || self.tool_calls.iter().any(|call| call.arguments.is_some())
+    }
+}
+
+/// What a synthesized slice is wrapped in.
+struct Envelope {
+    /// Top-level fields of the latest event except `choices`, `usage` and
+    /// `prompt_text` (the rendered prompt a request asked back, which the
+    /// event that brought it carries alone), serialized as the start of an
+    /// object (`{"id":"x",`), so synthesized events look like the upstream
+    /// ones.
+    head: Vec<u8>,
+    /// The latest cumulative usage snapshot an event carried, serialized as
+    /// it came; written after the choices of every slice while it stands.
+    /// Empty until a snapshot arrives and after a stop.
+    usage: Vec<u8>,
+    /// The latest text-bearing event carried the `usage: null` placeholder
+    /// (a usage object leaves the flag as it was): a slice with no snapshot
+    /// to carry writes the placeholder after its choices.
+    usage_null: bool,
+}
+
+impl Envelope {
+    /// Closes a slice's object: the snapshot while one stands, else the
+    /// `usage: null` placeholder when the latest event carried one, then
+    /// the frame's end.
+    fn write_end(&self, out: &mut Vec<u8>) {
+        if !self.usage.is_empty() {
+            out.extend_from_slice(b",\"usage\":");
+            out.extend_from_slice(&self.usage);
+        } else if self.usage_null {
+            out.extend_from_slice(b",\"usage\":null");
+        }
+        out.extend_from_slice(b"}\n\n");
+    }
 }
 
 struct ToolCall<'a> {
@@ -809,13 +921,18 @@ struct Structural<'s, 'a> {
     choice: Option<&'s RawObject<'a>>,
     delta: Option<&'s RawObject<'a>>,
     shape: &'s Shape<'a>,
+    /// The event's usage object is a snapshot, which every half of the
+    /// event carries, not a once-only stream's usage, which only its
+    /// closing half does.
+    snapshot: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Variant {
     Whole,
-    /// The event minus what ends the stream: `finish_reason` becomes null
-    /// and a usage object is left out (the `usage: null` placeholder stays).
+    /// The event minus what ends the stream: `finish_reason` becomes null,
+    /// and a once-only stream's usage object is left out (a snapshot and the
+    /// `usage: null` placeholder stay).
     Opening,
     /// The event with an empty delta, and without the rendered prompt
     /// (`prompt_text`): the opening half carried it.
@@ -833,7 +950,8 @@ fn write_event(structural: &Structural<'_, '_>, variant: Variant, out: &mut Vec<
                 write_choice(choice, structural, variant, out);
                 out.push(b']');
             }
-            ("usage", _) if variant == Variant::Opening && !is_null(value) => {}
+            ("usage", _)
+                if variant == Variant::Opening && !is_null(value) && !structural.snapshot => {}
             (PROMPT_TEXT, _) if variant == Variant::Closing => {}
             _ => comma.raw(out, key, value),
         }
@@ -937,8 +1055,7 @@ fn write_function(function: &RawObject<'_>, out: &mut Vec<u8>) {
 /// unless the observer ends the stream on it.
 fn emit_text<O: DeltaObserver>(
     policy: RechunkPolicy,
-    envelope: &[u8],
-    usage_null: bool,
+    envelope: &Envelope,
     observer: &mut O,
     field: &'static str,
     pending: &mut Pending,
@@ -947,13 +1064,13 @@ fn emit_text<O: DeltaObserver>(
     let (bytes, chars) = pending.next_slice(policy, 0);
     observe(observer, DeltaField::Text(field), &pending.text[..bytes])?;
     out.extend_from_slice(b"data: ");
-    out.extend_from_slice(envelope);
+    out.extend_from_slice(&envelope.head);
     out.extend_from_slice(b"\"choices\":[{\"index\":0,\"delta\":{");
     write_json(out, field);
     out.push(b':');
     write_json(out, &pending.text[..bytes]);
     out.extend_from_slice(b"},\"finish_reason\":null}]");
-    close_synthesized(usage_null, out);
+    envelope.write_end(out);
     pending.cut(bytes, chars);
     Ok(())
 }
@@ -961,14 +1078,9 @@ fn emit_text<O: DeltaObserver>(
 /// Writes one synthesized event with the next slice of `pending` as the
 /// arguments of tool call `index`, unless the observer ends the stream on it.
 /// The slice leaves `keep` characters in the buffer.
-// The stage's numbers and the latest event's frame (envelope, placeholder)
-// ride with the observer, the call and the slice's target: one over clippy's
-// seven.
-#[expect(clippy::too_many_arguments)]
 fn emit_arguments<O: DeltaObserver>(
     policy: RechunkPolicy,
-    envelope: &[u8],
-    usage_null: bool,
+    envelope: &Envelope,
     observer: &mut O,
     index: Option<u64>,
     pending: &mut Pending,
@@ -982,7 +1094,7 @@ fn emit_arguments<O: DeltaObserver>(
         &pending.text[..bytes],
     )?;
     out.extend_from_slice(b"data: ");
-    out.extend_from_slice(envelope);
+    out.extend_from_slice(&envelope.head);
     out.extend_from_slice(b"\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{");
     if let Some(index) = index {
         out.extend_from_slice(b"\"index\":");
@@ -992,19 +1104,9 @@ fn emit_arguments<O: DeltaObserver>(
     out.extend_from_slice(b"\"function\":{\"arguments\":");
     write_json(out, &pending.text[..bytes]);
     out.extend_from_slice(b"}}]},\"finish_reason\":null}]");
-    close_synthesized(usage_null, out);
+    envelope.write_end(out);
     pending.cut(bytes, chars);
     Ok(())
-}
-
-/// Ends a synthesized event after its choices: the `usage: null` placeholder
-/// when the latest event carried one (see `SseRechunker::usage_null`), then
-/// the frame's end.
-fn close_synthesized(usage_null: bool, out: &mut Vec<u8>) {
-    if usage_null {
-        out.extend_from_slice(b",\"usage\":null");
-    }
-    out.extend_from_slice(b"}\n\n");
 }
 
 /// Shows a slice to the observer; the stop it ends the stream with, if so.

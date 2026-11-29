@@ -51,7 +51,10 @@ use crate::{
         error,
         grpc::{
             backend_client::BackendClient,
-            common::stages::{dispatch_metadata::weight_version_of, encode::EncodeDispatchPlan},
+            common::stages::{
+                dispatch_metadata::weight_version_of,
+                encode::{EncodeDispatchPlan, PreparedInputJob, PreparedInputPlan},
+            },
             context::{
                 stage_output, ClientSelection, DispatchContext, EncodeOutputs, ExecutionPlan,
                 ExecutionPlanKind, ExecutionResult, LoadGuards, PdTiming, WorkerSelection,
@@ -62,7 +65,6 @@ use crate::{
                 ProtoGenerateRequest, ProtoGenerateResponse, ProtoRequest, ProtoStream,
             },
             sequential_pd::{execute_sequential_pd, DecodeBehindPrefill, SequentialPlan},
-            sglang_epd as prepared_input,
             utils::{
                 account_pd_side_failure,
                 stream_failure::UpstreamClass,
@@ -1089,9 +1091,9 @@ fn attribute_pd_sides(result: ExecutionResult, workers: &WorkerSelection) -> Exe
 /// Build per-sample native encoder jobs from an n>1 fan-out's sub-requests.
 fn build_fanout_prepared_encodes(
     subs: &mut [ProtoGenerateRequest],
-    input: prepared_input::PreparedInput,
+    input: PreparedInputPlan,
     workers: &WorkerSelection,
-) -> Result<Vec<prepared_input::NativeEncode>, Response> {
+) -> Result<Vec<PreparedInputJob>, Response> {
     let mut jobs = Vec::with_capacity(subs.len());
     for sub in subs {
         let ProtoGenerateRequest::Sglang(sglang_sub) = sub else {
@@ -1102,7 +1104,7 @@ fn build_fanout_prepared_encodes(
         };
         let job = input
             .clone()
-            .build(sglang_sub, workers)
+            .job(sglang_sub, workers)
             .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
         jobs.push(job);
     }
@@ -1124,7 +1126,7 @@ async fn execute_fanout_pd(
     ledger: &AttemptLedger,
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
-    prepared: Option<prepared_input::PreparedInput>,
+    prepared: Option<PreparedInputPlan>,
 ) -> Result<ExecutionResult, Response> {
     let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
@@ -1325,7 +1327,7 @@ async fn prepare_epd_attempt(
                 ));
             };
             let job = input
-                .build(request, workers)
+                .job(request, workers)
                 .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
             let deadline = job.deadline();
             *carried = Some(launch_prepared_encode(job.dispatch()));
@@ -2107,21 +2109,15 @@ async fn execute_parallel_pd(
         clients.disaggregated_or_mismatch("execute_parallel_pd")?;
 
     let (mut prefill_request, mut decode_request) = parallel_pd_requests(proto_request, workers);
-    let prepared = if let (ProtoGenerateRequest::Sglang(p), ProtoGenerateRequest::Sglang(d)) =
-        (&mut prefill_request, &mut decode_request)
-    {
-        prepared_input::split_requests(p, d)
-            .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?
-            .map(|timeout| {
-                let relative_deadline = tokio::time::Instant::now() + timeout;
-                let deadline =
-                    prepared_deadline.map_or(relative_deadline, |abs| abs.min(relative_deadline));
-                let (tx, rx) = oneshot::channel();
-                ((deadline, tx), (deadline, rx))
-            })
-    } else {
-        None
-    };
+    let prepared = ProtoGenerateRequest::split_prepared(&mut prefill_request, &mut decode_request)
+        .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?
+        .map(|timeout| {
+            let relative_deadline = tokio::time::Instant::now() + timeout;
+            let deadline =
+                prepared_deadline.map_or(relative_deadline, |abs| abs.min(relative_deadline));
+            let (tx, rx) = oneshot::channel();
+            ((deadline, tx), (deadline, rx))
+        });
     let (prepared_prefill, prepared_decode) = match prepared {
         Some((p, d)) => (Some(p), Some(d)),
         None => (None, None),
@@ -2180,7 +2176,7 @@ async fn execute_parallel_pd(
         Box::pin(async move {
             let mut stream = prefill_client.generate(prefill_request).await?;
             if let Some((deadline, tx)) = prepared_prefill {
-                prepared_input::relay_prefill_layout(deadline, stream.next(), tx).await?;
+                relay_prefill_layout(deadline, stream.next(), tx).await?;
             }
             if await_identity {
                 // This is a preprocessing control item, not a token or proof
@@ -2212,9 +2208,7 @@ async fn execute_parallel_pd(
     ));
     let decode_dispatch: SideDispatch = Box::pin(async move {
         if let Some((deadline, prepared_rx)) = prepared_decode {
-            if let ProtoGenerateRequest::Sglang(req) = &mut decode_request {
-                prepared_input::attach_decode_layout(deadline, prepared_rx, req).await?;
-            }
+            attach_decode_layout(deadline, prepared_rx, &mut decode_request).await?;
         }
         if let Some(key) = reuse_key {
             // Bound the optimization, not just inference. Stale capability
@@ -2278,6 +2272,38 @@ async fn execute_parallel_pd(
             Err(parallel_side_failed_first(&sides, side, &error, partner))
         }
     }
+}
+
+/// Receive P's prepared layout bytes before `deadline` and forward them to D.
+pub(crate) async fn relay_prefill_layout(
+    deadline: tokio::time::Instant,
+    first: impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>>,
+    tx: oneshot::Sender<Vec<u8>>,
+) -> Result<(), tonic::Status> {
+    let item = tokio::time::timeout_at(deadline, first)
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?;
+    let input = match item {
+        Some(Ok(response)) => response.into_prepared_layout(),
+        Some(Err(error)) => return Err(error),
+        None => None,
+    }
+    .ok_or_else(|| tonic::Status::data_loss("P did not export prepared input"))?;
+    let _ = tx.send(input);
+    Ok(())
+}
+
+/// Wait for P's exported layout before `deadline`, validate its size, and attach it to D.
+pub(crate) async fn attach_decode_layout(
+    deadline: tokio::time::Instant,
+    rx: oneshot::Receiver<Vec<u8>>,
+    decode: &mut ProtoGenerateRequest,
+) -> Result<(), tonic::Status> {
+    let bytes = tokio::time::timeout_at(deadline, rx)
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?
+        .map_err(|_| tonic::Status::cancelled("P layout export failed"))?;
+    decode.attach_prepared_layout(bytes, deadline)
 }
 
 /// Both sides explicitly advertise the same supported processor contract.
@@ -3537,6 +3563,7 @@ pub(crate) mod tests {
         },
         grpc::{
             backend_client::BasicWorkerBuilder,
+            common::stages::encode,
             proto_wrapper::ProtoEmbedComplete,
             regular::streaming::tests::eof::{complete, scripted_stream},
         },
@@ -5015,11 +5042,12 @@ pub(crate) mod tests {
 
         use prost::Message as _;
         use smg_grpc_client::sglang_managed::{proto as managed_proto, LAYOUT, VERSION};
+        use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
 
         use crate::routers::grpc::context::{EncodeWorkerAssignment, RequestContext};
 
         let make_worker = |role: WorkerType| -> Arc<dyn Worker> {
-            let mut cap = prepared_input::test_capability(role, 1);
+            let mut cap = encode::test_capability(role, 1);
             cap.bootstrap_host = "10.0.0.8".into();
             cap.bootstrap_port = 8998;
             cap.receive_endpoint = "10.0.0.9:5000".into();
@@ -5030,10 +5058,7 @@ pub(crate) mod tests {
                     .runtime_type(RuntimeType::Sglang)
                     .connection_mode(ConnectionMode::Grpc)
                     .worker_type(role)
-                    .label(
-                        prepared_input::CAPABILITY,
-                        serde_json::to_string(&cap).unwrap(),
-                    )
+                    .label(CAPABILITY_LABEL, serde_json::to_string(&cap).unwrap())
                     .build(),
             )
         };
@@ -5056,13 +5081,8 @@ pub(crate) mod tests {
             }))
             .unwrap(),
         );
-        let ctx = RequestContext::for_chat(
-            req,
-            None,
-            "qwen3-vl".into(),
-            prepared_input::test_components(),
-        );
-        let prepared = prepared_input::prepare(&ctx).unwrap().unwrap();
+        let ctx = RequestContext::for_chat(req, None, "qwen3-vl".into(), encode::test_components());
+        let prepared = encode::plan_prepared_input(&ctx).unwrap().unwrap();
         let proto_request = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
             request_id: "epd-fan".to_string(),
             sampling_params: Some(sglang::SamplingParams {
@@ -7740,9 +7760,8 @@ pub(crate) mod tests {
             }))
             .unwrap(),
         );
-        let ctx =
-            RequestContext::for_chat(req, None, "m".into(), prepared_input::test_components());
-        let prepared = prepared_input::prepare(&ctx)
+        let ctx = RequestContext::for_chat(req, None, "m".into(), encode::test_components());
+        let prepared = encode::plan_prepared_input(&ctx)
             .expect("valid image ref prepares")
             .expect("image produces PreparedInput");
         let Err(resp) = execute_epd_dispatch(
@@ -7763,6 +7782,199 @@ pub(crate) mod tests {
         };
         assert!(!is_retryable_response(&resp));
         engine.abort();
+    }
+
+    /// The layout relay of the prepared-input handoff.
+    mod prepared_layout {
+        use prost::Message as _;
+        use smg_grpc_client::{
+            sglang_managed::{proto, Limits},
+            sglang_proto,
+        };
+        use tonic::Status;
+
+        use super::super::*;
+
+        fn base_gen_request() -> sglang_proto::GenerateRequest {
+            sglang_proto::GenerateRequest {
+                request_id: "client".into(),
+                disaggregated_params: Some(sglang_proto::DisaggregatedParams {
+                    bootstrap_host: "prefill.service".into(),
+                    bootstrap_port: 8998,
+                    bootstrap_room: 17,
+                }),
+                ..Default::default()
+            }
+        }
+
+        /// The first answer of the prefill side gives the relay the layout bytes
+        /// of a control item; every other first answer is refused with its code
+        /// and words, and the side's own error passes as it is.
+        #[tokio::test]
+        async fn relay_takes_the_layout_of_a_control_item_and_refuses_the_rest() {
+            type First = Option<Result<ProtoGenerateResponse, Status>>;
+            fn soon() -> tokio::time::Instant {
+                tokio::time::Instant::now() + Duration::from_secs(5)
+            }
+            fn item(response: sglang_proto::GenerateResponse) -> ProtoGenerateResponse {
+                ProtoGenerateResponse::Sglang(Box::new(response))
+            }
+            async fn refused(first: First) -> (tonic::Code, String) {
+                let (tx, _rx) = oneshot::channel();
+                let status = relay_prefill_layout(soon(), std::future::ready(first), tx)
+                    .await
+                    .unwrap_err();
+                (status.code(), status.message().to_owned())
+            }
+            let layout = sglang_proto::GenerateResponse {
+                prepared_input: vec![7, 8, 9],
+                ..Default::default()
+            };
+
+            let (tx, rx) = oneshot::channel();
+            relay_prefill_layout(
+                soon(),
+                std::future::ready(Some(Ok(item(layout.clone())))),
+                tx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rx.await.unwrap(), vec![7, 8, 9]);
+
+            let no_export = (
+                tonic::Code::DataLoss,
+                "P did not export prepared input".to_owned(),
+            );
+            let empty = sglang_proto::GenerateResponse::default();
+            assert_eq!(refused(Some(Ok(item(empty)))).await, no_export);
+            let output = sglang_proto::GenerateResponse {
+                response: Some(sglang_proto::generate_response::Response::Chunk(
+                    sglang_proto::GenerateStreamChunk::default(),
+                )),
+                ..layout
+            };
+            assert_eq!(refused(Some(Ok(item(output)))).await, no_export);
+            let other_wire = Some(Ok(ProtoGenerateResponse::Vllm(Box::default())));
+            assert_eq!(refused(other_wire).await, no_export);
+            assert_eq!(refused(None).await, no_export);
+            assert_eq!(
+                refused(Some(Err(Status::unavailable("prefill left")))).await,
+                (tonic::Code::Unavailable, "prefill left".to_owned())
+            );
+
+            let (tx, _rx) = oneshot::channel();
+            let late = relay_prefill_layout(
+                tokio::time::Instant::now(),
+                std::future::pending::<First>(),
+                tx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (late.code(), late.message()),
+                (tonic::Code::DeadlineExceeded, "prepared layout expired")
+            );
+        }
+
+        /// A decode request that carries the control of one prepared attempt
+        /// whose time left reads `timeout_ms`.
+        fn decode_with_control(timeout_ms: u64) -> sglang_proto::GenerateRequest {
+            let mut decode = base_gen_request();
+            decode.prepared_control = proto::PrefillStart {
+                version: 1,
+                timeout_ms,
+                binding: Some(proto::InputBinding {
+                    prefill_rid: "attempt-p".into(),
+                    decode_rid: "attempt-d".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            decode
+        }
+
+        fn wrapped(decode: sglang_proto::GenerateRequest) -> ProtoGenerateRequest {
+            ProtoGenerateRequest::Sglang(Box::new(decode))
+        }
+
+        /// The decode side takes the layout the prefill side exported and a
+        /// fresh time left; a layout over the size bound, a prefill side that
+        /// left, a wait past the deadline and a control that does not parse are
+        /// each refused with their code and words.
+        #[tokio::test]
+        async fn attach_lays_the_layout_on_the_decode_request_and_refuses_the_rest() {
+            fn soon() -> tokio::time::Instant {
+                tokio::time::Instant::now() + Duration::from_secs(5)
+            }
+            async fn refused(
+                deadline: tokio::time::Instant,
+                layout: Option<Vec<u8>>,
+                decode: sglang_proto::GenerateRequest,
+            ) -> (tonic::Code, String) {
+                let (tx, rx) = oneshot::channel();
+                let _held = match layout {
+                    Some(layout) => {
+                        tx.send(layout).unwrap();
+                        None
+                    }
+                    None => Some(tx),
+                };
+                let status = attach_decode_layout(deadline, rx, &mut wrapped(decode))
+                    .await
+                    .unwrap_err();
+                (status.code(), status.message().to_owned())
+            }
+
+            let mut decode = wrapped(decode_with_control(90_000));
+            let (tx, rx) = oneshot::channel();
+            tx.send(vec![7, 8, 9]).unwrap();
+            attach_decode_layout(soon(), rx, &mut decode).await.unwrap();
+            let decode = decode.as_sglang();
+            assert_eq!(decode.prepared_input, vec![7, 8, 9]);
+            let control = proto::PrefillStart::decode(decode.prepared_control.as_slice()).unwrap();
+            assert!((1..=5_000).contains(&control.timeout_ms));
+            assert_eq!(control.binding.unwrap().decode_rid, "attempt-d");
+
+            let over = vec![0; Limits::default().manifest_bytes + 1];
+            assert_eq!(
+                refused(soon(), Some(over), decode_with_control(90_000)).await,
+                (
+                    tonic::Code::ResourceExhausted,
+                    "prepared input exceeds limit".to_owned()
+                )
+            );
+            let (tx, rx) = oneshot::channel::<Vec<u8>>();
+            drop(tx);
+            let left = attach_decode_layout(soon(), rx, &mut wrapped(decode_with_control(90_000)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (left.code(), left.message()),
+                (tonic::Code::Cancelled, "P layout export failed")
+            );
+            assert_eq!(
+                refused(
+                    tokio::time::Instant::now(),
+                    None,
+                    decode_with_control(90_000)
+                )
+                .await,
+                (
+                    tonic::Code::DeadlineExceeded,
+                    "prepared layout expired".to_owned()
+                )
+            );
+            let mut garbled = decode_with_control(90_000);
+            garbled.prepared_control = vec![0xff];
+            assert_eq!(
+                refused(soon(), Some(vec![7]), garbled).await,
+                (
+                    tonic::Code::InvalidArgument,
+                    "invalid prepared control".to_owned()
+                )
+            );
+        }
     }
 }
 

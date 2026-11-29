@@ -11,7 +11,10 @@
 use std::collections::HashMap;
 
 use openai_protocol::worker::ConstrainedDecoding;
-use smg_worker::labels::{flat_labels, SUPPORTS_VISION_LABEL};
+use smg_worker::{
+    labels::{flat_labels, SUPPORTS_VISION_LABEL},
+    pd::prepared_input,
+};
 
 use crate::{
     media_identity::sglang as media_contract, mlx_proto, sglang_proto, tokenspeed_proto,
@@ -155,8 +158,8 @@ impl ServerInfo {
 
 /// Keys worth extracting from SGLang gRPC `server_args` (which contains the full config).
 const SGLANG_GRPC_KEYS: &[&str] = &[
-    "sglang_prepared",
-    "sglang_prepared_key",
+    prepared_input::CAPABILITY_LABEL,
+    prepared_input::PAIRING_KEY_LABEL,
     "multimodal_encoder_dtype",
     media_contract::LABEL,
     "mm_processor",

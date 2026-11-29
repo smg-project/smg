@@ -616,6 +616,12 @@ pub struct EncoderConfig {
     pub model_type: String,
     #[serde(default)]
     pub mm_item_limits: String,
+    /// Byte budget of the engine's per-item embedding cache, as the launcher writes it into
+    /// the host configuration. `Some(0)` means that cache is off: no item can ever be reported
+    /// as resident, so the runtime keeps no pre-decode entry and computes no source key.
+    /// Absent or `null` keeps the pre-decode index on.
+    #[serde(default)]
+    pub item_cache_bytes: Option<u64>,
     #[serde(flatten)]
     pub capabilities: Capabilities,
 }
@@ -1009,8 +1015,9 @@ impl EncoderRuntime {
             })
             .collect();
 
-        let can_pre_decode_cache =
-            modality == EncoderModality::Image && self.config.capabilities.tp_size == 1;
+        let can_pre_decode_cache = modality == EncoderModality::Image
+            && self.config.capabilities.tp_size == 1
+            && self.config.item_cache_bytes != Some(0);
         let source_keys: Vec<Option<[u8; 32]>> = if can_pre_decode_cache {
             items
                 .iter()

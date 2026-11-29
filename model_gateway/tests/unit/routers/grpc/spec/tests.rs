@@ -141,6 +141,22 @@ fn chat_spec_scans_minimax_responses_for_tool_calls_without_tools() {
     );
 }
 
+#[test]
+fn chat_spec_scans_for_tool_calls_by_the_word_of_the_table_that_reads() {
+    // No tool is declared and the profile reads calls only with them: the
+    // spec holds a tool list exactly where the table that reads the response
+    // reads a call without tools.
+    let request = chat_request(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "try again"}]
+    }));
+    let provider = ProviderProfile::for_model(&request.model);
+    let spec = |table_reads| ChatResponseSpec::for_request(&request, provider, table_reads);
+
+    assert!(spec(false).tools.is_none());
+    assert_eq!(spec(true).tools.as_deref(), Some(&[][..]));
+}
+
 /// The Messages spec carries the request's budget; the window waits for
 /// request building.
 #[test]

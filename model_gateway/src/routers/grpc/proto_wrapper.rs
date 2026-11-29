@@ -309,6 +309,29 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// The prepared layout a prefill side exports ahead of its output (SGLang
+    /// only): the bytes of a control item, one with neither a chunk nor a
+    /// complete, that carries any. `None` for an item with output, for a
+    /// control item without a layout and for every item of another wire.
+    // Always in line: these lines stood in the prefill relay's timed wait,
+    // their one caller; on the hint alone the optimizer keeps a by-value
+    // method of this size as a call of its own there.
+    #[inline(always)]
+    pub(crate) fn into_prepared_layout(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Sglang(response)
+                if response.response.is_none() && !response.prepared_input.is_empty() =>
+            {
+                Some(response.prepared_input)
+            }
+            Self::Sglang(_)
+            | Self::Vllm(_)
+            | Self::Trtllm(_)
+            | Self::Mlx(_)
+            | Self::TokenSpeed(_) => None,
+        }
+    }
+
     /// Get the response variant (chunk, complete, or error)
     ///
     /// Consumes self to avoid cloning large proto messages in hot streaming path

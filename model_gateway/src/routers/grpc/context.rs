@@ -32,7 +32,7 @@ use super::{
     common::{
         response_formatting::TokenCounts,
         stages::{
-            encode::EncodeDispatchPlan,
+            encode::{EncodeDispatchPlan, PreparedInputPlan},
             helpers::{IdStamp, SamplingBaseline, SamplingDefaultsMask, ToolConstraintStamp},
             pd_protocol::{EncodeHandoff, PdProtocol},
             request_execution::EncodeWatch,
@@ -651,7 +651,7 @@ pub(crate) struct AttemptStamp {
 /// non-`Debug` raw proto payloads (`TokenSpeedMultimodalItem`).
 pub(crate) enum EncodeOutputs {
     /// SGLang references and binding budget; E/P/D start together at execution.
-    PreparedInput(Box<super::sglang_epd::PreparedInput>),
+    PreparedInput(Box<PreparedInputPlan>),
     /// Per-item bootstrap rendezvous info for the prefill request, plus the
     /// dispatch plan that fans out to the encode workers beside the
     /// prefill/decode pair. Owns the encode jobs' SHM/RDMA Drop guards:

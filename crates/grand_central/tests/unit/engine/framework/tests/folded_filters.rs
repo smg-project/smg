@@ -301,6 +301,9 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
                 let middle = pool.len() / 2;
                 let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
                 let places: Vec<u32> = (0..pool.len() as u32).collect();
+                // A mask as long as the pool that names its first place
+                // twice: over two rows or more it leaves the last row free.
+                let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
                 for seed in 0..10u64 {
                     let facts = RequestFacts {
                         tried: match seed % 3 {
@@ -310,6 +313,9 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
                         },
                         ..request(seed ^ u64::from(set) << 32)
                     };
+                    // Every fourth request is held to the pool's front
+                    // places: the staged pass decides it on both engines.
+                    let held = (seed + number as u64) % 4 == 3;
                     let cx = Constraints {
                         excluded: if seed % 4 == 3 {
                             &ids[middle..=middle]
@@ -317,10 +323,12 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
                             &[]
                         },
                         stalled: match seed % 5 {
+                            2 => &doubled,
                             3 => &places[middle..=middle],
                             4 => &places,
                             _ => &[],
                         },
+                        places: held.then_some(&places[..=middle]),
                         overload_lifted: seed % 7 == 0,
                         ..Constraints::default()
                     };
@@ -337,10 +345,9 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
                     let at = format!("set {set:#07b}, picker {which}, pool {number}, seed {seed}");
                     assert_eq!(got, want, "{at}");
                     assert!(!got.trace().drew_first(), "{at}: a whole pass");
-                    // Whether a row stands that every filter keeps:
-                    // the folded test decides such a pool, and the
-                    // stages one by one any other.
-                    let stands = pool
+                    // Whether a row the request may take stands that
+                    // every filter keeps.
+                    let stands = pool[..if held { middle + 1 } else { pool.len() }]
                         .iter()
                         .any(|c| filters.iter().all(|f| f.keep(&facts, c, &cx)));
                     let picked = matches!(got, Decision::Pick(_));
@@ -367,7 +374,10 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
 /// a host's own, the two engines answer alike under each assignment a rule
 /// names and under no rule: over pools with a row every filter keeps,
 /// pools a stage empties and sheds, and pools where a soft filter steps
-/// aside or the all-vetoed rule keeps rows.
+/// aside or the all-vetoed rule keeps rows. Every fourth request is held
+/// to the pool's front places. A host's mask names one row, every row, or
+/// as many places as the pool holds with the last of its rows left free,
+/// where it holds two or more.
 #[test]
 fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
     use crate::stages::filters::tests::filters_of;
@@ -423,6 +433,9 @@ fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
                 let middle = pool.len() / 2;
                 let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
                 let places: Vec<u32> = (0..pool.len() as u32).collect();
+                // A mask as long as the pool that names its first place
+                // twice: over two rows or more it leaves the last row free.
+                let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
                 for seed in 0..10u64 {
                     // No request carries a session key: the assignment
                     // places each, under a rule and under none.
@@ -434,6 +447,9 @@ fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
                         },
                         ..request(seed ^ u64::from(set) << 32)
                     };
+                    // Every fourth request is held to the pool's front
+                    // places: the staged pass decides it on both engines.
+                    let held = (seed + number as u64) % 4 == 3;
                     let cx = Constraints {
                         excluded: if seed % 4 == 3 {
                             &ids[middle..=middle]
@@ -441,10 +457,12 @@ fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
                             &[]
                         },
                         stalled: match seed % 5 {
+                            2 => &doubled,
                             3 => &places[middle..=middle],
                             4 => &places,
                             _ => &[],
                         },
+                        places: held.then_some(&places[..=middle]),
                         overload_lifted: seed % 7 == 0,
                         ..Constraints::default()
                     };
@@ -460,11 +478,10 @@ fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
                     let (got, want) = (decide(&folded), decide(&each));
                     let at = format!("set {set:#07b}, rule {which}, pool {number}, seed {seed}");
                     assert_eq!(got, want, "{at}");
-                    // Whether a row stands that every filter keeps: such a
-                    // pool is placed on, by the folded pass where one of
-                    // its first rows is such a row and by the stages where
-                    // none is.
-                    let stands = pool
+                    // Whether a row the request may take stands that
+                    // every filter keeps: such a pool is placed on,
+                    // whichever pass asked its filters.
+                    let stands = pool[..if held { middle + 1 } else { pool.len() }]
                         .iter()
                         .any(|c| filters.iter().all(|f| f.keep(&facts, c, &cx)));
                     let picked = matches!(got, Decision::Pick(_));
@@ -485,6 +502,73 @@ fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
     assert!(
         stood > 10_000 && fell > 10_000 && shed > 5_000 && aside > 1_000,
         "{stood} stood, {fell} fell, {shed} shed, {aside} aside"
+    );
+}
+
+/// An assignment asks the folded test of the profile its binding names
+/// ([`Engine::assign`]): two profiles under the picker that leaves the
+/// placement to its binding are bound crosswise, so a binding's place and
+/// its profile's index part. The lenient profile's requests are placed on
+/// overloaded rows too, and the strict one's on none.
+#[test]
+fn an_assignment_asks_the_test_of_the_profile_its_binding_names() {
+    let profile = |name: &str, filters: Vec<Box<dyn Filter>>| Profile {
+        name: name.into(),
+        filters,
+        scorers: Vec::new(),
+        picker: Box::new(Manual),
+    };
+    let binding = |model: &str, profile: u16| Binding {
+        model: model.into(),
+        profile,
+        ..single_binding()
+    };
+    let engine = Engine::new(
+        vec![
+            profile("lenient", vec![Box::new(Healthy)]),
+            profile("strict", vec![Box::new(Healthy), Box::new(NotOverloaded)]),
+        ],
+        vec![binding("strict", 1), binding("lenient", 0)],
+        1,
+        Needs::default(),
+    );
+    assert!(engine.row_tests[0].is_some() && engine.row_tests[1].is_some());
+    assert_ne!(engine.row_tests[0], engine.row_tests[1]);
+    // Every other row is overloaded.
+    let pool: Vec<Candidate> = (0..64u32)
+        .map(|i| {
+            let mut row = candidate(i, 0);
+            row.health.overloaded = i % 2 == 0;
+            row
+        })
+        .collect();
+    let mut overloaded = [0usize; 2];
+    for (at, model) in ["lenient", "strict"].into_iter().enumerate() {
+        for seed in 0..64u64 {
+            let facts = RequestFacts {
+                model,
+                ..request(seed)
+            };
+            let decision = engine.decide(
+                &facts,
+                &PoolFacts::default(),
+                &pool,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            );
+            assert!(
+                matches!(decision, Decision::Pick(_)),
+                "{model}, seed {seed}"
+            );
+            overloaded[at] += positions(&decision)
+                .iter()
+                .filter(|&&row| row % 2 == 0)
+                .count();
+        }
+    }
+    assert!(
+        overloaded[0] > 0 && overloaded[1] == 0,
+        "overloaded rows placed on: {overloaded:?}"
     );
 }
 

@@ -140,23 +140,30 @@ pub(crate) struct ChatResponseSpec {
 
 /// Whether the response to a chat `request` is scanned for tool calls: the
 /// request declares tools (an empty list included), a message declares one,
-/// or the model's provider reads tool calls without any
-/// ([`ProviderProfile::parses_tool_calls_without_tools`]). A `tool_choice`
+/// the model's provider reads tool calls without any
+/// ([`ProviderProfile::parses_tool_calls_without_tools`]), or the table that
+/// reads the response does (`table_reads`). A `tool_choice`
 /// of `none` is the drivers' to check. [`ChatResponseSpec::tools`] is `Some`
 /// exactly then, and Symphony keeps a table's calls exactly then
 /// (`regular::symphony::assign_for`), so a call the conversation established
 /// without a tool inventory comes back as a call under either parser. `provider`
-/// is the model's profile as the request's preparation derived it once.
+/// is the model's profile as the request's preparation derived it once;
+/// `table_reads` is the word of the table that reads the response
+/// (`Format::reads_calls_without_tools` of the Symphony crate), `false` where
+/// the legacy parsers read it.
 pub(crate) fn scans_for_tool_calls_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
+    table_reads: bool,
 ) -> bool {
-    request.declares_tools_for(provider) || provider.parses_tool_calls_without_tools()
+    request.declares_tools_for(provider)
+        || provider.parses_tool_calls_without_tools()
+        || table_reads
 }
 
 impl From<&ChatCompletionRequest> for ChatResponseSpec {
     fn from(request: &ChatCompletionRequest) -> Self {
-        Self::for_request(request, ProviderProfile::for_model(&request.model))
+        Self::for_request(request, ProviderProfile::for_model(&request.model), false)
     }
 }
 
@@ -173,9 +180,15 @@ impl ChatResponseSpec {
     }
 
     /// The spec of `request` under `provider`, its model's profile as the
-    /// request's preparation derived it once; `From` derives the profile for
-    /// a request that carries none.
-    pub(crate) fn for_request(request: &ChatCompletionRequest, provider: ProviderProfile) -> Self {
+    /// request's preparation derived it once, and under the word of the table
+    /// that reads the response (`table_reads`, the third operand of
+    /// [`scans_for_tool_calls_for`]); `From` derives the profile for a request
+    /// that carries none and has no table.
+    pub(crate) fn for_request(
+        request: &ChatCompletionRequest,
+        provider: ProviderProfile,
+        table_reads: bool,
+    ) -> Self {
         Self {
             wire: Wire::of(provider),
             separate_reasoning: request.separate_reasoning,
@@ -186,9 +199,10 @@ impl ChatResponseSpec {
             // only when a message declares a tool). `None` when the response is
             // not scanned for tool calls: the request declares no tools anywhere
             // (`ChatCompletionRequest::declares_tools`, the one answer every
-            // gate reads) and the provider does not parse tool calls without
-            // them (`scans_for_tool_calls_for`).
-            tools: scans_for_tool_calls_for(request, provider)
+            // gate reads) and neither the provider nor the table that reads
+            // the response parses tool calls without them
+            // (`scans_for_tool_calls_for`).
+            tools: scans_for_tool_calls_for(request, provider, table_reads)
                 .then(|| request.shared_tool_list_for(provider)),
             history_tool_calls_count: request.history_tool_calls_count(),
             stream_options: request.stream_options.clone(),

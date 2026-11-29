@@ -133,13 +133,29 @@ async fn worker(role: Role, name: &str, bootstrap_port: Option<u16>) -> u16 {
     port
 }
 
-/// The requests and the encode requests the mock worker on `port` counted,
-/// read from its admin status.
+/// The requests and the encode requests the process counted under the mock
+/// worker's `port`, read from its admin status: none where no worker served
+/// on the port yet. The record outlives its worker, so a port the system
+/// hands out again starts from what another test's finished worker left
+/// under it.
 fn counted(port: u16) -> [u64; 2] {
-    let status = AdminOps::find(&format!("grpc:{port}"))
-        .expect("the worker's admin record")
-        .status();
-    ["requests", "encodes"].map(|count| status[count].as_u64().expect("a count"))
+    AdminOps::find(&format!("grpc:{port}")).map_or([0, 0], |ops| {
+        let status = ops.status();
+        ["requests", "encodes"].map(|count| status[count].as_u64().expect("a count"))
+    })
+}
+
+/// What the workers on `ports` counted since they counted `before`.
+fn counted_since(ports: [u16; 3], before: [[u64; 2]; 3]) -> [[u64; 2]; 3] {
+    let mut counts = ports.map(counted);
+    for (count, start) in counts
+        .iter_mut()
+        .flatten()
+        .zip(before.into_iter().flatten())
+    {
+        *count -= start;
+    }
+    counts
 }
 
 /// One non-streaming chat turn of `content` through `router`: the status
@@ -180,6 +196,13 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         *port = worker(role, name, (role == Role::Prefill).then_some(bootstrap)).await;
     }
     let [encode, prefill, decode] = ports;
+    // A port the system hands out again carries what another test's
+    // finished worker counted under it: one encode stands under the encode
+    // worker's port here as such a count would. The test reads what its
+    // registration and its two turns add to the counts its workers start
+    // with.
+    AdminOps::register(&format!("grpc:{encode}")).record_encode();
+    let before = ports.map(counted);
     let url = |port: u16| format!("grpc://127.0.0.1:{port}");
 
     let config = grpc_router_config()
@@ -270,7 +293,7 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         "a text turn: {body}"
     );
     assert_eq!(
-        ports.map(counted),
+        counted_since(ports, before),
         [[0, 0], [1, 0], [1, 0]],
         "a text turn is one request of the prefill and of the decode worker and asks nothing \
          of the encode worker"
@@ -290,7 +313,7 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         "a turn with an image: {body}"
     );
     assert_eq!(
-        ports.map(counted),
+        counted_since(ports, before),
         [[0, 1], [2, 0], [2, 0]],
         "the image is one encode request of the encode worker, and the turn one more request \
          of the prefill and of the decode worker"

@@ -801,11 +801,21 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    let due_ids: Vec<WorkerId> = next_check
+    // The free slots go to the workers that have been due longest. Taken in
+    // map order, the same workers filled the slots of every round whose
+    // probes outlasted their interval, and the rest were never probed.
+    let mut due: Vec<(tokio::time::Instant, &WorkerId)> = next_check
         .iter()
         .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
-        .map(|(worker_id, _)| worker_id.clone())
-        .take(capacity)
+        .map(|(worker_id, deadline)| (*deadline, worker_id))
+        .collect();
+    if due.len() > capacity {
+        due.select_nth_unstable_by_key(capacity, |(deadline, _)| *deadline);
+        due.truncate(capacity);
+    }
+    let due_ids: Vec<WorkerId> = due
+        .into_iter()
+        .map(|(_, worker_id)| worker_id.clone())
         .collect();
 
     let mut removals = Vec::new();

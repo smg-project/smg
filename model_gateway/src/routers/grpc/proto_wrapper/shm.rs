@@ -160,23 +160,20 @@ fn sweep_orphan_tokenspeed_shm() {
     );
 }
 
-// TODO: pack all of a request's tensors (encoder_input + model_specific) into
-// ONE /dev/shm segment at running offsets instead of one file per tensor
-// (ShmHandle.offset already exists, always 0 here). Needs consumer
-// ShmTensorHandle offset support + a per-segment refcount so the segment is
-// unlinked exactly once after all its tensors are consumed. Cleanliness / fewer
-// files, not a measured speed win (tmpfs makes per-file syscalls negligible).
+/// Create `name` under `/dev/shm` as a new owner-only file of `nbytes`, hand
+/// its mapping to `write_fn` and answer its path. The file is removed where
+/// the reservation or the write fails. The one mapping of this module:
+/// every writer of a payload file goes through it.
 #[expect(
     unsafe_code,
     reason = "mapping a new, exclusively owned, fixed-length SHM file"
 )]
-pub fn write_tokenspeed_shm_with(
+fn write_new_shm_file(
+    name: &str,
     nbytes: usize,
     write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
-) -> std::io::Result<common::ShmHandle> {
-    sweep_orphan_tokenspeed_shm();
-    let name = next_tokenspeed_shm_name();
-    let path = tokenspeed_shm_path(&name);
+) -> std::io::Result<PathBuf> {
+    let path = tokenspeed_shm_path(name);
     // create_new (no clobber) + owner-only mode in world-writable /dev/shm.
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
@@ -201,7 +198,22 @@ pub fn write_tokenspeed_shm_with(
         let _ = remove_file(&path);
         return Err(error);
     }
+    Ok(path)
+}
 
+// TODO: pack all of a request's tensors (encoder_input + model_specific) into
+// ONE /dev/shm segment at running offsets instead of one file per tensor
+// (ShmHandle.offset already exists, always 0 here). Needs consumer
+// ShmTensorHandle offset support + a per-segment refcount so the segment is
+// unlinked exactly once after all its tensors are consumed. Cleanliness / fewer
+// files, not a measured speed win (tmpfs makes per-file syscalls negligible).
+pub fn write_tokenspeed_shm_with(
+    nbytes: usize,
+    write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<common::ShmHandle> {
+    sweep_orphan_tokenspeed_shm();
+    let name = next_tokenspeed_shm_name();
+    write_new_shm_file(&name, nbytes, write_fn)?;
     Ok(common::ShmHandle {
         name,
         offset: 0,
@@ -518,40 +530,13 @@ fn next_epd_shm_name() -> String {
 
 /// Create a private `/dev/shm/smg-epd-...` segment, write `nbytes` directly into its mapping,
 /// and return an RAII [`EpdShmGuard`] that unlinks the segment on error or cancellation.
-#[expect(
-    unsafe_code,
-    reason = "mapping a new, exclusively owned, fixed-length EPD SHM file"
-)]
 pub fn write_epd_shm_with(
     nbytes: usize,
     write_fn: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
 ) -> std::io::Result<EpdShmGuard> {
     sweep_orphan_epd_shm();
     let name = next_epd_shm_name();
-    let path = tokenspeed_shm_path(&name);
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&path)?;
-    let result = if nbytes == 0 {
-        write_fn(&mut [])
-    } else {
-        reserve_tokenspeed_shm_file(&file, nbytes).and_then(|()| {
-            // SAFETY: this process exclusively owns the newly created file,
-            // reserves its full length before mapping, and does not expose or
-            // truncate it until the callback and mapping have both dropped.
-            let mut mapping = unsafe { MmapOptions::new().len(nbytes).map_mut(&file)? };
-            write_fn(&mut mapping)
-        })
-    };
-    if let Err(error) = result {
-        let _ = remove_file(&path);
-        return Err(error);
-    }
+    let path = write_new_shm_file(&name, nbytes, write_fn)?;
     Ok(EpdShmGuard {
         name,
         path: Some(path),
@@ -639,5 +624,62 @@ mod tests {
             "epd",
         ));
         assert!(!orphan.exists());
+    }
+
+    /// Both writers lay the bytes they are handed in a new owner-only file of
+    /// their own name, through the one writer body: the file of the handle
+    /// stands until it is removed, the file of the guard until the guard drops.
+    #[test]
+    fn both_writers_lay_their_bytes_in_a_new_owner_only_file() {
+        if !mm_shm_dev_writable() {
+            return;
+        }
+        let owner_only = |path: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path)
+                    .expect("the file")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            #[cfg(not(unix))]
+            let _ = path;
+        };
+        let bytes = [7u8, 1, 8, 2];
+
+        let handle = write_tokenspeed_shm_with(bytes.len(), |output| {
+            output.copy_from_slice(&bytes);
+            Ok(())
+        })
+        .expect("the file of the handle");
+        assert!(handle.name.starts_with(TOKENSPEED_SHM_NAME_PREFIX));
+        assert_eq!((handle.offset, handle.nbytes), (0, 4));
+        let path = tokenspeed_shm_path(&handle.name);
+        owner_only(&path);
+        assert_eq!(
+            std::fs::read(&path).expect("the bytes of the handle"),
+            bytes
+        );
+        remove_file(&path).expect("the file of the handle goes");
+
+        let guard = write_epd_shm_with(bytes.len(), |output| {
+            output.copy_from_slice(&bytes);
+            Ok(())
+        })
+        .expect("the file of the guard");
+        assert!(guard.name().starts_with(EPD_SHM_NAME_PREFIX));
+        assert_eq!(guard.nbytes(), 4);
+        let path = tokenspeed_shm_path(guard.name());
+        owner_only(&path);
+        assert_eq!(std::fs::read(&path).expect("the bytes of the guard"), bytes);
+        drop(guard);
+        assert!(!path.exists(), "the guard removes its file");
+
+        // A write that fails answers its error from both names.
+        let refused = |_: &mut [u8]| Err(std::io::Error::other("refused"));
+        assert!(write_tokenspeed_shm_with(4, refused).is_err());
+        assert!(write_epd_shm_with(4, refused).is_err());
     }
 }

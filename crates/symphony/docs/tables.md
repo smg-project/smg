@@ -524,7 +524,8 @@ What the table says beyond the others:
   `<|content_thinking|>...{...}` in the content, each counted as a marker out of place. A
   `<|message_model|>` inside a body still has no row and is still counted so. The variant for a
   request that keeps the reasoning in the content keeps the four markers dropped
-  (`Format::without_reasoning` leaves the message frame's terminals unshown).
+  (`Format::without_reasoning` leaves the message frame's terminals unshown; no variant but
+  `Format::without_calls_as_written` shows them).
 - **A forced call's tag is the gateway's.** `Format::grammar` writes the tag the gateway's old
   Inkling parser hand-writes: the call marker triggers it inside whatever message the model is
   writing, the first one included, then `{"name":"NAME","args":`, the schema, `}` and
@@ -541,7 +542,9 @@ What the table says beyond the others:
   whitespace is the template's), and keeps every marker dropped: the header is the state the turn
   starts in and returns to, so its four markers frame the thought and the answer as much as a
   call, and are not a call's own; the variant without the thought made of it, for a request that
-  keeps the reasoning in the content, drops them too, as that variant does with tools. The
+  keeps the reasoning in the content, drops them too, as that variant does with tools
+  (`Format::without_calls_as_written`, for a reader that hands the rest of the text on to a
+  reader of calls, shows those that open no thought). The
   thought and the answer read as with tools; a call the model writes anyway comes back as content
   between the dropped framing (`search<|content_invoke_tool_json|>{...}`), as the legacy path
   leaves it. Before this, the variant showed `<|end_message|><|message_model|><|content_text|>`
@@ -1212,6 +1215,11 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   the layout writes after it. The table says so, and `Format::thought_closed` answers `false` for
   every prompt of it, as before the layout: behind a thought the model wrote, a grammar that
   starts there is given `<|start|>assistant` and then the forced call.
+- **A call is read whatever the request declares.** The model writes a call with no tool declared
+  too. The table says so (`Format::reads_calls_without_tools`), and a caller that reads a
+  response for calls only where the request declares a tool reads it beside the declaration: it
+  keeps the table's calls there, where every other table goes without them
+  (`Format::without_calls`).
 
 What it leaves open: the forced header is the pipeline's spelling, with no space before
 `<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,

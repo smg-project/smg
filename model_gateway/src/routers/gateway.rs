@@ -4186,9 +4186,12 @@ mod tests {
     /// whose encode, prefill and decode workers state compatible prepared
     /// contracts.
     fn register_sglang_epd(gateway: &Gateway) {
-        use smg_worker::labels::SUPPORTS_VISION_LABEL;
+        use smg_worker::{
+            labels::SUPPORTS_VISION_LABEL,
+            pd::prepared_input::{CAPABILITY_LABEL, PAIRING_KEY_LABEL},
+        };
 
-        use crate::routers::grpc::sglang_epd::{test_capability, CAPABILITY};
+        use crate::routers::grpc::common::stages::encode::test_capability;
 
         for (url, role) in [
             ("grpc://e:8000", WorkerType::Encode),
@@ -4201,8 +4204,8 @@ mod tests {
                 .connection_mode(GRPC)
                 .worker_type(role)
                 .runtime_type(RuntimeType::Sglang)
-                .label(CAPABILITY, capability)
-                .label("sglang_prepared_key", "same-pd-contract")
+                .label(CAPABILITY_LABEL, capability)
+                .label(PAIRING_KEY_LABEL, "same-pd-contract")
                 .label(SUPPORTS_VISION_LABEL, "true")
                 .model(ModelCard::new("m"))
                 .status(WorkerStatus::Ready)

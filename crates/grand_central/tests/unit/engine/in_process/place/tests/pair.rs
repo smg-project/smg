@@ -5,6 +5,7 @@ mod named;
 mod ring_words;
 pub(super) mod rows;
 mod ruled;
+mod waits;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

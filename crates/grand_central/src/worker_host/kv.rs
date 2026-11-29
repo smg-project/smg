@@ -147,8 +147,10 @@
 //! publishes prefix entries narrower than its block, and a request hashed
 //! at their width would match no whole block. The size of record is put to
 //! the engine's word wherever the two differ. So the first stored block
-//! replaces a size a registration named, and the next one puts back a size
-//! a registration raised behind it. A worker that states no size needs no
+//! replaces a size a registration named. A registration names a size, and
+//! only upward, while the adapter keeps no engine's word for the model:
+//! behind a batch that named the size it writes nothing, until the model's
+//! last events subscription ends. A worker that states no size needs no
 //! other word. The adapter keeps the model each open row streams for and
 //! the engine's word for each model. The tables keep the size of record.
 //!
@@ -338,7 +340,8 @@ pub struct KvAdapter {
     /// What the streams said of their models' block sizes: the widest
     /// block each model's stored blocks named, the engine's word, which
     /// only rises. A learning and a model's departure hold it through
-    /// their calls of the tables.
+    /// their calls of the tables, and a registration from its read of the
+    /// model's word through its write of a size.
     sizes: Mutex<HashMap<Arc<str>, u32>>,
     /// What each row's open feeds were opened with, by the feeds' own row:
     /// one record a row, which counts them. Taken alone, under `sizes` by
@@ -1071,7 +1074,8 @@ impl KvAdapter {
         let last = sizes.get(model).copied();
         let word = last.map_or(size, |last| last.max(size));
         let of_record = self.tables.block_size(model);
-        if of_record != Some(word) {
+        let differs = of_record != Some(word);
+        if differs {
             // The tables' setter only raises, so a wider size that no stored
             // block named goes first. A request hashed between the two calls
             // reads no size and states no hash.
@@ -1079,15 +1083,20 @@ impl KvAdapter {
                 self.tables.forget_block_size(model);
             }
             self.tables.set_block_size(model, word);
+        }
+        if last != Some(word) {
+            sizes.insert(Arc::clone(model), word);
+        }
+        // Said with the lock let go: a subscriber's handler may name a size
+        // on this adapter, and a registration takes the lock.
+        drop(sizes);
+        if differs {
             tracing::info!(
                 model = %model,
                 block_size = word,
                 previous = ?of_record,
                 "learned a model's block size from a stored block"
             );
-        }
-        if last != Some(word) {
-            sizes.insert(Arc::clone(model), word);
         }
     }
 
@@ -1311,8 +1320,16 @@ impl KvEventSink for KvAdapter {
         self.tables.block_size(model)
     }
 
+    /// A registration's size: written, by the tables' setter, only where
+    /// the adapter keeps no engine's word for the model. The word is read
+    /// and the size written under one hold of the lock a learning holds:
+    /// no learning of this adapter writes the tables and keeps its word
+    /// between the two.
     fn set_block_size(&self, model: &str, size: u32) {
-        self.tables.set_block_size(model, size);
+        let sizes = self.sizes.lock();
+        if !sizes.contains_key(model) {
+            self.tables.set_block_size(model, size);
+        }
     }
 }
 

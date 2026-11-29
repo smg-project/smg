@@ -1525,6 +1525,12 @@ pub enum Unplaced {
     /// thresholds whole. The pair's default answers this too, where the
     /// one prefill it took by load is at its limit. The request is not
     /// refused: its caller waits for a prefill's room and places it again.
+    /// A rule the request states is asked before the call answers this:
+    /// at the count of a request that names its worker, and else behind
+    /// the call's first decision. An encode request the pass is laid for
+    /// that names no worker is the exception: where its first decision
+    /// says the wait, it is answered this with the rule asked of no
+    /// worker.
     /// Outside that default, a prefill at its limit with no open partner
     /// makes no request wait: a request with no other prefill is answered
     /// its shed. A document with no capacity filter never answers this.
@@ -1771,8 +1777,9 @@ pub(super) fn give_up(
 /// holds no decision: behind the call's first decision none of whose
 /// targets can be sent to, whether it refused them or they were not ready,
 /// and behind a pair's or an encode request's first decision that sheds
-/// the request: as saturated, or with no endpoint where the pair's own
-/// test sends it to the rule ([`pair::goes_to_the_rule`]). A request that
+/// the request: as saturated, or with no endpoint or for a wait where the
+/// pair's own test sends it to the rule ([`pair::goes_to_the_rule`]). A
+/// request that
 /// states no rule keeps no places: its later asks are made over its lists
 /// whole. A rule that panics here leaves no lease behind. Out of line: a
 /// request whose first decision takes a target runs none of it.
@@ -2261,7 +2268,9 @@ impl InProcess {
     /// [`Unplaced::PrefillsFull`], on which the caller waits for room and
     /// places the request again. So it is where the pair's default takes a
     /// prefill at that limit, under a profile that lists it as a hard
-    /// filter.
+    /// filter. Behind a first decision that answers so, a pair that
+    /// names no worker has its rule asked before the call waits, and its
+    /// later decisions are held to the rule's workers too.
     ///
     /// A request with an encode request's three lists is decided over the
     /// three ([`InProcess::decide_encode_at`]), with the items it
@@ -2278,8 +2287,10 @@ impl InProcess {
     /// made among the workers it takes on each, as a pair's are. A
     /// request with no item whose decode is held to no images is its
     /// pair's alone: its first shed with no endpoint goes to the rule as
-    /// a pair's does. One that states an item, or holds its decode to
-    /// the ones that take images, keeps such a shed, and its pair's
+    /// a pair's does, and so does the wait its first decision says. One
+    /// that states an item, or holds its decode to
+    /// the ones that take images, keeps such a shed and that wait, and
+    /// its pair's
     /// decision asks no question of a shed: it is answered as it was
     /// before the question stood. A shed made for the encoders
     /// stands, and no rule is asked behind it: the rule narrows nothing of

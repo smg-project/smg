@@ -619,7 +619,7 @@ pub fn grpc_base_url(url: &str) -> String {
 /// dial URI. A gRPC channel is dialled by an HTTP-scheme URI, while a
 /// registration names a gRPC worker by the `grpc://` scheme: a leading
 /// `http://` becomes `grpc://`. Any other address is given back as written;
-/// unlike [`grpc_base_url`], a secure scheme, a bare `host:port`, an
+/// unlike [`grpc_base_url`], an `https://` scheme, a bare `host:port`, an
 /// upper-case scheme and a closing slash all stay.
 pub fn grpc_registration_url(url: &str) -> String {
     url.strip_prefix("http://")

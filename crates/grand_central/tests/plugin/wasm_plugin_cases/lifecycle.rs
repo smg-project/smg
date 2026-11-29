@@ -21,8 +21,9 @@ use smg_grand_central::{
 };
 
 use crate::{
-    bound_profile, counter_value, decide, facts, four, load, loaded, made_again, pair_decide,
-    pair_engine, pick_ids, plugin_engine, plugin_profile, pool, profile_that, runtime, spec,
+    a_slow_try_an_instance_short_is_made_again, bound_profile, counter_value, decide, facts, four,
+    load, loaded, made_again, pair_decide, pair_engine, pick_ids, plugin_engine, plugin_profile,
+    pool, profile_that, runtime, spec,
     support::wasm_guest::{self as guest, counter, mode},
     tried, warmed, Inside, FRAME_MICROS, INIT_FRAME, TRIES,
 };
@@ -441,9 +442,23 @@ fn a_guest_level_with_the_feed_hears_the_models_a_worker_left() {
 /// The feed keeps its last 64 changes. An instance behind that many hears
 /// each, one call a change; one further behind, or behind a snapshot, hears
 /// the list as it stands, as one snapshot.
+///
+/// The last instance is made by its decision, a lazy `init` on the wall
+/// clock: one the host ended at its frame's deadline is the one
+/// instantiation the decision began and no instance made, in a decision that
+/// took the frame or more on that clock, and nothing hears the list. A try
+/// that counts the one and clocks the other says so and is made again
+/// ([`tried`]). That the decision picked is asserted in each try, and every
+/// other read in the try that stands, the last one too.
 #[test]
 fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot() {
+    tried(an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try(made: u32) -> bool {
     use smg_grand_central::tracking::Membership;
+    const CASE: &str = "an instance behind more than the feed keeps";
     let runtime = runtime();
     let plugin = load(
         &runtime,
@@ -486,11 +501,30 @@ fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot() {
     engine.on_membership(&Membership::replaced(WorkerId(303), WorkerId(304)));
     engine.on_membership(&Membership::Removed(WorkerId(304)));
     plugin.forget_instance();
-    assert_eq!(
-        pick(),
-        (Some(102), 1),
-        "the two that stand, as one snapshot"
+    let stood = plugin.stats();
+    let began = std::time::Instant::now();
+    let made_after = pick();
+    let took = began.elapsed();
+    let stats = plugin.stats();
+    let (begun, paid) = (
+        stats.instantiations - stood.instantiations,
+        stats.lazy_instantiations - stood.lazy_instantiations,
     );
+    assert!(
+        made_after.0.is_some(),
+        "the plugin or its fallback picks (try {made})"
+    );
+    if (begun, paid) == (1, 0)
+        && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
+    {
+        return false;
+    }
+    assert_eq!(
+        made_after,
+        (Some(102), 1),
+        "the two that stand, as one snapshot (try {made}, the decision {took:?} on the wall clock)"
+    );
+    true
 }
 
 /// An instance hears the feed once a decision, at the first open that
@@ -533,14 +567,32 @@ fn a_change_handed_between_a_pairs_opens_is_heard_at_the_next_decision() {
 /// first side meets the open breaker and whose second side opens at the
 /// cool-down's end makes its instance there: that instance hears the list
 /// as it stands before the side reads it.
+///
+/// That instance is a lazy `init`, on the wall clock: one the host ended at
+/// its frame's deadline is the one instantiation the pair began and no
+/// instance made, in a pair that took the frame or more on that clock. A try
+/// that counts the one and clocks the other says so and is made again
+/// ([`tried`]). That the pair was placed, and that its first side met the
+/// open breaker, is asserted in each try, and every other read in the try
+/// that stands, the last one too.
 #[test]
 fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it() {
+    tried(a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it_in_a_try(
+    made: u32,
+) -> bool {
     use smg_grand_central::tracking::Membership;
+    const CASE: &str = "a pair that straddles the cool-down";
     const START: u64 = 1_000_000;
     const COOL_DOWN: u64 = 1_000_000;
     // The host's clock is the case's own: the cool-down ends when the first
     // side's scope says so, whatever the runner's clock reads.
     static CLOCK: AtomicU64 = AtomicU64::new(START);
+    // Each try begins at the case's start: an earlier one moved the clock.
+    CLOCK.store(START, Ordering::Relaxed);
     let runtime = Arc::new(
         Runtime::with_clock(&OpenDecisions::new(), || CLOCK.load(Ordering::Relaxed))
             .expect("a runtime"),
@@ -573,15 +625,35 @@ fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_i
     for id in [104, 103, 102, 101] {
         plain.on_membership(&Membership::Removed(WorkerId(id)));
     }
+    let began = std::time::Instant::now();
     let decision = pair_decide(&engine);
+    let took = began.elapsed();
     let paired = plugin.stats();
+    let (begun, paid) = (
+        paired.instantiations - warmed.instantiations,
+        paired.lazy_instantiations - warmed.lazy_instantiations,
+    );
+    assert!(
+        decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .is_some_and(|lead| lead.pair.is_some()),
+        "the plugin or its fallback places the pair (try {made}): {decision:?}"
+    );
     assert_eq!(
-        (
-            paired.bypassed - warmed.bypassed,
-            paired.lazy_instantiations - warmed.lazy_instantiations
-        ),
+        paired.bypassed - warmed.bypassed,
+        1,
+        "the first side met the open breaker (try {made}): {paired:?}"
+    );
+    if (begun, paid) == (1, 0)
+        && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
+    {
+        return false;
+    }
+    assert_eq!(
+        (paired.bypassed - warmed.bypassed, paid),
         (1, 1),
-        "the first side met the open breaker, the second made an instance: {paired:?}"
+        "the first side met the open breaker, the second made an instance (try {made}, the pair {took:?} on the wall clock): {paired:?}"
     );
     assert_eq!(
         (paired.observed - warmed.observed, paired.invalid),
@@ -595,6 +667,7 @@ fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_i
         .and_then(|lead| lead.pair)
         .map(|pair| pair.decode_id);
     assert_eq!(decode_id, Some(WorkerId(201)), "{decision:?}");
+    true
 }
 
 /// The pick of one decision over the pool of four that the plugin itself

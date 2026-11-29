@@ -9,8 +9,10 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::{
-    config::PdReadinessConfig, middleware::test_support::json_of,
-    routers::grpc::backend_client::BasicWorkerBuilder, server::http_client,
+    config::PdReadinessConfig,
+    middleware::test_support::json_of,
+    routers::grpc::{backend_client::BasicWorkerBuilder, common::stages::encode::test_capability},
+    server::http_client,
 };
 
 fn worker(
@@ -516,7 +518,7 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
         (9502, WorkerType::Prefill, "mooncake"),
         (9503, WorkerType::Decode, "nixl"),
     ] {
-        let mut cap = prepared_input::test_capability(role, 1);
+        let mut cap = test_capability(role, 1);
         cap.kv_backend = kv.into();
         registry
             .register(Arc::new(

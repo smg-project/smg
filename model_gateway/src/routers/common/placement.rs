@@ -1562,7 +1562,10 @@ fn placed_by_engine(
         lent.cell = &own;
     }
     let mut tried = TriedIds::new();
-    tried_ids(lent.workers, inputs.tried, &mut tried);
+    // Asked on a retry alone: a first attempt tried no engine and pays no call.
+    if !inputs.tried.is_empty() {
+        tried_ids(lent.workers, inputs.tried, &mut tried);
+    }
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),

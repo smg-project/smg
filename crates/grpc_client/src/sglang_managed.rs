@@ -1,7 +1,15 @@
 //! Strict, versioned managed EPD control contract; independent of MediaIdentity v1.
 
+use std::time::Duration;
+
 use prost::Message;
+use smg_worker::pd::prepared_input;
 use tonic::Status;
+
+use crate::{
+    sglang_encoder_proto::{EncodeRequest, ImageOption},
+    sglang_proto::{DisaggregatedParams, GenerateRequest},
+};
 
 pub mod proto {
     #![allow(
@@ -14,9 +22,9 @@ pub mod proto {
 }
 
 /// Wire protocol version for managed SGLang EPD control envelopes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = prepared_input::VERSION;
 /// Layout contract identifier exchanged between managed E, P, and D workers.
-pub const LAYOUT: &str = "sglang_native_manifest_v1";
+pub const LAYOUT: &str = prepared_input::LAYOUT;
 
 /// Limits apply before allocation/submission and never enable new modalities.
 #[derive(Debug, Clone, Copy)]
@@ -38,13 +46,7 @@ impl Default for Limits {
 
 /// Zero-allocation check for supported single-host TP topologies.
 pub fn is_valid_topology(tp_size: u32, topology_contract: &str) -> bool {
-    matches!(
-        (tp_size, topology_contract),
-        (1, "single-host-tp1")
-            | (2, "single-host-tp2")
-            | (4, "single-host-tp4")
-            | (8, "single-host-tp8")
-    )
+    prepared_input::is_valid_topology(tp_size, topology_contract)
 }
 
 /// Stamp the shared wire version, layout contract, and readiness onto capabilities.
@@ -118,6 +120,290 @@ pub fn prepared_pairing_key(cap: &proto::Capabilities) -> String {
         topology,
     ))
     .unwrap_or_default()
+}
+
+/// Detail hint an image of a prepared request named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreparedDetail {
+    /// Written `low`.
+    Low,
+    /// Written `high`.
+    High,
+    /// Written `auto`.
+    Auto,
+}
+
+impl PreparedDetail {
+    /// The word an item option carries for this hint.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// One media item of a prepared request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreparedMedia {
+    /// An image and the detail hint its request named, if any.
+    Image {
+        /// Address of the image.
+        url: String,
+        /// Detail hint the request named for it.
+        detail: Option<PreparedDetail>,
+    },
+    /// A video.
+    Video {
+        /// Address of the video.
+        url: String,
+    },
+}
+
+/// One attempt of a prepared request before its wire messages are built: what
+/// the gateway chose (the ids of the two requests, the time left, the
+/// rendezvous of the selected prefill and decode pair) and what the selected
+/// workers declared (the model revision, the processor contract and the
+/// bootstrap host of the prefill worker, the receive endpoint of each selected
+/// encoder).
+/// It is not non-exhaustive: its caller builds it by a literal.
+#[derive(Debug, Clone)]
+pub struct PreparedAttempt<'a> {
+    /// Id of the attempt's prefill request.
+    pub prefill_rid: &'a str,
+    /// Id of the attempt's decode request.
+    pub decode_rid: &'a str,
+    /// Time left of the handoff, written in whole milliseconds.
+    pub timeout: Duration,
+    /// Rendezvous the prefill and the decode request share.
+    pub rendezvous: DisaggregatedParams,
+    /// Model revision the prefill worker declared.
+    pub model_revision: String,
+    /// Processor contract the prefill worker declared.
+    pub processor_contract: String,
+    /// Bootstrap host the prefill worker declared: where the encoder ships.
+    pub prefill_host: &'a str,
+    /// Receive endpoint each selected encoder declared, in the order the
+    /// encoders were selected, each encoder once.
+    pub encoder_receive_endpoints: Vec<String>,
+}
+
+/// One encode request of a prepared request and the selected encoder it goes
+/// to.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PreparedPart {
+    /// Index of the encoder in
+    /// [`PreparedAttempt::encoder_receive_endpoints`].
+    pub encoder: usize,
+    /// Encode request of the part.
+    pub request: EncodeRequest,
+}
+
+/// A selected encoder that takes at least one item of a prepared request.
+struct ActiveEncoder<'a> {
+    index: usize,
+    endpoint: &'a str,
+    images: usize,
+    videos: usize,
+}
+
+/// Balanced contiguous chunk lengths summing to `num_items` across `num_chunks` parts.
+fn partition_counts(num_items: usize, num_chunks: usize) -> Vec<usize> {
+    if num_items == 0 || num_chunks == 0 {
+        return Vec::new();
+    }
+    let chunks = num_chunks.min(num_items);
+    let base = num_items / chunks;
+    let rem = num_items % chunks;
+    (0..chunks).map(|c| base + usize::from(c < rem)).collect()
+}
+
+impl PreparedAttempt<'_> {
+    /// Lay the attempt on its generate request and return its encode parts.
+    ///
+    /// `generation` gets the control of the attempt (this [`VERSION`], the
+    /// time left, the binding [`validate_binding`] reads, the endpoint of the
+    /// first encoder that takes a part, the image and video counts) and loses
+    /// its own media inputs: the encoders ship them. Where more than one
+    /// encoder takes a part, the control also lists the endpoint of each such
+    /// encoder and, for a modality present, how many items each takes.
+    ///
+    /// `media` holds the media of the request in prompt order. Each modality
+    /// is split into contiguous chunks of balanced length across the selected
+    /// encoders in their order, the longer chunks first; a single video
+    /// beside fewer image chunks than encoders goes to the first encoder with
+    /// no image chunk. An encoder that takes no item gets no part. The answer
+    /// holds the image parts in encoder order, then the video parts; each is
+    /// named `<prefill_rid>_local_part_<index>` and says how many parts there
+    /// are, which is the order the receiver puts the items back in. An image
+    /// part carries item options only where one of its images named `low` or
+    /// `high`: then one option an image, the empty word for an image that
+    /// named none.
+    pub fn lay_on(
+        self,
+        generation: &mut GenerateRequest,
+        media: impl IntoIterator<Item = PreparedMedia>,
+    ) -> Vec<PreparedPart> {
+        let (mut image_urls, mut image_details, mut video_urls) =
+            (Vec::new(), Vec::new(), Vec::new());
+        for item in media {
+            match item {
+                PreparedMedia::Image { url, detail } => {
+                    image_urls.push(url);
+                    image_details.push(detail);
+                }
+                PreparedMedia::Video { url } => video_urls.push(url),
+            }
+        }
+        let total_images = image_urls.len();
+        let total_videos = video_urls.len();
+
+        let num_encoders = self.encoder_receive_endpoints.len();
+        let mut image_counts = partition_counts(total_images, num_encoders);
+        image_counts.resize(num_encoders, 0);
+        let image_chunks = total_images.min(num_encoders);
+        let mut video_counts = if total_videos == 1 && image_chunks < num_encoders {
+            // A single video beside fewer image chunks than encoders goes to
+            // an encoder with no image, so that both modalities encode at the
+            // same time.
+            let mut counts = vec![0; num_encoders];
+            if let Some(count) = counts.get_mut(image_chunks) {
+                *count = 1;
+            }
+            counts
+        } else {
+            partition_counts(total_videos, num_encoders)
+        };
+        video_counts.resize(num_encoders, 0);
+
+        let active: Vec<ActiveEncoder<'_>> = self
+            .encoder_receive_endpoints
+            .iter()
+            .zip(image_counts.into_iter().zip(video_counts))
+            .enumerate()
+            .filter(|(_, (_, (images, videos)))| *images > 0 || *videos > 0)
+            .map(|(index, (endpoint, (images, videos)))| ActiveEncoder {
+                index,
+                endpoint,
+                images,
+                videos,
+            })
+            .collect();
+        let num_parts = (active.iter().filter(|encoder| encoder.images > 0).count()
+            + active.iter().filter(|encoder| encoder.videos > 0).count())
+            as u32;
+        let mut parts = Vec::with_capacity(num_parts as usize);
+        let push_part = |parts: &mut Vec<PreparedPart>,
+                         encoder: usize,
+                         modality: &str,
+                         mm_items: Vec<String>,
+                         item_options: Vec<ImageOption>| {
+            let part_idx = parts.len() as u32;
+            parts.push(PreparedPart {
+                encoder,
+                request: EncodeRequest {
+                    req_id: format!("{}_local_part_{part_idx}", self.prefill_rid),
+                    mm_items,
+                    num_parts,
+                    part_idx,
+                    prefill_host: self.prefill_host.to_owned(),
+                    embedding_port: vec![],
+                    item_options,
+                    modality: modality.into(),
+                },
+            });
+        };
+
+        // The image parts first, then the video parts, each in encoder order:
+        // the receiver matches every part index and joins the items in prompt
+        // order.
+        let mut image_urls = image_urls.into_iter();
+        let mut image_offset = 0;
+        for encoder in active.iter().filter(|encoder| encoder.images > 0) {
+            let mm_items = image_urls.by_ref().take(encoder.images).collect();
+            let details = image_details
+                .get(image_offset..image_offset + encoder.images)
+                .unwrap_or_default();
+            image_offset += encoder.images;
+            let has_options = details
+                .iter()
+                .any(|detail| matches!(detail, Some(PreparedDetail::Low | PreparedDetail::High)));
+            let item_options = if has_options {
+                details
+                    .iter()
+                    .map(|detail| ImageOption {
+                        detail: detail.map(PreparedDetail::word).unwrap_or_default().into(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            push_part(&mut parts, encoder.index, "image", mm_items, item_options);
+        }
+        let mut video_urls = video_urls.into_iter();
+        for encoder in active.iter().filter(|encoder| encoder.videos > 0) {
+            let mm_items = video_urls.by_ref().take(encoder.videos).collect();
+            push_part(&mut parts, encoder.index, "video", mm_items, Vec::new());
+        }
+
+        let (encoder_receive_endpoints, encoder_image_counts, encoder_video_counts) =
+            if active.len() > 1 {
+                (
+                    active
+                        .iter()
+                        .map(|encoder| encoder.endpoint.to_owned())
+                        .collect(),
+                    if total_images == 0 {
+                        Vec::new()
+                    } else {
+                        active.iter().map(|encoder| encoder.images as u32).collect()
+                    },
+                    if total_videos == 0 {
+                        Vec::new()
+                    } else {
+                        active.iter().map(|encoder| encoder.videos as u32).collect()
+                    },
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+        let encoder_receive_endpoint = active
+            .first()
+            .map(|encoder| encoder.endpoint)
+            .or_else(|| self.encoder_receive_endpoints.first().map(String::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        generation.prepared_control = proto::PrefillStart {
+            version: VERSION,
+            timeout_ms: self.timeout.as_millis() as u64,
+            binding: Some(proto::InputBinding {
+                prefill_rid: self.prefill_rid.to_owned(),
+                decode_rid: self.decode_rid.to_owned(),
+                bootstrap: Some(proto::Bootstrap {
+                    host: self.rendezvous.bootstrap_host,
+                    port: self.rendezvous.bootstrap_port as u32,
+                    room: i64::from(self.rendezvous.bootstrap_room),
+                }),
+                model_revision: self.model_revision,
+                processor_contract: self.processor_contract,
+                layout_contract: LAYOUT.into(),
+            }),
+            encoder_receive_endpoint,
+            image_count: total_images as u32,
+            video_count: total_videos as u32,
+            encoder_receive_endpoints,
+            encoder_image_counts,
+            encoder_video_counts,
+        }
+        .encode_to_vec();
+        generation.mm_inputs = None;
+        generation.extra_mm_inputs.clear();
+        parts
+    }
 }
 
 /// Require complete PD rendezvous and model contracts.
@@ -288,6 +574,8 @@ fn validate_integer_array(array: &proto::IntegerArray, max_elements: usize) -> R
 
 #[cfg(test)]
 mod tests {
+    use smg_worker::pd::prepared_input::PreparedInputCapability;
+
     use super::{proto::*, *};
 
     fn sample_binding() -> InputBinding {
@@ -338,6 +626,211 @@ mod tests {
             image_end_id: 0,
             video_token_id: 0,
         }
+    }
+
+    /// Whether the typed form of the worker crate holds a capability message
+    /// field for field. The pattern names every field of the message, so a
+    /// field added to it stops the build here until the typed form follows.
+    fn reads_alike(cap: &Capabilities, typed: &PreparedInputCapability) -> bool {
+        let Capabilities {
+            version,
+            role,
+            model_revision,
+            processor_contract,
+            layout_contract,
+            embedding_dtype,
+            kv_backend,
+            embedding_backend,
+            topology_contract,
+            bootstrap_host,
+            bootstrap_port,
+            receive_endpoint,
+            tp_size,
+            ready,
+        } = cap;
+        *version == typed.version
+            && *role == typed.role
+            && *model_revision == typed.model_revision
+            && *processor_contract == typed.processor_contract
+            && *layout_contract == typed.layout_contract
+            && *embedding_dtype == typed.embedding_dtype
+            && *kv_backend == typed.kv_backend
+            && *embedding_backend == typed.embedding_backend
+            && *topology_contract == typed.topology_contract
+            && *bootstrap_host == typed.bootstrap_host
+            && *bootstrap_port == typed.bootstrap_port
+            && *receive_endpoint == typed.receive_endpoint
+            && *tp_size == typed.tp_size
+            && *ready == typed.ready
+    }
+
+    /// The pair rule over two capability messages, asked both ways: of this
+    /// module's function over the messages, and by the road a worker's label
+    /// takes (the text a servicer writes, parsed into the typed form). The two
+    /// answer alike, or the test that asks fails here.
+    fn pair_rule(encoder: &Capabilities, worker: &Capabilities, role: &str) -> bool {
+        let typed = |cap: &Capabilities| {
+            PreparedInputCapability::parse(&serde_json::to_string(cap).unwrap()).unwrap()
+        };
+        let by_message = capabilities_compatible(encoder, worker, role);
+        assert_eq!(
+            by_message,
+            typed(encoder).serves(&typed(worker), role),
+            "the message and the typed form differ on the pair rule of a {role}"
+        );
+        by_message
+    }
+
+    fn capability(role: &str) -> Capabilities {
+        normalized_capabilities(
+            Capabilities {
+                role: role.into(),
+                model_revision: "revision-a".into(),
+                processor_contract: "processor-a".into(),
+                embedding_dtype: "float16".into(),
+                kv_backend: "mooncake".into(),
+                embedding_backend: "mooncake".into(),
+                topology_contract: "single-host-tp1".into(),
+                bootstrap_host: "10.0.0.8".into(),
+                bootstrap_port: 8998,
+                receive_endpoint: "10.0.0.9:5000".into(),
+                tp_size: 1,
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    /// A worker holds its capability in the worker crate's typed form, read from the
+    /// label the message is written into: both readers answer one text alike, for what
+    /// a servicer serializes and for texts no servicer writes.
+    #[test]
+    fn a_capability_label_reads_alike_as_the_message_and_as_the_typed_form() {
+        let mut texts: Vec<String> = ["encoder", "prefill", "decode"]
+            .into_iter()
+            .map(|role| serde_json::to_string(&capability(role)).unwrap())
+            .collect();
+        texts.push(serde_json::to_string(&Capabilities::default()).unwrap());
+        texts.extend(
+            [
+                "{}",
+                r#" {"role":"prefill"} "#,
+                r#"{"version":1,"role":"decode","tp_size":2,"topology_contract":"single-host-tp2"}"#,
+                r#"{"role":"encoder","later":{"a":[1,2]},"ready":true}"#,
+                r#"{"ready":true,"bootstrap_port":65535,"receive_endpoint":"h:1"}"#,
+                r#"{"role":"prefill"}"#,
+                r#"{"Role":"prefill","modelRevision":"r"}"#,
+                "[]",
+                r#"[1,"encoder"]"#,
+                r#"[1,"encoder","r","p","l","d","k","e","t","h",1,"x",1,true]"#,
+                r#"[1,"encoder","r","p","l","d","k","e","t","h",1,"x",1,true,0]"#,
+                r#"["encoder",1]"#,
+                r#"{"version":"1"}"#,
+                r#"{"version":-1}"#,
+                r#"{"version":1.5}"#,
+                r#"{"version":4294967296}"#,
+                r#"{"role":7}"#,
+                r#"{"role":null}"#,
+                r#"{"ready":"true"}"#,
+                r#"{"tp_size":null}"#,
+                r#"{"bootstrap_port":[1]}"#,
+                r#"{"role":"prefill","role":"decode"}"#,
+                r#"{"role":"prefill"} x"#,
+                r#"{"role":"prefill""#,
+                "",
+                "null",
+                "7",
+                "true",
+                r#""text""#,
+            ]
+            .map(String::from),
+        );
+        let mut held = 0;
+        for text in &texts {
+            let message: Option<Capabilities> = serde_json::from_str(text).ok();
+            let typed = PreparedInputCapability::parse(text);
+            assert_eq!(message.is_some(), typed.is_some(), "{text}");
+            if let (Some(message), Some(typed)) = (&message, &typed) {
+                assert!(reads_alike(message, typed), "{text}");
+            }
+            held += usize::from(typed.is_some());
+        }
+        // Both kinds stand in the corpus: texts that hold a capability and refused ones.
+        assert!(
+            held >= 10 && texts.len() - held >= 10,
+            "{held} of {}",
+            texts.len()
+        );
+    }
+
+    #[test]
+    fn the_pair_rule_refuses_each_fact_that_differs_between_an_encoder_and_a_worker() {
+        type Change = fn(&mut Capabilities);
+        let encoder = capability("encoder");
+        assert!(pair_rule(&encoder, &capability("prefill"), "prefill"));
+        assert!(pair_rule(&encoder, &capability("decode"), "decode"));
+        assert!(!pair_rule(&encoder, &capability("prefill"), "decode"));
+        assert!(!pair_rule(
+            &capability("prefill"),
+            &capability("prefill"),
+            "prefill"
+        ));
+
+        let changes: [(&str, Change); 8] = [
+            ("version", |c| {
+                c.version = VERSION + 1;
+            }),
+            ("topology word", |c| {
+                c.topology_contract = "single-host-tp2".into();
+            }),
+            ("rank count", |c| {
+                c.tp_size = 3;
+            }),
+            ("model revision", |c| {
+                c.model_revision = "revision-b".into();
+            }),
+            ("processor contract", |c| {
+                c.processor_contract = "processor-b".into();
+            }),
+            ("layout", |c| {
+                c.layout_contract = "another-layout".into();
+            }),
+            ("embedding type", |c| {
+                c.embedding_dtype = "float32".into();
+            }),
+            ("embedding backend", |c| {
+                c.embedding_backend = "zmq_to_scheduler".into();
+            }),
+        ];
+        for (fact, change) in changes {
+            for role in ["prefill", "decode"] {
+                // A decode reads no embeddings: its embedding backend is free.
+                let free = fact == "embedding backend" && role == "decode";
+                let mut worker = capability(role);
+                change(&mut worker);
+                assert_eq!(
+                    pair_rule(&encoder, &worker, role),
+                    free,
+                    "{fact} of a {role}"
+                );
+                let mut changed = capability("encoder");
+                change(&mut changed);
+                assert_eq!(
+                    pair_rule(&changed, &capability(role), role),
+                    free,
+                    "{fact} of the encoder for a {role}"
+                );
+            }
+        }
+
+        // The facts of one worker alone are no part of the rule.
+        let mut own = capability("prefill");
+        own.kv_backend = "nixl".into();
+        own.bootstrap_host = "10.0.0.9".into();
+        own.bootstrap_port = 1;
+        own.receive_endpoint = "10.0.0.9:2".into();
+        own.ready = false;
+        assert!(pair_rule(&encoder, &own, "prefill"));
     }
 
     #[test]
@@ -410,5 +903,295 @@ mod tests {
         let last_idx = mutated_suffix.padded_ids.len() - 1;
         mutated_suffix.padded_ids[last_idx] = 999_999;
         assert!(validate_manifest(&mutated_suffix, &binding, Limits::default()).is_err());
+    }
+
+    /// Lay one fixed attempt over `media` (each reference with its detail
+    /// hint) on one selected encoder, which every part names, and compare the
+    /// bytes of the control and of each encode request with `control` and
+    /// `parts`.
+    fn assert_laid_bytes(media: &[PreparedMedia], control: &[u8], parts: &[&[u8]]) {
+        let (_, named) = assert_laid_bytes_on(&["10.0.0.9:5000"], media, control, parts);
+        assert!(named.iter().all(|encoder| *encoder == 0));
+    }
+
+    /// Lay one fixed attempt over `media` on the selected `encoders` and
+    /// compare the bytes of the control and of each encode request with
+    /// `control` and `parts`. It answers the control read back from its bytes
+    /// and the encoder each part names.
+    fn assert_laid_bytes_on(
+        encoders: &[&str],
+        media: &[PreparedMedia],
+        control: &[u8],
+        parts: &[&[u8]],
+    ) -> (PrefillStart, Vec<usize>) {
+        let attempt = PreparedAttempt {
+            prefill_rid: "attempt-p",
+            decode_rid: "attempt-d",
+            timeout: Duration::from_millis(1_500),
+            rendezvous: DisaggregatedParams {
+                bootstrap_host: "prefill.service".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: 17,
+            },
+            model_revision: "weights".into(),
+            processor_contract: "qwen3-vl".into(),
+            prefill_host: "10.0.0.8",
+            encoder_receive_endpoints: encoders
+                .iter()
+                .map(|endpoint| (*endpoint).to_owned())
+                .collect(),
+        };
+        let mut generation = GenerateRequest {
+            request_id: "client".into(),
+            mm_inputs: Some(Default::default()),
+            extra_mm_inputs: vec![Default::default()],
+            ..Default::default()
+        };
+        let sent = attempt.lay_on(&mut generation, media.iter().cloned());
+        assert_eq!(generation.request_id, "client");
+        assert!(generation.mm_inputs.is_none() && generation.extra_mm_inputs.is_empty());
+        assert_eq!(generation.prepared_control, control);
+        let laid = PrefillStart::decode(control).unwrap();
+        validate_binding(laid.binding.as_ref().unwrap()).unwrap();
+        let named = sent.iter().map(|part| part.encoder).collect();
+        let sent: Vec<Vec<u8>> = sent
+            .iter()
+            .map(|part| part.request.encode_to_vec())
+            .collect();
+        assert_eq!(sent, parts);
+        (laid, named)
+    }
+
+    /// One laid part: the encoder index, the modality, the items, the part
+    /// index, the part count and the item options.
+    type PartRow = (usize, String, Vec<String>, u32, u32, Vec<String>);
+
+    /// Lay one fixed attempt over `media` on `encoders` selected encoders and
+    /// answer its control and, a part, the encoder index, the modality, the
+    /// items, the part index, the part count and the item options.
+    fn laid_parts(encoders: usize, media: Vec<PreparedMedia>) -> (PrefillStart, Vec<PartRow>) {
+        let attempt = PreparedAttempt {
+            prefill_rid: "attempt-p",
+            decode_rid: "attempt-d",
+            timeout: Duration::from_millis(1_500),
+            rendezvous: DisaggregatedParams {
+                bootstrap_host: "prefill.service".into(),
+                bootstrap_port: 8998,
+                bootstrap_room: 17,
+            },
+            model_revision: "weights".into(),
+            processor_contract: "qwen3-vl".into(),
+            prefill_host: "10.0.0.8",
+            encoder_receive_endpoints: (0..encoders)
+                .map(|index| format!("e{index}:5000"))
+                .collect(),
+        };
+        let mut generation = GenerateRequest::default();
+        let parts = attempt
+            .lay_on(&mut generation, media)
+            .into_iter()
+            .map(|part| {
+                (
+                    part.encoder,
+                    part.request.modality,
+                    part.request.mm_items,
+                    part.request.part_idx,
+                    part.request.num_parts,
+                    part.request
+                        .item_options
+                        .into_iter()
+                        .map(|option| option.detail)
+                        .collect(),
+                )
+            })
+            .collect();
+        let control = PrefillStart::decode(generation.prepared_control.as_slice()).unwrap();
+        (control, parts)
+    }
+
+    /// Over several selected encoders each modality is split into contiguous
+    /// balanced chunks in encoder order, the image parts first; a single
+    /// video beside fewer image chunks than encoders takes the first encoder
+    /// with no image; an encoder with no item gets no part and no place in
+    /// the control; the control lists the encoders only where more than one
+    /// takes a part, and the counts of a modality only where it is present;
+    /// the item options are told a part.
+    #[test]
+    fn an_attempt_over_several_encoders_splits_each_modality_in_their_order() {
+        let image = |url: &str, detail| PreparedMedia::Image {
+            url: url.to_owned(),
+            detail,
+        };
+        let video = |url: &str| PreparedMedia::Video {
+            url: url.to_owned(),
+        };
+        let words = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let (control, parts) = laid_parts(
+            3,
+            vec![
+                image("a", Some(PreparedDetail::Low)),
+                image("b", None),
+                video("v"),
+                image("c", None),
+                image("d", None),
+            ],
+        );
+        assert_eq!(
+            parts,
+            [
+                (
+                    0,
+                    "image".to_owned(),
+                    words(&["a", "b"]),
+                    0,
+                    4,
+                    words(&["low", ""])
+                ),
+                (1, "image".to_owned(), words(&["c"]), 1, 4, vec![]),
+                (2, "image".to_owned(), words(&["d"]), 2, 4, vec![]),
+                (0, "video".to_owned(), words(&["v"]), 3, 4, vec![]),
+            ]
+        );
+        assert_eq!(control.encoder_receive_endpoint, "e0:5000");
+        assert_eq!((control.image_count, control.video_count), (4, 1));
+        assert_eq!(
+            control.encoder_receive_endpoints,
+            ["e0:5000", "e1:5000", "e2:5000"]
+        );
+        assert_eq!(control.encoder_image_counts, [2, 1, 1]);
+        assert_eq!(control.encoder_video_counts, [1, 0, 0]);
+
+        let (control, parts) = laid_parts(3, vec![video("v"), image("a", None)]);
+        assert_eq!(
+            parts,
+            [
+                (0, "image".to_owned(), words(&["a"]), 0, 2, vec![]),
+                (1, "video".to_owned(), words(&["v"]), 1, 2, vec![]),
+            ]
+        );
+        assert_eq!(control.encoder_receive_endpoints, ["e0:5000", "e1:5000"]);
+        assert_eq!(control.encoder_image_counts, [1, 0]);
+        assert_eq!(control.encoder_video_counts, [0, 1]);
+
+        let (control, parts) = laid_parts(2, vec![video("v"), video("w")]);
+        assert_eq!(
+            parts,
+            [
+                (0, "video".to_owned(), words(&["v"]), 0, 2, vec![]),
+                (1, "video".to_owned(), words(&["w"]), 1, 2, vec![]),
+            ]
+        );
+        assert_eq!(control.encoder_receive_endpoints, ["e0:5000", "e1:5000"]);
+        assert!(control.encoder_image_counts.is_empty());
+        assert_eq!(control.encoder_video_counts, [1, 1]);
+
+        let (control, parts) = laid_parts(3, vec![image("a", Some(PreparedDetail::High))]);
+        assert_eq!(
+            parts,
+            [(0, "image".to_owned(), words(&["a"]), 0, 1, words(&["high"]))]
+        );
+        assert_eq!(control.encoder_receive_endpoint, "e0:5000");
+        assert!(control.encoder_receive_endpoints.is_empty());
+        assert!(control.encoder_image_counts.is_empty() && control.encoder_video_counts.is_empty());
+    }
+
+    /// The control and the encode requests of one attempt, to the byte:
+    /// images and a video with a low detail among them, images that name no
+    /// low or high detail, a video alone, and an image with a high detail.
+    /// The binding each control carries passes the validator of this module.
+    #[test]
+    fn an_attempt_lays_its_control_and_its_encode_requests_to_the_byte() {
+        const A: &str = "https://example.test/a.png";
+        const C: &str = "https://example.test/c.png";
+        const D: &str = "data:image/png;base64,AAAA";
+        const V: &str = "https://example.test/v.mp4";
+        let image = |url: &str, detail| PreparedMedia::Image {
+            url: url.to_owned(),
+            detail,
+        };
+        let video = |url: &str| PreparedMedia::Video {
+            url: url.to_owned(),
+        };
+        assert_laid_bytes(
+            &[
+                image(A, Some(PreparedDetail::Low)),
+                video(V),
+                image(D, Some(PreparedDetail::Auto)),
+                image(C, None),
+            ],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x030\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/a.png\x0a\x1adata:image/png;base64,AAAA\x0a\x1ahttps://example.test/c.png\x12\x16attempt-p_local_part_0\x18\x02*\x0810.0.0.8:\x05\x0a\x03low:\x06\x0a\x04auto:\x00B\x05image",
+                b"\x0a\x1ahttps://example.test/v.mp4\x12\x16attempt-p_local_part_1\x18\x02 \x01*\x0810.0.0.8B\x05video",
+            ],
+        );
+        assert_laid_bytes(
+            &[image(D, Some(PreparedDetail::Auto)), image(C, None)],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x02",
+            &[
+                b"\x0a\x1adata:image/png;base64,AAAA\x0a\x1ahttps://example.test/c.png\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8B\x05image",
+            ],
+        );
+        assert_laid_bytes(
+            &[video(V)],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:50000\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/v.mp4\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8B\x05video",
+            ],
+        );
+        assert_laid_bytes(
+            &[image(A, Some(PreparedDetail::High))],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x01",
+            &[
+                b"\x0a\x1ahttps://example.test/a.png\x12\x16attempt-p_local_part_0\x18\x01*\x0810.0.0.8:\x06\x0a\x04highB\x05image",
+            ],
+        );
+    }
+
+    /// The control and the encode requests of one attempt over three selected
+    /// encoders, to the byte. Beside what a single encoder gets, the control
+    /// lists the endpoint of each encoder and how many images and videos each
+    /// takes; the three lists read back from its bytes, and each part names
+    /// the encoder it goes to.
+    #[test]
+    fn an_attempt_over_several_encoders_lays_its_control_and_its_encode_requests_to_the_byte() {
+        let image = |url: &str, detail| PreparedMedia::Image {
+            url: url.to_owned(),
+            detail,
+        };
+        let (control, named) = assert_laid_bytes_on(
+            &["10.0.0.9:5000", "10.0.0.10:5000", "10.0.0.11:5000"],
+            &[
+                image("https://example.test/a.png", Some(PreparedDetail::Low)),
+                PreparedMedia::Video {
+                    url: "https://example.test/v.mp4".to_owned(),
+                },
+                image("data:image/png;base64,AAAA", Some(PreparedDetail::Auto)),
+                image("https://example.test/c.png", None),
+                image("https://example.test/b.png", None),
+            ],
+            b"\x08\x01\x10\xdc\x0b\x1a\x5c\x0a\x09attempt-p\x12\x09attempt-d\x1a\x16\x0a\x0fprefill.service\x10\xa6F\x18\x11\x22\x19sglang_native_manifest_v1*\x08qwen3-vl2\x07weights\x22\x0d10.0.0.9:5000(\x040\x01:\x0d10.0.0.9:5000:\x0e10.0.0.10:5000:\x0e10.0.0.11:5000B\x03\x02\x01\x01J\x03\x01\x00\x00",
+            &[
+                b"\x0a\x1ahttps://example.test/a.png\x0a\x1adata:image/png;base64,AAAA\x12\x16attempt-p_local_part_0\x18\x04*\x0810.0.0.8:\x05\x0a\x03low:\x06\x0a\x04autoB\x05image",
+                b"\x0a\x1ahttps://example.test/c.png\x12\x16attempt-p_local_part_1\x18\x04 \x01*\x0810.0.0.8B\x05image",
+                b"\x0a\x1ahttps://example.test/b.png\x12\x16attempt-p_local_part_2\x18\x04 \x02*\x0810.0.0.8B\x05image",
+                b"\x0a\x1ahttps://example.test/v.mp4\x12\x16attempt-p_local_part_3\x18\x04 \x03*\x0810.0.0.8B\x05video",
+            ],
+        );
+        assert_eq!(named, [0, 1, 2, 0]);
+        assert_eq!(control.encoder_receive_endpoint, "10.0.0.9:5000");
+        assert_eq!((control.image_count, control.video_count), (4, 1));
+        assert_eq!(
+            control.encoder_receive_endpoints,
+            ["10.0.0.9:5000", "10.0.0.10:5000", "10.0.0.11:5000"]
+        );
+        assert_eq!(control.encoder_image_counts, [2, 1, 1]);
+        assert_eq!(control.encoder_video_counts, [1, 0, 0]);
     }
 }

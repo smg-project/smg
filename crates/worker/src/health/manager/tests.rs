@@ -183,7 +183,10 @@ use http::{header::AUTHORIZATION, HeaderMap};
 
 use super::*;
 use crate::{
-    connection::engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::{
+        engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+        http_client::LazyHttpClient,
+    },
     health::circuit_breaker::CircuitState,
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
@@ -1453,6 +1456,54 @@ async fn a_timeout_past_the_clock_leaves_the_other_workers_probed() {
     manager.shutdown().await;
 }
 
+/// A worker its host built no client for does not stop the loop: its probe
+/// fails with the cause, which demotes it at its threshold as any failed
+/// probe does, and a worker registered after it is probed on its own
+/// interval.
+#[tokio::test]
+async fn a_worker_with_no_client_leaves_the_other_workers_probed() {
+    let serving = Arc::new(AtomicBool::new(true));
+    let near_hits = Arc::new(AtomicUsize::new(0));
+    let near_url = start_health_stub(serving.clone(), near_hits.clone()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut manager = manager_over(&registry);
+    let start = tokio::time::Instant::now();
+
+    let mut unasked = BasicWorkerBuilder::new("http://engine-a.invalid:8000")
+        .worker_type(WorkerType::Regular)
+        .health_config(HealthCheckConfig {
+            success_threshold: 1,
+            failure_threshold: 1,
+            timeout_secs: 1,
+            check_interval_secs: 1,
+            disable_health_check: false,
+            drain_settle_secs: 0,
+        })
+        .build();
+    unasked.http_client = Arc::new(LazyHttpClient::unbuildable());
+    let unasked: Arc<dyn Worker> = Arc::new(unasked);
+    unasked.set_status(WorkerStatus::Ready);
+    registry.register(unasked.clone()).unwrap();
+    wait_until(
+        start + Duration::from_secs(5),
+        "the failed probe of the worker with no client did not demote it",
+        || unasked.status() == WorkerStatus::NotReady,
+    )
+    .await;
+    registry
+        .register(probed_worker_with(&near_url, ConnectionMode::Http, 1, 1))
+        .unwrap();
+
+    wait_until(
+        start + Duration::from_secs(10),
+        "the worker registered after it was not probed on its interval",
+        || near_hits.load(Ordering::SeqCst) >= 2,
+    )
+    .await;
+
+    manager.shutdown().await;
+}
+
 /// A deadline whose sum the clock cannot hold is put thirty years out: the
 /// worker keeps its slot, and the slot is never due.
 #[test]
@@ -2561,6 +2612,61 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
 
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0].url, "http://10.130.99.80:30000");
+}
+
+/// With more workers due than probe slots are free, the slots go to the
+/// workers that have been due longest, so a worker a full round left out
+/// is probed in the next one. Taken in map order, the same workers filled
+/// every round and the rest were never probed.
+#[tokio::test]
+async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let start = tokio::time::Instant::now();
+    let left_out = 16;
+    let mut next_check = HashMap::new();
+    for i in 0..MAX_CONCURRENT_HEALTH_PROBES + left_out {
+        let worker_id = registry
+            .register(make_worker(&format!("http://worker-{i}:1"), 2, 3))
+            .unwrap();
+        next_check.insert(worker_id, start);
+    }
+    let config = test_config();
+    let mut in_flight = HashSet::new();
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+
+    let first_round = start + Duration::from_secs(1);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        first_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    // Every probe of the first round has ended and every worker is due
+    // again: the workers of that round since their interval passed, the
+    // workers it left out since the start.
+    let probed_first = std::mem::take(&mut in_flight);
+    let second_round = first_round + Duration::from_secs(60);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        second_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    let never_probed = next_check
+        .keys()
+        .filter(|worker_id| !probed_first.contains(*worker_id) && !in_flight.contains(*worker_id))
+        .count();
+    assert_eq!(never_probed, 0, "workers that no round has probed");
 }
 
 /// Under the discovery default, a failed static or API-added worker is
