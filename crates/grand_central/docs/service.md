@@ -489,6 +489,9 @@ let placement = asked.place(&request)?;
 **What the host decides itself.**
 
 - The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
+- `Asked::unavailable` says why no answer came, and is read ahead of `place`. It answers the link's own `DecisionUnavailable`, a record that may grow.
+- Its causes: a late answer, an ended session or none, the controller's refusal under its code, a request the link did not send.
+- It answers `None` for an answer that is held, and for a request the call does not ask.
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.

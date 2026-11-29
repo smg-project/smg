@@ -20,11 +20,11 @@ use crate::{
     service::{
         client::{
             tests::{poll, Peer},
-            Link,
+            DecisionUnavailable as Unavailable, Error, Link,
         },
         proto::{
-            self, completed::Class, decide_answer::Answer, decision::Outcome as Told,
-            gateway_frame::Frame, released::Reason,
+            self, busy::Reason as BusyReason, completed::Class, decide_answer::Answer,
+            decision::Outcome as Told, gateway_frame::Frame, released::Reason,
         },
     },
     store::{EncodeHandoff, MemoryStore, Reachability, Registrant, WorkerFacts},
@@ -492,6 +492,167 @@ async fn the_host_decides_where_its_controller_gives_no_answer() {
     let asked = host.ask(&host.request()).await;
     let placement = asked.place(&host.request()).expect("a placement");
     assert!(host.decided_itself(&placement));
+}
+
+/// A host reads why its controller gave no answer, ahead of the second
+/// half and as its link said it: the controller's own refusal under its
+/// reason and with the wait it names, an answer nobody can read, an answer
+/// that did not come within the wait, an ask under an id still in flight,
+/// a stream with no credit left, and a session that ended under the ask.
+/// The host's engine decides each.
+#[tokio::test(start_paused = true)]
+async fn a_host_reads_why_its_controller_gave_no_answer() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let busy = Answer::Busy(proto::Busy {
+        reason: BusyReason::QueueDepth.into(),
+        retry_after_micros: 700,
+    });
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    let cause = asked.unavailable();
+    let told = |busy: &proto::Busy| (busy.reason(), busy.retry_after_micros);
+    assert!(
+        matches!(cause, Some(Unavailable::Busy(busy)) if told(busy) == (BusyReason::QueueDepth, 700)),
+        "{cause:?}"
+    );
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert!(host.decided_itself(&placement));
+
+    let unread = Answer::Decision(proto::Decision::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), unread).await;
+    let cause = asked.unavailable();
+    assert!(
+        matches!(cause, Some(Unavailable::Unsent(Error::NoDecision(_)))),
+        "{cause:?}"
+    );
+
+    // No answer within the wait: the link's own bound ends the ask, and
+    // its id stays taken until its answer comes.
+    let late = timeout(PATIENCE, host.ask(&host.request()));
+    let asked = late.await.expect("the wait ends the ask");
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
+    let asked = host.ask(&host.request()).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::InFlight)));
+    // Three asks left on a stream of three: the next has no credit.
+    let other = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..host.request()
+    };
+    let asked = host.ask(&other).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::NoCredit)));
+    let placement = asked.place(&other).expect("a placement");
+    assert!(host.decided_itself(&placement));
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let mut ask = pin!(host.ask(&host.request()));
+    assert!(poll(ask.as_mut()).is_pending(), "the ask waits");
+    peer.end_session().await;
+    let asked = timeout(PATIENCE, ask).await.expect("the end ends the ask");
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert!(host.decided_itself(&placement));
+}
+
+/// What keeps an ask from leaving is read as its cause, the same way: a
+/// hard demand the session's protocol does not state, a wait of no time,
+/// and no session on the link. An answer that is held states no cause,
+/// whatever it says and whether or not a target of it holds. Neither does
+/// a request the call asks no controller of by its own rule, whatever the
+/// link's state: a request over no list, and an encode request with items
+/// that names its worker.
+#[tokio::test(start_paused = true)]
+async fn what_keeps_an_ask_from_leaving_is_read_as_its_cause() {
+    let mut old = Peer::speaking(1, 1);
+    old.read_hello().await;
+    let host = Host::new(3, &old);
+    let demanding = PlaceRequest {
+        demands: Demands {
+            vision: true,
+            ..Demands::default()
+        },
+        ..host.request()
+    };
+    let asked = host.ask(&demanding).await;
+    let cause = asked.unavailable();
+    let unstated = Error::OutOfRange("constraints.demands");
+    assert!(
+        matches!(cause, Some(Unavailable::Unsent(error)) if error.to_string() == unstated.to_string()),
+        "{cause:?}"
+    );
+    assert!(poll(pin!(old.requests.next())).is_pending(), "nothing sent");
+
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let pair = PairHost::of(preset("consistent_hashing"), 2, 2, &peer);
+    let host = &pair.host;
+    let (link, objects) = (&host.link, &host.objects);
+    let no_wait = host
+        .engine
+        .place_asked(link, objects, &host.request(), Duration::ZERO);
+    assert!(matches!(
+        no_wait.await.unavailable(),
+        Some(Unavailable::Late)
+    ));
+
+    let queued = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Queue(proto::Queue::default())),
+        ..proto::Decision::default()
+    });
+    let (_, asked) = host.asked(&mut peer, &host.request(), queued).await;
+    assert!(asked.unavailable().is_none(), "its queue is an answer");
+    let told = pick_of(&[WorkerId(999)]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    assert!(asked.unavailable().is_none(), "a pick is an answer");
+    let own = host
+        .engine
+        .place(&host.request())
+        .map(|placed| placed.profile);
+    let placed = asked.place(&host.request()).map(|placed| placed.profile);
+    assert_eq!(placed, own, "none of its targets holds");
+    assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+
+    // The call's own rule states no cause, with a session and with none.
+    let no_list = PlaceRequest::of(MODEL, WorkerLists::None);
+    assert!(host.ask(&no_list).await.unavailable().is_none());
+    let three = EncodeLists::of(
+        pair.lists(&Open),
+        pair.encoders.lent(),
+        &[HANDS; 2],
+        &[1, 1],
+    );
+    let keys = [Identity::NONE];
+    let headers = [(target::TARGET, "1")];
+    let naming = PlaceRequest {
+        request_id: Some(ID),
+        headers: &headers,
+        encode: Some(EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        }),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    assert!(host.ask(&naming).await.unavailable().is_none());
+    assert!(
+        poll(pin!(peer.requests.next())).is_pending(),
+        "neither left"
+    );
+
+    peer.end_session().await;
+    let asked = host.ask(&host.request()).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+    assert!(host.ask(&no_list).await.unavailable().is_none());
+    assert!(host.ask(&naming).await.unavailable().is_none());
+    // The same items under no number are a request the call asks.
+    let no_header: [(&str, &str); 0] = [];
+    let unnamed = PlaceRequest {
+        headers: &no_header,
+        ..naming
+    };
+    let asked = host.ask(&unnamed).await;
+    assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
 }
 
 /// An answer dropped unplaced gives its lease up, as a guard dropped with
