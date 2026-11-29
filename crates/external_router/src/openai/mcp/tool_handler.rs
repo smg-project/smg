@@ -151,8 +151,10 @@ impl FunctionCallInProgress {
     /// delta filled: an upstream may close a call without streaming its
     /// arguments. What the deltas wrote is left as it stands.
     fn lay_closing_arguments(&mut self, arguments: Option<&str>) {
-        if let Some(arguments) = arguments.filter(|_| self.arguments_buffer.is_empty()) {
-            self.arguments_buffer.push_str(arguments);
+        if self.arguments_buffer.is_empty() {
+            if let Some(arguments) = arguments {
+                self.arguments_buffer.push_str(arguments);
+            }
         }
     }
 
