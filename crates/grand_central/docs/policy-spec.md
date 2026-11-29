@@ -269,6 +269,7 @@ In this build a spec that states `match.prompt_tokens` is refused where it also 
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
 | A binding with `sessions`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
+| A binding with `override: allowed`. | `bindings[N].override` |
 | A profile with `prefix-affinity`, `warmup-slice` or `consistent-hash`. | `profiles.NAME` |
 
 ### Overload
@@ -623,6 +624,8 @@ A request that names no profile is decided by `chat`.
 - An empty name names no profile, and so does the binding's own profile's name.
 - A placement and a kept decision name the profile that decided.
 - The word belongs to the `single` plan. A spec that says `override: allowed` under `pd-pair` or `epd` is refused.
+- A spec that states `match.prompt_tokens` refuses the word too.
+- For a binding that says the word, the engine tells its host every profile's needs. A named request reads what its profile reads.
 - Such a spec is validated once more for each other profile when it is applied. A spec without the word pays nothing.
 
 **Who can name a profile today.**

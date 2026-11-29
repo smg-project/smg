@@ -548,6 +548,8 @@ const SESSIONS_BESIDE_A_REQUEST_MATCH: &str =
     "a sessions rule in a document that matches by a prompt's size";
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a prompt's size";
+const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
+    "a profile a request names in a document that matches by a prompt's size";
 const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a prompt's size";
 
@@ -556,8 +558,9 @@ const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
 /// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin and a shadow's word. So each of the four is refused there,
-/// by its own path, on every binding of the document.
+/// rule's pin, a shadow's word and the binding a named profile stands in.
+/// So each of the five is refused there, by its own path, on every binding
+/// of the document.
 fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
     let beside = [
         (
@@ -576,6 +579,11 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
+        (
+            "override",
+            b.profile_override == Override::Allowed,
+            OVERRIDE_BESIDE_A_REQUEST_MATCH,
+        ),
     ];
     for (field, stated, what) in beside {
         if stated {
@@ -1379,8 +1387,9 @@ impl PolicySpec {
             }));
         }
         // The built bindings whose document sheds a pool the overload veto
-        // empties, by their place in `bindings`.
-        let mut sheds = Vec::new();
+        // empties, and those whose request may name its profile, by their
+        // place in `bindings`.
+        let (mut sheds, mut overridden) = (Vec::new(), Vec::new());
         for (index, binding) in self.bindings.iter().enumerate() {
             let cx = BindingContext {
                 index,
@@ -1401,6 +1410,9 @@ impl PolicySpec {
                     .is_some_and(|overload| overload.shed_when_all_vetoed)
                 {
                     sheds.push(bindings.len());
+                }
+                if binding.profile_override == Override::Allowed {
+                    overridden.push(bindings.len());
                 }
                 bindings.push(built);
             }
@@ -1442,6 +1454,9 @@ impl PolicySpec {
         }
         for at in keyed {
             engine.places_by_key(at);
+        }
+        for at in overridden {
+            engine.allow_override(at);
         }
         // Each built binding stands at its place in the document: the
         // deferred check above passed.

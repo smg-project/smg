@@ -209,6 +209,8 @@ that decides it. The validator takes the word in the build of a host that says i
 that binding's profile written as that one, over the same stage objects and the same session
 table. A request that names the profile is decided under it (`InProcess::place_overriding`),
 so every step of its decision reads one profile. `InProcess::place` reads none of it.
+A named request reads what its profile reads. So for such a binding the engine's `needs_for`,
+`needs_for_phase` and `needs_rows` hold every profile's needs.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an
 id. Of any other it keeps a table of the ids its bindings name: a request's id finds its own
 bindings there. The engine then reads those bindings and the patterns' alone, in document order,
@@ -4495,7 +4497,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by prompt size (`match.prompt_tokens`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key or shadow, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states the field beside one of those is refused as not in this build, by the path of what stands beside it |
+| Bindings by prompt size (`match.prompt_tokens`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key, shadow or `override: allowed`, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states the field beside one of those is refused as not in this build, by the path of what stands beside it |
 | Bindings by tenant, priority, header, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
 | `canary`, an `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | A request that names its profile (`override: allowed`) | **[partly]** | built under the `single` plan for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); an SMG gateway and the stock controller hand none yet, and each refuses the document as before; refused under `pd-pair` and `epd` |

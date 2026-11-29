@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    document::spec::Override,
+    document::spec::{Override, SpecError},
     engine::{decision::PROFILE_OVERRIDE, in_process::single::ID_RUN},
     tracking::lease::LeaseId,
 };
@@ -423,4 +423,80 @@ fn one_run_of_lease_ids_serves_the_profiles_a_threads_requests_name() {
     }
     let taken = engine.leases.0.load(atomic::Ordering::Relaxed);
     assert_eq!(taken, LeaseId::OWN + ID_RUN, "eight ids of one run");
+}
+
+/// The spec in force says what a named request reads. A binding that says
+/// `override: allowed` lets a request name any profile of the spec, so the
+/// engine answers for the binding with every profile's needs: for a model
+/// and a phase, for a phase, and in the binding's rows. Here the binding's
+/// own profile reads nothing of a prompt, and the `cache_aware` preset's
+/// profile beside it reads who holds one. The same spec with the binding
+/// locked says its own profile's needs alone.
+#[test]
+fn the_spec_in_force_says_what_a_named_request_reads() {
+    let document = |word: Override| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+        document.generation = 1;
+        let first = spec(r#"{ "profile": "first" }"#).profiles.remove("first");
+        let first = first.expect("the profile that takes the first worker");
+        document.profiles.insert("first".to_owned(), first);
+        document.bindings[0].profile = Some("first".to_owned());
+        document.bindings[0].profile_override = word;
+        naming(&document)
+    };
+    // What the spec in force answers for the binding, and its profiles'
+    // needs: the binding's own, and every profile's.
+    let said = |host: &InProcess| {
+        let in_force = host.in_force();
+        let engine = in_force.spec.engine();
+        let rows = engine.needs_rows();
+        let row = rows.iter().find(|row| row.1 == Phase::Single);
+        let answers = [
+            engine.needs_for(MODEL, Phase::Single),
+            engine.needs_for_phase(Phase::Single),
+            row.map(|row| row.2).unwrap_or_default(),
+        ];
+        let own = engine.binding(MODEL, Phase::Single).expect("the binding");
+        let own = engine.profiles()[usize::from(own.profile)].needs();
+        let profiles = engine.profiles().iter();
+        let every = profiles.fold(Needs::default(), |all, profile| all.or(profile.needs()));
+        (answers, own, every)
+    };
+
+    let (answers, own, every) = said(&document(Override::Allowed));
+    assert!(every.affinity && !own.affinity, "{every:?} beside {own:?}");
+    assert_eq!(answers, [every; 3], "every profile the request could name");
+
+    let (answers, own, _) = said(&document(Override::Locked));
+    assert_eq!(answers, [own; 3], "the binding's own profile alone");
+}
+
+/// A spec that matches by a prompt's size refuses the word, by the word's
+/// own path, on whichever binding says it. The engine finds the binding a
+/// named profile stands in by the request's model alone, and under such a
+/// spec a request's size chooses its binding. The same binding in a spec
+/// that states no request field is taken.
+#[test]
+fn a_spec_that_matches_by_a_prompts_size_refuses_the_word() {
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let validated = |bindings: &str| AppliedSpec::validate_in(&spec(bindings), &catalog, &[]);
+    let sized = r#""match": { "model": "m", "prompt_tokens": { "min": 1 } }, "profile": "first""#;
+    let allowed = r#"{ "profile": "turns", "override": "allowed" }"#;
+    for (bindings, path) in [
+        (format!("{{ {sized} }}, {allowed}"), "bindings[1].override"),
+        (
+            format!(r#"{{ {sized}, "override": "allowed" }}"#),
+            "bindings[0].override",
+        ),
+    ] {
+        assert_eq!(
+            validated(&bindings).err(),
+            Some(SpecError::NotInBuild {
+                path: path.to_owned(),
+                what: "a profile a request names in a document that matches by a prompt's size",
+            }),
+            "{bindings}"
+        );
+    }
+    assert!(validated(allowed).is_ok());
 }

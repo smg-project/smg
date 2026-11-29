@@ -183,7 +183,7 @@ A host can add stages of its own in three ways:
 
 - An SMG gateway that asks a standalone service for its decisions.
 - A binding that matches on a tenant, a priority, a header or labels.
-- A prompt size match in a spec that also has a pair plan, a sessions rule, a routing key, a shadow, or a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
+- A prompt size match in a spec that also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed`, or a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
 - `canary` and `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
