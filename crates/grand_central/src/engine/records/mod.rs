@@ -87,6 +87,7 @@ use smg_worker::{
 };
 
 pub use self::single::decide;
+pub(crate) use self::single::decide_by_canary;
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
     framework::{Engine, Scratch, WholeRows},

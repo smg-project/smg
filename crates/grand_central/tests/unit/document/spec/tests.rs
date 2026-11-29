@@ -2522,11 +2522,45 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         })
     );
 
+    // A share of a binding of one profile is decided. Every other canary
+    // is refused by its own path.
+    let canary = r#""canary":{"profile":"q","percent":5}"#;
+    let taken = spec_with_binding(&format!(r#"{{"profile":"p",{canary}}}"#));
+    assert_eq!(taken.validate().err(), None);
     assert_eq!(
         not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","percent":5}}"#
+            r#"{"profile":"p","canary":{"profile":"q","tenants":["acme"]}}"#
         )),
-        ("bindings[0].canary".to_string(), "the canary binding")
+        (
+            "bindings[0].canary.tenants".to_string(),
+            "a canary by tenants"
+        )
+    );
+    let pair =
+        format!(r#"{{"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},{canary}}}"#);
+    assert_eq!(
+        not_in_build(&spec_with_binding(&pair)),
+        (
+            "bindings[0].canary".to_string(),
+            "a canary under a pair plan"
+        )
+    );
+    // A shadow names a profile no binding decides by: a third one.
+    let mut both = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"r",{canary}}}"#));
+    let third = both.profiles["q"].clone();
+    both.profiles.insert("r".into(), third);
+    assert_eq!(
+        not_in_build(&both),
+        ("bindings[0].canary".to_string(), "a canary beside a shadow")
+    );
+    // A host that makes some lifecycle calls only serves no canary yet.
+    let served = StageRegistry::builtin().without_lifecycle();
+    assert_eq!(
+        taken.validate_in(&served, &[]).err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary".into(),
+            what: "a canary through a served controller",
+        })
     );
     assert_eq!(
         spec_with_binding(
@@ -2563,9 +2597,11 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     assert_eq!(
         not_in_build(&spec_with_binding(
             r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
-        ))
-        .1,
-        "the canary binding"
+        )),
+        (
+            "bindings[0].canary.header".to_string(),
+            "a canary by a header"
+        )
     );
 
     // A binding's `override` has a case of its own

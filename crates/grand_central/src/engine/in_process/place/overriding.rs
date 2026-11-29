@@ -8,7 +8,9 @@
 //! document by a single request's own road ([`super::single`]). So every
 //! step of its decision reads one profile, and its facts are made by the
 //! named profile's word. Its sessions rule, the sources of its routing
-//! value, its overload block and its shadow are the binding's.
+//! value, its overload block and its shadow are the binding's. The
+//! binding's canary is left out of that document: the named profile
+//! decides every request that names it.
 //!
 //! Those documents share the stage objects and the session table of the
 //! document in force. A profile decides with what its stages hold, whichever
@@ -41,13 +43,16 @@ impl InProcess {
     ///   decides the request: as the document in force would decide it
     ///   with that binding's `profile` written as the named one. The
     ///   binding's sessions rule, the sources of its routing value, its
-    ///   overload block and its shadow stay.
+    ///   overload block and its shadow stay. Its canary draws no such
+    ///   request.
     /// - Under a binding that does not say so, the name is ignored: the
     ///   request is placed as [`Self::place`] places it. `locked` is a
     ///   binding's default.
     /// - So is a request that names its binding's own profile, one whose
     ///   name is empty and one no binding takes. So is one over a pair's
-    ///   two lists or an encode request's three.
+    ///   two lists or an encode request's three. The binding's canary
+    ///   draws its share of these, as of any request [`Self::place`]
+    ///   places.
     ///
     /// The call reads the document in force once. The name is looked up in
     /// that document, and the request is decided under it. A document put

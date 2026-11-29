@@ -1417,7 +1417,7 @@
           ]
         },
         "canary": {
-          "description": "A second profile deciding a share of the requests.",
+          "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a shadow's are only counted.",
           "anyOf": [
             {
               "$ref": "#/$defs/CanarySpec"
@@ -1842,7 +1842,7 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile recorded on the lease. Exactly one of `percent`,\n`tenants` and `header` chooses the share.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\na `percent` of a binding of one profile, and refuses every other\ncanary by its path.",
       "type": "object",
       "properties": {
         "profile": {
@@ -1850,7 +1850,7 @@
           "type": "string"
         },
         "percent": {
-          "description": "A share of requests, 0 to 100.",
+          "description": "A share in a hundred, 1 to 100: of the binding's routing keys, and\nof its requests that carry none. A key's requests all fall on one\nside while the share stands.",
           "type": [
             "integer",
             "null"

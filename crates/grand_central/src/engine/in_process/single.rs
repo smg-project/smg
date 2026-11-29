@@ -307,8 +307,16 @@ pub(super) fn noted(
 /// holds no test of it. One form runs the binding's live profile alone
 /// ([`WithoutShadow`]): one call of [`records::decide`] and nothing else.
 /// The other runs the binding's shadow profile behind it
-/// ([`super::with_shadow`]).
+/// ([`super::with_shadow`]). A third runs the binding's canary profile in
+/// the live profile's place ([`super::by_canary`]).
 pub(super) trait WholeDecision {
+    /// Whether a keyed request is answered by the rows its key names
+    /// where they answer, ahead of this decision ([`keys::decide`]). Those
+    /// rows say what the binding's own profile would, so the canary's form
+    /// answers for its key itself. A constant of the form: no decision
+    /// tests it.
+    const KEYED: bool = true;
+
     /// The engine's whole decision over `records`, the records of
     /// `workers`, for the request `facts` state. It is run by reference:
     /// the lookup that names a request's holders takes a decision it may
@@ -322,6 +330,12 @@ pub(super) trait WholeDecision {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision;
+}
+
+/// [`WholeDecision::KEYED`] of `whole`'s form. Its caller's test of it is
+/// of a constant, and compiles to nothing under a form that is keyed.
+const fn keyed_first<W: WholeDecision>(_: &W) -> bool {
+    W::KEYED
 }
 
 /// The whole decision by the live profile alone.
@@ -514,7 +528,15 @@ fn by_facts<const RETRY: bool>(
     // named that target alone: nobody reads the best rows of its trace, and
     // the call sends to its first target or gives the decision up. The
     // keyed entry asks that of `late` where a ring's walk is reached.
-    match keys::decide(engine, records, workers, live, facts, cx, late) {
+    let keyed = if keyed_first(&whole) {
+        keys::decide(engine, records, workers, live, facts, cx, late)
+    } else {
+        // The keyed entry dates the decision. A form that passes it by is
+        // dated here: the lookup below reads its list by that instant.
+        facts.now_micros = live.now_micros();
+        None
+    };
+    match keyed {
         // A pin its rule keeps from the profile: no holder is named for it
         // and nothing is kept of where its prompt went.
         Some(keyed) if !lease_events::stages_hear(&keyed, Side::Single) => keyed,
@@ -536,8 +558,8 @@ fn by_facts<const RETRY: bool>(
             whole.decide(engine, records, workers, live, facts, cx)
         }
         // A profile whose stages read who holds the prompt is named its
-        // rows from the gateway's own data, at the decision's instant the
-        // keyed entry wrote, and its pick can be recorded behind it. Under
+        // rows from the gateway's own data, at the decision's instant
+        // written above, and its pick can be recorded behind it. Under
         // a tree index the prefix of a pick that is named its rows by no
         // tree is recorded nowhere.
         None => overlap::decide_hashed(

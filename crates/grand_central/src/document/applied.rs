@@ -252,9 +252,11 @@ impl AppliedSpec {
     /// `override: allowed`, every profile of the document, in name order.
     ///
     /// A named profile decides its request as `document` would with that
-    /// binding's `profile` written as the named one. So that document is
-    /// validated here, over the same `catalog` and denied headers, once
-    /// for each such binding and each profile but the binding's own.
+    /// binding's `profile` written as the named one and its canary left
+    /// out: a request that names another profile is not the canary's to
+    /// draw. So that document is validated here, over the same `catalog`
+    /// and denied headers, once for each such binding and each profile but
+    /// the binding's own.
     ///
     /// A profile the binding could not name is left out: the validator
     /// refuses the rewritten document. A profile that a binding names as
@@ -291,6 +293,7 @@ impl AppliedSpec {
                     let turned = &mut rewritten.bindings[at];
                     turned.profile = Some(name.clone());
                     turned.profiles.clear();
+                    turned.canary = None;
                     let Ok(built) = rewritten.built(catalog, denied_headers) else {
                         continue;
                     };

@@ -41,7 +41,10 @@
 //! copy of the cell's profile as its binding's shadow, so each decision is
 //! followed by its shadow profile's. `--shadow other` names that shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
-//! under a document that names one. `--other-models N` states `N` other
+//! under a document that names one. `--canary N` names a copy of the
+//! cell's profile as its binding's canary, for `N` in a hundred of the
+//! cell's requests: no request of the cell is then answered by one pick.
+//! `--other-models N` states `N` other
 //! models ahead of the cell's own, each bound to a copy of the cell's
 //! profile under a name of its own: the document then holds `N` more
 //! profiles, as one that gives each model a profile does. No request
@@ -864,6 +867,9 @@ enum Shadowed {
 /// One run, as the switches state it.
 struct Run {
     callers: usize,
+    /// How many in a hundred of the cell's requests a copy of the cell's
+    /// profile decides, as its binding's canary; `0` names none.
+    canary: u64,
     cell: Cell,
     /// The KiB a caller walks before each timed decision; `0` walks none.
     cold_kb: usize,
@@ -900,6 +906,7 @@ const COLD_KB_MOST: u64 = 1 << 20;
 fn run() -> Run {
     let mut run = Run {
         callers: 1,
+        canary: 0,
         cell: Cell::named("round_robin"),
         cold_kb: 0,
         decisions: 1_000_000,
@@ -925,6 +932,7 @@ fn run() -> Run {
         let number = || value.parse::<u64>().expect("a number");
         match switch.as_str() {
             "--callers" => run.callers = number() as usize,
+            "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
             "--cold-kb" => {
                 // Here, where the size is read: the bytes of a greater one
@@ -1229,6 +1237,14 @@ fn main() {
         } else {
             document.bindings[0].shadow = named;
         }
+    }
+    if run.canary != 0 {
+        // A copy of the profile the cell's binding names, as its canary.
+        let live = document.bindings[0].profile.clone();
+        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        document.profiles.insert("twin".to_owned(), twin);
+        let canary = format!(r#"{{"profile":"twin","percent":{}}}"#, run.canary);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
     }
     if run.other_models != 0 {
         // The cell's own binding stands behind the one a shadow of another
