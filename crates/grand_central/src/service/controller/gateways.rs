@@ -881,7 +881,9 @@ impl Gateways {
     /// The end of presences, under the table's lock: what the store holds
     /// for each gateway (its lease records and its vetoes) is let go
     /// through the store's one door for a gone gateway, in one write for
-    /// them all, then the rows go and their decide streams are told.
+    /// them all, then the rows go and their decide streams are told. Each
+    /// lease's stages hear its release there, as the stream rule's grace
+    /// ended it.
     fn end(&self, gone: Vec<(GatewayId, Row)>) {
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
         let leases = self.store.drop_gateways(&gateways);

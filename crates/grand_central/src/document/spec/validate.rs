@@ -437,9 +437,9 @@ struct BindingContext<'a> {
     /// The profiles whose built picker leaves the placement to a sessions
     /// rule ([`Picker::by_assignment`](crate::engine::Picker::by_assignment)), by name.
     by_assignment: &'a [&'a str],
-    /// Whether the host makes the lifecycle's calls
-    /// ([`StageRegistry::makes_lifecycle_calls`]). One that makes some
-    /// only tells a lease's words off a file of leases.
+    /// Whether the host makes the lifecycle's calls by the decision in its
+    /// own hand ([`StageRegistry::makes_lifecycle_calls`]). One that does
+    /// not tells a lease's words off a file of leases.
     lifecycle: bool,
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
@@ -1072,9 +1072,8 @@ const UNTOLD_ON_FILE_EPD: &str =
     "`told` under the epd plan in this build: a file of leases keeps no side's word";
 
 /// Why a sessions rule that keeps what it places from the profile is refused
-/// under the `pd-pair` plan in the build of a host that makes some of the
-/// lifecycle's calls only ([`session_rule`]), as the refusal prints it
-/// behind "is not".
+/// under the `pd-pair` plan in the build of a host whose leases are on file
+/// ([`session_rule`]), as the refusal prints it behind "is not".
 const UNTOLD_ON_FILE: &str =
     "`told` under the pd-pair plan in this build: a file of leases keeps no side's word";
 
@@ -1143,11 +1142,11 @@ fn session_sides(
 /// time for ever sweeps nothing). The rule runs under the `single` plan, and
 /// on the sides of a `pd-pair` plan it covers: each side of a pair's pick states
 /// its own word for whether its stages hear of it. A rule that keeps what
-/// it places from the profile is in the build of a host that makes the
-/// lifecycle's calls (`lifecycle`), which tells each side by the pick in
-/// its hand. It is refused by the field's name in the build of a host that
-/// makes some only: that host tells a lease's words off a file, and its
-/// file keeps no word of a pair's side.
+/// it places from the profile is in the build of a host that holds its
+/// decisions (`lifecycle`), which tells each side by the pick in its
+/// hand. It is refused by the field's name in the build of a host that
+/// tells a lease's words off a file: its file keeps no word of a pair's
+/// side.
 /// Under a cap each side's records carry the count of its key's requests
 /// in flight, as a single's do.
 ///
@@ -1156,7 +1155,7 @@ fn session_sides(
 /// The rule is in both builds where it tells its stages, and under a cap
 /// each side's records carry the count as a pair's do. A rule that keeps
 /// what it places from the profile is refused as under `pd-pair`: by the
-/// field's name, in the build of a host that makes some calls only. Its
+/// field's name, in the build of a host whose leases are on file. Its
 /// reason names the plan it stands under.
 fn session_rule(
     sessions: &SessionsSpec,
@@ -1227,10 +1226,11 @@ impl PolicySpec {
     ///
     /// Every field is checked in shape first; a field this build cannot
     /// honour (a stage, a plan, a matcher or a binding rule of a later step)
-    /// is then refused by name as [`SpecError::NotInBuild`], and so is a
-    /// stage that needs the lifecycle's calls
-    /// ([`crate::stages::Lifecycle::needs_lifecycle`]) under the standalone
-    /// controller, which makes the membership call alone.
+    /// is then refused by name as [`SpecError::NotInBuild`]. A stage that
+    /// needs the lifecycle's calls
+    /// ([`crate::stages::Lifecycle::needs_lifecycle`]) is in every host's
+    /// build: that word's note names the ones the standalone controller
+    /// makes.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,

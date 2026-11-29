@@ -1178,7 +1178,14 @@ impl MemoryStore {
     /// release of a decode still chosen that is named alone: the session
     /// table does, under the verdict the first decision stated, and no
     /// stage.
-    fn apply_frame(&self, at: usize, leases: &mut Leases, key: Key, said: Said, one: &mut OneLoad) {
+    pub(super) fn apply_frame(
+        &self,
+        at: usize,
+        leases: &mut Leases,
+        key: Key,
+        said: Said,
+        one: &mut OneLoad,
+    ) {
         // Read ahead of the door's change, for a release that can end the
         // decode: one that names it, or no side.
         #[cfg(feature = "controller")]

@@ -391,11 +391,12 @@ impl Controller {
     /// connect. A policy document names the stages `catalog` holds: the
     /// stock build's and the ones the host added. One that needs the
     /// lifecycle's calls ([`crate::stages::Lifecycle::needs_lifecycle`]) is
-    /// refused as not in this build: the controller makes the membership call,
-    /// and a stage hears a lease's issue, its dispatch, completion and release
-    /// at its gateway's word and its end at the dispatch deadline or where its
-    /// answer does not leave here, and not yet the end of a lease whose gateway
-    /// was let go.
+    /// served: the controller makes the membership call, and a stage hears a
+    /// lease's issue, its dispatch, completion and release at its gateway's
+    /// word, and its end at the dispatch deadline, where its answer does not
+    /// leave here and where its gateway is let go. One whose sessions rule
+    /// keeps a pair's side from its profile is refused: the controller tells
+    /// a lease's words off its file, which keeps no word of a pair's side.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -410,10 +411,12 @@ impl Controller {
         );
         // The store makes the membership call. A served decision tells a
         // stage of its lease, a gateway's frame of the lease's dispatch,
-        // completion or release, and the dispatch deadline or an answer
-        // that does not leave of its end; no line tells one of a lease
-        // that left with its gateway yet: a stage that needs the calls is
-        // refused by name, never run on state half kept.
+        // completion or release, and the dispatch deadline, an answer that
+        // does not leave or the gateway's own end of the lease's end: a
+        // stage that needs the calls hears every one. Each word is told off
+        // the file of leases, which keeps no word of a pair's side: the
+        // catalog says so, and a sessions rule that keeps a pair's side
+        // from its profile stays refused by name.
         let catalog = Arc::new(catalog.without_lifecycle());
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {

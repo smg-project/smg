@@ -1,6 +1,6 @@
 //! Where a prefill request goes: to its size's owner, or to the least
 //! booked survivor where the most booked stands too far ahead of it.
-//! The preset and a host that makes no lifecycle call stand here too.
+//! The preset and a host whose leases are on file stand here too.
 
 use super::*;
 
@@ -331,30 +331,24 @@ fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     assert_eq!(placed, [2, 0, 1]);
 }
 
+/// The stage and its preset are built by a host that holds its decisions
+/// and by one whose leases are on file, the standalone controller: each
+/// makes the calls the stage needs.
 #[test]
-fn a_host_that_makes_no_lifecycle_call_refuses_the_stage_and_the_preset() {
-    let served = StageRegistry::builtin();
-    let unserved = StageRegistry::builtin().without_lifecycle();
+fn every_host_builds_the_stage_and_the_preset() {
+    let held = StageRegistry::builtin();
+    let on_file = StageRegistry::builtin().without_lifecycle();
     let named: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["bucket"],"pick":"best"}}}"#,
     )
     .expect("a well-formed document");
     let preset = PolicySpec::preset("bucket").expect("the preset's form");
-    for (spec, path) in [
-        (&named, "profiles.p.score[0].bucket"),
-        (&preset, "profiles.bucket.score[0].bucket"),
-    ] {
-        let engine = spec
-            .validate_in(&served, &[])
-            .expect("the host makes the calls");
-        assert!(engine.needs_lifecycle(), "{path}");
-        assert_eq!(
-            spec.validate_in(&unserved, &[]).err(),
-            Some(SpecError::NotInBuild {
-                path: path.to_string(),
-                what: "the lifecycle this stage needs",
-            }),
-            "{path}"
-        );
+    for spec in [&named, &preset] {
+        for catalog in [&held, &on_file] {
+            let engine = spec
+                .validate_in(catalog, &[])
+                .expect("every host makes the calls");
+            assert!(engine.needs_lifecycle());
+        }
     }
 }

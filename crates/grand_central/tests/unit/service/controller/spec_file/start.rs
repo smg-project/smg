@@ -88,9 +88,9 @@ fn a_start_refuses_a_file_it_cannot_run() {
 
 /// A start takes the policy spec a gateway writes for the manual policy on
 /// a pair's two sides of its encode mode. The start checks it as a
-/// controller does: in the stock catalog with no stage that needs the
-/// lifecycle's calls. The spec binds three sides under the manual preset's
-/// rule, which tells its stages.
+/// controller does: in the stock catalog of a host whose leases are on
+/// file. The spec binds three sides under the manual preset's rule, which
+/// tells its stages.
 ///
 /// Under a rule that keeps what it places from the profile the same spec
 /// is refused by that field's name, and the first start's generation

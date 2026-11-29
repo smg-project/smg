@@ -4107,21 +4107,39 @@ impl LeasesStore for MemoryStore {
         let mut sorted = gone.to_vec();
         sorted.sort_unstable();
         let mut released = vec![0_usize; sorted.len()];
-        // Each file's turn in the files' order, one at a time.
+        // A lease that leaves with its gateway is released whole, as the
+        // stream rule's grace ends it, and its engine is told so.
+        let expired = Said::Released(None, ReleaseReason::Expired);
+        let mut handed: Vec<Key> = Vec::new();
+        // Each file's turn in the files' order, one at a time, with
+        // everything handed applied where no thread is at work there.
         for file in 0..self.files.len() {
-            let mut leases = self.turn_of(file);
-            // One pass names the leases of every gateway that goes. Each
-            // then leaves by the file's one end, which gives back the count
-            // it books.
+            let mut leases = self.files[file].take();
+            let acts = self.applied(file, &mut leases);
+            // One pass names the leases of every gateway that goes.
             let ended: Vec<(usize, Key)> = leases
                 .records
                 .keys()
                 .filter_map(|key| sorted.binary_search(&key.0).ok().map(|at| (at, *key)))
                 .collect();
-            for (at, key) in &ended {
-                released[*at] += 1;
-                leases.end(key);
+            // The ends of one file are told under one load of the world.
+            let mut one = turn::OneLoad::default();
+            for (at, key) in ended {
+                released[at] += 1;
+                if acts {
+                    // The lease leaves by the door a frame's release takes:
+                    // its count is given back and its engine is told.
+                    self.apply_frame(file, &mut leases, key, expired, &mut one);
+                } else {
+                    handed.push(key);
+                }
             }
+        }
+        // A file whose decider is at work is told by that thread alone. Its
+        // leases' ends are handed to it with no turn held, and it applies
+        // them at its next take, as it applies a frame ([`Self::hand`]).
+        for (gateway, lease) in handed {
+            self.hand(&Hand::new(gateway), lease, expired);
         }
         // The turn is taken first or not at all, so it is let go here. The
         // gateways' vetoes leave under the health

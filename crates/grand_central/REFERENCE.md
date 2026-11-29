@@ -92,7 +92,6 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A sessions rule under `pd-pair` or `epd` that states `rule_placed: untold`, through the stock controller. Its file of leases keeps no word of a pair's side. In a host's own process a rule runs on both sides of a pair under either plan, or under `pd-pair` on the one side `sides` names.
 - A list of `sides` in a sessions rule under `epd`. The field is the `pd-pair` plan's, and under `epd` a rule covers the pair's two sides.
 - The `best-with-temperature` picker, and three settings of `prefix-affinity`: `decay`, `accounting_ttl_ms` and `spill.uncached_credit`.
-- The `bucket` scorer in the stock controller. The library runs it. The stock controller refuses a document that names it, because it does not yet report every request's end to a stage.
 - The record of sent prefixes on a standby. A standby starts with an empty record.
 - A word to a watcher whose standby is cut off from its leader. A watch at a standby stays open and says nothing while that standby gets no frame of its leader. A watcher cannot tell that silence from no change: it reads `synced` in the `Leader` answer of the replica it watches.
 - The wire's `prompt_text`. A controller does not hash a foreign host's text yet. It answers such a request `Busy`, as before.

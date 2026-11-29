@@ -389,9 +389,11 @@ pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
     pickers: Vec<(&'static str, PickerBuild)>,
-    /// Whether the host makes the lifecycle's calls: a stage that needs
-    /// them ([`crate::stages::Lifecycle::needs_lifecycle`]) is in no other
-    /// build.
+    /// Whether the host makes the lifecycle's calls by the decision in its
+    /// own hand. The standalone controller does not: it tells a lease's
+    /// words off a file of leases, at its gateways' word. Such a file
+    /// keeps no word of a pair's side, so a sessions rule that keeps a
+    /// pair's side from its profile is in no build of that host.
     lifecycle: bool,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
@@ -451,16 +453,19 @@ impl StageRegistry {
         self
     }
 
-    /// The catalog of a host that makes some lifecycle calls only: the
-    /// validator refuses a stage that needs them, by name, as not in this
-    /// build.
+    /// The catalog of a host that tells a lease's words off a file of
+    /// leases, as the standalone controller does: the validator refuses a
+    /// sessions rule that keeps a pair's side from its profile, by the
+    /// field's name. A stage that needs the lifecycle's calls is in its
+    /// build, as in any host's.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn without_lifecycle(mut self) -> Self {
         self.lifecycle = false;
         self
     }
 
-    /// Whether the host makes the lifecycle's calls.
+    /// Whether the host makes the lifecycle's calls by the decision in its
+    /// own hand, and not off a file of leases.
     pub(crate) fn makes_lifecycle_calls(&self) -> bool {
         self.lifecycle
     }
