@@ -853,11 +853,7 @@ async fn the_last_call_out_is_the_one_that_leaves_no_call_let_in() {
 }
 
 #[test]
-fn plain_snapshot_rows_map_to_the_previous_wire_rows() {
-    use crate::document::operator::snapshot::{
-        worker_rows_page, Rows as ReadRows, WorkerRowsQuery,
-    };
-
+fn a_snapshots_rows_are_the_previous_wire_rows() {
     let (store, objects) = (MemoryStore::new(), holder());
     for (key, model) in [
         ("grpc://user:secret@host-a:8000", "a"),
@@ -877,23 +873,15 @@ fn plain_snapshot_rows_map_to_the_previous_wire_rows() {
             };
             let (rows, serving) = objects.rows_serving(&store, &models, limit);
             let expected = legacy_rows(&cut.rows, &models, limit, now);
-            for read in [
-                ReadRows::Shared(Arc::clone(&cut)),
-                ReadRows::Told(rows, serving),
-            ] {
-                let found = worker_rows_page(&asked, read, now);
-                let mapped: Vec<_> = found
-                    .rows
-                    .iter()
-                    .map(|row| super::wire::snapshot_row(row, now))
-                    .collect();
-                assert_eq!((mapped, found.truncated), expected, "{models:?}, {limit}");
+            for read in [Rows::Shared(Arc::clone(&cut)), Rows::Told(rows, serving)] {
+                let found = super::rows(&asked, read, now);
+                assert_eq!(found, expected, "{models:?}, {limit}");
             }
         }
     }
 }
 
-// The wire page that preceded the plain operator rows.
+// The wire page as a snapshot filled it before the rows' shared paging.
 fn legacy_rows(
     cut: &[WorkerRow],
     models: &[String],
