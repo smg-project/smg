@@ -1766,5 +1766,5 @@ pub(super) fn issued(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/engine/in_process/pair/tests/mod.rs"]
+#[path = "../../../../tests/unit/engine/in_process/pair/tests/mod.rs"]
 mod tests;
