@@ -753,9 +753,10 @@ impl QwenVLProcessorBase {
 
     /// Smart resize for Qwen3-style video processors.
     ///
-    /// `TotalVolume` applies the pixel budget to the padded sampled video
-    /// volume (`T * H * W`), while `PerFrame` applies it to each frame's
-    /// spatial area (`H * W`).
+    /// `TotalVolume` applies the pixel budget to the sampled video volume
+    /// (`T * H * W`, with `T` rounded half to even to the temporal patch as
+    /// the reference rounds it), while `PerFrame` applies it to each
+    /// frame's spatial area (`H * W`).
     pub(crate) fn smart_resize_video(
         &self,
         num_frames: usize,
@@ -802,11 +803,18 @@ impl QwenVLProcessorBase {
 
         let (budget_scale, resized_pixels) = match self.config.video_resize_mode {
             QwenVideoResizeMode::TotalVolume => {
-                let padded_frames = num_frames.div_ceil(self.config.temporal_patch_size)
-                    * self.config.temporal_patch_size;
+                // The reference tests the volume with the frame count
+                // rounded half to even to the temporal patch (five frames
+                // count as four), not padded up as the grid is. A clip
+                // shorter than one temporal patch, which the reference
+                // refuses, counts as one patch.
+                let temporal = self.config.temporal_patch_size;
+                let counted_frames =
+                    (round_half_to_even(num_frames as f64 / temporal as f64) as usize * temporal)
+                        .max(temporal);
                 (
                     num_frames as f64,
-                    padded_frames as f64 * h_bar as f64 * w_bar as f64,
+                    counted_frames as f64 * h_bar as f64 * w_bar as f64,
                 )
             }
             QwenVideoResizeMode::PerFrame => (1.0, h_bar as f64 * w_bar as f64),
