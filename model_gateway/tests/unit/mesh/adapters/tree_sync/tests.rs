@@ -1,5 +1,4 @@
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
-use tracing_test::traced_test;
 
 use super::*;
 
@@ -383,8 +382,9 @@ async fn handle_incoming_batch_applies_known_and_skips_unknown() {
 /// address is the one the publishing gateway registered. The tree is still
 /// given it whole, as the key its tenants are held under.
 #[tokio::test]
-#[traced_test]
 async fn a_remote_deltas_lines_name_its_worker_masked() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let mesh = MeshKV::new("node-a".into());
     let tree = Arc::new(MockTreeHandle::default());
     tree.mark_known("model-1", TreeKind::String, 42);
@@ -404,7 +404,7 @@ async fn a_remote_deltas_lines_name_its_worker_masked() {
             worker.to_string()
         )]
     );
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         for message in [
             "applied remote tenant delta against local tree",
             "unknown remote tenant delta hash, requesting repair",
@@ -437,8 +437,9 @@ async fn handle_incoming_batch_ignores_malformed_payload() {
 /// paths with one warning and nothing else: no delta reaches the tree, no
 /// page is published, no repair session is opened.
 #[tokio::test]
-#[traced_test]
 async fn an_undecodable_payload_is_dropped_with_one_warning_on_each_path() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
     let garbage = [Bytes::from_static(b"not-bincode")];
@@ -450,7 +451,7 @@ async fn an_undecodable_payload_is_dropped_with_one_warning_on_each_path() {
 
     assert!(adapter.outstanding_repairs.is_empty());
     assert!(drain_page_publishes(&mesh).is_empty());
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let warnings = lines
             .iter()
             .filter(|line| line.contains("WARN") && line.contains("failed to decode"))

@@ -961,9 +961,10 @@ fn the_bearer_scheme_is_case_insensitive_and_a_short_header_falls_through() {
 /// An upstream at an address with a query whose model list is no JSON:
 /// the line about it does not repeat the query. The HTTP client's text of
 /// a failed body read ends with the request URL too.
-#[tracing_test::traced_test]
 #[tokio::test]
 async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     #[expect(
@@ -989,6 +990,342 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
     server.abort();
 
     assert!(models.is_none());
-    assert!(logs_contain("Failed to parse upstream models"));
-    assert!(!logs_contain("s3cret"));
+    assert!(logs.contain("Failed to parse upstream models"));
+    assert!(!logs.contain("s3cret"));
+}
+
+/// The opt-in lists immutable registration cards, never lazy caller catalogues,
+/// and makes no provider request under either shared or tenant gateway keys.
+#[tokio::test]
+async fn external_inventory_opt_in_uses_registration_cards_without_provider_requests() {
+    let (url, seen) = recording_provider("live-provider").await;
+    let registry = WorkerRegistry::new();
+    register_worker(
+        &registry,
+        "http://local.invalid",
+        vec![ModelCard::new("local")],
+    );
+    let external = external_worker(serde_json::json!({
+        "url": url, "runtime_type": "external", "api_key": "operator-secret",
+        "models": [
+            {"id": "registered-external", "aliases": ["external-alias"],
+             "metadata": {"private": "operator-private-metadata"}},
+            {"id": "local", "provider": "openai"}
+        ]
+    }));
+    registry.register(Arc::clone(&external));
+    let wildcard = external_worker(serde_json::json!({
+        "url": "http://wildcard.invalid", "runtime_type": "external"
+    }));
+    registry.register(Arc::clone(&wildcard));
+    let auth = AuthConfig::with_tenant_keys(
+        Some("shared".into()),
+        &[TenantApiKeyEntry {
+            tenant_id: "red".into(),
+            key: "tenant".into(),
+        }],
+    );
+    let client = http_client();
+    for private in ["tenant-a-private", "tenant-b-private"] {
+        registry.refresh_models(&external, vec![ModelCard::new(private)]);
+        registry.refresh_models(&wildcard, vec![ModelCard::new("wildcard-private")]);
+        for key in ["shared", "tenant"] {
+            for anthropic in [false, true] {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {key}").parse().unwrap(),
+                );
+                if anthropic {
+                    headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+                }
+                for query in [
+                    None,
+                    Some("include_external=false"),
+                    Some("include_external=true"),
+                ] {
+                    let response =
+                        list_models_with(&registry, &client, &auth, &headers, query, rid()).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = json_of(response).await;
+                    let ids: Vec<_> = body["data"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|card| card["id"].as_str().unwrap())
+                        .collect();
+                    let expected = if query == Some("include_external=true") {
+                        vec!["local", "registered-external"]
+                    } else {
+                        vec!["local"]
+                    };
+                    assert_eq!(ids, expected, "{query:?}, anthropic={anthropic}, {body}");
+                    assert!(!body.to_string().contains(private));
+                    assert!(!body.to_string().contains("wildcard-private"));
+                    assert!(!body.to_string().contains("operator-secret"));
+                    assert!(!body.to_string().contains("operator-private-metadata"));
+                    if !anthropic {
+                        assert_eq!(body["data"][0]["owned_by"], "self_hosted");
+                    }
+                }
+                if anthropic {
+                    let response = list_models_with(
+                        &registry,
+                        &client,
+                        &auth,
+                        &headers,
+                        Some("include_external=true&limit=1&after_id=local"),
+                        rid(),
+                    )
+                    .await;
+                    let body = json_of(response).await;
+                    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+                    assert_eq!(body["data"][0]["id"], "registered-external");
+                }
+            }
+        }
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "inventory must never call a provider"
+    );
+}
+
+/// Under the opt-in an external card that names no provider is listed under
+/// its worker's: a provider the worker's spec carries, else the one its
+/// address reads as, the spec's first where both stand. An address is read
+/// for a worker of one card as for a worker of two. A card's own provider
+/// comes before either. A worker with neither leaves its card under
+/// `self_hosted`, as a self-hosted card reads. The Messages shape lists the
+/// same ids and names no provider: each entry is held whole, one of them with
+/// the name and the context length its card registered. The workers whose
+/// spec carries a provider are built from a spec: a worker registered as an
+/// external endpoint carries none today. Every request carries a gateway key:
+/// three workers stand at a provider's real address, and the list dials an
+/// upstream for a caller's own key alone.
+#[tokio::test]
+async fn external_inventory_opt_in_lists_a_card_under_its_workers_provider() {
+    let registry = WorkerRegistry::new();
+    register_worker(
+        &registry,
+        "http://local.invalid",
+        vec![ModelCard::new("self-hosted")],
+    );
+    for spec in [
+        serde_json::json!({
+            "url": "http://from-spec.invalid", "runtime_type": "external", "provider": "anthropic",
+            "models": [{"id": "from-spec"}, {"id": "card-first", "provider": "xai"}]
+        }),
+        serde_json::json!({
+            "url": "https://api.openai.com", "runtime_type": "external",
+            "models": [
+                {"id": "by-address"},
+                {"id": "named", "display_name": "Named By Its Card", "context_length": 4096}
+            ]
+        }),
+        serde_json::json!({
+            "url": "https://api.anthropic.com", "runtime_type": "external",
+            "models": [{"id": "lone-card"}]
+        }),
+        serde_json::json!({
+            "url": "http://own-word.invalid", "runtime_type": "external", "provider": "partner",
+            "models": [{"id": "own-word"}]
+        }),
+        serde_json::json!({
+            "url": "https://api.x.ai", "runtime_type": "external", "provider": "anthropic",
+            "models": [{"id": "spec-first"}]
+        }),
+        serde_json::json!({
+            "url": "http://unnamed.invalid", "runtime_type": "external",
+            "models": [{"id": "unnamed"}]
+        }),
+    ] {
+        registry.register(external_worker(spec));
+    }
+    let auth = AuthConfig::with_tenant_keys(Some("gateway".into()), &[]);
+    let client = http_client();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer gateway".parse().unwrap());
+    let query = Some("include_external=true");
+
+    let response = list_models_with(&registry, &client, &auth, &headers, query, rid()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    let owners: Vec<_> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["id"].as_str().unwrap(),
+                entry["owned_by"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            ("by-address", "openai"),
+            ("card-first", "xai"),
+            ("from-spec", "anthropic"),
+            ("lone-card", "anthropic"),
+            ("named", "openai"),
+            ("own-word", "partner"),
+            ("self-hosted", "self_hosted"),
+            ("spec-first", "anthropic"),
+            ("unnamed", "self_hosted"),
+        ]
+    );
+
+    headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+    let response = list_models_with(&registry, &client, &auth, &headers, query, rid()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_of(response).await;
+    assert_eq!(
+        listed_ids(&body),
+        [
+            "by-address",
+            "card-first",
+            "from-spec",
+            "lone-card",
+            "named",
+            "own-word",
+            "self-hosted",
+            "spec-first",
+            "unnamed"
+        ]
+    );
+    for entry in body["data"].as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let (name, window) = if id == "named" {
+            ("Named By Its Card", Some(4096))
+        } else {
+            (id, None)
+        };
+        assert_eq!(
+            *entry,
+            serde_json::json!({
+                "type": "model",
+                "id": id,
+                "display_name": name,
+                "created_at": "1970-01-01T00:00:00Z",
+                "lifecycle": "active",
+                "capabilities": null,
+                "line": null,
+                "max_tokens": window,
+                "max_input_tokens": window,
+                "deprecated_at": null,
+                "retires_at": null
+            })
+        );
+    }
+}
+
+/// Opting in cannot turn a BYOK credential, or an unauthenticated request,
+/// into access to the operator catalogue, nor trigger a provider request.
+#[tokio::test]
+async fn external_inventory_opt_in_requires_a_gateway_key_and_valid_boolean() {
+    let (url, seen) = recording_provider("provider").await;
+    let registry = WorkerRegistry::new();
+    registry.register(external_worker(serde_json::json!({
+        "url": url, "runtime_type": "external", "models": [{"id":"operator-model"}]
+    })));
+    let auth = AuthConfig::with_tenant_keys(Some("gateway".into()), &[]);
+    let client = http_client();
+    for credential in [None, Some("foreign")] {
+        for header_name in ["authorization", "x-api-key"] {
+            let mut headers = HeaderMap::new();
+            if let Some(key) = credential {
+                let value = if header_name == "authorization" {
+                    format!("Bearer {key}")
+                } else {
+                    key.into()
+                };
+                headers.insert(header_name, value.parse().unwrap());
+            }
+            let response = list_models_with(
+                &registry,
+                &client,
+                &auth,
+                &headers,
+                Some("include_external=true"),
+                rid(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                json_of(response).await["error"]["code"],
+                "external_inventory_requires_gateway_key"
+            );
+        }
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", "gateway".parse().unwrap());
+    for query in [
+        "include_external=1",
+        "include_external=",
+        "include_external=true&include_external=false",
+    ] {
+        let response =
+            list_models_with(&registry, &client, &auth, &headers, Some(query), rid()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(
+            json_of(response).await["error"]["code"],
+            "invalid_query_parameter"
+        );
+    }
+    let response = list_models_with(
+        &registry,
+        &client,
+        &auth,
+        &headers,
+        Some("include_external=true"),
+        rid(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_of(response).await["data"][0]["id"], "operator-model");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Only the opt-in distinguishes a registered wildcard's empty catalogue
+/// from a gateway with no workers; the default empty-inventory 503 stays.
+#[tokio::test]
+async fn external_inventory_opt_in_keeps_empty_catalogue_and_empty_registry_distinct() {
+    let registry = WorkerRegistry::new();
+    let auth = AuthConfig::with_tenant_keys(Some("gateway".into()), &[]);
+    let client = http_client();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer gateway".parse().unwrap());
+    for anthropic in [false, true] {
+        if anthropic {
+            headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+        }
+        let response = list_models_with(
+            &registry,
+            &client,
+            &auth,
+            &headers,
+            Some("include_external=true"),
+            rid(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    registry.register(external_worker(serde_json::json!({
+        "url":"http://wildcard.invalid", "runtime_type":"external"
+    })));
+    for query in [
+        None,
+        Some("include_external=false"),
+        Some("include_external=true"),
+    ] {
+        let response = list_models_with(&registry, &client, &auth, &headers, query, rid()).await;
+        if query == Some("include_external=true") {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_of(response).await["data"], serde_json::json!([]));
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 }

@@ -5,11 +5,11 @@
 //!
 //! A pair's target names a prefill by its place in the prefill list and a
 //! decode by its place in the decode list ([`PairLists`]). The targets are
-//! walked as a single request's are ([`walk`]), over two workers a target:
-//! each side is read once, by the one read a single request's worker gets
-//! ([`sendable`]): ready, and admitted by the route's own rule. A target
-//! one of whose sides cannot be sent to is passed over whole, and the next
-//! is asked.
+//! walked as a single request's are ([`super::walk`]), over two workers a
+//! target: each side is read once, by the one read a single request's
+//! worker gets ([`sendable`]): ready, and admitted by the route's own
+//! rule. A target one of whose sides cannot be sent to is passed over
+//! whole, and the next is asked.
 //!
 //! Where no target of a call's first decision holds, or that decision
 //! sheds the request, as saturated or with no endpoint over lists that
@@ -41,16 +41,15 @@
 use std::{sync::Arc, time::Instant};
 
 use super::{
-    decide, hold_to_rule, raise, ready_by, sendable, walk, Call, Made, PlaceRequest, Sent, Sides,
-    Unplaced,
+    decide, hold_to_rule, raise, ready_by, sendable, walk_naming_side, Call, Made, PlaceRequest,
+    Sent, Sides, Unplaced,
 };
 use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target},
         decision_engine::DecisionRefused,
         framework::ShedOver,
-        in_process::{pair::shed_over, Loaded},
-        list_cell::LentList,
+        in_process::{lists::LentList, pair::shed_over, Loaded},
         prefills_full,
         view::{Phase, WorkerId},
         EncodeLists, PairLists, WorkerLists,
@@ -86,13 +85,16 @@ pub(super) fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str 
 ///
 /// # Errors
 ///
-/// The decision's shed, its queue or its refusal. Prefills with an open
-/// partner that are all at the caller's admission limit shed the decision
-/// under the capacity filter's name ([`prefills_full`]): that is no
+/// The decision's shed, its queue or its refusal. Where the prefill
+/// side's filters leave its run nobody and a prefill with an open
+/// partner stands but for the caller's admission limit, the decision is
+/// shed under the capacity filter's name ([`prefills_full`]): that is no
 /// refusal, and the answer is [`Unplaced::PrefillsFull`], on which the
-/// caller waits for room. A place answered for a pair is the engine's
-/// fault ([`DecisionRefused::Faulted`]): no ask after it would leave
-/// anything new out.
+/// caller waits for room. So it is where the pair's default takes a
+/// prefill at that limit, under a profile that lists it as a hard
+/// filter. A place answered for a pair is the engine's fault
+/// ([`DecisionRefused::Faulted`]): no ask after it would leave anything
+/// new out.
 pub(super) fn ask<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -123,7 +125,8 @@ pub(super) fn ask<'a>(
     }
     let now = dated.unwrap_or_else(Instant::now);
     let held = |target: &Target| sides(request, lists, target, &kept);
-    let placement = walk(engine, decided, later, now, &mut call.missed, held)?;
+    let unsent = Some(&mut call.unsent);
+    let placement = walk_naming_side(engine, decided, later, now, &mut call.missed, unsent, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label(engine, request.model));
@@ -133,8 +136,9 @@ pub(super) fn ask<'a>(
 
 /// The two workers of `target` in `lists`, where `request` can be sent to
 /// both ([`sendable`]): what a walk of a pair's targets asks of each
-/// ([`walk`]), over a pair's two lists and over the pair's two of an encode
-/// request's three. Else the ids of the sides it cannot be sent to.
+/// ([`super::walk`]), over a pair's two lists and over the pair's two of
+/// an encode request's three. Else the ids of the sides it cannot be sent
+/// to.
 ///
 /// A worker the decision asked of is taken by the answer it was given
 /// there (`kept`: the prefills', then the decodes'), and read no second
@@ -283,8 +287,10 @@ pub(super) fn goes_to_the_rule(
 /// the call answers such a request as before a pair's decision asked
 /// its one question. The one spelling of it for the call: the test of a
 /// shed with no endpoint reads it here ([`goes_to_the_rule`]), and so
-/// does the routine behind an ask ([`again`]).
-fn laid(request: &PlaceRequest<'_>) -> bool {
+/// does the routine behind an ask ([`again`]). The call of an encode
+/// request that names its worker reads it too: a request the pass is not
+/// laid for is its pair's alone ([`super::target::encode`]).
+pub(super) fn laid(request: &PlaceRequest<'_>) -> bool {
     let pixels = request.media.holds_pixels();
     request
         .encode
@@ -483,7 +489,9 @@ fn stands(lists: &PairLists<'_>, taken: &[u32], word: ShedOver) -> Option<PairSi
 /// said. In every other case but the one below the request is shed with
 /// no endpoint: by the first decision's own shed where that decision shed
 /// it so, with no side, and else under `admits`, as it is behind a first
-/// decision that picked and behind one that said no list.
+/// decision that picked and behind one that said no list. Either shed
+/// takes the list's side for a pair held to its named prefill alone (the
+/// last paragraph).
 ///
 /// A request the encode pass is laid for keeps the answer it had before
 /// the question stood ([`laid`]). Where its rule takes prefills none of
@@ -522,7 +530,8 @@ fn stands(lists: &PairLists<'_>, taken: &[u32], word: ShedOver) -> Option<PairSi
 /// whole, and the gateway's own selection judges every worker of a list
 /// on its wire where its filter takes none of them (`admitted_pool`).
 /// The stage it names is the
-/// decision's. It names no side: the rule narrowed
+/// decision's. It names no side, a pair held to its named prefill alone
+/// apart: the rule narrowed
 /// the lists that decision judged, and the caller judges the rule's
 /// lists, as it does behind a shed under `admits`. One made where no
 /// prefill of the lists pairs with a decode does not come here: it
@@ -575,6 +584,22 @@ fn stands(lists: &PairLists<'_>, taken: &[u32], word: ShedOver) -> Option<PairSi
 /// A pair held to the two workers its request names
 /// ([`target::pair`](super::target::pair)) is asked no second time: behind
 /// a worker it cannot send to it has no worker, and its shed stands.
+///
+/// A pair held to the prefill its request names alone is asked as any
+/// pair is, its rule of that one place. Where the rule then takes no
+/// worker of a list, the shed the call ends on names that list's side:
+/// the prefills' where the rule refuses the named prefill, and the
+/// decodes' where it takes that prefill and no decode. No decode is
+/// asked behind a refused prefill, so a rule that refuses both names the
+/// prefills' side. Its caller sheds the request under the worker's name
+/// on that side. The gateway's own selection asks the rule at other
+/// reads, and of every prefill it can pair: it can place the pair, or
+/// refuse for the other role. Behind a refused named prefill it judges
+/// the prefills left, and can place the pair on one of them, by its
+/// fallback over a veto too. Where one of them is open and none pairs
+/// with an open decode, it refuses for the decode's role, unless that
+/// fallback finds a pair. A request the encode pass is laid for keeps
+/// no side there.
 #[cold]
 #[inline(never)]
 pub(super) fn again<'a>(
@@ -593,7 +618,7 @@ pub(super) fn again<'a>(
             ..pair
         }
     }
-    if call.named_pair {
+    if call.named == super::Named::Both {
         return Err(shed.unwrap_or(Unplaced::NoWorkers));
     }
     let (mut prefills, mut decodes) = (None, None);
@@ -629,13 +654,20 @@ pub(super) fn again<'a>(
         // rule narrowed the lists that decision judged.
         let no_endpoint = shed.filter(|shed| reason_of(shed) == Some(ShedReason::NoEndpoints));
         let no_endpoint = no_endpoint.map(|shed| sided(shed, None));
+        // A pair held to the prefill its request names alone is shed on
+        // the side of the list the rule takes no worker of, the named
+        // prefill's first: no decode is asked behind its refusal. The
+        // encode pass names no side, so a request it is laid for keeps
+        // none.
+        let names_prefill = call.named == super::Named::Prefill && !laid(request);
+        let emptied = |list: PairSide| names_prefill.then_some(list);
         let asked = hold_to_rule(request, Some(prefill), lists.prefill_places, &mut prefills);
         if let Err(none) = asked {
             // The rule takes no prefill: a shed made over the prefills
             // stands.
             return Err(match over {
                 Some((shed, ShedOver::Prefills)) => shed,
-                _ => no_endpoint.unwrap_or(none),
+                _ => sided(no_endpoint.unwrap_or(none), emptied(PairSide::Prefill)),
             });
         }
         // The rule takes prefills, and none that pairs with a decode: it
@@ -663,7 +695,7 @@ pub(super) fn again<'a>(
             if let (Some((shed, _)), Some(_)) = (over, side) {
                 return Err(sided(shed, side));
             }
-            let told = no_endpoint.unwrap_or(none);
+            let told = sided(no_endpoint.unwrap_or(none), emptied(PairSide::Decode));
             // No shed stands. One decision more is held to the rule's
             // prefills, with no decode lent, for a request held to no
             // part of a list and for which no encode pass is laid: the

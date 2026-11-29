@@ -225,6 +225,9 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - No flag sets a registration's timing yet. A registration takes a gateway's defaults: a pause of 30 seconds between two probes of a starting worker, and a startup timeout of 1800 seconds.
 - A found worker's row states the worker crate's default health checks.
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role. A spec applied later does not write that word again.
+- A found gRPC worker's row states a context window: the widest its model cards state, where each card states one above 0. A worker on another wire, or with a card that states none, states none of its own.
+- A frame that states an input window or an output window past a row's window is not answered that worker. A prefill worker is held to the input alone, and an encoder that takes a pair's media to neither.
+- The row keeps its window until a registration whose cards state another, which starts the worker's next life under a new id. A pass that registers the worker again with cards that state none of their own leaves the row's window as it stands.
 
 ### What a pass does not register
 
@@ -276,7 +279,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
-| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a document](../REFERENCE.md#updating-a-document) describes. |
+| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown`, `WatchRegime` | Return `UNIMPLEMENTED` after admission. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
 

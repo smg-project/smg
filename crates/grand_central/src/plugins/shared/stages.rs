@@ -1,17 +1,24 @@
 //! A bound plugin as the framework's stages: a filter, a scorer and a
-//! picker, each with the fallback stage its row names. The three adapters of
-//! one profile share the bound plugin's decision (their [`DecisionScope`]);
-//! the first scorer or picker made in an engine build, whichever of the
-//! build's profiles binds the plugin, forwards the lifecycle, so an event
-//! reaches the plugin once per engine. It forwards the kinds of event the
-//! plugin's row lists and no other: a row lists none by default, and a
-//! plugin whose row lists any has its scorer and picker say they need the
-//! lifecycle's calls, forwarding or not. A fallback is a built-in stage: the
-//! engine opens the scopes of a profile's own stages, not a fallback's. Each
-//! adapter declares the plugin's needs and its fallback's, so the profile's
-//! needs hold them whichever stage the plugin is bound as. The adapters are
-//! generic over the plugin's kind: what a kind bound is their
-//! [`BoundPlugin`], declared here beside its only readers.
+//! picker, each over a fallback stage where its host gave it one. The three
+//! adapters of one profile share the bound plugin's decision (their
+//! [`DecisionScope`]).
+//! Of the scorers and pickers made through one binder the first forwards
+//! the lifecycle, whichever profile binds it, and the others forward
+//! nothing: an event reaches the plugin once at most through them. It
+//! forwards the kinds of event the plugin's row lists and no other: a row
+//! lists none by default, and a plugin whose row lists any has its scorer
+//! and picker say they need the lifecycle's calls, forwarding or not. One
+//! word it keeps from a plugin whose row lists signals: a load report told
+//! to a stage whose fallback said it keeps reports, which is the fallback's
+//! alone. A scorer or picker answers whether it keeps reports as its fallback
+//! answered where the adapter was made, and no where it has none: a
+//! fallback's panic at that question passes through the adapter's `new`. A
+//! fallback is asked with no scope of its own: the engine opens the scopes
+//! of a profile's own stages, not a fallback's. Each adapter declares the
+//! plugin's needs and its fallback's, so the profile's needs hold them
+//! whichever stage the plugin is bound as. The adapters are generic over
+//! the plugin's kind: what a kind bound is their [`BoundPlugin`], declared
+//! here beside its only readers.
 
 use std::sync::Arc;
 
@@ -43,25 +50,29 @@ pub struct Fallback;
 
 /// A plugin bound to one profile, as its three stage adapters read it: the
 /// decision the engine opens through [`DecisionScope`] answers the filter,
-/// the scorer and the picker, and one adapter of an engine build forwards
-/// the lifecycle, one `observe_` call per event of a kind the plugin's row
-/// lists and no call for an event of another. This crate's plugin kinds
-/// implement it and these adapters alone call it. It is public for the
-/// adapters' bounds and no public path names it: a host builds the adapters
-/// from what a kind bound and never writes this name.
+/// the scorer and the picker, and one scorer or picker of those made
+/// through one binder forwards the lifecycle, one `observe_` call per event
+/// of a kind the plugin's row lists and no call for an event of another. It
+/// makes no call for a load report told to a stage whose fallback said it
+/// keeps reports where the stage was made.
+/// This crate's plugin kinds implement it and these adapters alone call
+/// it. It is public for the adapters' bounds and no public path names it:
+/// a host builds the adapters from what a kind bound and never writes this
+/// name.
 pub trait BoundPlugin: DecisionScope + 'static {
     /// The plugin's name: the trace and a shed carry it as the stage.
     fn name(&self) -> &'static str;
-    /// What a stage does when the plugin does not answer and its row names
-    /// no fallback stage.
+    /// What a stage does when the plugin does not answer and the stage has
+    /// no fallback.
     fn failure(&self) -> Failure;
     /// What the host must feed for the plugin's stages to mean anything.
     fn needs(&self) -> Needs;
     /// The kinds of lifecycle event the plugin's row lists: the adapter
     /// that forwards the lifecycle hands those and no other.
     fn observes(&self) -> EventSet;
-    /// Claims the lifecycle for the adapter that asks: `true` for the first
-    /// of an engine build, so an event reaches the plugin once per build.
+    /// Claims the lifecycle for the adapter that asks, a scorer or a picker:
+    /// `true` for the first of those made through one binder, so an event
+    /// reaches the plugin once at most through them.
     fn take_observer(&self) -> bool;
     /// The profile binds the plugin as `stage`: an adapter says so when it
     /// is made. A kind asked stage by stage ignores it; a kind asked once
@@ -110,8 +121,8 @@ fn stage_needs<B: BoundPlugin>(bound: &B, fallback: Option<Needs>) -> Needs {
 }
 
 /// What one scorer or picker forwards of the lifecycle: the kinds the
-/// plugin's row lists where the adapter is its build's observer, none where
-/// another adapter is.
+/// plugin's row lists where the adapter is its binder's observer, none
+/// where another adapter is.
 fn forwarded<B: BoundPlugin>(bound: &B) -> EventSet {
     if bound.take_observer() {
         bound.observes()
@@ -205,16 +216,25 @@ pub struct PluginScorer<B> {
     fallback: Option<Box<dyn Scorer>>,
     /// The kinds of event this adapter forwards.
     observes: EventSet,
+    /// Whether the fallback said it keeps load reports where this adapter
+    /// was made ([`Lifecycle::keeps_loads`]).
+    keeps: bool,
 }
 
 impl<B: BoundPlugin> PluginScorer<B> {
     pub fn new(bound: Arc<B>, fallback: Option<Box<dyn Scorer>>) -> Self {
+        // Ahead of the two words the plugin is told below: a fallback
+        // whose answer panics leaves its lifecycle unclaimed.
+        let keeps = fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.keeps_loads());
         bound.bound_to(Stage::Score);
         let observes = forwarded(&*bound);
         Self {
             bound,
             fallback,
             observes,
+            keeps,
         }
     }
 }
@@ -262,16 +282,25 @@ pub struct PluginPicker<B> {
     fallback: Option<Box<dyn Picker>>,
     /// The kinds of event this adapter forwards.
     observes: EventSet,
+    /// Whether the fallback said it keeps load reports where this adapter
+    /// was made ([`Lifecycle::keeps_loads`]).
+    keeps: bool,
 }
 
 impl<B: BoundPlugin> PluginPicker<B> {
     pub fn new(bound: Arc<B>, fallback: Option<Box<dyn Picker>>) -> Self {
+        // Ahead of the two words the plugin is told below: a fallback
+        // whose answer panics leaves its lifecycle unclaimed.
+        let keeps = fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.keeps_loads());
         bound.bound_to(Stage::Pick);
         let observes = forwarded(&*bound);
         Self {
             bound,
             fallback,
             observes,
+            keeps,
         }
     }
 }
@@ -383,12 +412,23 @@ macro_rules! forward_lifecycle {
             }
 
             fn on_signal(&self, signal: &Signal<'_>) {
-                if self.observes.contains(EventKind::Signal) {
+                // A load report is the fallback's alone where the fallback
+                // said it keeps reports: the engine lists this stage for
+                // them on that word.
+                let kept = self.keeps && matches!(signal, Signal::Load { .. });
+                if !kept && self.observes.contains(EventKind::Signal) {
                     self.bound.observe_signal(signal);
                 }
                 if let Some(fallback) = &self.fallback {
                     fallback.on_signal(signal);
                 }
+            }
+
+            // The fallback's answer, read once where this stage was made,
+            // and no with no fallback: the engine lists no stage for a
+            // plugin.
+            fn keeps_loads(&self) -> bool {
+                self.keeps
             }
 
             // A plugin that hears any event keeps state by it, whichever

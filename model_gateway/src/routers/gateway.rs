@@ -189,7 +189,7 @@ impl EpdDemand {
     /// The demand of a chat request, whose media is read as the gRPC chat
     /// pipeline reads it.
     fn of_chat(request: &ChatCompletionRequest) -> Self {
-        Self::of_plan(&media_plan_chat(&request.messages))
+        Self::of_plan(&media_plan_chat(&request.messages, &request.other))
     }
 
     /// The demand of a Messages request, whose media is read as the gRPC

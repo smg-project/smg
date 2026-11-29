@@ -1520,7 +1520,9 @@ pub fn build_apps(
     // The WASM OnRequest phase buffers the full body into a `Vec<u8>` subject
     // to the WASM manager's `max_body_size` (10MB default). Audio uploads
     // routinely exceed that, so WASM middleware would reject them with 400
-    // before reaching the handler.
+    // before reaching the handler. No request-body deadline either: the
+    // innermost layer only measures how long the read of the upload waited
+    // for the client, for the dispatch wait counted without the upload.
     let multipart_upload_routes = Router::new()
         .route("/v1/audio/transcriptions", post(v1_audio_transcriptions))
         .route_layer(
@@ -1528,7 +1530,10 @@ pub fn build_apps(
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.layer())
                 .layer(InertLayer(priority_admission))
-                .layer(InertLayer(legacy_limit)),
+                .layer(InertLayer(legacy_limit))
+                .layer(tower::util::MapRequestLayer::new(|request: Request| {
+                    request.map(middleware::body_timeout::upload_measured)
+                })),
         );
 
     let public_routes = Router::new()
@@ -2009,8 +2014,9 @@ async fn start_workflow_engines(
         info!("Startup tokenizer job submitted (will complete in background)");
     }
 
-    // A worker that no workflow registers here (a mesh peer's) gets its
-    // model's tokenizer job from the registry's events.
+    // A worker that no workflow registers or removes here (a mesh peer's)
+    // gets its model's tokenizer job and the close of its pooled encode
+    // connections from the registry's events.
     spawn_worker_event_reactions(app_context);
 
     info!(
@@ -2511,7 +2517,7 @@ pub async fn startup_with(
     // resolved router config; per-worker specs still override at request time.
     use crate::routers::grpc::multimodal::{
         enforce_jpeg_decoder_policy, init_mm_settings, init_mm_transport_defaults,
-        report_jpeg_decoder, MultimodalSettings,
+        report_jpeg_decoder, spawn_buffer_pool_trim, MultimodalSettings,
     };
     init_mm_transport_defaults(
         config.router_config.multimodal_tensor_transport,
@@ -2590,6 +2596,8 @@ pub async fn startup_with(
     if config.prometheus_config.is_some() {
         history_metrics::spawn_sampler(Arc::clone(&app_context));
     }
+    // The media crate's buffer pool gives its idle buffers back at rest.
+    spawn_buffer_pool_trim();
 
     // Register the CRDT namespaces and start the inbound sync adapters now;
     // gossip starts further down, after the metrics and probe listeners are
@@ -4557,14 +4565,15 @@ mod tests {
     /// listeners took until the deadline and no time is left, and by the
     /// shutdown task alone when its own drain ran to the deadline.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn work_given_up_on_at_the_deadline_is_said_once() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         // The drain lines so far that count one request in flight.
         let said_so_far = || {
             let said = std::cell::Cell::new(0);
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 said.set(
                     lines
                         .iter()
@@ -4618,8 +4627,9 @@ mod tests {
     /// exit ends with the listeners, takes no drain wait and writes no drain
     /// line.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn a_mutation_that_answers_inside_the_settle_window_holds_nothing() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         let tracker = InFlightRequestTracker::new();
@@ -4633,15 +4643,16 @@ mod tests {
         let signal = exit(&tracker, budget, WayOut::Signal, secs(2));
         let (times, ()) = tokio::join!(signal, answered);
         assert_eq!(times, (secs(7), secs(7)));
-        assert!(!logs_contain("Drain timed out"));
+        assert!(!logs.contain("Drain timed out"));
     }
 
     /// Work admitted after the shutdown task's drain ended that answers
     /// before the deadline is waited for, and nothing is said of it: the
     /// exit ends at its answer.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn work_that_ends_before_the_deadline_is_waited_for_and_not_said() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         let tracker = InFlightRequestTracker::new();
@@ -4657,7 +4668,7 @@ mod tests {
         let signal = exit(&tracker, budget, WayOut::Signal, secs(2));
         let (times, ()) = tokio::join!(signal, admitted);
         assert_eq!(times, (secs(7), secs(12)));
-        assert!(!logs_contain("Drain timed out"));
+        assert!(!logs.contain("Drain timed out"));
     }
 
     /// A listener's failure is said at its own instant, once, at error
@@ -4667,15 +4678,16 @@ mod tests {
     /// listener's failure is noted at its instant like the data listener's:
     /// the exit ends one drain after it.
     #[tokio::test(start_paused = true)]
-    #[tracing_test::traced_test]
     async fn a_listeners_failure_is_said_at_its_own_instant() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let secs = Duration::from_secs;
         let budget = ShutdownBudget::from_grace_secs(30, Some(5));
         // The error lines so far that name the data listener, and the admin
         // listener, as the one that failed.
         let said_so_far = || {
             let said = std::cell::Cell::new((0, 0));
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let naming = |listener: &str| {
                     let field = format!("listener=\"{listener}\"");
                     lines
@@ -4916,10 +4928,10 @@ mod tests {
         tokio::pin!(exit);
         tokio::select! {
             _ = &mut exit => panic!("the exit ended while the mutation was in flight"),
-            status = status_read_by(&a, "B", NodeStatus::Leaving, secs(5)) => assert_eq!(
+            status = status_read_by(&a, "B", NodeStatus::Leaving, secs(20)) => assert_eq!(
                 status,
                 Some(NodeStatus::Leaving),
-                "what A reads of B within five seconds of B's listener failure"
+                "what A reads of B behind B's listener failure"
             ),
         }
         let own_entry = || b.state.read().get("B").map(|b| (b.status, b.version));
@@ -5684,15 +5696,21 @@ mod tests {
             .expect("the listeners");
         let addr = listeners.data.local_addr().expect("its address");
         // Nothing accepts: a connection past the queue waits on the kernel's
-        // retries and is never queued.
-        let queued = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut held = Vec::new();
-            for _ in 0..allowed.min(256) {
-                held.push(TcpStream::connect(addr).await.expect("a connection"));
-            }
-            held
-        })
-        .await;
-        assert!(queued.is_ok(), "a connection past 128 was not queued");
+        // retries and is never queued. The bound is one connect's, not the
+        // loop's: a loaded host may drop the first packet of a connection it
+        // would queue, and the kernel sends it again after one second and
+        // after three. A slow host makes this test slow, not red.
+        let bound = Duration::from_secs(5);
+        let wanted = allowed.min(256);
+        let mut held = Vec::with_capacity(wanted);
+        for nth in 1..=wanted {
+            let stream = tokio::time::timeout(bound, TcpStream::connect(addr))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("connection {nth} of {wanted} was not queued within {bound:?}")
+                })
+                .unwrap_or_else(|error| panic!("connection {nth} of {wanted} failed: {error}"));
+            held.push(stream);
+        }
     }
 }

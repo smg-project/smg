@@ -43,11 +43,13 @@
 //! does ([`LiftedVeto::Overload`]): a kept key's pick, and a pair placed by
 //! its weighing prefill profile. A host counts them all from the one mark.
 //! A pick beside a worker under its thresholds carries no mark.
+//!
+//! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, keep_folded, leads, places, reason_of, run_single, shed,
+    classed, engines::run_owned, filter, leads, places, reason_of, run_single, shed,
     single_emptied, trace_of, Assignment, Binding, Buffers, Engine, Filter, PairSide, PairTable,
-    Picker, Plan, Profile, Scorer, Scratch, SessionRule, Set, PARTNERED,
+    Picker, Plan, Profile, Scratch, SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -458,10 +460,10 @@ pub(super) fn emptied(
 ///
 /// Where a whole pass handed its fold with the set ([`Set::fold`]) and the
 /// set is the plan's whole pool, the pass is one pass of the test
-/// ([`keep_folded`]) where a front row passes it ([`leads`]), and the
-/// stages run only where it keeps no row. The fold is the one the engine
-/// made at its build: no decision makes one. The pass that lifts the
-/// liveness veto is staged.
+/// ([`Buffers::keep_folded`]) where a front row passes it ([`leads`]), and
+/// the stages run only where it keeps no row. The fold is the one the
+/// engine made at its build: no decision makes one. The pass that lifts
+/// the liveness veto is staged.
 #[inline(always)]
 fn overload_pass(
     profile: &Profile,
@@ -478,7 +480,7 @@ fn overload_pass(
                 // whole pass does: no pass of another kind behind it
                 // grows a list.
                 buf.reserve(set.candidates.len());
-                if keep_folded(tests, whole, set.candidates, cx, &mut buf.kept) {
+                if buf.keep_folded(tests, whole, set.candidates, cx) {
                     return None;
                 }
             }
@@ -644,14 +646,14 @@ pub(super) fn steered(
     buf: &mut Buffers,
 ) -> Decision {
     // Sized and not cleared: the scorer writes every score it is handed.
-    buf.scores.resize(buf.kept.len(), 0.0);
-    let band = LeastRequests.score(facts, candidates, &buf.kept, &mut buf.scores);
+    buf.size_scores();
+    let band = buf.score_by(&LeastRequests, facts, candidates);
     let mut targets = Targets::new();
     Best.pick(
         facts,
         candidates,
         &buf.kept,
-        &buf.scores,
+        buf.scores(),
         band,
         &mut targets,
     );
@@ -845,6 +847,43 @@ impl<'a> Half<'a> {
             .map_or(PARTNERED, |stage| stage.name())
     }
 
+    /// The stage that leaves the side's rows at the request's places nobody
+    /// with the admission limit set aside: the side's hard filters in the
+    /// profile's order ([`Self::hard`]), each over the rows the ones before
+    /// it kept, from the rows at those places ([`places::open`]). `None`
+    /// where no row is at them, and where a row passes every such filter.
+    ///
+    /// A pair's decision asks it behind its default and its question of
+    /// saturation, where no prefill at the request's places stands but
+    /// for its limit ([`Engine::decide_pair`]). The limit's name says
+    /// that a prefill waits for room, and a host waits on it
+    /// (`prefills_full`). No prefill there stands but for its limit, so
+    /// the prefill side's stage is read with the limit set aside. Where
+    /// this names a stage, a pass of all the side's hard filters over
+    /// those rows ends at that stage too under a profile that lists the
+    /// limit behind its other hard filters, or lists none. That holds for
+    /// filters whose word on a row does not turn on how often they are
+    /// asked.
+    ///
+    /// The rows are left in `buf.kept` as the last filter asked left them.
+    /// Cold and out of line: asked behind a pair's shed alone.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn emptied_limit_aside(&self, buf: &mut Buffers) -> Option<&'static str> {
+        buf.keep_none();
+        buf.open(self.rows.len(), self.cx);
+        if buf.is_empty() {
+            return None;
+        }
+        for hard in self.limit_aside().hard() {
+            buf.retain_by(hard, self.facts, self.rows, self.cx);
+            if buf.is_empty() {
+                return Some(hard.name());
+            }
+        }
+        None
+    }
+
     /// Whether one of the side's rows of `classes` stands but for the
     /// side's admission limit ([`Self::but_for_the_limit`]): the limit
     /// alone left the side's run nobody among them. A pair's decision sheds
@@ -876,10 +915,9 @@ impl<'a> Half<'a> {
             undoubted(self.rows, &mut rows);
         }
         let read = if own { &rows[..] } else { self.rows };
-        buf.kept.clear();
-        places::open(&mut buf.kept, read.len(), self.cx);
-        buf.kept
-            .retain(|&at| self.stands(&read[at as usize], &pass));
+        buf.keep_none();
+        buf.open(read.len(), self.cx);
+        buf.retain(|at| self.stands(&read[at as usize], &pass));
         buf.undoubted = rows;
         buf.lifted = lifted;
     }
@@ -1113,8 +1151,7 @@ pub(super) fn paired_decode<const SHADOW: bool>(
     buf: &mut Buffers,
 ) -> Decision {
     let classes = table.of(&class);
-    buf.kept
-        .retain(|&at| classed(classes, decode.rows[at as usize].pair_class));
+    buf.retain(|at| classed(classes, decode.rows[at as usize].pair_class));
     steered(decode.index, decode.facts, pool, decode.rows, buf)
 }
 

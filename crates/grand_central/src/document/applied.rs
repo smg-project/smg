@@ -346,6 +346,13 @@ impl AppliedSpec {
             .unwrap_or_default()
     }
 
+    /// The document's `view.boundaries`, in tokens and ascending: where a
+    /// hash index keys a request's head.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn boundaries(&self) -> &[u32] {
+        &self.built_from.view.boundaries
+    }
+
     /// The most prefix block hashes of one request a decision under this
     /// generation reads: the document's `view.max_block_hashes`. What a
     /// decision reads of a request is [`Self::block_hashes_read`], this
@@ -397,9 +404,14 @@ impl AppliedSpec {
     /// where the prefix-affinity stage declares them, and nothing does
     /// where no stage declares any.
     /// The engine's own call then hashes a prompt where that lookup reads
-    /// the list, and not for a request it decides inside a lent token tree.
-    /// A request that call makes of a prompt's token ids with no block
-    /// hashed is sized as the one it makes with its list (`HashDepths`).
+    /// the list, and not for a request it decides inside a lent tree's
+    /// match, where a request's size counts its prompt. A lent placement
+    /// map reads no list either, yet a prompt whose
+    /// caller states no entry for it (`Prompt::entry`) is hashed at its
+    /// making all the same: the call's `leaves_hashes` states the rule
+    /// whole. A request that call makes of a prompt's token ids, or of its
+    /// text, with no block hashed is sized as the one it makes with its
+    /// list (`HashDepths`).
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
@@ -491,3 +503,7 @@ impl AppliedSpec {
         self.view_headers.iter().map(|name| &**name)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/document/applied/tests.rs"]
+mod tests;

@@ -60,7 +60,7 @@ pub fn is_constraint_failure(status: &Status) -> bool {
 /// (on a disaggregated pair, `prefill_worker_failed_to_start`). A router that
 /// reads the trailer answers the client for the constraint instead: a 400
 /// under the code `unsupported_constraint`, with the worker's words, which
-/// name the keyword and where it stands.
+/// name the constraint and why the engine cannot enforce it.
 pub const CONSTRAINT_REFUSED_METADATA_KEY: &str = "smg-constraint-refused";
 
 /// The trailer's value: the worker refused the constraint itself.

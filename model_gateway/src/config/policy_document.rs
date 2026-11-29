@@ -47,10 +47,10 @@ impl RouterConfig {
     /// The policy document this configuration says, or the first of its
     /// settings that no document says.
     ///
-    /// A pure function of the configuration. The document is not validated
-    /// here, the encode mode of many routers apart: the controller
-    /// validates a document where it is applied, and names there a stage
-    /// its build does not run yet.
+    /// A pure function of the configuration. The controller validates a
+    /// document where it is applied, and names there a stage its build
+    /// does not run yet. What the settings check ahead of that is said at
+    /// [`RoutingSettings::policy_document`].
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
         self.routing_settings().policy_document()
     }
@@ -693,10 +693,11 @@ mod tests {
     }
 
     /// The settings' document with labels: each label's model is placed by
-    /// the profile of the policy its label names, right ahead of every
-    /// model's binding, and every other model by the settings' own. With no
-    /// label it is the settings' document. A refused label answers its
-    /// reason, the caller having named its model and policy, and no spec.
+    /// a profile of its own, named for the policy its label names, right
+    /// ahead of every model's binding. Every other model is placed by the
+    /// settings' own. With no label it is the settings' document. A refused
+    /// label answers its reason, the caller having named its model and
+    /// policy, and no spec.
     #[test]
     fn a_label_places_its_model_by_the_profile_of_its_policy() {
         let labels = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
@@ -719,7 +720,8 @@ mod tests {
             let (_, profile) = checked.engine().profile_for(model, Phase::Single)?;
             Some(profile.name.as_str())
         };
-        assert_eq!(placing("llama"), Some("cache_aware"));
+        let own = RoutingSettings::label_profile("cache_aware", "llama");
+        assert_eq!(placing("llama"), Some(own.as_str()));
         assert_eq!(placing("qwen"), Some("round_robin"));
 
         let refused = settings
@@ -774,11 +776,10 @@ mod tests {
 
     /// A binding's `overload` block that says `enabled` and `shed`.
     fn block(enabled: bool, shed: bool) -> OverloadSpec {
-        OverloadSpec {
-            enabled,
-            shed_when_all_vetoed: shed,
-            ..OverloadSpec::default()
-        }
+        let mut overload = OverloadSpec::default();
+        overload.enabled = enabled;
+        overload.shed_when_all_vetoed = shed;
+        overload
     }
 
     /// The stock document with one binding for each of `blocks`, under that

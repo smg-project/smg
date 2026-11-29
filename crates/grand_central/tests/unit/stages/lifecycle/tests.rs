@@ -122,10 +122,10 @@ fn a_boxed_stage_forwards_its_hooks_and_a_stateless_one_ignores_them() {
     );
     Lifecycle::on_membership(&counting, &Membership::Resized(WorkerId(1)));
     assert_eq!(
-            counting.0.load(Ordering::Relaxed),
-            2,
-            "the two implemented hooks reached the stage through the box; the membership hook is its default no-op"
-        );
+        counting.0.load(Ordering::Relaxed),
+        2,
+        "the two implemented hooks reached the stage through the box; the membership hook is its default no-op"
+    );
     let stateless: Box<dyn Lifecycle> = Box::new(Stateless);
     stateless.on_released(&lease, ReleaseReason::Abandoned);
     stateless.on_dispatched(&lease, &Target::default(), Side::Prefill, 0);

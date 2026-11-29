@@ -1586,18 +1586,21 @@ message ReplicationBatch {
   // current term: a catch-up batch splits at a term boundary, so a standby
   // records each position under its write term.
   uint64 term = 2;
-  // No events and no part of a snapshot: the leader's heartbeat, one a
-  // second on an idle stream. `first_seq` is then the position after the
-  // leader's head and `term` the head's: a standby that applied
-  // `first_seq - 1` stands at the head.
+  // No events, no part of a snapshot and no `resync_required`: the leader's
+  // heartbeat, one a second on an idle stream. `first_seq` is then the
+  // position after the leader's head and `term` the head's: a standby that
+  // applied `first_seq - 1` stands at the head.
   repeated ReplicationEvent events = 3;
   // The standby's backlog was cut, or its `last_applied_seq` is not held
   // under `last_applied_term`: the leader's snapshot follows on this stream
-  // in parts (`snapshot`), then the log from the snapshot's place. A standby
-  // that re-syncs ends its open WatchWorkers tails with SnapshotRequired:
-  // their positions came from the log it dropped.
+  // in parts (`snapshot`), then the log from the snapshot's place. The batch
+  // that says `resync_required` carries no event and no part: a standby
+  // refuses either beside it. A standby that re-syncs ends its open
+  // WatchWorkers tails with SnapshotRequired: their positions came from the
+  // log it dropped.
   bool resync_required = 4;
-  // One part of the leader's snapshot; the batch carries no event.
+  // One part of the leader's snapshot; the batch carries no event and does
+  // not say `resync_required`: a standby refuses a part beside either.
   // `first_seq` is then the position after the snapshot's place and `term`
   // the place's, the same on every part: a standby restored from the
   // snapshot stands at `first_seq - 1`, and the next batch of events starts
@@ -1637,7 +1640,8 @@ message ReplicationSnapshot {
   repeated LoadSample loads = 5;
   // The generation that stands at the leader when the part is sent, with its
   // document, on the snapshot's first part: at the snapshot's place or
-  // after it, never before. Unset where the leader holds no document. A
+  // after it, never before. Unset where the leader holds no document. No
+  // later part states one, and a standby refuses a part that does. A
   // standby restored from the snapshot runs the document under this number;
   // the event of the same generation, where it follows, changes nothing.
   GenerationEvent generation = 6;

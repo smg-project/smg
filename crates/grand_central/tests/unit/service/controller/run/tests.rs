@@ -743,17 +743,19 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     }
 }
 
-/// A served decision writes the record of sent prefixes at its lease's
-/// issue: a spec file starts under each source of prefix affinity, and
-/// one that names none reads the prefixes sent, as `merged` does.
+/// A spec file starts under each source of prefix affinity, and one that
+/// names none states the need of sent prefixes, as `merged` does. The need
+/// is the spec's word: a served decision that is named its rows under a
+/// tree index reads no record of sent prefixes, and its controller lends
+/// no tree.
 #[tokio::test]
 async fn a_spec_file_starts_under_each_source_of_prefix_affinity() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
     let start = |affinity: &str| {
         let document = format!(
-                "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score:\n      - prefix-affinity: {affinity}\n    pick: best\n"
-            );
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score:\n      - prefix-affinity: {affinity}\n    pick: best\n"
+        );
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         bind(
@@ -854,7 +856,7 @@ fn a_refused_start_ends_the_run_with_a_call_still_blocked() {
     let path = dir.path().join("policy.yaml");
     // The first filter is built, then the second is refused by name.
     let document =
-            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [any, nowhere]\n    pick: random\n";
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [any, nowhere]\n    pick: random\n";
     std::fs::write(&path, document).expect("the file");
     let (release, blocked) = mpsc::channel::<()>();
     let blocked = Arc::new(Mutex::new(blocked));
@@ -1088,7 +1090,7 @@ async fn a_dropped_spec_store_call_that_binds_later_leaves_its_series() {
 async fn a_spec_store_starts_on_its_newest_generation() {
     let dir = tempfile::tempdir().expect("a directory");
     let document =
-            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
     let store = dir.path().join("store");
     std::fs::create_dir(&store).expect("the directory");
     for name in ["00000000000000000003.yaml", "00000000000000000004.yaml"] {
@@ -1206,19 +1208,19 @@ async fn a_spec_store_refuses_the_start_beside_a_lease_another_replica_can_take(
 
     let source = SpecSource::Store(store.clone());
     match bind(config, StageRegistry::builtin(), &[], source).await {
-            Err(refused @ Error::SpecStore {
-                source: StoreRefused::BesideASharedLease,
-                ..
-            }) => assert_eq!(
-                refused.to_string(),
-                format!(
-                    "the spec store {}: another replica can take this controller's lease, and a standby follows a file's generations alone in this build: keep the lease in the process, or hand the spec as a file",
-                    store.display()
-                )
-            ),
-            Err(other) => panic!("refused as {other}"),
-            Ok(_) => panic!("a shared lease takes no spec store"),
-        }
+        Err(refused @ Error::SpecStore {
+            source: StoreRefused::BesideASharedLease,
+            ..
+        }) => assert_eq!(
+            refused.to_string(),
+            format!(
+                "the spec store {}: another replica can take this controller's lease, and a standby follows a file's generations alone in this build: keep the lease in the process, or hand the spec as a file",
+                store.display()
+            )
+        ),
+        Err(other) => panic!("refused as {other}"),
+        Ok(_) => panic!("a shared lease takes no spec store"),
+    }
 }
 
 /// Beside a lease another replica can take, a spec file is passed at
@@ -1232,7 +1234,7 @@ async fn a_spec_store_refuses_the_start_beside_a_lease_another_replica_can_take(
 async fn a_spec_file_is_applied_at_the_start_under_a_lease_in_the_process_alone() {
     let dir = tempfile::tempdir().expect("a directory");
     let document =
-            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
     let file = dir.path().join("policy.yaml");
     std::fs::write(&file, document).expect("the file");
     let lease = dir.path().join("lease");

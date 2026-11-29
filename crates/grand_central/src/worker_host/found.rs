@@ -5,12 +5,15 @@ use std::{collections::BTreeMap, sync::Arc};
 use smg_worker::{
     identity::basic::Worker,
     pd::pairing::PAIRING_PROTOCOL_LABEL,
-    worker::{HealthCheckConfig, WorkerSpec},
+    worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
 };
 
 use super::{membership_writer::Over, object::role};
 use crate::{
-    engine::view::{threshold_permille, WireModes},
+    engine::{
+        demands::DemandFacts,
+        view::{threshold_permille, WireModes},
+    },
     store::{
         pairing::{PairingDescriptor, LAYOUT_FACTS},
         HealthPolicy, Overload, WorkerFacts,
@@ -25,6 +28,31 @@ pub(super) fn engine_of(worker: &dyn Worker) -> &str {
     spec.dp_base_url.as_deref().unwrap_or(&spec.url)
 }
 
+/// What `worker`'s model cards state, read in one walk of them
+/// ([`Worker::any_model`]): the ids of the models it serves now, in the
+/// order the walk hands its cards, and the context window of the cards
+/// together. The worker crate's object and the trait's own body hand the
+/// cards in the order of [`Worker::models`]. Each id is copied, and no
+/// card: a card holds its chat template, and [`Worker::models`] copies
+/// every card whole.
+///
+/// A worker has one row whatever it serves, and a row holds one window. So
+/// the window is the widest its cards state, which refuses no request that
+/// the card of the model asked would take. It is `None` where a card
+/// states no window, where one states zero, and for a worker with no card:
+/// such a worker is held to no window by its cards.
+fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
+    let mut ids = Vec::new();
+    let mut widest = Some(0_u32);
+    worker.any_model(&mut |card| {
+        ids.push(card.id.clone());
+        let own = card.context_length.filter(|&window| window > 0);
+        widest = widest.zip(own).map(|(held, own)| held.max(own));
+        false
+    });
+    (ids, widest.filter(|&window| window > 0))
+}
+
 /// The facts a provider states of a worker it found, from the object to the
 /// row as the module's table describes. Facts the object does not carry
 /// come from the standing row, or from the store's defaults. The models are
@@ -32,7 +60,18 @@ pub(super) fn engine_of(worker: &dyn Worker) -> &str {
 /// is stated over the standing row's. A threshold it leaves out stays the
 /// standing row's: this reading keeps it under every verb. A door that
 /// writes a replacement by id ([`Over::Replaced`]) clears it past this
-/// reading.
+/// reading. A drain window at the default goes the same way: this reading
+/// keeps the number where the standing row states it, and a replacement by
+/// id states none.
+///
+/// The context window of the row's demand facts goes the thresholds' way.
+/// A worker on the gRPC wire states the widest window its cards state,
+/// where every card states one above zero, over the standing row's: that
+/// is the wire on which a gateway's own selection holds a worker to its
+/// window. On another wire, with no card, and where a card states none or
+/// zero, this reading keeps the standing row's window, and a door that
+/// writes a replacement by id states none past it. The block's other parts
+/// are the standing row's: the object states none of them.
 ///
 /// The pairing descriptor is the standing row's here too. A host that
 /// states the worker's own reads it of the worker ([`pairing_descriptor`]).
@@ -41,12 +80,20 @@ pub(super) fn engine_of(worker: &dyn Worker) -> &str {
 /// hold every pairing fact the worker's spec holds: its pairing protocol
 /// and its KV connector are laid among them.
 pub fn facts(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> WorkerFacts {
+    reading(worker, standing).0
+}
+
+/// [`facts`], and beside them the context window `worker` states of its
+/// own, where it states one: what a replacement by id states alone.
+fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts, Option<u32>) {
     let defaults = WorkerFacts::default();
     let standing = standing.unwrap_or(&defaults);
     let metadata = worker.metadata();
     let spec = &metadata.spec;
     let checks = &metadata.health_config;
-    WorkerFacts {
+    let (models, widest) = cards(worker);
+    let context_window = widest.filter(|_| spec.connection_mode == ConnectionMode::Grpc);
+    let facts = WorkerFacts {
         key: spec.url.clone(),
         engine: engine_of(worker).to_owned(),
         incarnation: standing.incarnation,
@@ -57,7 +104,7 @@ pub fn facts(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> WorkerFacts
         } else {
             String::new()
         },
-        models: worker.models().into_iter().map(|card| card.id).collect(),
+        models,
         // Values wider than a row's fields take the largest value they hold.
         dp_rank: u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX),
         dp_size: u16::try_from(spec.dp_size.unwrap_or(1)).unwrap_or(u16::MAX),
@@ -90,13 +137,13 @@ pub fn facts(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> WorkerFacts
                 waiting_requests: own.waiting_requests.or(standing.overload.waiting_requests),
             }
         },
-        // A window the object's registration left at the default is not a
-        // fact of the row: the object built from the row takes the default.
-        drain_settle_secs: (checks.drain_settle_secs
-            != HealthCheckConfig::default().drain_settle_secs)
-            .then(|| u32::try_from(checks.drain_settle_secs).unwrap_or(u32::MAX)),
-        demand_facts: standing.demand_facts,
-    }
+        drain_settle_secs: window(checks, standing.drain_settle_secs),
+        demand_facts: DemandFacts {
+            window: context_window.unwrap_or(standing.demand_facts.window),
+            ..standing.demand_facts
+        },
+    };
+    (facts, context_window)
 }
 
 /// The label a worker's KV connector is read from where its spec names
@@ -143,11 +190,35 @@ fn thresholds(spec: &WorkerSpec) -> Overload {
     }
 }
 
+/// The drain window a row states of an object that waits `checks`' window:
+/// the window itself where it is not the default, or the widest number a
+/// row holds where the window is wider. The object built from a row takes
+/// the default where the row states none. So at the default the window is
+/// a fact of the row only where the row states the default's own number
+/// (`standing`): the row's object waits that number, and it reads back.
+fn window(checks: &HealthCheckConfig, standing: Option<u32>) -> Option<u32> {
+    let own = u32::try_from(checks.drain_settle_secs).unwrap_or(u32::MAX);
+    let default = HealthCheckConfig::default().drain_settle_secs;
+    (checks.drain_settle_secs != default || standing == Some(own)).then_some(own)
+}
+
 /// The facts `built` states at a write that names `over`: [`facts`], and at
-/// a replacement by id the thresholds as its own registration states them.
-/// A replacement is its maker's whole statement of what a registration can
-/// state, so a threshold it leaves out is cleared. An add finds no row to
-/// keep one from. An upsert and an update keep the standing row's.
+/// a replacement by id the thresholds, the drain window and the context
+/// window with no word of the standing row. A threshold the replacement
+/// leaves out is cleared, a replacement that waits the default window
+/// states none, and so does one that states no context window of its own.
+/// That is a worker on another wire than gRPC, one with no card, and one
+/// with a card that states no window above zero.
+///
+/// Every other write reads the three over the row that stands, where one
+/// does: an upsert, an update in place, and an add tried again over a rank
+/// that stands. There a threshold the worker leaves out stays the row's.
+/// So does the row's drain window, where it states the default's number
+/// and the worker waits the default, and so does the row's context window
+/// where the worker states none. An add over no standing rank finds no row
+/// to keep any of them from. A label refresh reads them so too, and keeps
+/// the row's context window whatever the rebuilt worker's cards state
+/// ([`refresh`](super::membership_writer::refresh)).
 #[cfg_attr(
     not(any(test, feature = "discovery")),
     expect(dead_code, reason = "the replica's own door reads a worker so")
@@ -157,12 +228,20 @@ pub(crate) fn stated(
     standing: Option<&WorkerFacts>,
     over: Option<Over<'_>>,
 ) -> WorkerFacts {
-    let facts = facts(built, standing);
+    let (facts, context_window) = reading(built, standing);
     match over {
-        Some(Over::Replaced(_)) => WorkerFacts {
-            overload: thresholds(&built.metadata().spec),
-            ..facts
-        },
+        Some(Over::Replaced(_)) => {
+            let metadata = built.metadata();
+            WorkerFacts {
+                overload: thresholds(&metadata.spec),
+                drain_settle_secs: window(&metadata.health_config, None),
+                demand_facts: DemandFacts {
+                    window: context_window.unwrap_or(0),
+                    ..facts.demand_facts
+                },
+                ..facts
+            }
+        }
         Some(Over::Updated(_)) | None => facts,
     }
 }

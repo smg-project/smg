@@ -448,7 +448,9 @@ impl Checked {
 
     /// The request's hard demands as the frame states them
     /// (`DecideRequest.demands`). The count of a frame that names its
-    /// worker reads them: a worker they leave out takes no number.
+    /// worker reads them: a worker they leave out takes no number. A pair
+    /// that reads the number on neither side runs no count, and its
+    /// decision holds them as every frame's does.
     pub(crate) const fn demands(&self) -> Demands {
         self.demands
     }
@@ -922,17 +924,13 @@ pub(super) fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// Where a controller's lease id holds the term that minted it: the bits
-/// from this one up, over the term's counter.
-const MINTED_UNDER: u32 = 32;
-
 /// A lease this controller minted, as the wire carries it under the term
 /// that minted it, with `left`: what is left, where it is sent, of the time
 /// its gateway has to name the dispatch. The term is the one in the id's
-/// own bits ([`MINTED_UNDER`]): a decode call answered under a later term
-/// names a lease an earlier one minted. The decide call issues one kind of
-/// lease, a credit: on a single request's target, or on each side of a
-/// pair under one id.
+/// own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered under a
+/// later term names a lease an earlier one minted. The decide call issues
+/// one kind of lease, a credit: on a single request's target, or on each
+/// side of a pair under one id.
 fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     let side = match lease.side {
         Side::Single => proto::Side::Single,
@@ -948,7 +946,7 @@ fn lease(lease: &Lease, left: Duration) -> proto::Lease {
         generation: lease.generation,
         session_key: lease.session.get(),
         tokens: lease.tokens,
-        term: lease.id.0 >> MINTED_UNDER,
+        term: lease.id.0 >> LeaseId::MINTED_UNDER,
         dispatch_ttl_ms: millis(left),
         origin: proto::LeaseOrigin::Controller.into(),
     }

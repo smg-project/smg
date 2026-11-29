@@ -346,9 +346,10 @@ async fn a_rebuilt_worker_the_registry_no_longer_holds_gets_no_stream() {
 /// registry again under the slot lock and starts nothing for an object
 /// the registry no longer holds: the model's index went with its last
 /// stream, and no stream is left for `stop` to end.
-#[traced_test]
 #[tokio::test]
 async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let (app_context, monitor) = context_under_cache_aware();
     let first = grpc_worker();
     let id = app_context
@@ -394,9 +395,7 @@ async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
             "the restart waits for the old task to end"
         );
     }
-    assert!(logs_contain(
-        "Restarting KV event subscription for a re-registered worker"
-    ));
+    assert!(logs.contain("Restarting KV event subscription for a re-registered worker"));
     // The removal workflow, inside that wait: its registry step, then
     // its policy step's call on the monitor.
     assert!(
@@ -410,7 +409,7 @@ async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
         monitor.get_indexer(MODEL).is_none(),
         "the model's index went with its last stream; nothing rebuilt it"
     );
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         match lines
             .iter()
             .filter(|line| line.contains("Starting KV event subscription"))
@@ -422,7 +421,7 @@ async fn a_worker_removed_during_the_restarts_wait_gets_no_stream() {
     });
     monitor.stop().await;
     assert!(
-        !logs_contain("Stopping all KV event subscriptions"),
+        !logs.contain("Stopping all KV event subscriptions"),
         "no stream survived the removal"
     );
 }

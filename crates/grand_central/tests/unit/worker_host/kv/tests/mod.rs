@@ -12,13 +12,15 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkersStore},
+    store::{MemoryStore, Registrant, Signals, WorkerFacts},
     worker_host::{objects::tests::lay_standing, Members},
 };
 
 mod application;
 mod feeds_and_block_size;
 mod ranks;
+#[cfg(feature = "controller")]
+mod series;
 
 const MODEL: &str = "m";
 const URL: &str = "http://a:8000";
@@ -122,8 +124,74 @@ impl Fixture {
 /// Open `row`'s feed on `sink`, as a host's opening does: the row
 /// begins, and the feed's record is kept.
 fn open_feed(sink: &KvAdapter, row: WorkerId) {
-    assert_eq!(sink.begin(row, || true), Ok(()), "the row begins");
-    sink.opened(row, MODEL, URL);
+    assert_eq!(
+        sink.begin(row, (MODEL, URL), || true),
+        Ok(()),
+        "the row begins"
+    );
+}
+
+/// Whether `row` bears a mark, read where the rows' lock is free: `None`
+/// where it is held, or where the adapter keeps no entry of the row.
+fn mark_of(sink: &KvAdapter, row: WorkerId) -> Option<bool> {
+    Some(sink.rows.try_lock()?.written.get(&row)?.leaving)
+}
+
+/// Whether `shown` answers true within ten seconds, asked again and
+/// again: what a case waits for of another thread's step.
+fn within(shown: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if shown() {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+/// Whether every one of `openings` stands parked in the adapter's wait
+/// on a mark, read by a wake's own count: a wake that finds as many
+/// waiters as there are openings woke each of them, and each reads its
+/// row's mark again and waits on. That wake is the helper's own, so it
+/// then gives the woken openings fifty milliseconds to park again: the
+/// wake a case holds finds them parked. A tree with that wake taken out
+/// passes a case only where an opening stalls for those fifty
+/// milliseconds on its way back into the wait. `false` where one of the
+/// openings ended, or where they were not all parked within ten seconds.
+/// The millisecond between two wakes lets a woken opening wait again.
+fn parked<T>(sink: &KvAdapter, openings: &[&std::thread::ScopedJoinHandle<'_, T>]) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ended = || openings.iter().any(|opening| opening.is_finished());
+    while !ended() && std::time::Instant::now() < deadline {
+        if sink.left.notify_all() == openings.len() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            return !ended();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+/// Whether `opening`, an opening of `row` that waited for a mark, ends
+/// within ten seconds of the wake it waits for. One that does not is
+/// let go by the case itself, so a case that fails ends: the row's entry
+/// is forgotten and the waiters are woken by hand.
+fn woken<T>(
+    sink: &KvAdapter,
+    row: WorkerId,
+    opening: &std::thread::ScopedJoinHandle<'_, T>,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !opening.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let ended = opening.is_finished();
+    if !ended {
+        sink.rows.lock().written.remove(&row);
+        sink.left.notify_all();
+    }
+    ended
 }
 
 fn facts(sequence: u64) -> BatchFacts {
@@ -136,10 +204,14 @@ fn facts(sequence: u64) -> BatchFacts {
 /// Whether the adapter keeps `row` as its own stream's, begun from
 /// nothing: no batch was applied under its state.
 fn begun(sink: &KvAdapter, row: WorkerId) -> bool {
-    let rows = sink.rows.lock();
-    rows.written.get(&row).is_some_and(|written| {
-        written.stream == row && !written.leaving && written.applied.lock().emptied.is_none()
-    })
+    let own = {
+        let rows = sink.rows.lock();
+        let written = rows.written.get(&row);
+        let own = written.filter(|written| written.stream == row && !written.leaving);
+        own.map(|written| Arc::clone(&written.applied))
+    };
+    // The state by itself, outside the rows' lock, as the gauge locks it.
+    own.is_some_and(|applied| applied.lock().emptied.is_none())
 }
 
 /// The header's facts of `batch` at `sequence`, by the collector's rule:
@@ -261,318 +333,4 @@ fn wide_store(hash: i64, block_size: i32) -> KvBlocksStored {
 /// One store of one block `block_size` tokens wide, alone in its batch.
 fn wide(hash: i64, block_size: i32) -> KvEventBatch {
     batch([Data::Stored(wide_store(hash, block_size))])
-}
-
-/// The cache-event series of the fixture's worker, read from a recorder
-/// of the case's own. The recorder's crates come with the controller.
-#[cfg(feature = "controller")]
-mod series {
-    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
-
-    use super::*;
-
-    struct Series {
-        recorder: PrometheusRecorder,
-        handle: PrometheusHandle,
-    }
-
-    impl Series {
-        fn new() -> Self {
-            let recorder = PrometheusBuilder::new().build_recorder();
-            let handle = recorder.handle();
-            Self { recorder, handle }
-        }
-
-        /// The value of `name` for the fixture's worker under `labels`,
-        /// where the series stands.
-        fn read(&self, name: &str, labels: &[&str]) -> Option<f64> {
-            let worker = format!("worker=\"{URL}\"");
-            let open = format!("{name}{{");
-            self.handle.render().lines().find_map(|line| {
-                let (series, value) = line.rsplit_once(' ')?;
-                let named = series.starts_with(&open) && series.contains(&worker);
-                let all = labels.iter().all(|label| series.contains(label));
-                (named && all).then(|| value.parse().ok()).flatten()
-            })
-        }
-
-        /// Whether any cache-event series names the fixture's worker.
-        /// The worker's object has series of its own.
-        fn names_the_worker(&self) -> bool {
-            let worker = format!("worker=\"{URL}\"");
-            let rendered = self.handle.render();
-            let mut lines = rendered.lines();
-            lines.any(|line| line.starts_with("smg_kv_") && line.contains(&worker))
-        }
-    }
-
-    /// A batch the cursor takes counts its blocks by operation and
-    /// itself as applied, publishes its pace and sets the worker's
-    /// index blocks. A removal behind it counts its blocks and moves
-    /// the gauge.
-    #[test]
-    fn an_applied_batch_counts_its_blocks_and_sets_the_workers_gauge() {
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            let mut first = wide(1, 32);
-            first.events.extend(wide(2, 32).events);
-            assert_eq!(
-                sink.admit(f.row, 0, facts(1), &first),
-                BatchOutcome::Applied
-            );
-            let stored = series.read("smg_kv_event_blocks_total", &["op=\"stored\""]);
-            assert_eq!(stored, Some(2.0));
-            let applied = &["disposition=\"applied\""];
-            assert_eq!(
-                series.read("smg_kv_event_batches_total", applied),
-                Some(1.0)
-            );
-            assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(2.0));
-            assert_eq!(
-                series.read("smg_kv_event_apply_seconds_count", &[]),
-                Some(1.0)
-            );
-
-            let gone = batch([Data::Removed(removed(&[2]))]);
-            assert_eq!(sink.admit(f.row, 0, facts(2), &gone), BatchOutcome::Applied);
-            let removed = series.read("smg_kv_event_blocks_total", &["op=\"removed\""]);
-            assert_eq!(removed, Some(1.0));
-            assert_eq!(
-                series.read("smg_kv_event_batches_total", applied),
-                Some(2.0)
-            );
-            assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(1.0));
-        });
-    }
-
-    /// A snapshot chunk counts its blocks and itself under the
-    /// snapshot's own words, and publishes no pace.
-    #[test]
-    fn a_snapshot_chunk_counts_under_its_own_words_and_publishes_no_pace() {
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            let chunk = BatchFacts {
-                snapshot: Some(SnapshotChunk {
-                    unknown_before: false,
-                }),
-                ..facts(7)
-            };
-            assert_eq!(
-                sink.admit(f.row, 0, chunk, &wide(1, 32)),
-                BatchOutcome::Applied
-            );
-            let stored = series.read("smg_kv_event_blocks_total", &["op=\"snapshot\""]);
-            assert_eq!(stored, Some(1.0));
-            let chunks = &["disposition=\"snapshot\""];
-            assert_eq!(series.read("smg_kv_event_batches_total", chunks), Some(1.0));
-            assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(1.0));
-            assert_eq!(series.read("smg_kv_event_apply_seconds_count", &[]), None);
-        });
-    }
-
-    /// A batch behind its lane's cursor counts as stale, and a gap
-    /// counts the replay the collector asks.
-    #[test]
-    fn a_stale_batch_and_a_gap_count_under_their_own_words() {
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            assert_eq!(
-                sink.admit(f.row, 0, facts(1), &wide(1, 32)),
-                BatchOutcome::Applied
-            );
-            assert_eq!(
-                sink.admit(f.row, 0, facts(1), &wide(1, 32)),
-                BatchOutcome::Skipped
-            );
-            let stale = &["disposition=\"stale\""];
-            assert_eq!(series.read("smg_kv_event_batches_total", stale), Some(1.0));
-            assert_eq!(
-                sink.admit(f.row, 0, facts(3), &wide(3, 32)),
-                BatchOutcome::Gap {
-                    expected: 2,
-                    received: 3
-                }
-            );
-            let asked = &["outcome=\"replay_requested\""];
-            assert_eq!(series.read("smg_kv_event_gaps_total", asked), Some(1.0));
-            // Neither moved the applied count or the stored blocks.
-            let applied = &["disposition=\"applied\""];
-            assert_eq!(
-                series.read("smg_kv_event_batches_total", applied),
-                Some(1.0)
-            );
-            let stored = series.read("smg_kv_event_blocks_total", &["op=\"stored\""]);
-            assert_eq!(stored, Some(1.0));
-        });
-    }
-
-    /// A reset counts under its reason, each reason by itself.
-    #[test]
-    fn a_reset_counts_under_its_reason() {
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            sink.resync(f.row, None, ResyncReason::DataLoss);
-            sink.resync(f.row, Some(0), ResyncReason::Snapshot);
-            sink.resync(f.row, None, ResyncReason::DataLoss);
-            let lost = &["reason=\"data_loss\""];
-            assert_eq!(series.read("smg_kv_event_resyncs_total", lost), Some(2.0));
-            let snapshot = &["reason=\"snapshot\""];
-            assert_eq!(
-                series.read("smg_kv_event_resyncs_total", snapshot),
-                Some(1.0)
-            );
-        });
-    }
-
-    /// A store whose parent the row does not hold is placed as a chain
-    /// of its own and counted for the worker: the rules' own count
-    /// reaches a series.
-    #[test]
-    fn a_parentless_store_is_counted_for_the_worker() {
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            let orphan = KvBlocksStored {
-                parent_block_hash: Some(99),
-                ..wide_store(1, 32)
-            };
-            let orphan = batch([Data::Stored(orphan)]);
-            assert_eq!(
-                sink.admit(f.row, 0, facts(1), &orphan),
-                BatchOutcome::Applied
-            );
-            let stores = series.read("smg_kv_event_parentless_stores_total", &[]);
-            assert_eq!(stores, Some(1.0));
-            let blocks = series.read("smg_kv_event_parentless_blocks_total", &[]);
-            assert_eq!(blocks, Some(1.0));
-            assert_eq!(first_block_holders(&f, 1), [(f.row, 1)]);
-        });
-    }
-
-    /// The rows that hold the block `hash` as the first block of a
-    /// request, each with its count of the request's leading blocks.
-    fn first_block_holders(f: &Fixture, hash: i64) -> Vec<(WorkerId, u32)> {
-        let request = [kv_index::compute_content_hash(&tokens_of(hash)).0];
-        f.tables.overlaps(MODEL, &request)
-    }
-
-    /// A worker that holds blocks stores under a parent it does not
-    /// hold: the store is counted for the worker and starts a chain of
-    /// its own, which a request reads from its first block.
-    #[test]
-    fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            let count = |name: &str| series.read(name, &[]);
-            assert_eq!(
-                sink.admit(f.row, 0, facts(1), &wide(1, 32)),
-                BatchOutcome::Applied
-            );
-            assert_eq!(count("smg_kv_event_parentless_stores_total"), None);
-            let orphan = KvBlocksStored {
-                parent_block_hash: Some(99),
-                ..wide_store(2, 32)
-            };
-            let orphan = batch([Data::Stored(orphan)]);
-            assert_eq!(
-                sink.admit(f.row, 0, facts(2), &orphan),
-                BatchOutcome::Applied
-            );
-            assert_eq!(count("smg_kv_event_parentless_stores_total"), Some(1.0));
-            assert_eq!(count("smg_kv_event_parentless_blocks_total"), Some(1.0));
-            assert_eq!(f.tables.indexed_blocks(f.row, 0), 2);
-            for hash in [1, 2] {
-                assert_eq!(first_block_holders(&f, hash), [(f.row, 1)], "block {hash}");
-            }
-        });
-    }
-
-    /// One store from `parent` of the block 1 and the block `hash`
-    /// behind it, each as wide as the block of record.
-    fn forked(hash: i64, parent: Option<i64>) -> KvBlocksStored {
-        let wide = |hash: i64| KvBlock {
-            block_size: 32,
-            ..block(hash, &tokens_of(hash))
-        };
-        KvBlocksStored {
-            blocks: vec![wide(1), wide(hash)],
-            parent_block_hash: parent,
-            ..KvBlocksStored::default()
-        }
-    }
-
-    /// Blocks the index declines at a size cap are counted for the
-    /// worker: on a store from the root, and on the retry from the root
-    /// of a store whose parent the worker does not hold.
-    #[test]
-    fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
-        // The first chain's second block lengthens the first block's
-        // own run. Each later chain's second block is one more entry of
-        // the table behind that run, which holds 196,608 at the most.
-        const CHAINS: i64 = 196_609;
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            let count = |name: &str| series.read(name, &[]);
-            let stores = "smg_kv_event_cap_refused_stores_total";
-            let blocks = "smg_kv_event_cap_refused_blocks_total";
-            let fill = (0..CHAINS).map(|chain| Data::Stored(forked(1_000 + chain, None)));
-            assert_eq!(
-                sink.admit(f.row, 0, facts(1), &batch(fill)),
-                BatchOutcome::Applied
-            );
-            assert_eq!(
-                count(stores),
-                None,
-                "the table takes its entries up to the cap"
-            );
-            let held = usize::try_from(CHAINS).expect("a count of chains") + 1;
-            assert_eq!(f.tables.indexed_blocks(f.row, 0), held);
-            // The first block is held, and the second is declined.
-            let over = batch([Data::Stored(forked(2_000_000, None))]);
-            assert_eq!(sink.admit(f.row, 0, facts(2), &over), BatchOutcome::Applied);
-            assert_eq!((count(stores), count(blocks)), (Some(1.0), Some(1.0)));
-            // Under a parent the worker does not hold, the retry from
-            // the root is declined the same way.
-            let orphan = batch([Data::Stored(forked(2_000_001, Some(99)))]);
-            assert_eq!(
-                sink.admit(f.row, 0, facts(3), &orphan),
-                BatchOutcome::Applied
-            );
-            assert_eq!((count(stores), count(blocks)), (Some(2.0), Some(2.0)));
-            let parentless = count("smg_kv_event_parentless_stores_total");
-            assert_eq!(parentless, Some(1.0));
-            assert_eq!(f.tables.indexed_blocks(f.row, 0), held);
-        });
-    }
-
-    /// A stream that left names no series: its batch is passed over and
-    /// counted nowhere, and its reset counts under no worker.
-    #[test]
-    fn a_stream_that_left_names_no_series() {
-        let series = Series::new();
-        metrics::with_local_recorder(&series.recorder, || {
-            let f = Fixture::single(Some(BLOCK_SIZE));
-            let (_host, sink) = opened(&f);
-            sink.removed(f.row);
-            assert_eq!(
-                sink.admit(f.row, 0, facts(1), &wide(1, 32)),
-                BatchOutcome::Skipped
-            );
-            sink.resync(f.row, None, ResyncReason::DataLoss);
-            assert!(!series.names_the_worker());
-        });
-    }
 }

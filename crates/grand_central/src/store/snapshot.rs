@@ -22,7 +22,9 @@
 //! A removal and a replaced incarnation pay the build before they answer:
 //! the worker that left is in no pool from there on, and a storm of
 //! removals builds once a removal. So does a registration that takes its
-//! worker off a model, for the pools it leaves.
+//! worker off a model, for the pools it leaves. A gateway's veto on a
+//! worker no world lists yet pays it ahead of the veto's own publication,
+//! which then carries the veto in each pool that build listed the worker in.
 //!
 //! What a membership build derives (the pool of each model and role, each
 //! member's slot) is built once and shared by every world until the next
@@ -36,15 +38,17 @@
 //! **The store publishes at its own rate, never at its writers'.** Every
 //! deciding thread fetches every publication, so the build the membership
 //! writes left owed is published once per [`PUBLISH_WINDOW`], and a veto or
-//! a leave at once, through the same door. A status change publishes no
-//! world: none holds a status. The store names the instant the build is due
+//! a leave at once, through the same door. A veto on a worker no world
+//! lists yet takes the owed build with it, once a join at the most. A
+//! status change publishes no world: none holds a status. The store names
+//! the instant the build is due
 //! ([`MemoryStore::publish_due`](crate::store::MemoryStore::publish_due)).
 //!
 //! **A veto is published in its gateway's run.** The writer keeps
 //! each gateway's list and publishes each pool's standing vetoes as one run
-//! a gateway, by worker id. A veto's write builds its own gateway's run
-//! again in the pools its worker is a member of and shares every other run
-//! with the publication before. A membership build, which moves the pools,
+//! a gateway, by worker id. A veto's publication builds its own gateway's
+//! run again in the pools its worker is a member of and shares every other
+//! run with the publication before. A membership build, which moves the pools,
 //! builds every run again, and one paid at a window's end drops the vetoes
 //! past their end first. A veto leaves with its worker in the membership
 //! build's own step, so no publication shows a veto on a worker that left.
@@ -177,7 +181,7 @@ impl GatewayRun {
 /// One pool's standing vetoes: a run for each gateway that holds one in
 /// the pool, sorted by gateway. A reader finds the asking gateway's run
 /// among the runs ([`run_of`]) and reads no other gateway's veto; a veto's
-/// write builds its own gateway's run again and shares every other.
+/// publication builds its own gateway's run again and shares every other.
 type PoolVetoes = Arc<[GatewayRun]>;
 
 /// One gateway's vetoes on the workers of one pool, lent from a
@@ -459,9 +463,12 @@ impl Vetoes {
 
 /// How many members of the standing membership name an engine family or a
 /// zone that the standing generation's list, which holds entries, does not
-/// hold: each reads position 0 in that field. Counted wherever the members
-/// are read under the lists: at a membership build and at an apply that
-/// changes them.
+/// hold. A family is a member's runtime name by the reading the store was
+/// built with, and what the count says of a counted member's candidate is
+/// said where a host reads it
+/// ([`MemoryStore::outside_lists`](crate::store::MemoryStore::outside_lists)).
+/// Counted wherever the members are read under the lists: at a membership
+/// build and at an apply that changes them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OutsideLists {
     /// Members outside `view.engines`.
@@ -610,11 +617,22 @@ struct Held {
 
 impl Held {
     /// What `member` reads under `lists`: the two bits alone, so its labels
-    /// are not read ([`ViewLists::outside`]).
-    fn read(lists: &ViewLists, member: &WorkerRow) -> Self {
+    /// are not read ([`ViewLists::outside`]). The list of engine families
+    /// is asked for the member's runtime name as `runtime_name` reads it:
+    /// the writer hands the reading its store was built with
+    /// ([`Writer::runtime_name`]). Lists that name no family leave no
+    /// member outside them by its family, so no name is read under them:
+    /// lists of zones alone pay for no reading. Under lists that name one,
+    /// every member's name is handed to the reading, an empty one too:
+    /// what a name states is the reading's to say.
+    fn read(lists: &ViewLists, member: &WorkerRow, runtime_name: fn(&str) -> &str) -> Self {
         let facts = &member.facts;
-        let (engine_outside, zone_outside) =
-            lists.outside(&facts.engine_kind, facts.zone.as_deref());
+        let family = if lists.names_a_family() {
+            runtime_name(&facts.engine_kind)
+        } else {
+            ""
+        };
+        let (engine_outside, zone_outside) = lists.outside(family, facts.zone.as_deref());
         Self {
             id: member.id,
             revision: member.revision,
@@ -622,6 +640,12 @@ impl Held {
             zone_outside,
         }
     }
+}
+
+/// A member's runtime name as its row states it: how a store reads the name
+/// where its host handed it no reading of its own.
+pub(super) fn as_stated(runtime: &str) -> &str {
+    runtime
 }
 
 /// The models `old` stands in a pool of and `new` does not, where both are
@@ -674,8 +698,8 @@ pub(super) struct Writer {
     counts: Arc<InFlightCounts>,
     vetoes: Arc<Vetoes>,
     /// The vetoes as the world carries them, by pool and by gateway. A
-    /// veto's write builds its own gateway's runs again; a membership build
-    /// builds every run again.
+    /// veto's publication builds its own gateway's runs again; a membership
+    /// build builds every run again.
     pool_vetoes: Arc<[PoolVetoes]>,
     /// The generation every world is published under until the next is
     /// applied: the unbound one at the start.
@@ -689,6 +713,11 @@ pub(super) struct Writer {
     retired: Option<Arc<Applied>>,
     /// The standing members outside the standing generation's lists.
     outside: OutsideLists,
+    /// How a member's runtime name is read before the list of engine
+    /// families is asked for it, as the writer was made with it
+    /// ([`Self::new`]): as the row states it ([`as_stated`]), unless the
+    /// store was built with its host's own reading.
+    runtime_name: fn(&str) -> &str,
     /// What each member reads under the standing generation's lists, in id
     /// order, beside the revision of its row it was read at. A
     /// membership build reads a member again only where that revision
@@ -709,8 +738,10 @@ pub(super) struct Writer {
 
 impl Writer {
     /// The write side of a store with no member, whose clock starts at
-    /// `origin`.
-    pub(super) fn new(window: Duration, origin: Instant) -> Self {
+    /// `origin`. It reads a member's runtime name through `runtime_name`
+    /// before it asks a list of engine families for the name
+    /// ([`Held::read`]), for the writer's life.
+    pub(super) fn new(window: Duration, origin: Instant, runtime_name: fn(&str) -> &str) -> Self {
         Self {
             window,
             origin,
@@ -725,6 +756,7 @@ impl Writer {
             spec: Arc::new(Applied::unbound(origin)),
             retired: None,
             outside: OutsideLists::default(),
+            runtime_name,
             listed: Vec::new(),
             listed_spare: Vec::new(),
             last_window: None,
@@ -810,6 +842,7 @@ impl Writer {
         let Self {
             spec,
             outside,
+            runtime_name,
             listed: held,
             ..
         } = self;
@@ -820,7 +853,7 @@ impl Writer {
             return;
         }
         for (member, ..) in members {
-            let read = Held::read(lists, member);
+            let read = Held::read(lists, member, *runtime_name);
             outside.engines += u32::from(read.engine_outside);
             outside.zones += u32::from(read.zone_outside);
             held.push(read);
@@ -865,7 +898,7 @@ impl Writer {
             }
             let read = match outgoing.get(from) {
                 Some(held) if held.id == member.id && held.revision == member.revision => *held,
-                _ => Held::read(lists, member),
+                _ => Held::read(lists, member, self.runtime_name),
             };
             outside.engines += u32::from(read.engine_outside);
             outside.zones += u32::from(read.zone_outside);
@@ -971,7 +1004,7 @@ impl Writer {
 
     /// Every pool's runs built again from the gateways' lists and the
     /// members' places: for a membership build, which moves the pools. A
-    /// veto's own write builds its gateway's runs alone
+    /// veto's own publication builds its gateway's runs alone
     /// ([`Self::write_veto`]). No list at all while no veto stands.
     fn derive_vetoes(&mut self) {
         if self.vetoes.by_gateway.is_empty() {

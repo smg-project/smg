@@ -94,9 +94,10 @@ use crate::{
 /// applies.
 ///
 /// A stage's call that panics is held here, whoever applies: a decider
-/// inside a decision, as it takes up or leaves its work or behind the
-/// give-up of an answer its stream refused, a session, the gateways'
-/// sweep, a host's own thread. The lease's event stands on file as
+/// inside a decision, at the give-up of its own answer too, as it takes
+/// up or leaves its work or behind the give-up of an answer its stream
+/// refused, a session, the gateways' sweep, a host's own thread. The
+/// lease's event stands on file as
 /// applied and the fault is counted on the store
 /// ([`MemoryStore::lifecycle_faults`]). It costs no request its decision
 /// and ends no thread.

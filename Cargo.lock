@@ -2208,6 +2208,7 @@ name = "engine-servicer"
 version = "0.4.0"
 dependencies = [
  "axum",
+ "blake3",
  "bytes",
  "chrono",
  "criterion",
@@ -4535,6 +4536,7 @@ dependencies = [
  "engine-zmq-client",
  "futures",
  "llm-tokenizer",
+ "prost",
  "prost-types",
  "reqwest 0.13.4",
  "rmp-serde",
