@@ -407,3 +407,76 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("the serve returns");
 }
+
+/// A link's session welcomed ahead of its document's bytes. The
+/// controller's file shows one document, and the store then takes a second
+/// by its own entry, which passes no door: the controller runs a generation
+/// whose bytes its door does not hold, as a replica does whose store took
+/// its generation by another road than its file. The welcome states that
+/// generation and no push follows it. When the file shows that document,
+/// the door keeps its bytes and the session that stands is pushed them.
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_file_shows_them() {
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        service::client::Link,
+    };
+    use tonic::transport::Endpoint;
+
+    const GATEWAY: &str = "gateway-a";
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let document =
+        |pick: &str| format!("apiVersion: smg.policy/v1\nprofiles:\n  work:\n    pick: {pick}\n");
+    let (first, second) = (document("random"), document("round-robin"));
+    let file = tempfile::NamedTempFile::new().expect("a policy file");
+    std::fs::write(file.path(), &first).expect("the first document is written");
+
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the document validates");
+    // The second document by the store's own entry: the door holds the
+    // first one's bytes, and none of the generation the store runs now.
+    let mut running: PolicySpec = serde_yaml::from_str(&second).expect("a document");
+    running.generation = 2;
+    let running = AppliedSpec::validate(&running).expect("a valid document");
+    controller
+        .store()
+        .apply(running)
+        .expect("above the file's generation");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses.of(Scope::Gateway).expect("the gateway listener");
+        let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("a URI");
+        let link = Box::pin(Link::connect(endpoint, GATEWAY))
+            .await
+            .expect("the link's session opens");
+        assert_eq!(link.welcome().generation, 2);
+        let mut pushes = link.spec_pushes();
+
+        // The file shows the document the store runs: the door keeps its
+        // bytes, and the session that stands is pushed them.
+        std::fs::write(file.path(), &second).expect("the second document is written");
+        let push = timeout(PATIENCE, pushes.next())
+            .await
+            .expect("a push within the case's patience")
+            .expect("the link stands");
+        assert_eq!(push.generation, 2);
+        assert_eq!(push.document, second.as_bytes());
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("the serve returns");
+}
