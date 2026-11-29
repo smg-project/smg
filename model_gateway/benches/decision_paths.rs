@@ -19,6 +19,21 @@
 //! The paths `object` and `records` are refused by name: they are no
 //! longer part of this bench.
 //!
+//! On either path the bench makes, for each worker, the calls by which a
+//! gateway's registration tells its policies of the worker. Under the
+//! classic policies they give the model its policy and the worker its
+//! completion sink, and list the workers to the policies that keep a list
+//! of them: a cache-aware policy gives each listed worker a root in its
+//! string tree, and a pair gateway's `bucket` prefill policy splits the
+//! request sizes over its prefill workers. A `bucket` policy that was
+//! listed no worker draws one at random where it is asked: so do a pair's
+//! decode side and a single request under `bucket`, whose policies no
+//! registration lists. Under Grand Central the same calls find no classic
+//! policy. Beside its registrations a gateway keeps the hash rings filled
+//! by a task and may run a cache-event monitor. The bench runs neither:
+//! the first request that reads a ring fills it, and a cache-aware policy
+//! is told no cache event.
+//!
 //! A cell is one route, one policy, one fleet size and one count of
 //! callers. Each caller routes requests back to back: the placement, the
 //! worker's load guard, and what the request's end tells the model's
@@ -725,8 +740,9 @@ struct Built {
 }
 
 /// A cell's path, built: a registry with the fleet, what a registration
-/// leaves (under the classic policies the model's policy and each worker's
-/// completion sink, under the engine neither), and the load feed the
+/// leaves (under the classic policies the model's policy, each worker's
+/// completion sink and the workers listed to the policies that keep a list
+/// of them, under the engine none of the three), and the load feed the
 /// monitor would publish. A classic pair cell's registry holds the two
 /// side policies a pair gateway's start sets, and each model's fleet is
 /// its two sides. On the engine's path the engine is started last.
@@ -827,6 +843,10 @@ fn build(cell: &Cell) -> Built {
                 // The sink a registration gives a worker: the registry's own
                 // under the classic policies, none where the engine places.
                 worker.set_completion_sink(policies.worker_completion_sink());
+                // A registration then lists the model's workers, as they
+                // stand, to the model's policy: a cache-aware one gives
+                // each a root in its string tree, any other keeps no list.
+                policies.init_cache_aware_policy(model, &registry.get_by_model(model));
             }
             leave_not_ready(&fleet, cell.not_ready);
             leave_ready(&fleet, cell.ready);
@@ -836,6 +856,20 @@ fn build(cell: &Cell) -> Built {
             every.extend(fleet);
         }
     }
+    // A registration lists a pair gateway's two sides as well, to the side
+    // policies that keep a list: a cache-aware side gives its workers their
+    // roots, and a `bucket` prefill side splits the request sizes over the
+    // prefill workers. A gateway does so at each registration, and reads a
+    // side's workers only where its policy keeps a list. The bench makes
+    // the last registration's lists, once, and leaves that test to the two
+    // calls, which make it themselves. A list holds a worker whether it is
+    // ready or not.
+    let (prefill, decode) = (
+        registry.get_prefill_workers(),
+        registry.get_decode_workers(),
+    );
+    policies.init_pd_cache_aware_policies(&prefill, &decode);
+    policies.init_pd_bucket_policies(&prefill);
     // The feed's receiver goes to the registry's policies, and to the engine
     // on its path.
     let mut receiver = None;
