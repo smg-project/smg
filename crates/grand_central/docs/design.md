@@ -4248,7 +4248,7 @@ gateway                                           controller (leader)
 
 On main the controller's half is served (section 10.1): `Decide`, `Session` in part and
 `WatchWorkers`. No gateway calls it: the gateway has no option for a controller's address. A
-session is pushed the document, and no host applies a push yet.
+session is pushed the document, and the gateway applies no push yet.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
@@ -4627,8 +4627,8 @@ too.
 
 The costs of (b):
 
-- The document comes by the controller's push. The controller sends it on the session, and no host
-  applies a push yet.
+- The document comes by the controller's push. The controller sends it on the session, and the
+  gateway applies no push yet.
 - Gateways and controller must be built with the same stages.
 - The gateway decides without load reports and cache events, over a worker list that no longer
   changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.
