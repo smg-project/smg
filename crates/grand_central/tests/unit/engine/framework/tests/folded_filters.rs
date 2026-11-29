@@ -244,9 +244,10 @@ fn the_namings_test_is_none_where_the_pass_alone_can_say() {
     assert!(!tests(&marked, &plain), "no key under the mark");
 }
 
-#[test]
-fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
-    use crate::stages::filters::tests::filters_of;
+/// Pools under the draw's floor, so a decision of a picker that draws is
+/// a whole pass over each: rows all of one shape, one ready row among rows
+/// of one refusal, and mixed rows.
+fn pools_under_the_floor() -> Vec<Vec<Candidate>> {
     // A row's shape: ready, or refused by one of four bits.
     fn shaped(rows: u32, shape: impl Fn(u32) -> u32) -> Vec<Candidate> {
         (0..rows)
@@ -267,9 +268,6 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
             })
             .collect()
     }
-    // Pools under the draw's floor, so each decision is a whole pass:
-    // rows all of one shape, one ready row among rows of one refusal,
-    // and mixed rows.
     let mut pools = Vec::new();
     for rows in [1, 2, 7, DRAW_FROM as u32 - 1] {
         for shape in 0..5 {
@@ -282,6 +280,13 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
             pools.push(shaped(rows, |i| (i * 7 + mix * 3) % 6 % 5));
         }
     }
+    pools
+}
+
+#[test]
+fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
+    use crate::stages::filters::tests::filters_of;
+    let pools = pools_under_the_floor();
     let (mut stood, mut fell, mut shed, mut aside) = (0u32, 0u32, 0u32, 0u32);
     for set in 0..32u8 {
         for (which, picker) in PICKERS.into_iter().enumerate() {
@@ -350,6 +355,133 @@ fn a_whole_pass_by_the_folded_test_decides_as_one_asked_a_stage_at_a_time() {
     // Both paths decided often: pools the folded test kept rows of,
     // pools a stage emptied and shed, and pools a soft filter or the
     // all-vetoed rule kept rows of behind an empty fold.
+    assert!(
+        stood > 10_000 && fell > 10_000 && shed > 5_000 && aside > 1_000,
+        "{stood} stood, {fell} fell, {shed} shed, {aside} aside"
+    );
+}
+
+/// A request its profile's picker leaves to the binding's assignment is
+/// placed over the rows the profile's filters keep ([`Engine::assign`]).
+/// Over every set of the engine's filters, as the build folds them and as
+/// a host's own, the two engines answer alike under each assignment a rule
+/// names and under no rule: over pools with a row every filter keeps,
+/// pools a stage empties and sheds, and pools where a soft filter steps
+/// aside or the all-vetoed rule keeps rows.
+#[test]
+fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
+    use crate::stages::filters::tests::filters_of;
+    /// `filters` under the picker that leaves the placement to its
+    /// binding's assignment, the binding under `rule`.
+    fn assigned(filters: Vec<Box<dyn Filter>>, rule: Option<SessionRule>) -> Engine {
+        Engine::new(
+            vec![Profile {
+                name: "p".into(),
+                filters,
+                scorers: Vec::new(),
+                picker: Box::new(Manual),
+            }],
+            vec![Binding {
+                sessions: rule,
+                ..single_binding()
+            }],
+            1,
+            Needs::default(),
+        )
+    }
+    let rules = [
+        None,
+        Some(Assignment::Random),
+        Some(Assignment::MinLoad),
+        Some(Assignment::MinGroup),
+        Some(Assignment::Delegate),
+    ]
+    .map(|named| {
+        named.map(|assignment| SessionRule {
+            assignment,
+            ..SESSIONS
+        })
+    });
+    let pools = pools_under_the_floor();
+    let (mut stood, mut fell, mut shed, mut aside) = (0u32, 0u32, 0u32, 0u32);
+    for set in 0..32u8 {
+        for (which, rule) in rules.iter().enumerate() {
+            let folded = assigned(filters_of(set), *rule);
+            let hosted = filters_of(set)
+                .into_iter()
+                .map(|filter| Box::new(Hosted(filter)) as Box<dyn Filter>)
+                .collect();
+            let each = assigned(hosted, *rule);
+            assert!(folded.row_tests[0].is_some(), "set {set:#07b}: folded");
+            assert_eq!(
+                each.row_tests[0].is_none(),
+                set != 0,
+                "set {set:#07b}: a host's"
+            );
+            let filters = filters_of(set);
+            for (number, pool) in pools.iter().enumerate() {
+                let middle = pool.len() / 2;
+                let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
+                let places: Vec<u32> = (0..pool.len() as u32).collect();
+                for seed in 0..10u64 {
+                    // No request carries a session key: the assignment
+                    // places each, under a rule and under none.
+                    let facts = RequestFacts {
+                        tried: match seed % 3 {
+                            0 => &[],
+                            1 => &ids[middle..=middle],
+                            _ => &ids,
+                        },
+                        ..request(seed ^ u64::from(set) << 32)
+                    };
+                    let cx = Constraints {
+                        excluded: if seed % 4 == 3 {
+                            &ids[middle..=middle]
+                        } else {
+                            &[]
+                        },
+                        stalled: match seed % 5 {
+                            3 => &places[middle..=middle],
+                            4 => &places,
+                            _ => &[],
+                        },
+                        overload_lifted: seed % 7 == 0,
+                        ..Constraints::default()
+                    };
+                    let decide = |engine: &Engine| {
+                        engine.decide(
+                            &facts,
+                            &PoolFacts::default(),
+                            pool,
+                            &cx,
+                            &mut Scratch::new(),
+                        )
+                    };
+                    let (got, want) = (decide(&folded), decide(&each));
+                    let at = format!("set {set:#07b}, rule {which}, pool {number}, seed {seed}");
+                    assert_eq!(got, want, "{at}");
+                    // Whether a row stands that every filter keeps: such a
+                    // pool is placed on, by the folded pass where one of
+                    // its first rows is such a row and by the stages where
+                    // none is.
+                    let stands = pool
+                        .iter()
+                        .any(|c| filters.iter().all(|f| f.keep(&facts, c, &cx)));
+                    let picked = matches!(got, Decision::Pick(_));
+                    stood += u32::from(stands);
+                    fell += u32::from(!stands);
+                    shed += u32::from(!picked);
+                    aside += u32::from(!stands && picked);
+                    if stands {
+                        assert!(picked, "{at}: a row every filter keeps is placed on");
+                    }
+                }
+            }
+        }
+    }
+    // Each kind came often: pools with a row every filter keeps, pools
+    // with none, pools that shed, and pools placed on with no such row,
+    // where a soft filter stepped aside or the all-vetoed rule kept rows.
     assert!(
         stood > 10_000 && fell > 10_000 && shed > 5_000 && aside > 1_000,
         "{stood} stood, {fell} fell, {shed} shed, {aside} aside"
