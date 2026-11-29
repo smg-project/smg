@@ -782,6 +782,14 @@ impl std::fmt::Display for BrokenGzip {
 #[cfg(feature = "axum")]
 impl std::error::Error for BrokenGzip {}
 
+/// The most members one gzip body may hold. A gzip stream may be a run of
+/// members, and a member costs the gateway a decoder of its own however few
+/// bytes it holds: a run of members that hold next to nothing costs far more
+/// than a plain body of its size and is counted by no limit on the bytes. A
+/// body of more members is refused as a broken stream.
+#[cfg(feature = "axum")]
+const MOST_GZIP_MEMBERS: usize = 64;
+
 /// A gzip body decoded as its bytes arrive: each read of the wire is handed
 /// to the decoder a step at a time, and what the decoder gives back is the
 /// next frame of this body. Whoever reads the body under a limit therefore
@@ -798,8 +806,11 @@ struct Gunzipped {
     wire: Body,
     /// What is left of the last read of the wire.
     read: Bytes,
-    /// `None` once the body ended or failed.
-    decoder: Option<flate2::write::MultiGzDecoder<Vec<u8>>>,
+    /// The decoder of the member being read; `None` once the body ended
+    /// or failed.
+    decoder: Option<flate2::write::GzDecoder<Vec<u8>>>,
+    /// The members that ended with bytes behind them.
+    members: usize,
 }
 
 #[cfg(feature = "axum")]
@@ -849,14 +860,31 @@ impl http_body::Body for Gunzipped {
                 }
             }
             match std::io::Write::write(decoder, &this.read) {
-                // A decoder that takes no byte of a read that is not empty
-                // would be asked again without end: the read fails instead.
-                // (Bytes behind the end of a stream do not come here: they
-                // are read as the head of a next member and fail as one.)
+                // The decoder takes no byte of a read that is not empty
+                // once its member has ended: the bytes left are a next
+                // member's, read by a decoder of its own (bytes that are no
+                // member fail as its head). A member costs that decoder
+                // however few bytes it holds, so the members of one body
+                // are counted and held to a bound.
                 Ok(0) => {
-                    this.decoder = None;
-                    let stalled = std::io::Error::other("the decoder took no byte of the body");
-                    return Poll::Ready(Some(Err(BrokenGzip(stalled).into())));
+                    let ended = decoder.try_finish();
+                    let chunk = std::mem::take(decoder.get_mut());
+                    this.members += 1;
+                    let ended = match ended {
+                        Ok(()) if this.members >= MOST_GZIP_MEMBERS => {
+                            let bound = format!("more than {MOST_GZIP_MEMBERS} members");
+                            Err(std::io::Error::other(bound))
+                        }
+                        ended => ended,
+                    };
+                    if let Err(err) = ended {
+                        this.decoder = None;
+                        return Poll::Ready(Some(Err(BrokenGzip(err).into())));
+                    }
+                    *decoder = flate2::write::GzDecoder::new(Vec::new());
+                    if !chunk.is_empty() {
+                        return Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))));
+                    }
                 }
                 Ok(taken) => {
                     bytes::Buf::advance(&mut this.read, taken);
@@ -880,8 +908,9 @@ impl http_body::Body for Gunzipped {
 /// `Content-Length` headers. The decoded bytes are counted by the limit
 /// the extractor reads a plain body under, so a body that decodes past it
 /// is refused as a plain body over it is, and so is one whose wire crosses
-/// the limit first; a body that is not a gzip stream fails that read, see
-/// [`broken_gzip_message`]. The error is the message of the 415 for a
+/// the limit first; a body that is not a gzip stream, or one of more than
+/// 64 members, fails that read, see [`broken_gzip_message`]. The error is
+/// the message of the 415 for a
 /// header the gateway does not decode: [`content_encoding_message`] of the
 /// first coding that is neither `identity` nor `gzip` (`x-gzip` is `gzip`),
 /// or, where `gzip` alone is named more than once, that a body under more
@@ -899,7 +928,8 @@ pub fn gunzipped(req: Request) -> Result<Request, String> {
     let decoded = Gunzipped {
         wire: body,
         read: Bytes::new(),
-        decoder: Some(flate2::write::MultiGzDecoder::new(Vec::new())),
+        decoder: Some(flate2::write::GzDecoder::new(Vec::new())),
+        members: 0,
     };
     Ok(Request::from_parts(parts, Body::new(decoded)))
 }
@@ -1582,6 +1612,32 @@ mod tests {
                 "{what}: {body}"
             );
         }
+    }
+
+    /// A member of a gzip stream costs the gateway a decoder however few
+    /// bytes it holds, so the members of one body are held to
+    /// [`MOST_GZIP_MEMBERS`]: a body of that many is read, and one member
+    /// more is the 400 of a broken stream that names the bound.
+    #[tokio::test]
+    async fn a_gzip_body_of_more_members_than_the_bound_is_a_400_that_says_so() {
+        let empty = gzip(b"");
+        let mut members = gzip(br#"{"value":0.5,"name":"x"}"#);
+        members.extend(empty.repeat(MOST_GZIP_MEMBERS - 1));
+        assert!(extract_encoded(&["gzip"], members.clone()).await.is_ok());
+
+        members.extend(empty);
+        let (status, body) = extract_encoded(&["gzip"], members)
+            .await
+            .err()
+            .unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("more than {MOST_GZIP_MEMBERS} members");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
     }
 
     /// The decoded bytes are held to the limit a plain body is held to (no
