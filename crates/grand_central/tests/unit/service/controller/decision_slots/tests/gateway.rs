@@ -19,11 +19,19 @@ async fn a_decision_is_made_for_the_gateway_its_request_came_from() {
 /// 48 seeded requests of [`GATEWAY`], of which none picks `vetoed`, each
 /// asked of [`OTHER`] too: some of those pick it.
 async fn held_back_for_its_gateway_alone(bed: &mut Bed, vetoed: WorkerId) {
+    held_back_under(bed, MODEL, vetoed).await;
+}
+
+/// [`held_back_for_its_gateway_alone`] for requests that name `model`. No
+/// target of an answer to [`GATEWAY`] names `vetoed`, an alternate either.
+async fn held_back_under(bed: &mut Bed, model: &str, vetoed: WorkerId) {
     let mut theirs = Vec::new();
     for (id, seed) in (1..=48).zip(1..) {
-        let own = bed.ask(frame(id, seed)).await;
+        let own = bed.ask(frame_for(model, id, seed)).await;
         assert_ne!(picked(&own), vetoed, "seed {seed}");
-        assert_eq!(bed.submit_at(frame(id, seed), OTHER, Duration::ZERO), None);
+        assert!(!targets(&own).contains(&vetoed), "seed {seed}");
+        let other = frame_for(model, id, seed);
+        assert_eq!(bed.submit_at(other, OTHER, Duration::ZERO), None);
         theirs.push(picked(&bed.answer().await));
     }
     // The veto is the asking gateway's alone.
@@ -105,6 +113,35 @@ async fn a_hellos_veto_on_a_worker_inside_its_registration_window_holds_it_back(
     let list = [(late, BREAKER, now + Duration::from_secs(60))];
     assert_eq!(seat.restore(&list, now), 1);
     held_back_for_its_gateway_alone(&mut bed, late).await;
+}
+
+/// A gateway's veto holds a listed worker back from that gateway's requests
+/// for a model the worker takes under its id, too. Two members of the bed
+/// are written again in place with one more model, through the holder of
+/// the worker objects, and the registry names both under it when the write
+/// returns. The vetoed member's write is the last, so no later build lists
+/// it. The veto stood at the write in one bed and is written behind it in
+/// the other.
+#[tokio::test]
+async fn a_veto_on_a_worker_given_one_more_model_in_place_holds_it_back_there() {
+    const ADDED: &str = "model-b";
+    for stood in [true, false] {
+        let mut bed = leading([]);
+        let (vetoed, beside) = (bed.workers[0], bed.workers[1]);
+        let until = bed.script.taken + Duration::from_secs(60);
+        if stood {
+            bed.store.gateway_veto(GATEWAY, vetoed, Some(until));
+        }
+        for worker in [beside, vetoed] {
+            let mut facts = bed.store.get(worker).expect("the row").facts;
+            facts.models.push(ADDED.to_owned());
+            assert_eq!(rewritten(&bed, facts), worker, "the id stands");
+        }
+        if !stood {
+            bed.store.gateway_veto(GATEWAY, vetoed, Some(until));
+        }
+        held_back_under(&mut bed, ADDED, vetoed).await;
+    }
 }
 
 /// The kinds of a gateway's vetoes reach its decisions. A pool it doubts
