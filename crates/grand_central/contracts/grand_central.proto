@@ -1515,8 +1515,12 @@ message GroupLeader {
 }
 
 message StepDownRequest {
+  // A named successor is not served by this build: UNIMPLEMENTED.
   string successor = 1;
   // Bounded wait for a synced successor; then the lease is released anyway.
+  // The wait is met by one standby that holds the leader's head as the call
+  // read it at its start. 30,000 at most: INVALID_ARGUMENT, by this field's
+  // name, above it.
   uint32 wait_ms = 2;
 }
 
