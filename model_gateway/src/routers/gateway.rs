@@ -318,10 +318,9 @@ enum MediaGrids {
 
 impl MediaGrids {
     /// Whether the draw takes the images to carry grids. While the config
-    /// loads, they do: the EPD router refuses an image with grids on a
-    /// decode worker without a vision encoder, and the load ends soon. If
-    /// the spec cannot tell, they do not, as before, and the EPD router
-    /// decides.
+    /// loads, they do, and [`Gateway::draw_family`] checks if that changes
+    /// its weights. If the spec cannot tell, they do not, as before, and the
+    /// EPD router decides.
     fn assumed(self) -> bool {
         match self {
             Self::Known(grids) => grids,
@@ -404,7 +403,7 @@ impl MediaSpecs {
                 Err(error) => {
                     warn!(
                         tokenizer_id = %id,
-                        error = %error,
+                        error = %format!("{error:#}"),
                         "The family draw could not load the model's multimodal config; \
                          it takes the model's images to carry no mRoPE grids"
                     );
@@ -675,9 +674,12 @@ impl Gateway {
     /// EPD router asks this of the prepared media. The draw runs before the
     /// request is prepared, so it asks the model's spec
     /// ([`Self::media_grids`]). If the spec needs a config that is not cached,
-    /// the draw starts a load of it in the background, and takes the images
-    /// to carry grids until the load ends. If the spec cannot tell, the
-    /// images carry no grids, as before.
+    /// the draw starts a load of it in the background. While the load runs,
+    /// the draw cannot tell if a decode worker that does not take grids can
+    /// serve. If that changes the weights, each family that can serve gets
+    /// its registered weight, as in a draw by registered workers: a stalled
+    /// worker can serve, and the images carry no grids. If the spec cannot
+    /// tell, the images carry no grids, as before.
     ///
     /// A worker can serve if it is ready, permitted by the circuit breaker,
     /// and not stalled. If no family gets weight, a stalled worker can serve
@@ -726,11 +728,11 @@ impl Gateway {
             .map(|policies| policies.pd_pairing_mode())
             .unwrap_or_default();
         let vision = matches!(epd, EpdDemand::PairAndEncoder { vision: true });
-        // Whether the draw takes the model's images to carry mRoPE grids
-        // ([`MediaGrids::assumed`]), read once and only for a decode worker
-        // that does not take them.
+        // What the draw knows of whether the model's images carry mRoPE
+        // grids, read once and only for a decode worker that does not take
+        // them.
         let grids = OnceCell::new();
-        let carries_grids = || *grids.get_or_init(|| self.media_grids(model_id).assumed());
+        let media_grids = || *grids.get_or_init(|| self.media_grids(model_id));
         // Whether `pool` holds an encode worker that the EPD router can use
         // for `worker`. The EPD router has no fallback to a stalled encode
         // worker, so this does not change with the check.
@@ -742,9 +744,9 @@ impl Gateway {
                     && encodes_for(encoder.as_ref(), worker)
             })
         };
-        let checks: [fn(&dyn Worker) -> bool; 2] =
-            [routable_but_for_overload, routable_but_for_veto];
-        for can_serve in checks {
+        // The weights of the families whose workers `can_serve`.
+        // `carries_grids` tells if the model's images carry mRoPE grids.
+        let weights_of = |can_serve: fn(&dyn Worker) -> bool, carries_grids: &dyn Fn() -> bool| {
             let serves = |pool: RoutingPool, worker: &Arc<dyn Worker>| {
                 takes(pool, worker.as_ref()) && can_serve(worker.as_ref())
             };
@@ -791,6 +793,28 @@ impl Gateway {
                         workers.filter(|worker| serves(*pool, worker)).count()
                     })
                     .sum();
+            }
+            weights
+        };
+        let checks: [fn(&dyn Worker) -> bool; 2] =
+            [routable_but_for_overload, routable_but_for_veto];
+        for can_serve in checks {
+            let weights = weights_of(can_serve, &|| media_grids().assumed());
+            // While the config loads, the draw cannot tell if a decode worker
+            // that does not take grids can serve the images. If that changes
+            // the weights, each family that can serve gets its registered
+            // weight, so no more requests fail than in a draw by registered
+            // workers. Here a stalled worker can serve, and the images carry
+            // no grids.
+            if matches!(grids.get(), Some(MediaGrids::Loading))
+                && weights != weights_of(can_serve, &|| false)
+            {
+                let serving = weights_of(routable_but_for_veto, &|| false);
+                let shares: [usize; ROUTER_FAMILIES.len()] =
+                    std::array::from_fn(|i| if serving[i] > 0 { registered[i] } else { 0 });
+                return self
+                    .pick_router_by_weights(&shares)
+                    .or_else(|| self.pick_router_by_weights(&registered));
             }
             if let Some(router) = self.pick_router_by_weights(&weights) {
                 return Some(router);
@@ -3753,15 +3777,17 @@ mod tests {
 
     /// The decode worker must take mRoPE grids only if the model's images
     /// carry them, as its media spec tells. While the model's config is not
-    /// cached, the draw loads it and takes the images to carry grids, so an
-    /// image goes to the stalled HTTP worker. When the load ends, a `llava`
-    /// model's image goes to the vLLM pair whose decode worker has no vision
-    /// encoder, and a `qwen2_vl` model's image still goes to HTTP. If the
-    /// config cannot load, or the gateway has no media specs, the spec
-    /// cannot tell, and the image goes to the vLLM pair, as before.
+    /// cached, the draw loads it and cannot tell, so an image goes to each
+    /// family by its workers, the stalled HTTP worker too: 3 EPD workers to
+    /// 1 HTTP worker. When the load ends, a `llava` model's image goes to the
+    /// vLLM pair whose decode worker has no vision encoder, and a `qwen2_vl`
+    /// model's image goes to HTTP. If the config cannot load, or the gateway
+    /// has no media specs, the spec cannot tell, and the image goes to the
+    /// vLLM pair, as before.
     #[tokio::test]
     async fn an_image_needs_a_decode_worker_that_takes_grids_only_if_the_model_has_them() {
         let image_demand = EpdDemand::PairAndEncoder { vision: true };
+        let by_workers = [("grpc_epd", 0.75), ("http", 0.25)];
         for (model_type, grids, image) in [
             (Some("llava"), MediaGrids::Known(false), "grpc_epd"),
             (Some("qwen2_vl"), MediaGrids::Known(true), "http"),
@@ -3775,7 +3801,7 @@ mod tests {
             let fleet = format!(
                 "{model_type:?} while its config loads, vLLM EPD, decode supports_vision=false"
             );
-            assert_drawn(&gateway, image_demand, &fleet, &[("http", 1.0)]);
+            assert_drawn(&gateway, image_demand, &fleet, &by_workers);
             config_loads_end(&gateway).await;
             assert_eq!(gateway.media_grids("m"), grids, "{model_type:?}");
             let fleet = format!(
@@ -3788,6 +3814,124 @@ mod tests {
         assert_eq!(gateway.media_grids("m"), MediaGrids::Unknown);
         let fleet = "no media specs, vLLM EPD, decode supports_vision=false";
         assert_drawn(&gateway, image_demand, fleet, &[("grpc_epd", 1.0)]);
+    }
+
+    /// While the config of a `llava` model loads, its image keeps the EPD
+    /// family's share beside an overloaded HTTP worker, as when the load
+    /// ended. A draw that took the images to carry grids sent each one to
+    /// HTTP, which sheds it under `--worker-overload-shed`.
+    #[tokio::test]
+    async fn an_image_keeps_the_epd_share_while_its_config_loads() {
+        let model = model_dir(Some("llava"));
+        let gateway = media_spec_gateway(model.path()).await;
+        let gateway =
+            named_families_over(gateway, &[(HTTP, WorkerType::Regular, Serving::Overloaded)]);
+        register_vllm_epd(&gateway, "false");
+        let image = EpdDemand::PairAndEncoder { vision: true };
+        let shares = [("grpc_epd", 0.75), ("http", 0.25)];
+        let fleet = "vLLM EPD, decode supports_vision=false, overloaded HTTP";
+        assert_drawn(&gateway, image, format!("{fleet}, config loads"), &shares);
+        config_loads_end(&gateway).await;
+        assert_eq!(gateway.media_grids("m"), MediaGrids::Known(false));
+        assert_drawn(&gateway, image, format!("{fleet}, config loaded"), &shares);
+    }
+
+    /// While the config loads, no more images fail than in a draw by
+    /// registered workers. Beside 1 ready and 2 not-ready HTTP workers, a
+    /// `qwen2_vl` image goes to the EPD family, which refuses it, half the
+    /// time, as on main. A draw by the workers that can serve sent it there
+    /// 3/4 of the time. When the load ends, every image goes to HTTP.
+    #[tokio::test]
+    async fn while_its_config_loads_no_more_images_fail_than_by_registered_workers() {
+        let model = model_dir(Some("qwen2_vl"));
+        let gateway = media_spec_gateway(model.path()).await;
+        let http = [
+            (HTTP, WorkerType::Regular, Serving::Yes),
+            (HTTP, WorkerType::Regular, Serving::NotReady),
+            (HTTP, WorkerType::Regular, Serving::NotReady),
+        ];
+        let gateway = named_families_over(gateway, &http);
+        register_vllm_epd(&gateway, "false");
+        let image = EpdDemand::PairAndEncoder { vision: true };
+        let fleet = "vLLM EPD, decode supports_vision=false, 1 ready and 2 not-ready HTTP";
+        let as_on_main = [("grpc_epd", 0.5), ("http", 0.5)];
+        assert_drawn(
+            &gateway,
+            image,
+            format!("{fleet}, config loads"),
+            &as_on_main,
+        );
+        config_loads_end(&gateway).await;
+        assert_eq!(gateway.media_grids("m"), MediaGrids::Known(true));
+        assert_drawn(
+            &gateway,
+            image,
+            format!("{fleet}, config loaded"),
+            &[("http", 1.0)],
+        );
+    }
+
+    /// While the config loads, the draw keeps its weights if the answer does
+    /// not change them: a decode worker with a vision encoder serves beside
+    /// the one with none, so an image goes to the EPD family, not to the
+    /// stalled HTTP worker.
+    #[tokio::test]
+    async fn a_config_load_changes_no_draw_that_a_vision_decode_worker_serves() {
+        use smg_worker::labels::SUPPORTS_VISION_LABEL;
+        let model = model_dir(Some("qwen2_vl"));
+        let gateway = media_spec_gateway(model.path()).await;
+        let gateway =
+            named_families_over(gateway, &[(HTTP, WorkerType::Regular, Serving::Stalled)]);
+        register_vllm_epd(&gateway, "false");
+        let vision_decode = BasicWorkerBuilder::new("grpc://dv:8000")
+            .connection_mode(GRPC)
+            .worker_type(WorkerType::Decode)
+            .runtime_type(RuntimeType::Vllm)
+            .label("supports_ec_transfer", "true")
+            .label("ec_connector", "ECSharedStorageConnector")
+            .label(SUPPORTS_VISION_LABEL, "true")
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready);
+        gateway
+            .worker_registry
+            .register(Arc::new(vision_decode.build()))
+            .unwrap();
+        let image = EpdDemand::PairAndEncoder { vision: true };
+        let fleet = "vLLM EPD, decode workers with and without vision, stalled HTTP";
+        assert_drawn(
+            &gateway,
+            image,
+            format!("{fleet}, config loads"),
+            &[("grpc_epd", 1.0)],
+        );
+        config_loads_end(&gateway).await;
+        assert_eq!(gateway.media_grids("m"), MediaGrids::Known(true));
+        assert_drawn(
+            &gateway,
+            image,
+            format!("{fleet}, config loaded"),
+            &[("grpc_epd", 1.0)],
+        );
+    }
+
+    /// A tokenizer removed while its config loads keeps no config and no
+    /// load entry.
+    #[tokio::test]
+    async fn a_config_load_keeps_nothing_of_a_removed_tokenizer() {
+        let model = model_dir(Some("qwen2_vl"));
+        let gateway = media_spec_gateway(model.path()).await;
+        assert_eq!(gateway.media_grids("m"), MediaGrids::Loading);
+        let media = gateway
+            .media_specs
+            .as_ref()
+            .expect("the gateway has media specs");
+        let entry = media
+            .tokenizers
+            .remove("m")
+            .expect("the tokenizer is registered");
+        config_loads_end(&gateway).await;
+        assert!(media.configs.get(&entry.id).is_none());
+        assert!(media.loads.is_empty());
     }
 
     /// A generate request with media for a model that only gRPC regular
