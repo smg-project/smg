@@ -32,6 +32,7 @@ use crate::{
             membership::tests::Logged,
             principal::{tests::told, Principal},
             replication::{journaled, tests::journaled_from, FIRST_PLACES, WATCHED_EVENTS},
+            standby::Follower,
             worker_wire,
         },
         elector::{Elector, TickOutcome},
@@ -122,7 +123,7 @@ impl Leader {
             feed: self.feed.clone(),
             fence: self.elector.fence(),
             role: self.role.subscribe(),
-            term: 1,
+            term: Some(1),
         };
         let models = models.iter().map(|model| (*model).to_owned()).collect();
         open(source, &self.readers, &told(by), start, models)
@@ -167,6 +168,91 @@ impl Leader {
 
     fn head(&self) -> Position {
         self.feed.log.head()
+    }
+}
+
+/// A replica that does not lead, over a lease another replica can take:
+/// its applier lands a leader's events on its own store, log and worker
+/// objects. Its candidate held term 1 once and let it go, so its fence is
+/// closed and its next take is term 2, above the term of the kit's leader.
+struct Standby {
+    store: Arc<MemoryStore>,
+    objects: Arc<Objects<Members>>,
+    feed: Feed,
+    follower: Follower,
+    elector: Elector,
+    role: watch::Sender<Option<u64>>,
+    readers: Arc<Readers>,
+}
+
+fn standby() -> Standby {
+    let (store, feed) = journaled(&LeasePlace::File("shared".into()), 1);
+    let objects = holder(&store);
+    let mut elector =
+        Elector::alone("controller-1@127.0.0.1:2", PATIENT).expect("the settings are in order");
+    assert_eq!(
+        elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 1 }
+    );
+    assert!(elector.release().expect("a release"));
+    Standby {
+        follower: Follower::new(
+            Arc::clone(&store),
+            Arc::clone(&feed.log),
+            Arc::clone(&objects),
+        ),
+        readers: Arc::new(Readers::of(feed.clone(), 2, 0)),
+        role: watch::channel(None).0,
+        store,
+        objects,
+        feed,
+        elector,
+    }
+}
+
+impl Standby {
+    /// Applies what `leader`'s log holds after this replica's place, an
+    /// event a batch, as a standby's stream hands them to its applier. A
+    /// standby that applied nothing starts at the leader's first write.
+    fn follows(&self, leader: &Leader) {
+        let log = &leader.feed.log;
+        let mut place = match self.follower.place() {
+            nothing if nothing == Position::default() => log.first().expect("every write"),
+            place => place,
+        };
+        let mut entries = Vec::new();
+        loop {
+            log.read(place, HELD, &mut entries).expect("a held place");
+            let Some(last) = entries.last() else {
+                return;
+            };
+            place = last.at;
+            for entry in &entries {
+                let batch = proto::ReplicationBatch {
+                    first_seq: entry.at.seq,
+                    term: entry.at.term,
+                    events: vec![worker_wire::replication(entry)],
+                    head_seq: entry.at.seq,
+                    ..Default::default()
+                };
+                let applied = self.follower.apply(&batch, Instant::now());
+                assert_eq!(applied, Ok(()), "{entry:?}");
+            }
+        }
+    }
+
+    /// A watch of every model as a standby admits it: under no term.
+    fn watch(&self, start: Start) -> Watching {
+        let source = Source {
+            store: Arc::clone(&self.store),
+            objects: Arc::clone(&self.objects),
+            feed: self.feed.clone(),
+            fence: self.elector.fence(),
+            role: self.role.subscribe(),
+            term: None,
+        };
+        let opened = open(source, &self.readers, &told("gateway-a"), start, Vec::new());
+        opened.expect("a seat for the watch")
     }
 }
 
@@ -1196,7 +1282,7 @@ async fn a_source_over_another_feed_than_its_readers_stops_a_debug_build() {
         feed: other.feed.clone(),
         fence: other.elector.fence(),
         role: other.role.subscribe(),
-        term: 1,
+        term: Some(1),
     };
     let _ = open(
         source,
@@ -1600,4 +1686,157 @@ async fn a_write_that_lands_while_a_snapshot_is_handed_over_is_told_after_it() {
         panic!("the write after the cut: {told:?}");
     };
     assert_eq!(row.id, id.0);
+}
+
+/// A standby's watch reads the standby's own log: the snapshot is its
+/// leader's rows at the leader's place, and each event its applier lands
+/// is told at the leader's place and term. The word that nobody leads
+/// here is told at every move of a standby's serve, and ends no such
+/// watch.
+#[tokio::test]
+async fn a_standbys_watch_is_told_what_its_applier_lands_at_the_leaders_places() {
+    let leader = leader();
+    let first = leader.register(0, 1, "model-a");
+    let standby = standby();
+    standby.follows(&leader);
+    let mut stream = standby.watch(Start::Snapshot);
+    let page = next(&mut stream).await;
+    let at = leader.head();
+    assert_eq!(
+        (page.seq, page.term, page.membership_epoch),
+        (at.seq, at.term, leader.store.epoch())
+    );
+    let Some(Event::Snapshot(rows)) = page.event else {
+        panic!("a snapshot first");
+    };
+    let ids: Vec<u64> = rows.workers.iter().map(|row| row.id).collect();
+    assert_eq!((ids, rows.last), (vec![first.0], true));
+
+    standby.role.send_replace(None);
+    let second = leader.register(1, 1, "model-a");
+    stand(&leader.objects, &leader.store, second, WorkerStatus::Ready);
+    standby.follows(&leader);
+    let registered = next(&mut stream).await;
+    let Some(Event::Registered(row)) = &registered.event else {
+        panic!("a registration: {registered:?}");
+    };
+    assert_eq!(row.id, second.0);
+    let ready = next(&mut stream).await;
+    assert_eq!(
+        ready.event,
+        Some(Event::Status(proto::StatusChanged {
+            worker_id: second.0,
+            old: proto::WorkerStatus::Pending as i32,
+            new: proto::WorkerStatus::Ready as i32,
+            health: proto::HealthFlag::Healthy as u32,
+        }))
+    );
+    let head = leader.head();
+    assert_eq!(
+        [registered, ready].map(|told| (told.seq, told.term, told.membership_epoch)),
+        [
+            (head.seq - 1, head.term, leader.store.epoch() - 1),
+            (head.seq, head.term, leader.store.epoch())
+        ]
+    );
+}
+
+/// A standby that is restored from its leader's snapshot drops the log
+/// its watches stood in: an open tail is told to start again, and a watch
+/// that starts again reads the restored rows at the snapshot's place.
+#[tokio::test]
+async fn a_standby_that_is_restored_tells_its_watch_to_start_again() {
+    let leader = leader();
+    leader.register(0, 1, "model-a");
+    let standby = standby();
+    standby.follows(&leader);
+    let mut stream = standby.watch(Start::Snapshot);
+    next(&mut stream).await;
+
+    leader.register(1, 1, "model-a");
+    let cut = leader.objects.checkpoint(&leader.store);
+    let restored = standby.follower.restore(cut, None);
+    assert!(matches!(restored, Ok(true)), "{restored:?}");
+    let word = next(&mut stream).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    assert!(stream.next().await.is_none(), "one word, then the end");
+
+    let mut again = standby.watch(Start::Snapshot);
+    let page = next(&mut again).await;
+    let at = leader.head();
+    assert_eq!((page.seq, page.term), (at.seq, at.term));
+    let Some(Event::Snapshot(rows)) = page.event else {
+        panic!("a snapshot first");
+    };
+    assert_eq!(rows.workers.len(), 2);
+}
+
+/// A standby's watch stands through its own replica's take: the log it
+/// reads goes on under the term taken, and the replica's own writes are
+/// told there. From then the watch stands under that term, and the word
+/// that its replica does not lead ends it.
+#[tokio::test]
+async fn a_standbys_watch_stands_through_its_replicas_take_and_ends_with_that_lead() {
+    let leader = leader();
+    leader.register(0, 1, "model-a");
+    let mut standby = standby();
+    standby.follows(&leader);
+    let mut stream = standby.watch(Start::Snapshot);
+    let page = next(&mut stream).await;
+
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.set_term(2);
+    standby.role.send_replace(Some(2));
+    let facts = WorkerFacts {
+        key: key(1),
+        engine: key(1),
+        incarnation: 1,
+        models: vec!["model-a".to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    let laid = standby
+        .objects
+        .upsert(&standby.store, facts, Registrant::Control);
+    let id = laid.expect("a registration").id();
+    let told = next(&mut stream).await;
+    let Some(Event::Registered(row)) = &told.event else {
+        panic!("the promoted replica's own write: {told:?}");
+    };
+    // The term's start took the place after the leader's last event.
+    assert_eq!((row.id, told.seq, told.term), (id.0, page.seq + 2, 2));
+
+    standby.role.send_replace(None);
+    let ended = last_word(&mut stream).await;
+    assert_eq!(
+        (ended.code(), ended.message()),
+        (
+            Code::Aborted,
+            "this replica no longer leads under the watch's term"
+        )
+    );
+}
+
+/// A standby's watch ends where nobody is left to tell its replica's
+/// role: the serve is over.
+#[tokio::test]
+async fn a_standbys_watch_ends_where_its_replicas_serve_is_over() {
+    let leader = leader();
+    let standby = standby();
+    standby.follows(&leader);
+    let mut stream = standby.watch(Start::Snapshot);
+    next(&mut stream).await;
+    drop(standby.role);
+    let ended = last_word(&mut stream).await;
+    assert_eq!(
+        (ended.code(), ended.message()),
+        (Code::Aborted, "this replica is stopping")
+    );
+    assert!(stream.next().await.is_none(), "the end");
 }

@@ -17,6 +17,15 @@
 //! role's word and the fence are read before the cut is taken and before
 //! each page and each entry is handed over.
 //!
+//! A standby serves the watch too, while it is synced with its leader's
+//! log. Its stream stands under no term and reads the standby's own log:
+//! the leader's events as the standby's applier lands them, each at the
+//! leader's place and term. A standby that is restored from a snapshot
+//! tells such a stream to start again: its log dropped the stream's
+//! place. The stream stands while its standby falls behind, and through a
+//! change of leader. From the step that finds its own replica leading, it
+//! stands under that term and ends as a watch opened there does.
+//!
 //! No write wakes a watcher either. A stream the log holds nothing for
 //! parks its waker with the feed. A watched write wakes one task of the
 //! feed, once its store has let its locks go, and that task wakes the
@@ -322,21 +331,37 @@ pub(crate) struct Source {
     /// The term this replica leads, if it leads one. A term is told at its
     /// start; that the replica leads none is told again at every move of
     /// the serve, since the word a stream found at its start may be the one
-    /// before the lead it was admitted under. A stream ends at the word
-    /// that this replica does not lead, whatever the word before it was.
+    /// before the lead it was admitted under. A stream under a term ends at
+    /// the word that this replica does not lead, whatever the word before
+    /// it was, and every stream where the word's teller is gone.
     pub(crate) role: watch::Receiver<Option<u64>>,
-    /// The term the watch was admitted under.
-    pub(crate) term: u64,
+    /// The term the watch stands under: the one it was admitted under on a
+    /// replica that led, or the first its stream found this replica to
+    /// lead. `None` for a watch a standby admitted, until then.
+    pub(crate) term: Option<u64>,
 }
 
 impl Source {
-    /// Whether this replica leads under the watch's term at this instant:
-    /// the fence alone. The open was admitted where the store's log led
-    /// that term. The log itself would follow a later term's event or a
-    /// snapshot's place; while the fence holds the term no other replica
-    /// leads a later one, so there is no leader to send either.
-    fn leads(&self) -> bool {
-        self.fence.leader_term(Instant::now()) == Some(self.term)
+    /// Whether the watch stands at this instant: the fence alone. Under a
+    /// term it stands while this replica leads that term. The open was
+    /// admitted where the store's log led that term. The log itself would
+    /// follow a later term's event or a snapshot's place; while the fence
+    /// holds the term no other replica leads a later one, so there is no
+    /// leader to send either.
+    ///
+    /// Under no term the watch is a standby's, and stands. It takes the
+    /// term this read finds its replica leading: the log it reads goes on
+    /// under that term, and from here the watch ends as one opened under
+    /// it does.
+    fn stands(&mut self) -> bool {
+        let led = self.fence.leader_term(Instant::now());
+        match self.term {
+            Some(_) => led == self.term,
+            None => {
+                self.term = led;
+                true
+            }
+        }
     }
 
     /// The rows a watch starts from: the feed's cut at the log's last
@@ -454,10 +479,14 @@ impl Watching {
     /// Whether the word was told, since the watch's open or the stream's
     /// last poll, that this replica does not lead; or nobody is left to
     /// tell it. The word ends the stream whatever the word before it was.
+    /// A watch that stands under no term is a standby's: the word tells
+    /// it nothing new, and it ends where nobody is left to tell it.
     fn left(&mut self) -> bool {
         match self.source.role.has_changed() {
             Ok(false) => false,
-            Ok(true) => self.source.role.borrow_and_update().is_none(),
+            Ok(true) => {
+                self.source.role.borrow_and_update().is_none() && self.source.term.is_some()
+            }
             Err(_) => true,
         }
     }
@@ -786,10 +815,15 @@ impl Watching {
             // whatever the fence reads at this instant: a leader that
             // leaves says so before its fence closes. The fence is read
             // before the cut is taken and before each page and each entry
-            // is handed over.
-            if self.left() || !self.source.leads() {
-                let status = Status::aborted("this replica no longer leads under the watch's term");
-                return self.last(Err(status));
+            // is handed over. A standby's watch stands under no term, and
+            // ends here where nobody is left to tell its replica's role:
+            // the serve is over.
+            if self.left() || !self.source.stands() {
+                let why = match self.source.term {
+                    Some(_) => "this replica no longer leads under the watch's term",
+                    None => "this replica is stopping",
+                };
+                return self.last(Err(Status::aborted(why)));
             }
             match &mut self.at {
                 At::Ended => return Poll::Ready(None),

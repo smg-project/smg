@@ -886,7 +886,9 @@ impl Controller {
     /// `ABORTED` when this replica stops leading, an idle one where the
     /// fence closes. A lead opens between two steps, a moment before its
     /// telling: a watch admitted in that moment is ended by any telling
-    /// that finds no leader here, the drain's first.
+    /// that finds no leader here, the drain's first. A watch a synced
+    /// standby opened is ended by no such telling: it ends when the telling
+    /// itself ends, with the serve.
     ///
     /// A listener, an election thread or a deciding thread that ends before
     /// the shutdown ends the serve with its error, the other listeners
