@@ -744,9 +744,9 @@ impl<'a> PairLists<'a> {
                 if let Some(decision) = drawn {
                     // Neither side's phase reads who holds the prompt here,
                     // by the test above: no column is read and no record
-                    // of sent prefixes is written. Each column is left
-                    // empty, as a side that reads none leaves it.
-                    buffers.columns.iter_mut().for_each(Vec::clear);
+                    // of sent prefixes is written. Each column shows no
+                    // row, as a side that reads none is shown.
+                    buffers.columns.iter_mut().for_each(overlap::Column::rest);
                     return decision;
                 }
                 if asked {
@@ -1021,7 +1021,7 @@ pub(super) struct Buffers {
     pub(super) scratch: Scratch,
     pub(super) gates: GatesRead,
     pub(super) meeting: [Vec<u32>; 2],
-    pub(super) columns: [Vec<AffinityFacts>; 2],
+    pub(super) columns: [overlap::Column; 2],
 }
 
 thread_local! {

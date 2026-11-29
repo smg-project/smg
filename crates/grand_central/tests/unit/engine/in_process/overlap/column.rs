@@ -90,8 +90,8 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
     let decode_pool = PoolAffinity::default();
     let (decodes, _) = pool(3);
     let decode_ids: Vec<WorkerId> = (100..103).map(WorkerId).collect();
-    let mut filled = Vec::new();
-    let decode_column = |filled: &mut Vec<AffinityFacts>| {
+    let mut filled = Column::default();
+    let decode_column = |filled: &mut Column| {
         let read = column(
             &prefills.affinity,
             &decode_pool,
@@ -102,7 +102,7 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
             &facts,
             filled,
         );
-        (held(filled), read)
+        (held(filled.rows()), read)
     };
     let (holds, read) = decode_column(&mut filled);
     assert_eq!(holds, [(0, 0); 3]);
@@ -112,7 +112,7 @@ fn a_sides_pick_is_recorded_and_its_next_column_holds_it() {
         Phase::Decode,
         &facts,
         read,
-        &filled,
+        filled.rows(),
         decode_ids[2],
     );
     assert_eq!(decode_column(&mut filled).0, [(0, 0), (0, 0), (0, 4)]);
