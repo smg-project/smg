@@ -2,7 +2,11 @@
 //! A JSON body under `gzip` is decoded and read; under a `Content-Encoding`
 //! the gateway does not decode it is a 415 in the route's envelope before
 //! the body is parsed: the public one on the data plane, the control
-//! plane's on the management routes.
+//! plane's on the management routes. Behind the wasm hook, a request that
+//! names `gzip` and carries no body reads the answer it reads with no module
+//! attached.
+
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -11,7 +15,12 @@ use axum::{
         Request, StatusCode,
     },
 };
+use smg::{
+    config::RouterConfig,
+    wasm::module::{MiddlewareAttachPoint, WasmModule, WasmModuleAttachPoint, WasmModuleMeta},
+};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 use crate::common::{
     mock_worker::{HealthStatus, MockWorkerConfig, WorkerType},
@@ -175,4 +184,113 @@ async fn a_body_under_a_coding_the_gateway_does_not_decode_is_a_415_on_both_plan
     assert_eq!(accept, None, "{body}");
     assert!(body.get("choices").is_some(), "{body}");
     ctx.shutdown().await;
+}
+
+/// The module of the hook's unit cases: a valid component that exports
+/// nothing, attached at the request hook and at the response hook, so
+/// running it yields no action.
+fn inert_module() -> WasmModule {
+    use wasm_encoder::{Component, Module, ModuleSection, TypeSection};
+    let mut module = Module::new();
+    module.section(&TypeSection::new());
+    let mut component = Component::new();
+    component.section(&ModuleSection(&module));
+    let bytes = component.as_slice().to_vec();
+    WasmModule {
+        module_uuid: Uuid::now_v7(),
+        module_meta: WasmModuleMeta {
+            name: "inert".to_string(),
+            file_path: String::new(),
+            sha256_hash: [0; 32],
+            size_bytes: bytes.len() as u64,
+            created_at: 0,
+            last_accessed_at: 0,
+            access_count: 0,
+            attach_points: vec![
+                WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+                WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnResponse),
+            ],
+            wasm_bytes: Arc::new(bytes),
+        },
+    }
+}
+
+/// Behind the wasm hook, a `GET` that names `gzip` and carries no body reads
+/// the same answer with a module attached as without one: a wire of no byte
+/// is a body of no byte, and the route, which reads no body, answers the
+/// conversation it holds.
+#[tokio::test]
+async fn a_get_that_names_gzip_reads_the_same_answer_with_a_module_attached_as_without() {
+    let mut config = RouterConfig::builder()
+        .regular_mode(vec![])
+        .random_policy()
+        .host("127.0.0.1")
+        .port(3016)
+        .max_payload_size(256 * 1024 * 1024)
+        .request_timeout_secs(600)
+        .worker_startup_timeout_secs(1)
+        .worker_startup_check_interval_secs(1)
+        .max_concurrent_requests(64)
+        .queue_timeout_secs(60)
+        .enable_wasm(true)
+        .build_unchecked();
+    config.health_check.disable_health_check = true;
+    /// A step of the case under a bound: one that never ends is a failure
+    /// that names it.
+    async fn within<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(20), step)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not end"))
+    }
+    let ctx = within(
+        "the context",
+        AppTestContext::new_with_config(config, vec![]),
+    )
+    .await;
+    let app = ctx.create_app();
+    let manager = ctx
+        .app_context
+        .wasm_manager
+        .clone()
+        .expect("a context with wasm enabled holds a module manager");
+
+    let (status, _, created) = within(
+        "the create",
+        post(&app, "/v1/conversations", &[], r#"{"metadata":{"a":"b"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let uri = format!("/v1/conversations/{}", created["id"].as_str().unwrap());
+    let get = |gzip: bool| {
+        let mut request = Request::builder().method("GET").uri(uri.as_str());
+        if gzip {
+            request = request.header(CONTENT_ENCODING, "gzip");
+        }
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body)
+        }
+    };
+
+    let unhooked = within("the GET with no module attached", get(true)).await;
+    assert_eq!(unhooked.0, StatusCode::OK, "{:?}", unhooked.1);
+    assert_eq!(manager.get_metrics().0, 0, "no module is attached");
+
+    manager
+        .register_module_internal(inert_module())
+        .expect("the inert module registers");
+    let plain = within("the plain GET with a module attached", get(false)).await;
+    assert_eq!(plain, unhooked);
+    let hooked = within("the GET under gzip with a module attached", get(true)).await;
+    assert_eq!(hooked, unhooked);
+    assert!(manager.get_metrics().0 > 0, "the module ran");
+    within("the shutdown", Box::pin(ctx.shutdown())).await;
 }
