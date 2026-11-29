@@ -915,7 +915,9 @@ pub(crate) fn refresh(
 /// `stated` is a refresh's worker as the door reads it (`read`), under the
 /// row's labels and its descriptor, the two a refresh may move. The object
 /// holds the row's labels as they are. A descriptor is the reading's to
-/// derive, so the row's stands in the object's reading too.
+/// derive, so the row's stands in the object's reading too. So does the
+/// row's context window: the object's cards may state another, by a label,
+/// and a refresh moves none.
 ///
 /// A worker states what the reading reads of it, here as at every other
 /// write. A reading holds a wait in milliseconds, up to the widest number
@@ -924,6 +926,7 @@ pub(crate) fn refresh(
 fn states_its_object(stated: &WorkerFacts, row: &WorkerRow, read: Reading) -> bool {
     let mut own = read(object(row).as_ref(), Some(&row.facts), None);
     own.pairing.clone_from(&row.facts.pairing);
+    own.demand_facts.window = row.facts.demand_facts.window;
     *stated == own
 }
 
