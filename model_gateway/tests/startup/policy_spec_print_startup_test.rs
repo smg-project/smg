@@ -77,6 +77,21 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
         .collect();
     assert_eq!(rules, [true, true]);
 
+    // A gateway of many routers under the override has that document too:
+    // its routers share one sticky map, so the pair's binding stands ahead
+    // of the binding of every other request, each with the rule.
+    let answer = print(&["--enable-igw", "--routing-key-override"]).expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+    assert_eq!(text(&answer.stderr), "");
+    let document: PolicySpec =
+        serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
+    let rules: Vec<bool> = document
+        .bindings
+        .iter()
+        .map(|binding| binding.sessions.is_some())
+        .collect();
+    assert_eq!(rules, [true, true]);
+
     // Beside a prefill under `consistent_hashing` the rule on the pair's
     // binding names the decode side, which it covers alone.
     let answer = print(&[
@@ -136,14 +151,14 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
 
 #[test]
 fn a_setting_no_document_says_is_one_sentence_on_stderr_and_a_failing_exit() {
-    // The sticky override's rule has no document in a gateway of many
-    // routers yet.
-    let answer = print(&["--enable-igw", "--routing-key-override"]).expect("the binary runs");
+    // The document has no rank policy, so the minimum-tokens scheduler has
+    // none.
+    let answer = print(&["--dp-minimum-tokens-scheduler"]).expect("the binary runs");
     assert_eq!(answer.status.code(), Some(1));
     assert_eq!(text(&answer.stdout), "");
     let stderr = text(&answer.stderr);
     assert!(
-        is_one_sentence_headed(&stderr, "routing_key_override.enabled = true: "),
+        is_one_sentence_headed(&stderr, "dp_minimum_tokens_scheduler = true: "),
         "{stderr}"
     );
 }

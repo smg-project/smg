@@ -1548,6 +1548,92 @@ mod tests {
         }
     }
 
+    /// A gateway of many routers starts under the sticky routing-key
+    /// override. Its routers share one sticky map (`create_igw_routers` in
+    /// `routers/factory.rs`), which pins a key a role at a time. So under
+    /// every policy the override places, the validator takes the
+    /// configuration, the settings say the pair's binding ahead of the
+    /// binding of every other request, each with the override's rule, and
+    /// the gateway hosts that document. A regular configuration says it as
+    /// a pair configuration does. A pair under `bucket` stays the
+    /// validator's own refusal, and the mode with an encode side keeps its
+    /// refusal by the setting's name.
+    #[test]
+    fn a_gateway_of_many_routers_starts_under_the_sticky_override() {
+        use crate::config::validation::ConfigValidator;
+        let overridden = |policy: PolicyConfig, mode: RoutingMode| RouterConfig {
+            enable_igw: true,
+            grand_central: true,
+            policy,
+            routing_key_override: RoutingKeyOverrideConfig {
+                enabled: true,
+                ..RoutingKeyOverrideConfig::default()
+            },
+            ..config_of(mode)
+        };
+        let regular = || RoutingMode::Regular {
+            worker_urls: Vec::new(),
+        };
+        let pair = || RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        for name in [
+            "random",
+            "round_robin",
+            "power_of_two",
+            "least_load",
+            "passthrough",
+            "bucket",
+            "cache_aware",
+            "prefix_hash",
+        ] {
+            for (kind, mode) in [("regular", regular()), ("pair", pair())] {
+                let row = format!("{name}, {kind}");
+                let config = overridden(at_flag_defaults(name), mode);
+                let checked = ConfigValidator::validate(&config);
+                // The validator takes no bucket on a decode side, with
+                // the override or without it.
+                if (name, kind) == ("bucket", "pair") {
+                    assert!(checked.is_err(), "{row}");
+                    continue;
+                }
+                assert!(checked.is_ok(), "{row}: {:?}", checked.err());
+                let document = config
+                    .policy_document_in_force()
+                    .expect("the settings' document");
+                let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
+                assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
+                let rules: Vec<bool> = document
+                    .bindings
+                    .iter()
+                    .map(|binding| binding.sessions.is_some())
+                    .collect();
+                assert_eq!(rules, [true, true], "{row}");
+            }
+        }
+        let encode = overridden(
+            PolicyConfig::RoundRobin,
+            RoutingMode::EncodePrefillDecode {
+                encode_urls: Vec::new(),
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+        );
+        assert!(matches!(
+            encode.policy_document(),
+            Err(RoutingSettingsError::UnsupportedSetting {
+                setting: "routing_key_override.enabled",
+                ..
+            })
+        ));
+    }
+
     /// The gateway keeps its tenant header to itself: a document that reads
     /// it is refused by the header's name, and the same document under
     /// another tenant header validates.

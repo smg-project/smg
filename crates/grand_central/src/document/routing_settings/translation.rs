@@ -473,7 +473,9 @@ pub(super) fn written_with<'a>(
     // were. Many routers serve each family as a fleet of its own, and keep
     // the document's one size for both, as they did. The encode mode of
     // many routers had its own document alone: its rings keep their blocks
-    // too, so the single binding costs it no document that was taken.
+    // too, so the single binding costs it no document that was taken. The
+    // sticky override changes none of this: its rule reads no block, so
+    // the plan of two families keeps under it the size it has without it.
     let encode_mode = matches!(config.mode, ModeSettings::EncodePrefillDecode { .. });
     if !config.enable_igw || encode_mode {
         rings_keep_their_blocks(shared.block_size, &bound)?;
@@ -1236,11 +1238,12 @@ const CLIENT_HEADERS: [&str; 2] = ["x-forwarded-for", "cookie"];
 ///   turn and retry suffixes. The binding's session rule pins that key
 ///   ([`override_rule`]).
 ///
-/// Two reads have no document yet and are refused by the setting's name.
-/// The override's rule is written for a gateway of one router alone. And
+/// One read has no document yet and is refused by the setting's name:
 /// under the override the gateway reads the routing key header as sent
 /// where no configured header names it, while a block strips every source
-/// or none.
+/// or none. A gateway of many routers reads a key as a gateway of one
+/// router does: its routers share one sticky map
+/// (`model_gateway/src/routers/factory.rs`, `create_igw_routers`).
 ///
 /// `consistent_hashing` also names its two client headers as client
 /// sources: a key from them places a request that carries no session key,
@@ -1260,16 +1263,7 @@ fn key_sources(
     let hint = match policy {
         PolicySettings::Manual { .. } | PolicySettings::ConsistentHashing => true,
         PolicySettings::PrefixHash { .. } if !overridden => false,
-        _ if override_places(policy, config) => {
-            if config.enable_igw {
-                return Err(unsupported(
-                    "routing_key_override.enabled",
-                    true,
-                    "the sticky sessions' rule has no document in a gateway of many routers yet",
-                ));
-            }
-            false
-        }
+        _ if override_places(policy, config) => false,
         // Each kind is named: a new one builds once its answer is written.
         // The override places every kind listed here (`override_places`),
         // so one lands here with the override off, where it reads no key.
@@ -1401,7 +1395,14 @@ fn key_sources(
 ///   (`lease_events::stages_hear`). A controller's decision is this
 ///   engine's, so its record follows the word too.
 fn override_places(policy: &PolicySettings, config: &RoutingSettings) -> bool {
-    let placed = matches!(
+    config.routing_key_override.enabled && placed_by_the_rule(policy)
+}
+
+/// Whether `policy` is one the sticky override's rule places a keyed
+/// request for, where the override is on ([`override_places`] says why of
+/// each).
+fn placed_by_the_rule(policy: &PolicySettings) -> bool {
+    matches!(
         policy,
         PolicySettings::PrefixHash { .. }
             | PolicySettings::Random
@@ -1411,8 +1412,30 @@ fn override_places(policy: &PolicySettings, config: &RoutingSettings) -> bool {
             | PolicySettings::Passthrough
             | PolicySettings::Bucket { .. }
             | PolicySettings::CacheAware { .. }
-    );
-    config.routing_key_override.enabled && placed
+    )
+}
+
+/// Whether the sticky override places one of the settings' own policies
+/// in a gateway of many routers: the override is on there, and the main
+/// policy or a side of the pair is one its rule places. Before the rule
+/// had a document under many routers such a gateway said its mode's own
+/// document, or none. So the plan of two families binds more there than
+/// the gateway's document bound before it, and that plan is checked: the
+/// controller's check takes its document, or the mode's own plan stands
+/// ([`RoutingSettings::policy_document`]).
+///
+/// It answers for the settings' own policies: a label is written into the
+/// plan that stands, and decides none. It reads four of the settings and
+/// takes them as they are: the mode, the main policy, whether the override
+/// is on, and whether the gateway is one of many routers.
+pub(super) fn override_lands(
+    mode: &ModeSettings,
+    main: &PolicySettings,
+    overridden: bool,
+    many_routers: bool,
+) -> bool {
+    let policies = [main, mode.prefill_policy(main), mode.decode_policy(main)];
+    many_routers && overridden && policies.into_iter().any(placed_by_the_rule)
 }
 
 /// The requests of one key a worker carries under the sticky override

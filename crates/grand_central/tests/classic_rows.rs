@@ -71,6 +71,12 @@
 //! settings give for the row, answer for answer, and a drawn row pair for
 //! pair and share for share. Its module names the recorded rows the
 //! settings write no document for.
+//! A sticky-families row holds the gateway's answers to one key's single
+//! requests, token counts and pairs under that override, over a pool of
+//! single workers beside the two. Its replay is its own as well: through
+//! that one call, under the document the routing settings give a gateway
+//! of many routers for the row, answer for answer, and a drawn row share
+//! for share.
 //! No row is decided differently but where its module names it. The prefix
 //! hash module holds a recorded row that a key of whole blocks cannot
 //! decide as recorded to the outcome its entry gives. The sticky rank
@@ -118,6 +124,7 @@ mod classic {
     pub mod power_of_two;
     pub mod prefix_hash;
     pub mod retry_wire;
+    pub mod sticky_families;
     pub mod sticky_override;
     pub mod sticky_rank;
 }
@@ -319,7 +326,9 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// A pair-sticky row is a list of steps: its module brings its own replay,
 /// through that call under the settings' own document, and holds a copied
 /// row whole.
-const MODULES: [Module; 20] = [
+/// A sticky-families row is such a list over three pools: its module
+/// brings its own replay the same way, and holds a copied row whole.
+const MODULES: [Module; 21] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
     module::<classic::bucket::Row>(classic::bucket::INLINE),
     module::<classic::cache_aware::Row>(classic::cache_aware::INLINE),
@@ -402,6 +411,12 @@ const MODULES: [Module; 20] = [
         inline: classic::retry_wire::INLINE,
         replay: classic::retry_wire::replay_rows,
         copied: classic::pair_index::copied_row_defects,
+    },
+    Module {
+        policy: classic::sticky_families::POLICY,
+        inline: classic::sticky_families::INLINE,
+        replay: classic::sticky_families::replay_rows,
+        copied: whole_row_defects,
     },
     module::<classic::sticky_override::Row>(classic::sticky_override::INLINE),
     Module {
@@ -1576,6 +1591,7 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
             "power_of_two.json",
             "prefix_hash.json",
             "retry-wire.json",
+            "sticky-families.json",
             "sticky_override.json",
             "sticky_rank.json",
             "stray.json",
