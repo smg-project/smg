@@ -218,7 +218,8 @@ fn inert_module() -> WasmModule {
 /// Behind the wasm hook, a `GET` that names `gzip` and carries no body reads
 /// the same answer with a module attached as without one: a wire of no byte
 /// is a body of no byte, and the route, which reads no body, answers the
-/// conversation it holds.
+/// conversation it holds. The module runs on it as often as on a plain
+/// `GET`: neither hook passes it by.
 #[tokio::test]
 async fn a_get_that_names_gzip_reads_the_same_answer_with_a_module_attached_as_without() {
     let mut config = RouterConfig::builder()
@@ -289,8 +290,14 @@ async fn a_get_that_names_gzip_reads_the_same_answer_with_a_module_attached_as_w
         .expect("the inert module registers");
     let plain = within("the plain GET with a module attached", get(false)).await;
     assert_eq!(plain, unhooked);
+    let plain_runs = manager.get_metrics().0;
+    assert!(plain_runs > 0, "the module ran on the plain GET");
     let hooked = within("the GET under gzip with a module attached", get(true)).await;
     assert_eq!(hooked, unhooked);
-    assert!(manager.get_metrics().0 > 0, "the module ran");
+    assert_eq!(
+        manager.get_metrics().0 - plain_runs,
+        plain_runs,
+        "the GET under gzip runs the module as often as the plain one"
+    );
     within("the shutdown", Box::pin(ctx.shutdown())).await;
 }
