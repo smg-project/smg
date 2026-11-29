@@ -332,7 +332,7 @@ impl Engine {
             let whole = Set::side(decodes, None, None).ruled(vetoed);
             let buf = &mut scratch.decode;
             let emptied = filter(decode_profile, &decode_facts, decode_cx, buf, whole);
-            let lifted = !buf.kept.is_empty() && buf.lifted == LiftedVeto::Overload;
+            let lifted = !buf.is_empty() && buf.lifted == LiftedVeto::Overload;
             if emptied.is_some() && lifted {
                 // The facts and the constraints of the rule's own pass
                 // ([`vetoed::emptied`]).

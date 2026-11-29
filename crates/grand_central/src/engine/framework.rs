@@ -22,7 +22,7 @@ use std::{
     any::Any,
     collections::HashMap,
     fmt::Debug,
-    ops::Range,
+    ops::{Deref, Range},
     sync::{atomic::AtomicU64, Arc},
 };
 
@@ -1503,6 +1503,159 @@ impl Buffers {
         self.unread = unread;
     }
 
+    /// Whether no row is kept.
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.kept.is_empty()
+    }
+
+    /// No row kept. A pass empties the list ahead of each set it writes
+    /// into it: [`Self::open`], [`Self::keep_rows`] and
+    /// [`Self::keep_among`] write behind the rows that stand and empty
+    /// nothing. The filter pass opens its set one of three ways behind
+    /// this one call ([`filter`]). Emptied inside each of those operations
+    /// instead, the pass compiled to other code: a decision of the bench's
+    /// `encode_round_robin` cell ran 18 instructions more over its six
+    /// passes.
+    #[inline(always)]
+    fn keep_none(&mut self) {
+        self.kept.clear();
+    }
+
+    /// The set a decision opens with, behind the rows kept: every row of a
+    /// pool of `rows`, or the places the request is held to and no other
+    /// row ([`places::open`]). A pass empties the list ahead of it
+    /// ([`Self::keep_none`]).
+    #[inline(always)]
+    fn open(&mut self, rows: usize, cx: &Constraints<'_>) {
+        places::open(&mut self.kept, rows, cx);
+    }
+
+    /// `rows` behind the rows kept, in the order they come. A pass empties
+    /// the list ahead of it ([`Self::keep_none`]).
+    #[inline(always)]
+    fn keep_rows(&mut self, rows: impl IntoIterator<Item = u32>) {
+        self.kept.extend(rows);
+    }
+
+    /// Those of `rows` that `keep` keeps, behind the rows kept and in
+    /// their order, a row at a time. A pass empties the list ahead of it
+    /// ([`Self::keep_none`]).
+    #[inline(always)]
+    fn keep_among(&mut self, rows: &[u32], mut keep: impl FnMut(u32) -> bool) {
+        for &row in rows {
+            if keep(row) {
+                self.kept.push(row);
+            }
+        }
+    }
+
+    /// [`keep_folded`], lent the rows kept, which it writes anew: what it
+    /// answers comes back.
+    #[inline(always)]
+    fn keep_folded(
+        &mut self,
+        tests: RowTests,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) -> bool {
+        keep_folded(tests, facts, candidates, cx, &mut self.kept)
+    }
+
+    /// [`Self::reserve`], and no row kept: for a pass that writes the rows
+    /// kept itself. A picker's draw is one ([`Self::draw_first`]), and
+    /// [`engines::run_owned`] another.
+    #[inline(always)]
+    fn reserve_empty(&mut self, rows: usize) {
+        self.reserve(rows);
+        self.kept.clear();
+    }
+
+    /// The picker's draw, into the rows kept ([`Picker::draw_first`]): what
+    /// the draw answers comes back. Its caller emptied the list first
+    /// ([`Self::reserve_empty`]).
+    #[inline(always)]
+    fn draw_first<P: Picker + ?Sized>(
+        &mut self,
+        picker: &P,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        draw: &mut Draw,
+    ) -> bool {
+        picker.draw_first(facts, pool, candidates, keep, &mut self.kept, draw)
+    }
+
+    /// The rows a host named join the rows kept, which a picker drew
+    /// ([`join_named`]): the drawn rows' mean in flight comes back.
+    #[inline(always)]
+    fn join_named(
+        &mut self,
+        facts: &RequestFacts<'_>,
+        named: &AffinityRows<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+    ) -> f32 {
+        join_named(facts, named, candidates, keep, &mut self.kept)
+    }
+
+    /// The rows kept that `keep` keeps, by their numbers: the others leave.
+    #[inline(always)]
+    fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        self.kept.retain(|&row| keep(row));
+    }
+
+    /// One filter's pass over the rows kept ([`Filter::retain`]).
+    #[inline(always)]
+    fn retain_by<F: Filter + ?Sized>(
+        &mut self,
+        filter: &F,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) {
+        filter.retain(facts, candidates, cx, &mut self.kept);
+    }
+
+    /// A soft filter's pass over the rows kept: where it would leave none,
+    /// the rows stand as they stood before it. They are copied to the
+    /// backup ahead of the pass and copied back, not swapped: a swap would
+    /// hand the rows kept the backup's smaller buffer, and the next
+    /// decision would grow it again.
+    ///
+    /// `soft` is the profile's holder of the filter, and the two words of
+    /// its pointer to the filter are read behind the backup's copy. Handed
+    /// in as that pointer, they were read ahead of the copy and held across
+    /// it: a decision of the bench's `round_robin_on_runtime` cell, whose
+    /// pass asks one soft filter, ran nine instructions more.
+    #[inline(always)]
+    fn retain_soft<H>(
+        &mut self,
+        soft: &H,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) where
+        H: Deref,
+        H::Target: Filter,
+    {
+        self.before_soft.clear();
+        self.before_soft.extend_from_slice(&self.kept);
+        soft.retain(facts, candidates, cx, &mut self.kept);
+        if self.kept.is_empty() {
+            self.kept.extend_from_slice(&self.before_soft);
+        }
+    }
+
+    /// The one row `number` reaches among the rows kept, left as the set's
+    /// one row ([`named_row`]): `false`, and no row, where it reaches none.
+    #[inline(always)]
+    fn name_row(&mut self, number: u32) -> bool {
+        named_row(&mut self.kept, number)
+    }
+
     /// The combined scores of the rows kept, a pass's survivors or the rows
     /// a draw kept: a score a row in their order ([`combine`], lent the
     /// scores and the stage's buffer). The profile's tie band comes back.
@@ -1640,6 +1793,11 @@ impl Buffers {
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
     ) -> TieBand {
+        debug_assert_eq!(
+            self.scores.len(),
+            self.kept.len(),
+            "a score for every row kept"
+        );
         scorer.score(facts, candidates, &self.kept, &mut self.scores)
     }
 
@@ -2382,22 +2540,22 @@ fn filter(
         encode,
         ..
     } = set;
-    let kept = &mut buf.kept;
-    kept.clear();
+    // Once, ahead of the three ways the set opens ([`Buffers::keep_none`]).
+    buf.keep_none();
     match class {
         // A side held to places opens with those of them its classes keep:
         // a class opens no row outside them.
         Some(classes) if places::stated(cx) => {
-            places::open(kept, candidates.len(), cx);
-            kept.retain(|&i| classed(classes, candidates[i as usize].pair_class));
-            if kept.is_empty() {
+            buf.open(candidates.len(), cx);
+            buf.retain(|i| classed(classes, candidates[i as usize].pair_class));
+            if buf.is_empty() {
                 return Some(PARTNERS);
             }
             // The decode a pair's request names: the row its number reaches
             // among these, and the side's one row. A number past them
             // leaves no row, and none for the all-vetoed rule to steer to.
             if let Some(number) = cx.target_worker {
-                if !named_row(kept, number) {
+                if !buf.name_row(number) {
                     return Some(TARGET_WORKER);
                 }
             }
@@ -2406,54 +2564,48 @@ fn filter(
             let rows = 0..candidates.len() as u32;
             match only(classes) {
                 Some(one) => {
-                    kept.extend(rows.filter(|&i| candidates[i as usize].pair_class == one));
+                    buf.keep_rows(rows.filter(|&i| candidates[i as usize].pair_class == one));
                 }
-                None => kept
-                    .extend(rows.filter(|&i| classed(classes, candidates[i as usize].pair_class))),
+                None => buf.keep_rows(
+                    rows.filter(|&i| classed(classes, candidates[i as usize].pair_class)),
+                ),
             }
-            if kept.is_empty() {
+            if buf.is_empty() {
                 return Some(PARTNERS);
             }
         }
-        None => places::open(kept, candidates.len(), cx),
+        None => buf.open(candidates.len(), cx),
     }
-    if kept.is_empty() {
+    if buf.is_empty() {
         return Some(NO_STAGE);
     }
     if let Some(p) = partnered {
         match only(p) {
-            Some(one) => kept.retain(|&i| candidates[i as usize].pair_class == one),
-            None => kept.retain(|&i| classed(p, candidates[i as usize].pair_class)),
+            Some(one) => buf.retain(|i| candidates[i as usize].pair_class == one),
+            None => buf.retain(|i| classed(p, candidates[i as usize].pair_class)),
         }
-        if kept.is_empty() {
+        if buf.is_empty() {
             return Some(PARTNERED);
         }
     }
     if encode {
-        kept.retain(|&i| candidates[i as usize].ec_compatible);
-        if kept.is_empty() {
+        buf.retain(|i| candidates[i as usize].ec_compatible);
+        if buf.is_empty() {
             return Some(EC_COMPATIBLE);
         }
-        kept.retain(|&i| vision_fits(facts, &candidates[i as usize]));
-        if kept.is_empty() {
+        buf.retain(|i| vision_fits(facts, &candidates[i as usize]));
+        if buf.is_empty() {
             return Some(VISION);
         }
     }
     for hard in profile.filters.iter().filter(|f| !f.soft()) {
-        hard.retain(facts, candidates, cx, kept);
-        if kept.is_empty() {
+        buf.retain_by(&**hard, facts, candidates, cx);
+        if buf.is_empty() {
             return Some(vetoed::emptied(hard.name(), profile, facts, cx, buf, set));
         }
     }
     for soft in profile.filters.iter().filter(|f| f.soft()) {
-        buf.before_soft.clear();
-        buf.before_soft.extend_from_slice(kept);
-        soft.retain(facts, candidates, cx, kept);
-        if kept.is_empty() {
-            // Copied back, not swapped: a swap would hand `kept` the backup's
-            // smaller buffer, and the next decision would grow it again.
-            kept.extend_from_slice(&buf.before_soft);
-        }
+        buf.retain_soft(soft, facts, candidates, cx);
     }
     None
 }
@@ -2502,7 +2654,7 @@ fn single_emptied(
     emptied_by: &'static str,
     buf: &mut Buffers,
 ) -> Decision {
-    if !buf.kept.is_empty() {
+    if !buf.is_empty() {
         return vetoed::steered(index, facts, pool, candidates, buf);
     }
     shed(
@@ -3116,7 +3268,7 @@ fn run_whole(
             // The fold's pass asks for every buffer's room, as a draw
             // does: no pass of another kind behind it grows a list.
             buf.reserve(candidates.len());
-            if keep_folded(tests, facts, candidates, cx, &mut buf.kept) {
+            if buf.keep_folded(tests, facts, candidates, cx) {
                 // The front that wrote these very rows whole said the
                 // list's key ([`WholeRows`]): where the fold kept every
                 // row and the profile's picker is the crate's own
@@ -3260,7 +3412,7 @@ fn order_joined(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
-    let mean = join_named(after, &named, candidates, keep, &mut buf.kept);
+    let mean = buf.join_named(after, &named, candidates, keep);
     let joined = RequestFacts {
         named: Some(AffinityRows {
             mean_in_flight: Some(mean),
@@ -3321,13 +3473,10 @@ fn run_drawn(
     let at = usize::from(index);
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
     let candidates = set.candidates;
-    buf.reserve(candidates.len());
-    buf.kept.clear();
+    buf.reserve_empty(candidates.len());
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
-        profile
-            .picker
-            .draw_first(facts, pool, candidates, ask, &mut buf.kept, &mut draw)
+        buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
     };
     let drew = match rows {
         // A request held to places is the whole pass's, which opens its
@@ -3644,8 +3793,7 @@ fn run_drawn_written(
     for (row, fixed) in rows.iter_mut().zip(fixed) {
         *row = unwritten(fixed);
     }
-    buf.reserve(fixed.len());
-    buf.kept.clear();
+    buf.reserve_empty(fixed.len());
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     // A request held to places is the whole pass's, which opens its set
@@ -3664,9 +3812,7 @@ fn run_drawn_written(
                 None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
             }
         };
-        profile
-            .picker
-            .draw_first(facts, pool, fixed, &mut ask, &mut buf.kept, &mut draw)
+        buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw)
     };
     // The host caps both lists at the profile's sample, as it does for a
     // draw over written rows: a debug build alone asserts it.
@@ -3793,8 +3939,7 @@ fn run_side_drawn_written(
     if places::stated(cx) {
         return None;
     }
-    buf.reserve(fixed.len());
-    buf.kept.clear();
+    buf.reserve_empty(fixed.len());
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     let mut refused = false;
     // The row a draw lands on, written at its place: the written record
@@ -3814,9 +3959,7 @@ fn run_side_drawn_written(
     // The stream is the draw's own: the order below reads the seed of
     // `facts`, which no draw moved.
     let mut draw = Draw::new(facts.seed);
-    let drew = profile
-        .picker
-        .draw_first(facts, pool, fixed, &mut ask, &mut buf.kept, &mut draw);
+    let drew = buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw);
     if !drew || refused {
         return None;
     }
@@ -8397,7 +8540,7 @@ impl Engine {
         buf: &mut Buffers,
         pin: WorkerId,
     ) -> Option<Decision> {
-        if buf.kept.is_empty() {
+        if buf.is_empty() {
             return None;
         }
         let candidates = set.candidates;
