@@ -106,13 +106,14 @@ use smg_worker::identity::basic::Worker;
 use crate::{
     document::spec::{AppliedSpec, IndexKind},
     engine::{
+        affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
         decision_engine::{TextKey, TokenKey},
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
-            blocks_within, fingerprint, AffinityFacts, AffinityHolder, AffinityRows, Feed,
-            HashKind, Phase, RequestFacts, TreeMatch, WorkerId,
+            blocks_within, fingerprint, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
+            Phase, RequestFacts, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },

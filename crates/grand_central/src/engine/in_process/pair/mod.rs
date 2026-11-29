@@ -130,6 +130,7 @@ use self::side_shadows::{count_sides, decide_decode_shadowed, decide_shadowed, R
 use super::{overlap, signals, single, InProcess, Loaded, PoolMembers};
 use crate::{
     engine::{
+        affinity_feed::Feed,
         decision::{shed, Decision, PairSide, ShedReason, Target, SUBSET_HINT, WIRES},
         decision_engine::{DecideOutcome, HeldDecision, Leased, Request},
         demands::{Demands, UnmetDemand},
@@ -139,8 +140,8 @@ use crate::{
         records::{vetoes, with_shadow::Lends, HeldCells, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
-            AffinityFacts, Candidate, Constraints, Feed, Phase, PoolFacts, RequestFacts, Role,
-            Session, SessionCountedUnder, WorkerId,
+            AffinityFacts, Candidate, Constraints, Phase, PoolFacts, RequestFacts, Role, Session,
+            SessionCountedUnder, WorkerId,
         },
     },
     stages::Lifecycle,

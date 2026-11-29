@@ -15,6 +15,7 @@
 //! under `framework`: a host derives by it which encoders hand to which
 //! prefills of the lists it lends.
 
+pub(crate) mod affinity_feed;
 pub(crate) mod decision;
 pub(crate) mod decision_engine;
 pub(crate) mod decision_slot;

@@ -34,13 +34,13 @@ use crate::{
         ProfileSpec, ScoreStage, WarmupSliceParams,
     },
     engine::{
+        affinity_feed::{Feed, Walk},
         decision::Overlap,
         framework::{ScoreFront, ScoreSpread, Scorer, TieBand},
         prefix_pass::{keep_prefix_pass, take_prefix_pass, withdraw_prefix_pass, PrefixStageId},
         view::{
             blocks_within, mean_in_flight, units_within, AffinityFacts, AffinityRows, Candidate,
-            Feed, HashKind, LoadRow, Phase, RequestFacts, TreeMatch, Walk, WorkerId,
-            TEXT_BYTES_PER_TOKEN,
+            HashKind, LoadRow, Phase, RequestFacts, TreeMatch, WorkerId, TEXT_BYTES_PER_TOKEN,
         },
         warm_up::WarmUpRule,
     },
