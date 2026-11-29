@@ -1294,8 +1294,9 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
 /// Both sides of the pair are manual or neither is, in the words that
 /// refusal has. A manual encode side is refused by its setting's name
 /// ahead of the document's check, whatever the pair's two sides run. A
-/// regular configuration under the manual policy plans its single
-/// requests alone, and so does a provider's in a gateway of many routers.
+/// regular configuration under the manual policy names no side, so in a
+/// gateway of many routers it plans the same three sides, each side of
+/// the pair under the main policy, and so does a provider's.
 ///
 /// The gateway's own check starts the encode mode under any policy on
 /// its prefill and its decode side: `validate_mode`
@@ -1475,35 +1476,35 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         }
     }
 
-    // A regular configuration under the manual policy: no plan of three
-    // sides, and the document of its single requests alone.
-    let regular = config(at_flag_defaults("manual"));
-    let many = many_routers(regular.clone());
-    let three = three_sided(&many.mode, &many.policy, many.enable_igw);
-    assert!(matches!(three, Ok(None)));
-    assert_eq!(many.policy_document(), regular.policy_document());
+    // A regular configuration under the manual policy names no side, so
+    // each side of a pair takes the main policy. In a gateway of many
+    // routers it says the document of the pair mode that names no side:
+    // the plan of three sides, and its single requests behind it. A
+    // gateway's own routing places such a pair the same way: a side with
+    // no policy of its own is placed by the main one.
+    let pairs_unnamed = unnamed.policy_document();
+    let regular = many_routers(config(at_flag_defaults("manual")));
+    let said = regular.policy_document();
+    assert_eq!(said, pairs_unnamed);
+    let said = said.expect("the plan of three sides");
+    assert_eq!(said.bindings[0].plan, Some(PlanName::Epd));
+    assert_eq!(said.bindings[0].sessions, rule);
+    assert_eq!(said.bindings[1].sessions, rule);
     // A provider's configuration under it, the same: of many routers it
-    // plans the gateway's own workers, their single requests alone.
+    // plans the gateway's own workers as a regular configuration does.
     let provider = many_routers(RoutingSettings {
         mode: ModeSettings::Provider("a_provider"),
         ..config(at_flag_defaults("manual"))
     });
-    let three = three_sided(&provider.mode, &provider.policy, provider.enable_igw);
-    assert!(matches!(three, Ok(None)));
-    assert_eq!(provider.policy_document(), regular.policy_document());
+    assert_eq!(provider.policy_document(), pairs_unnamed);
+    // Of one router the regular configuration serves no pair, and its
+    // document binds its single requests alone.
+    let alone = config(at_flag_defaults("manual")).policy_document();
+    assert_eq!(alone.map(|document| document.bindings.len()), Ok(1));
 }
 
 #[test]
 fn many_routers_plan_one_family_where_the_other_has_no_document() {
-    // A regular configuration under the manual policy plans its single
-    // requests alone.
-    let manual = config(at_flag_defaults("manual"));
-    assert!(manual.policy_document().is_ok());
-    assert_eq!(
-        many_routers(manual.clone()).policy_document(),
-        manual.policy_document()
-    );
-
     // A main policy of `cache_aware` that names a selection policy has
     // no document, while the hash ring on both sides of the pair has
     // one. The pair configuration's document then plans pairs alone.

@@ -6356,43 +6356,74 @@ mod tests {
     }
 
     /// A gateway of many routers mounts this stage in every mode, and its
-    /// routing settings plan an encode side in each, with exceptions. Among
-    /// them: a regular configuration under the manual policy plans its
-    /// single requests alone, and a pair mode whose main policy has no
-    /// document plans its pair alone. Outside the encode mode, a gateway
-    /// whose sticky routing-key override places a side of the pair (a
-    /// regular configuration's sides run its main policy) plans the pair
-    /// and no encode side. Each such gateway answers a request that carries
-    /// items as a model with no encode plan. Started in the regular
-    /// or in the prefill-decode mode with Grand Central on, it places a
-    /// request that carries items as a gateway in the encode mode does: the
-    /// pair's prefill, and each item on the encoder that pairs with it. The
+    /// routing settings plan an encode side in each, with exceptions. A pair
+    /// mode whose main policy has no document plans its pair alone. Outside
+    /// the encode mode, a gateway whose sticky routing-key override places
+    /// a side of the pair (a regular configuration's sides run its main
+    /// policy) plans the pair and no encode side. Each such gateway answers
+    /// a request that carries items as a model with no encode plan. A
+    /// regular configuration names no side, so each side of its pair takes
+    /// the main policy, the manual one too. Started in the regular or in
+    /// the prefill-decode mode with Grand Central on, it places a request
+    /// that carries items as a gateway in the encode mode does: the pair's
+    /// prefill, and each item on the encoder that pairs with it. A request
+    /// with no item is placed as its pair alone. The
     /// stage refused such a request by name while no gateway handed the
-    /// engine its three lists.
+    /// engine its three lists. Under the manual policy in the regular mode
+    /// it was refused as a model with no plan, pair or encode, while the
+    /// settings planned that gateway's single requests alone.
     #[test]
     fn a_gateway_of_many_routers_places_an_encode_request_in_every_mode() {
-        use crate::config::{types::RoutingMode, RouterConfig};
+        use crate::config::{
+            types::{ManualAssignmentMode, RoutingMode},
+            RouterConfig,
+        };
 
-        let modes = [
-            RoutingMode::Regular {
-                worker_urls: vec![],
-            },
-            RoutingMode::PrefillDecode {
-                prefill_urls: vec![],
-                decode_urls: vec![],
-                prefill_policy: None,
-                decode_policy: None,
+        let modes = || {
+            [
+                RoutingMode::Regular {
+                    worker_urls: vec![],
+                },
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: None,
+                    decode_policy: None,
+                },
+            ]
+        };
+        let policies = [
+            PolicyConfig::RoundRobin,
+            PolicyConfig::Manual {
+                eviction_interval_secs: 60,
+                max_idle_secs: 14_400,
+                assignment_mode: ManualAssignmentMode::Random,
             },
         ];
-        for mode in modes {
+        let demands = |items: bool| EpdDemands {
+            wire: None,
+            encode: MediaDemands {
+                media_refs: false,
+                vision: items,
+                pipeline: PipelinePin::Any,
+                refs_stripped_decode: false,
+                hints: false,
+            },
+            decode_vision: false,
+            image_fanout: items,
+        };
+        for (policy, mode) in policies
+            .iter()
+            .flat_map(|policy| modes().map(|mode| (policy, mode)))
+        {
             let config = RouterConfig {
                 mode,
-                policy: PolicyConfig::RoundRobin,
+                policy: policy.clone(),
                 connection_mode: ConnectionMode::Grpc,
                 enable_igw: true,
                 ..RouterConfig::default()
             };
-            let said = config.mode_type();
+            let said = format!("the {} mode under {}", config.mode_type(), policy.name());
             let model = "epd-pairing";
             let registry = ec_registry(
                 model,
@@ -6414,30 +6445,36 @@ mod tests {
                     model,
                     PlacementInputs::default(),
                     &[vec![1], vec![2]],
-                    EpdDemands {
-                        wire: None,
-                        encode: MediaDemands {
-                            media_refs: false,
-                            vision: true,
-                            pipeline: PipelinePin::Any,
-                            refs_stripped_decode: false,
-                            hints: false,
-                        },
-                        decode_vision: false,
-                        image_fanout: true,
-                    },
+                    demands(true),
                     None,
                 )
-                .unwrap_or_else(|_| panic!("the EPD set is selected in the {said} mode"));
-            assert_eq!(prefill.url(), "grpc://127.0.0.1:8912", "the {said} mode");
-            assert_eq!(encoders.len(), 2, "the {said} mode");
+                .unwrap_or_else(|_| panic!("the EPD set is selected in {said}"));
+            assert_eq!(prefill.url(), "grpc://127.0.0.1:8912", "{said}");
+            assert_eq!(encoders.len(), 2, "{said}");
             for assignment in &encoders {
                 assert_eq!(
                     assignment.worker.url(),
                     "grpc://127.0.0.1:8910",
-                    "only the encoder on the prefill's connector takes an item in the {said} mode"
+                    "only the encoder on the prefill's connector takes an item in {said}"
                 );
             }
+            // A request with no item: its pair alone, and no encoder.
+            let (encoders, prefill, decode, _runtime) = stage
+                .select_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    &[],
+                    demands(false),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("the pair is selected in {said}"));
+            assert!(encoders.is_empty(), "{said}");
+            assert_eq!(
+                (prefill.url(), decode.url()),
+                ("grpc://127.0.0.1:8912", "grpc://127.0.0.1:8913"),
+                "{said}"
+            );
+            assert_eq!(stage.policy_registry.classic_made_or_asked(), 0, "{said}");
         }
     }
 
