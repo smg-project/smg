@@ -1223,7 +1223,7 @@ async fn an_ask_into_a_stream_whose_peer_stopped_reading_ends_at_its_bound() {
 /// An ask named by `id` bytes that holds `hashes` block hashes, counted
 /// from zero, and is `size` bytes as encoded: its model's name is as
 /// long as the rest.
-fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
+pub(crate) fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
     let mut request = DecideRequest {
         request_id: vec![7; id],
         facts: Some(RequestFacts {

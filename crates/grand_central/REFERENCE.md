@@ -82,7 +82,6 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 
 ## What is not built yet
 
-- A client that marks a request as asked again. The controller serves the mark. The crate's own client does not set it yet.
 - A client that asks a served controller for a pair's later decode or for its decode call. The controller serves both. The crate's own client states neither yet.
 - A choice by the media a worker can process, outside `epd`. No built-in filter reads it.
 - A binding that matches on a tenant, a priority, a header or labels. The fields are in the schema. A document that sets one is refused. An empty `labels` list sets none.
