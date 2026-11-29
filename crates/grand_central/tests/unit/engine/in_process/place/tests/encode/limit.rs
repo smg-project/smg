@@ -7,7 +7,8 @@
 //! Behind that default and its question of saturation, where no prefill
 //! at the request's places stands but for its limit, the limit names no
 //! shed, and the prefill side's stage is read with the limit set aside.
-//! The wait can answer a call ahead of the route's rule.
+//! A rule the request states is asked before the call waits, but for a
+//! request the encode pass is laid for that names no worker.
 //!
 //! The pair presets list the limit behind the health stage and the
 //! overload veto. Each state here is asked with the limit behind those
@@ -644,9 +645,11 @@ fn the_place_of_the_limit_among_a_profiles_filters_changes_no_answer() {
 }
 
 /// Behind a part a call asks its route's rule by its shed's reason, and
-/// the place of the limit changes neither the reason nor the ask. A
-/// request that states a hard demand goes to its rule behind a shed as
-/// saturated alone. Each state of [`RULED`] states such a demand and a
+/// the place of the limit changes neither the reason nor the ask. Of the
+/// sheds of a request that states a hard demand, the one as saturated
+/// alone goes to its rule: a shed with no endpoint answers the call. Its
+/// wait for a prefill's room goes to the rule too, and no state here says
+/// one. Each state of [`RULED`] states such a demand and a
 /// rule that takes no prefill, and is answered alike with the limit
 /// behind the profile's other two hard filters and ahead of both. The
 /// rule's asks of a worker are counted.
