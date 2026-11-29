@@ -18,9 +18,10 @@ use mock_worker::{
 use prost::Message as _;
 use serde_json::{json, Value};
 use smg_grpc_client::{
-    sglang_encoder_proto as sg_enc, sglang_managed::proto as epd, sglang_proto as sg,
-    tokenspeed_encoder_proto as enc, tokenspeed_proto as ts, vllm_proto as vllm,
-    SglangSchedulerClient, TokenSpeedSchedulerClient,
+    sglang_encoder_proto as sg_enc,
+    sglang_managed::{proto as epd, LAYOUT, VERSION},
+    sglang_proto as sg, tokenspeed_encoder_proto as enc, tokenspeed_proto as ts,
+    vllm_proto as vllm, SglangSchedulerClient, TokenSpeedSchedulerClient,
 };
 use tokio::{
     io::AsyncReadExt,
@@ -1318,23 +1319,31 @@ async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gat
 /// On the prepared-input road of the SGLang wire a prefill worker handed a
 /// prepared control answers its layout before any frame, and a decode
 /// worker handed that layout under the request id it names answers its
-/// tokens; a prefill worker handed a control that names another request
-/// and a decode worker handed the control with no layout refuse.
+/// tokens; a prefill worker handed a control that names another request or
+/// carries a binding that is not whole, and a decode worker handed the
+/// control with no layout, refuse.
 #[tokio::test]
 async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
-    let control = epd::PrefillStart {
-        version: 1,
+    let whole = epd::PrefillStart {
+        version: VERSION,
         timeout_ms: 120_000,
         binding: Some(epd::InputBinding {
             prefill_rid: "roles-sg-p1-p".to_string(),
             decode_rid: "roles-sg-p1-d".to_string(),
-            ..Default::default()
+            bootstrap: Some(epd::Bootstrap {
+                host: "127.0.0.1".to_string(),
+                port: 8998,
+                room: 7,
+            }),
+            layout_contract: LAYOUT.to_string(),
+            processor_contract: "processor-1".to_string(),
+            model_revision: "weights-1".to_string(),
         }),
         encoder_receive_endpoint: "127.0.0.1:9000".to_string(),
         image_count: 1,
         ..Default::default()
-    }
-    .encode_to_vec();
+    };
+    let control = whole.encode_to_vec();
     let prefill = start_sglang(Role::Prefill)
         .await
         .expect("the prefill worker starts");
@@ -1345,6 +1354,16 @@ async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
         .await
         .err()
         .expect("a prepared request its control does not name is refused, not answered");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let mut loose = whole;
+    loose.binding.as_mut().expect("the binding").bootstrap = None;
+    let mut unwhole = sglang_request("roles-sg-p1-p", 7);
+    unwhole.prepared_control = loose.encode_to_vec();
+    let refused = prefill
+        .generate(unwhole)
+        .await
+        .err()
+        .expect("a control whose binding is not whole is refused, not answered");
     assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
     let mut start = sglang_request("roles-sg-p1-p", 7);
     start.prepared_control.clone_from(&control);

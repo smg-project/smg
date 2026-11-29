@@ -20,7 +20,7 @@ use sg::{
 };
 use smg_grpc_client::{
     common_proto as common, sglang_encoder_proto as enc,
-    sglang_managed::{proto as epd, VERSION},
+    sglang_managed::{proto as epd, validate_binding, VERSION},
     sglang_proto as sg,
 };
 use tonic::{Request, Response, Status};
@@ -635,8 +635,12 @@ enum Prepared {
 /// prefill side exported: one with no layout, or with a layout that names
 /// another decode request or carries another version or binding than its
 /// control, is refused. A worker with a role refuses a layout that comes
-/// with no control, and a control of another version than the wire's; a
-/// worker with no role reads no layout.
+/// with no control, and reads a control in its engine's order: a binding
+/// that is missing or not whole (the client crate's `validate_binding`) is
+/// refused first, then another version than the wire's, then raw media,
+/// then a timeout of zero. The engine also holds the binding's contract
+/// names and the timeout's upper bound to its own configuration: the mock
+/// has none and reads neither. A worker with no role reads no layout.
 fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, Status> {
     if req.prepared_control.is_empty() {
         if role.is_some() && !req.prepared_input.is_empty() {
@@ -656,6 +660,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
             "mock-worker: a prepared control that does not decode: {e}"
         ))
     })?;
+    let binding = control.binding.as_ref().ok_or_else(|| {
+        Status::invalid_argument("mock-worker: a prepared control carries its binding, got none")
+    })?;
+    validate_binding(binding).map_err(|refusal| {
+        Status::invalid_argument(format!(
+            "mock-worker: the binding of a prepared control is not whole: {}",
+            refusal.message()
+        ))
+    })?;
     if control.version != VERSION {
         return Err(Status::failed_precondition(format!(
             "mock-worker: a prepared control of version {}, the wire is of version {VERSION}",
@@ -666,6 +679,11 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
         return Err(Status::invalid_argument(
             "mock-worker: a prepared request carries no raw media, its encode worker took the \
              references",
+        ));
+    }
+    if control.timeout_ms == 0 {
+        return Err(Status::invalid_argument(
+            "mock-worker: a prepared control names its timeout, got zero",
         ));
     }
     match role {
@@ -2009,8 +2027,10 @@ mod tests {
     /// A prefill worker refuses the prepared request its engine refuses: one
     /// its control does not name as the prefill side, one that carries a
     /// layout, one that still carries raw media, and one whose control
-    /// counts media and names no endpoint of the encoder, has no binding, or
-    /// is of another version than the wire's.
+    /// counts media and names no endpoint of the encoder, has no binding or
+    /// one that is not whole, names a timeout of zero, or is of another
+    /// version than the wire's. A control of another version with no
+    /// binding is refused for its binding: the engine reads that first.
     #[tokio::test]
     async fn a_prefill_worker_refuses_a_prepared_request_its_engine_refuses() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -2037,12 +2057,61 @@ mod tests {
             ..prepared_start("sw-e5", "127.0.0.1:9000")
         }
         .encode_to_vec();
+        let unwhole = |spoil: fn(&mut epd::InputBinding)| {
+            let mut control = prepared_start("sw-e5", "127.0.0.1:9000");
+            spoil(control.binding.as_mut().expect("the fixture's binding"));
+            let mut refused = start.clone();
+            refused.prepared_control = control.encode_to_vec();
+            refused
+        };
+        let mut untimed = start.clone();
+        untimed.prepared_control = epd::PrefillStart {
+            timeout_ms: 0,
+            ..prepared_start("sw-e5", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let mut renumbered_unbound = start.clone();
+        renumbered_unbound.prepared_control = epd::PrefillStart {
+            version: VERSION + 1,
+            binding: None,
+            ..prepared_start("sw-e5", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
         for (what, refused) in [
             ("another request id", renamed),
             ("a layout", with_layout),
             ("raw media", with_media),
             ("no encoder endpoint", no_endpoint),
             ("no binding", unbound),
+            ("no bootstrap", unwhole(|binding| binding.bootstrap = None)),
+            (
+                "no decode request",
+                unwhole(|binding| binding.decode_rid.clear()),
+            ),
+            (
+                "another layout contract",
+                unwhole(|binding| binding.layout_contract.push('2')),
+            ),
+            (
+                "no processor contract",
+                unwhole(|binding| binding.processor_contract.clear()),
+            ),
+            (
+                "no model revision",
+                unwhole(|binding| binding.model_revision.clear()),
+            ),
+            (
+                "a bootstrap port of zero",
+                unwhole(|binding| {
+                    binding
+                        .bootstrap
+                        .as_mut()
+                        .expect("the fixture's bootstrap")
+                        .port = 0;
+                }),
+            ),
+            ("a timeout of zero", untimed),
+            ("another version and no binding", renumbered_unbound),
         ] {
             let status = prefill
                 .generate(Request::new(refused))
@@ -2074,8 +2143,10 @@ mod tests {
 
     /// A decode worker refuses the prepared request its engine refuses: one
     /// whose layout carries another binding or another version than its
-    /// control, one whose control is of another version than the wire's,
-    /// alone or with a layout that agrees with it, and a layout that comes
+    /// control, one whose control carries a binding that is not whole or a
+    /// timeout of zero, though its layout agrees with it, one whose control
+    /// is of another version than the wire's, alone, with a layout that
+    /// agrees with it or with a timeout of zero, and a layout that comes
     /// with no control; a worker with no role reads no layout.
     #[tokio::test]
     async fn a_decode_worker_refuses_a_prepared_request_its_engine_refuses() {
@@ -2105,9 +2176,30 @@ mod tests {
             ..layout.clone()
         }
         .encode_to_vec();
+        let mut unwhole = start.clone();
+        unwhole
+            .binding
+            .as_mut()
+            .expect("the fixture's binding")
+            .bootstrap = None;
+        let mut loose = take.clone();
+        loose.prepared_control = unwhole.encode_to_vec();
+        loose.prepared_input = epd::PreparedDecodeInput {
+            binding: unwhole.binding,
+            ..layout.clone()
+        }
+        .encode_to_vec();
+        let mut untimed = take.clone();
+        untimed.prepared_control = epd::PrefillStart {
+            timeout_ms: 0,
+            ..start.clone()
+        }
+        .encode_to_vec();
         for (what, refused) in [
             ("the control of another pair", foreign),
             ("a layout of another version", aged),
+            ("a binding with no bootstrap, as its layout", loose),
+            ("a timeout of zero", untimed),
         ] {
             let status = decode
                 .generate(Request::new(refused))
@@ -2128,10 +2220,17 @@ mod tests {
             ..layout
         }
         .encode_to_vec();
+        let mut untimed_too = take.clone();
+        untimed_too.prepared_control = epd::PrefillStart {
+            timeout_ms: 0,
+            ..another
+        }
+        .encode_to_vec();
         let mut drew = Vec::new();
         for (what, refused) in [
             ("a control of another version", renumbered),
             ("a pair that agrees on another version", agreed),
+            ("another version and a timeout of zero", untimed_too),
         ] {
             let status = decode.generate(Request::new(refused)).await.err();
             drew.push((what, status.map(|status| status.code())));
@@ -2147,8 +2246,12 @@ mod tests {
                     "a pair that agrees on another version",
                     Some(Code::FailedPrecondition)
                 ),
+                (
+                    "another version and a timeout of zero",
+                    Some(Code::FailedPrecondition)
+                ),
             ],
-            "a control is held to the version of the wire before its layout is read"
+            "a control is held to the version of the wire before its layout or its timeout is read"
         );
         let mut bare = take.clone();
         bare.prepared_control.clear();
