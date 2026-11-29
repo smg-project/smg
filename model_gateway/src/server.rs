@@ -3126,7 +3126,10 @@ async fn graceful_shutdown(
             // left inside the notice, this drain ended ahead of the deadline
             // after all, and what is admitted since gets what is left.
             inflight_tracker.give_up_drain();
-            if !inflight_tracker.wait_for_drain(notice).await {
+            // The notice ends with the grace: where the wait above woke
+            // late, it is that much shorter.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !inflight_tracker.wait_for_drain(left).await {
                 return None;
             }
         }
@@ -3728,6 +3731,38 @@ mod graceful_shutdown_tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
         assert!(body["error"].get("code").is_none(), "{body}");
+    }
+
+    /// The notice ends with the grace also where the wait before it woke
+    /// late: it takes what is left to the deadline, not its whole length.
+    #[tokio::test(start_paused = true)]
+    async fn the_notice_ends_with_the_grace_after_a_late_wake() {
+        let tracker = InFlightRequestTracker::new();
+        // Never answered: the drain gives up on it.
+        let _request = tracker.track();
+        let start = tokio::time::Instant::now();
+        let shutdown = graceful_shutdown(
+            &tracker,
+            ShutdownBudget::from_grace_secs(10, None),
+            async {},
+            || panic!("a completed mesh leave must not be stopped again"),
+            |_| {},
+        );
+        // The drain's wait runs from 5 s in to one notice ahead of the end
+        // of the grace. At 6 s the clock passes the end of that wait by
+        // 100 ms in one step, as where the task is woken late.
+        let late = Duration::from_millis(100);
+        let late_wake = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio::time::advance(Duration::from_secs(4) - super::SHUTDOWN_NOTICE + late).await;
+        };
+        let (ended, ()) = tokio::join!(shutdown, late_wake);
+        assert_eq!(ended, None, "the drain gave up");
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the notice ended with the grace"
+        );
     }
 }
 
