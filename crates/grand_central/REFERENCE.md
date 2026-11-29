@@ -85,7 +85,8 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A client that marks a request as asked again. The controller serves the mark. The crate's own client does not set it yet.
 - A client that asks a served controller for a pair's later decode or for its decode call. The controller serves both. The crate's own client states neither yet.
 - A choice by the media a worker can process, outside `epd`. No built-in filter reads it.
-- A binding that matches on a tenant, a priority, a header, a prompt size or labels. The fields are in the schema. A document that sets one is refused. An empty `labels` list sets none.
+- A binding that matches on a tenant, a priority, a header or labels. The fields are in the schema. A document that sets one is refused. An empty `labels` list sets none.
+- A binding that matches on a prompt size (`match.prompt_tokens`), beside five things. A document that states the field is refused where a binding of it states a plan of several sides, a sessions rule, a routing key or a shadow. It is refused too where a profile of it holds a stage that reads who holds a prompt, or a hash ring: `prefix-affinity`, `warmup-slice` or `consistent-hash`. Each refusal names the path of what stands beside the field.
 - A pair's shadows at an encode request's first decision, beside a side its sessions rule or its picker's assignment places and through a served controller, and plugin stages in a shadow profile. An encode request that names a worker and is answered as a pair is shadowed as a pair.
 - `canary`, `override: allowed` and `admission` on a binding, and `issue_session_id` in a sessions rule.
 - A sessions rule under `pd-pair` or `epd` that states `rule_placed: untold`, through the stock controller. Its file of leases keeps no word of a pair's side. In a host's own process a rule runs on both sides of a pair under either plan, or under `pd-pair` on the one side `sides` names.

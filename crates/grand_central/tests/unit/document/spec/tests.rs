@@ -2642,10 +2642,20 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
             name: "x-other".into()
         })
     );
+    // The prompt's size is honoured: its bounds are checked in shape, and
+    // a binding that states them validates.
     assert_eq!(
-        not_in_build(&matching(r#"{"prompt_tokens":{"min":1024}}"#)).1,
-        "the prompt-tokens matcher"
+        bad_field(&matching(r#"{"prompt_tokens":{}}"#)),
+        "bindings[0].match.prompt_tokens"
     );
+    assert_eq!(
+        bad_field(&matching(r#"{"prompt_tokens":{"min":2,"max":1}}"#)),
+        "bindings[0].match.prompt_tokens.min"
+    );
+    for bounds in [r#"{"min":1024}"#, r#"{"max":8}"#, r#"{"min":8,"max":8}"#] {
+        let sized = matching(&format!(r#"{{"prompt_tokens":{bounds}}}"#));
+        assert!(sized.validate().is_ok(), "{bounds}");
+    }
     assert_eq!(
         matching(r#"{"labels":["large","large"]}"#).validate().err(),
         Some(SpecError::Duplicate {

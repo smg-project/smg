@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::{Binding, Engine, Plan, Profile},
+        framework::{Binding, Engine, Plan, Profile, RequestMatch},
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -441,6 +441,9 @@ struct BindingContext<'a> {
     /// ([`StageRegistry::makes_lifecycle_calls`]). One that makes some
     /// only tells a lease's words off a file of leases.
     lifecycle: bool,
+    /// Whether a binding of the document matches by a fact of the request
+    /// ([`matches_requests`]).
+    matches_requests: bool,
 }
 
 fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
@@ -503,13 +506,79 @@ fn check_matcher(
     }
     if let Some(prompt_tokens) = &m.prompt_tokens {
         check_bounds(prompt_tokens, &at.sub("prompt_tokens"))?;
-        deferred.note(at.field("prompt_tokens"), "the prompt-tokens matcher");
     }
     if !m.labels.is_empty() {
         check_unique(&m.labels, &at.field("labels"))?;
         deferred.note(at.field("labels"), "the label matcher");
     }
     Ok(())
+}
+
+/// Whether a binding of `bindings` matches by a fact of the request beside
+/// its model and its phase: it states a request field this build honours
+/// (`match.prompt_tokens`).
+fn matches_requests(bindings: &[BindingSpec]) -> bool {
+    let mut matchers = bindings.iter().map(|binding| &binding.matcher);
+    matchers.any(|m| m.prompt_tokens.is_some())
+}
+
+/// What a binding's `match` asks of a request beside its model and its
+/// phase, as the engine asks it ([`Engine::match_requests`]): the prompt's
+/// size within the stated bounds, a bound left out standing at the end of
+/// the range.
+fn request_match(m: &Match) -> RequestMatch {
+    let bounds = |bounds: &Bounds<u32>| (bounds.min.unwrap_or(0), bounds.max.unwrap_or(u32::MAX));
+    RequestMatch {
+        prompt_size: m.prompt_tokens.as_ref().map(bounds),
+    }
+}
+
+/// What this build lacks beside a binding that matches by a fact of the
+/// request, as a refusal prints it behind the path of what the document
+/// states: [`note_beside_request_match`] for a binding, and the profiles'
+/// walk for a profile.
+const PLAN_BESIDE_A_REQUEST_MATCH: &str =
+    "a plan of several sides in a document that matches by a prompt's size";
+const ROUTING_KEY_BESIDE_A_REQUEST_MATCH: &str =
+    "a routing key in a document that matches by a prompt's size";
+const SESSIONS_BESIDE_A_REQUEST_MATCH: &str =
+    "a sessions rule in a document that matches by a prompt's size";
+const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
+    "a shadow in a document that matches by a prompt's size";
+const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
+    "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a prompt's size";
+
+/// Notes what this build lacks in the binding `b` of a document one of
+/// whose bindings matches by a fact of the request. Such a document's
+/// engine finds a request's binding by the request where it decides. What
+/// a host reads of a binding ahead of the request's facts is still asked
+/// of the model alone: a pair's lists, a routing key's sources, a sessions
+/// rule's pin and a shadow's word. So each of the four is refused there,
+/// by its own path, on every binding of the document.
+fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
+    let beside = [
+        (
+            "plan",
+            b.plan.unwrap_or_default() != PlanName::Single,
+            PLAN_BESIDE_A_REQUEST_MATCH,
+        ),
+        (
+            "routing_key",
+            b.routing_key.is_some(),
+            ROUTING_KEY_BESIDE_A_REQUEST_MATCH,
+        ),
+        (
+            "sessions",
+            b.sessions.is_some(),
+            SESSIONS_BESIDE_A_REQUEST_MATCH,
+        ),
+        ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
+    ];
+    for (field, stated, what) in beside {
+        if stated {
+            deferred.note(at.field(field), what);
+        }
+    }
 }
 
 /// A binding's overload block names no number, with its switch on or off:
@@ -959,6 +1028,9 @@ fn check_binding(
     let at = At::new(format!("bindings[{}]", cx.index));
     check_matcher(&b.matcher, cx, &at, deferred)?;
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
+    if cx.matches_requests {
+        note_beside_request_match(b, &at, deferred);
+    }
     let mut built = resolve_plan(b, cx, shadow)?;
     // A picker that leaves the placement to a sessions rule places a side
     // of a pair, under `pd-pair` and on the pair's two sides of `epd`: by
@@ -1209,6 +1281,7 @@ impl PolicySpec {
         // number, stated once: the engine takes both where it is made.
         let mut build = Engine::builder(self.view.max_report_age_ms, catalog.own);
         let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
+        let matches_requests = matches_requests(&self.bindings);
         let mut scoped_stages = BTreeMap::new();
         // Noted by name: the built vector lines up with the document's
         // positions only once nothing is deferred.
@@ -1241,6 +1314,15 @@ impl PolicySpec {
                     if let Some(stage) = scoped_stage(&built) {
                         scoped_stages.insert(name.as_str(), stage);
                     }
+                }
+                // A host names a request's holders, and states its place
+                // on a lent ring, by what it asks of the request's model
+                // alone: beside a binding that matches by a fact of the
+                // request, no such profile is in this build.
+                let reads = built.needs();
+                if matches_requests && (reads.affinity || reads.ring) {
+                    let path = format!("profiles.{name}");
+                    deferred.note(path, HOLDERS_BESIDE_A_REQUEST_MATCH);
                 }
                 if built.picker.by_assignment() {
                     by_assignment.push(name.as_str());
@@ -1287,6 +1369,7 @@ impl PolicySpec {
                 scoped_stages: &scoped_stages,
                 by_assignment: &by_assignment,
                 lifecycle: catalog.makes_lifecycle_calls(),
+                matches_requests,
             };
             if let Some(built) = check_binding(binding, &cx, &mut needs, &mut deferred)? {
                 if binding
@@ -1336,6 +1419,12 @@ impl PolicySpec {
         }
         for at in keyed {
             engine.places_by_key(at);
+        }
+        // Each built binding stands at its place in the document: the
+        // deferred check above passed.
+        if matches_requests {
+            let matchers = self.bindings.iter().map(|binding| &binding.matcher);
+            engine.match_requests(matchers.map(request_match).collect());
         }
         Ok((engine, depth, signal_columns))
     }

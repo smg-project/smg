@@ -125,6 +125,43 @@ async fn explain_echoes_the_key_and_decision_and_names_only_the_standing_generat
     assert!(old.filter_names.is_empty() && old.scorer_names.is_empty());
 }
 
+/// A decision under a spec that matches by the prompt's size is kept
+/// under the binding its request resolved to. The answer names that
+/// binding, with its plan, its profile and the profile's stages: the
+/// model's first binding answers for no request of another size.
+#[tokio::test]
+async fn explain_names_the_binding_a_request_resolved_to_by_its_prompt_size() {
+    let (_elector, _standing, control) = electing(true);
+    let _ = bed::fleet(&control.shared.store, &control.shared.objects);
+    let document = "apiVersion: smg.policy/v1\nprofiles:\n  long: {filter: [healthy], score: [least-load], pick: best}\n  short: {filter: [healthy], pick: random}\nbindings:\n  - match: {prompt_tokens: {min: 64}}\n    profile: long\n  - profile: short\nexplain: {sample: 1}";
+    let generations = &control.shared.generations;
+    generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect("a valid document");
+
+    for (id, tokens, binding, profile, picker, scorers) in [
+        (1, 64, 0, "long", "best", &["least-load"][..]),
+        (2, 63, 1, "short", "random", &[][..]),
+    ] {
+        let mut frame = bed::frame(id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        let decided = decide_for_explain(&control, frame).await;
+        assert!(!decided.leases.is_empty(), "{tokens}");
+        let record = control
+            .explain(explain_request(id))
+            .await
+            .expect("a hit")
+            .into_inner();
+        assert_eq!((record.generation, record.binding), (1, binding));
+        assert_eq!(record.plan_name, "single");
+        assert_eq!(record.profile_name, profile);
+        assert_eq!(record.picker_name, picker);
+        assert_eq!(record.filter_names, ["healthy"]);
+        assert_eq!(record.scorer_names, scorers);
+    }
+}
+
 #[tokio::test]
 async fn explain_names_only_the_plan_for_a_shed_ahead_of_the_first_profile() {
     let (_elector, _standing, control) = electing(true);

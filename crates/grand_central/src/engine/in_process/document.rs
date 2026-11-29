@@ -50,7 +50,7 @@ use crate::{
         },
         framework::{ShadowRows, Stood, SHADOWS},
         sticky_sessions::SessionVerdict,
-        view::{fingerprint, FixedFacts, Phase, WorkerId},
+        view::{fingerprint, FixedFacts, WorkerId},
     },
     stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
@@ -260,20 +260,19 @@ impl InForce {
     }
 
     /// `decision` pushed onto the document's ring as the decision of the
-    /// request `id` names, taken at `at`. It is kept under the binding a
-    /// request of `asked`'s model at its phase matches, and with what a
+    /// request `id` names, taken at `at`. It is kept under `binding`, the
+    /// position of the binding its request resolved to, and with what a
     /// single's shadow said. The document states its own number for the
     /// push, so no push of its own starts the ring over, and it holds the
     /// lock for that one push.
     pub(super) fn keep_sample(
         &self,
         id: &[u8],
-        asked: (&str, Phase),
+        binding: Option<u32>,
         at: Instant,
         decision: &Decision,
         shadow: Option<Shadowed>,
     ) {
-        let binding = self.spec.engine().binding_position(asked.0, asked.1);
         let taken = (at, GatewayId::LOCAL, id);
         let mut kept = self.kept.lock();
         kept.push(self.applied, binding, taken, decision, shadow, [None; 2]);
