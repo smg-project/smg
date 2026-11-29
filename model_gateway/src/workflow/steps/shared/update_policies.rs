@@ -216,7 +216,9 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
         // of a model another label decided, a name that is no policy's, a
         // label the spec refused, a label beside a supplied spec that gives
         // the model another profile, and a label of a model whose single
-        // requests no profile places. The label's value is free text and is
+        // requests no profile places. One refused label writes no line
+        // here: the settings' own policy's, whose model the main profile
+        // places under that policy. The label's value is free text and is
         // not written.
         if let Some(hint) = policy_hint {
             let policies = &app_context.policy_registry;
@@ -443,15 +445,17 @@ mod tests {
             // the four that carried it wrote the line: the engine's two
             // lines below stand alone behind the classic pass too.
             let placing = policies.placing_profile(MODEL);
-            let named = grand_central.then_some("power_of_two");
-            assert_eq!(placing.as_deref(), named);
+            let named = grand_central.then(|| {
+                smg_grand_central::document::RoutingSettings::label_profile("power_of_two", MODEL)
+            });
+            assert_eq!(placing, named);
             written(if grand_central { 0 } else { others.len() });
             for (nth, (url, label)) in others.into_iter().enumerate() {
                 let worker = grpc_worker_at(url, WorkerType::Regular);
                 register(&app_context, worker, &[("policy", label)]).await;
                 written(if grand_central { nth + 1 } else { others.len() });
             }
-            assert_eq!(policies.placing_profile(MODEL).as_deref(), named);
+            assert_eq!(policies.placing_profile(MODEL), named);
         }
     }
 
