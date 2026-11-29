@@ -681,14 +681,19 @@ pub fn status_healthy(status: &str) -> bool {
     status.trim().eq_ignore_ascii_case("ok")
 }
 
-/// Log probabilities lay a row of alternatives beside every token of a frame.
+/// Log probabilities lay a row of alternatives beside every token of a frame;
+/// the context logits, the generation logits and the encoder output are
+/// tensors. The performance record is seven numbers in the closing frame.
 impl crate::codec::TokenFrames for proto::GenerateRequest {
     fn token_frames(&self) -> bool {
         self.streaming
-            && self
-                .output_config
-                .as_ref()
-                .is_none_or(|config| config.logprobs.is_none() && config.prompt_logprobs.is_none())
+            && self.output_config.as_ref().is_none_or(|config| {
+                config.logprobs.is_none()
+                    && config.prompt_logprobs.is_none()
+                    && !config.return_context_logits
+                    && !config.return_generation_logits
+                    && !config.return_encoder_output
+            })
     }
 }
 

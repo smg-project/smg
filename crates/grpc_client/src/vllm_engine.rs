@@ -557,6 +557,9 @@ impl VllmEngineClient {
 }
 
 /// Log probabilities lay a row of alternatives beside every token of a frame.
+/// A request that carries media references or an encoder handoff can be
+/// answered its media identity, with the ids of its prompt, in the closing
+/// frame.
 impl crate::codec::TokenFrames for proto::GenerateRequest {
     fn token_frames(&self) -> bool {
         self.stream
@@ -564,6 +567,11 @@ impl crate::codec::TokenFrames for proto::GenerateRequest {
                 .sampling_params
                 .as_ref()
                 .is_none_or(|params| params.logprobs.is_none() && params.prompt_logprobs.is_none())
+            && self
+                .media_refs
+                .as_ref()
+                .is_none_or(|refs| refs.items.is_empty())
+            && self.ec_transfer_params_json.is_none()
     }
 }
 

@@ -854,10 +854,18 @@ impl SglangSchedulerClient {
 }
 
 /// Log probabilities lay a row of alternatives beside every token of a
-/// frame, hidden states a row of values.
+/// frame, hidden states a row of values. A prefill request is answered the
+/// ids of its prompt in its first frame: as its media identity where it asks
+/// one, as the layout of its prepared input where it carries a prepared
+/// control and no layout. The decode side carries the layout and reads
+/// tokens.
 impl crate::codec::TokenFrames for proto::GenerateRequest {
     fn token_frames(&self) -> bool {
-        self.stream && !self.return_logprob && !self.return_hidden_states
+        self.stream
+            && !self.return_logprob
+            && !self.return_hidden_states
+            && !self.return_media_identity
+            && (self.prepared_control.is_empty() || !self.prepared_input.is_empty())
     }
 }
 

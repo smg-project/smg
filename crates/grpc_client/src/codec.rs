@@ -1663,6 +1663,17 @@ mod tests {
             ..Default::default()
         };
         assert!(bare.token_frames());
+        // Either word can ask the media identity into the closing frame.
+        let media = |media_refs, ec_transfer_params_json| vllm_proto::GenerateRequest {
+            stream: true,
+            media_refs,
+            ec_transfer_params_json,
+            ..Default::default()
+        };
+        let refs = |items| Some(vllm_proto::MediaRefs { items });
+        assert!(!media(refs(vec![vllm_proto::MediaRef::default()]), None).token_frames());
+        assert!(media(refs(Vec::new()), None).token_frames());
+        assert!(!media(None, Some("{}".to_string())).token_frames());
 
         let sglang = |stream, return_logprob, return_hidden_states| sglang_proto::GenerateRequest {
             return_logprob,
@@ -1674,6 +1685,19 @@ mod tests {
         assert!(!sglang(false, false, false).token_frames());
         assert!(!sglang(true, true, false).token_frames());
         assert!(!sglang(true, false, true).token_frames());
+        // The prefill side is answered its identity or its layout first; the
+        // decode side carries the layout.
+        let prepared =
+            |return_media_identity, control: &[u8], layout: &[u8]| sglang_proto::GenerateRequest {
+                stream: true,
+                return_media_identity,
+                prepared_control: control.to_vec(),
+                prepared_input: layout.to_vec(),
+                ..Default::default()
+            };
+        assert!(!prepared(true, b"", b"").token_frames());
+        assert!(!prepared(false, b"control", b"").token_frames());
+        assert!(prepared(false, b"control", b"layout").token_frames());
 
         let tokenspeed = |stream, return_logprob| tokenspeed_proto::GenerateRequest {
             return_logprob,
@@ -1697,6 +1721,19 @@ mod tests {
         assert!(!trtllm(false, None, None).token_frames());
         assert!(!trtllm(true, Some(0), None).token_frames());
         assert!(!trtllm(true, None, Some(1)).token_frames());
+        let tensors = |context, generation, encoder| trtllm_proto::GenerateRequest {
+            streaming: true,
+            output_config: Some(trtllm_proto::OutputConfig {
+                return_context_logits: context,
+                return_generation_logits: generation,
+                return_encoder_output: encoder,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!tensors(true, false, false).token_frames());
+        assert!(!tensors(false, true, false).token_frames());
+        assert!(!tensors(false, false, true).token_frames());
 
         let mlx = |stream, logprobs| mlx_proto::GenerateRequest {
             stream,
