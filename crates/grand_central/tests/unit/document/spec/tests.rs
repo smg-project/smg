@@ -60,9 +60,9 @@ fn a_parameter_key_written_twice_is_refused_inside_maps_and_lists() {
 fn the_order_of_a_scorers_parameter_keys_is_in_no_digest() {
     let document = |score: &str| -> PolicySpec {
         serde_yaml::from_str(&format!(
-                "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    score: {score}\n    pick: best\n"
-            ))
-            .expect("a well-formed document")
+            "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    score: {score}\n    pick: best\n"
+        ))
+        .expect("a well-formed document")
     };
     let one = document(
         "[{ queue-price: { weight: 2, per_request: 500, costs: [{ unit: 17, flat: 3 }] } }]",
@@ -1143,19 +1143,19 @@ fn a_map_key_written_twice_is_refused_by_name() {
 #[test]
 fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
     let documents = [
-            (
-                "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\n  p: {pick: round-robin}\n",
-                "p",
-            ),
-            (
-                "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
-                "a*",
-            ),
-            (
-                "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  - match: {model: \"*\"}\n    profiles: {single: p, single: p}\n",
-                "single",
-            ),
-        ];
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\n  p: {pick: round-robin}\n",
+            "p",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
+            "a*",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  - match: {model: \"*\"}\n    profiles: {single: p, single: p}\n",
+            "single",
+        ),
+    ];
     for (document, key) in documents {
         let refused = serde_yaml::from_str::<PolicySpec>(document)
             .expect_err("a key written twice")
@@ -2889,12 +2889,12 @@ fn a_prefix_depth_the_view_cannot_carry_is_refused() {
         )
     );
     assert_eq!(
-            boundary("[64,4112]"),
-            (
-                "view.boundaries[1]".to_string(),
-                "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key"
-            )
-        );
+        boundary("[64,4112]"),
+        (
+            "view.boundaries[1]".to_string(),
+            "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key"
+        )
+    );
     // A view that no prefix key reads keeps such boundaries.
     assert!(spec_with_view(r#"{"boundaries":[8,4112]}"#)
         .validate()
@@ -3230,17 +3230,17 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     );
     // A sweep for ever under a finite idle time would never forget a key.
     assert_eq!(
-            spec_with_binding(
-                r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}}"#
-            )
-            .validate()
-            .err(),
-            Some(SpecError::BadSessions {
-                index: 0,
-                name: "sweep_s",
-                reason: "finite while ttl_s is",
-            })
-        );
+        spec_with_binding(
+            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}}"#
+        )
+        .validate()
+        .err(),
+        Some(SpecError::BadSessions {
+            index: 0,
+            name: "sweep_s",
+            reason: "finite while ttl_s is",
+        })
+    );
     // An idle time for ever keeps every key and sweeps nothing, whatever
     // the sweep says; a finite pair maps to the rule in microseconds.
     let rule = |sessions: &str| {
@@ -3322,12 +3322,12 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         "bindings[0].canary.percent"
     );
     assert_eq!(
-            not_in_build(&spec_with_binding(
-                r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
-            ))
-            .1,
-            "the canary binding"
-        );
+        not_in_build(&spec_with_binding(
+            r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
+        ))
+        .1,
+        "the canary binding"
+    );
 
     assert_eq!(
         not_in_build(&spec_with_binding(
@@ -3369,9 +3369,9 @@ fn a_routing_key_block_is_checked_in_shape() {
     // Every form of a source, `cookie` among the headers: no value of
     // these enters a view, so none is held to `view.headers`.
     assert!(block(
-            r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","max_bytes":8192},{"header":"cookie"}],"strip_lineage":true}"#
-        )
-        .is_ok());
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","max_bytes":8192},{"header":"cookie"}],"strip_lineage":true}"#
+    )
+    .is_ok());
     // A header named `rid` and the request's own id are two sources.
     assert!(block(r#"{"sources":[{"header":"rid"},{"rid":true}]}"#).is_ok());
     let refused = |text: &str| block(text).expect_err(text).to_string();
@@ -3388,53 +3388,53 @@ fn a_routing_key_block_is_checked_in_shape() {
     assert!(block(&beside_eight(4)).is_ok());
     let five = beside_eight(5);
     for (text, message) in [
-            (
-                r#"{"sources":[]}"#,
-                "bindings[0].routing_key.sources = 0 entries is not a list of one to eight sources",
-            ),
-            (
-                nine.as_str(),
-                "bindings[0].routing_key.sources = 9 entries is not a list of one to eight sources",
-            ),
-            (
-                five.as_str(),
-                "bindings[0].routing_key.sources = 5 client entries is not a list of four client sources at most",
-            ),
-            (
-                r#"{"sources":[{}]}"#,
-                "bindings[0].routing_key.sources[0] = neither is not one of header and rid",
-            ),
-            (
-                r#"{"sources":[{"header":"x-a","rid":true}]}"#,
-                "bindings[0].routing_key.sources[0] = both is not one of header and rid",
-            ),
-            (
-                r#"{"sources":[{"header":"X-A"}]}"#,
-                "bindings[0].routing_key.sources[0].header = X-A is not a lowercase header name",
-            ),
-            (
-                r#"{"sources":[{"header":"authorization"}]}"#,
-                "bindings[0].routing_key.sources[0].header: header \"authorization\" is on the deny-list",
-            ),
-            (
-                r#"{"sources":[{"header":"x-a"},{"header":"x-a"}]}"#,
-                "bindings[0].routing_key.sources[1]: \"x-a\" appears twice",
-            ),
-            (
-                r#"{"sources":[{"rid":true},{"rid":true}]}"#,
-                "bindings[0].routing_key.sources[1]: \"rid\" appears twice",
-            ),
-            (
-                r#"{"sources":[{"rid":true,"max_bytes":0}]}"#,
-                "bindings[0].routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
-            ),
-            (
-                r#"{"sources":[{"rid":true,"max_bytes":8193}]}"#,
-                "bindings[0].routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
-            ),
-        ] {
-            assert_eq!(refused(text), message);
-        }
+        (
+            r#"{"sources":[]}"#,
+            "bindings[0].routing_key.sources = 0 entries is not a list of one to eight sources",
+        ),
+        (
+            nine.as_str(),
+            "bindings[0].routing_key.sources = 9 entries is not a list of one to eight sources",
+        ),
+        (
+            five.as_str(),
+            "bindings[0].routing_key.sources = 5 client entries is not a list of four client sources at most",
+        ),
+        (
+            r#"{"sources":[{}]}"#,
+            "bindings[0].routing_key.sources[0] = neither is not one of header and rid",
+        ),
+        (
+            r#"{"sources":[{"header":"x-a","rid":true}]}"#,
+            "bindings[0].routing_key.sources[0] = both is not one of header and rid",
+        ),
+        (
+            r#"{"sources":[{"header":"X-A"}]}"#,
+            "bindings[0].routing_key.sources[0].header = X-A is not a lowercase header name",
+        ),
+        (
+            r#"{"sources":[{"header":"authorization"}]}"#,
+            "bindings[0].routing_key.sources[0].header: header \"authorization\" is on the deny-list",
+        ),
+        (
+            r#"{"sources":[{"header":"x-a"},{"header":"x-a"}]}"#,
+            "bindings[0].routing_key.sources[1]: \"x-a\" appears twice",
+        ),
+        (
+            r#"{"sources":[{"rid":true},{"rid":true}]}"#,
+            "bindings[0].routing_key.sources[1]: \"rid\" appears twice",
+        ),
+        (
+            r#"{"sources":[{"rid":true,"max_bytes":0}]}"#,
+            "bindings[0].routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
+        ),
+        (
+            r#"{"sources":[{"rid":true,"max_bytes":8193}]}"#,
+            "bindings[0].routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
+        ),
+    ] {
+        assert_eq!(refused(text), message);
+    }
     // A host's own denied name, its tenant header, is refused as a
     // credential is.
     let tenant = spec_with_binding(
@@ -3463,12 +3463,12 @@ fn a_routing_key_block_is_checked_in_shape() {
     // Client sources alone are no block: a sessions rule beside the
     // block would have no source of a session's key.
     assert_eq!(
-            client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
-            Some(
-                "bindings[0].routing_key.sources = client entries alone is not a list of one to eight sources"
-                    .to_string()
-            )
-        );
+        client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
+        Some(
+            "bindings[0].routing_key.sources = client entries alone is not a list of one to eight sources"
+                .to_string()
+        )
+    );
     // A header is named once each way.
     assert_eq!(
         client(r#"{"header":"x-forwarded-for"},{"header":"x-forwarded-for","client":true}"#),
@@ -3502,13 +3502,13 @@ fn a_routing_key_block_is_checked_in_shape() {
         r#"{"header":"cookie","client":true},{"header":"x-target","target":true}"#,
     ] {
         assert_eq!(
-                client(alone).map(|refused| refused.to_string()),
-                Some(
-                    "bindings[0].routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
-                        .to_string()
-                ),
-                "{alone}"
-            );
+            client(alone).map(|refused| refused.to_string()),
+            Some(
+                "bindings[0].routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
+                    .to_string()
+            ),
+            "{alone}"
+        );
     }
     // A header is named once as the target's too, and a block names
     // one target.
@@ -3517,13 +3517,13 @@ fn a_routing_key_block_is_checked_in_shape() {
         None
     );
     assert_eq!(
-            client(r#"{"header":"x-a","target":true},{"header":"x-b","target":true}"#)
-                .map(|refused| refused.to_string()),
-            Some(
-                "bindings[0].routing_key.sources = 2 target entries is not a list of one target source at most"
-                    .to_string()
-            )
-        );
+        client(r#"{"header":"x-a","target":true},{"header":"x-b","target":true}"#)
+            .map(|refused| refused.to_string()),
+        Some(
+            "bindings[0].routing_key.sources = 2 target entries is not a list of one target source at most"
+                .to_string()
+        )
+    );
     // A target source is a header alone.
     for refused in [
         r#"{"rid":true,"target":true}"#,
@@ -3541,10 +3541,10 @@ fn a_routing_key_block_is_checked_in_shape() {
     // One spelling or the other beside a sessions rule.
     let beside = |sessions: &str| {
         spec_with_binding(&format!(
-                r#"{{"profile":"p","routing_key":{{"sources":[{{"rid":true}}]}},"sessions":{sessions}}}"#
-            ))
-            .validate()
-            .err()
+            r#"{{"profile":"p","routing_key":{{"sources":[{{"rid":true}}]}},"sessions":{sessions}}}"#
+        ))
+        .validate()
+        .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
     for (sessions, name) in [
@@ -3568,12 +3568,12 @@ fn a_routing_key_block_is_checked_in_shape() {
 #[test]
 fn the_applied_document_answers_a_bindings_key_sources() {
     let applied = AppliedSpec::validate(&doc(
-            r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
                 {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"cookie"}]}},
                 {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
                 {"profile":"p"}]}"#,
-        ))
-        .expect("the document validates");
+    ))
+    .expect("the document validates");
     let read = |model: &str| {
         applied
             .key_sources_for(model, Phase::Single)
@@ -3626,11 +3626,11 @@ fn the_applied_document_answers_a_bindings_key_sources() {
 fn the_applied_document_says_whether_a_binding_names_a_target() {
     let applied = |second: &str| {
         AppliedSpec::validate(&doc(&format!(
-                r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
                 {{"match":{{"model":"chat/*"}},"profile":"p","routing_key":{{"sources":[{{"header":"x-smg-routing-key"}}]}}}},
                 {{"profile":"p"{second}}}]}}"#
-            )))
-            .expect("the document validates")
+        )))
+        .expect("the document validates")
     };
     assert!(!applied("").names_target());
     let named = applied(
@@ -4021,11 +4021,11 @@ fn a_filter_entry_round_trips_a_bare_name_as_a_string_and_a_map_as_a_map() {
     );
     let written = serde_json::to_string(&spec).expect("serializes");
     assert!(
-            written.contains(
-                r#""filter":["healthy",{"min-free":{"by":{"class":"a","zone":3},"slots":2}},"not-tried"]"#
-            ),
-            "{written}"
-        );
+        written.contains(
+            r#""filter":["healthy",{"min-free":{"by":{"class":"a","zone":3},"slots":2}},"not-tried"]"#
+        ),
+        "{written}"
+    );
     assert_eq!(doc(&written), spec);
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
     let from_yaml: PolicySpec = serde_yaml::from_str(&yaml).expect("yaml round trip");
@@ -4463,15 +4463,15 @@ fn a_warmup_slice_beside_two_spill_gates_is_refused() {
         assert_eq!(refused(&score), path, "{score}");
     }
     for loads in [
-            format!("{wide},{tight}"),
-            format!(r#"{wide},{wide},"warmup-slice""#),
-            r#"{"prefix-affinity":{"spill":{"rel":1.5,"abs":64}}},"prefix-affinity","warmup-slice""#
-                .to_owned(),
-            r#"{"prefix-affinity":{"spill":{"prefix_margin_tokens":512}}},"prefix-affinity","warmup-slice""#
-                .to_owned(),
-        ] {
-            assert!(spec_with_score(&loads).validate().is_ok(), "{loads}");
-        }
+        format!("{wide},{tight}"),
+        format!(r#"{wide},{wide},"warmup-slice""#),
+        r#"{"prefix-affinity":{"spill":{"rel":1.5,"abs":64}}},"prefix-affinity","warmup-slice""#
+            .to_owned(),
+        r#"{"prefix-affinity":{"spill":{"prefix_margin_tokens":512}}},"prefix-affinity","warmup-slice""#
+            .to_owned(),
+    ] {
+        assert!(spec_with_score(&loads).validate().is_ok(), "{loads}");
+    }
 }
 
 /// The spill parameters of a prefix-affinity entry reach the gates the
@@ -4560,9 +4560,9 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
     };
     assert_eq!(numbered.digest(), Ok(digest), "the line is not in it");
     let yaml: PolicySpec = serde_yaml::from_str(
-            "profiles:\n  p:\n    pick: best   # a comment\n    score: [least-load]\n    filter: [healthy]\ngeneration: 3\napiVersion: smg.policy/v1\n",
-        )
-        .expect("the same document in YAML, its keys in another order");
+        "profiles:\n  p:\n    pick: best   # a comment\n    score: [least-load]\n    filter: [healthy]\ngeneration: 3\napiVersion: smg.policy/v1\n",
+    )
+    .expect("the same document in YAML, its keys in another order");
     assert_eq!(yaml.digest(), Ok(digest), "the form is not in it");
 
     let mut moved = written.clone();
@@ -4577,9 +4577,9 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
     // The one line a document can write that no canonical form carries:
     // the validator refuses it, and the digest does not read it.
     let kinded: PolicySpec = serde_yaml::from_str(
-            "kind: PolicySpec\napiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\n",
-        )
-        .expect("a kind line parses");
+        "kind: PolicySpec\napiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\n",
+    )
+    .expect("a kind line parses");
     assert_eq!(kinded.digest(), Ok(digest), "a kind line is not in it");
     assert_eq!(
         kinded.validate().err(),

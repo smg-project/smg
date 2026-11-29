@@ -17,8 +17,8 @@ fn explain_request(id: u8) -> Request<proto::ExplainRequest> {
 
 fn explain_spec(service: &Service, profile: &str, sample: u32) {
     let document = format!(
-            "apiVersion: smg.policy/v1\nprofiles:\n  a-other: {{pick: random}}\n  {profile}: {{filter: [healthy], score: [least-load], pick: best}}\nbindings:\n  - match: {{model: other}}\n    profile: a-other\n  - profile: {profile}\nexplain: {{sample: {sample}}}"
-        );
+        "apiVersion: smg.policy/v1\nprofiles:\n  a-other: {{pick: random}}\n  {profile}: {{filter: [healthy], score: [least-load], pick: best}}\nbindings:\n  - match: {{model: other}}\n    profile: a-other\n  - profile: {profile}\nexplain: {{sample: {sample}}}"
+    );
     service
         .shared
         .generations

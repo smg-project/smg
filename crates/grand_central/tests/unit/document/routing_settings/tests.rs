@@ -220,10 +220,10 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
         ..config(manual)
     };
     assert_eq!(
-            refusal(&one_side),
-            ("policy", "manual".to_string()),
-            "one session rule serves the whole binding, so a manual side beside another policy is refused"
-        );
+        refusal(&one_side),
+        ("policy", "manual".to_string()),
+        "one session rule serves the whole binding, so a manual side beside another policy is refused"
+    );
 }
 
 /// The policies under which the sticky override lands as a session

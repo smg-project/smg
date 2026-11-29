@@ -123,11 +123,11 @@ fn a_candidate_rows_fields_take_107_bytes() {
         at + size_of::<T>()
     }
     macro_rules! ends {
-            ($($field:ident),* $(,)?) => {{
-                let Candidate { $($field),* } = Candidate::default();
-                [$(end(std::mem::offset_of!(Candidate, $field), &$field)),*]
-            }};
-        }
+        ($($field:ident),* $(,)?) => {{
+            let Candidate { $($field),* } = Candidate::default();
+            [$(end(std::mem::offset_of!(Candidate, $field), &$field)),*]
+        }};
+    }
     let ends = ends!(
         position,
         id,

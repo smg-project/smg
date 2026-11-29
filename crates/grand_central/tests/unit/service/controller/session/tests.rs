@@ -573,11 +573,11 @@ async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
     // field's name, and no word.
     let far = 2 + FLOOR_BELIEVED;
     let unbelieved = (
-            Code::InvalidArgument,
-            format!(
-                "term_floor is {far}: a floor is believed up to {FLOOR_BELIEVED} above this controller's term 1"
-            ),
-        );
+        Code::InvalidArgument,
+        format!(
+            "term_floor is {far}: a floor is believed up to {FLOOR_BELIEVED} above this controller's term 1"
+        ),
+    );
     let mut session = open(bed.addr).await;
     session.send(hello_under(far)).await;
     assert_eq!(session.status().await, unbelieved);
@@ -805,13 +805,13 @@ async fn a_take_under_a_later_term_ends_the_session_welcomed_under_the_earlier_o
     assert!(bed.elector.release().expect("the release"));
     bed.leads(2);
     assert_eq!(
-            session.status().await,
-            (
-                Code::Aborted,
-                "this controller leads under term 2 now and welcomed the session under term 1: say Hello again"
-                    .to_owned()
-            )
-        );
+        session.status().await,
+        (
+            Code::Aborted,
+            "this controller leads under term 2 now and welcomed the session under term 1: say Hello again"
+                .to_owned()
+        )
+    );
 
     // The gateway says Hello again, on a new stream, under the term
     // that stands.
@@ -1245,9 +1245,9 @@ fn a_hello_the_table_refused_is_answered_by_its_reason() {
     let collides = refusal(Refused::AnotherSubject);
     assert_eq!(collides.code(), Code::AlreadyExists);
     assert_eq!(
-            collides.message(),
-            "Hello's gateway id collides with another present gateway's in the controller's key: use another id"
-        );
+        collides.message(),
+        "Hello's gateway id collides with another present gateway's in the controller's key: use another id"
+    );
     let exhausted = refusal(Refused::Exhausted);
     assert_eq!(exhausted.code(), Code::ResourceExhausted);
     assert_eq!(
@@ -1686,14 +1686,14 @@ async fn a_veto_of_one_kind_more_than_a_worker_holds_ends_the_session_by_name() 
     }
     session.send(veto(w, kinds + 1, MINUTE, false)).await;
     assert_eq!(
-            session.status().await,
-            (
-                Code::ResourceExhausted,
-                format!(
-                    "GatewayVeto would stand one kind more than the {KINDS_MAX} a worker holds for one gateway"
-                )
+        session.status().await,
+        (
+            Code::ResourceExhausted,
+            format!(
+                "GatewayVeto would stand one kind more than the {KINDS_MAX} a worker holds for one gateway"
             )
-        );
+        )
+    );
     assert!(vetoed(&bed, w), "the kinds that stood stand");
 }
 

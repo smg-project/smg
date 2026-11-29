@@ -1091,7 +1091,7 @@ async fn a_busy_is_handed_out_as_it_came_and_its_term_raises_the_floor() {
     let answer = asked(&mut stream, &mut floor, b"a").await;
     assert!(
         matches!(&answer, Ok(Answer::Busy(busy))
-                if busy.reason() == busy::Reason::NotLeader && busy.retry_after_micros == 7),
+            if busy.reason() == busy::Reason::NotLeader && busy.retry_after_micros == 7),
         "{answer:?}"
     );
     assert_eq!(floor, 9);
