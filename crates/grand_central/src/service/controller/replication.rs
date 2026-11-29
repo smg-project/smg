@@ -182,25 +182,29 @@ impl Replication {
     }
 
     /// Waits, `most` at the longest, until the standby of a stream that
-    /// stands has said it holds the log's head: the head as this call
-    /// reads it, once, at its start. `true` where one has. The writes of
-    /// the wait's own time are not covered, and the answer says that one
-    /// standby held that head, not that this standby takes the lease. A
-    /// standby that said so and left is no standby here. The marks are
-    /// asked every [`IDLE`]: an acknowledgement wakes nobody. A log no
-    /// standby can follow waits for none.
-    pub(crate) async fn synced_standby(&self, most: Duration) -> bool {
+    /// stands under `term`, the term this replica leads, has said it holds
+    /// the log's head: the head as this call reads it, once, at its start.
+    /// `true` where one has. The writes of the wait's own time are not
+    /// covered, and the answer says that one standby held that head, not
+    /// that this standby takes the lease. A standby that said so and left
+    /// is no standby here, and neither is one whose stream was opened
+    /// under an earlier term. The marks are asked every [`IDLE`]: an
+    /// acknowledgement wakes nobody. The wait ends unmet where the fence
+    /// no longer says this replica leads `term`: a lead that is over, by
+    /// a stop too, has nothing to hand over. A log no standby can follow
+    /// waits for none.
+    pub(crate) async fn synced_standby(&self, term: u64, most: Duration) -> bool {
         if self.log.alone() {
             return false;
         }
         let head = self.log.head().seq;
         let until = time::Instant::now() + most;
         loop {
-            if self.standing.holds(head) {
+            if self.standing.holds(term, head) {
                 return true;
             }
             let now = time::Instant::now();
-            if now >= until {
+            if now >= until || self.fence.leader_term(Instant::now()) != Some(term) {
                 return false;
             }
             time::sleep_until(until.min(now + IDLE)).await;
@@ -400,25 +404,34 @@ impl Replication {
 /// stream's and goes with it: a standby that acknowledged a place and
 /// left holds none here. A stream writes its mark with one atomic write,
 /// under no lock: the lock is a stream's open's and a reader's.
+///
+/// A mark stands beside the term its stream was opened under, and a place
+/// is read under that term alone. A stream that no poll has ended can
+/// outlive its replica's lead. The log can be restored at a lower place
+/// under a later leader, and lead again from there: a place of the
+/// earlier term is no place of that history.
 #[derive(Default)]
-struct Standing(Mutex<Vec<Weak<AtomicU64>>>);
+struct Standing(Mutex<Vec<(u64, Weak<AtomicU64>)>>);
 
 impl Standing {
-    /// A new stream's mark, at `said`. The marks of the streams that are
-    /// gone are let go here.
-    fn stand(&self, said: u64) -> Arc<AtomicU64> {
+    /// The mark of a new stream opened under `term`, at `said`. The marks
+    /// of the streams that are gone are let go here.
+    fn stand(&self, term: u64, said: u64) -> Arc<AtomicU64> {
         let mark = Arc::new(AtomicU64::new(said));
         let mut marks = self.0.lock();
-        marks.retain(|gone| gone.strong_count() != 0);
-        marks.push(Arc::downgrade(&mark));
+        marks.retain(|(_, gone)| gone.strong_count() != 0);
+        marks.push((term, Arc::downgrade(&mark)));
         mark
     }
 
-    /// Whether the standby of a stream that stands said it holds `seq`.
-    fn holds(&self, seq: u64) -> bool {
-        self.0.lock().iter().any(|mark| {
-            mark.upgrade()
-                .is_some_and(|mark| mark.load(Ordering::Relaxed) >= seq)
+    /// Whether the standby of a stream that stands under `term` said it
+    /// holds `seq`.
+    fn holds(&self, term: u64, seq: u64) -> bool {
+        self.0.lock().iter().any(|(under, mark)| {
+            *under == term
+                && mark
+                    .upgrade()
+                    .is_some_and(|mark| mark.load(Ordering::Relaxed) >= seq)
         })
     }
 }
@@ -821,7 +834,9 @@ impl Feed {
             standby: standby.to_owned(),
             restore,
             restored: None,
-            said: source.standing.stand(if held { place.seq } else { 0 }),
+            said: source
+                .standing
+                .stand(term, if held { place.seq } else { 0 }),
         }
     }
 

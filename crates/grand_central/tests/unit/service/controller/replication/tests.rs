@@ -1863,6 +1863,9 @@ fn a_status_entry_names_the_models_its_row_served_at_the_write() {
     assert_eq!(statuses.collect::<Vec<_>>(), told);
 }
 
+/// A wait no case of these runs out by itself.
+const FIVE_SECONDS: Duration = Duration::from_secs(5);
+
 /// The wait of a `StepDown` is met by the standby of a stream that stands
 /// and said it holds the head: by a hello at a place the log held, or by
 /// an acknowledgement. A place sent and not acknowledged meets nothing,
@@ -1872,10 +1875,10 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     let leader = Leader::leading();
     leader.writes(3);
     let replication = leader.replication();
-    let wait = Duration::from_millis(200);
+    let (term, wait, at_once) = (leader.term, Duration::from_millis(200), Duration::ZERO);
     // No stream stands: the wait runs its whole length.
     let begun = time::Instant::now();
-    assert!(!replication.synced_standby(wait).await);
+    assert!(!replication.synced_standby(term, wait).await);
     assert_eq!(begun.elapsed(), wait);
 
     // A standby that joins at the start is sent the log, and has said
@@ -1884,19 +1887,19 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     let head = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     assert_eq!(feed.place, head);
-    assert!(!replication.synced_standby(wait).await);
+    assert!(!replication.synced_standby(term, wait).await);
     // Its acknowledgement of the head meets the wait at once.
     feed.ack(head.seq);
     let begun = time::Instant::now();
-    assert!(replication.synced_standby(wait).await);
+    assert!(replication.synced_standby(term, wait).await);
     assert_eq!(begun.elapsed(), Duration::ZERO);
     // A standby that said so and left is no standby here.
     drop(feed);
-    assert!(!replication.synced_standby(wait).await);
+    assert!(!replication.synced_standby(term, wait).await);
 
     // A hello at the head, a place the log holds, is that standby's word.
     let feed = Feed::join(&replication, STANDBY, leader.term, head, 0, leader.at);
-    assert!(replication.synced_standby(Duration::ZERO).await);
+    assert!(replication.synced_standby(term, at_once).await);
     drop(feed);
 
     // A standby the log does not continue is restored. The snapshot sent
@@ -1907,9 +1910,9 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     let rows = batch(feed.look(leader.at));
     assert!(rows.snapshot.is_some_and(|part| part.last));
     assert_eq!((feed.place, feed.acked), (head, head.seq));
-    assert!(!replication.synced_standby(Duration::ZERO).await);
+    assert!(!replication.synced_standby(term, at_once).await);
     feed.ack(head.seq);
-    assert!(replication.synced_standby(Duration::ZERO).await);
+    assert!(replication.synced_standby(term, at_once).await);
 }
 
 /// The wait reads the head once, at its start: a write of the wait's own
@@ -1923,8 +1926,8 @@ async fn a_wait_for_a_synced_standby_reads_the_head_once() {
     let head = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     let waiting = tokio::spawn({
-        let replication = replication.clone();
-        async move { replication.synced_standby(Duration::from_secs(5)).await }
+        let (replication, term, wait) = (replication.clone(), leader.term, FIVE_SECONDS);
+        async move { replication.synced_standby(term, wait).await }
     });
     // The wait began and read the head: a write lands behind it.
     tokio::task::yield_now().await;
@@ -1940,7 +1943,61 @@ async fn a_wait_for_a_synced_standby_is_over_at_once_where_no_standby_can_follow
     let leader = Leader::over(journaled_from(&LeasePlace::Process, 0));
     leader.store.set_term(leader.term);
     let begun = time::Instant::now();
-    let wait = Duration::from_secs(5);
-    assert!(!leader.replication().synced_standby(wait).await);
+    let (replication, term) = (leader.replication(), leader.term);
+    assert!(!replication.synced_standby(term, FIVE_SECONDS).await);
     assert_eq!(begun.elapsed(), Duration::ZERO);
+}
+
+/// A stream that no poll has ended outlives its replica's lead. The log is
+/// restored at a lower place under a later leader, and leads again from
+/// there: the place that stream's standby acknowledged under the earlier
+/// term meets no wait of the later one.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_synced_standby_reads_no_stream_of_an_earlier_term() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let replication = leader.replication();
+    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let old = leader.log.head();
+    assert_eq!(batch(feed.look(leader.at)).head_seq, old.seq);
+    feed.ack(old.seq);
+    let at_once = Duration::ZERO;
+    assert!(replication.synced_standby(leader.term, at_once).await);
+
+    // A later leader's snapshot stands at a lower place, and this replica
+    // takes the term after it: its head is under the old stream's mark.
+    let restored = Position {
+        seq: 2,
+        term: leader.term + 1,
+    };
+    leader.log.restart(restored).expect("a later term's place");
+    leader.store.set_term(leader.term + 2);
+    let head = leader.log.head();
+    assert_eq!(head.term, leader.term + 2);
+    assert!(
+        head.seq < old.seq,
+        "{head:?} under the old stream's {old:?}"
+    );
+    assert!(!replication.synced_standby(head.term, at_once).await);
+    drop(feed);
+}
+
+/// The wait ends with the lead: a replica whose fence no longer says it
+/// leads the term has nothing to hand over, and holds no call to the
+/// wait's bound.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_synced_standby_ends_unmet_where_the_lead_is_over() {
+    let mut leader = Leader::leading();
+    let replication = leader.replication();
+    let begun = time::Instant::now();
+    let waiting = tokio::spawn({
+        let (replication, term, wait) = (replication.clone(), leader.term, FIVE_SECONDS);
+        async move { replication.synced_standby(term, wait).await }
+    });
+    // The wait took its first look, and sleeps to its next.
+    tokio::task::yield_now().await;
+    let released = leader.elector.step_down(None, Instant::now());
+    assert!(released.expect("the release"));
+    assert!(!waiting.await.expect("the wait"));
+    assert!(begun.elapsed() <= IDLE, "{:?}", begun.elapsed());
 }

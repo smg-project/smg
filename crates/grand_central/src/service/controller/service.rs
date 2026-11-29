@@ -1371,9 +1371,11 @@ impl GrandCentral for Service {
     ///
     /// The call waits `wait_ms` at the longest for one standby to hold the
     /// log's head as the wait's start read it
-    /// ([`Replication::synced_standby`]). Then it says the hand-over to
-    /// the election, whatever the wait found ([`Shared::hand_over`]). A
-    /// caller that leaves inside the wait has said nothing.
+    /// ([`Replication::synced_standby`]). The wait ends with the lead: a
+    /// replica that stops inside it holds no listener's close to the
+    /// bound. Then the call says the hand-over to the election, whatever
+    /// the wait found ([`Shared::hand_over`]). A caller that leaves inside
+    /// the wait has said nothing.
     ///
     /// It answers once this replica leads that term no more, by the fence,
     /// read at each telling of the role's word. The caller's deadline
@@ -1396,19 +1398,20 @@ impl GrandCentral for Service {
         }
         let wait = Duration::from_millis(u64::from(asked.wait_ms));
         if wait > STEP_DOWN_WAIT {
-            return Err(Status::invalid_argument(
-                "wait_ms: a StepDown waits 30000 ms at most for a synced standby",
-            ));
+            return Err(Status::invalid_argument(format!(
+                "wait_ms: a StepDown waits {} ms at most for a synced standby",
+                STEP_DOWN_WAIT.as_millis()
+            )));
         }
         let mut role = self.shared.role.clone();
-        let synced = self.shared.replication.synced_standby(wait).await;
+        let synced = self.shared.replication.synced_standby(term, wait).await;
         info!(
             call = Call::StepDown.name(),
             %by,
             term,
             wait_ms = asked.wait_ms,
             synced,
-            "the lease is handed over"
+            "a planned hand-over is said to the election"
         );
         self.shared.hand_over(term);
         loop {

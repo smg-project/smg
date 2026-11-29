@@ -113,19 +113,12 @@ async fn a_step_down_hands_the_lease_over_and_answers_when_that_lead_is_over() {
         })
     };
     let control = Service::new(vec![Scope::Control], Arc::clone(&shared));
-    // Two calls under one term: the second says the word again, which
-    // changes nothing, and both are answered.
-    let (first, second) = tokio::join!(
-        tokio::time::timeout(patience, control.step_down(step_down("", 0))),
-        tokio::time::timeout(patience, control.step_down(step_down("", 0))),
+    let answered = tokio::time::timeout(patience, control.step_down(step_down("", 0))).await;
+    let answered = answered.expect("an answer within 20 s");
+    assert_eq!(
+        answered.expect("an ack").into_inner(),
+        proto::Ack::default()
     );
-    for answered in [first, second] {
-        let answered = answered.expect("an answer within 20 s");
-        assert_eq!(
-            answered.expect("an ack").into_inner(),
-            proto::Ack::default()
-        );
-    }
     assert_ne!(shared.leading(Instant::now()), Some(term));
     let begun = Instant::now();
     while shared.leading(Instant::now()) != Some(term + 1) {
@@ -137,7 +130,9 @@ async fn a_step_down_hands_the_lease_over_and_answers_when_that_lead_is_over() {
 
 /// The answer says that this replica leads the term no more, by the
 /// fence, read at each telling of the role's word: a telling under a
-/// fence that holds the term answers nothing.
+/// fence that holds the term answers nothing. Two calls under one term
+/// are answered alike: the second says the word again, which changes
+/// nothing.
 #[tokio::test]
 async fn a_step_down_answers_at_the_roles_word_once_the_fence_says_the_lead_is_over() {
     let (mut elector, _standing, role, _stop, shared) =
@@ -145,24 +140,29 @@ async fn a_step_down_answers_at_the_roles_word_once_the_fence_says_the_lead_is_o
     elector.lead_at(Instant::now());
     shared.store.set_term(1);
     let control = Service::new(vec![Scope::Control], Arc::clone(&shared));
-    let mut call = std::pin::pin!(control.step_down(step_down("", 0)));
+    let mut first = std::pin::pin!(control.step_down(step_down("", 0)));
+    let mut second = std::pin::pin!(control.step_down(step_down("", 0)));
     role.send_replace(Some(1));
-    let early = tokio::time::timeout(Duration::from_millis(50), &mut call).await;
-    assert!(
-        early.is_err(),
-        "an answer under a fence that holds the term"
-    );
+    for call in [&mut first, &mut second] {
+        let early = tokio::time::timeout(Duration::from_millis(50), call.as_mut()).await;
+        assert!(
+            early.is_err(),
+            "an answer under a fence that holds the term"
+        );
+    }
 
     assert!(elector
         .step_down(None, Instant::now())
         .expect("the release"));
     role.send_replace(None);
-    let answered = tokio::time::timeout(Duration::from_secs(5), &mut call).await;
-    let answered = answered.expect("an answer within five seconds");
-    assert_eq!(
-        answered.expect("an ack").into_inner(),
-        proto::Ack::default()
-    );
+    for call in [first, second] {
+        let answered = tokio::time::timeout(Duration::from_secs(5), call).await;
+        let answered = answered.expect("an answer within five seconds");
+        assert_eq!(
+            answered.expect("an ack").into_inner(),
+            proto::Ack::default()
+        );
+    }
 }
 
 /// A replica whose serve ends ahead of the lead's end cannot say that the
