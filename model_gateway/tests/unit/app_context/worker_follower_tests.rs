@@ -1,0 +1,265 @@
+//! A gateway under a controller (`grand_central_address`): the start follows
+//! the controller's worker list into the gateway's own registry, the
+//! gateway's own engine places a request on a worker only the controller was
+//! told, and a worker the controller removed is sent nothing more. And the
+//! name the gateway states to its controller.
+//!
+//! The cases stand on the two targets that build the follower.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use axum::http::{header::CONTENT_TYPE, StatusCode};
+use openai_protocol::generate::GenerateRequest;
+use smg_grand_central::{
+    engine::Role,
+    service::controller::{Config, Controller, Listener, Scope, State},
+    store::{token, HealthPolicy, Registrant, WorkerFacts},
+};
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::routers::http::router::Router;
+
+const MODEL: &str = "sample-model";
+/// How long a step of another task may take: far more than a busy machine
+/// needs.
+const WITHIN: Duration = Duration::from_secs(20);
+
+/// A loopback address whose port the system picks.
+pub(crate) fn loopback() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+}
+
+/// The stock controller's shape on loopback ports the system picks, with
+/// short shutdown bounds: for every case of the gateway that serves a
+/// controller.
+pub(crate) fn controller_config() -> Config {
+    let listener = |name: &str, scope| Listener::of(name.to_owned(), loopback(), vec![scope], None);
+    let mut config = Config::of(
+        "test-controller".to_owned(),
+        vec![
+            listener("gateway", Scope::Gateway),
+            listener("control", Scope::Control),
+            listener("replication", Scope::Replication),
+        ],
+        loopback(),
+    );
+    config.shutdown_settle = Duration::ZERO;
+    config.shutdown_grace = Duration::from_secs(5);
+    config.decide_shards = 1;
+    config
+}
+
+/// A loopback worker that answers every `/generate`, and the count of the
+/// requests it was sent.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn counting_worker() -> (String, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let answers = axum::Router::new().route(
+        "/generate",
+        axum::routing::post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        axum::serve(listener, answers)
+            .await
+            .expect("the stub serves");
+    });
+    (format!("http://{address}"), count)
+}
+
+/// Waits until `reached` holds, or panics with `what` once [`WITHIN`] has
+/// passed: the follower's task is a task of its own.
+async fn until(what: &str, mut reached: impl FnMut() -> bool) {
+    let waited = tokio::time::timeout(WITHIN, async {
+        while !reached() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    waited
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// The status of one `/generate` request of [`MODEL`] through the gateway's
+/// regular HTTP router.
+async fn generate(router: &Router) -> StatusCode {
+    let request: GenerateRequest =
+        serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+            .expect("a generate request");
+    router
+        .route_typed_request(None, None, request, "/generate", MODEL)
+        .await
+        .status()
+}
+
+/// The gateway's configuration names a controller's address and no worker.
+/// A worker the controller alone is told comes to stand in the gateway's own
+/// registry, the gateway's own engine places a request on it, and the worker
+/// answers it. Once the controller removed the worker, the registry holds
+/// none, and the next request is sent to nobody: its model has no worker.
+#[tokio::test]
+async fn a_gateway_under_a_controller_serves_a_request_on_a_worker_the_controller_told() {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..RouterConfig::default()
+        };
+        assert_eq!(config.mode.worker_count(), 0);
+        let app = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts");
+        let app = Arc::new(app);
+        assert!(app.follows_controller());
+        assert!(app.policy_registry.engine().is_some());
+        assert!(app.worker_registry.get_all().is_empty());
+
+        // A worker the controller alone is told, made ready there as a
+        // registration makes one.
+        let (url, sent) = counting_worker().await;
+        let stated = WorkerFacts {
+            key: url.clone(),
+            engine: url.clone(),
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        };
+        let id = holder
+            .upsert(&store, stated, Registrant::Control)
+            .expect("the controller's store takes the row")
+            .id();
+        let revision = holder.read_row(id).expect("the row stands").revision;
+        holder.connect_row(&store, id, revision);
+
+        // The follower lays it in the gateway's own registry.
+        let followed = || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 1 && workers[0].url() == url && workers[0].is_healthy()
+        };
+        until("the worker the controller told", followed).await;
+
+        let router = Router::new(&app).await.expect("the HTTP router");
+        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+
+        // The controller removes the worker: the gateway's registry lets it
+        // go, and the next request is sent to nobody. It is answered as a
+        // request for a model nobody serves is.
+        let revision = holder.read_row(id).expect("the row stands").revision;
+        holder
+            .remove(&store, id, revision)
+            .expect("the controller's store takes the removal");
+        until("the removal the controller told", || {
+            app.worker_registry.get_all().is_empty()
+        })
+        .await;
+        assert_eq!(generate(&router).await, StatusCode::NOT_FOUND);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A gateway whose configuration names no address follows nothing: its
+/// context holds no follower, under either decider.
+#[tokio::test]
+async fn a_gateway_under_no_address_holds_no_follower() {
+    for grand_central in [false, true] {
+        let config = RouterConfig {
+            grand_central,
+            ..RouterConfig::default()
+        };
+        let app = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts");
+        assert!(!app.follows_controller());
+        assert!(app.worker_follower.is_none());
+    }
+}
+
+/// A context built from a configuration nobody validated meets the
+/// validator's refusal of its address, in the validator's words, and dials
+/// nothing.
+#[tokio::test]
+async fn a_start_under_an_address_the_validator_refuses_ends_in_its_words() {
+    let config = RouterConfig {
+        grand_central: false,
+        grand_central_address: Some("controller:30100".to_owned()),
+        ..RouterConfig::default()
+    };
+    let refused = AppContext::from_config(config, 60, None, None)
+        .await
+        .expect_err("the start is refused");
+    assert!(
+        refused.starts_with("Grand Central: ") && refused.contains("--grand-central on"),
+        "{refused}"
+    );
+}
+
+/// The gateway states its host's name where a controller takes it for a
+/// name: one token of at most 253 bytes. For any other, and for a host that
+/// states none, it states a name of its own making, which a controller
+/// takes too, and two of those differ.
+#[test]
+fn the_gateway_states_its_hosts_name_where_a_controller_takes_it() {
+    let longest = "n".repeat(253);
+    for taken in ["smg-router-7c9f4", longest.as_str()] {
+        assert_eq!(gateway_name(Some(taken.to_owned())), taken);
+    }
+    let too_long = "n".repeat(254);
+    for refused in [
+        None,
+        Some(""),
+        Some("two,names"),
+        Some("a name"),
+        Some(too_long.as_str()),
+    ] {
+        let made = gateway_name(refused.map(str::to_owned));
+        assert!(
+            made.starts_with("smg-") && token(&made),
+            "{refused:?}: {made}"
+        );
+        assert_ne!(made, gateway_name(refused.map(str::to_owned)));
+    }
+}

@@ -696,6 +696,12 @@ pub struct RouterConfig {
     /// Central.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
+    /// The Grand Central controller this gateway is under: the address of
+    /// the controller's gateway listener, as `host:port`. The gateway
+    /// follows the controller's worker list in place of workers of its own.
+    /// Requires Grand Central.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_address: Option<String>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2120,6 +2126,7 @@ impl Default for RouterConfig {
             grand_central: false,
             policy_spec_path: None,
             policy_spec: None,
+            grand_central_address: None,
             server_cert: None,
             server_key: None,
             server_key_path: None,
