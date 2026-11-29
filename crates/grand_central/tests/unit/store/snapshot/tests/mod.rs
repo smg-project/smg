@@ -2,8 +2,6 @@
 //! reader of one gateway's standing vetoes ([`veto_reader`]), and the one
 //! count a case of the operator reads of the snapshot's writer
 //! (`Writer::listed`). Every instant is handed in, none is slept.
-//! [`entered_pools`] holds the cases of the fact a write in place pays its
-//! own build by.
 
 use super::{StoreSnapshot, Writer};
 use crate::{
@@ -11,7 +9,6 @@ use crate::{
     store::{GatewayId, MemoryStore, WorkerFacts},
 };
 
-mod entered_pools;
 mod veto_reader;
 
 impl Writer {

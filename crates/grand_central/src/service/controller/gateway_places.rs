@@ -18,7 +18,8 @@
 //! - **Vetoes.** A standing veto of the gateway on a worker it may take
 //!   holds that worker's position back, and holds it for good while the
 //!   veto's hold stands ([`StandingVeto`]). A veto on a worker the list
-//!   does not hold, or that is no place, says nothing.
+//!   does not hold, or that is no place, says nothing: a gateway's vetoes
+//!   come whole, whatever their workers serve.
 //! - **Nothing left.** Where the gateway dials a worker and its wires
 //!   take every one, or it hints a subset of 0, the frame is shed under
 //!   that stage and the engine is asked nothing ([`Taken::Emptied`]).
@@ -41,7 +42,10 @@ use crate::{
         records::PoolRecords,
         view::WireModes,
     },
-    store::{snapshot::StandingVeto, GatewayId, Reachability},
+    store::{
+        snapshot::{seek, StandingVeto},
+        GatewayId, Reachability,
+    },
     worker_host::reach::ListReach,
 };
 
@@ -109,8 +113,9 @@ pub(crate) struct GatewayPlaces {
 impl GatewayPlaces {
     /// What `asking` may take of the list whose workers' reach is `reach`
     /// and whose records are `records`, under the gateway's standing
-    /// `vetoes`, read by worker id. The workers its wires take are counted
-    /// for [`Self::undialed`].
+    /// `vetoes`, read by worker id in rising order: one walk of the list's
+    /// ids beside them finds each ([`seek`]). The workers its wires take
+    /// are counted for [`Self::undialed`].
     pub(crate) fn taken<'a>(
         &'a mut self,
         reach: &ListReach,
@@ -158,10 +163,26 @@ impl GatewayPlaces {
             // gateway's own: it then takes every place, and states none.
             narrowed = self.places.len() != reach.workers().len();
         }
+        // The vetoes and the list's ids both rise: one walk joins them. A
+        // veto under the next listed id costs one compare, and past the
+        // list's last id every veto behind this one stands too.
+        let by_id = records.by_id();
+        let (mut at, mut last) = (0, None);
         for veto in vetoes {
-            let Some(place) = records.place_of(veto.id) else {
-                continue;
+            debug_assert!(last.replace(veto.id) < Some(veto.id), "by rising id");
+            let Some(&(mut listed, mut place)) = by_id.get(at) else {
+                break;
             };
+            if listed < veto.id {
+                at = seek(by_id, at + 1, veto.id, |&(id, _)| id);
+                let Some(&next) = by_id.get(at) else {
+                    break;
+                };
+                (listed, place) = next;
+            }
+            if listed != veto.id {
+                continue;
+            }
             if narrowed && self.places.binary_search(&place).is_err() {
                 continue;
             }

@@ -451,12 +451,9 @@ impl MembershipChange {
 /// at once, or whose host runs no loop, asks for the build
 /// ([`crate::store::MemoryStore::publish_now`]). A removal and a replaced
 /// incarnation pay the build before they answer, and so does a
-/// registration that takes its worker off a model, for the pools it
-/// leaves, or names a model its row did not, for the pool it enters. A
-/// gateway's veto on a worker no world lists yet pays the build
-/// ahead of its own publication
-/// ([`crate::store::HealthSink::gateway_veto`]). A status change builds no
-/// pool and publishes nothing: a
+/// registration that takes its worker off a model. A gateway's veto
+/// waits for no build ([`crate::store::HealthSink::gateway_veto`]). A
+/// status change builds nothing and publishes nothing: a
 /// decision reads a worker's status on its worker object, which the holder
 /// of the objects moves with the row's.
 ///

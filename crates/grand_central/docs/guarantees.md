@@ -13,10 +13,9 @@ This page says what a decision books and what the service refuses. It also cover
 - In a host's own process a single pick may come with no lease: [Embed the engine](embedding.md#decide-in-your-own-process) has the rule. No pass ends a lease there: it ends at the host's word or at its guard's drop.
 - A repeat marked `again` ends an earlier lease still waiting for dispatch. A decode call's repeat follows a rule of its own: [When a gateway loses its stream](#when-a-gateway-loses-its-stream) has it.
 - The service checks the leadership term and budget as it makes the decision. At send it checks the term again, and that the lease's dispatch span is not spent.
-- A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes. That list can name a worker ahead of the world. A veto on such a worker first publishes the world that lists it.
-- A write that gives a listed worker one more model under its id publishes the world that lists it there before it answers. A decision that takes its world after that write finds the asking gateway's veto on the worker in that model's pool.
-- A defect stands there, its cure owed. A decision in flight across that write took its world before the write and can read the worker list after it.
-- That decision can be answered the worker for the model, though its gateway vetoes it. What a gateway's own breaker holds back at a send is the gateway's to read.
+- A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes.
+- A world holds each gateway's vetoes whole, by worker. A veto holds its worker back under every model the worker serves, and under one it takes later.
+- So a veto holds on a worker that list names ahead of the world, and for a decision in flight across a write that gives the worker one more model.
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.

@@ -269,7 +269,7 @@ fn decide_at(
             let members = front.members_of(lent);
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
-            let vetoes = world.gateway_vetoes(model, role, gateway);
+            let vetoes = world.gateway_vetoes(gateway);
             let asking = Asking::of(gateway, frame);
             let decided = match places.taken(reach, records, asking, vetoes.standing_at(now)) {
                 Taken::Held(held) => {
@@ -675,7 +675,7 @@ fn decide_sides(
             let side = |role| {
                 let lent = objects.lent(generation, role);
                 let records = front.members_of(lent).records(spec, front.clock());
-                let vetoes = world.gateway_vetoes(model, role, gateway);
+                let vetoes = world.gateway_vetoes(gateway);
                 (lent, records, objects.reach(generation, role), vetoes)
             };
             let (prefill, prefill_records, prefill_reach, prefill_vetoes) = side(Role::Prefill);
@@ -1308,7 +1308,7 @@ pub(crate) fn decide_decode(
     let decision = match listed.filter(|(.., records)| !records.is_empty()) {
         Some((generation, decode, records)) => {
             let reach = objects.reach(generation, Role::Decode);
-            let vetoes = world.gateway_vetoes(model, Role::Decode, gateway);
+            let vetoes = world.gateway_vetoes(gateway);
             let asking = Asking::of(gateway, frame);
             let decided = match decode_places.taken(reach, records, asking, vetoes.standing_at(now))
             {

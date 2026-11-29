@@ -11,7 +11,7 @@ use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, Recovery, RulePlaced},
     engine::{
         sticky_sessions::{SessionRule, SessionVerdict},
-        view::{Role, Session, WorkerId},
+        view::{Session, WorkerId},
     },
     service::{
         controller::lifecycle::tests::worker,
@@ -887,7 +887,7 @@ fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant)
     store.publish_now();
     let world = store.snapshot();
     assert!(world.booked_of(worker).is_some(), "the worker is published");
-    let vetoes = world.gateway_vetoes("m", Role::Single, gateway);
+    let vetoes = world.gateway_vetoes(gateway);
     let veto = vetoes.standing_at(now).find(|veto| veto.id == worker);
     veto.map_or((false, false), |veto| (veto.held, true))
 }

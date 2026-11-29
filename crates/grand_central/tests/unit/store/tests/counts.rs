@@ -341,12 +341,12 @@ fn a_generation_that_builds_no_membership_leaves_a_joiners_slot_on_file() {
     assert_eq!(in_flight(&store), rows);
 }
 
-/// A member filed with no model stands in no pool, and the world of the
-/// build behind its write names its slot all the same. The refresh that
-/// gives it its first model pays its own build, and a lease on the
-/// member books its count.
+/// A member filed with no model is named with its slot by the world of
+/// the build behind its write. The refresh that gives it its first model
+/// owes its build as any refresh does, and a lease on the member books its
+/// count.
 #[test]
-fn a_member_given_its_first_model_pays_that_build_and_books_a_lease() {
+fn a_member_given_its_first_model_owes_its_build_and_books_a_lease() {
     let store = MemoryStore::new();
     let built = ready(&store, "http://a:1");
     let bare = WorkerFacts {
@@ -359,8 +359,11 @@ fn a_member_given_its_first_model_pays_that_build_and_books_a_lease() {
     // The same incarnation with a model: the row and its slot stay.
     let builds = store.membership_builds();
     assert_eq!(store.upsert(facts("http://b:1", 1)).id(), owed);
-    let paid = (store.membership_builds() - builds, store.publish_due());
-    assert_eq!(paid, (1, None), "the refresh paid its build");
+    let paid = (
+        store.membership_builds() - builds,
+        store.publish_due().is_some(),
+    );
+    assert_eq!(paid, (0, true), "the refresh owes its build");
     let revision = store.get(owed).expect("the row").revision;
     store
         .set_status(owed, WorkerStatus::Ready, revision)
@@ -460,8 +463,8 @@ fn a_generation_that_builds_no_membership_still_names_a_member_in_no_pool() {
 
 /// A standby follows the refresh as its leader wrote it: its restored
 /// world names the slot of the member given its first model, the
-/// followed refresh pays its own build and files nothing, and a lease on
-/// the member books its count.
+/// followed refresh owes its build and files nothing, and a lease on the
+/// member books its count.
 #[test]
 fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
     let leader = MemoryStore::new();
@@ -488,9 +491,13 @@ fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
     standby.follow(unjournaled, WorkersStore::epoch(&leader), refresh, row);
     let built = standby.membership_builds() - builds;
     assert_eq!(
-        (built, standby.publish_due(), standby.filed_members()),
-        (1, None, 0),
-        "the followed refresh pays its build and files nothing"
+        (
+            built,
+            standby.publish_due().is_some(),
+            standby.filed_members()
+        ),
+        (0, true, 0),
+        "the followed refresh owes its build and files nothing"
     );
     let leases: &dyn LeasesStore = &standby;
     let (gateway, now) = (GatewayId(1), Instant::now());
