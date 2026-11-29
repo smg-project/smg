@@ -1,8 +1,8 @@
 //! The cases of a host's one call for a request under a controller
-//! ([`InProcess::place_asked`], then [`Asked::place`]): a single request
-//! and a pair asked over the host's link, and placed on the host's own
-//! worker objects. Each case states its request once for each half, as a
-//! host does.
+//! ([`InProcess::place_asked`], then [`Asked::place`]): a single request,
+//! a pair and an encode request asked over the host's link, and placed on
+//! the host's own worker objects. Each case states its request once for
+//! each half, as a host does.
 
 use std::{future::Future, pin::pin, task::Poll};
 
@@ -12,7 +12,7 @@ use tokio_stream::StreamExt as _;
 
 use super::*;
 use crate::{
-    engine::{decision_engine::TokenKey, view::WireModes},
+    engine::{decision_engine::TokenKey, view::WireModes, EncoderFacts},
     service::{
         client::{
             tests::{poll, Peer},
@@ -23,7 +23,7 @@ use crate::{
             gateway_frame::Frame, released::Reason,
         },
     },
-    store::{MemoryStore, Reachability, Registrant, WorkerFacts},
+    store::{EncodeHandoff, MemoryStore, Reachability, Registrant, WorkerFacts},
     tracking::lease::TransportClass,
     worker_host::{Members, Objects},
 };
@@ -116,6 +116,19 @@ impl Host {
         request: &PlaceRequest<'_>,
         told: Answer,
     ) -> (proto::RequestFacts, Asked<'_, Members>) {
+        let (sent, asked) = self.asked_beside(peer, request, told, None).await;
+        (sent.facts.expect("the request's facts"), asked)
+    }
+
+    /// [`Self::asked`] with where the answer puts an encode request's items
+    /// beside it, and the whole frame the controller read.
+    async fn asked_beside(
+        &self,
+        peer: &mut Peer,
+        request: &PlaceRequest<'_>,
+        told: Answer,
+        beside: Option<proto::EncodePlaced>,
+    ) -> (proto::DecideRequest, Asked<'_, Members>) {
         let ask = self.ask(request);
         let answers = async {
             let sent = peer.requests.next().await.expect("an ask went out");
@@ -123,12 +136,12 @@ impl Host {
             let [id] = sent.request_id[..] else {
                 panic!("a case's request states an id of one byte");
             };
-            peer.answer(id, self.link.term_floor(), told);
-            sent.facts.expect("the request's facts")
+            peer.answer_beside(id, self.link.term_floor(), told, beside);
+            sent
         };
         let both = async { tokio::join!(ask, answers) };
-        let (asked, facts) = timeout(PATIENCE, both).await.expect("an answer came back");
-        (facts, asked)
+        let (asked, sent) = timeout(PATIENCE, both).await.expect("an answer came back");
+        (sent, asked)
     }
 
     /// The frame of `request`'s ask, which is given no answer.
@@ -411,8 +424,8 @@ async fn a_controllers_shed_is_the_requests_answer() {
 /// Where the controller gives no answer, the host's engine decides the
 /// request: the controller says it is busy, no answer comes within the
 /// wait, the wait is zero, the request states items over one list or is
-/// over an encode request's three lists, or no session stands. A request
-/// the call does not ask is sent nothing of.
+/// over no list, or no session stands. A request the call does not ask is
+/// sent nothing of.
 #[tokio::test(start_paused = true)]
 async fn the_host_decides_where_its_controller_gives_no_answer() {
     let mut peer = Peer::new(2);
@@ -453,15 +466,11 @@ async fn the_host_decides_where_its_controller_gives_no_answer() {
     assert!(declined.is_some());
     assert_eq!(asked.place(&with_items).err(), declined);
 
-    let classes = PartnerClasses::number(3, [&[0_u32, 1, 2][..]; 3]);
-    let three = PlaceRequest {
-        request_id: Some(ID),
-        ..PlaceRequest::of(MODEL, three_of(pair_of(&host.list, &classes)))
-    };
-    let asked = host.ask(&three).await;
-    assert!(unsent(&mut peer), "an encode request's lists are not asked");
-    let own = host.engine.place(&three).map(|placed| placed.profile);
-    assert_eq!(asked.place(&three).map(|placed| placed.profile), own);
+    let no_list = PlaceRequest::of(MODEL, WorkerLists::None);
+    let asked = host.ask(&no_list).await;
+    assert!(unsent(&mut peer), "a request over no list is not asked");
+    let own = host.engine.place(&no_list).map(|placed| placed.profile);
+    assert_eq!(asked.place(&no_list).map(|placed| placed.profile), own);
 
     assert!(silent(&mut peer), "no answer was held");
     peer.end_session().await;
@@ -690,8 +699,11 @@ async fn a_controllers_placement_names_its_requests_routing_value() {
 /// beside them.
 struct PairHost {
     host: Host,
+    sides: usize,
     prefills: PublishedList,
     decodes: PublishedList,
+    /// The host's encoders: its rows behind the pair's two lists.
+    encoders: PublishedList,
     classes: PartnerClasses,
 }
 
@@ -699,15 +711,34 @@ impl PairHost {
     /// A host of `sides` prefills and as many decodes, each prefill paired
     /// with the decode at its own place and with no other.
     fn new(sides: usize, peer: &Peer) -> Self {
-        let host = Host::new(2 * sides, peer);
-        let (prefills, decodes) = host.workers.split_at(sides);
+        Self::with_encoders(sides, 0, peer)
+    }
+
+    /// [`Self::new`] with `encoders` encoders behind the pair's lists.
+    fn with_encoders(sides: usize, encoders: usize, peer: &Peer) -> Self {
+        Self::of(preset("round_robin"), sides, encoders, peer)
+    }
+
+    /// [`Self::with_encoders`] for a host of `engine`.
+    fn of(engine: InProcess, sides: usize, encoders: usize, peer: &Peer) -> Self {
+        let host = Host::of(engine, 2 * sides + encoders, peer);
+        let (prefills, rest) = host.workers.split_at(sides);
+        let (decodes, encoders) = rest.split_at(sides);
         let own: Vec<[u32; 1]> = (0..).take(sides).map(|place| [place]).collect();
         Self {
+            sides,
             prefills: PublishedList::new(prefills.iter().cloned().collect()),
             decodes: PublishedList::new(decodes.iter().cloned().collect()),
+            encoders: PublishedList::new(encoders.iter().cloned().collect()),
             classes: PartnerClasses::number(sides, own.iter().map(|own| &own[..])),
             host,
         }
+    }
+
+    /// The row of the encoder at `place`, and the encoder.
+    fn encoder(&self, place: usize) -> (WorkerId, &Arc<dyn Worker>) {
+        let at = 2 * self.sides + place;
+        (self.host.rows[at], &self.host.workers[at])
     }
 
     /// The pair's lists with `admission` for the host's gate, every place
@@ -731,14 +762,13 @@ impl PairHost {
 
     /// The row of the prefill at `place`, and of the decode at `place`.
     fn rows(&self, place: usize) -> (WorkerId, WorkerId) {
-        let sides = self.host.rows.len() / 2;
-        (self.host.rows[place], self.host.rows[sides + place])
+        (self.host.rows[place], self.host.rows[self.sides + place])
     }
 
     /// The prefill at `place`, and the decode at `place`.
     fn workers(&self, place: usize) -> (&Arc<dyn Worker>, &Arc<dyn Worker>) {
-        let sides = self.host.workers.len() / 2;
-        (&self.host.workers[place], &self.host.workers[sides + place])
+        let (prefills, decodes) = (&self.host.workers, &self.host.workers[self.sides..]);
+        (&prefills[place], &decodes[place])
     }
 }
 
@@ -1031,4 +1061,271 @@ async fn an_answer_of_another_kind_than_its_request_is_given_up() {
     assert_eq!(asked.place(&stated).map(|placed| placed.profile), own);
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
     assert!(silent(&mut peer));
+}
+
+/// Where an answer puts an encode request's items: the encoders `rows`
+/// name, in the keys' order, or the one encoder that takes them as `one`.
+fn placed_on(rows: &[WorkerId], one: bool) -> proto::EncodePlaced {
+    let encoder = |row: &WorkerId| proto::Target {
+        id: row.0,
+        dp_rank: 0,
+        pair: None,
+    };
+    proto::EncodePlaced {
+        encoders: rows.iter().map(encoder).collect(),
+        one,
+    }
+}
+
+/// What a host says of an encoder that hands to the prefills of class 1.
+const HANDS: EncoderFacts = EncoderFacts {
+    class: 1,
+    handoff: EncodeHandoff::Rendezvous,
+    references: false,
+};
+
+/// An encode request's items go to the encoders the answer names beside
+/// its pair, in the keys' order, each the host's own object in its encoder
+/// list. The frame is the pair's one ask: it states the items, at the
+/// encode phase. Items that are references go as one to an encoder the
+/// host says pushes and processes references itself. Three lists with no
+/// item stated are asked as their pair, and their placement names no
+/// encoder.
+#[tokio::test(start_paused = true)]
+async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let host = &pair.host;
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let keys = [Identity::NONE; 2];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let stated = |id, lists, encode| PlaceRequest {
+        request_id: Some(id),
+        encode,
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+    };
+    let (told, beside) = (
+        pairs_of(&[pair.rows(1)]),
+        Some(placed_on(&[pair.encoder(1).0, pair.encoder(0).0], false)),
+    );
+    let with_items = stated(ID, three, Some(items));
+    let (sent, asked) = host
+        .asked_beside(&mut peer, &with_items, told, beside)
+        .await;
+    let said = sent
+        .encode
+        .map(|said| (said.keys.len(), said.one.is_some()));
+    assert_eq!(said, Some((2, false)));
+    let phase = sent.facts.map(|facts| facts.phase);
+    assert_eq!(phase, Some(i32::from(proto::Phase::Encode)));
+    let placement = asked.place(&with_items).expect("a placement");
+    let (worker, decode) = pair.workers(1);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    let placed = placement.decode.as_ref().expect("a pair's decode");
+    assert!(Arc::ptr_eq(placed, decode));
+    let encoders = placement.encoders.workers();
+    assert_eq!(encoders.len(), 2);
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(1).1));
+    assert!(Arc::ptr_eq(&encoders[1], pair.encoder(0).1));
+    assert!(!placement.encoders.one() && placement.owes_events());
+    drop(placement);
+
+    // References taken as one, on an encoder that pushes and processes them.
+    let pushing = EncoderFacts {
+        handoff: EncodeHandoff::Push,
+        references: true,
+        ..HANDS
+    };
+    let facts = [HANDS, pushing];
+    let pushed = EncodeLists::of(lists, pair.encoders.lent(), &facts, &[1, 1]);
+    let as_one = EncodeItems {
+        one: Some(Identity::NONE),
+        references: true,
+        ..items
+    };
+    let with_one = stated("\u{2}", pushed, Some(as_one));
+    let (told, beside) = (
+        pairs_of(&[pair.rows(0)]),
+        Some(placed_on(&[pair.encoder(1).0], true)),
+    );
+    let (sent, asked) = host.asked_beside(&mut peer, &with_one, told, beside).await;
+    let said = sent
+        .encode
+        .map(|said| (said.one.is_some(), said.references));
+    assert_eq!(said, Some((true, true)));
+    let placement = asked.place(&with_one).expect("a placement");
+    let encoders = placement.encoders.workers();
+    assert_eq!((encoders.len(), placement.encoders.one()), (1, true));
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(1).1));
+    drop(placement);
+
+    let no_item = stated("\u{3}", three, None);
+    let told = pairs_of(&[pair.rows(0)]);
+    let (sent, asked) = host.asked_beside(&mut peer, &no_item, told, None).await;
+    assert!(sent.encode.is_none(), "a pair's frame");
+    let phase = sent.facts.map(|facts| facts.phase);
+    assert_eq!(phase, Some(i32::from(proto::Phase::Prefill)));
+    let placement = asked.place(&no_item).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, pair.workers(0).0));
+    assert!(placement.encoders.workers().is_empty());
+}
+
+/// Behind an encoder that does not hold no target is taken: the answer is
+/// given up whole and the host's engine decides. What the host states
+/// beside its encoders crosses in no frame, and is read of the encoders
+/// the answer names: one outside the places the request may take, one a
+/// veto of the host masks, one of another class than the pair's prefill,
+/// one that states no end, one outside the encoder list, one that does not
+/// process the references of items that are references, one that does not
+/// push for items placed as one, and one that is not ready hold for
+/// nothing. Neither does an answer whose encoders are not one a key.
+#[tokio::test(start_paused = true)]
+async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
+    let mut peer = Peer::new(9);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let host = &pair.host;
+    let keys = [Identity::NONE; 2];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let (first, second) = (pair.encoder(0).0, pair.encoder(1).0);
+    let both = Some(placed_on(&[first, second], false));
+    let open = EncodeLists::of(
+        pair.lists(&Open),
+        pair.encoders.lent(),
+        &[HANDS; 2],
+        &[1, 1],
+    );
+    let other_class = EncoderFacts { class: 2, ..HANDS };
+    let no_end = EncoderFacts { class: 0, ..HANDS };
+    let references = EncodeItems {
+        references: true,
+        ..items
+    };
+    let as_one = EncodeItems {
+        one: Some(Identity::NONE),
+        ..items
+    };
+    // Each ask, under an id of its own: the lists as the host states them,
+    // the items, and where the answer puts them.
+    let asks = [
+        (
+            EncodeLists {
+                encoders_places: Some(&[1]),
+                ..open
+            },
+            items,
+            both.clone(),
+        ),
+        (
+            EncodeLists {
+                encoders_stalled: &[0],
+                ..open
+            },
+            items,
+            both.clone(),
+        ),
+        (
+            EncodeLists {
+                facts: &[other_class, HANDS],
+                ..open
+            },
+            items,
+            both.clone(),
+        ),
+        (
+            EncodeLists {
+                facts: &[no_end; 2],
+                prefill_classes: &[0, 0],
+                ..open
+            },
+            items,
+            both.clone(),
+        ),
+        (
+            open,
+            items,
+            Some(placed_on(&[pair.rows(1).0, second], false)),
+        ),
+        (open, references, both.clone()),
+        (open, as_one, Some(placed_on(&[second], true))),
+        (open, items, Some(placed_on(&[first], false))),
+        // The last ask: its second encoder is not ready from here on.
+        (open, items, both.clone()),
+    ];
+    let ids = [
+        "\u{1}", "\u{2}", "\u{3}", "\u{4}", "\u{5}", "\u{6}", "\u{7}", "\u{8}", "\u{9}",
+    ];
+    for (id, (three, items, beside)) in ids.into_iter().zip(asks) {
+        if id == "\u{9}" {
+            trip(pair.encoder(1).1);
+        }
+        let stated = PlaceRequest {
+            request_id: Some(id),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        };
+        let told = pairs_of(&[pair.rows(0)]);
+        let (_, asked) = host.asked_beside(&mut peer, &stated, told, beside).await;
+        let own = host.engine.place(&stated).map(|placed| placed.profile);
+        assert_ne!(own, Ok("controller"), "ask {id:?}");
+        let placed = asked.place(&stated).map(|placed| placed.profile);
+        assert_eq!(placed, own, "ask {id:?}");
+        assert_eq!(report(&mut peer).await, released_whole(), "ask {id:?}");
+    }
+    assert!(silent(&mut peer));
+}
+
+/// An encode request with items that names its worker is not asked: no
+/// frame of the encode phase states the number, and the host's engine
+/// holds the request's pair to that worker. Three lists with no item are
+/// asked as their pair, whose frame states the number.
+#[tokio::test(start_paused = true)]
+async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let pair = PairHost::of(preset("consistent_hashing"), 2, 2, &peer);
+    let host = &pair.host;
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let headers = [(target::TARGET, "1")];
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let naming = |encode| PlaceRequest {
+        headers: &headers,
+        encode,
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let with_items = PlaceRequest {
+        request_id: Some(ID),
+        ..naming(Some(items))
+    };
+    let asked = host.ask(&with_items).await;
+    let unsent = poll(pin!(peer.requests.next())).is_pending();
+    assert!(
+        unsent,
+        "an encode request that names its worker is not asked"
+    );
+    let placed =
+        |placed: Placement<'_>| (placed.profile.to_owned(), placed.worker.url().to_owned());
+    let own = host.engine.place(&with_items).map(placed);
+    assert_eq!(asked.place(&with_items).map(placed), own);
+    assert!(silent(&mut peer));
+
+    let no_item = PlaceRequest {
+        request_id: Some(ID),
+        ..naming(None)
+    };
+    let sent = host.frame(&mut peer, &no_item);
+    assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
 }

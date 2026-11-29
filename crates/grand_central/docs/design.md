@@ -4276,7 +4276,10 @@ own rule is asked of the answer's targets and crosses in no frame yet: where non
 sent to, the answer's lease is released and the gateway's own engine decides. A pair is asked at
 its prefill, for both sides at once. What the gateway states beside a pair's lists crosses in no
 frame either, and is read of the answer's targets the same way: the places a side may take, the
-gateway's vetoes, its pair classes and its admission. An encode request is not asked yet.
+gateway's vetoes, its pair classes and its admission. An encode request is its pair's one ask and
+states its items. Each item's encoder is read against the gateway's own word of its encoders the
+same way. No frame of an encode request states the number a request names its worker by: the
+gateway's own engine decides such a request.
 
 ## 12. User stages **[partly]**
 
