@@ -746,3 +746,7 @@ async fn send_owned_event(
         false
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/sglang/native/tests.rs"]
+mod tests;
