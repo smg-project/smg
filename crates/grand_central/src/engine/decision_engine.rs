@@ -128,6 +128,31 @@ pub trait RequestMaker {
         None
     }
 
+    /// Whether the request states a value for the key of its place's
+    /// sessions rule, as the request made would state it
+    /// ([`RequestFacts::session_key`](super::view::RequestFacts::session_key)).
+    /// `true` from a maker that does not say: its request may state one.
+    ///
+    /// An engine that decides over its host's lists asks this ahead of
+    /// [`RequestMaker::make`], with the document, for a plain single
+    /// request of a place whose sessions rule's assignment decides a
+    /// request with no key by one pick, and nowhere else. A request that
+    /// states no key is then decided by that pick where the pick finds its
+    /// worker, with none made, as a plain request of a place one pick of a
+    /// picker decides is: a pick that finds none leaves the request to its
+    /// whole decision, which makes it. One that states a key, and one whose
+    /// maker does not say, is made and decided as before.
+    ///
+    /// The answer is the making's own. A maker that reads the key of the
+    /// document's sources answers by the rule that derives it
+    /// ([`KeySources::derive`](crate::document::KeySources::derive)): a
+    /// request answered `false` here and made with a key would have
+    /// stepped past its pin.
+    fn states_session_key(&self, spec: &AppliedSpec) -> bool {
+        let _ = spec;
+        true
+    }
+
     /// The length of the request's text in characters, as the request made
     /// would state it
     /// ([`RequestFacts::prompt_chars`](super::view::RequestFacts::prompt_chars)):
@@ -333,6 +358,11 @@ impl RequestMaker for Request<'_> {
         })
     }
 
+    // The request is made: its facts state the key or none.
+    fn states_session_key(&self, _: &AppliedSpec) -> bool {
+        !self.facts.session_key.is_none()
+    }
+
     fn prompt_chars(&self) -> u32 {
         self.facts.prompt_chars
     }
@@ -355,7 +385,8 @@ impl RequestMaker for Request<'_> {
 /// lifts no veto, and no standing veto of its host masks a row.
 ///
 /// A lease issued for a plain request that was never made states no
-/// session: no rule of a place picked by its picker alone reads one.
+/// session: a place one pick decides has no sessions rule, or its request
+/// states no key of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Plain {
@@ -616,12 +647,15 @@ impl Decided {
 }
 
 /// A plain single request's pick, where the document decides the request's
-/// place by one pick of its picker and no stage of the document takes a
-/// word on a lease ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)).
+/// place by one pick and no stage of the document takes a word on a lease
+/// ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)). The pick is
+/// the profile's picker's, or its sessions rule's assignment's for a
+/// request that states no key of the rule
+/// ([`RequestMaker::states_session_key`]).
 ///
 /// The worker is the one at `place` of the list its host handed
-/// (`WorkerLists::Single`): the picker's turn landed on it and read it
-/// eligible at this call. No request was made for the pick, no lease is
+/// (`WorkerLists::Single`): the pick landed on it and read it eligible at
+/// this call. No request was made for the pick, no lease is
 /// issued, no id is taken and nothing is dated. The host sends to the
 /// worker and owes the engine no word of the request.
 ///
@@ -634,8 +668,8 @@ impl Decided {
 pub struct AlonePick {
     /// The worker's place in the list.
     pub place: u32,
-    /// The profile whose picker picked, by its position in the document:
-    /// with `generation`, what a host counts the decision under.
+    /// The profile the pick was made under, by its position in the
+    /// document: with `generation`, what a host counts the decision under.
     pub profile: u16,
     /// The document's generation.
     pub generation: u64,

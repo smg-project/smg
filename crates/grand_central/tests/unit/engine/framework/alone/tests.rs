@@ -174,3 +174,105 @@ fn a_shadows_needs_are_held_to_what_a_host_feeds() {
     let engine = engine_of(&shadowed_by("round_robin", "random"));
     assert!(engine.single_and_fed(nothing));
 }
+
+/// What the short path of an engine in a gateway's own process is answered
+/// of the model's single place under `document`: the place's profile, and
+/// whether its one pick is a request's with no key alone.
+#[cfg(feature = "in-process")]
+fn short_path(document: &PolicySpec) -> Option<(AloneProfile, bool)> {
+    engine_of(document).alone_for(MODEL, Phase::Single)
+}
+
+/// The `manual` preset with `assignment` as its rule's.
+#[cfg(feature = "in-process")]
+fn manual_under(assignment: Assignment) -> PolicySpec {
+    let mut document = preset("manual");
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the preset's rule").assignment = assignment;
+    document
+}
+
+/// A profile whose picker leaves the placement to its binding's sessions
+/// rule is one pick's for a request that states no key of the rule, where
+/// the rule's assignment is `random`: the short path of an engine in a
+/// gateway's own process is answered so, with the place's profile by its
+/// position in the document. A caller that asks for picks of a picker
+/// alone cannot say whether a request states a key: both of its answers
+/// name the picker, as they did. A place nothing stands in the way of is
+/// every request's one pick.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
+    // A spare profile ahead of the bound one: the bound is the second.
+    let mut document = preset("manual");
+    document
+        .profiles
+        .insert("a_spare".into(), profile_of("random"));
+    let engine = engine_of(&document);
+    let (profile, in_the_way) = ("manual", InTheWay::Picker("manual"));
+    let place = engine.place_for(MODEL, Phase::Single);
+    assert_eq!(
+        place,
+        Place::NotAlone {
+            profile,
+            in_the_way
+        }
+    );
+    let named = engine
+        .not_alone()
+        .map(|place| (place.phase, place.in_the_way));
+    assert_eq!(named, Some((Phase::Single, in_the_way)));
+    assert_eq!(short_path(&document), Some((AloneProfile(1), true)));
+
+    for every in ["round_robin", "random", "passthrough"] {
+        let alone = short_path(&preset(every));
+        assert_eq!(alone, Some((AloneProfile(0), false)), "{every}");
+    }
+}
+
+/// One pick decides a request with no key under the assignment `random`
+/// alone. Under `min_load` and `min_group` the assignment reads every row
+/// the filters keep, and under `delegate` and under a binding that states
+/// no rule such a picker's profile reads them too. A shadow runs beside a
+/// whole decision, a profile that leaves a health test out is no one
+/// pick's, and a picker that decides alone stays behind a rule that pins a
+/// keyed request. The short path is answered no place under any of these,
+/// and a caller is named what stands in the way of each as before.
+#[cfg(feature = "in-process")]
+#[test]
+fn no_other_place_under_a_sessions_rule_is_one_picks() {
+    let picker = InTheWay::Picker("manual");
+    let mut unruled = preset("manual");
+    unruled.bindings[0].sessions = None;
+    let mut unfiltered = preset("manual");
+    let profile = unfiltered.profiles.get_mut("manual");
+    profile.expect("the preset's profile").filter.remove(1);
+    let places = [
+        ("min_load", manual_under(Assignment::MinLoad), picker),
+        ("min_group", manual_under(Assignment::MinGroup), picker),
+        ("delegate", manual_under(Assignment::Delegate), picker),
+        ("no rule", unruled, picker),
+        ("a shadow", shadowed_by("manual", "random"), picker),
+        (
+            "a health test left out",
+            unfiltered,
+            InTheWay::NoFilter("not-overloaded"),
+        ),
+        (
+            "round robin's rule",
+            ruled("round_robin"),
+            InTheWay::Sessions,
+        ),
+        ("random's rule", ruled("random"), InTheWay::Sessions),
+    ];
+    for (what, document, in_the_way) in &places {
+        assert_eq!(short_path(document), None, "{what}");
+        let engine = engine_of(document);
+        let place = engine.place_for(MODEL, Phase::Single);
+        let named = match place {
+            Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+            _ => None,
+        };
+        assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
+    }
+}

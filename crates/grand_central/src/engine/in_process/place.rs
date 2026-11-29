@@ -87,7 +87,7 @@ use super::{
 use crate::{
     document::{
         spec::{AppliedSpec, DecodePick},
-        DerivedKeys, KeySource,
+        DerivedKey, DerivedKeys, KeySource,
     },
     engine::{
         decision::{
@@ -549,6 +549,19 @@ pub(super) struct Made<'r, 'a> {
     /// The request's routing value in the clear, as the last making
     /// derived it ([`Made::key`]).
     key: Cell<Option<&'a str>>,
+    /// The generation of the document the maker's word was asked under,
+    /// ahead of the request's making
+    /// ([`RequestMaker::states_session_key`]): the next making under that
+    /// document takes what the word derived ([`Self::said`]) and derives
+    /// the routing value no second time ([`Made::keys`]). None where the
+    /// word was not asked, and behind the making that took it.
+    said_under: Cell<Option<u64>>,
+    /// The request's routing value as the maker's word derived it, with
+    /// its text as its source handed it
+    /// ([`KeySources::session`](crate::document::KeySources::session)):
+    /// none where no source of the binding holds one. Read where
+    /// [`Self::said_under`] names the making's document.
+    said: Cell<Option<(DerivedKey<'a>, &'a str)>>,
     /// Where the request's key stands on the ring its caller lends, taken
     /// at the request's first making and borrowed by each one after it:
     /// none where the request carries no key or is lent no ring.
@@ -673,6 +686,8 @@ impl<'r, 'a> Made<'r, 'a> {
             of_call: None,
             headers: OnceCell::new(),
             key: Cell::new(None),
+            said_under: Cell::new(None),
+            said: Cell::new(None),
             place: OnceCell::new(),
             heads: OnceCell::new(),
             decode_heads: OnceCell::new(),
@@ -771,12 +786,29 @@ impl<'r, 'a> Made<'r, 'a> {
     /// value is read only where the request has no routing value: it
     /// places where no session does. A request its call makes with no key
     /// has neither ([`Call::unkeyed`]).
+    ///
+    /// Where the engine asked ahead of this making whether the request
+    /// states a key ([`RequestMaker::states_session_key`]), the routing
+    /// value is the one that word derived under the same document: it is
+    /// derived once a decision, and a value the word found asks the
+    /// binding's sources no second time. A making under a document of
+    /// another generation derives it by that document's own sources.
     fn keys(
         &self,
         spec: &AppliedSpec,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
         let request = self.request;
+        // The word is asked of a request its binding's sources key, and
+        // never of one its call makes with no key: a value it found is the
+        // request's, and where it found none the client's value is read.
+        let said = match self.said_under.take() {
+            Some(generation) if generation == spec.generation() => Some(self.said.get()),
+            _ => None,
+        };
+        if let Some(Some((key, text))) = said {
+            return DerivedKeys::keyed(key, place(text, Some(key.source)));
+        }
         let sources = spec.key_sources_for(request.model, request.phase());
         let unkeyed = || self.of_call.is_some_and(|call| call.unkeyed);
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
@@ -784,7 +816,11 @@ impl<'r, 'a> Made<'r, 'a> {
         };
         let headers = request.headers;
         let header = move |name: &str| headers.header(name);
-        sources.derive_keys_by(header, request.request_id, place)
+        let session = match said {
+            Some(_) => None,
+            None => sources.session(&header, request.request_id),
+        };
+        sources.derive_keys_from(session, header, place)
     }
 
     /// The request's keys, the ring its decision is lent and where the
@@ -1303,6 +1339,26 @@ impl RequestMaker for Made<'_, '_> {
             wires: WireModes::NONE,
             prompt_tokens: prompt_tokens_of(request.prompt.tokens),
         })
+    }
+
+    // By the sources its binding names in the decision's document, read
+    // as the making reads them ([`Self::keys`]): a request its call makes
+    // with no key states none, and neither does one whose binding names no
+    // source. What is derived here is kept for that making.
+    fn states_session_key(&self, spec: &AppliedSpec) -> bool {
+        let request = self.request;
+        if self.of_call.is_some_and(|call| call.unkeyed) {
+            return false;
+        }
+        let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
+            return false;
+        };
+        let headers = request.headers;
+        let header = move |name: &str| headers.header(name);
+        let session = sources.session(&header, request.request_id);
+        self.said.set(session);
+        self.said_under.set(Some(spec.generation()));
+        session.is_some()
     }
 
     // The id the request made states, read where its caller stated it: no
