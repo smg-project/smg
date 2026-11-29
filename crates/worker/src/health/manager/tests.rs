@@ -2563,6 +2563,61 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
     assert_eq!(removals[0].url, "http://10.130.99.80:30000");
 }
 
+/// With more workers due than probe slots are free, the slots go to the
+/// workers that have been due longest, so a worker a full round left out
+/// is probed in the next one. Taken in map order, the same workers filled
+/// every round and the rest were never probed.
+#[tokio::test]
+async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let start = tokio::time::Instant::now();
+    let left_out = 16;
+    let mut next_check = HashMap::new();
+    for i in 0..MAX_CONCURRENT_HEALTH_PROBES + left_out {
+        let worker_id = registry
+            .register(make_worker(&format!("http://worker-{i}:1"), 2, 3))
+            .unwrap();
+        next_check.insert(worker_id, start);
+    }
+    let config = test_config();
+    let mut in_flight = HashSet::new();
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+
+    let first_round = start + Duration::from_secs(1);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        first_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    // Every probe of the first round has ended and every worker is due
+    // again: the workers of that round since their interval passed, the
+    // workers it left out since the start.
+    let probed_first = std::mem::take(&mut in_flight);
+    let second_round = first_round + Duration::from_secs(60);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        second_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    let never_probed = next_check
+        .keys()
+        .filter(|worker_id| !probed_first.contains(*worker_id) && !in_flight.contains(*worker_id))
+        .count();
+    assert_eq!(never_probed, 0, "workers that no round has probed");
+}
+
 /// Under the discovery default, a failed static or API-added worker is
 /// not removed: nothing would register it again, so it keeps its probe
 /// and rejoins when its engine answers. A failed discovered worker beside
