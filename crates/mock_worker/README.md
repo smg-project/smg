@@ -109,7 +109,9 @@ bootstrap with a host, a port and a room, the wire's layout contract, a
 processor contract and a model revision), is of another version than the
 wire's, or names a timeout of zero, one that still carries raw media, or a
 layout with no control; a worker with no role every request with a prepared
-control. The engine also holds the binding's contract names and the
+control. A worker reads the control ahead of the request's media batches, as
+the engine does: a request both refuse draws the refusal of its control. The
+engine also holds the binding's contract names and the
 timeout's upper bound to its own configuration: the mock has none and reads
 neither.
 What a gateway reads of such a worker at registration is set through the

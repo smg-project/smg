@@ -316,8 +316,10 @@ impl SglangScheduler for MockScheduler {
             ));
         }
         let req = request.into_inner();
-        check_mm_inputs(&req)?;
+        // The control is read ahead of the media batches, as the engine
+        // reads it: a request both refuse draws the refusal of its control.
         let prepared = prepared(self.cfg.role, &req)?;
+        check_mm_inputs(&req)?;
         let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
         // One identity keys all the spans of a batch ([`batch_identity`]).
         // Where the request states no hash it is a fold of the pixel tensor,
@@ -641,6 +643,9 @@ enum Prepared {
 /// then a timeout of zero. The engine also holds the binding's contract
 /// names and the timeout's upper bound to its own configuration: the mock
 /// has none and reads neither. A worker with no role reads no layout.
+/// `Generate` reads all of this ahead of the request's media batches
+/// (`check_mm_inputs`), as the engine does: a request both refuse draws the
+/// refusal of its control.
 fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, Status> {
     if req.prepared_control.is_empty() {
         if role.is_some() && !req.prepared_input.is_empty() {
@@ -664,10 +669,13 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
         Status::invalid_argument("mock-worker: a prepared control carries its binding, got none")
     })?;
     validate_binding(binding).map_err(|refusal| {
-        Status::invalid_argument(format!(
-            "mock-worker: the binding of a prepared control is not whole: {}",
-            refusal.message()
-        ))
+        Status::new(
+            refusal.code(),
+            format!(
+                "mock-worker: the binding of a prepared control is not whole: {}",
+                refusal.message()
+            ),
+        )
     })?;
     if control.version != VERSION {
         return Err(Status::failed_precondition(format!(
@@ -688,15 +696,11 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
     }
     match role {
         Role::Prefill => {
-            let named = control
-                .binding
-                .as_ref()
-                .map(|binding| binding.prefill_rid.as_str());
-            if named != Some(req.request_id.as_str()) {
+            if binding.prefill_rid != req.request_id {
                 return Err(Status::invalid_argument(format!(
-                    "mock-worker: the prepared control names the prefill request {named:?}, \
-                     this request is {:?}",
-                    req.request_id
+                    "mock-worker: the prepared control names the prefill request {:?}, this \
+                     request is {:?}",
+                    binding.prefill_rid, req.request_id
                 )));
             }
             if !req.prepared_input.is_empty() {
@@ -2077,6 +2081,17 @@ mod tests {
             ..prepared_start("sw-e5", "127.0.0.1:9000")
         }
         .encode_to_vec();
+        let status = prefill
+            .generate(Request::new(renamed.clone()))
+            .await
+            .err()
+            .expect("another request id: refused, not a stream");
+        assert!(
+            status
+                .message()
+                .contains(r#"names the prefill request "sw-e5-p", this request is "sw-e5""#),
+            "the refusal names both requests as they stand: {status:?}"
+        );
         for (what, refused) in [
             ("another request id", renamed),
             ("a layout", with_layout),
@@ -2269,6 +2284,70 @@ mod tests {
         assert!(
             matches!(&taken, Ok(Prepared::Import(ids)) if ids[..] == [1, 2, 3]),
             "the request its control and its layout bind is taken"
+        );
+    }
+
+    /// A worker reads a prepared control ahead of the request's media
+    /// batches, as its engine: where a request carries a control, or a
+    /// layout with no control, beside a tensor batch the media check
+    /// refuses, the refusal is the control's; with neither, the media check
+    /// answers.
+    #[tokio::test]
+    async fn a_prepared_control_is_read_ahead_of_the_media_batches() {
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8995),
+                ..Config::default()
+            },
+            65_397,
+        );
+        let (plain, _stop_plain) = media_service(65_398);
+        let mut start = disaggregated(request("sw-e10-p", &[1, 9, 9, 2], false), 8995);
+        start.prepared_control = prepared_control("sw-e10");
+        let mut bare = start.clone();
+        bare.prepared_control.clear();
+        let mut lone_layout = bare.clone();
+        lone_layout.prepared_input = vec![1];
+        let mut renumbered = start.clone();
+        renumbered.prepared_control = epd::PrefillStart {
+            version: VERSION + 1,
+            ..prepared_start("sw-e10", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let mut drew = Vec::new();
+        for (what, service, mut req) in [
+            ("no control", &prefill, bare),
+            ("a whole control", &prefill, start.clone()),
+            ("a control of another version", &prefill, renumbered),
+            ("a layout with no control", &prefill, lone_layout),
+            ("a control and no role", &plain, start),
+        ] {
+            // An extra batch with no primary one: the media check refuses it.
+            req.extra_mm_inputs = vec![image_batch(1, 2)];
+            let status = service
+                .generate(Request::new(req))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
+            let by_the_media_check = status.message().contains("without a primary");
+            drew.push((what, status.code(), by_the_media_check));
+        }
+        assert_eq!(
+            drew,
+            [
+                ("no control", Code::InvalidArgument, true),
+                ("a whole control", Code::InvalidArgument, false),
+                (
+                    "a control of another version",
+                    Code::FailedPrecondition,
+                    false
+                ),
+                ("a layout with no control", Code::FailedPrecondition, false),
+                ("a control and no role", Code::FailedPrecondition, false),
+            ],
+            "a control answers ahead of the media check"
         );
     }
 
