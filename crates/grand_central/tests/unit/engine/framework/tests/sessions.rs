@@ -1515,3 +1515,65 @@ fn a_keyed_decision_that_names_no_worker_gives_its_keys_room_back_under_no_ttl()
         assert_eq!(engine.sessions().len(), 1, "{site}");
     }
 }
+
+/// The release of a new key's one decision, in a table with room. A
+/// failed commit's release and a late decision's take the claim back.
+/// Under a rule without a TTL the key then keeps no row, and under a TTL
+/// its row stands behind the release with no pin. Where another request
+/// of the key read it at a later instant, ahead of the release, the row
+/// stands under either rule, with no pin. Under any other reason the
+/// release takes no claim back: the row stands with its pin, and a failed
+/// commit's release behind it still finds the claim.
+#[test]
+fn a_release_that_takes_its_claim_back_gives_its_keys_room_back_under_no_ttl() {
+    // The fewest requests place the key on the first worker.
+    let pool = [candidate(0, 0), candidate(1, 5)];
+    let claimed = pool[0].id;
+    let reasons = [
+        (ReleaseReason::CommitFailed, true),
+        (ReleaseReason::LateDecision, true),
+        (ReleaseReason::Abandoned, false),
+        (ReleaseReason::ClientGone, false),
+        (ReleaseReason::Expired, false),
+        (ReleaseReason::WorkerRemoved, false),
+    ];
+    for (rule, rows, site) in [(SESSIONS, 0, "no TTL"), (ENDING, 1, "a TTL")] {
+        for (reason, takes) in reasons {
+            for read_again in [false, true] {
+                let site = format!("{site}, {reason:?}, read again: {read_again}");
+                let engine = session_engine(rule);
+                let decision = decide_keyed(&engine, &pool, 7, 10);
+                let pick = decision.pick().expect("a pick");
+                assert_eq!(pick.session_verdict, SessionVerdict::Claimed(claimed));
+                let lease = Lease {
+                    session: session(7),
+                    session_verdict: pick.session_verdict,
+                    issued_micros: 10,
+                    ..Lease::default()
+                };
+                if read_again {
+                    // Under a load that would place a new key on the other
+                    // worker, another request of the key hits the claim.
+                    let mut later = pool;
+                    later[0].in_flight = 9;
+                    let next = decide_keyed(&engine, &later, 7, 20);
+                    let hit = next.pick().expect("a pick");
+                    assert_eq!(hit.session_verdict, SessionVerdict::Pinned, "{site}");
+                    assert_eq!(hit.targets.first().map(|t| t.id), Some(claimed), "{site}");
+                }
+                engine.on_released(&lease, reason);
+                if !takes {
+                    let pins = engine.sessions().pins(session(7));
+                    assert_eq!(pins, Some([claimed, WorkerId(0)]), "{site}");
+                    // The claim stands: a failed commit's release finds it.
+                    engine.on_released(&lease, ReleaseReason::CommitFailed);
+                }
+                // The key behind a release that took its claim back.
+                let held = if read_again { 1 } else { rows };
+                assert_eq!(engine.sessions().len(), held, "{site}");
+                let pins = (held == 1).then_some([WorkerId(0); 2]);
+                assert_eq!(engine.sessions().pins(session(7)), pins, "{site}");
+            }
+        }
+    }
+}
