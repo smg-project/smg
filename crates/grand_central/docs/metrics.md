@@ -121,7 +121,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_kv_index_lookup_seconds` | — | Written by the classic `cache_aware` policy alone, at its index lookup. |
 | `smg_cache_placement_entries` | Same | Kept under a hash index: each sweep of the placement maps the gateway lends the engine writes it, as the classic policy's placement sweep does. |
 | `smg_cache_tree_tokens`, `smg_cache_tree_chars`, `smg_cache_tree_tenants` | Same | Kept for the trees the gateway lends the engine. See [The tree sizes](#the-tree-sizes). |
-| `smg_manual_policy_cache_entries` | — | Ends with the classic manual cache. |
+| `smg_manual_policy_cache_entries` | Same | Kept. Under the engine it shows the size of the engine's session table. See [The session table's size](#the-session-tables-size). |
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
@@ -162,6 +162,20 @@ These still differ there, among others:
 
 - Their size pass writes a token tree's tokens, a string tree's size and each tree's workers.
 - Under an `index` entry of the longest cadence no pass runs, and none of the three is written for its trees.
+
+### The session table's size
+
+Under the engine `smg_manual_policy_cache_entries` shows the session table's own count of the keys it holds. It is read from the engine at each scrape.
+
+- The table records a key where a sessions rule reads it to decide a request, placed or not, while the table has room.
+- The table keeps a key under its model and its side. So one routing key can count once for each model, and once for each side of a pair that the rule covers.
+- The rule can be of any kind. The name's word `manual` is history under the engine.
+- The series stands from the first scrape. It reads 0 while the table has recorded no key.
+- One table holds every model's keys and is full at 4,194,304 keys. Each classic manual policy's cache has that bound of its own. [Sessions](policy-spec.md#sessions) has what a full table does and when a key leaves.
+- Keys that an earlier spec's rule recorded stay to their end under a spec with no rule, and the gauge shows them.
+- The gauge moves at a scrape, to the count that scrape read. Of two scrapes at once the later write stands.
+- It shows the table of one gateway process.
+- A classic gateway's manual policy writes the gauge as before.
 
 ### Shadow decisions
 
