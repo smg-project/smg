@@ -26,7 +26,7 @@ use super::core::{
 };
 use crate::{
     common::{
-        build_response_select_base, extra_column_defs, parse_conversation_metadata,
+        bound_count, build_response_select_base, extra_column_defs, parse_conversation_metadata,
         parse_json_value, parse_raw_response, resolve_extra_column_values,
     },
     config::OracleConfig,
@@ -1007,7 +1007,7 @@ impl ConversationItemStorage for OracleConversationItemStorage {
         params: ListParams,
     ) -> Result<Vec<ConversationItem>, ConversationItemStorageError> {
         let cid = conversation_id.0.clone();
-        let limit: i64 = params.limit as i64;
+        let limit: i64 = bound_count(params.limit);
         let order_desc = matches!(params.order, SortOrder::Desc);
         let after_id = params.after.clone();
         let schema = self.store.schema.clone();

@@ -603,3 +603,18 @@ fn value_to_sql_string_conversions() {
     // serde_json::to_string produces compact JSON
     assert_eq!(result, r#"{"key":"value"}"#);
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_count_past_the_largest_signed_value_is_bound_as_that_value() {
+    let largest = isize::MAX.unsigned_abs();
+    for (count, bound) in [
+        (0, 0),
+        (100, 100),
+        (largest, i64::MAX),
+        (largest + 1, i64::MAX),
+        (usize::MAX, i64::MAX),
+    ] {
+        assert_eq!(bound_count(count), bound, "count {count}");
+    }
+}
