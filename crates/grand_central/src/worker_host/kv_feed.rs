@@ -96,8 +96,13 @@ impl<G: Generation> KvFeed<G> {
     /// add behind it, and not the stop's word. The removals under way end
     /// before the streams are stopped. An add is told in the loop: one
     /// whose address has a removal under way waits there for the old
-    /// task's end, and holds the events behind it. A removal that panics
-    /// takes the follow down, as a panic in the loop does.
+    /// task's end, and holds the events behind it. A subscription's
+    /// opening for a row that a removal under another address still
+    /// clears waits on its own task for the rest of that removal. The
+    /// collector tells the sink of a removal on the blocking pool, so the
+    /// removal's mark can stand while a runtime's one thread opens: there
+    /// that wait holds this loop and the stop's word too. A removal that
+    /// panics takes the follow down, as a panic in the loop does.
     pub async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut told = HashSet::new();
         let mut removals = JoinSet::new();

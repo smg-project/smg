@@ -33,9 +33,9 @@
 //!
 //! A row opened without that state loses any cached blocks and cursor
 //! before its feed starts. A row a leaving stream still clears loses
-//! them at that clear, or at its feed's own reset where that comes
-//! first: the feed can start at the row's old cursor, and the row takes
-//! none of its batches while the mark stands.
+//! them at that clear, and its feed's opening waits for the clear's end:
+//! the feed reads no cursor that clear takes away, and no batch of it
+//! meets the mark.
 //!
 //! # The ranks of an engine
 //!
@@ -59,10 +59,13 @@
 //! nothing. A row of another rank that the row's stream wrote under the
 //! first address, and that stays there, is no rank's row of the row's
 //! engine now, and the row's stream reaches it no longer. A feed's
-//! opening asks the holder for the rows of its row's engine and releases
-//! every other row its stream still writes: each is cleared and
-//! forgotten, as at a removal. A row another stream took since is that
-//! stream's, and stays.
+//! opening asks the holder for the rows of its row's engine, claims its
+//! own row where another stream wrote it, and releases every other row
+//! its stream still writes: each is cleared and forgotten, as at a
+//! removal. Behind that release it asks the holder again, claims its row
+//! anew where a removal or another stream took it meanwhile, counts its
+//! feed, and lets no other row go. A row of another rank that another
+//! stream took since is that stream's, and stays.
 //!
 //! A row whose facts move it under another
 //! engine is that engine's stream's from its next batch: it begins from
@@ -83,16 +86,27 @@
 //! which every row's batch takes, and forgets their entries once those
 //! clears have ended: each stays its row while its mark stands. A stream
 //! that would take one in between passes its batch over, so a removal
-//! clears nothing a new stream wrote. A stream's last removal takes its
-//! feed's record in the hold that marks its rows: those rows take no
-//! batch of a feed counted behind that take while their marks stand. A
-//! removal and an opening's release list no row that bears a mark, so no
-//! mark is written over, and each forgets the marks it made. The state the
-//! adapter kept of each leaving row is released ahead of its clear, and
-//! the state its mark bears is released from the first. A batch reads
-//! the release ahead of the row's cursor and holds the state through
-//! its admission: that runs ahead of the clear, which takes what it
-//! stored, or the batch is passed over with the cursor where it was.
+//! clears nothing a new stream wrote. A feed's opening for a row that
+//! bears a mark waits until the mark is forgotten, with the lock let go,
+//! and begins the row behind it: the feed reads no cursor the clear
+//! takes away, and no batch of it meets the mark. A stream's last removal
+//! takes its feed's record in the hold that marks its rows, and an
+//! opening counts its feed in the hold that begins its row, behind its
+//! own release of other ranks' rows. So the removal of an earlier feed
+//! of the row stands wholly ahead of that hold, and the opening waited
+//! out the mark it put on the row, or wholly behind it, where it finds
+//! the opening's feed counted: it is not the row's last while that feed
+//! stays open. A removal and an opening's release list no row that
+//! bears a mark, so no mark is written over, and each forgets the marks
+//! it made, where it ends and where it unwinds. A row an unwound call
+//! had not cleared stands as it stood, with no mark: the opening or take
+//! that next claims it clears it, and the limits name the batch that can
+//! write to it first. The state the adapter kept of each leaving row is
+//! released ahead of its clear, and the state its mark bears is released
+//! from the first. A batch reads the release ahead of the row's cursor
+//! and holds the state through its admission: that runs ahead of the
+//! clear, which takes what it stored, or the batch is passed over with
+//! the cursor where it was.
 //!
 //! A stream takes a row of another rank only where the holder routes
 //! that rank's batch to the row in the hold that writes the row's entry.
@@ -182,8 +196,26 @@
 //!   with no open feed, or one that holds a released state.
 //! - A batch that finds a row's mark where it would take the row, or
 //!   that gets the mark's state, is passed over, and no replay is asked:
-//!   another stream's first batch for the row, and a batch of the row's
-//!   own next feed, which opens on the mark.
+//!   another stream's first batch for a row of another rank is one. A
+//!   feed's own opening waits out the mark instead, on its own row
+//!   alone. A last removal that left the feed's own row unmarked, since
+//!   another stream wrote it then, is not waited for: a batch of the
+//!   feed for a row of another rank that removal still clears is passed
+//!   over too.
+//! - An opening that waits out a mark waits on its caller's thread, for
+//!   as long as the leaving call's releases and clears take: a release
+//!   waits for a batch in flight under its row, and a clear for the
+//!   row's lane. The waiter holds no lock, and its thread runs nothing
+//!   else: a runtime of one thread polls no other task meanwhile. The
+//!   feed's stream opens behind the wait, so the batches of its engine's
+//!   other ranks wait with it. The holder is asked behind the wait: an
+//!   opening whose object stands for its row no longer waits too, and is
+//!   refused behind it.
+//! - A removal that unwinds leaves the rows it had not cleared as they
+//!   stood, with no mark. A batch that read its feed's record ahead of
+//!   that removal can write to such a row first, and keeps it its
+//!   stream's. Where that row is the stream's own, its next opening
+//!   finds its own stream's entry, and claims and clears nothing.
 //! - A batch in flight as its stream's removal is told has read its
 //!   feed's record and goes on. Under a state the adapter kept of its
 //!   row its admission runs ahead of the removal's clear, or it is
@@ -195,19 +227,45 @@
 //!   ended, and the holder still routes the batch's rank to it. What
 //!   such a batch stored can stand through the worker's next
 //!   feed's opening. An opening clears its row only where it claims it,
-//!   and it claims no row that bears a mark or an entry of its own
-//!   stream. It releases a row of another rank that the holder's answer
-//!   does not name.
+//!   and it claims no row that bears an entry of its own stream, as the
+//!   one such a batch left. It releases a row of another rank that the
+//!   holder's answer does not name.
 //! - An opening holds each row of another rank its stream writes against
 //!   the holder's answer under the rows' lock: a search of the engine's
-//!   rows for each. It reads that answer once. Where the feed's row is
-//!   laid again behind it, the opening can release a row its stream
-//!   reaches again: that row begins from nothing where the stream takes
-//!   it again.
-//! - Two last removals of one row can overlap: a feed opens on the
-//!   first's mark and ends ahead of the first's end. The second leaves
-//!   the row to the first, so it can return ahead of the first's clear,
-//!   with the row's blocks and cursor still standing.
+//!   rows for each. It holds them against one read of that answer, its
+//!   first call's. A row its stream takes behind that read, or one the
+//!   holder moves away behind it, while the release runs or later, is
+//!   the stream's until another stream takes it, at a batch or at the
+//!   opening of the row's own feed, a later opening releases it or the
+//!   stream's last removal, though the holder names it for the stream no
+//!   longer. Where the feed's row is laid again behind that read, the
+//!   opening can release a row its stream reaches again: that row begins
+//!   from nothing where the stream takes it again.
+//! - An opening that releases rows asks the holder again behind the
+//!   release, from the top, in the hold that begins its row. An object the
+//!   holder laid again meanwhile opens no feed then, as a ticket from
+//!   before the lay opens none, and neither does a row that stands above
+//!   rank 0 by then. The rows of that release are released all the same.
+//!   The claim its first call made stands too, unless a removal took it
+//!   meanwhile, or another stream's take where the holder moved the row:
+//!   an entry of the row's own stream, with no feed of that opening
+//!   counted. It keeps the row from no stream, and stands until the
+//!   row's next opening uses it, another stream's take replaces it or
+//!   the row's last removal clears it. A removal that leaves a feed open
+//!   leaves it too.
+//! - A removal told behind the hold of the row's next opening leaves
+//!   that feed open and takes nothing, so what the row's earlier feed
+//!   stored stays on the row. A row named under another address keeps
+//!   what the first address's stream stores there behind that change,
+//!   until the stream's own events take it, the row's last removal
+//!   clears the row, or the holder names the row under another address
+//!   again.
+//! - A last removal told twice with no feed between finds no record the
+//!   second time and goes on as a last removal. It leaves a marked row to
+//!   the removal that marked it, so it can return ahead of that removal's
+//!   clear, with the row's blocks and cursor still standing. Told again
+//!   behind the hold of the row's next opening, it is that feed's
+//!   removal: the record goes, and the feed's batches are passed over.
 //! - While a row has two feeds open, a batch of the first address's
 //!   stream is the row's stream's as the second's is, at every rank: the
 //!   same rules route it and write it. One that read its route ahead of
@@ -245,7 +303,7 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use smg_worker::{
     common_proto::{kv_cache_event::Data, KvEventBatch},
     identity::basic::Worker,
@@ -273,6 +331,10 @@ pub struct KvAdapter {
     /// The rows the streams write: a row's stream and a stream's rows,
     /// which move together under this one lock.
     rows: Mutex<Rows>,
+    /// Woken where a call has forgotten the marks it made ([`Marks`]): an
+    /// opening waits here while its own row bears a mark, with the rows'
+    /// lock let go ([`Self::leave`]).
+    left: Condvar,
     /// What the streams said of their models' block sizes: the widest
     /// block each model's stored blocks named, the engine's word, which
     /// only rises. A learning and a model's departure hold it through
@@ -281,10 +343,11 @@ pub struct KvAdapter {
     /// What each row's open feeds were opened with, by the feeds' own row:
     /// one record a row, which counts them. Taken alone, under `sizes` by
     /// a learning that asks whether its feed still stands, or under the
-    /// rows' lock: by a removal, and by a take that asks whether the
-    /// stream that writes its row has a record. No road of the adapter
-    /// waits for another lock of the adapter, the tables or the holder
-    /// while it holds this one, and none writes a series under it.
+    /// rows' lock: by a removal, by an opening, and by a take that asks
+    /// whether the stream that writes its row has a record. No road of
+    /// the adapter waits for another lock of the adapter, the tables or
+    /// the holder while it holds this one, and none writes a series
+    /// under it.
     feeds: Mutex<HashMap<WorkerId, Arc<Feed>>>,
     /// Where the ranks of an engine stand, where a host handed its holder.
     ranks: Option<Arc<dyn Ranks>>,
@@ -332,6 +395,27 @@ impl Rows {
     }
 }
 
+/// The marks one [`KvAdapter::leave`] made, forgotten at its drop: where
+/// the call ends, and where it unwinds. Each row's entry is forgotten by
+/// its key: it is the mark that call wrote, since no mark is written
+/// over. Every opening that waits out a mark is woken, and each reads
+/// its own row's mark again.
+struct Marks<'a> {
+    adapter: &'a KvAdapter,
+    rows: &'a [WorkerId],
+}
+
+impl Drop for Marks<'_> {
+    fn drop(&mut self) {
+        let mut rows = self.adapter.rows.lock();
+        for row in self.rows {
+            rows.written.remove(row);
+        }
+        drop(rows);
+        self.adapter.left.notify_all();
+    }
+}
+
 /// What the adapter keeps of a row a stream writes.
 struct Written {
     /// What the row's batches left under the apply rules, behind its own
@@ -343,11 +427,12 @@ struct Written {
     /// another rank.
     stream: WorkerId,
     /// The row is leaving its stream: no stream takes the row while this
-    /// mark stands. The stream's last removal marks every row it writes
-    /// so, and a feed's opening the rows of other ranks its stream reaches
-    /// no longer. Each forgets its rows' entries once their clears have
-    /// ended ([`KvAdapter::leave`]). Neither lists a row that bears a
-    /// mark, so no mark is written over.
+    /// mark stands, and a feed's opening for the row waits for its end.
+    /// The stream's last removal marks every row it writes so, and a
+    /// feed's opening the rows of other ranks its stream reaches no
+    /// longer. Each forgets its rows' entries once their clears have
+    /// ended, and where it unwinds ([`KvAdapter::leave`]). Neither lists a
+    /// row that bears a mark, so no mark is written over.
     leaving: bool,
 }
 
@@ -538,10 +623,11 @@ impl<G: Generation> Ranks for Objects<G> {
 /// counts one more and writes the record's words anew, and a removal
 /// counts one less. A removal that leaves a feed open takes nothing: no
 /// record, no row and no mark. The removal of the last takes the record
-/// and marks the rows in one hold of the rows' lock. Another feed's
-/// count runs ahead of that hold's read, and the removal takes nothing,
-/// or behind its take: the removal's rows then take no batch of that
-/// feed while their marks stand.
+/// and marks the rows in one hold of the rows' lock, and an opening
+/// counts in the hold that begins its row. So another feed's count runs
+/// ahead of the removal's hold, and the removal takes nothing, or behind
+/// it: that opening waits out the mark the removal put on the row, where
+/// it put one, and begins the row anew.
 ///
 /// An opening releases the rows of other ranks that the row's stream
 /// still writes and reaches no longer ([`KvAdapter::begin`]): behind
@@ -562,6 +648,7 @@ impl KvAdapter {
     fn over(tables: Arc<KvTables>, ranks: Option<Arc<dyn Ranks>>) -> Self {
         Self {
             rows: Mutex::new(Rows::default()),
+            left: Condvar::new(),
             sizes: Mutex::new(HashMap::new()),
             feeds: Mutex::new(HashMap::new()),
             ranks,
@@ -612,12 +699,11 @@ impl KvAdapter {
     /// that no entry is kept of gets a state the table takes once a batch
     /// was admitted ([`Self::keep`]).
     /// A removal forgot that entry while the stream's record stood, or
-    /// while a batch that had read it was in flight. The row's feed opened
-    /// while a leaving stream still cleared the row, and that removal has
-    /// ended ([`Self::begin`]). Or the batch read its feed's record ahead
-    /// of its own stream's removal and comes here behind that removal's
-    /// end. Or another stream took the row, and that stream's removal has
-    /// ended while the row's own is not told yet.
+    /// while a batch that had read it was in flight. The batch read its
+    /// feed's record ahead of its own stream's removal and comes here
+    /// behind that removal's end. Or another stream took the row and has
+    /// left it since, at its removal or at an opening's release, while
+    /// the row's own removal is not told yet.
     /// `None` where the stream writes no row any longer: another stream
     /// took its own row, so it is ending, and it writes no row of any
     /// rank. A row of another rank that the stream writes for the first
@@ -639,10 +725,9 @@ impl KvAdapter {
         };
         match known {
             Some(Some(applied)) => Some((applied, true)),
-            // The stream's own row that no entry is kept of. Its feed
-            // opened while a leaving stream still cleared the row, or the
-            // batch read its record ahead of its own stream's removal, or
-            // the stream that took the row has left.
+            // The stream's own row that no entry is kept of. The batch
+            // read its record ahead of its own stream's removal, or the
+            // stream that took the row has left it.
             None if row == id => Some((Arc::default(), false)),
             _ => self.take(id, (row, rank)).map(|applied| (applied, true)),
         }
@@ -719,15 +804,19 @@ impl KvAdapter {
         stands && own && self.routed(writer, rank) == Some(row)
     }
 
-    /// Rows leave `stream`, in this order. `named` lists them under the
-    /// rows' lock, and each is marked in that one hold, the state that
-    /// stood under it kept aside. The lock is let go. Each state kept
-    /// aside is released under its own lock, with no other lock held.
-    /// Each row is cleared in the tables. Each row's entry is forgotten,
-    /// by its key: it is the mark this call wrote, since `named` lists no
-    /// row that bears one. A stream that would take a row in between
-    /// passes its batch over, so nothing a new stream wrote is cleared
-    /// here.
+    /// Rows leave `stream`, in this order. An `opening` first waits until
+    /// its own row bears no mark, with the rows' lock let go: a call that
+    /// forgets its marks wakes it ([`Marks`]). `named` lists the rows
+    /// under the rows' lock, in the hold that wait ended in, and each is
+    /// marked in that one hold, the state that stood under it kept aside.
+    /// A call that lists no row ends there. The lock is let go. Each
+    /// state kept aside is released under its own lock, with no other
+    /// lock held. Each row is cleared in the tables. Each row's entry is
+    /// forgotten, by its key: it is the mark this call wrote, since
+    /// `named` lists no row that bears one. The entries are forgotten
+    /// where the call unwinds too, and every opening that waits is woken.
+    /// A stream that would take a row in between passes its batch over,
+    /// so nothing a new stream wrote is cleared here.
     ///
     /// The release stands ahead of the clear. A batch locks its row's
     /// state, reads the release and holds the state through its admission
@@ -738,9 +827,22 @@ impl KvAdapter {
     /// stream stored under the states set aside here: the module's limits
     /// name the batch that holds another. What `named` answers beside its
     /// rows comes back.
-    fn leave<T>(&self, stream: WorkerId, named: impl FnOnce(&mut Rows) -> (Vec<WorkerId>, T)) -> T {
+    fn leave<T>(
+        &self,
+        stream: WorkerId,
+        opening: Option<WorkerId>,
+        named: impl FnOnce(&mut Rows) -> (Vec<WorkerId>, T),
+    ) -> T {
         let (leaving, stood, answer) = {
             let mut rows = self.rows.lock();
+            // An opening waits out a mark on its own row, whichever
+            // stream's, with the lock let go. The holder is asked behind
+            // the last wake, in the hold that writes the entry.
+            if let Some(own) = opening {
+                while rows.written.get(&own).is_some_and(|own| own.leaving) {
+                    self.left.wait(&mut rows);
+                }
+            }
             let (leaving, answer) = named(&mut rows);
             let mut stood = Vec::with_capacity(leaving.len());
             for &row in &leaving {
@@ -749,15 +851,22 @@ impl KvAdapter {
             }
             (leaving, stood, answer)
         };
+        // Nothing was marked: nothing is cleared or forgotten, and nobody
+        // waits for it.
+        if leaving.is_empty() {
+            return answer;
+        }
+        // The marks are forgotten where this call ends, and where it
+        // unwinds: no opening waits out a mark nobody forgets.
+        let _forgotten = Marks {
+            adapter: self,
+            rows: &leaving,
+        };
         for state in &stood {
             Applied::release(state);
         }
         for &row in &leaving {
             self.tables.removed(row);
-        }
-        let mut rows = self.rows.lock();
-        for row in &leaving {
-            rows.written.remove(row);
         }
         answer
     }
@@ -776,66 +885,132 @@ impl KvAdapter {
         released
     }
 
-    /// A feed's own row begins. An error, with nothing done, says why it
-    /// does not. [`SkipReason::NoRow`]: `stands` says the feed's object stands
-    /// for the row no longer. [`SkipReason::UpperRank`]: the holder stands the
-    /// row above rank 0. An object can stand for such a row and state no
-    /// rank: it states one where its row's width is above one. Both are asked in
-    /// the hold that writes the row's entry: a row laid again behind the
-    /// answers is taken from this feed by the stream the holder then
-    /// routes to it, and by no batch of this feed from that stream. The holder's
-    /// ranks are asked once at most: the rows of the row's engine, none
-    /// where the row stands at rank 0 no longer, and the same answer
-    /// decides what the opening releases.
+    /// A feed's own row begins. An error says why it does not, and no
+    /// feed is counted then. [`SkipReason::NoRow`]: `stands` says the
+    /// feed's object stands for the row no longer.
+    /// [`SkipReason::UpperRank`]: the holder names no row of the row's
+    /// engine. It stands the row above rank 0, or has the row no longer:
+    /// the two answers are two reads of the holder. An object can stand
+    /// for a row above rank 0 and state no rank: it states one where its
+    /// row's width is above one. Both are asked in the hold that writes
+    /// the row's entry: a row laid again behind the answers is taken from
+    /// this feed by the stream the holder then routes to it, and by no
+    /// batch of this feed from that stream. The object's standing is
+    /// asked once a call, and the holder's ranks once a call where the
+    /// object stands: the rows of the row's engine, none where the row
+    /// stands at rank 0 no longer. The first call's answer decides what
+    /// the opening releases.
     ///
     /// A row the adapter holds no facts for begins from nothing: what the
     /// tables kept of its stream was decided by facts that are gone. The
     /// row's lane starts over at whatever rank it stands, and a row with
     /// none loses nothing. A row another stream wrote, as a rank of
     /// its engine, begins from nothing too, and the state that stream
-    /// wrote it under is released ([`Rows::claim`]). One a leaving stream
-    /// still clears is left to it, and this feed's batches are passed over
-    /// until that ends. Its first batch behind that end begins the row
-    /// ([`Self::applied`]).
+    /// wrote it under is released ([`Rows::claim`]). For a row a leaving
+    /// call still clears, of whichever stream, the opening first waits
+    /// until that call has forgotten its marks ([`Self::leave`]). It
+    /// begins the row behind the clear, so the feed reads no cursor the
+    /// clear takes away and no batch of it meets the mark. The holder is
+    /// asked behind that wait.
     ///
-    /// The rows of other ranks the row's stream still writes are held
-    /// against the holder's answer in the same hold. One it names as no
-    /// rank's row of the row's engine is released: it leaves the stream as
-    /// a row does at a removal ([`Self::leave`]). Two feeds of one address
-    /// keep their rank rows.
-    fn begin(&self, row: WorkerId, stands: impl FnOnce() -> bool) -> Result<(), SkipReason> {
-        self.leave(row, |rows| {
-            if !stands() {
-                return (Vec::new(), Err(SkipReason::NoRow));
+    /// Each call claims the row where it is not the stream's own, in its
+    /// hold and ahead of what it lists. A take asks whether a row's
+    /// writer holds its own row ([`Self::writes`]), and from the first
+    /// call on this stream holds it, until a removal of the row, or until
+    /// the holder moves the row and another stream's batch takes it. The
+    /// rows of other ranks the row's stream still writes are held against
+    /// the holder's answer in the first call's hold. One it names as no
+    /// rank's row of the row's engine is released: it leaves the stream
+    /// as a row does at a removal ([`Self::leave`]). A call that releases
+    /// rows counts nothing: through that release this feed is not
+    /// counted, and what the row's record says is its earlier feeds'
+    /// alone. The opening then makes a second call, its last. It waits
+    /// out a mark again and asks the holder again from the top. Where an
+    /// answer refuses, it ends there: the first call's rows are released
+    /// by then, and its claim stands unless a removal or such a take
+    /// took it. Else it claims the row anew where the first call's entry
+    /// is gone or another stream's, and counts the feed. It lists no row,
+    /// whatever the answers name. An opening that finds no row to release
+    /// does all of it in its first call. Two feeds of one address keep
+    /// their rank rows.
+    ///
+    /// The feed is counted in the hold that begins the row
+    /// ([`Self::opened`]): the hold in which a removal of the row takes
+    /// its record stands wholly ahead of that hold or wholly behind it.
+    /// An opening that is refused counts no feed.
+    fn begin(
+        &self,
+        row: WorkerId,
+        (model, url): (&str, &str),
+        stands: impl Fn() -> bool,
+    ) -> Result<(), SkipReason> {
+        // Two calls at most: the second lists no row.
+        let mut releases = true;
+        loop {
+            let begun = self.leave(row, Some(row), |rows| {
+                if !stands() {
+                    return (Vec::new(), Some(Err(SkipReason::NoRow)));
+                }
+                // An adapter with no holder to ask routes every batch to
+                // its stream's own row: it writes no row of another rank.
+                let reached = self.ranks.as_ref().map(|ranks| ranks.rows_of(row));
+                if reached.as_ref().is_some_and(Vec::is_empty) {
+                    return (Vec::new(), Some(Err(SkipReason::UpperRank)));
+                }
+                let own = rows
+                    .written
+                    .get(&row)
+                    .is_some_and(|written| written.stream == row);
+                // No mark stands on the row in this hold: the opening
+                // waited it out. So the claim takes a row that is not the
+                // feed's own. Each call claims, ahead of what it lists: a
+                // take asks whether a row's writer holds its own row, and
+                // this stream holds it from here on, while the holder
+                // routes its batch to the row. The second call claims anew
+                // where a removal or a take took that entry.
+                if !own && rows.claim(row, row).is_some() {
+                    // In the hold that wrote the entry, as a take's clear
+                    // is, and on the caller's task: it ends before the feed
+                    // is handed back.
+                    self.tables.removed(row);
+                }
+                // The rows the stream reaches no longer leave first, in a
+                // call that counts nothing: through their release this
+                // feed is not counted. By one read of the holder's answer:
+                // a row the stream took since, or the holder moved away
+                // since, stays the stream's.
+                if releases {
+                    let released = Self::unreached(rows, row, &reached.unwrap_or_default());
+                    if !released.is_empty() {
+                        return (released, None);
+                    }
+                }
+                // Counted in the hold that begins the row, which lists no
+                // row to leave: the opening ends behind it. The row's
+                // entry is the stream's own in this hold, claimed here or
+                // found standing. The removal of an earlier feed stands
+                // wholly ahead of this hold, and the opening waited out
+                // the mark it put on the row, or wholly behind it, and
+                // finds this feed counted.
+                self.opened(row, model, url);
+                (Vec::new(), Some(Ok(())))
+            });
+            match begun {
+                Some(begun) => return begun,
+                // The first call released rows.
+                None => releases = false,
             }
-            // An adapter with no holder to ask routes every batch to its
-            // stream's own row: it writes no row of another rank.
-            let reached = self.ranks.as_ref().map(|ranks| ranks.rows_of(row));
-            if reached.as_ref().is_some_and(Vec::is_empty) {
-                return (Vec::new(), Err(SkipReason::UpperRank));
-            }
-            let own = rows
-                .written
-                .get(&row)
-                .is_some_and(|written| written.stream == row);
-            if !own && rows.claim(row, row).is_some() {
-                // In the hold that wrote the entry, as a take's clear is, and
-                // on the caller's task: it ends before the feed is handed back.
-                self.tables.removed(row);
-            }
-            let reached = reached.unwrap_or_default();
-            (Self::unreached(rows, row, &reached), Ok(()))
-        })
+        }
     }
 
     /// Keep the state `id`'s own row was applied under, where the table
-    /// kept none of the row as its batch began. The row's feed opened
-    /// while a leaving stream still cleared it. Or the batch read its
-    /// feed's record ahead of its own stream's removal and landed behind
-    /// that removal's end. Or the stream that took the row has left, and
-    /// the row's own stream's removal is not told yet. An entry made in
-    /// between is left: another stream took the row behind the batch's
-    /// read.
+    /// kept none of the row as its batch began. The batch read its feed's
+    /// record ahead of its own stream's removal and landed behind that
+    /// removal's end. Or the stream that took the row has left it, at its
+    /// removal or at an opening's release, and the row's own stream's
+    /// removal is not told yet. An entry made in between is left: another
+    /// stream took the row behind the batch's read, or the row's next
+    /// feed began it.
     fn keep(&self, id: WorkerId, applied: Arc<Mutex<Applied>>) {
         let mut rows = self.rows.lock();
         rows.written.entry(id).or_insert(Written {
@@ -847,8 +1022,9 @@ impl KvAdapter {
 
     /// A feed opened for `row`, its own row: its stored blocks name
     /// `model`'s block size, and its series go under `url`, its worker's.
-    /// The opening is counted for the row, and the feed's removal takes
-    /// the count back ([`Feed`]). An opening whose task ends with no
+    /// The opening is counted for the row, in the hold that begins it
+    /// ([`Self::begin`]), and the feed's removal takes the count back
+    /// ([`Feed`]). An opening whose task ends with no
     /// removal leaves its row counted, and the row's later removals take
     /// nothing: a collector that tells none, or a host kept across two
     /// collectors.
@@ -1098,7 +1274,7 @@ impl KvEventSink for KvAdapter {
     }
 
     fn removed(&self, id: WorkerId) {
-        self.leave(id, |rows| {
+        self.leave(id, None, |rows| {
             {
                 // One feed of the row ended. Its record is read in the
                 // hold that marks the rows: they take no batch of a feed
@@ -1239,7 +1415,14 @@ where
     }
 
     /// The feed names the worker's row. A subscription with no feed is
-    /// counted and said here, by its reason.
+    /// counted and said here, by its reason. Where a leaving stream still
+    /// clears the row, the call returns behind that clear: it waits on
+    /// the subscription's task, and holds no lock while it waits. For a
+    /// ticket that names a row, the holder is asked once, and once more
+    /// where the opening releases rows of other ranks, behind that
+    /// release. Each time it is asked the object's standing, and its
+    /// ranks where the object stands: two reads of the holder at most. A
+    /// ticket refused at its enrollment asks nothing here.
     fn open(
         &self,
         ticket: Self::Ticket,
@@ -1254,14 +1437,13 @@ where
         // the answer names the reason.
         let ticket = ticket.and_then(|row| {
             self.sink
-                .begin(row, || self.row_of(worker) == Some(row))
+                .begin(row, (model, worker.url()), || {
+                    self.row_of(worker) == Some(row)
+                })
                 .map(|()| row)
         });
         match ticket {
-            Ok(row) => {
-                self.sink.opened(row, model, worker.url());
-                Some((Arc::clone(&self.sink), row))
-            }
+            Ok(row) => Some((Arc::clone(&self.sink), row)),
             Err(SkipReason::NoRow) => {
                 self.no_row.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(

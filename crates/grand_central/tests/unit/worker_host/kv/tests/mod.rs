@@ -124,8 +124,74 @@ impl Fixture {
 /// Open `row`'s feed on `sink`, as a host's opening does: the row
 /// begins, and the feed's record is kept.
 fn open_feed(sink: &KvAdapter, row: WorkerId) {
-    assert_eq!(sink.begin(row, || true), Ok(()), "the row begins");
-    sink.opened(row, MODEL, URL);
+    assert_eq!(
+        sink.begin(row, (MODEL, URL), || true),
+        Ok(()),
+        "the row begins"
+    );
+}
+
+/// Whether `row` bears a mark, read where the rows' lock is free: `None`
+/// where it is held, or where the adapter keeps no entry of the row.
+fn mark_of(sink: &KvAdapter, row: WorkerId) -> Option<bool> {
+    Some(sink.rows.try_lock()?.written.get(&row)?.leaving)
+}
+
+/// Whether `shown` answers true within ten seconds, asked again and
+/// again: what a case waits for of another thread's step.
+fn within(shown: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if shown() {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+/// Whether every one of `openings` stands parked in the adapter's wait
+/// on a mark, read by a wake's own count: a wake that finds as many
+/// waiters as there are openings woke each of them, and each reads its
+/// row's mark again and waits on. That wake is the helper's own, so it
+/// then gives the woken openings fifty milliseconds to park again: the
+/// wake a case holds finds them parked. A tree with that wake taken out
+/// passes a case only where an opening stalls for those fifty
+/// milliseconds on its way back into the wait. `false` where one of the
+/// openings ended, or where they were not all parked within ten seconds.
+/// The millisecond between two wakes lets a woken opening wait again.
+fn parked<T>(sink: &KvAdapter, openings: &[&std::thread::ScopedJoinHandle<'_, T>]) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ended = || openings.iter().any(|opening| opening.is_finished());
+    while !ended() && std::time::Instant::now() < deadline {
+        if sink.left.notify_all() == openings.len() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            return !ended();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    false
+}
+
+/// Whether `opening`, an opening of `row` that waited for a mark, ends
+/// within ten seconds of the wake it waits for. One that does not is
+/// let go by the case itself, so a case that fails ends: the row's entry
+/// is forgotten and the waiters are woken by hand.
+fn woken<T>(
+    sink: &KvAdapter,
+    row: WorkerId,
+    opening: &std::thread::ScopedJoinHandle<'_, T>,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !opening.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let ended = opening.is_finished();
+    if !ended {
+        sink.rows.lock().written.remove(&row);
+        sink.left.notify_all();
+    }
+    ended
 }
 
 fn facts(sequence: u64) -> BatchFacts {
