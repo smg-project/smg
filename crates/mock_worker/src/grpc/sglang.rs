@@ -19,7 +19,8 @@ use sg::{
     sglang_scheduler_server::{SglangScheduler, SglangSchedulerServer},
 };
 use smg_grpc_client::{
-    common_proto as common, sglang_encoder_proto as enc, sglang_managed::proto as epd,
+    common_proto as common, sglang_encoder_proto as enc,
+    sglang_managed::{proto as epd, VERSION},
     sglang_proto as sg,
 };
 use tonic::{Request, Response, Status};
@@ -634,7 +635,8 @@ enum Prepared {
 /// prefill side exported: one with no layout, or with a layout that names
 /// another decode request or carries another version or binding than its
 /// control, is refused. A worker with a role refuses a layout that comes
-/// with no control; a worker with no role reads no layout.
+/// with no control, and a control of another version than the wire's; a
+/// worker with no role reads no layout.
 fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, Status> {
     if req.prepared_control.is_empty() {
         if role.is_some() && !req.prepared_input.is_empty() {
@@ -654,6 +656,12 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
             "mock-worker: a prepared control that does not decode: {e}"
         ))
     })?;
+    if control.version != VERSION {
+        return Err(Status::failed_precondition(format!(
+            "mock-worker: a prepared control of version {}, the wire is of version {VERSION}",
+            control.version
+        )));
+    }
     if req.mm_inputs.is_some() || !req.extra_mm_inputs.is_empty() {
         return Err(Status::invalid_argument(
             "mock-worker: a prepared request carries no raw media, its encode worker took the \
@@ -902,7 +910,7 @@ mod tests {
 
     use serde_json::json;
     use sg::sglang_scheduler_client::SglangSchedulerClient;
-    use smg_grpc_client::tokenspeed_proto as ts;
+    use smg_grpc_client::{sglang_managed::LAYOUT, tokenspeed_proto as ts};
     use tokio::sync::watch;
     use tonic::{transport::Channel, Code};
     use tonic_health::pb::{
@@ -1873,14 +1881,23 @@ mod tests {
 
     /// A prepared control as a gateway writes it for the pair of `id`: one
     /// image, taken by the encoder that receives at `endpoint`.
+    /// A control of the wire's version whose binding is whole: the engine
+    /// holds a control to both before it reads the rest of the request.
     fn prepared_start(id: &str, endpoint: &str) -> epd::PrefillStart {
         epd::PrefillStart {
-            version: 1,
+            version: VERSION,
             timeout_ms: 120_000,
             binding: Some(epd::InputBinding {
                 prefill_rid: format!("{id}-p"),
                 decode_rid: format!("{id}-d"),
-                ..Default::default()
+                bootstrap: Some(epd::Bootstrap {
+                    host: "127.0.0.1".to_string(),
+                    port: 8998,
+                    room: 7,
+                }),
+                layout_contract: LAYOUT.to_string(),
+                processor_contract: "processor-1".to_string(),
+                model_revision: "weights-1".to_string(),
             }),
             encoder_receive_endpoint: endpoint.to_string(),
             image_count: 1,
@@ -1988,7 +2005,8 @@ mod tests {
     /// A prefill worker refuses the prepared request its engine refuses: one
     /// its control does not name as the prefill side, one that carries a
     /// layout, one that still carries raw media, and one whose control
-    /// counts media and names no endpoint of the encoder, or has no binding.
+    /// counts media and names no endpoint of the encoder, has no binding, or
+    /// is of another version than the wire's.
     #[tokio::test]
     async fn a_prefill_worker_refuses_a_prepared_request_its_engine_refuses() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -2029,6 +2047,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
             assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status:?}");
         }
+        let mut renumbered = start.clone();
+        renumbered.prepared_control = epd::PrefillStart {
+            version: VERSION + 1,
+            ..prepared_start("sw-e5", "127.0.0.1:9000")
+        }
+        .encode_to_vec();
+        let status = prefill
+            .generate(Request::new(renumbered))
+            .await
+            .err()
+            .expect("a control of another version: refused, not a stream");
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
         let frames = read_frames(&prefill, start).await;
         assert!(
             frames
@@ -2040,8 +2070,9 @@ mod tests {
 
     /// A decode worker refuses the prepared request its engine refuses: one
     /// whose layout carries another binding or another version than its
-    /// control, and a layout that comes with no control; a worker with no
-    /// role reads no layout.
+    /// control, one whose control is of another version than the wire's,
+    /// alone or with a layout that agrees with it, and a layout that comes
+    /// with no control; a worker with no role reads no layout.
     #[tokio::test]
     async fn a_decode_worker_refuses_a_prepared_request_its_engine_refuses() {
         let (decode, _stop) = MockScheduler::for_tests(
@@ -2065,14 +2096,14 @@ mod tests {
         let mut foreign = take.clone();
         foreign.prepared_control = prepared_control("sw-e8");
         let mut aged = take.clone();
-        aged.prepared_control = epd::PrefillStart {
-            version: 2,
-            ..start
+        aged.prepared_input = epd::PreparedDecodeInput {
+            version: VERSION + 1,
+            ..layout.clone()
         }
         .encode_to_vec();
         for (what, refused) in [
             ("the control of another pair", foreign),
-            ("a control of another version", aged),
+            ("a layout of another version", aged),
         ] {
             let status = decode
                 .generate(Request::new(refused))
@@ -2081,6 +2112,40 @@ mod tests {
                 .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
             assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status:?}");
         }
+        let another = epd::PrefillStart {
+            version: VERSION + 1,
+            ..start
+        };
+        let mut renumbered = take.clone();
+        renumbered.prepared_control = another.encode_to_vec();
+        let mut agreed = renumbered.clone();
+        agreed.prepared_input = epd::PreparedDecodeInput {
+            version: another.version,
+            ..layout
+        }
+        .encode_to_vec();
+        let mut drew = Vec::new();
+        for (what, refused) in [
+            ("a control of another version", renumbered),
+            ("a pair that agrees on another version", agreed),
+        ] {
+            let status = decode.generate(Request::new(refused)).await.err();
+            drew.push((what, status.map(|status| status.code())));
+        }
+        assert_eq!(
+            drew,
+            [
+                (
+                    "a control of another version",
+                    Some(Code::FailedPrecondition)
+                ),
+                (
+                    "a pair that agrees on another version",
+                    Some(Code::FailedPrecondition)
+                ),
+            ],
+            "a control is held to the version of the wire before its layout is read"
+        );
         let mut bare = take.clone();
         bare.prepared_control.clear();
         assert!(

@@ -101,8 +101,9 @@ engine refuses: a prefill worker one that its control does not name as the
 prefill side, that carries a layout, or whose control counts media and names
 no endpoint of the encoder; a decode worker one whose layout is missing,
 names another request, or carries another version or binding than its
-control; either one that still carries raw media, or a layout with no
-control; a worker with no role every request with a prepared control.
+control; either one whose control is of another version than the wire's,
+one that still carries raw media, or a layout with no control; a worker
+with no role every request with a prepared control.
 What a gateway reads of such a worker at registration is set through the
 admin API's info patch: the capability (the `sglang_prepared` server arg) and,
 on the encode worker, the server args by which the engine's encoder says that
