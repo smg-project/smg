@@ -3147,6 +3147,28 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
+    fn rendered_message_order(&self, roles: &[&str], has_tools: bool) -> Option<Vec<usize>> {
+        let rewrites = match self.renderer {
+            // The tools block `apply_jinja` hands one template as a system
+            // message is one more message of the merge: the answer for a
+            // request that declares tools plays it at its place
+            // (`deepseek_v31::rendered_message_order`).
+            Renderer::Jinja if self.tools_block && has_tools => {
+                return deepseek_v31::rendered_message_order(&self.chat_template, roles);
+            }
+            Renderer::Jinja => return self.chat_template.rendered_message_order(roles, has_tools),
+            Renderer::Glm53(_) => glm53::SYSTEM_REWRITES,
+            // These renderers run no such rewrite: they merge nothing.
+            Renderer::DeepseekV32
+            | Renderer::DeepseekV4
+            | Renderer::DeepseekV41(_)
+            | Renderer::Inkling2 => return None,
+        };
+        let media_in_text = self.chat_template_content_format_for_request(has_tools)
+            == ChatTemplateContentFormat::String;
+        crate::chat_template::rendered_message_order(roles, rewrites, media_in_text)
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.template_answers().thinking_toggle()
     }

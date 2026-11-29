@@ -12,7 +12,7 @@ use crate::routers::{
     common::snapshot::RoutingPool,
     error,
     grpc::{
-        context::{PreparationOutput, RequestContext},
+        context::{EncodeOutputs, PreparationOutput, RequestContext},
         multimodal,
         regular::{
             stages::{
@@ -92,7 +92,21 @@ pub(crate) async fn prepare_chat_like(
 ) -> Result<(Vec<u32>, ProcessedMessages, symphony::PreparedConstraint), Response> {
     // Validate against the rendered tool set, which allowed_tools may narrow.
     let body_ref = utils::request_as_rendered(request);
-    utils::validate_chat_template_content_parts(&body_ref)
+    // How this request's road lists its media. The prepared-input road built
+    // its list ahead of this stage, in request order, and binds the prompt's
+    // placeholders in that order: until that list follows the rendered
+    // prompt, the stage keeps such a request to the roles and to the plan
+    // that order is right for. Every other road lists its media as the
+    // prompt holds them.
+    let media_listing = if matches!(
+        ctx.state.encode_outputs,
+        Some(EncodeOutputs::PreparedInput(_))
+    ) {
+        utils::MediaListing::RequestOrder
+    } else {
+        utils::MediaListing::AsRendered
+    };
+    utils::validate_chat_template_content_parts(&body_ref, media_listing)
         .map_err(|e| error::bad_request("unsupported_content_part", e))?;
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
@@ -110,6 +124,24 @@ pub(crate) async fn prepare_chat_like(
         )
         .map_err(|e| error::bad_request("logit_bias_invalid_key", e))?;
 
+        // The plan of the request's media. A road that lists them as the
+        // prompt holds them refuses, here, a media part in a message the
+        // rendered prompt leaves out (the template takes that message as
+        // text alone): as at the door above, before anything of the request
+        // is counted, fetched or sent.
+        let plan = match media_listing {
+            utils::MediaListing::AsRendered => multimodal::media_plan_chat_as_rendered(
+                &request.messages,
+                &request.other,
+                &*tokenizer,
+                body_ref.tools.is_some(),
+            )
+            .map_err(|e| error::bad_request("unsupported_content_part", e))?,
+            utils::MediaListing::RequestOrder => {
+                multimodal::media_plan_chat(&request.messages, &request.other)
+            }
+        };
+
         // The media-part order and, for a request with media, the plan and
         // the placeholder tokens, resolved from the registries as the
         // Messages stage resolves them (`multimodal::resolve_media`).
@@ -119,7 +151,7 @@ pub(crate) async fn prepare_chat_like(
             model_id,
             &*tokenizer,
             "ChatPreparationStage::execute",
-            || multimodal::media_plan_chat(&request.messages, &request.other),
+            || plan,
             true,
             body_ref.tools.is_some(),
         )
