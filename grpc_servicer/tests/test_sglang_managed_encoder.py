@@ -970,7 +970,10 @@ def test_encoder_main_sets_mooncake_send_timeout_default(monkeypatch):
             0, result=seen_env.append(os.environ.get("SGLANG_ENCODER_SEND_TIMEOUT"))
         ),
     )
-    monkeypatch.delenv("SGLANG_ENCODER_SEND_TIMEOUT", raising=False)
+    # Record unset variables so teardown restores direct launcher writes.
+    for name in (epd_launcher.ROLE_ENV, "SGLANG_ENCODER_SEND_TIMEOUT"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     before_keys = set(os.environ)
     epd_launcher.encoder_main(args)
     assert seen_env == ["15"]
@@ -2051,8 +2054,10 @@ def test_run_server_uses_zmq_socket_dir_and_clears_stale_events_for_decode(monke
 
     socket_root = tmp_path / "pd-sockets"
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(socket_root))
-    monkeypatch.delenv(epd_plugin.ROLE_ENV, raising=False)
-    monkeypatch.delenv(epd_plugin.EVENTS_ENV, raising=False)
+    # Record unset variables so teardown restores direct launcher writes.
+    for name in (epd_plugin.ROLE_ENV, epd_plugin.EVENTS_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
     args = SimpleNamespace(
         encoder_only=False,
