@@ -289,6 +289,41 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     }
 }
 
+/// Each preset whose picker reads no count leaves its document's rows to
+/// be written with no read of a worker object: `round_robin`, `random`
+/// and `passthrough`, whose picker takes the first rows its test keeps
+/// and reads no count of one. Before, a pair's first decision under
+/// `passthrough` read every object of its two lists. A document with no
+/// scorer whose picker reads the count reads every object: the engine
+/// holds the pickers that read none by name, and `count-first` is not
+/// among them. So does `power_of_two`, whose scorer reads the count.
+#[test]
+fn a_document_whose_picker_reads_no_count_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    for preset in ["round_robin", "random", "passthrough"] {
+        assert_eq!(read(applied(preset)), 0, "{preset}: no count is read");
+    }
+    // The stock `random` profile under a picker that reads the count.
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    let profile = document.profiles.get_mut("random").expect("its profile");
+    profile.pick = "count-first".into();
+    let count = read(applied_of(document));
+    assert_eq!(count, 1, "count-first: it reads the count");
+    let count = read(applied("power_of_two"));
+    assert_eq!(count, 1, "its scorer reads the count");
+}
+
 #[test]
 fn a_record_carries_its_workers_report_dated_on_the_decisions_clock() {
     let spec = applied("least_load");

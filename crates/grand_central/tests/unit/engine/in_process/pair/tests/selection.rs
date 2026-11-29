@@ -156,6 +156,32 @@ fn a_request_that_states_what_a_pair_is_not_narrowed_by_is_shed_under_that_stage
     assert_eq!(shed_under(&held), declined);
 }
 
+/// A pair under the `passthrough` presets takes the first prefill and
+/// the first decode that stand, in the host's order. Its rows are written
+/// with no read of a worker object while every worker publishes available,
+/// so a veto has to reach the next decision by the process's word of
+/// published states: the pick leaves the vetoed worker at once, and comes
+/// back where the veto is lifted.
+#[test]
+fn a_passthrough_pair_leaves_a_vetoed_first_worker_at_its_next_decision() {
+    let document = PolicySpec::pair_presets("passthrough", "passthrough");
+    let mut document = document.expect("the pair presets");
+    document.generation = 3;
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let host = Host::under((spec, Arc::default()), 3, 3);
+    let classes = every(3, 3);
+    let now = Instant::now();
+    let pick = || host.picked(&leased(&host, &host.asks(&classes, false), now).decision);
+    assert_eq!([pick(), pick()], [(0, 0); 2], "the first of each list");
+    assert!(host.prefills[0].set_overloaded(true));
+    assert_eq!(pick(), (1, 0), "the veto reaches the next decision");
+    host.decodes[0].set_status(WorkerStatus::NotReady);
+    assert_eq!(pick(), (1, 1));
+    assert!(host.prefills[0].set_overloaded(false));
+    host.decodes[0].set_status(WorkerStatus::Ready);
+    assert_eq!([pick(), pick()], [(0, 0); 2], "both picks come back");
+}
+
 /// The refusal names the side of the list that holds no record, the
 /// prefills' first: the gateway's own pair selection refuses a pool
 /// with no worker for that pool's role, and reads the prefills first
