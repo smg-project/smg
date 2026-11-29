@@ -1804,11 +1804,13 @@ impl Buffers {
     /// Room in every buffer for the whole pass over a pool of `rows`. A
     /// decision that draws first writes a few rows and asks for the room
     /// all the same: the pass it widens to may be many decisions away, and
-    /// it allocates nothing the thread's first decision did not. A whole
-    /// pass by the profile's one test of a row asks for it too
-    /// ([`run_whole`]). A decision by rank asks for no more than the whole
-    /// pass: what it keeps of the rows in front stands in these buffers
-    /// ([`combine_few`]).
+    /// it allocates nothing the thread's first decision did not. A pass by
+    /// the profile's one test of a row asks for it too, behind its lead: a
+    /// plain request's whole pass ([`run_whole`]), the pass of a request
+    /// an assignment places ([`Engine::assign`]) and the all-vetoed rule's
+    /// pass with the overload veto lifted ([`vetoed::emptied`]). A decision
+    /// by rank asks for no more than the whole pass: what it keeps of the
+    /// rows in front stands in these buffers ([`combine_few`]).
     fn reserve(&mut self, rows: usize) {
         if self.room < rows {
             self.grow(rows);
@@ -3236,9 +3238,10 @@ fn run_single(
 /// ([`run_single`]). A side's set and an encode item's are not the whole
 /// pool's: their own rules stand ahead of the profile's, stage by stage.
 ///
-/// The fold is asked only where one of the pool's first rows passes it
-/// ([`leads`]): a pool whose every row is refused is put to the stages at
-/// once, which alone say what refused it. The stages take the fold with
+/// The fold is asked only where the request is held to no places and one
+/// of the pool's first rows passes it ([`leads`]): a pool whose every row
+/// is refused is put to the stages at once, which alone say what refused
+/// it, and so is a request held to places. The stages take the fold with
 /// their set: where the overload veto empties the pool, the all-vetoed
 /// rule's pass with that veto lifted asks it ([`vetoed::emptied`]).
 ///
@@ -3262,28 +3265,29 @@ fn run_whole(
     // fold's pass cost a pool put to them 17 instructions.
     set.fold = rows;
     let candidates = set.candidates;
-    if let Some(tests) = rows {
-        let tests = tests.asked(facts, cx);
-        if set.plain() && leads(tests, facts, candidates, cx) {
-            // The fold's pass asks for every buffer's room, as a draw
-            // does: no pass of another kind behind it grows a list.
-            buf.reserve(candidates.len());
-            if buf.keep_folded(tests, facts, candidates, cx) {
-                // The front that wrote these very rows whole said the
-                // list's key ([`WholeRows`]): where the fold kept every
-                // row and the profile's picker is the crate's own
-                // rotation, the pass turns the set by it. The word is
-                // asked first: no front states one under a document
-                // without the rotation, whose pass pays that one test.
-                let turned = buf
-                    .whole
-                    .of(candidates)
-                    .filter(|_| engine.set_turns[at] && buf.kept.len() == candidates.len());
-                if let Some(whole) = turned {
-                    return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);
-                }
-                return score_survivors(profile, index, facts, pool, candidates, buf, None);
+    let led = match rows {
+        Some(tests) if set.plain() => leads(tests, facts, candidates, cx),
+        _ => None,
+    };
+    if let Some(tests) = led {
+        // The fold's pass asks for every buffer's room, as a draw does:
+        // no pass of another kind behind it grows a list.
+        buf.reserve(candidates.len());
+        if buf.keep_folded(tests, facts, candidates, cx) {
+            // The front that wrote these very rows whole said the list's
+            // key ([`WholeRows`]): where the fold kept every row and the
+            // profile's picker is the crate's own rotation, the pass
+            // turns the set by it. The word is asked first: no front
+            // states one under a document without the rotation, whose
+            // pass pays that one test.
+            let turned = buf
+                .whole
+                .of(candidates)
+                .filter(|_| engine.set_turns[at] && buf.kept.len() == candidates.len());
+            if let Some(whole) = turned {
+                return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);
             }
+            return score_survivors(profile, index, facts, pool, candidates, buf, None);
         }
     }
     run_single(profile, index, facts, pool, set, cx, buf)
@@ -3297,48 +3301,71 @@ fn run_whole(
 /// second row refused, fifteen pools of sixteen keep the fold.
 const FOLD_LEAD: usize = 4;
 
-/// Whether one of the pool's first [`FOLD_LEAD`] rows passes `tests`, the
-/// profile's fold as the decision asks it ([`RowTests::asked`]). The fold's
-/// pass is a bet that the pool holds a row every filter keeps, and a pass
-/// that keeps nobody is paid for twice: the stages run behind it. Where the
-/// front rows are all refused the stages are asked at once. The host's mask
-/// is not asked here: a front row it names only sends the pool to the fold,
-/// which asks it.
+/// The fold's lead: `tests`, a profile's fold, as the decision asks it
+/// ([`RowTests::asked`]) where the fold's pass is asked about the pool
+/// ([`keep_folded`]), and none where the stages are asked at once.
+///
+/// A request its host holds to places is the stages' ([`places`]): the
+/// staged pass opens its set with them, and the fold's pass would keep
+/// rows outside them. The places are asked first, so the fold is asked
+/// about no row of such a request. Then one of the pool's first
+/// [`FOLD_LEAD`] rows must pass the fold. The fold's pass is a bet that
+/// the pool holds a row every filter keeps, and a pass that keeps nobody
+/// is paid for twice: the stages run behind it. The host's mask is not
+/// asked here: a front row it names only sends the pool to the fold's
+/// pass, which asks it.
 #[inline(always)]
 fn leads(
     tests: RowTests,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-) -> bool {
+) -> Option<RowTests> {
+    if places::stated(cx) {
+        return None;
+    }
+    let tests = tests.asked(facts, cx);
     candidates
         .iter()
         .take(FOLD_LEAD)
         .any(|c| tests.keeps(facts, c, cx))
+        .then_some(tests)
 }
 
 /// The filter half of a pass over the single plan's whole pool by the
 /// profile's one test of a row, where the build folded its filters into one
-/// ([`RowTests::of`]): a plain request's whole pass ([`run_whole`]), and the
-/// pass of a request its binding's assignment places ([`Engine::assign`]).
-/// The rows every filter keeps, in the pool's order, are left in `kept`.
-/// Says whether a row stands.
+/// ([`RowTests::of`]). Four passes ask it: a plain request's whole pass
+/// ([`run_whole`]), the pass of a request its binding's assignment places
+/// ([`Engine::assign`]), the all-vetoed rule's pass with the overload veto
+/// lifted (inside [`vetoed::emptied`]), and the pass behind a draw over a
+/// pool's engines that kept a row ([`engines::run_engines`]). The rows the
+/// pass keeps are left in `kept`, in the pool's order. Says whether it
+/// kept one.
 ///
-/// Where one does, these are the rows the staged pass leaves ([`filter`]).
+/// Where it did, these are the rows the staged pass leaves ([`filter`]).
 /// A row every filter keeps outlives every stage, so no stage empties the
 /// pool and no soft filter steps aside, and each stage drops the rows its
-/// own `keep` refuses. Where none does, the pass says nothing of the pool:
-/// the staged pass alone names the stage that emptied it, lets a soft
-/// filter step aside and asks the all-vetoed rule. It keeps no row for a
-/// request its host holds to places ([`places`]): the staged pass opens its
-/// set with them.
+/// own `keep` refuses. Where it kept none, the pass says nothing of the
+/// pool, and its caller asks the stages: the staged pass alone names the
+/// stage that emptied a pool, lets a soft filter step aside and asks the
+/// all-vetoed rule.
 ///
-/// `tests` is the set as the decision asks it: the request's own facts
-/// are read once, by the caller ([`RowTests::asked`]). The host's mask is
-/// asked about a row only where a veto stands, by the row's place as the
-/// health filter's pass asks it. Out of line: the loop holds its own
-/// registers. By count, inlined into the decision it read 72 instructions
-/// more over a pool of 8 rows.
+/// `tests` is the set as the decision asks it: which tests the request's
+/// own facts leave out is settled once, ahead of the pass
+/// ([`RowTests::asked`]). No request its host holds to places comes here
+/// ([`places`]): the staged pass opens its set with them, and the fold's
+/// lead sends such a request there ([`leads`]).
+///
+/// The host's mask is asked about a row only where a veto stands, by the
+/// row's place as the health filter's pass asks it. A mask as long as the
+/// pool is taken to name every row of it ([`Constraints::stalled`]: the
+/// pool's places, in order): the pass then asks no row and keeps none. A
+/// host that holds every worker back would else pay the pass whole, with
+/// one search of the mask for each row the fold's own tests keep, and the
+/// stages behind it.
+///
+/// Out of line: the loop holds its own registers. By count, inlined into
+/// the decision it read 72 instructions more over a pool of 8 rows.
 #[inline(never)]
 fn keep_folded(
     tests: RowTests,
@@ -3347,14 +3374,17 @@ fn keep_folded(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
 ) -> bool {
+    debug_assert!(
+        !places::stated(cx),
+        "a request held to places is the staged pass's"
+    );
     kept.clear();
-    if places::stated(cx) {
-        return false;
-    }
     if tests.masked(cx) {
-        for (i, c) in (0u32..).zip(candidates) {
-            if tests.keeps(facts, c, cx) && !cx.masks(i) {
-                kept.push(i);
+        if cx.stalled.len() < candidates.len() {
+            for (i, c) in (0u32..).zip(candidates) {
+                if tests.keeps(facts, c, cx) && !cx.masks(i) {
+                    kept.push(i);
+                }
             }
         }
     } else {
@@ -8428,15 +8458,18 @@ impl Engine {
     ///
     /// `WHOLE` says the set is the single plan's whole pool
     /// ([`Set::plain`]), as the plan's own entries hand it. The filter half
-    /// is then the whole pass's ([`run_whole`]): where the build folded the
-    /// profile's filters into one test of a row, it is one pass of that
-    /// test ([`keep_folded`]), asked where one of the pool's first rows
-    /// passes it ([`leads`]). The stages run one by one where that pass
-    /// keeps no row and where the profile holds a filter the engine does
-    /// not fold ([`single_survivors`]). The rows left for the assignment's
-    /// stage are the same either way, in the pool's order. Without `WHOLE`
-    /// the set is a side's of a pair ([`Self::placed_side`]): its own rules
-    /// stand ahead of the profile's, and the stages run as they did.
+    /// is then asked as the whole pass asks it ([`run_whole`]): where the
+    /// build folded the profile's filters into one test of a row, it is
+    /// one pass of that test ([`keep_folded`]), asked where the lead says
+    /// so ([`leads`]). The stages run one by one where the lead does not
+    /// ask that pass, where the pass keeps no row, and where the profile
+    /// holds a filter the engine does not fold ([`single_survivors`]). They
+    /// are handed no fold ([`Set::fold`]): where the overload veto empties
+    /// the pool, the all-vetoed rule's pass with that veto lifted is staged
+    /// too. The rows left for the assignment's stage are the same either
+    /// way, in the pool's order. Without `WHOLE` the set is a side's of a
+    /// pair ([`Self::placed_side`]): its own rules stand ahead of the
+    /// profile's, and the stages run as they did.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -8457,15 +8490,14 @@ impl Engine {
         let buf = &mut scratch.single;
         let candidates = set.candidates;
         let folded = WHOLE
-            && self.row_tests[usize::from(index)].is_some_and(|tests| {
-                let tests = tests.asked(facts, cx);
-                leads(tests, facts, candidates, cx) && {
+            && self.row_tests[usize::from(index)]
+                .and_then(|tests| leads(tests, facts, candidates, cx))
+                .is_some_and(|tests| {
                     // The fold's pass asks for the buffers' room first, as
                     // the whole pass's does.
                     buf.reserve(candidates.len());
                     keep_folded(tests, facts, candidates, cx, &mut buf.kept)
-                }
-            });
+                });
         if !folded {
             if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
                 return answer;
