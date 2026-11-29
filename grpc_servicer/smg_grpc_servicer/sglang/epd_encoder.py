@@ -123,25 +123,20 @@ def _unlink_shm_best_effort(name):
         pass
 
 
-def _open_shm_mmap(name, nbytes, *, unlink_immediately):
-    """Map a Rust-produced `/dev/shm` pixel segment zero-copy with COW writability."""
+def _open_shm_mmap(name, nbytes):
+    """Map Rust pixels with copy-on-write and leave the segment linked for retries."""
     path = _validate_shm_path(name)
     if type(nbytes) is not int or nbytes < 0:
         raise ValueError("invalid managed encoder SHM byte length")
     if nbytes == 0:
-        if unlink_immediately:
-            _unlink_shm_best_effort(name)
         return b""
     fd = os.open(path, os.O_RDONLY)
     try:
         if os.fstat(fd).st_size < nbytes:
             raise ValueError("managed encoder SHM segment truncated")
-        mm = mmap.mmap(fd, nbytes, access=mmap.ACCESS_COPY)
+        return mmap.mmap(fd, nbytes, access=mmap.ACCESS_COPY)
     finally:
         os.close(fd)
-    if unlink_immediately:
-        _unlink_shm_best_effort(name)
-    return mm
 
 
 def _derive_item_key_from_rust_hash(
@@ -392,9 +387,7 @@ class RustPreprocessorBridge:
                     shm_nbytes = art_v2.get("shm_nbytes", 0)
                     if shm_nbytes > self.max_artifact_bytes:
                         raise ValueError("managed native request exceeds artifact budget")
-                    source_buf = _open_shm_mmap(
-                        shm_name, shm_nbytes, unlink_immediately=(self.tp_size == 1)
-                    )
+                    source_buf = _open_shm_mmap(shm_name, shm_nbytes)
                     copy_pixels = False
                 else:
                     source_buf = art_v2.get("inline_pixels", b"")
@@ -875,7 +868,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
         torch.split(miss_embedding, [token_counts[i] for i in miss_indices], dim=0),
         miss_indices,
     ):
-        if cache is not None:
+        if cache is not None and 0 < slice_tensor.nbytes <= cache.max_bytes:
             evictions += cache.put(keys[item_idx], slice_tensor.detach().cpu().clone().contiguous())
         cached_items[item_idx] = slice_tensor
 

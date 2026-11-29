@@ -1199,6 +1199,44 @@ async def test_per_item_embedding_cache_hits_eviction_and_bypass(monkeypatch):
     assert len(bypass_calls) == 2
 
 
+@pytest.mark.asyncio
+async def test_cache_copies_only_embeddings_that_fit(monkeypatch):
+    """An oversized embedding stays in the result without a host cache copy."""
+    torch = pytest.importorskip("torch")
+    embeddings = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    keys = [b"fits", b"too-large"]
+    encoder = SimpleNamespace(
+        _smg_item_cache_budget_bytes=embeddings[:1].nbytes,
+        _build_model_mm_items=lambda *_: [],
+    )
+    ctx = SimpleNamespace(
+        preprocess_result=SimpleNamespace(_smg_item_keys=keys, token_counts=[1, 2]),
+        modality=SimpleNamespace(name="IMAGE"),
+        is_health_check=False,
+        num_items=2,
+        mm_feature=None,
+        get_feature_fn=lambda _: embeddings,
+    )
+    host_copies = []
+    original_cpu = torch.Tensor.cpu
+
+    def track_cpu(tensor):
+        host_copies.append(tensor.nbytes)
+        return original_cpu(tensor)
+
+    async def fallback(*args, **kwargs):
+        pytest.fail("the managed item-cache path should handle the request")
+
+    monkeypatch.setattr(torch.Tensor, "cpu", track_cpu)
+    output = await epd_encoder.cached_compute_direct_embedding(
+        fallback, encoder, ctx, keep_on_gpu=True
+    )
+    assert torch.equal(output, embeddings)
+    assert host_copies == [embeddings[:1].nbytes]
+    assert encoder._smg_item_cache.contains(keys[0])
+    assert not encoder._smg_item_cache.contains(keys[1])
+
+
 def test_plugin_registers_item_cache_hook_on_encoder(monkeypatch):
     registered = []
     monkeypatch.setitem(
@@ -1466,7 +1504,7 @@ def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch
     assert res_inline.token_counts == [1]
     assert len(sink_inline["inl-1"]) == 1 and len(sink_inline["inl-1"][0]) == 64
 
-    # Compact v2 /dev/shm single-item: zero-copy COW writable + auto-unlink at tp_size=1.
+    # Compact v2 SHM stays available if a fused batch is retried one request at a time.
     monkeypatch.setattr(epd_encoder, "_EPD_SHM_DIR", str(tmp_path))
     shm_name = f"smg-epd-pytest-{os.getpid()}-single"
     shm_path = tmp_path / shm_name
@@ -1492,11 +1530,16 @@ def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch
                 }
             ],
         }
-        res_shm, _ = bridge_shm._materialize_batch(
-            [{"req_id": "shm-1", "mm_items": [{epd_encoder.ARTIFACT_V2_KEY: shm_art}]}],
-            SimpleNamespace(name="IMAGE"),
-        )
-        assert not shm_path.exists(), "tp_size=1 must unlink SHM immediately after mmap"
+        request = {"req_id": "shm-1", "mm_items": [{epd_encoder.ARTIFACT_V2_KEY: shm_art}]}
+        invalid_batch = {**inline_art["batches"][0], "pixel_nbytes": len(bytes_a) - 1}
+        invalid_art = {**inline_art, "batches": [invalid_batch]}
+        invalid_request = {"mm_items": [{epd_encoder.ARTIFACT_V2_KEY: invalid_art}]}
+        modality = SimpleNamespace(name="IMAGE")
+        with pytest.raises(ValueError, match="invalid managed artifact byte length"):
+            bridge_shm._materialize_batch([request, invalid_request], modality)
+
+        res_shm, counts_shm = bridge_shm._materialize_batch([request], modality)
+        assert counts_shm == [1]
         assert torch.equal(res_shm.mm_inputs["pixel_values"], legacy_res.mm_inputs["pixel_values"])
         assert sink_shm["shm-1"] == sink_inline["inl-1"]
         assert res_shm._smg_item_keys == res_inline._smg_item_keys
@@ -1504,9 +1547,9 @@ def test_materialize_compact_v2_inline_and_shm_numerical_equivalence(monkeypatch
         gc.collect()
         res_shm.mm_inputs["pixel_values"][0, 0] = 99.0
         assert float(res_shm.mm_inputs["pixel_values"][0, 0]) == 99.0
+        assert shm_path.read_bytes() == bytes_a
     finally:
-        if shm_path.exists():
-            shm_path.unlink()
+        shm_path.unlink(missing_ok=True)
 
     # Multi-item batch with different Rust hashes produces distinct keys; same hash matches solo.
     sink_multi = {}
@@ -1884,11 +1927,7 @@ def test_encoder_initialized_uses_derived_context_bytes_without_handoff_envs(mon
     shm_path = tmp_path / shm_name
     payload = b"0123456789abcdef"
     shm_path.write_bytes(payload)
-    mm = epd_encoder._open_shm_mmap(
-        shm_name,
-        len(payload),
-        unlink_immediately=(encoder.preprocessor.tp_size == 1),
-    )
+    mm = epd_encoder._open_shm_mmap(shm_name, len(payload))
     try:
         assert bytes(mm) == payload
         assert shm_path.exists(), "tp_size=2 must not unlink SHM immediately after mmap"
@@ -2789,8 +2828,10 @@ async def test_serve_does_not_reserve_item_cache_bytes_when_tp_gt_1(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_finish_preserves_pending_evictions_when_release_fails(monkeypatch):
-    """Failed release_request must not drain and discard pending item-cache evictions."""
+async def test_finish_cleans_shm_and_preserves_pending_evictions_on_release_failure(
+    monkeypatch, tmp_path
+):
+    """A failed release still unlinks pixels and preserves pending cache evictions."""
     server_mod = SimpleNamespace(meta_registry=SimpleNamespace())
     encoder_pkg = SimpleNamespace(server=server_mod)
     for name, mod in (
@@ -2816,8 +2857,14 @@ async def test_finish_preserves_pending_evictions_when_release_fails(monkeypatch
         {"max_receivers": 4},
         SimpleNamespace(encoder=_FailingReleaseEncoder(), scheduler=SimpleNamespace()),
     )
-    entry = epd_encoder.NativeEntry(time.monotonic() + 10.0, "r-fail", "127.0.0.1", part_idx=0)
+    monkeypatch.setattr(epd_encoder, "_EPD_SHM_DIR", str(tmp_path))
+    shm_path = tmp_path / "smg-epd-release-failure"
+    shm_path.write_bytes(b"pixels")
+    entry = epd_encoder.NativeEntry(
+        time.monotonic() + 10.0, "r-fail", "127.0.0.1", part_idx=0, shm_name=shm_path.name
+    )
     owner.entries["r-fail"] = entry
     receipt = await owner._finish(entry, None)
     assert receipt["released"] is False
+    assert not shm_path.exists()
     assert cache.drain_evictions() == ["deadbeef"]
