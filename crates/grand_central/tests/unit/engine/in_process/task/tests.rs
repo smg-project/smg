@@ -1,8 +1,11 @@
-//! The cases of the engine's own task: each spawns it as a host does, on a
-//! paused clock, with the worker crate's test feed as the load monitor.
+//! The cases of the engine's own task, on a paused clock: each spawns the
+//! task as a host does, or the task's loop with a step of its own in the
+//! upkeep's place. One case beside them spawns nothing: a host's own call
+//! of the upkeep, which stands in a build with debug assertions. A case
+//! that hands the engine a load channel takes it from the worker crate's
+//! test feed ([`monitor`]).
 
 use std::{
-    cell::Cell,
     collections::HashMap,
     future::Future,
     sync::{
@@ -548,30 +551,45 @@ async fn a_panic_in_the_upkeep_is_counted_and_the_task_goes_on() {
     task.abort();
 }
 
-thread_local! {
-    /// Armed by a case: the next upkeep a host runs on this thread panics.
-    static UPKEEP_FAULT: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Raises the fault a case armed, once. [`InProcess::upkeep`] calls it
-/// ahead of the engine's own sweep, which no case can make panic.
-pub(super) fn raise_the_armed_fault() {
-    let armed = UPKEEP_FAULT.with(|armed| armed.replace(false));
-    assert!(!armed, "the upkeep's sweep");
-}
-
 /// A host that spawns no task of the engine runs the upkeep at a tick of
 /// its own. A panic in it is held and counted with the task's: the call
 /// returns to the host, and the host's next call sweeps.
+///
+/// The panic is the sweep's own, and the case stands on a ground of the
+/// build. Two records leave the map whose counts sum past the count's
+/// bound ([`Affinity::lone_records_past_the_bound`]): the sweep adds the
+/// two, and a build that checks that sum panics there. A build with
+/// debug assertions checks it unless its profile or a flag of the
+/// compiler says otherwise. The case asks the build first, by a sum of
+/// its own, and fails with one sentence where the build checks none.
+///
+/// A cure of the sweep's sum fails this case, which has no other ground.
+/// The case is then to be turned: it hands [`InProcess::held`] a step of
+/// its own that panics, and the line of [`InProcess::upkeep`] is read by
+/// eye.
+///
+/// [`Affinity::lone_records_past_the_bound`]: crate::engine::Affinity::lone_records_past_the_bound
+#[cfg(debug_assertions)]
 #[test]
 fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
+    use std::{hint::black_box, panic::catch_unwind};
+
+    let sum = catch_unwind(|| black_box(u64::MAX) + black_box(1));
+    assert!(
+        sum.is_err(),
+        "this build checks no sum, and the case stands on one"
+    );
     let engine = preset("least_load");
     let now = Instant::now();
     engine.upkeep(now);
     assert_eq!(engine.upkeep_faults(), 0, "a sweep with no fault");
-    UPKEEP_FAULT.with(|armed| armed.set(true));
+    engine.affinity().lone_records_past_the_bound();
     engine.upkeep(now);
-    assert_eq!(engine.upkeep_faults(), 1, "held and counted");
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "held and counted: the sweep's sum of two counts overflows, and this build checks a sum"
+    );
     engine.upkeep(now);
     assert_eq!(engine.upkeep_faults(), 1, "the fault was one call's");
     assert_eq!(engine.faults(), 0, "no decision panicked");
