@@ -469,6 +469,12 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "pair_power_of_two_requests",
+        document: pair_two_by_requests,
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "pair_round_robin",
         document: || pair::of("round_robin"),
         request: pair::request,
@@ -513,6 +519,20 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "power_of_two",
         document: || preset("power_of_two"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "power_of_two_requests",
+        document: two_by_requests,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "prefix_affinity_requests",
+        document: affinity_by_requests,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
         ..Cell::PLAIN
     },
     Cell {
@@ -594,6 +614,44 @@ fn resident_work() -> PolicySpec {
         request_tokens: 2_048,
     };
     PolicySpec::power_of_two(metric).expect("a form of the preset")
+}
+
+/// The `power_of_two_requests` cell's document, one an operator writes: the
+/// `power_of_two` preset's profile with `least-requests` as its one scorer.
+/// The picker's two draws are compared by their requests in flight.
+fn two_by_requests() -> PolicySpec {
+    let mut document = preset("power_of_two");
+    let profile = document.profiles.get_mut("power_of_two");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec!["least-requests".into()];
+    document
+}
+
+/// The `pair_power_of_two_requests` cell's document: the pair of that
+/// profile, `least-requests` as the one scorer of each side.
+fn pair_two_by_requests() -> PolicySpec {
+    let mut document = pair::of("power_of_two");
+    for profile in document.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+    }
+    document
+}
+
+/// The `prefix_affinity_requests` cell's document, one an operator writes:
+/// the `cache_aware` preset's profile with two scorers, its
+/// `prefix-affinity` and `least-requests`, under the preset's picker,
+/// `best` over a sample of 16. The cell's callers are the `cache_aware`
+/// cell's.
+fn affinity_by_requests() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let affinity = r#"{"prefix-affinity":{"weight":4}}"#;
+    profile.score = vec![
+        serde_json::from_str(affinity).expect("a scorer"),
+        "least-requests".into(),
+    ];
+    document
 }
 
 /// The `sent_cost` cell's document: the `least_load` preset costed by its
