@@ -418,6 +418,17 @@ impl MlxEngineClient {
     }
 }
 
+/// Log probabilities lay a row of alternatives beside every token of a frame.
+impl crate::codec::TokenFrames for proto::GenerateRequest {
+    fn token_frames(&self) -> bool {
+        self.stream
+            && self
+                .sampling_params
+                .as_ref()
+                .is_none_or(|params| params.logprobs.is_none())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -830,6 +830,7 @@ impl SglangSchedulerClient {
         req: proto::GenerateRequest,
     ) -> impl std::future::Future<Output = Result<AbortOnDropStream, tonic::Status>> + '_ {
         let request_id = req.request_id.clone();
+        let token_frames = crate::codec::TokenFrames::token_frames(&req);
         let frames = sglang_frames(req);
         async move {
             let frames = frames?;
@@ -844,10 +845,19 @@ impl SglangSchedulerClient {
                 metadata.into_headers(),
                 frames,
                 Some(GENERATE_MAX_DECODING_MESSAGE_SIZE),
+                token_frames,
             )
             .await?;
             Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
         }
+    }
+}
+
+/// Log probabilities lay a row of alternatives beside every token of a
+/// frame, hidden states a row of values.
+impl crate::codec::TokenFrames for proto::GenerateRequest {
+    fn token_frames(&self) -> bool {
+        self.stream && !self.return_logprob && !self.return_hidden_states
     }
 }
 

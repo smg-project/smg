@@ -64,6 +64,22 @@ use crate::{mlx_proto, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto}
 /// framed single-frame path with it, so a plain request grows neither.
 pub(crate) const EAGER_BUFFER_BYTES: usize = 8 * 1024;
 
+/// The first size of the receive buffer of an answer that comes in token
+/// frames, half the library's. A read of such a stream is one token frame of
+/// tens of bytes and the buffer is taken back in place behind each read. A
+/// closing frame that carries the ids of the whole answer grows the buffer
+/// once above half this size and twice above it, as it grows the library's
+/// buffer from twice those lengths. Every other answer keeps the library's
+/// first size.
+pub(crate) const TOKEN_FRAMES_BLOCK: usize = 4 * 1024;
+
+/// What a generate request tells of the frames its answer comes in.
+pub(crate) trait TokenFrames {
+    /// Whether the answer comes in token frames: the request is streamed and
+    /// asks nothing that lays more than its tokens into a frame.
+    fn token_frames(&self) -> bool;
+}
+
 /// A [`Codec`] for `T` requests and `U` responses: prost's bytes, the encode
 /// buffer reserved to the encoded length of a message carrying inline tensors
 /// before prost writes it, and a text-only request that carries a prompt
@@ -98,6 +114,36 @@ where
     }
 }
 
+/// [`SizedProstCodec`] for a generate call whose answer comes in token frames
+/// ([`TokenFrames`]): the same encoder, the decoder [`TokenFrameDecoder`].
+#[derive(Debug, Clone)]
+pub(crate) struct TokenFramesCodec<T, U>(SizedProstCodec<T, U>);
+
+impl<T, U> Default for TokenFramesCodec<T, U> {
+    fn default() -> Self {
+        Self(SizedProstCodec::default())
+    }
+}
+
+impl<T, U> Codec for TokenFramesCodec<T, U>
+where
+    T: Message + Send + 'static,
+    U: Message + Default + Send + 'static,
+{
+    type Encode = T;
+    type Decode = U;
+    type Encoder = SizedProstEncoder<T>;
+    type Decoder = TokenFrameDecoder<U>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        self.0.encoder()
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        TokenFrameDecoder::default()
+    }
+}
+
 /// prost's decoding, read from the frame's own bytes. tonic hands a decoder
 /// a view of its receive buffer bounded to the frame, and prost reads a
 /// message through it a field at a time: every varint, string and packed id
@@ -124,6 +170,29 @@ impl<U: Message + Default> Decoder for FrameDecoder<U> {
 
     fn buffer_settings(&self) -> BufferSettings {
         BufferSettings::default()
+    }
+}
+
+/// [`FrameDecoder`] for an answer that comes in token frames
+/// ([`TokenFrames`]): the same decoding, the receive buffer first laid at
+/// [`TOKEN_FRAMES_BLOCK`]. The choice is a type and not a field: tonic boxes
+/// a call's decoder, and a decoder without a field is boxed without an
+/// allocation.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TokenFrameDecoder<U>(FrameDecoder<U>);
+
+impl<U: Message + Default> Decoder for TokenFrameDecoder<U> {
+    type Item = U;
+    type Error = Status;
+
+    fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode(buf)
+    }
+
+    fn buffer_settings(&self) -> BufferSettings {
+        // The second size is the library's own, an encoder's yield
+        // threshold: a decoder reads the first alone.
+        BufferSettings::new(TOKEN_FRAMES_BLOCK, 32 * 1024)
     }
 }
 
@@ -1553,5 +1622,92 @@ mod tests {
         })
         .join()
         .expect("the cap pins hold");
+    }
+
+    #[test]
+    fn a_plain_streamed_request_alone_takes_the_token_block() {
+        type Request = vllm_proto::GenerateRequest;
+        type Response = vllm_proto::GenerateResponse;
+        let print = |settings: BufferSettings| format!("{settings:?}");
+        let stock = print(BufferSettings::default());
+
+        let token = print(TokenFrameDecoder::<Response>::default().buffer_settings());
+        assert!(token.contains("buffer_size: 4096,"), "{token}");
+        assert_eq!(
+            print(FrameDecoder::<Response>::default().buffer_settings()),
+            stock
+        );
+        // tonic boxes a call's decoder: a field in one is an allocation a call.
+        assert_eq!(size_of::<TokenFrameDecoder<Response>>(), 0);
+        assert_eq!(size_of::<FrameDecoder<Response>>(), 0);
+        let mut codec = TokenFramesCodec::<Request, Response>::default();
+        assert_eq!(print(codec.decoder().buffer_settings()), token);
+        let mut codec = SizedProstCodec::<Request, Response>::default();
+        assert_eq!(print(codec.decoder().buffer_settings()), stock);
+
+        let vllm = |stream, logprobs, prompt_logprobs| vllm_proto::GenerateRequest {
+            stream,
+            sampling_params: Some(vllm_proto::SamplingParams {
+                logprobs,
+                prompt_logprobs,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(vllm(true, None, None).token_frames());
+        assert!(!vllm(false, None, None).token_frames());
+        assert!(!vllm(true, Some(0), None).token_frames());
+        assert!(!vllm(true, None, Some(1)).token_frames());
+        let bare = vllm_proto::GenerateRequest {
+            stream: true,
+            ..Default::default()
+        };
+        assert!(bare.token_frames());
+
+        let sglang = |stream, return_logprob, return_hidden_states| sglang_proto::GenerateRequest {
+            return_logprob,
+            return_hidden_states,
+            stream,
+            ..Default::default()
+        };
+        assert!(sglang(true, false, false).token_frames());
+        assert!(!sglang(false, false, false).token_frames());
+        assert!(!sglang(true, true, false).token_frames());
+        assert!(!sglang(true, false, true).token_frames());
+
+        let tokenspeed = |stream, return_logprob| tokenspeed_proto::GenerateRequest {
+            return_logprob,
+            stream,
+            ..Default::default()
+        };
+        assert!(tokenspeed(true, false).token_frames());
+        assert!(!tokenspeed(false, false).token_frames());
+        assert!(!tokenspeed(true, true).token_frames());
+
+        let trtllm = |streaming, logprobs, prompt_logprobs| trtllm_proto::GenerateRequest {
+            streaming,
+            output_config: Some(trtllm_proto::OutputConfig {
+                logprobs,
+                prompt_logprobs,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(trtllm(true, None, None).token_frames());
+        assert!(!trtllm(false, None, None).token_frames());
+        assert!(!trtllm(true, Some(0), None).token_frames());
+        assert!(!trtllm(true, None, Some(1)).token_frames());
+
+        let mlx = |stream, logprobs| mlx_proto::GenerateRequest {
+            stream,
+            sampling_params: Some(mlx_proto::SamplingParams {
+                logprobs,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(mlx(true, None).token_frames());
+        assert!(!mlx(false, None).token_frames());
+        assert!(!mlx(true, Some(0)).token_frames());
     }
 }

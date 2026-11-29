@@ -533,6 +533,7 @@ impl VllmEngineClient {
         req: proto::GenerateRequest,
     ) -> impl std::future::Future<Output = Result<AbortOnDropStream, tonic::Status>> + '_ {
         let request_id = req.request_id.clone();
+        let token_frames = crate::codec::TokenFrames::token_frames(&req);
         let frames = vllm_frames(req);
         async move {
             let frames = frames?;
@@ -547,10 +548,22 @@ impl VllmEngineClient {
                 metadata.into_headers(),
                 frames,
                 None,
+                token_frames,
             )
             .await?;
             Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
         }
+    }
+}
+
+/// Log probabilities lay a row of alternatives beside every token of a frame.
+impl crate::codec::TokenFrames for proto::GenerateRequest {
+    fn token_frames(&self) -> bool {
+        self.stream
+            && self
+                .sampling_params
+                .as_ref()
+                .is_none_or(|params| params.logprobs.is_none() && params.prompt_logprobs.is_none())
     }
 }
 

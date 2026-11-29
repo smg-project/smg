@@ -681,6 +681,17 @@ pub fn status_healthy(status: &str) -> bool {
     status.trim().eq_ignore_ascii_case("ok")
 }
 
+/// Log probabilities lay a row of alternatives beside every token of a frame.
+impl crate::codec::TokenFrames for proto::GenerateRequest {
+    fn token_frames(&self) -> bool {
+        self.streaming
+            && self
+                .output_config
+                .as_ref()
+                .is_none_or(|config| config.logprobs.is_none() && config.prompt_logprobs.is_none())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

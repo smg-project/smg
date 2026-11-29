@@ -55,14 +55,16 @@ use prost::{
 };
 use tonic::{
     client::GrpcService,
-    codec::Streaming,
+    codec::{Decoder, Streaming},
     codegen::http::{self, header::HeaderValue, Method, Request as HttpRequest, Version},
     Status,
 };
 
 use crate::{
     channel::Channel,
-    codec::{encode_prompt_carrier, reserves_for, FrameDecoder, EAGER_BUFFER_BYTES},
+    codec::{
+        encode_prompt_carrier, reserves_for, FrameDecoder, TokenFrameDecoder, EAGER_BUFFER_BYTES,
+    },
     sglang_proto as sg,
     tokenspeed_scheduler::tokenspeed_proto as ts,
     vllm_proto as vllm,
@@ -710,13 +712,16 @@ fn sglang_framed_tensor_len(tensor: &sg::TensorData) -> usize {
 /// client's own channel: the request headers (the trace metadata among them)
 /// and the gRPC content type, the response read as `R` messages. Transport
 /// errors map through tonic's `Status::from_error`, as the generated client
-/// maps them.
+/// maps them. `token_frames` is the request's word of its answer
+/// ([`crate::codec::TokenFrames`]): it picks the first size of the receive
+/// buffer.
 pub(crate) async fn call_with_frames<R>(
     channel: &Channel,
     path: &'static str,
     headers: http::HeaderMap,
     frames: Vec<Bytes>,
     max_decoding_message_size: Option<usize>,
+    token_frames: bool,
 ) -> Result<Streaming<R>, Status>
 where
     R: Message + Default + Send + 'static,
@@ -734,7 +739,7 @@ where
     let response = GrpcService::<tonic::body::Body>::call(&mut channel, request)
         .await
         .map_err(Status::from_error)?;
-    response_stream(response, max_decoding_message_size)
+    response_stream(response, max_decoding_message_size, token_frames)
 }
 
 /// The request of a framed call: a POST of `body` to the method's `path`
@@ -771,17 +776,38 @@ fn call_request<B>(
 /// The response of a framed call as a stream of `R`, read as tonic's own
 /// client reads it: a status in the headers (a trailers-only response) is the
 /// error it names, or an empty stream when it is OK; otherwise the body
-/// streams its messages and ends on its trailers.
+/// streams its messages and ends on its trailers. `token_frames` picks the
+/// decoder, whose type names the first size of the receive buffer.
 fn response_stream<B, R>(
     response: http::Response<B>,
     max_decoding_message_size: Option<usize>,
+    token_frames: bool,
 ) -> Result<Streaming<R>, Status>
 where
     B: http_body::Body + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     R: Message + Default + Send + 'static,
 {
-    let decoder = FrameDecoder::<R>::default();
+    if token_frames {
+        let decoder = TokenFrameDecoder::<R>::default();
+        decoded_stream(decoder, response, max_decoding_message_size)
+    } else {
+        let decoder = FrameDecoder::<R>::default();
+        decoded_stream(decoder, response, max_decoding_message_size)
+    }
+}
+
+/// [`response_stream`]'s stream, its frames read by `decoder`.
+fn decoded_stream<B, R, D>(
+    decoder: D,
+    response: http::Response<B>,
+    max_decoding_message_size: Option<usize>,
+) -> Result<Streaming<R>, Status>
+where
+    B: http_body::Body + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    D: Decoder<Item = R, Error = Status> + Send + 'static,
+{
     if let Some(status) = Status::from_header_map(response.headers()) {
         if status.code() != tonic::Code::Ok {
             return Err(status);
@@ -1076,8 +1102,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_trailers_only_ok_response_is_an_empty_stream() {
-        let mut stream = response_stream::<_, ts::GenerateResponse>(trailers_only("0", None), None)
-            .expect("an OK status in the headers is not an error");
+        let mut stream =
+            response_stream::<_, ts::GenerateResponse>(trailers_only("0", None), None, false)
+                .expect("an OK status in the headers is not an error");
         assert!(
             stream.message().await.expect("a clean end").is_none(),
             "no message, no error"
@@ -1089,6 +1116,7 @@ mod tests {
         let error = response_stream::<_, ts::GenerateResponse>(
             trailers_only("14", Some("engine away")),
             None,
+            false,
         )
         .expect_err("the status in the headers");
         assert_eq!(error.code(), tonic::Code::Unavailable);
@@ -1123,6 +1151,7 @@ mod tests {
         let mut unlimited = response_stream::<_, Box<sglang_proto::GenerateResponse>>(
             build_response(framed.clone()),
             Some(36 * 1024 * 1024),
+            false,
         )
         .expect("stream builds");
         let item = unlimited
@@ -1132,9 +1161,12 @@ mod tests {
             .expect("one response");
         assert_eq!(item.prepared_input.len(), prepared_input.len());
 
-        let mut capped =
-            response_stream::<_, Box<sglang_proto::GenerateResponse>>(build_response(framed), None)
-                .expect("stream builds");
+        let mut capped = response_stream::<_, Box<sglang_proto::GenerateResponse>>(
+            build_response(framed),
+            None,
+            false,
+        )
+        .expect("stream builds");
         let err = capped
             .message()
             .await

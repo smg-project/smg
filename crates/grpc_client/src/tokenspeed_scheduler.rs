@@ -584,6 +584,7 @@ impl TokenSpeedSchedulerClient {
         req: tokenspeed_proto::GenerateRequest,
     ) -> impl std::future::Future<Output = Result<AbortOnDropStream, tonic::Status>> + '_ {
         let request_id = req.request_id.clone();
+        let token_frames = crate::codec::TokenFrames::token_frames(&req);
         let frames = tokenspeed_frames(req);
         async move {
             let frames = frames?;
@@ -598,10 +599,18 @@ impl TokenSpeedSchedulerClient {
                 metadata.into_headers(),
                 frames,
                 None,
+                token_frames,
             )
             .await?;
             Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
         }
+    }
+}
+
+/// Log probabilities lay a row of alternatives beside every token of a frame.
+impl crate::codec::TokenFrames for tokenspeed_proto::GenerateRequest {
+    fn token_frames(&self) -> bool {
+        self.stream && !self.return_logprob
     }
 }
 

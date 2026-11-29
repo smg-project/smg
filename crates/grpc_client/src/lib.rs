@@ -320,12 +320,15 @@ pub type BoxedTraceInjector = Arc<dyn TraceInjector>;
 /// moves a pointer. The generated client's call yields the message by value,
 /// which the first reader copied into a box and each reader after it moved
 /// whole; the path, the method extension and the codec are the generated
-/// call's own.
+/// call's own. `token_frames` is the request's word of its answer
+/// ([`codec::TokenFrames`]): it picks the codec, whose decoder's type names
+/// the first size of the receive buffer.
 pub(crate) async fn boxed_generate<Req, Resp>(
     grpc: &mut tonic::client::Grpc<Channel>,
     mut request: tonic::Request<Req>,
     service: &'static str,
     path: &'static str,
+    token_frames: bool,
 ) -> Result<tonic::Streaming<Box<Resp>>, tonic::Status>
 where
     Req: prost::Message + Send + Sync + 'static,
@@ -337,10 +340,14 @@ where
     request
         .extensions_mut()
         .insert(tonic::GrpcMethod::new(service, "Generate"));
-    let codec = codec::SizedProstCodec::<Req, Box<Resp>>::default();
-    let response = grpc
-        .server_streaming(request, PathAndQuery::from_static(path), codec)
-        .await?;
+    let path = PathAndQuery::from_static(path);
+    let response = if token_frames {
+        let codec = codec::TokenFramesCodec::<Req, Box<Resp>>::default();
+        grpc.server_streaming(request, path, codec).await?
+    } else {
+        let codec = codec::SizedProstCodec::<Req, Box<Resp>>::default();
+        grpc.server_streaming(request, path, codec).await?
+    };
     Ok(response.into_inner())
 }
 
@@ -463,6 +470,7 @@ macro_rules! impl_engine_client_basics {
             req: $proto::GenerateRequest,
         ) -> impl std::future::Future<Output = Result<AbortOnDropStream, tonic::Status>> + '_ {
             let request_id = req.request_id.clone();
+            let token_frames = $crate::codec::TokenFrames::token_frames(&req);
             let mut grpc = tonic::client::Grpc::new(self.channel.clone());
             if let Some(limit) = $receive_limit {
                 grpc = grpc.max_decoding_message_size(limit);
@@ -485,6 +493,7 @@ macro_rules! impl_engine_client_basics {
                         request,
                         $service,
                         concat!("/", $service, "/Generate"),
+                        token_frames,
                     )
                     .await?;
                 Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
