@@ -264,7 +264,7 @@ fn a_runtime_demand_no_member_meets_is_shed_without_a_lease() {
     assert!(outcome.lease.is_none());
     assert_eq!(
         engine.leases.0.load(Ordering::Relaxed),
-        0,
+        LeaseId::OWN,
         "no lease ID taken"
     );
     assert!(heard.lock().is_empty(), "no lease issue reaches the picker");

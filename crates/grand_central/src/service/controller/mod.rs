@@ -113,7 +113,7 @@ use self::{
     service::{Service, Shared},
     spec_file::SpecFile,
     spec_store::SpecStore,
-    standby::{Lag, Standby},
+    standby::{Lag, LagWriter, Standby},
 };
 use crate::{
     service::elector::{Elector, Fence},
@@ -179,6 +179,10 @@ pub struct Controller {
     /// What every listener's instance of the service reads. It holds the
     /// same store, and no method of it returns that store.
     shared: Arc<Shared>,
+    /// The one writer of the standby's lag, made with it at the bind: the
+    /// serve hands it to the standby it runs, and a serve that runs none
+    /// drops it unused.
+    lag: LagWriter,
     /// The spec's file source, once [`Controller::spec_file`] has read it:
     /// the serve watches it.
     spec_file: Option<SpecFile>,
@@ -509,9 +513,10 @@ impl Controller {
         // their receivers, as every listener's instance hears them.
         let (stop, stopped) = watch::channel(false);
         let (role, led) = watch::channel(None);
-        // The standby's lag, made once from the configured interval: the
-        // readiness reads the one `Shared` holds.
-        let lag = Arc::new(Lag::new(standby::synced_within(config.load_poll_interval)));
+        // The standby's lag, made once from the configured interval, with
+        // its one writer: the serve hands the writer to the standby it
+        // runs, and `Shared` and the readiness hold the lag to read it.
+        let (lag_writer, lag) = Lag::new(standby::synced_within(config.load_poll_interval));
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
@@ -524,14 +529,13 @@ impl Controller {
             config.controller_id.clone(),
             address.unwrap_or_default(),
             &elector,
-            (stood, stopped, led, lag),
+            (stood, stopped, led, Arc::clone(&lag)),
             (journal.0, journal.1, workers.holder(), monitor.loads()),
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
         )
         .map_err(Error::DecisionThreads)?;
-        let (phase, readiness) =
-            readiness::channel(elector.fence(), steps, Arc::clone(&shared.lag), log);
+        let (phase, readiness) = readiness::channel(elector.fence(), steps, lag, log);
         let shared = Arc::new(shared);
         #[cfg(feature = "discovery")]
         let discovery = config
@@ -569,6 +573,7 @@ impl Controller {
             role,
             store,
             shared,
+            lag: lag_writer,
             spec_file: None,
             listeners,
             admin,
@@ -915,6 +920,7 @@ impl Controller {
             role,
             store,
             shared,
+            lag,
             spec_file,
             listeners,
             admin,
@@ -997,9 +1003,9 @@ impl Controller {
                 "this replica follows its leader while it does not lead"
             );
             // From here this replica is ready as a follower only while
-            // its standby is synced.
-            shared.lag.follow();
-            let standby = Standby::new(Arc::clone(&shared), port);
+            // its standby is synced: the standby's build says so through
+            // the lag's one writer, which it takes.
+            let standby = Standby::new(Arc::clone(&shared), port, lag);
             let standby_stop = stop.subscribe();
             tasks.spawn(async move {
                 standby.run(standby_stop).await;

@@ -364,3 +364,63 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
     let flips = "smg_grand_central_overload_flips_total 0";
     assert!(scrape.lines().any(|line| line == flips), "{scrape}");
 }
+
+/// A running replica's count reads a member's runtime name as the worker
+/// crate does. Under a file that lists one runtime and one zone, a worker
+/// registered in another spelling of that runtime stands inside the list of
+/// engine families. A second worker, of a name and a zone the lists do not
+/// hold, is the one member counted outside each list. One build counts
+/// both lists, so the scrape that counts the second worker's zone has read
+/// both rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_grand_central::service::proto::{
+        register_worker_request::Mode, HealthPolicy, RegisterWorkerRequest, Role, WireMode,
+        WorkerSpec,
+    };
+
+    let name = RuntimeType::Generic.as_str();
+    let lease = tempfile::tempdir().expect("a directory");
+    let listing = format!("{LEAST_LOAD}view:\n  engines: [{name}]\n  zones: [east]\n");
+    let mount = Mount::new(&listing);
+    let replica = start("spec-spelled", &lease, &mount.file());
+    let members = [
+        ("spelled", name.to_uppercase(), ""),
+        ("stray", "another".to_owned(), "west"),
+    ];
+    for (path, runtime, zone) in members {
+        // Its checks off, the worker is ready from its registration.
+        let spec = WorkerSpec {
+            url: format!("http://127.0.0.1:9/{path}"),
+            wire: WireMode::Grpc as i32,
+            role: Role::Single as i32,
+            runtime,
+            zone: zone.to_owned(),
+            models: vec!["model-a".to_owned()],
+            health_policy: Some(HealthPolicy {
+                disabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ask = RegisterWorkerRequest {
+            spec: Some(spec),
+            mode: Mode::Add as i32,
+            wait_ready: false,
+        };
+        // The ask is made until the leader takes it.
+        let registered = until(
+            || async {
+                let mut operator = control(&replica).await?;
+                operator.register_worker(as_operator(ask.clone())).await
+            },
+            Result::is_ok,
+        );
+        registered.await.expect("an answer").expect("registered");
+    }
+    let strays = "smg_grand_central_members_outside_list{list=\"zones\"} 1";
+    let scrape = page(&replica, "/metrics", Some(strays)).await;
+    let one = "smg_grand_central_members_outside_list{list=\"engines\"} 1";
+    assert!(scrape.lines().any(|line| line == one), "{scrape}");
+}

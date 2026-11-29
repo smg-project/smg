@@ -8,6 +8,7 @@ use image::{
 
 use crate::{
     buffer_pool,
+    tracker::{MAX_VIDEO_LONG_SIDE, MIN_VIDEO_LONG_SIDE, VIDEO_LONG_SIDE_FACTOR},
     types::{ImageFrame, ImageSize, VideoClip},
     vision::transforms::{resize_bicubic_torch_aa, round_half_to_even},
     MediaConnectorError,
@@ -30,6 +31,45 @@ pub const RESIZED_KEY: &str = "minimax_media_resized";
 /// video preprocessor config it also decides whether a clip's prompt carries
 /// time stamps: the family's registry entry stamps a clip only under it.
 pub const SGLANG_RESIZE_KEY: &str = "minimax_sglang_resize";
+/// Long-side caps the model's processor gives the `detail` word of a request
+/// (`low`, `auto`, `high`), for an image.
+const IMAGE_DETAIL_LONG_SIDE: [u32; 3] = [672, IMAGE_DEFAULT_LONG_SIDE, 3584];
+/// The same three caps for the frames of a clip.
+const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 2188];
+
+/// The long-side caps a request's own size words give its parts that name
+/// none: of an image, then of a clip's frames. `detail` picks a tier of each
+/// modality (`auto` where absent or empty); a stated `cap` goes ahead of it,
+/// but a cap equal to a modality's default counts as unstated there, as the
+/// model's processor reads it, so one word can bind images and not clips.
+///
+/// `None` leaves the parts of a modality sized as without the words: for the
+/// default itself; for a `detail` the processor refuses (both modalities);
+/// and for a cap outside the bounds held here: an image cap under one patch
+/// cell or over the largest tier, the one the pixel budget is cut for (a
+/// part's own cap is held to neither: it is refused at zero alone), a clip
+/// cap outside the range of a part's own once cut to the patch grid as the
+/// processor cuts it.
+pub fn request_long_sides(detail: Option<&str>, cap: Option<u32>) -> (Option<u32>, Option<u32>) {
+    let tier = match detail {
+        None | Some("" | "auto") => 1,
+        Some("low") => 0,
+        Some("high") => 2,
+        Some(_) => return (None, None),
+    };
+    let stated = |tiers: [u32; 3]| cap.filter(|cap| *cap != tiers[1]).unwrap_or(tiers[tier]);
+    let image = stated(IMAGE_DETAIL_LONG_SIDE);
+    let video = stated(VIDEO_DETAIL_LONG_SIDE);
+    let video = video - video % VIDEO_LONG_SIDE_FACTOR;
+    (
+        (image != IMAGE_DEFAULT_LONG_SIDE
+            && (VIDEO_LONG_SIDE_FACTOR..=IMAGE_DETAIL_LONG_SIDE[2]).contains(&image))
+        .then_some(image),
+        (video != VIDEO_DEFAULT_LONG_SIDE
+            && (MIN_VIDEO_LONG_SIDE..=MAX_VIDEO_LONG_SIDE).contains(&video))
+        .then_some(video),
+    )
+}
 
 #[cfg(test)]
 #[path = "minimax_resize_tests.rs"]

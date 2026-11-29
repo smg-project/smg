@@ -157,9 +157,9 @@ pub use membership_writer::{
     MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Over, Precondition, Remover,
     RowRevision,
 };
-#[cfg(feature = "controller")]
-pub(crate) use object::dial_address;
 pub use object::object;
+#[cfg(feature = "controller")]
+pub(crate) use object::{dial_address, runtime};
 pub use objects::Objects;
 pub use steps::{
     registrant_of, registration_into_store, registration_into_store_keeping_credentials,

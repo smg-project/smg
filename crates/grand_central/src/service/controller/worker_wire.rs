@@ -32,6 +32,7 @@ use crate::{
         Overload, Position, ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts,
         WorkerPatch, WorkerRow, WorkerStatus,
     },
+    worker_host::runtime,
 };
 
 /// A request field the door refuses: its path in the request, and why.
@@ -1042,8 +1043,10 @@ pub(crate) fn rank_registration(
 /// A name is taken as written, so one that holds a blank or a control
 /// character is refused, never mended: the URL, the runtime and each model
 /// id key the store's rows, its pools and its classes. One reading stands
-/// apart: a pair's classes and the encode classes key the runtime as the
-/// worker crate reads a name it knows.
+/// apart, the runtime as the worker crate reads a name it knows. A pair's
+/// classes and the encode classes key it, the controller's store counts
+/// the members outside a list of engine families by it, and a scrape's
+/// family is held to it below.
 ///
 /// A registration of one rank makes the row under its URL. One that states
 /// more is laid a rank at a time ([`rank_registration`]): `rank` is that
@@ -1220,7 +1223,10 @@ fn over(
                 "an interval comes with the scrape flag",
             ));
         }
-        if !signals.scrape_family.is_empty() && signals.scrape_family != facts.engine_kind {
+        // The two are compared as the worker host reads a runtime's name:
+        // the spellings that host knows of one runtime are one family.
+        let family = &signals.scrape_family;
+        if !family.is_empty() && runtime(family) != runtime(&facts.engine_kind) {
             return Err(refused(
                 "spec.signals.scrape_family",
                 "a scrape reads the registration's runtime as its family",

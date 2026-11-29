@@ -582,7 +582,7 @@ fn media_plan_preserves_media_order_and_counts() {
     assert_eq!(plan.count(Modality::Audio), 2);
     assert_eq!(plan.count(Modality::Image), 1);
 
-    let parts = plan.into_parts();
+    let parts = plan.into_parts(false);
     assert_eq!(parts.len(), 3);
     assert!(matches!(
         &parts[0],
