@@ -886,6 +886,13 @@ impl http_body::Body for Gunzipped {
                         this.decoder = None;
                         return Poll::Ready(Some(Err(err.into_inner())));
                     }
+                    // A wire of no byte is a body of no byte, whatever its
+                    // header names: a request with no body is not a broken
+                    // stream.
+                    None if this.sent == 0 => {
+                        this.decoder = None;
+                        return Poll::Ready(None);
+                    }
                     None => {
                         let ended = decoder.try_finish();
                         let rest = std::mem::take(decoder.get_mut());
@@ -947,7 +954,9 @@ impl http_body::Body for Gunzipped {
 /// `Content-Length` headers. The decoded bytes are counted by the limit
 /// the extractor reads a plain body under, so a body that decodes past it
 /// is refused as a plain body over it is, and so is one whose wire crosses
-/// the limit first; a body that is not a gzip stream, one of more than
+/// the limit first; a wire of no byte is read as a body of no byte, so a
+/// request with no body reads what it reads without the header; a body of
+/// one byte or more that is not a gzip stream, one of more than
 /// 64 members, or one that at any point of the read has decoded to more
 /// than 200 times the wire read so far plus 1 MiB (a body within that as a
 /// whole too, where its first reads decode past it), fails that read, see
@@ -1627,7 +1636,7 @@ mod tests {
 
     /// A body that is not the gzip stream its header names (plain text, a
     /// stream cut short, a stream whose checksum does not match, a stream
-    /// with bytes behind its end, no byte at all) is a 400 that says so.
+    /// with bytes behind its end) is a 400 that says so.
     #[tokio::test]
     async fn a_body_that_is_not_the_gzip_stream_its_header_names_is_a_400_that_says_so() {
         let whole = gzip(br#"{"value":0.5,"name":"x"}"#);
@@ -1645,7 +1654,6 @@ mod tests {
                 "more bytes than a head behind its end",
                 [&whole[..], b"0123456789abcdef"].concat(),
             ),
-            ("an empty body", Vec::new()),
         ] {
             let (status, body) = extract_encoded(&["gzip"], body)
                 .await
@@ -1661,6 +1669,19 @@ mod tests {
                 "{what}: {body}"
             );
         }
+    }
+
+    /// A wire of no byte under `gzip` is a body of no byte, not a broken
+    /// stream: it reads the answer an empty plain body reads, the 400 of a
+    /// body that is no JSON, so a request that names the coding and sends
+    /// no body is refused for the body it lacks and for nothing else.
+    #[tokio::test]
+    async fn a_gzip_body_of_no_byte_reads_the_answer_of_an_empty_plain_body() {
+        let plain = extract("application/json", "").await.err();
+        let (status, body) = plain.clone().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_json", "{body}");
+        assert_eq!(extract_encoded(&["gzip"], Vec::new()).await.err(), plain);
     }
 
     /// A member of a gzip stream costs the gateway a decoder however few

@@ -126,8 +126,9 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   MessageContent`), so `error.code` and `error.param` are the field's.
 - `ValidatedJson` reads a body under `Content-Encoding: gzip` (or `x-gzip`; `identity` beside it
   is no coding): the body is decoded as it is read, the decoded bytes are held to the limit a
-  plain body is held to (a body that decodes past it is the `413` of a plain body over it), and a
-  body that is not a gzip stream is a `400` (`error.code` `json_parse_error`, the decoder's reason
+  plain body is held to (a body that decodes past it is the `413` of a plain body over it), a body
+  of no byte is read as an empty body (the answer of an empty plain body), and a body of one byte
+  or more that is not a gzip stream is a `400` (`error.code` `json_parse_error`, the decoder's reason
   in the message), as is a body of more than 64 gzip members (each costs a decoder however few
   bytes it holds) and one that at any point of the read has decoded to more than 200 times the
   wire read so far plus 1 MiB, a body within that as a whole too where its first reads decode

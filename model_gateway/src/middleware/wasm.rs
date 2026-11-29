@@ -55,7 +55,10 @@ pub async fn wasm_middleware(
         .map(|r| r.0.clone())
         .unwrap_or_else(|| generate_request_id(request.uri().path()));
 
-    let request = match run_request_hook(wasm_manager, request, &request_id).await {
+    // The payload limit of the edge, where it counts the bytes of the wire:
+    // the hook holds what it decodes of a body to it.
+    let limit = app_state.context.router_config.max_payload_size;
+    let request = match run_request_hook(wasm_manager, request, &request_id, limit).await {
         RequestHook::Run(request) => request,
         RequestHook::RunUnhooked(request) => return next.run(request).await,
         RequestHook::Answer(response) => return response,
@@ -82,11 +85,17 @@ enum RequestHook {
 /// and body as the modules before it left them, and the request put back
 /// together with the modifications and its original extensions. A body
 /// under `Content-Encoding: gzip` alone is decoded first, so the modules are
-/// shown the decoded bytes, no `Content-Encoding` and the decoded length.
+/// shown the decoded bytes, no `Content-Encoding`, the decoded length and no
+/// transfer encoding. The edge counts the bytes of the wire against
+/// `max_payload_size`, so the decoded bytes are counted here: such a body is
+/// read within the smaller of that limit and the manager's, and one that
+/// decodes past the payload limit is the 413 the JSON extractor answers
+/// where no module is attached, before a module is shown it.
 async fn run_request_hook(
     wasm_manager: &WasmModuleManager,
     request: Request<Body>,
     request_id: &str,
+    max_payload_size: usize,
 ) -> RequestHook {
     let attach_point = WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest);
     let modules = match wasm_manager.get_modules_by_attach_point(attach_point.clone()) {
@@ -127,7 +136,16 @@ async fn run_request_hook(
     let mut headers = parts.headers;
     let extensions = parts.extensions;
 
-    let max_body_size = wasm_manager.get_max_body_size();
+    let cap = wasm_manager.get_max_body_size();
+    // The edge counts a body by its wire, so what a gzip body decodes to is
+    // counted here alone: where the payload limit is the smaller bound, the
+    // decoded body is read under it.
+    let under_payload_limit = decoded && max_payload_size <= cap;
+    let max_body_size = if under_payload_limit {
+        max_payload_size
+    } else {
+        cap
+    };
     let mut body_replaced = false;
     // The hook reads the body ahead of the request-body deadline layer, so it
     // reads it under that layer's upload wait. The bytes it hands on are in
@@ -136,9 +154,14 @@ async fn run_request_hook(
     let mut body_bytes = match axum::body::to_bytes(body, max_body_size).await {
         Ok(bytes) => bytes.to_vec(),
         Err(e) if super::body_timeout::crossed_payload_limit(&e) => {
-            // The edge limit or the WASM cap: the gateway's answer for a body
-            // over a limit, not a read failure.
+            // A body over a limit, not a read failure: the payload limit,
+            // crossed by the wire at the edge or by the decoded bytes here,
+            // or the WASM cap. A decoded body held to the payload limit reads
+            // the refusal of the edge, as it does where no module is attached.
             warn!("Request body over the limit before WASM processing: {}", e);
+            if under_payload_limit {
+                return RequestHook::Answer(super::body_timeout::request_body_too_large_response());
+            }
             return RequestHook::Answer(error::create_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 super::body_timeout::REQUEST_BODY_TOO_LARGE,
@@ -159,9 +182,7 @@ async fn run_request_hook(
         }
     };
     if decoded {
-        // The modules are shown a plain request: its length is the decoded
-        // body's, as the request that goes on declares it.
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body_bytes.len()));
+        frame_decoded(&mut headers, body_bytes.len());
     }
 
     // Pre-compute strings once before the loop to avoid repeated allocations
@@ -403,6 +424,16 @@ fn frame_body(headers: &mut HeaderMap, len: usize, body_replaced: bool) {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     }
     headers.remove(header::TRANSFER_ENCODING);
+}
+
+/// The framing of a gzip body the hook decoded, set before the first module
+/// is shown the request: the decode took away the coding and the length of
+/// the wire, and the decoded body is held in memory, so the modules are
+/// shown what goes on where none of them replaces the body, see
+/// [`frame_body`]: its length where it holds bytes, none where it holds
+/// none, and no transfer encoding.
+fn frame_decoded(headers: &mut HeaderMap, len: usize) {
+    frame_body(headers, len, false);
 }
 
 /// The wall clock in milliseconds since the epoch, as the modules read it.
