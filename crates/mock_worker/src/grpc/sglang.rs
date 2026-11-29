@@ -784,12 +784,16 @@ impl SglangEncoder for MockScheduler {
                 req.modality
             )));
         };
-        // The engine's encoder takes a request of one or two parts, one a
-        // modality, and the host of the prefill worker a part is handed to.
-        if !(1..=2).contains(&req.num_parts) || req.part_idx >= req.num_parts {
+        // The engine's encoder takes one part of a request's parts under an
+        // index below their count (a gateway sends one part for each modality
+        // an encoder holds media of), and the host of the prefill worker a
+        // part is handed to. The engine also holds the count to its bound of
+        // images, or to two where that is smaller: the mock holds no such
+        // bound and takes a count above it.
+        if req.part_idx >= req.num_parts {
             return Err(Status::invalid_argument(format!(
-                "mock-worker: an encode request is one part of its request's one or two parts, \
-                 got part {} of {}",
+                "mock-worker: an encode request is one part of its request's parts, numbered \
+                 below their count, got part {} of {}",
                 req.part_idx, req.num_parts
             )));
         }
@@ -2181,9 +2185,11 @@ mod tests {
     }
 
     /// The encode role's `Encode` takes one part of a request's media and
-    /// counts it; a part the engine's encoder would refuse is refused and not
-    /// counted; `Generate` belongs to the pair and the two other calls of
-    /// the encoder service are not served.
+    /// counts it, under every index below the request's count of parts; a
+    /// part with no request id, no media, another modality, no prefill host
+    /// or an index at or above the count is refused and not counted;
+    /// `Generate` belongs to the pair and the two other calls of the encoder
+    /// service are not served.
     #[tokio::test]
     async fn an_encode_worker_takes_one_part_of_a_requests_media() {
         let (encode, _stop) = MockScheduler::for_tests(
@@ -2217,6 +2223,24 @@ mod tests {
             .unwrap_or_else(|status| panic!("modality {modality:?} is accepted: {status:?}"));
         }
         assert_eq!(encode.ops.status()["encodes"], 4);
+        // Media split over several encoders reaches each as one part of the
+        // request's parts: every index below the count is taken, whatever
+        // the count.
+        for (part_idx, num_parts) in [(0, 2), (1, 2), (0, 3), (2, 3)] {
+            SglangEncoder::encode(
+                &encode,
+                Request::new(enc::EncodeRequest {
+                    part_idx,
+                    num_parts,
+                    ..part.clone()
+                }),
+            )
+            .await
+            .unwrap_or_else(|status| {
+                panic!("part {part_idx} of {num_parts} is accepted: {status:?}")
+            });
+        }
+        assert_eq!(encode.ops.status()["encodes"], 8);
         for refused in [
             enc::EncodeRequest {
                 req_id: String::new(),
@@ -2239,7 +2263,12 @@ mod tests {
                 ..part.clone()
             },
             enc::EncodeRequest {
+                num_parts: 0,
+                ..part.clone()
+            },
+            enc::EncodeRequest {
                 num_parts: 3,
+                part_idx: 3,
                 ..part.clone()
             },
         ] {
@@ -2250,7 +2279,7 @@ mod tests {
         }
         assert_eq!(
             encode.ops.status()["encodes"],
-            4,
+            8,
             "a refused part is not counted"
         );
         let generate = encode

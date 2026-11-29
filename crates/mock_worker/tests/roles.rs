@@ -1227,8 +1227,10 @@ async fn a_disaggregated_worker_takes_a_room_of_zero_on_the_sglang_wire() {
 
 /// The SGLang wire's encode worker serves the engine's encoder service on
 /// the scheduler's port: the gateway's client for that wire hands it one
-/// part of a request's media references and reads its acceptance; a part
-/// the engine's encoder would refuse is refused.
+/// part of a request's media references, under any index below the
+/// request's count of parts, and reads its acceptance; a part with no
+/// request id, no media, another modality, no prefill host or an index at
+/// or above the count is refused.
 #[tokio::test]
 async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gateways_client() {
     let client = start_sglang(Role::Encode).await.expect("the worker starts");
@@ -1256,6 +1258,24 @@ async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gat
         )
         .await
         .expect("a part that names no modality is an image part");
+    // Media split over several encoders reaches each as one part of the
+    // request's parts: every index below the count is taken, whatever the
+    // count.
+    for (part_idx, num_parts) in [(1, 2), (0, 3), (2, 3)] {
+        client
+            .encode_native(
+                sg_enc::EncodeRequest {
+                    part_idx,
+                    num_parts,
+                    ..part.clone()
+                },
+                bound,
+            )
+            .await
+            .unwrap_or_else(|status| {
+                panic!("part {part_idx} of {num_parts} is accepted: {status:?}")
+            });
+    }
     for refused in [
         sg_enc::EncodeRequest {
             req_id: String::new(),
@@ -1278,7 +1298,12 @@ async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gat
             ..part.clone()
         },
         sg_enc::EncodeRequest {
+            num_parts: 0,
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
             num_parts: 3,
+            part_idx: 3,
             ..part.clone()
         },
     ] {
