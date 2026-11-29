@@ -145,7 +145,7 @@ impl Engine {
         if !self.keyed[slot(facts.phase)] {
             return None;
         }
-        let (entry, index, profile) = self.resolve(facts.model, facts.phase)?;
+        let (entry, index, profile) = self.resolve_of(facts, facts.phase)?;
         let Entry {
             binding,
             glob: _,

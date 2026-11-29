@@ -35,6 +35,7 @@ use crate::engine::{
     decision::Decision,
     decision_engine::{AlonePick, DecideOutcome, Request, RequestMaker},
     explain::{shadow::Shadowed, DecisionRecord, SampleCount},
+    framework::Engine,
     records,
     view::Phase,
 };
@@ -113,9 +114,11 @@ fn made_and_counted(
     written: Option<&(DecideOutcome, bool)>,
     shadow: Option<Shadowed>,
 ) {
-    let asked = (request.facts.model, request.facts.phase);
+    // The binding the decision ran under: the one the request resolves to.
+    let facts = &request.facts;
     let id = found_by(maker, request.id);
-    counted(own, id, asked, at, written, shadow);
+    let binding = |engine: &Engine| engine.binding_position_of(facts, facts.phase);
+    counted(own, id, binding, at, written, shadow);
 }
 
 /// A noted place's step toward a sample ([`super::single::noted`]): the
@@ -147,25 +150,30 @@ fn asked_and_counted(
     written: Option<&(DecideOutcome, bool)>,
 ) {
     let id = found_by(maker, maker.request_id(&own.document.spec));
-    counted(own, id, (maker.model(), Phase::Single), at, written, None);
+    // A place is its model's alone: one binding takes its every request.
+    let binding = |engine: &Engine| engine.binding_position(maker.model(), Phase::Single);
+    counted(own, id, binding, at, written, None);
 }
 
-/// [`whole`] and [`noted`] behind their test of the document. Out of line:
-/// no decision of a document that keeps no sample runs it.
+/// [`whole`] and [`noted`] behind their test of the document. `binding`
+/// answers the position of the binding the decision ran under, and is
+/// asked for a decision that is kept alone. Out of line: no decision of a
+/// document that keeps no sample runs it.
 #[cold]
 #[inline(never)]
 fn counted(
     own: Loaded<'_, '_>,
     id: &[u8],
-    asked: (&str, Phase),
+    binding: impl FnOnce(&Engine) -> Option<u32>,
     at: Instant,
     written: Option<&(DecideOutcome, bool)>,
     shadow: Option<Shadowed>,
 ) {
     let Some((decided, _)) = written else { return };
     if nth(own, id, Some(&decided.decision)) {
-        own.document
-            .keep_sample(id, asked, at, &decided.decision, shadow);
+        let document = own.document;
+        let binding = binding(document.spec.engine());
+        document.keep_sample(id, binding, at, &decided.decision, shadow);
     }
 }
 
@@ -198,8 +206,9 @@ pub(super) fn place(
     let worker = members.workers().get(position);
     if let Some((worker, &named)) = worker.zip(records.ids().get(position)) {
         let decision = pick.decision(named, records::worker_rank(worker.as_ref()));
-        let asked = (maker.model(), Phase::Single);
-        document.keep_sample(id, asked, clock(), &decision, None);
+        let engine = document.spec.engine();
+        let binding = engine.binding_position(maker.model(), Phase::Single);
+        document.keep_sample(id, binding, clock(), &decision, None);
     }
 }
 

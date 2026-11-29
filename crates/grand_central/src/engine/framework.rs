@@ -16,6 +16,7 @@
 //! - `pair_pools`: a pair's two pools and the table of the classes that pair.
 //! - `places`: a request held to places of its pool.
 //! - `profiles`: the engine's profiles, as the engine answers for them.
+//! - `request_match`: a binding that asks more of a request than its model and its phase.
 //! - `vetoed`: what a decision does when the overload veto leaves it no worker.
 
 use std::{
@@ -76,6 +77,7 @@ pub(crate) mod pair_classes;
 mod pair_pools;
 mod places;
 mod profiles;
+mod request_match;
 mod vetoed;
 
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
@@ -85,6 +87,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Issuing, Stood};
 pub use keyed::PoolRows;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
+pub(crate) use request_match::RequestMatch;
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -5421,6 +5424,12 @@ struct ByModel {
     /// The places of the other bindings, in the document's order: each
     /// one's pattern is a prefix, a suffix or every id.
     patterns: Box<[usize]>,
+    /// What each binding asks of a request beside its model and its phase,
+    /// in the document's order, under a document that states such a field
+    /// ([`Engine::match_requests`]): the table then holds no place, and a
+    /// lookup's miss asks the bindings by this list. Empty under every
+    /// other document.
+    asked: Box<[RequestMatch]>,
 }
 
 impl ByModel {
@@ -5455,6 +5464,7 @@ impl ByModel {
             ids: by_id,
             places: ids.iter().map(|&(_, at)| at).collect(),
             patterns: patterns.into_iter().map(|(at, _)| at).collect(),
+            asked: Box::default(),
         }
     }
 
@@ -5464,7 +5474,28 @@ impl ByModel {
     /// So the bindings read are the ones that name `model` whole and the
     /// patterns', by turns in the document's order, up to the first that
     /// matches: each is a binding the walk reads too, in the walk's order.
+    ///
+    /// Where the table holds no binding that matches, the answer is a
+    /// miss's ([`Self::unasked`]): `None` under a document whose table
+    /// holds every binding.
     fn find(&self, bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
+        self.find_or(bindings, model, phase, || {
+            self.unasked(bindings, model, phase)
+        })
+    }
+
+    /// [`Self::find`] with the answer of a miss stated by its caller: a
+    /// question asked of a model alone and a request's are answered apart
+    /// where the document states a request field. `miss` is called where
+    /// the table holds no binding that matches, and nowhere else.
+    #[inline(always)]
+    fn find_or(
+        &self,
+        bindings: &[Entry],
+        model: &str,
+        phase: Phase,
+        miss: impl FnOnce() -> Option<usize>,
+    ) -> Option<usize> {
         let own = self.ids.get(model);
         let mut own = own.map_or(&[][..], |of_id| &self.places[of_id.clone()]);
         let mut patterns = &self.patterns[..];
@@ -5480,7 +5511,7 @@ impl ByModel {
                     patterns = rest;
                     (pattern, false)
                 }
-                (_, None) => return None,
+                (_, None) => return miss(),
             };
             let entry = &bindings[at];
             // A binding of the id names the model whole: its phase list is
@@ -6624,7 +6655,7 @@ impl Engine {
                     self.marks[usize::from(index)],
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| self.asked_reads(model, phase));
         match phase {
             Phase::Decode | Phase::Encode => {
                 let (needs, pair) = self.pair_side(model, phase);
@@ -6950,15 +6981,15 @@ impl Engine {
     /// order nor the pair's rule. The union feeds over where an earlier
     /// binding with fewer needs shadows a later one.
     ///
-    /// A binding's row is its live and shadow stages and its sessions rule,
-    /// for each phase it covers. A pair's decode profile is a decode row of the
+    /// A binding's row is its live and shadow stages, its sessions rule and
+    /// the fact of a request its `match` reads, for each phase it covers. A pair's decode profile is a decode row of the
     /// pair binding's glob, whichever binding a decode lookup resolves to,
     /// and an `epd` pair's encode profile an encode row of it the same way.
     /// Two bindings of one glob write one row a phase.
     pub fn needs_rows(&self) -> Vec<(&str, Phase, Needs)> {
         let mut rows: Vec<(&str, Phase, Needs)> = Vec::new();
         let mut held: HashMap<(&str, Phase), usize> = HashMap::new();
-        for entry in &self.bindings {
+        for (at, entry) in (0..).zip(&self.bindings) {
             let binding = &entry.binding;
             let covers = |phase| binding.phases.is_empty() || binding.phases.contains(&phase);
             let own = |phase| {
@@ -6970,9 +7001,12 @@ impl Engine {
             for phase in PHASES {
                 let mut needs = Needs::default();
                 if let Some(own) = own(phase).filter(|_| covers(phase)) {
+                    // With the fact of a request the binding's `match`
+                    // reads, where it states one.
                     needs = own
                         .or(self.shadow_needs(binding, phase))
-                        .or(session_needs(binding, phase));
+                        .or(session_needs(binding, phase))
+                        .or(self.asked_needs_at(at));
                 }
                 // The decode side of every pair this binding's prefill
                 // lookup starts, and the encode side of an `epd` pair, each
@@ -7581,7 +7615,7 @@ impl Engine {
         if rows < self.written_least || !facts.affinity.is_empty() {
             return None;
         }
-        let (entry, index, _) = self.resolve(facts.model, facts.phase)?;
+        let (entry, index, _) = self.resolve_of(facts, facts.phase)?;
         let at = usize::from(index);
         if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
             return None;
@@ -7731,7 +7765,7 @@ impl Engine {
         if facts.attempt != 0 || !facts.tried.is_empty() || places::stated(cx) {
             return None;
         }
-        let (entry, ..) = self.resolve(facts.model, facts.phase)?;
+        let (entry, ..) = self.resolve_of(facts, facts.phase)?;
         let rule = entry.binding.sessions.as_ref()?;
         let key = facts.session();
         let free = [WorkerId(0); 2];
@@ -7857,7 +7891,7 @@ impl Engine {
         if !column_fits(facts.affinity, candidates) {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         }
-        let Some((entry, index, profile)) = self.resolve(facts.model, facts.phase) else {
+        let Some((entry, index, profile)) = self.resolve_of(facts, facts.phase) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         let Entry {

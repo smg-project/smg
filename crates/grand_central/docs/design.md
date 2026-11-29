@@ -196,8 +196,9 @@ pub struct BindingSpec {
 pub struct Match {
     pub model: String,     // an exact id, `prefix*`, `*suffix` or `*`
     pub phase: Vec<Phase>, // single, prefill, decode, encode; empty covers every phase
-    // tenant, priority, header, prompt_tokens and labels are in the schema; a document that
-    // sets one is refused as not in this build (an empty `labels` list sets none)
+    pub prompt_tokens: Option<Bounds<u32>>, // the prompt's size, a closed range (section 14)
+    // tenant, priority, header and labels are in the schema; a document that sets one is
+    // refused as not in this build (an empty `labels` list sets none)
 }
 ```
 
@@ -206,6 +207,16 @@ The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them o
 id. Of any other it keeps a table of the ids its bindings name: a request's id finds its own
 bindings there. The engine then reads those bindings and the patterns' alone, in document order,
 up to the first that matches.
+
+A binding may also state the prompt's size (`prompt_tokens`). It then takes a request where every
+field it states holds, and the first binding that takes a request decides it. The engine of a
+document that states the field keeps a table with no place in it. Each lookup misses that table,
+as the lookup of a model no binding names does, and the miss reads the bindings in document order
+with the request's facts. A lookup that finds its binding under any other document runs none of
+that, so such a document pays nothing for the field. A host also asks some things of a model
+alone. They are answered where one binding takes the model's every request. Where the model's
+first binding states the size, `needs_for` answers the union over the bindings its requests can
+take, and `place_for` says that no pick alone decides the place.
 
 ### 3.2 Two documents
 
@@ -4469,7 +4480,8 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by tenant, priority, header, prompt size, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
+| Bindings by prompt size (`match.prompt_tokens`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key or shadow, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states the field beside one of those is refused as not in this build, by the path of what stands beside it |
+| Bindings by tenant, priority, header, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
 | `canary`, `override: allowed`, an `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
 | The ten presets and the conversion from routing settings | **[built]** | |

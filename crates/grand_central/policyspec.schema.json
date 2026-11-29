@@ -1485,7 +1485,7 @@
           ]
         },
         "prompt_tokens": {
-          "description": "The request's prompt token count, as a closed range.",
+          "description": "The request's prompt size, as a closed range: the count of its\ntoken ids, and for a request of text alone its text's bytes over\nfour.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_uint32"

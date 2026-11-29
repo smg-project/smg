@@ -847,7 +847,9 @@ pub struct Match {
     /// A request header, present or holding one of the values.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<HeaderMatch>,
-    /// The request's prompt token count, as a closed range.
+    /// The request's prompt size, as a closed range: the count of its
+    /// token ids, and for a request of text alone its text's bytes over
+    /// four.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<Bounds<u32>>,
     /// Registration labels the binding is restricted to.

@@ -7,6 +7,7 @@ mod lent_ring_shadows;
 mod pair;
 mod prompt_entry;
 mod request;
+mod request_match;
 mod target;
 
 use std::{

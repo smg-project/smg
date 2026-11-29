@@ -219,16 +219,57 @@ bindings:
 
 Here a model whose id starts with `batch-` uses the `batch` profile. Every other model uses `chat`.
 
-A binding matches a request on two fields:
+A binding matches a request on three fields:
 
 | Field | What it takes | Default |
 |---|---|---|
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.phase` | A list of `single`, `prefill`, `decode` and `encode`. | Empty: every phase |
+| `match.prompt_tokens` | The prompt's size, from `min` to `max`. Write one bound or both. | Unset: every size |
+
+A binding takes a request when every field it states holds. The first binding that takes a request decides it, and a later one is not read. A request that no binding takes is declined, as a request for a model that no binding names is.
 
 An empty `bindings` list works with one profile. That profile then serves every model under the plan `single`.
 
-A binding holds more than its match. The sections below cover `overload`, `sessions`, `routing_key`, `shadow` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+A binding holds more than its match. The sections below cover the prompt's size, `overload`, `sessions`, `routing_key`, `shadow` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+
+### The prompt's size
+
+A binding can take requests by the size of their prompt.
+
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  long:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+  short:
+    filter: [healthy, not-tried]
+    pick: round-robin
+bindings:
+  - match: { model: "chat-*", prompt_tokens: { min: 4096 } }
+    profile: long
+  - match: { model: "chat-*" }
+    profile: short
+```
+
+Here a `chat-` request with a prompt of 4096 tokens or more uses `long`. Every other `chat-` request uses `short`.
+
+- Both bounds are inclusive. A bound left out is open: `{ min: 4096 }` has no upper bound.
+- The size is the count of the request's token ids, or the count its host states. A request of text alone is sized by its text's bytes over four. A request with no prompt has size 0.
+- A spec that states the field makes its host read the size of every request. A spec without it costs a request nothing more.
+- The engine makes a whole decision for a model whose first binding states the field. A host that asks for one pick of a picker gets none for that model.
+
+In this build a spec that states `match.prompt_tokens` is refused where it also holds one of these:
+
+| Beside the field | The refusal names |
+|---|---|
+| A binding under `pd-pair` or `epd`. | `bindings[N].plan` |
+| A binding with a `routing_key`. | `bindings[N].routing_key` |
+| A binding with `sessions`. | `bindings[N].sessions` |
+| A binding with a `shadow`. | `bindings[N].shadow` |
+| A profile with `prefix-affinity`, `warmup-slice` or `consistent-hash`. | `profiles.NAME` |
 
 ### Overload
 
@@ -544,7 +585,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | Field | What is refused | Its shape |
 |---|---|---|
 | `match.tenant` | Any value. | A tenant id. |
-| `match.priority`, `match.prompt_tokens` | Any bounds. | `min` and `max`. |
+| `match.priority` | Any bounds. | `min` and `max`. |
 | `match.header` | Any matcher. | `name` and `values`. |
 | `match.labels` | A list that is not empty. | Each label once. |
 | `canary` | Any block. | A `profile`, and exactly one of `percent` (1 to 100), `tenants` or `header`. |

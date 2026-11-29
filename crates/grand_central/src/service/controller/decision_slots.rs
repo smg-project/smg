@@ -474,11 +474,17 @@ impl Shared {
             let mut samples = seats[index].lock();
             // The record names the binding its decision ran under, as the
             // in-process door's does: a decode call's is its pair's,
-            // whatever phase its frame states.
+            // whatever phase its frame states. Any other is the one its
+            // request resolved to, by the facts its frame states: they are
+            // read again here, where the decision's own stand no more.
             let request = &taken.request;
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position(request.model()),
-                None => engine.binding_position(request.model(), request.phase()),
+                None => {
+                    let mut lists = wire::Lists::default();
+                    let read = lists.of(request);
+                    engine.binding_position_of(&request.facts(&read, 0, 0), request.phase())
+                }
             };
             let asked = (taken.now, taken.gateway, request.id());
             samples.push(answer.0, binding, asked, &answer.1, None, [None; 2]);
