@@ -890,6 +890,46 @@ mod tests {
         }
     }
 
+    /// The two roads of a wire write the same bytes: the tables' walk, which
+    /// every core runs for `float16` and a core without the vector unit for
+    /// `bfloat16`, and the road the wire picks on this host, over a batch of
+    /// two images whose grids pad, inside a patch and by whole patches.
+    #[test]
+    fn the_tables_walk_writes_the_wire_of_the_picked_road() {
+        let small = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(28, 14, generated_bytes(28 * 14 * 3, 3)).unwrap(),
+        );
+        let large = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(60, 40, generated_bytes(60 * 40 * 3, 7)).unwrap(),
+        );
+        let params = params_with_a_budget_of_three_patches();
+        let patch = params.patch_size;
+        let dtypes = [EncoderDtype::BFloat16, EncoderDtype::Float16];
+        let narrow: [fn(f32) -> u16; 2] = [f32_to_bf16_bits, f32_to_f16_bits];
+        for (dtype, narrow) in dtypes.into_iter().zip(narrow) {
+            let levels = normalized_levels(&params.mean, &params.std)
+                .map(|channel| channel.map(|level| narrow(level).to_le_bytes()));
+            let mut by_tables = Vec::new();
+            let mut padded = 0;
+            for image in [&small, &large] {
+                let (width, height) = image.dimensions();
+                let cfg = params.compute_resize_config(width as usize, height as usize);
+                append_patches(image, &cfg, patch, None, |rgb, size, grid| {
+                    let mut cells = vec![[0x55u8; 2]; grid.0 * grid.1 * 3 * patch * patch];
+                    write_wire_patches(rgb, size, grid, patch, &levels, &mut cells);
+                    by_tables.extend_from_slice(cells.as_flattened());
+                    padded += usize::from(grid.0 * patch > size.0 || grid.1 * patch > size.1);
+                })
+                .unwrap();
+            }
+            assert_eq!(padded, 2, "{dtype}: both grids reach beyond their image");
+            let picked = preprocess_wire(params, &[&small, &large], None, dtype)
+                .unwrap()
+                .unwrap();
+            assert!(picked.encoder_input.write_as(dtype) == by_tables, "{dtype}");
+        }
+    }
+
     /// The norm the wire names gives every level it carries: narrowed to
     /// `bfloat16` or to `float16`, each of the 256 levels of each channel is
     /// the reference's level narrowed, under the family's mean and std of 0.5.

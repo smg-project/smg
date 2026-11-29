@@ -341,8 +341,7 @@ impl PatchGrid {
         // chunk iterators below would end early and leave cells of `dst` as
         // they were, where an index per row would stop the request.
         assert!(
-            rgb.len() == image_w * image_h * 3
-                && dst.len() == grid_w * grid_h * 3 * patch * patch * 2,
+            rgb.len() == image_w * image_h * 3 && dst.len() == self.cells() * 2,
             "a patch grid over slices of other lengths than its layout's"
         );
         if patch == 0 {
