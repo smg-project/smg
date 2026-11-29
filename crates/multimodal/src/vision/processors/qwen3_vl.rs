@@ -534,10 +534,12 @@ mod tests {
     }
 
     /// The reference tests a clip's volume with the frame count rounded half
-    /// to even to the temporal patch, so five, nine, thirteen and twenty-five
-    /// frames count as four, eight, twelve and twenty-four and these clips
-    /// keep the size the reference keeps. Seven and seventeen frames round up
-    /// on both sides. The sizes are the reference's own `smart_resize`.
+    /// to even to the temporal patch, so five, nine, thirteen, seventeen and
+    /// twenty-five frames count as four, eight, twelve, sixteen and
+    /// twenty-four and these clips keep the size the reference keeps. Seven
+    /// frames round up on both sides. Seventeen frames of 1920 x 1080 are
+    /// over the budget by sixteen and by eighteen, so that size was already
+    /// equal. The sizes are the reference's own `smart_resize`.
     #[test]
     fn a_frame_count_one_above_a_multiple_of_four_takes_the_references_volume() {
         let processor = Qwen3VLProcessor::new();
@@ -545,6 +547,7 @@ mod tests {
             (13, 1080, 1920, (1088, 1920)),
             (9, 1440, 2048, (1440, 2048)),
             (25, 800, 1280, (800, 1280)),
+            (17, 1080, 1440, (1088, 1440)),
             (7, 1080, 1920, (1088, 1920)),
             (17, 1080, 1920, (896, 1600)),
         ] {
