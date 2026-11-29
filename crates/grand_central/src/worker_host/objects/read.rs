@@ -210,6 +210,22 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// What `read` reads off the worker object that stands for the row
+    /// `row`: an operator's read of what a decision reads of the object.
+    /// `None` where no object stands for the row. Under the entries' lock
+    /// and in no turn: no row is built, and `read` must not ask the
+    /// holder.
+    #[cfg(feature = "controller")]
+    pub(crate) fn read_object<T>(
+        &self,
+        row: WorkerId,
+        read: impl FnOnce(&dyn Worker) -> T,
+    ) -> Option<T> {
+        let held = self.held.read();
+        let (_, laid) = held.objects.get(&row)?;
+        Some(read(laid.object.as_ref()))
+    }
+
     /// The holder's turn for a first copy, with the statuses the journal
     /// told: one read of `store`, inside the turn. Every writer of a row's
     /// facts holds the turn, so the objects state each row the journal

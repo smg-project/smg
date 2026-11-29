@@ -1888,6 +1888,23 @@ impl MemoryStore {
         self.workers.lock().rows.contains_key(&id)
     }
 
+    /// How many gateways hold a standing veto on each worker at `now`: one
+    /// pass over the vetoes in one hold of the health lock, for an
+    /// operator's read of the rows' health. A veto stands until its
+    /// instant, as a decision's mask reads it. A worker no gateway vetoes
+    /// is in no entry.
+    #[cfg(feature = "controller")]
+    pub(crate) fn vetoing(&self, now: Instant) -> FxHashMap<WorkerId, u32> {
+        let health = self.health.lock();
+        let mut vetoing = FxHashMap::default();
+        for ((_, worker), until) in &health.vetoes {
+            if *until > now {
+                *vetoing.entry(*worker).or_insert(0) += 1;
+            }
+        }
+        vetoing
+    }
+
     /// One membership write this replica's worker objects decided, applied
     /// as their holder tells it: a leader's side of [`Self::follow`], over
     /// the one body ([`Self::decided`]). The holder decided the change over

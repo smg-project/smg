@@ -169,15 +169,15 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
         "{}",
         refused.message()
     );
-    let health = control
-        .get_snapshot(snapshot(&[Slice::Workers, Slice::Health]))
+    let sessions = control
+        .get_snapshot(snapshot(&[Slice::Workers, Slice::Sessions]))
         .await
         .expect_err("refused");
     assert_eq!(
-        (health.code(), health.message()),
+        (sessions.code(), sessions.message()),
         (
             Code::Unimplemented,
-            "slices: this build does not serve SLICE_HEALTH: it serves SLICE_WORKERS, SLICE_SPEC"
+            "slices: this build does not serve SLICE_SESSIONS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC"
         )
     );
     let plain = proto::SnapshotRequest {
@@ -238,11 +238,11 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
         )
     );
     // A request refused by its field is refused by it, with no place.
-    let health = control
-        .get_snapshot(snapshot(&[Slice::Health]))
+    let sessions = control
+        .get_snapshot(snapshot(&[Slice::Sessions]))
         .await
         .expect_err("refused");
-    assert_eq!(health.code(), Code::Unimplemented);
+    assert_eq!(sessions.code(), Code::Unimplemented);
     // So is the spec slice of a controller with no spec source: the
     // source is read ahead of the turn.
     let spec = control
@@ -651,4 +651,70 @@ async fn a_snapshot_tells_a_rows_age_at_the_call() {
         (least..=most).contains(&age),
         "an age of {age} ms, outside {least} to {most} ms"
     );
+}
+
+/// The leader serves the health and the loads of the rows its door
+/// registered, each under its worker row's id. A worker made ready and
+/// under an overload verdict reads both bits, as a decision reads its
+/// object. The load monitor holds no report here: no sample is told.
+#[tokio::test]
+async fn the_leader_serves_the_health_and_the_loads_of_its_rows() {
+    use proto::snapshot_request::Slice;
+
+    use crate::engine::view::WorkerId;
+
+    let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
+    elector.lead_at(Instant::now());
+    service.shared.store.set_term(1);
+    let spec = proto::WorkerSpec {
+        url: "grpc://10.0.0.5:8000".to_owned(),
+        wire: proto::WireMode::Grpc as i32,
+        role: proto::Role::Single as i32,
+        models: vec!["model-a".to_owned()],
+        ..Default::default()
+    };
+    let request = proto::RegisterWorkerRequest {
+        spec: Some(spec),
+        ..Default::default()
+    };
+    service
+        .register_worker(from("operator-a", request))
+        .await
+        .expect("registered");
+    let slices = [Slice::Workers, Slice::Health, Slice::Loads];
+    let registered = service
+        .get_snapshot(snapshot(&slices))
+        .await
+        .expect("served")
+        .into_inner();
+    let [row] = registered.workers.as_slice() else {
+        panic!("one row: {:?}", registered.workers);
+    };
+    let [health] = registered.health.as_slice() else {
+        panic!("one health row: {:?}", registered.health);
+    };
+    assert_eq!(
+        (health.worker_id, health.health, health.vetoing_gateways),
+        (row.id, 0, 0),
+        "registered and not ready"
+    );
+    assert!(registered.loads.is_empty() && !registered.truncated);
+
+    let shared = &service.shared;
+    shared
+        .objects
+        .connect_row(&shared.store, WorkerId(row.id), row.revision);
+    let object = shared.objects.registry().get_by_url(&row.url);
+    assert!(object.expect("an object").set_overloaded(true));
+    let judged = service
+        .get_snapshot(snapshot(&[Slice::Health]))
+        .await
+        .expect("served")
+        .into_inner();
+    let [health] = judged.health.as_slice() else {
+        panic!("one health row: {:?}", judged.health);
+    };
+    let bits = proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32;
+    assert_eq!((health.worker_id, health.health), (row.id, bits));
+    assert!(judged.workers.is_empty() && judged.loads.is_empty());
 }
