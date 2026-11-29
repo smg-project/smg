@@ -269,18 +269,19 @@ fn write_patches(
     }
 }
 
-/// [`write_patches`] for a wire of two-byte elements: the same walk, and
-/// `cells` takes the grid's elements in the same order, each as the bytes of
-/// its level on the wire. Out of line: its loops are compiled alone, so what
-/// the caller holds beside them does not move their registers.
+/// [`write_patches`] for a wire of `N`-byte elements (two in the narrow
+/// dtypes, four in `float32`): the same walk, and `cells` takes the grid's
+/// elements in the same order, each as the bytes of its level on the wire.
+/// Out of line: its loops are compiled alone, so what the caller holds beside
+/// them does not move their registers.
 #[inline(never)]
-fn write_wire_patches(
+fn write_wire_patches<const N: usize>(
     rgb: &[u8],
     (image_w, image_h): (usize, usize),
     (grid_w, grid_h): (usize, usize),
     patch: usize,
-    levels: &[[[u8; 2]; 256]; 3],
-    cells: &mut [[u8; 2]],
+    levels: &[[[u8; N]; 256]; 3],
+    cells: &mut [[u8; N]],
 ) {
     let (image, _) = rgb.as_chunks::<3>();
     let mut written = 0;
@@ -363,9 +364,12 @@ fn wire_norm(params: &MoonVitParams) -> PixelNorm {
 /// operands (`normalized_levels`), and a [`PixelNorm`] rounds as its `f32`
 /// arithmetic does. Under the family's mean and std of 0.5 the two give the
 /// same value for every byte once narrowed to `bfloat16` or `float16`, and
-/// differ in `float32`. So the wire is written in the two narrow dtypes, and
-/// only when every level of every channel is its norm's; `None` otherwise,
-/// which leaves the caller the float tensor and its write.
+/// differ in `float32`. So a narrow wire is written only when every level of
+/// every channel is its norm's; `None` otherwise, which leaves the caller the
+/// float tensor and its write. A `float32` wire holds the reference's levels
+/// themselves, each as its four bytes ([`preprocess_float32_wire`]): the
+/// float tensor's write under any mean and std, named by the norm that
+/// approximates it. `None` for a byte wire (the pipeline emits floats).
 ///
 /// Where the converter holds a vector formula for a patch layout it writes
 /// the patches, in the same words; the tables' walk is the road elsewhere.
@@ -378,7 +382,10 @@ pub(crate) fn preprocess_wire(
     let narrow: fn(f32) -> u16 = match dtype {
         EncoderDtype::BFloat16 => f32_to_bf16_bits,
         EncoderDtype::Float16 => f32_to_f16_bits,
-        EncoderDtype::Float32 | EncoderDtype::Uint8 => return None,
+        EncoderDtype::Float32 => {
+            return Some(preprocess_float32_wire(params, images, transparent_bg));
+        }
+        EncoderDtype::Uint8 => return None,
     };
     let on_wire = |levels: [[f32; 256]; 3]| {
         levels.map(|channel| channel.map(|level| narrow(level).to_le_bytes()))
@@ -426,6 +433,46 @@ pub(crate) fn preprocess_wire(
     ))
 }
 
+/// The pipeline of [`preprocess`] written once as a `float32` wire into a
+/// buffer of the pool: a byte maps through its channel's table to the four
+/// bytes of the level the float tensor holds for it, so neither that tensor
+/// nor its copy into bytes is made.
+fn preprocess_float32_wire(
+    params: MoonVitParams,
+    images: &[&DynamicImage],
+    transparent_bg: Option<TransparentBg>,
+) -> Result<PreprocessedEncoderInputs, TransformError> {
+    let levels =
+        normalized_levels(&params.mean, &params.std).map(|channel| channel.map(f32::to_le_bytes));
+    let norm = wire_norm(&params);
+    let patch = params.patch_size;
+    let written = Cell::new(0);
+    batch(
+        params,
+        images,
+        transparent_bg,
+        // A buffer of the pool: its bytes are a previous request's until the
+        // patches cover it, and `covered` refuses it otherwise.
+        |elements| buffer_pool::try_take(elements.saturating_mul(4)).map_err(refused),
+        |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
+            let elements = grid.0 * grid.1 * 3 * patch * patch;
+            let (cells, _) = wire[4 * written.get()..][..4 * elements].as_chunks_mut::<4>();
+            write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            written.set(written.get() + elements);
+        },
+        |wire, total_patches| {
+            let wire = covered(wire, 4 * written.get())?;
+            EncoderInput::wire(
+                wire,
+                EncoderDtype::Float32,
+                vec![total_patches, 3, patch, patch],
+                norm,
+            )
+            .map_err(TransformError::ShapeError)
+        },
+    )
+}
+
 /// A buffer of the pool goes out as a wire only when the patches covered
 /// every byte of it: until then its bytes are a previous request's.
 fn covered(wire: Vec<u8>, written: usize) -> Result<Vec<u8>, TransformError> {
@@ -464,8 +511,8 @@ fn batch<B>(
 
     // Pre-size the pooled batch buffer exactly (patch_features per patch =
     // 3 * patch_size^2; this is the data plane's hottest allocation). A size
-    // `usize` cannot count saturates, here and where the wire doubles it, and
-    // the take refuses it.
+    // `usize` cannot count saturates, here and where a wire widens it (two or
+    // four bytes an element), and the take refuses it.
     let patch_features = (3 * params.patch_size).saturating_mul(params.patch_size);
     let mut estimated_total = 0usize;
     for image in images {
@@ -813,15 +860,15 @@ mod tests {
         }
     }
 
-    /// The one-pass wire holds the bytes the float tensor writes, in both narrow
-    /// dtypes: for an image under the patch budget, for one above it (resized
-    /// and zero padded), for the two as a batch, and for a batch whose first
-    /// image has its background painted after the resize. The shape, the
-    /// counts, the sizes and the grids are the float tensor's, and the wire
-    /// names its norm. `float32` and a byte wire are not offered, so their
-    /// caller takes the float tensor.
+    /// The one-pass wire holds the bytes the float tensor writes, in the two
+    /// narrow dtypes and in `float32`: for an image under the patch budget,
+    /// for one above it (resized and zero padded), for the two as a batch,
+    /// and for a batch whose first image has its background painted after
+    /// the resize. The shape, the counts, the sizes and the grids are the
+    /// float tensor's, and the wire names its norm. A byte wire is not
+    /// offered, so its caller takes the float tensor.
     #[test]
-    fn the_one_pass_wire_is_the_float_tensors_write_in_both_narrow_dtypes() {
+    fn the_one_pass_wire_is_the_float_tensors_write_in_every_float_dtype() {
         use crate::vision::transforms::{TransparentBgConfig, TransparentBgPattern};
 
         let small = DynamicImage::ImageRgb8(
@@ -852,7 +899,11 @@ mod tests {
         ];
         for (images, background) in cases {
             let floats = preprocess(params, &images, background).unwrap();
-            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
                 let wire = preprocess_wire(params, &images, background, dtype)
                     .unwrap()
                     .unwrap();
@@ -881,12 +932,10 @@ mod tests {
                     );
                 }
             }
-            for dtype in [EncoderDtype::Float32, EncoderDtype::Uint8] {
-                assert!(
-                    preprocess_wire(params, &images, background, dtype).is_none(),
-                    "{dtype}"
-                );
-            }
+            assert!(
+                preprocess_wire(params, &images, background, EncoderDtype::Uint8).is_none(),
+                "uint8"
+            );
         }
     }
 
@@ -933,8 +982,8 @@ mod tests {
     /// The norm the wire names gives every level it carries: narrowed to
     /// `bfloat16` or to `float16`, each of the 256 levels of each channel is
     /// the reference's level narrowed, under the family's mean and std of 0.5.
-    /// In `float32` half of the levels differ, which is why that wire is not
-    /// written in one pass.
+    /// In `float32` half of the levels differ, which is why that wire holds
+    /// the reference's levels themselves and not its norm's.
     #[test]
     fn the_wires_norm_gives_every_narrow_level_and_not_the_float32_ones() {
         let params = params_with_a_budget_of_three_patches();
@@ -960,7 +1009,7 @@ mod tests {
         }
     }
 
-    /// The wire is written in one pass exactly where its norm gives every
+    /// A narrow wire is written in one pass exactly where its norm gives every
     /// level. Over a grid of means and stds, a pair is offered in a narrow
     /// dtype when its 256 levels agree there, and then its bytes are the float
     /// tensor's write; a pair with one level the norm does not give keeps the
@@ -970,7 +1019,7 @@ mod tests {
     /// channel an offered pair of its own: the wire is the float tensor's
     /// write through three different tables.
     #[test]
-    fn the_wire_is_offered_exactly_where_its_norm_gives_every_level() {
+    fn a_narrow_wire_is_offered_exactly_where_its_norm_gives_every_level() {
         let image = DynamicImage::ImageRgb8(
             RgbImage::from_raw(28, 14, generated_bytes(28 * 14 * 3, 3)).unwrap(),
         );
@@ -1087,6 +1136,47 @@ mod tests {
                 wire_bytes, float_bytes,
                 "{dtype}: mean {:?}, std {:?}",
                 params.mean, params.std
+            );
+        }
+    }
+
+    /// A `float32` wire is the float tensor's write under every mean and std
+    /// of that grid, also where no narrow wire is offered, and where each
+    /// channel has a pair of its own: it holds the levels themselves, each as
+    /// its four bytes, and names the norm of its mean and std.
+    #[test]
+    fn a_float32_wire_is_the_float_tensors_write_under_every_mean_and_std() {
+        let image = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(28, 14, generated_bytes(28 * 14 * 3, 3)).unwrap(),
+        );
+        let mut cases = vec![([0.2, 0.5, 0.48145466], [0.26862954, 0.5, 0.1])];
+        for mean in [0.2, 0.4, 0.5, 0.48145466] {
+            for std in [0.1, 0.25, 0.5, 0.26862954] {
+                cases.push(([mean; 3], [std; 3]));
+            }
+        }
+        for (mean, std) in cases {
+            let params = MoonVitParams {
+                mean,
+                std,
+                ..params_with_a_budget_of_three_patches()
+            };
+            let floats = preprocess(params, &[&image], None).unwrap();
+            let wire = preprocess_wire(params, &[&image], None, EncoderDtype::Float32)
+                .expect("a float32 wire is offered under every mean and std")
+                .unwrap();
+            assert!(
+                matches!(
+                    &wire.encoder_input,
+                    EncoderInput::Wire { dtype: EncoderDtype::Float32, norm, .. }
+                        if *norm == wire_norm(&params)
+                ),
+                "mean {mean:?}, std {std:?}"
+            );
+            assert_eq!(
+                wire.encoder_input.write_as(EncoderDtype::Float32),
+                floats.encoder_input.write_as(EncoderDtype::Float32),
+                "mean {mean:?}, std {std:?}"
             );
         }
     }
