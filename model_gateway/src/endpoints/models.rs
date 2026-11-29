@@ -27,8 +27,10 @@
 //!
 //! `include_external=true` on the list is an opt-in for a recognized gateway
 //! credential: it also lists external workers' registration-time cards, never
-//! their caller-refreshed overrides, and makes no upstream request. External
-//! aliases and the single-model endpoint are outside this opt-in.
+//! their caller-refreshed overrides, and makes no upstream request. A card
+//! among them that names no provider is listed under its worker's, where the
+//! worker has one. External aliases and the single-model endpoint are outside
+//! this opt-in.
 
 use std::collections::HashSet;
 
@@ -320,11 +322,28 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
 /// Lazy discovery can replace `worker.models()` with a caller's catalogue;
 /// `metadata.spec.models` stays as registration wrote it. Existing local
 /// cards and aliases win an id collision, and no external aliases are added.
+///
+/// An external card that names no provider is listed under its worker's, read
+/// from the registered worker by `provider_support::provider_of`: a provider
+/// its spec carries, else the one its address reads as. A card's own provider
+/// comes first. The copy in the list takes the provider, and the registration
+/// is not written. A worker whose spec carries none, at an address that reads
+/// as no provider's, has none to give: its card that names none keeps none,
+/// which the OpenAI shape writes as `self_hosted` still. A worker registered
+/// as an external endpoint carries no provider on its spec today, whatever
+/// its registration declared, so the list reads it by its address alone.
 fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = listed_cards(registry);
     for worker in registry.get_all() {
         if worker.metadata().spec.runtime_type == RuntimeType::External {
-            cards.extend_from_slice(worker.metadata().spec.models.all());
+            let spec = &worker.metadata().spec;
+            let provider = provider_support::provider_of(spec);
+            cards.extend(spec.models.iter().cloned().map(|mut card| {
+                if card.provider.is_none() {
+                    card.provider.clone_from(&provider);
+                }
+                card
+            }));
         }
     }
     cards.sort_by(|a, b| a.id.cmp(&b.id));
