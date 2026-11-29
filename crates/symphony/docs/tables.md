@@ -264,7 +264,8 @@ What the table says beyond the DSML ones:
 
 - **A forced call's tag is the block around the calls the table reads.** `Format::grammar` writes
   the block's ways in (`<｜tool▁calls▁begin｜>` from the turn's own state, or `</think>` first from
-  the thought) around one or more calls, each `<｜tool▁call▁begin｜>`, the tool's name,
+  the thought; the first alone behind a lead that writes that close itself, `docs/grammar.md`)
+  around one or more calls, each `<｜tool▁call▁begin｜>`, the tool's name,
   `<｜tool▁sep｜>`, the arguments the tool's schema accepts and `<｜tool▁call▁end｜>`, with nothing
   between the calls, and the block's close: the same rows the table reads a call by, written from
   the named-arguments syntax as the tagged syntaxes' calls are (`docs/grammar.md`). On an engine
@@ -397,7 +398,8 @@ What this table says beyond the DSML one:
   or required call opens with the thought, or the bare `</mm:think>` of an empty one, or nothing,
   then the separator the template writes before `<tool_call>`, optional, then the block; the
   block without the separator, which the grammar forced until now, stays valid. With the thought
-  left open by the prompt, free text that may close it comes first instead (`docs/grammar.md`).
+  left open by the prompt, free text comes first instead, the thought's close behind it, once or
+  not at all, where the request owes the call (`docs/grammar.md`).
   A JSON answer's tag (`response_format`) is led the same way. That shape serves the adaptive
   default, whose generation prompt has no marker. Under `thinking_mode: disabled` the
   generation prompt ends with `</mm:think>`: the template closed the thought in the model's
