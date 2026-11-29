@@ -9,18 +9,18 @@ use crate::{
 /// document's engine read a worker's count of a key's requests, the
 /// schema's default cap as one that is written. A rule that keeps what
 /// it places from the profile runs under a pair in the build of a host
-/// that makes the lifecycle's calls, where each side of a pick states
-/// its own word. In the build of a host that makes some only it is
-/// refused by that field's name, and the refusal says why: that host
-/// tells a lease's words off a file, which keeps no word of a pair's
-/// side.
+/// that holds its decisions, where each side of a pick states its own
+/// word. In the build of a host whose leases are on file it is refused
+/// by that field's name, and the refusal says why: that host tells a
+/// lease's words off a file, which keeps no word of a pair's side.
 ///
 /// Under `epd` the rule runs on the pair's two sides, under either word,
-/// in the build of a host that makes the lifecycle's calls. A cap makes
-/// the document's engine read a key's count as under a pair. The build of
-/// a host that makes some only takes the rule that tells its stages, with
-/// a cap or with none. It refuses the one that keeps what it places from
-/// the profile, by that field's name, and its reason names the `epd` plan.
+/// in the build of a host that holds its decisions. A cap makes the
+/// document's engine read a key's count as under a pair. The build of a
+/// host whose leases are on file takes the rule that tells its stages,
+/// with a cap or with none. It refuses the one that keeps what it places
+/// from the profile, by that field's name, and its reason names the `epd`
+/// plan.
 ///
 /// A gateway's sticky map places each role of a pair under that role's
 /// own key, and hands its policy no request it placed

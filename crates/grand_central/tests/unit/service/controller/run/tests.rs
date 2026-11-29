@@ -742,6 +742,29 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     }
 }
 
+/// The controller tells a lease's words off its file, which keeps no
+/// word of a pair's side. So its own start refuses a spec file whose
+/// sessions rule keeps what it places from the profile, under the pair
+/// plan, by that field's name: a refusal the stages that need the
+/// lifecycle's calls no longer share.
+#[tokio::test]
+async fn a_spec_file_whose_rule_keeps_a_pairs_side_from_its_profile_refuses_the_start() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("policy.yaml");
+    let document = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n      rule_placed: untold\n";
+    std::fs::write(&path, document).expect("the file");
+    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+    let source = SpecSource::File(path.clone());
+    match bind(config, StageRegistry::builtin(), &[], source).await {
+        Err(Error::SpecFile {
+            source: SpecRejected::Invalid(SpecError::BadSessions { index, name, .. }),
+            ..
+        }) => assert_eq!((index, name), (0, "rule_placed")),
+        Err(other) => panic!("the start was refused as {other}"),
+        Ok(_) => panic!("a file of leases keeps no word of a pair's side"),
+    }
+}
+
 /// A spec file starts under each source of prefix affinity, and one that
 /// names none states the need of sent prefixes, as `merged` does. The need
 /// is the spec's word: a served decision that is named its rows under a

@@ -2109,8 +2109,8 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
 /// on the two sides of a pair. It runs on both, and on either one beside a
 /// picker of its own. With no rule on its binding such a side is placed by
 /// its assignment. Under a rule that tells its stages it follows its key.
-/// Both hold in the build of a host that makes the lifecycle's calls and
-/// in the build of one that makes some only.
+/// Both hold in the build of a host that holds its decisions and in the
+/// build of one whose leases are on file.
 ///
 /// A gateway's own check takes any policy on the prefill and the decode
 /// side of its encode mode, the manual one among them: `validate_mode` in
@@ -2135,11 +2135,11 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
     }
 }
 
-/// A sessions rule under the pair plan is in the build of a host that
-/// makes some lifecycle calls only, as of one that makes them all: a
-/// file of leases keeps each side's own session verdict.
+/// A sessions rule under the pair plan is in the build of a host whose
+/// leases are on file, as of one that holds its decisions: a file of
+/// leases keeps each side's own session verdict.
 #[test]
-fn a_pairs_sessions_rule_is_in_the_build_of_a_host_that_makes_some_lifecycle_calls() {
+fn a_pairs_sessions_rule_is_in_the_build_of_a_host_whose_leases_are_on_file() {
     let rule = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
     let pair = format!(
         r#"{{"plan":"pd-pair","profiles":{{"prefill":"q","decode":"q"}},"sessions":{rule}}}"#
