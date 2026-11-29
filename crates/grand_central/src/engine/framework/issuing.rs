@@ -77,21 +77,31 @@ impl Engine {
         }
     }
 
-    /// The session table's part of a release ([`Lifecycle::on_released`]): a
-    /// commit that refused every target leaves the decision's claim no
-    /// worker to move to, and the claim goes with it. A release is told in
-    /// parts, as a dispatch is: this table, then the stages
-    /// ([`Self::released_stages`]). An engine in its host's process tells
-    /// the table each side a pair's release ends ahead of any stage, a
-    /// decode stated for later among them: no stage hears that side's end,
-    /// and the pair's first decision made its claim.
+    /// The session table's part of a release ([`Lifecycle::on_released`]).
+    /// Two reasons take the decision's claim back, where no dispatch
+    /// confirmed it. A commit that refused every target leaves the claim
+    /// no worker to move to. A release that says a late decision says no
+    /// request went by the decision: its answer was cut before it left, or
+    /// its host could not use the answer it got. Under any other reason
+    /// this part writes nothing. A release is told in parts, as a dispatch
+    /// is: this table, then the stages ([`Self::released_stages`]). An
+    /// engine in its host's process tells the table each side a pair's
+    /// release ends ahead of any stage, a decode stated for later among
+    /// them: no stage hears that side's end, and the pair's first decision
+    /// made its claim.
     ///
     /// The table is handed the instant the lease was issued under
     /// ([`Lease::issued_micros`]). The claim that goes is the one that
-    /// lease's decision made: a refusal told late leaves a later decision's
-    /// claim on the same worker.
+    /// lease's decision made: a release told late leaves a later decision's
+    /// claim on the same worker, which bears a later date. The table keeps
+    /// the low 32 bits of a date, and two that read alike are one claim to
+    /// it. A lease issued at instant zero states no date: its release
+    /// reaches a claim by its worker alone.
     pub(crate) fn released_table(&self, lease: &Lease, reason: ReleaseReason) {
-        if reason == ReleaseReason::CommitFailed {
+        if matches!(
+            reason,
+            ReleaseReason::CommitFailed | ReleaseReason::LateDecision
+        ) {
             if let SessionVerdict::Claimed(claimed) = lease.session_verdict {
                 let at = lease.issued_micros;
                 self.sessions

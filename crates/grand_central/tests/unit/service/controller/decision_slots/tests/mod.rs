@@ -1574,6 +1574,11 @@ fn keyed(key: u64, seed: u64) -> proto::DecideRequest {
     frame
 }
 
+/// The pins the engine of `store` holds for `session`.
+pub(crate) fn pins_of(store: &MemoryStore, session: view::Session) -> Option<[WorkerId; 2]> {
+    store.with_snapshot(|world| world.spec().engine().sessions().pins(session))
+}
+
 /// Stands the bed's worker `worker` in `status`: on its object, as a
 /// verdict leaves it, and the store is told.
 fn set_status(bed: &Bed, worker: WorkerId, status: WorkerStatus) {

@@ -462,8 +462,8 @@ impl Sides {
     /// on the worker it claimed, and no claim behind a dispatch on another
     /// worker. Behind that dispatch the side's claim stands no more, and a
     /// claim that stands on the key is another decision's. A release for a
-    /// commit that failed takes back the claim it states: there it takes
-    /// back none.
+    /// commit that failed, or one that says a late decision, takes back
+    /// the claim it states: there it takes back none.
     pub fn with_held_pair(&self, said: Said, mut told: impl FnMut(&HeldDecision<'_>, Said)) {
         let Some(decode) = &self.decode else {
             return;

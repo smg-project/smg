@@ -50,8 +50,8 @@ use crate::{
         controller::{
             decision_slots::{
                 tests::{
-                    a_frame_under_the_second_files_watch, fleet, frame_for, holder, preset, ready,
-                    taken_at, written_ready, KeepsReports, BUDGET, GATEWAY, MODEL,
+                    a_frame_under_the_second_files_watch, fleet, frame_for, holder, pins_of,
+                    preset, ready, taken_at, written_ready, KeepsReports, BUDGET, GATEWAY, MODEL,
                 },
                 Part,
             },
@@ -773,11 +773,6 @@ impl Picker for SideWords {
     ) {
         Random.pick(facts, candidates, kept, scores, band, out);
     }
-}
-
-/// The pins the standing engine's table holds for `session`.
-fn pins_of(store: &MemoryStore, session: Session) -> Option<[WorkerId; 2]> {
-    store.with_snapshot(|world| world.spec().engine().sessions().pins(session))
 }
 
 /// A `Dispatched` frame of `lease` on `side`, on its pick's target at

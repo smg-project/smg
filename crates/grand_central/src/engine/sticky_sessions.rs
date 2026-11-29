@@ -136,7 +136,7 @@ pub enum SessionVerdict {
     /// The key had no routable pin and the decision claimed the worker it
     /// placed the request on: that decision's commit confirms the claim on
     /// the worker, or withdraws it when the dispatch landed elsewhere or it
-    /// refused every target.
+    /// refused every target, as a release that says a late decision does.
     Claimed(WorkerId),
 }
 
@@ -297,13 +297,14 @@ struct Entry {
     /// when none stands. Any dispatch of the key's current life to it
     /// confirms it (the key was served there), the claiming decision's
     /// dispatch elsewhere withdraws it while
-    /// it stands unconfirmed, and no other dispatch elsewhere touches it; a
-    /// claim whose commit never comes stands until the TTL sweeps the key.
+    /// it stands unconfirmed, and no other dispatch elsewhere touches it.
     /// A pair's decision moves its own claim to the prefill its pair formed
-    /// on, and withdraws it where none formed; a commit that refused every
-    /// target withdraws its decision's ([`SessionTable::move_claim`]).
+    /// on, and withdraws it where none formed; a release for a failed commit
+    /// or a late decision withdraws its own ([`SessionTable::move_claim`]).
     /// A rename's step takes the mark where the key held the claim's
-    /// worker under another id as well ([`Entry::follow`]).
+    /// worker under another id as well ([`Entry::follow`]). A claim none of
+    /// these reaches stands until a later claim takes its place or the
+    /// key's life ends.
     claim: WorkerId,
     /// The id the claim's lease names: the id the claiming decision read
     /// for its worker, read while a claim stands. It differs from `claim`
@@ -1113,8 +1114,8 @@ impl SessionTable {
     /// claiming decision's own dispatch elsewhere withdraws it
     /// (`dispatched`), the TTL sweeps it otherwise.
     /// A pair's decision moves its own claim before its dispatch, and a
-    /// commit that refused every target withdraws its decision's
-    /// ([`Self::move_claim`]).
+    /// release for a failed commit or a late decision withdraws its
+    /// decision's ([`Self::move_claim`]).
     ///
     /// The claim keeps `at`, the instant its decision's lease is issued
     /// under. The table knows the claiming decision by it: a word of a
@@ -1265,8 +1266,8 @@ impl SessionTable {
 
     /// The decision that claimed `claimed` for `key` does not go there: a
     /// pair's decision formed its pair on another prefill, `target`, or on
-    /// none (`WorkerId(0)`), or its commit refused every target
-    /// (`WorkerId(0)` too). The claim is withdrawn where it still stands
+    /// none (`WorkerId(0)`), or its release says a failed commit or a late
+    /// decision (`WorkerId(0)` too). The claim is withdrawn where it stands
     /// unconfirmed, as the claiming decision's commit elsewhere withdraws
     /// it ([`Self::dispatched`]), and `target` is claimed in its place by
     /// the key's recovery: the key's next decision follows a worker the
@@ -1285,7 +1286,8 @@ impl SessionTable {
     /// `at` is the instant the caller's lease is issued under. The claim of
     /// record is the caller's where its lease names `claimed` and was
     /// issued at `at` ([`Entry::reached_by`]). A later decision's claim on
-    /// the same worker is dated later, so a refusal told late leaves it.
+    /// the same worker is dated later, so a release told late leaves it,
+    /// but for two dates that read alike ([`Entry::claimed_at`]).
     /// The claim written for `target` keeps `at`. A caller that states no
     /// instant (`0`) is known by its worker alone. The call reads no date
     /// of the key's life and writes none: it reaches its caller's own
@@ -1306,8 +1308,8 @@ impl SessionTable {
         // takes a pending rename's step ([`Self::standing`]), the claim
         // is read on the walked entry. A claim the step took the mark of
         // is a pin the key was served on, and nothing moves. An empty
-        // `target`, a pair that formed on none or a commit every target
-        // refused, asks where both of the key's slots are taken: an
+        // `target`, a pair that formed on none or a release that takes
+        // its claim back, asks where both of the key's slots are taken: an
         // empty slot reads as its pin. A key that holds one worker twice
         // has both taken. A key with a slot free holds one pin at most,
         // and its withdrawal needs no step: it takes the claim's own pin

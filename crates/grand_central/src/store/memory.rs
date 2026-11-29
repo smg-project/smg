@@ -3328,6 +3328,41 @@ impl MemoryStore {
         true
     }
 
+    /// Gives up `gateway`'s lease `lease` whole under `reason`, for a
+    /// decision whose answer does not leave. The caller is the lease's
+    /// decider, the thread at work at its file, inside that decision:
+    /// `world` is the decision's own load. Everything handed to the file
+    /// is applied first, as at an issue. The lease then leaves the file,
+    /// and the file's own word tells its engine a release that names no
+    /// side over what the door found ([`Self::tell`]), as it tells a
+    /// `Released` frame's. So a decode side filed chosen leaves with its
+    /// prefill, for the session table and for no stage, and a stage's call
+    /// that panics is held where the engine is told. The word is told by
+    /// the generation in force at it: where a document was applied inside
+    /// the decision, the stages that document kept hear the release, and
+    /// no other. Where the lease is not on file, ended by another hand,
+    /// the door gives nothing up and tells nothing of it. A caller that
+    /// may not act at the file applies nothing, gives nothing up and tells
+    /// nothing.
+    #[cfg(feature = "controller")]
+    #[cold]
+    pub(crate) fn give_up(
+        &self,
+        world: &StoreSnapshot,
+        gateway: GatewayId,
+        lease: LeaseId,
+        reason: ReleaseReason,
+    ) {
+        let at = self.file_of(lease);
+        let mut leases = self.files[at].take();
+        if !self.applied(at, &mut leases) {
+            return;
+        }
+        if let Some(found) = leases.released(&(gateway, lease), None, reason) {
+            self.tell(at, world, &found, Said::Released(None, reason));
+        }
+    }
+
     /// Applies the take-back of `issue` that was handed to the file at
     /// `at` ([`Self::hand_taken_back`]). Where that issue of the decode
     /// side under `key` still stands, the side returns to chosen and the

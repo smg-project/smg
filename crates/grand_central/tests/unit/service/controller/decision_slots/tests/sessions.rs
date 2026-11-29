@@ -64,6 +64,50 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
     }
 }
 
+/// A gateway's release takes back the claim its lease's decision made
+/// for a new key under two of the wire's six reasons, a late decision
+/// and a failed commit: the key holds no pin behind it. Under each of
+/// the four others the claim stays. A gateway's sticky map keeps the pin
+/// of a request it selected for and never sent.
+#[tokio::test]
+async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_commit_alone() {
+    use proto::released::Reason as Stated;
+
+    use crate::engine::sticky_sessions::SessionVerdict;
+    let mut bed = bed(Some(preset("manual", 1)), true, (1, 8), []);
+    let hand = Hand::new(GATEWAY);
+    // Each key with the reason its lease is released under, and whether
+    // its claim stays.
+    let rows = [
+        (1, Stated::LateDecision, false),
+        (2, Stated::CommitFailed, false),
+        (3, Stated::Abandoned, true),
+        (4, Stated::ClientGone, true),
+        (5, Stated::Expired, true),
+        (6, Stated::WorkerRemoved, true),
+    ];
+    for (key, reason, stays) in rows {
+        let answer = bed.ask(keyed(key, 1_000 + key)).await;
+        let worker = picked(&answer);
+        let id = LeaseId(lease_of(&answer).id);
+        let filed = LeasesStore::get(&*bed.store, GATEWAY, id);
+        let lease = filed.expect("the lease is on file").lease;
+        assert_eq!(lease.session_verdict, SessionVerdict::Claimed(worker));
+        let word = proto::Released {
+            what: Some(proto::released::What::LeaseId(id.0)),
+            reason: reason.into(),
+            side: proto::Side::Unspecified.into(),
+        };
+        lifecycle::released(&bed.store, &hand, &word).expect("the frame reads");
+        // The hand leaves the release to a decider still at work behind
+        // its answer, which applies it as it leaves that work.
+        settled(|| LeasesStore::get(&*bed.store, GATEWAY, id).is_none()).await;
+        let left = if stays { worker } else { WorkerId(0) };
+        let pins = pins_of(&bed.store, lease.session);
+        assert_eq!(pins, Some([left, WorkerId(0)]), "{reason:?}");
+    }
+}
+
 /// A pinned request is none of the requests its policy sent, through
 /// the service as in a gateway's own process: the case of the same name
 /// in `tests/classic/sticky_override.rs`, asked by frames, with its
