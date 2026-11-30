@@ -1,7 +1,20 @@
+use axum::http::StatusCode;
+
 use super::{
+    tests::{
+        ec_registry, epd_policies, grpc_wire, occupy, pd_stage, prepared_ctx, retained_plan,
+        UNLABELED,
+    },
     RuntimeType::{Sglang, Unspecified, Vllm},
     WorkerType::{Decode, Encode, Prefill, Regular},
     *,
+};
+use crate::{
+    config::types::PolicyConfig,
+    routers::{
+        common::snapshot::test_support::discovered_grpc_worker,
+        grpc::backend_client::BasicWorkerBuilder, PD_PREFILL_QUEUE_FULL,
+    },
 };
 
 const MODEL: &str = "test-model";
@@ -226,10 +239,10 @@ async fn thinking_token_budget_requires_both_capable_workers_to_form_a_pair() {
 
 #[test]
 fn a_moved_grpc_decode_must_enforce_the_built_thinking_budget() {
-    for runtime in [RuntimeType::Sglang, RuntimeType::Vllm] {
+    for runtime in [Sglang, Vllm] {
         let decode = |advertised| {
             let worker = BasicWorkerBuilder::new("grpc://decode:30000")
-                .worker_type(WorkerType::Decode)
+                .worker_type(Decode)
                 .connection_mode(ConnectionMode::Grpc)
                 .runtime_type(runtime);
             if advertised {
@@ -249,7 +262,7 @@ fn a_moved_grpc_decode_must_enforce_the_built_thinking_budget() {
         let wire = grpc_wire(runtime);
         assert_eq!(
             takes_the_built_request(&first, &first, "m", wire, true, false),
-            runtime == RuntimeType::Vllm
+            runtime == Vllm
         );
         assert!(!takes_the_built_request(
             &first, &legacy, "m", wire, true, false

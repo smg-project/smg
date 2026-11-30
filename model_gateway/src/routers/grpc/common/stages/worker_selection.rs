@@ -4124,12 +4124,14 @@ impl SelectionBench {
 }
 
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/thinking_budget.rs"]
+mod thinking_budget;
+
+#[cfg(test)]
 mod tests {
     mod hints;
     mod lora;
     mod rank;
-    #[path = "../../../../../../../tests/unit/routers/grpc/common/stages/worker_selection/thinking_budget.rs"]
-    mod thinking_budget;
 
     use std::{
         collections::HashMap,
@@ -4237,7 +4239,7 @@ mod tests {
         )
     }
 
-    fn pd_stage(
+    pub(super) fn pd_stage(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         prefill_admission: Arc<PrefillAdmission>,
@@ -4251,7 +4253,10 @@ mod tests {
     }
 
     /// Occupy one of `worker`'s admission slots.
-    async fn occupy(admission: &PrefillAdmission, worker: &Arc<dyn Worker>) -> PrefillReservation {
+    pub(super) async fn occupy(
+        admission: &PrefillAdmission,
+        worker: &Arc<dyn Worker>,
+    ) -> PrefillReservation {
         admission
             .admit(None, select_worker(worker))
             .await
@@ -5622,7 +5627,7 @@ mod tests {
     }
 
     /// The retained plan of a retry: one tokenized request carrying `ids`.
-    fn retained_plan(ids: &[u32]) -> ExecutionPlan {
+    pub(super) fn retained_plan(ids: &[u32]) -> ExecutionPlan {
         ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Vllm(
             Box::new(vllm::GenerateRequest {
                 request_id: "retained".to_string(),
@@ -5638,7 +5643,7 @@ mod tests {
     }
 
     /// The gRPC wire constraint of a `runtime` worker: no media refs, any pipeline.
-    fn grpc_wire(runtime: RuntimeType) -> WireConstraint {
+    pub(super) fn grpc_wire(runtime: RuntimeType) -> WireConstraint {
         WireConstraint {
             runtime,
             connection: ConnectionMode::Grpc,
@@ -6501,7 +6506,10 @@ mod tests {
 
     /// A registry of the workers `fleet` names by port, role and EC connector,
     /// each fit for an EPD set of `model`.
-    fn ec_registry(model: &str, fleet: &[(u16, WorkerType, &str)]) -> Arc<WorkerRegistry> {
+    pub(super) fn ec_registry(
+        model: &str,
+        fleet: &[(u16, WorkerType, &str)],
+    ) -> Arc<WorkerRegistry> {
         let registry = Arc::new(WorkerRegistry::new());
         for &(port, role, connector) in fleet {
             registry
@@ -6539,7 +6547,11 @@ mod tests {
     /// `engine` the registry Grand Central places for, with the engine
     /// started over the document those settings mean. `shed` is the
     /// gateway's `--worker-overload-shed`, which that document reads.
-    fn epd_policies(encode: Option<PolicyConfig>, engine: bool, shed: bool) -> PolicyRegistry {
+    pub(super) fn epd_policies(
+        encode: Option<PolicyConfig>,
+        engine: bool,
+        shed: bool,
+    ) -> PolicyRegistry {
         use crate::config::{types::RoutingMode, RouterConfig};
 
         if !engine {
@@ -13259,7 +13271,10 @@ mod tests {
 
     /// A generate request's context, tokenized, accepted by the gateway at
     /// `accepted` (or carrying no stamp at all).
-    fn prepared_ctx(registry: Arc<WorkerRegistry>, accepted: Option<Instant>) -> RequestContext {
+    pub(super) fn prepared_ctx(
+        registry: Arc<WorkerRegistry>,
+        accepted: Option<Instant>,
+    ) -> RequestContext {
         let body = serde_json::json!({"model": "test-model", "text": "Hello"});
         prepared_ctx_of(registry, accepted, body)
     }
@@ -13492,7 +13507,7 @@ mod tests {
     const NO_VISION_ENCODER: &[(&str, &str)] =
         &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "false")];
     const VISION_ENCODER: &[(&str, &str)] = &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "true")];
-    const UNLABELED: &[(&str, &str)] = &[];
+    pub(super) const UNLABELED: &[(&str, &str)] = &[];
 
     /// A gRPC worker of `worker_type`, with `labels`.
     fn labeled_worker(
