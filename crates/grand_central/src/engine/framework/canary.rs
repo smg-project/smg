@@ -17,6 +17,11 @@
 //! keeps its seed and the position of the profile it was made under, so a
 //! decision replays.
 //!
+//! **Beside a shadow.** A binding may name both. Its shadow is asked beside
+//! the requests the binding's own profile decides, and a request the
+//! canary decides asks none: a shadow's kinds are an answer against one
+//! live profile. A host's own road holds that rule where it draws.
+//!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
 //! profile is handed ([`Engine::decides_a_share`]). The validator refuses

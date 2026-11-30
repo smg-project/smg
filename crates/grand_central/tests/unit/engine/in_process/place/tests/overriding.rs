@@ -528,3 +528,44 @@ fn a_named_request_is_not_drawn_by_its_bindings_canary() {
     }
     assert!(rotates(&named), "{named:?}: the named profile takes turns");
 }
+
+/// Under a binding that names a canary and a shadow, the shadow is asked
+/// beside every request the canary does not decide. A plain request the
+/// draw leaves is shadowed, and one the canary decides is not. A request
+/// that names a profile is decided under the spec held for that name,
+/// which keeps the shadow and leaves the canary out: it is shadowed each
+/// time, here under the name of the canary's own profile.
+#[test]
+fn a_shadow_beside_a_canary_counts_every_request_the_canary_left() {
+    let canary = r#""canary": { "profile": "turns", "percent": 50 }"#;
+    let engine = engine(&format!(
+        r#"{{ "profile": "first", "shadow": "shade", "override": "allowed", {canary} }}"#
+    ));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let counted = || {
+        let mut all = 0;
+        engine.shadow_counts(|count| all += count.count);
+        all
+    };
+    let mut left = 0;
+    for _ in 0..64 {
+        let (_, label) = went(&list, engine.place(&request));
+        left += u64::from(label == "first");
+    }
+    assert!(
+        (1..64).contains(&left),
+        "{left} of 64: the draw takes a share"
+    );
+    assert_eq!(counted(), left, "a shadow a request the canary left");
+    for turn in 0..5 {
+        let (_, label) = went(&list, engine.place_overriding(&request, b"turns"));
+        assert_eq!(label, "turns", "turn {turn}: the named profile decides");
+    }
+    assert_eq!(
+        counted(),
+        left + 5,
+        "and one a request that named its profile"
+    );
+}

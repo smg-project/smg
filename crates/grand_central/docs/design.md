@@ -4737,7 +4737,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key, shadow, canary or `override: allowed`, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact, and the gateway and the stock controller, which say neither, refuse each by its path |
 | Bindings by labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
-| `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process and drawn by the session key, or by the seed of a request that carries none (decision 7); a request that names another profile (`override: allowed`) is not drawn; refused by the field's own path: `tenants`, `header`, a pair's plan, a binding that names a shadow too, a document that matches by a fact of the request, a served controller, and a canary profile that would be named affinity rows or a ring place of its own or that shows its rows to a plugin |
+| `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process and drawn by the session key, or by the seed of a request that carries none (decision 7); a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; refused by the field's own path: `tenants`, `header`, a pair's plan, a document that matches by a fact of the request, a served controller, and a canary profile that would be named affinity rows or a ring place of its own or that shows its rows to a plugin |
 | An `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | A request that names its profile (`override: allowed`) | **[partly]** | built under the `single` plan for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); an SMG gateway and the stock controller hand none yet, and each refuses the document as before; refused under `pd-pair` and `epd` |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
@@ -4944,8 +4944,11 @@ profile is handed, so the validator takes it only where that is what it would be
 same affinity rows or no column, a ring read by the same place, and no row shown to a plugin. The
 needs of its stages join the needs of the binding's place. A request that names another profile
 (`override: allowed`) is decided under the document held for that name, which writes no canary
-on its binding: the canary draws none of those. A document that writes any other `canary` or an
-`admission` switched on is refused. No engine runs those.
+on its binding: the canary draws none of those. A binding may name a shadow beside its canary.
+The shadow is asked beside the requests the canary does not decide, and a request the
+canary decides asks none and counts none: a shadow's kinds are an answer against one live
+profile. A canary of every request beside a shadow is refused. A document that writes any other
+`canary` or an `admission` switched on is refused. No engine runs those.
 
 | Option | Cost |
 |---|---|

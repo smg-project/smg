@@ -313,8 +313,9 @@ type AloneWord = (AloneProfile, AloneAsks);
 enum Second {
     /// The binding names no canary: its shadow's word, where it names one.
     Shadow(Option<ShadowWord>),
-    /// The binding's canary. A binding that names one names no shadow.
-    Canary(Canary),
+    /// The binding's canary, and its shadow's word where it names one
+    /// beside it: the shadow of the requests the canary's draw leaves.
+    Canary(Canary, Option<ShadowWord>),
 }
 
 /// One pool of one model as the engine keeps it: the gateway's shared list
@@ -451,11 +452,12 @@ impl PoolMembers {
 
     /// What the document says of the second profile of a request of
     /// `model` that stands alone at `phase` ([`Second`]): its binding's
-    /// shadow word, or its canary. A single request's word is found once
-    /// a list where its binding names no canary, as [`Self::alone`] is: a
-    /// request of the list's model pays no second read of its binding. A
-    /// binding matches by phase, so a request of another phase asks the
-    /// document each time.
+    /// shadow word, or its canary with the shadow's word where the binding
+    /// names both. A single request's word is found once a list where its
+    /// binding names no canary, as [`Self::alone`] is: a request of the
+    /// list's model pays no second read of its binding. A binding matches
+    /// by phase, so a request of another phase asks the document each
+    /// time.
     ///
     /// The list keeps no word of a binding that names a canary: such a
     /// request asks the document each time. So a word that stands says
@@ -472,7 +474,7 @@ impl PoolMembers {
             let engine = spec.engine();
             let at = engine.binding_position(model, phase);
             match at.and_then(|at| engine.canary_at(at)) {
-                Some(canary) => Second::Canary(canary),
+                Some(canary) => Second::Canary(canary, at.and_then(|at| engine.shadow_at(at))),
                 None => Second::Shadow(engine.list_word_at(at, model, phase)),
             }
         };
@@ -1340,9 +1342,11 @@ impl Loaded<'_, '_> {
     /// behind the live one ([`with_shadow::decide`]). What it said is
     /// written into `said`, for the caller to count behind its issue.
     /// Under a binding that names a canary, the canary's profile decides
-    /// the requests its draw takes ([`by_canary::decide`]). A document
-    /// that names neither pays one test: its path holds nothing else of
-    /// a shadow or a canary.
+    /// the requests its draw takes ([`by_canary::decide`]). Under one that
+    /// names both, the shadow decides behind the requests the canary
+    /// leaves and behind none the canary decides. A document that names
+    /// neither pays one test: its path holds nothing else of a shadow or a
+    /// canary.
     ///
     /// A request whose profile reads a named signal is decided with its
     /// list's signal cells in its facts, made of that one snapshot
@@ -1406,19 +1410,21 @@ impl Loaded<'_, '_> {
         if self.document.any_second {
             let (model, phase) = (request.facts.model, request.facts.phase);
             match members.second(&self.document.spec, model, phase) {
-                Second::Shadow(Some(binding)) => {
+                // The canary decides the requests its draw takes, and the
+                // binding's own profile every other, as under no canary. A
+                // request the canary decides asks no shadow: a shadow's
+                // answer is held against the binding's own profile's.
+                Second::Canary(canary, _) if canary.takes(&request.facts) => {
+                    return by_canary::decide(self, request, members, maker, late, loads, now);
+                }
+                Second::Shadow(Some(binding)) | Second::Canary(_, Some(binding)) => {
                     let (decision, shadow) = with_shadow::decide(
                         self, request, members, maker, late, loads, now, binding,
                     );
                     *said = shadow;
                     return decision;
                 }
-                // The canary decides the requests its draw takes, and the
-                // binding's own profile every other, as under no canary.
-                Second::Canary(canary) if canary.takes(&request.facts) => {
-                    return by_canary::decide(self, request, members, maker, late, loads, now);
-                }
-                Second::Shadow(None) | Second::Canary(_) => {}
+                Second::Shadow(None) | Second::Canary(_, None) => {}
             }
         }
         single::decide(

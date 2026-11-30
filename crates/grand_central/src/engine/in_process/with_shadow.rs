@@ -1,15 +1,16 @@
 //! A single request's decision under a binding that names a shadow profile.
 //!
 //! A binding may name a shadow: a second profile that decides each request
-//! of the binding after the live one. Its decision is counted, by the
-//! binding's position and by how it compares with the live decision
-//! ([`Shadowed::kind`]), and no request is ever sent by it.
+//! of the binding after the live one. Beside a canary it decides only the
+//! requests the canary leaves ([`super::by_canary`]). Its decision is
+//! counted, by the binding's position and by how it compares with the live
+//! decision ([`Shadowed::kind`]), and no request is ever sent by it.
 //!
 //! **The path.** A single request of a binding that names a shadow comes
-//! here for its whole decision ([`decide`]). Its list keeps the document's
-//! word of the binding. So a request of a binding that names no shadow is
-//! decided as it is under any other document, behind one read of that
-//! word.
+//! here for its whole decision ([`decide`]), less one its binding's canary
+//! decides. Its list keeps the document's word of the binding. So a
+//! request of a binding that names no shadow is decided as it is under any
+//! other document, behind one read of that word.
 //!
 //! A shadow profile runs inside the whole decision, over the records the
 //! live decision read and before that decision is returned
