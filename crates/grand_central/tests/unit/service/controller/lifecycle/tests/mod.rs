@@ -1534,3 +1534,45 @@ fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
     let next = counting(&store, 2);
     assert_eq!(sends(&next, served), 1);
 }
+
+/// Every completion a host can say of a request it placed itself reads
+/// whole at this door, as the host's link writes it: under an id of the
+/// host's own, for each side a placement ends, each class, and a status at
+/// either end of its range. They go under one id, as a pair's two sides
+/// do: a second completion under it reads as the first. None is refused,
+/// so no such frame ends its session by its form, and none finds a lease.
+#[cfg(feature = "client")]
+#[test]
+fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
+    use crate::{service::client::wire, tracking::lease::Said};
+
+    let store = MemoryStore::new();
+    let hand = open(&store, A);
+    let own = LeaseId((1 << 63) | 7);
+    let classes = [
+        TransportClass::Ok,
+        TransportClass::ClientError,
+        TransportClass::ServerError,
+        TransportClass::ConnectFailed,
+        TransportClass::Timeout,
+        TransportClass::Cancelled,
+    ];
+    for class in classes {
+        for side in [Side::Single, Side::Prefill, Side::Decode] {
+            for status in [0, 200, 503, u16::MAX] {
+                let outcome = Outcome {
+                    side,
+                    served: WorkerId(3),
+                    ..Outcome::reported(status, class)
+                };
+                let said = wire::frame(own, side, Said::Completed(outcome));
+                let proto::gateway_frame::Frame::Completed(frame) = said else {
+                    panic!("a completion");
+                };
+                let read = completed(&store, &hand, &frame);
+                assert!(read.is_ok(), "{class:?} {side:?} {status}: {read:?}");
+            }
+        }
+    }
+    assert_eq!(state(&store, A, own.0), None, "no lease is found");
+}
