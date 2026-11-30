@@ -4,39 +4,45 @@ use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 #[test]
-fn both_budget_spellings_reach_each_http_runtime_in_its_native_field() {
-    let top = json!({"thinking_token_budget":0,"custom_params":{"other":1}});
-    let nested = json!({"custom_params":{"thinking_budget":0,"other":1}});
-    let prefill = BasicWorkerBuilder::new("http://prefill")
-        .runtime_type(RuntimeType::Sglang)
-        .build();
-    for input in [&top, &nested] {
-        let sent = serde_json::to_vec(input).unwrap();
-        for (runtime, expected) in [
-            (RuntimeType::Sglang, &nested),
-            (RuntimeType::Vllm, &top),
-            (RuntimeType::Trtllm, &top),
-            (RuntimeType::Generic, input),
+fn thinking_token_budget_uses_the_selected_http_wire() {
+    for budget in [-1, 0, 64] {
+        let canonical = json!({"thinking_token_budget":budget, "custom_params":{"sibling":42}});
+        let nested = json!({"custom_params":{"thinking_budget":budget,"sibling":42}});
+        let both = json!({"thinking_token_budget":budget,"custom_params":{"thinking_budget":7,"sibling":42}});
+        let aligned = json!({"thinking_token_budget":budget,"custom_params":{"thinking_budget":budget,"sibling":42}});
+        for (input, passthrough) in [
+            (&canonical, &canonical),
+            (&nested, &nested),
+            (&both, &aligned),
         ] {
-            let worker = BasicWorkerBuilder::new("http://worker")
-                .runtime_type(runtime)
-                .build();
-            let bytes = prepare_regular(sent.clone(), Some(0), &worker).unwrap();
-            assert_eq!(
-                &serde_json::from_slice::<Value>(&bytes).unwrap(),
-                expected,
-                "{runtime:?}"
-            );
-            let mut prefill_body = RawBody::parse(&sent).unwrap();
-            let mut decode_body = prefill_body.clone();
-            prepare_pair(
-                Some(0),
-                (&mut prefill_body, &prefill),
-                (&mut decode_body, &worker),
-            )
-            .unwrap();
-            assert_eq!(serde_json::to_value(&prefill_body).unwrap(), nested);
-            assert_eq!(&serde_json::to_value(&decode_body).unwrap(), expected);
+            let mut chat = json!({"model":"m","messages":[]});
+            chat.as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            let chat = super::super::chat_for_upstream(serde_json::from_value(chat).unwrap());
+            for (runtime, expected) in [
+                (RuntimeType::Sglang, &nested),
+                (RuntimeType::Vllm, &canonical),
+                (RuntimeType::Generic, passthrough),
+                (RuntimeType::Unspecified, passthrough),
+            ] {
+                let worker = BasicWorkerBuilder::new("http://worker")
+                    .runtime_type(runtime)
+                    .build();
+                let bytes = super::super::request_body::serialize_request_body_with_edits(
+                    &chat,
+                    None,
+                    &worker,
+                    None,
+                    true,
+                    Some(budget),
+                )
+                .unwrap();
+                let sent: Value = serde_json::from_slice(&bytes).unwrap();
+                for key in [TOP, "custom_params"] {
+                    assert_eq!(sent.get(key), expected.get(key), "{runtime:?}: {input}");
+                }
+            }
         }
     }
 }
