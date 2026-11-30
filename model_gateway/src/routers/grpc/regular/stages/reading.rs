@@ -30,8 +30,8 @@ use crate::{
             common::stages::helpers::TagForStart,
             context::RequestContext,
             regular::symphony::{
-                self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
-                ToolConstraint,
+                self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay,
+                PromptThought, Reading, ToolConstraint,
             },
             utils::{self, Names},
         },
@@ -146,7 +146,33 @@ pub(crate) fn prepare(
     let prompt_thought = reading
         .as_ref()
         .ok()
-        .and_then(|read| symphony::reasoning_open_for(read, processed_text));
+        .and_then(|read| symphony::reasoning_open_for(read, processed_text))
+        .or_else(|| {
+            let Asks::Chat(request) = asks else {
+                return None;
+            };
+            if !matches!(&reading, Ok(Reading::Legacy | Reading::Fallback(_)))
+                || tokenizer.python_chat_renderer().is_none()
+                || !(request.adds_generation_prompt() || request.continues_final_assistant())
+            {
+                return None;
+            }
+            utils::rendered_prompt_reasoning_in_prefill(
+                &ctx.components.reasoning_parser_factory,
+                ctx.components
+                    .parser_resolver
+                    .reasoning_parser_for(Some(&names.labels), model)
+                    .as_deref(),
+                model,
+                processed_text,
+                true,
+            )
+            .map(|open| PromptThought {
+                open,
+                closed: false,
+                alone: true,
+            })
+        });
     // The prompt closed the thought itself and wrote the template's text
     // after it (thinking switched off): the calls' tag owes none of it, and
     // no thought stands in front of the calls.
@@ -353,11 +379,11 @@ pub(crate) fn reasoning_decision(
             .is_some_and(|tokenizer| switch(tokenizer.as_ref()))
     };
     let parser = ctx.state.parser.unwrap_or(ParserChoice::Legacy);
-    // Preparation's replay of the same prompt stands where a table reads the response: the
-    // names are the request's (`parser_names`), so the table is the same; where the assignment
-    // left the response to the legacy parsers, no table replays.
+    // Reuse the state read at preparation, including a legacy parser's
+    // inspection of a Python-rendered prompt.
     let replay = match (parser, ctx.state.prompt_thought) {
         (ParserChoice::Symphony, Some(replayed)) => replayed,
+        (ParserChoice::Legacy, Some(Some(thought))) => Some(thought),
         _ => symphony::reasoning_open(
             parser,
             &ctx.components
@@ -379,6 +405,7 @@ pub(crate) fn reasoning_decision(
                     .as_deref(),
                 model,
                 processed_text,
+                false,
             )
             .unwrap_or_else(switch),
             false,

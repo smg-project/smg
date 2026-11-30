@@ -3137,6 +3137,7 @@ fn gemma4_resolver_and_prefill(
         resolver.reasoning_parser(model).as_deref(),
         model,
         prompt,
+        false,
     )
     .unwrap_or(false);
     (resolver, reasoning_in_prefill)

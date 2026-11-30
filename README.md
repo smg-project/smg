@@ -122,7 +122,9 @@ chat template or discovers Jinja in the checkpoint. Jinja load and render
 errors are reported through the existing error paths.
 
 Python fallback is disabled by default. Pass `--trust-remote-code` at SMG
-startup to allow it. When there is no Jinja, SMG loads the registered checkpoint
+startup to authorize the tokenizer source specified by `--tokenizer-path` or,
+when it is unset, `--model-path`. A registration must use that same source
+value to enable Python. When there is no Jinja, SMG loads that checkpoint
 with Transformers `AutoTokenizer` and `trust_remote_code=True`. Put
 `python3`, Transformers, and the tokenizer's Python dependencies in the
 gateway environment. A Hub registration uses one resolved commit for its
@@ -132,19 +134,29 @@ the supplied directory or the directory beside the tokenizer file. An
 existing snapshot directory can pin a specific revision. Clients send
 messages and template kwargs through the existing API.
 
-The gateway reuses the Python tokenizer to render a single conversation with
-`tokenize=False`. It passes text strings, parsed history tool arguments, and
-tool definitions, then encodes the returned prompt with SMG's tokenizer and
-`add_special_tokens=false`. If there is no custom override, chat reports the
-missing renderer while the tokenizer remains available for plain text encoding.
-If the renderer exits or a render exceeds 30 seconds, re-register the
-tokenizer to start a new process.
+The gateway reuses one Python process per loaded tokenizer and renders one
+conversation at a time with `tokenize=False`. It passes text strings, parsed
+history tool arguments, and tool definitions. SMG encodes the returned prompt
+with its tokenizer and `add_special_tokens=false`. If there is no custom
+override, chat reports the missing renderer while the tokenizer remains
+available for plain text encoding.
+The 30-second render deadline includes time spent waiting in the queue. A
+timeout while exchanging messages or a pipe failure stops the child. The
+next render starts a replacement from the same checkpoint after a one-second
+backoff. The legacy `qwen3` parser recognizes a reasoning opener at the end
+of the rendered assistant prefix.
 
 This release covers text tokenizers that return one prompt string and have a
 vocabulary SMG can load. Worker-only bundles lack the Python modules. Support
 for `AutoProcessor`, multimodal inputs and outputs, standalone encoder scripts
 such as `encoding/encoding.py::encode_messages()`, and Python token IDs or
 segment boundaries is deferred.
+
+Run the process and template argument tests with standard `python3`.
+
+```sh
+cargo test -p llm-tokenizer --lib python_chat
+```
 
 Run the portable offline regression with Transformers installed.
 

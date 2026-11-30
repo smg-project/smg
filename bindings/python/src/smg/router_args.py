@@ -2783,7 +2783,7 @@ class RouterArgs:
             f"--{prefix}trust-remote-code",
             action="store_true",
             default=RouterArgs.trust_remote_code,
-            help="Allow registered checkpoints to provide a custom Python chat renderer",
+            help="Allow Python chat rendering from --tokenizer-path or, if unset, --model-path",
         )
         tokenizer_group.add_argument(
             f"--{prefix}disable-tokenizer-autoload",

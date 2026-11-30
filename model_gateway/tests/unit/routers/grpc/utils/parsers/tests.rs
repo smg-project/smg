@@ -1246,6 +1246,7 @@ fn gemma4_rendered_prompt_state_follows_actual_parser_selection() {
                     configured,
                     "google/gemma-4-serve",
                     prompt,
+                    false,
                 ),
                 Some(expected),
                 "configured={configured:?}, prompt={prompt:?}"
@@ -1260,6 +1261,7 @@ fn gemma4_rendered_prompt_state_follows_actual_parser_selection() {
                 configured,
                 model,
                 "<|channel>thought\n",
+                false,
             ),
             None
         );
@@ -1280,4 +1282,28 @@ fn inkling_parser_requires_special_tokens() {
         Some("qwen3"),
         "served-model"
     ));
+}
+
+#[test]
+fn qwen3_uses_the_python_prompt_to_start_reasoning() {
+    let factory = ReasoningParserFactory::new();
+    let prompt = "assistant\n<think>\n\n";
+    assert_eq!(
+        rendered_prompt_reasoning_in_prefill(&factory, Some("qwen3"), "fixture", prompt, false),
+        None
+    );
+    assert_eq!(
+        rendered_prompt_reasoning_in_prefill(&factory, Some("qwen3"), "fixture", prompt, true),
+        Some(true)
+    );
+    assert_eq!(
+        rendered_prompt_reasoning_in_prefill(
+            &factory,
+            Some("qwen3"),
+            "fixture",
+            "assistant\n<think>\n</think>\n",
+            true,
+        ),
+        Some(false)
+    );
 }

@@ -1627,7 +1627,7 @@ struct ModelArgs {
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
 
-    /// Allow registered checkpoints to provide a custom Python chat renderer
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
     #[arg(long, help_heading = "Tokenizer")]
     trust_remote_code: bool,
 

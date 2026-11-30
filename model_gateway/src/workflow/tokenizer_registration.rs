@@ -384,7 +384,15 @@ async fn load_tokenizer(
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let trust_remote_code = app_context.router_config.trust_remote_code;
+    let config = &app_context.router_config;
+    // A registration may supply its own source. Only the source selected
+    // by the startup configuration can execute checkpoint code.
+    let trust_remote_code = config.trust_remote_code
+        && config
+            .tokenizer_path
+            .as_deref()
+            .or(config.model_path.as_deref())
+            == Some(source);
     let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
         Ok(tok) => tok,
         Err(error) if error.is::<ChatTemplateLoadError>() => return Err(error.to_string()),
@@ -502,8 +510,7 @@ fn load_tokenizer_from_bundle(
         let tokenizer =
             factory::create_tokenizer_with_chat_template(&tokenizer_path, chat_template_path)
                 .map_err(|e| format!("tokenizer load failed: {e}"))?;
-        factory::note_worker_bundle(&*tokenizer, tokenizer_dir)
-            .map_err(|e| format!("tokenizer load failed: {e}"))?;
+        factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
 
         let mm_config = try_load_multimodal_config(tokenizer_dir);
 

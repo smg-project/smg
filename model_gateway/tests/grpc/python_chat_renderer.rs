@@ -23,6 +23,7 @@ use axum::{
 };
 use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
+use smg::config::{ParserChoice, RouterConfigBuilder};
 use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto::GenerateRequest;
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
 use tokio::{process::Command, time::timeout};
@@ -77,21 +78,31 @@ fn checkpoint(custom: bool) -> tempfile::TempDir {
     dir
 }
 
-async fn gateway(trust_remote_code: bool) -> (Router, Arc<Mutex<Vec<GenerateRequest>>>) {
+fn gateway_config(source: Option<&Path>) -> RouterConfigBuilder {
+    grpc_router_config()
+        .regular_mode(vec![])
+        .round_robin_policy()
+        .trust_remote_code(source.is_some())
+        .maybe_tokenizer_path(source.map(|path| path.to_string_lossy().into_owned()))
+}
+
+async fn gateway(source: Option<&Path>) -> (Router, Arc<Mutex<Vec<GenerateRequest>>>) {
+    gateway_with_config(gateway_config(source), 0).await
+}
+
+async fn gateway_with_config(
+    config: RouterConfigBuilder,
+    output_tokens: u32,
+) -> (Router, Arc<Mutex<Vec<GenerateRequest>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let backend = ScriptedWorker {
-        output_tokens: 0,
+        output_tokens,
         finish_reasons: vec!["stop"],
         generation: Default::default(),
         requests: Arc::clone(&requests),
     };
     let port = serve_engine(backend.into_server()).await;
-    let config = grpc_router_config()
-        .regular_mode(vec![])
-        .round_robin_policy()
-        .trust_remote_code(trust_remote_code)
-        .build_unchecked();
-    let context = create_test_context(config).await;
+    let context = create_test_context(config.build_unchecked()).await;
     let worker = grpc_worker(
         port,
         WorkerType::Regular,
@@ -172,8 +183,8 @@ fn forwarded_ids(requests: &Mutex<Vec<GenerateRequest>>) -> Vec<Vec<u32>> {
         .collect()
 }
 
-async fn assert_python_rendering_disabled(source: &Path) {
-    let (app, requests) = gateway(false).await;
+async fn assert_python_rendering_disabled(source: &Path, authorized_source: Option<&Path>) {
+    let (app, requests) = gateway(authorized_source).await;
     let state = register(&app, source, None).await;
     assert_eq!(state["status"], "completed", "{state}");
     let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
@@ -185,7 +196,7 @@ async fn assert_python_rendering_disabled(source: &Path) {
 #[tokio::test]
 async fn registered_python_renderer_requires_trust() {
     let dir = checkpoint(true);
-    assert_python_rendering_disabled(dir.path()).await;
+    assert_python_rendering_disabled(dir.path(), None).await;
 }
 
 /// Run the checkpoint's API directly in a separate interpreter. Cases carry
@@ -242,7 +253,7 @@ async fn custom_autotokenizer_renders_chat_requests_and_is_reused() {
     };
     #[cfg(not(unix))]
     let source = dir.path().to_path_buf();
-    let (app, requests) = gateway(true).await;
+    let (app, requests) = gateway(Some(&source)).await;
     let state = register(&app, &source, None).await;
     assert_eq!(state["status"], "completed", "{state}");
     let messages = json!([
@@ -313,7 +324,16 @@ async fn custom_autotokenizer_renders_chat_requests_and_is_reused() {
     );
     assert_eq!(forwarded_ids(&requests), expected);
     // The trusted renderer is still live in another gateway in this process.
-    assert_python_rendering_disabled(&source).await;
+    assert_python_rendering_disabled(&source, None).await;
+
+    let mut request = chat(json!([
+        {"role":"user", "content":"hello"},
+        {"role":"assistant", "content":"world"}
+    ]));
+    request["continue_final_message"] = json!(true);
+    let (status, answer) = call(&app, "POST", CHAT, request).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(forwarded_ids(&requests).last().unwrap(), &[12, 3]);
 }
 
 #[tokio::test]
@@ -323,7 +343,10 @@ async fn local_checkpoint_matches_direct_python_render() {
         std::env::var_os("SMG_TEST_PYTHON_CHAT_CHECKPOINT").expect("local checkpoint"),
     );
     assert!(path.is_dir(), "{}", path.display());
-    let (app, requests) = gateway(true).await;
+    let config = gateway_config(None)
+        .trust_remote_code(true)
+        .model_path(path.to_string_lossy());
+    let (app, requests) = gateway_with_config(config, 0).await;
     let state = register(&app, &path, None).await;
     assert_eq!(state["status"], "completed", "{state}");
     let messages = json!([{"role":"user","content":"Hello, SMG. 你好 e\u{301}!"}]);
@@ -337,7 +360,7 @@ async fn local_checkpoint_matches_direct_python_render() {
 #[ignore = "requires python3 with Transformers installed"]
 async fn inherited_transformers_method_cannot_render_without_a_template() {
     let dir = checkpoint(false);
-    let (app, requests) = gateway(true).await;
+    let (app, requests) = gateway(Some(dir.path())).await;
     let state = register(&app, dir.path(), None).await;
     assert_eq!(state["status"], "completed", "{state}");
     let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
@@ -357,7 +380,7 @@ async fn native_v41_still_renders_a_checkpoint_with_python_code() {
         r#"{"model_type":"deepseek_v41"}"#,
     )
     .unwrap();
-    let (app, requests) = gateway(false).await;
+    let (app, requests) = gateway(None).await;
     let state = register(&app, dir.path(), None).await;
     assert_eq!(state["status"], "completed", "{state}");
     let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
@@ -377,7 +400,7 @@ async fn jinja_keeps_precedence_and_its_errors() {
     let explicit = tempfile::NamedTempFile::new().unwrap();
     fs::write(explicit.path(), "explicit {{ messages[0].content }}").unwrap();
     for (template, expected) in [(None, vec![12, 2]), (Some(explicit.path()), vec![13, 2])] {
-        let (app, requests) = gateway(false).await;
+        let (app, requests) = gateway(None).await;
         let state = register(&app, dir.path(), template).await;
         assert_eq!(state["status"], "completed", "{state}");
         let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
@@ -385,7 +408,7 @@ async fn jinja_keeps_precedence_and_its_errors() {
         assert_eq!(forwarded_ids(&requests), [expected]);
     }
 
-    let (app, requests) = gateway(true).await;
+    let (app, requests) = gateway(Some(dir.path())).await;
     fs::write(
         dir.path().join("chat_template.jinja"),
         "{{ missing_function() }}",
@@ -401,7 +424,7 @@ async fn jinja_keeps_precedence_and_its_errors() {
     );
     assert!(forwarded_ids(&requests).is_empty());
 
-    let (app, _) = gateway(true).await;
+    let (app, _) = gateway(Some(dir.path())).await;
     fs::write(dir.path().join("chat_template.jinja"), "{% if %}").unwrap();
     let state = register(&app, dir.path(), None).await;
     assert_eq!(state["status"], "failed", "{state}");
@@ -420,7 +443,7 @@ async fn jinja_keeps_precedence_and_its_errors() {
         r#"{"chat_template":[]}"#,
     )
     .unwrap();
-    let (app, _) = gateway(false).await;
+    let (app, _) = gateway(None).await;
     let state = register(&app, dir.path(), None).await;
     assert_eq!(state["status"], "failed", "{state}");
     assert!(
@@ -430,4 +453,97 @@ async fn jinja_keeps_precedence_and_its_errors() {
             .contains("chat_template.json does not contain a valid template"),
         "{state}"
     );
+}
+
+#[tokio::test]
+async fn registered_python_renderer_requires_the_configured_source() {
+    let permitted = checkpoint(true);
+    let other = checkpoint(true);
+    assert_python_rendering_disabled(other.path(), Some(permitted.path())).await;
+}
+
+#[tokio::test]
+async fn undiscovered_jinja_template_does_not_prevent_registration() {
+    for use_named_template in [false, true] {
+        let dir = checkpoint(true);
+        if use_named_template {
+            let config_path = dir.path().join("tokenizer_config.json");
+            let mut config: Value =
+                serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+            config["chat_template"] = json!([{"name":"rag","template":"{{ messages }}"}]);
+            fs::write(config_path, config.to_string()).unwrap();
+        } else {
+            let additional = dir.path().join("additional_chat_templates");
+            fs::create_dir(&additional).unwrap();
+            fs::write(additional.join("rag.jinja"), "{{ messages }}").unwrap();
+        }
+
+        for source in [None, Some(dir.path())] {
+            let (app, requests) = gateway(source).await;
+            let state = register(&app, dir.path(), None).await;
+            assert_eq!(state["status"], "completed", "{state}");
+            let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            let message = match (source, use_named_template) {
+                (None, _) => "--trust-remote-code",
+                (_, true) => "no supported chat_template entry",
+                (_, false) => "Checkpoint chat template has no usable entry",
+            };
+            assert!(answer.contains(message), "{answer}");
+            assert!(forwarded_ids(&requests).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires python3 with Transformers installed"]
+async fn legacy_qwen3_reads_reasoning_started_by_python() {
+    let dir = checkpoint(true);
+    let tokenizer_file = dir.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&fs::read(&tokenizer_file).unwrap()).unwrap();
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    // ScriptedWorker's generated token IDs start at 100.
+    for id in 14..100 {
+        vocab.insert(format!("unused_{id}"), json!(id));
+    }
+    for (token, id) in [("thought", 100), ("</think>", 101), ("answer", 102)] {
+        vocab.insert(token.to_string(), json!(id));
+    }
+    let _ = vocab.insert("<think>".to_string(), json!(103));
+    fs::write(tokenizer_file, tokenizer.to_string()).unwrap();
+
+    let config = gateway_config(Some(dir.path()))
+        .parser(ParserChoice::Legacy)
+        .maybe_reasoning_parser(Some("qwen3"));
+    let (app, requests) = gateway_with_config(config, 3).await;
+    let state = register(&app, dir.path(), None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+
+    for stream in [false, true] {
+        let mut request = user_prompt();
+        request["chat_template_kwargs"] = json!({"marker":"reasoning"});
+        request["stream"] = json!(stream);
+        let (status, body) = call(&app, "POST", CHAT, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (mut thought, mut answer) = (String::new(), String::new());
+        if stream {
+            for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                if data == "[DONE]" {
+                    continue;
+                }
+                let chunk: Value = serde_json::from_str(data).unwrap();
+                let delta = &chunk["choices"][0]["delta"];
+                thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+                answer.push_str(delta["content"].as_str().unwrap_or_default());
+            }
+        } else {
+            let response: Value = serde_json::from_str(&body).unwrap();
+            let message = &response["choices"][0]["message"];
+            thought.push_str(message["reasoning_content"].as_str().unwrap_or_default());
+            answer.push_str(message["content"].as_str().unwrap_or_default());
+        }
+        assert_eq!(thought.trim(), "thought", "{body}");
+        assert_eq!(answer.trim(), "answer", "{body}");
+    }
+    assert_eq!(forwarded_ids(&requests).len(), 2);
 }

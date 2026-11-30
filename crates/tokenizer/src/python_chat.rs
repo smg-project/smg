@@ -2,8 +2,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,7 +16,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{mpsc, oneshot},
-    time::timeout,
+    time::{sleep_until, timeout, timeout_at, Instant},
 };
 
 use crate::{
@@ -23,20 +24,36 @@ use crate::{
     traits::{ChatTemplateOutput, PromptEncoding},
 };
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-const RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+#[derive(Clone, Copy)]
+struct Timing {
+    startup: Duration,
+    request: Duration,
+    restart_backoff: Duration,
+}
+
+const DEFAULT_TIMING: Timing = Timing {
+    startup: Duration::from_secs(60),
+    request: Duration::from_secs(30),
+    restart_backoff: Duration::from_secs(1),
+};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct NoCustomRenderer(pub(crate) String);
 
 /// A loaded AutoTokenizer with a custom `apply_chat_template`. The process
 /// runs one render at a time. Its owner finishes reading each reply even if
 /// the HTTP caller disconnects, so the next request cannot read that reply.
 pub struct PythonChatRenderer {
     requests: mpsc::Sender<Render>,
-    parameters: HashSet<String>,
+    parameters: Arc<HashSet<String>>,
+    request_timeout: Duration,
 }
 
 struct Render {
     request: Vec<u8>,
     reply: oneshot::Sender<Result<String>>,
+    deadline: Instant,
 }
 
 #[derive(Serialize)]
@@ -57,6 +74,7 @@ enum Reply {
     Rendered { prompt: String },
     Error { message: String },
     InvalidOutput { message: String },
+    Unsupported { message: String },
 }
 
 struct Process {
@@ -67,11 +85,15 @@ struct Process {
 }
 
 impl Process {
-    fn start(checkpoint: &Path) -> Result<Self> {
+    async fn launch(
+        checkpoint: &Path,
+        script: &str,
+        timeout_duration: Duration,
+    ) -> Result<(Self, HashSet<String>)> {
         let staging =
             tempfile::tempdir().context("could not prepare the Python tokenizer directory")?;
         let mut child = Command::new("python3")
-            .args(["-u", "-c", include_str!("python_chat_worker.py")])
+            .args(["-u", "-c", script])
             .arg(checkpoint)
             .arg(staging.path())
             .stdin(Stdio::piped())
@@ -88,12 +110,21 @@ impl Process {
             .stdout
             .take()
             .context("missing Python renderer stdout")?;
-        Ok(Self {
+        let mut process = Self {
             _child: child,
             _staging: staging,
             stdin,
             stdout: BufReader::new(stdout),
-        })
+        };
+        match timeout(timeout_duration, process.read())
+            .await
+            .context("timed out loading the Python chat renderer")??
+        {
+            Reply::Ready { parameters } => Ok((process, parameters)),
+            Reply::Error { message } => bail!(message),
+            Reply::Unsupported { message } => Err(NoCustomRenderer(message).into()),
+            _ => bail!("unexpected startup reply from Python chat renderer"),
+        }
     }
 
     async fn read(&mut self) -> Result<Reply> {
@@ -108,56 +139,120 @@ impl Process {
         self.stdin.write_all(request).await?;
         self.read().await
     }
+}
 
-    async fn serve(mut self, mut requests: mpsc::Receiver<Render>) {
-        while let Some(Render { request, reply }) = requests.recv().await {
-            if reply.is_closed() {
-                continue;
-            }
-            let response = timeout(RENDER_TIMEOUT, self.exchange(&request))
-                .await
-                .map_err(|_| anyhow!("Python chat renderer timed out"))
-                .and_then(|result| result);
-            let rendered = match response {
-                Ok(Reply::Rendered { prompt }) => Ok(prompt),
-                Ok(Reply::Error { message }) => Err(anyhow!(message)),
-                Ok(Reply::InvalidOutput { message }) => Err(TemplateFailure::new(message).into()),
-                broken => {
-                    let message = broken.err().map_or_else(
-                        || "unexpected reply from Python chat renderer".to_string(),
-                        |error| format!("{error:#}"),
-                    );
-                    let _ = reply.send(Err(TemplateFailure::new(message).into()));
-                    break;
-                }
-            };
-            let _ = reply.send(rendered);
+async fn serve(
+    checkpoint: PathBuf,
+    script: &'static str,
+    timing: Timing,
+    parameters: Arc<HashSet<String>>,
+    process: Process,
+    mut requests: mpsc::Receiver<Render>,
+) {
+    let mut process = Some(process);
+    let mut retry_at = Instant::now();
+    while let Some(Render {
+        request,
+        reply,
+        deadline,
+    }) = requests.recv().await
+    {
+        if reply.is_closed() || Instant::now() >= deadline {
+            continue;
         }
-        // Dropping the pipes and child also stops a timed-out renderer.
+        let child = match process {
+            Some(ref mut child) => child,
+            None => {
+                sleep_until(retry_at).await;
+                if reply.is_closed() || Instant::now() >= deadline {
+                    continue;
+                }
+                let next = match Process::launch(&checkpoint, script, timing.startup).await {
+                    Ok((next, names)) if names == *parameters => Ok(next),
+                    Ok(_) => Err(anyhow!("Python chat renderer signature changed")),
+                    Err(error) => Err(error),
+                };
+                match next {
+                    Ok(next) => process.insert(next),
+                    Err(error) => {
+                        tracing::warn!(source = %checkpoint.display(), %error, "could not restart Python chat renderer");
+                        retry_at = Instant::now() + timing.restart_backoff;
+                        let _ = reply.send(Err(unavailable().into()));
+                        continue;
+                    }
+                }
+            }
+        };
+
+        // An expired queued request has not touched the process. Only an
+        // interrupted exchange requires a fresh child and pipes.
+        if reply.is_closed() || Instant::now() >= deadline {
+            continue;
+        }
+        let response = timeout_at(deadline, child.exchange(&request))
+            .await
+            .map_err(|_| anyhow!("Python chat renderer timed out"))
+            .and_then(|result| result);
+        let rendered = match response {
+            Ok(Reply::Rendered { prompt }) => Ok(prompt),
+            Ok(Reply::Error { message }) => Err(anyhow!(message)),
+            Ok(Reply::InvalidOutput { message }) => Err(TemplateFailure::new(message).into()),
+            broken => {
+                let message = broken.err().map_or_else(
+                    || "unexpected reply from Python chat renderer".to_string(),
+                    |error| format!("{error:#}"),
+                );
+                // Keep the receiver alive for every name sharing this
+                // tokenizer. The next render starts a new child.
+                drop(process.take());
+                retry_at = Instant::now() + timing.restart_backoff;
+                Err(TemplateFailure::new(message).into())
+            }
+        };
+        let _ = reply.send(rendered);
     }
 }
 
 impl PythonChatRenderer {
+    pub(crate) async fn load(checkpoint: &Path) -> Result<Self> {
+        Self::load_with_script(
+            checkpoint,
+            include_str!("python_chat_worker.py"),
+            DEFAULT_TIMING,
+        )
+        .await
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "the renderer task owns the child and stops when its tokenizer drops the sender or the runtime shuts down"
     )]
-    pub(crate) async fn load(checkpoint: &Path) -> Result<Self> {
-        let mut process = Process::start(checkpoint)?;
-        let parameters = match timeout(STARTUP_TIMEOUT, process.read())
-            .await
-            .context("timed out loading the Python chat renderer")??
-        {
-            Reply::Ready { parameters } => parameters,
-            Reply::Error { message } => bail!(message),
-            _ => bail!("unexpected startup reply from Python chat renderer"),
-        };
+    async fn load_with_script(
+        checkpoint: &Path,
+        script: &'static str,
+        timing: Timing,
+    ) -> Result<Self> {
+        let (process, parameters) = Process::launch(checkpoint, script, timing.startup).await?;
+        let parameters = Arc::new(parameters);
         let (requests, receiver) = mpsc::channel(1);
-        tokio::spawn(process.serve(receiver));
+        tokio::spawn(serve(
+            checkpoint.to_path_buf(),
+            script,
+            timing,
+            Arc::clone(&parameters),
+            process,
+            receiver,
+        ));
         Ok(Self {
             requests,
             parameters,
+            request_timeout: timing.request,
         })
+    }
+
+    /// Whether the task that owns the worker has stopped and cannot restart it.
+    pub fn is_closed(&self) -> bool {
+        self.requests.is_closed()
     }
 
     /// Whether the Python method declares a keyword. `**kwargs` alone is
@@ -179,20 +274,31 @@ impl PythonChatRenderer {
         params: ChatTemplateParams<'_>,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        let permit = self.requests.reserve().await.map_err(|_| unavailable())?;
-        let mut request = serde_json::to_vec(&RenderRequest {
-            messages,
-            tools: params.tools,
-            documents: params.documents,
-            add_generation_prompt: params.add_generation_prompt,
-            continue_final_message: params.continue_final_message,
-            thinking: params.thinking,
-            kwargs: params.template_kwargs,
-        })?;
-        request.push(b'\n');
-        let (reply, result) = oneshot::channel();
-        permit.send(Render { request, reply });
-        let mut text = result.await.map_err(|_| unavailable())??;
+        let deadline = Instant::now() + self.request_timeout;
+        let mut text = timeout_at(deadline, async {
+            let permit = self.requests.reserve().await.map_err(|_| unavailable())?;
+            let mut request = serde_json::to_vec(&RenderRequest {
+                messages,
+                tools: params.tools,
+                documents: params.documents,
+                add_generation_prompt: params.add_generation_prompt,
+                continue_final_message: params.continue_final_message,
+                thinking: params.thinking,
+                kwargs: params.template_kwargs,
+            })?;
+            request.push(b'\n');
+            let (reply, result) = oneshot::channel();
+            permit.send(Render {
+                request,
+                reply,
+                deadline,
+            });
+            result.await.map_err(|_| unavailable())?
+        })
+        .await
+        .map_err(|_| {
+            TemplateFailure::new("Python chat renderer timed out waiting for a reply")
+        })??;
         if let Some(prefix) = assistant_prefix {
             text.push_str(prefix);
         }
@@ -207,5 +313,8 @@ impl PythonChatRenderer {
 }
 
 fn unavailable() -> TemplateFailure {
-    TemplateFailure::new("Python chat renderer is unavailable; register the tokenizer again")
+    TemplateFailure::new("Python chat renderer is unavailable")
 }
+
+#[cfg(test)]
+mod tests;

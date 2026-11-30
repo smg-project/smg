@@ -604,7 +604,7 @@ pub struct RouterConfig {
     /// Path of the chat template file: must exist, be readable and not be
     /// empty at configuration validation.
     pub chat_template: Option<String>,
-    /// Allow registered checkpoints to provide a Python chat renderer.
+    /// Allow Python chat rendering from tokenizer_path or, if unset, model_path.
     #[serde(default)]
     pub trust_remote_code: bool,
     /// Alias → canonical model ID map. At worker creation, every alias whose

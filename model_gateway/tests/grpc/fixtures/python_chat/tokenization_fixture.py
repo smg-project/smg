@@ -11,10 +11,17 @@ class FixtureTokenizer(PreTrainedTokenizerFast):
         tokenize=True,
         add_generation_prompt=False,
         marker=None,
+        continue_final_message=False,
         **kwargs,
     ):
         assert not tokenize
         assert not kwargs, kwargs
+        if continue_final_message:
+            assert not add_generation_prompt
+            assert conversation[-1]["role"] == "assistant"
+            return "checkpoint " + conversation[-1]["content"]
+        if marker == "reasoning":
+            return "checkpoint <think>\n"
         if marker == "fail":
             raise ValueError("fixture renderer refused")
         if marker == "non-string":

@@ -39,6 +39,10 @@ def local_checkpoint(checkpoint, staging):
     return staging
 
 
+class NoCustomRenderer(Exception):
+    """The tokenizer uses the Transformers base chat templating method."""
+
+
 def load_renderer(checkpoint):
     # AutoClass can follow a repo_id--module.Class reference even from a
     # local snapshot. The tokenizer and its code must come from this directory.
@@ -63,7 +67,9 @@ def load_renderer(checkpoint):
     base = PreTrainedTokenizerBase.apply_chat_template
     implementation = inspect.unwrap(getattr(render, "__func__", render))
     if not callable(render) or implementation is inspect.unwrap(base):
-        raise TypeError(f"{type(tokenizer).__name__} has no custom apply_chat_template override")
+        raise NoCustomRenderer(
+            f"{type(tokenizer).__name__} has no custom apply_chat_template override"
+        )
 
     signature = inspect.signature(render)
     parameters = {
@@ -107,6 +113,9 @@ def main():
     try:
         checkpoint = local_checkpoint(Path(sys.argv[1]), Path(sys.argv[2]))
         render, parameters, has_kwargs = load_renderer(checkpoint)
+    except NoCustomRenderer as error:
+        reply("unsupported", message=str(error))
+        return
     except Exception as error:
         reply("error", message=f"{type(error).__name__}: {error}")
         return

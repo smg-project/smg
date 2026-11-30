@@ -14,7 +14,7 @@ use crate::{
     },
     hub::{download_tokenizer_snapshot, TokenizerSnapshot},
     huggingface::HuggingFaceTokenizer,
-    python_chat::PythonChatRenderer,
+    python_chat::{NoCustomRenderer, PythonChatRenderer},
     tekken,
     tiktoken::{has_tiktoken_file, is_tiktoken_file, TiktokenTokenizer},
     traits,
@@ -515,7 +515,7 @@ async fn load_tokenizer(
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."))
             };
-            load_python_fallback(&*tokenizer, dir, None, trust_remote_code).await?;
+            load_python_fallback(&*tokenizer, dir, None, trust_remote_code).await;
         }
         return Ok(tokenizer);
     }
@@ -559,7 +559,7 @@ async fn load_tokenizer(
                     Some(&snapshot),
                     trust_remote_code,
                 )
-                .await?;
+                .await;
             }
             Ok(tokenizer)
         }
@@ -599,25 +599,33 @@ async fn load_python_fallback(
     dir: &Path,
     snapshot: Option<&TokenizerSnapshot>,
     trust_remote_code: bool,
-) -> Result<()> {
+) {
     let Some(state) = missing_chat_renderer(tokenizer) else {
-        return Ok(());
+        return;
     };
-    let template_dir = dir.to_path_buf();
-    off_the_runtime(move || confirm_jinja_absent(&template_dir)).await?;
     if !trust_remote_code {
         state.set_python_fallback(Err(
-            "start SMG with --trust-remote-code to load the checkpoint's Python chat renderer"
+            "Python chat rendering requires --trust-remote-code and the startup tokenizer source (set by --tokenizer-path or --model-path)"
                 .to_string(),
         ));
-        return Ok(());
+        return;
     }
-    let checkpoint = std::path::absolute(dir)?;
+    let template_dir = dir.to_path_buf();
+    if let Err(error) = off_the_runtime(move || confirm_jinja_absent(&template_dir)).await {
+        // The tokenizer has already loaded. A template this loader did not
+        // select prevents Python rendering but leaves plain encoding usable.
+        state.set_python_fallback(Err(error.to_string()));
+        return;
+    }
     let result = async {
+        let checkpoint = std::path::absolute(dir)?;
         if !checkpoint.join("tokenizer_config.json").is_file()
             && !checkpoint.join("config.json").is_file()
         {
-            anyhow::bail!("checkpoint has no tokenizer or model configuration for AutoTokenizer");
+            return Err(NoCustomRenderer(
+                "checkpoint has no tokenizer or model configuration for AutoTokenizer".to_string(),
+            )
+            .into());
         }
         if let Some(snapshot) = snapshot {
             snapshot.download_python_modules().await?;
@@ -626,14 +634,15 @@ async fn load_python_fallback(
     }
     .await;
     match &result {
-        Ok(_) => tracing::info!(source = %checkpoint.display(), "loaded Python chat renderer"),
+        Ok(_) => tracing::info!(source = %dir.display(), "loaded Python chat renderer"),
+        Err(error) if error.is::<NoCustomRenderer>() => {
+            tracing::debug!(source = %dir.display(), %error, "no custom Python chat renderer");
+        }
         Err(error) => {
-            tracing::debug!(source = %checkpoint.display(), error = %format!("{error:#}"), "no usable Python chat renderer");
+            tracing::warn!(source = %dir.display(), error = %format!("{error:#}"), "could not load Python chat renderer");
         }
     }
-    // A tokenizer can still encode completions or embeddings without a renderer.
     state.set_python_fallback(result.map_err(|error| format!("{error:#}")));
-    Ok(())
 }
 
 /// Only a checkpoint with no Jinja can attempt Python. A configured value
@@ -697,15 +706,14 @@ fn confirm_jinja_absent(dir: &Path) -> Result<()> {
 }
 
 /// Bundles on the worker RPC carry tokenizer data and Jinja, but no Python modules.
-pub fn note_worker_bundle(tokenizer: &dyn traits::Tokenizer, dir: &Path) -> Result<()> {
+pub fn note_worker_bundle(tokenizer: &dyn traits::Tokenizer, dir: &Path) {
     if let Some(state) = missing_chat_renderer(tokenizer) {
-        confirm_jinja_absent(dir)?;
-        state.set_python_fallback(Err(
-            "worker tokenizer bundles do not carry Python modules; make the checkpoint available to the gateway"
-                .to_string(),
-        ));
+        let reason = match confirm_jinja_absent(dir) {
+            Ok(()) => "worker tokenizer bundles do not carry Python modules; make the checkpoint available to the gateway".to_string(),
+            Err(error) => error.to_string(),
+        };
+        state.set_python_fallback(Err(reason));
     }
-    Ok(())
 }
 
 /// Whether `name` can only be a path, never a repository id (`owner/name`):

@@ -98,6 +98,37 @@ fn worker_tokenizer_bundle_preserves_configured_template() {
 }
 
 #[test]
+fn worker_bundle_with_an_unselected_template_keeps_plain_encoding() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template":[{"name":"rag","template":"ignored"}]}).to_string(),
+        ),
+    ]);
+    let (tokenizer, _) = load_tokenizer_from_bundle(&bundle, None).unwrap();
+    let original =
+        factory::create_tokenizer_with_chat_template(dir.path().to_str().unwrap(), None).unwrap();
+    assert_eq!(
+        tokenizer.encode("hello", false).unwrap().token_ids(),
+        original.encode("hello", false).unwrap().token_ids(),
+    );
+    let error = tokenizer
+        .apply_chat_template(
+            &[serde_json::json!({"role":"user","content":"hello"})],
+            Default::default(),
+        )
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("no supported chat_template entry"));
+}
+
+#[test]
 fn test_tokenizer_config_request_serialization() {
     let config = TokenizerConfigRequest {
         id: "test-uuid-1234".to_string(),
