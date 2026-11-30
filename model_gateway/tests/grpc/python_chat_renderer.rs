@@ -28,6 +28,7 @@ use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto::GenerateRequest;
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
 use tokio::{process::Command, time::timeout};
 use tower::ServiceExt as _;
+use tracing::instrument::WithSubscriber as _;
 
 use crate::common::{
     create_test_context,
@@ -496,8 +497,44 @@ async fn undiscovered_jinja_template_does_not_prevent_registration() {
 }
 
 #[tokio::test]
+async fn trusted_checkpoint_warns_when_jinja_cannot_be_selected() {
+    let dir = checkpoint(false);
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"chat_template":[{"name":"rag","template":"{{ messages }}"}]}"#,
+    )
+    .unwrap();
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    // Keep a second dispatcher registered so another test's thread cannot
+    // cache this warning callsite as disabled.
+    let _registry = tracing::Dispatch::new(tracing_subscriber::registry());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _tokenizer = llm_tokenizer::factory::create_registered_tokenizer(
+        dir.path().to_str().unwrap(),
+        None,
+        true,
+    )
+    .with_subscriber(subscriber)
+    .await
+    .unwrap();
+
+    let logs = fs::read_to_string(log.path()).unwrap();
+    assert!(logs.contains("WARN"), "{logs}");
+    assert!(
+        logs.contains("could not load Python chat renderer"),
+        "{logs}"
+    );
+    assert!(logs.contains("no supported chat_template entry"), "{logs}");
+}
+
+#[tokio::test]
 #[ignore = "requires python3 with Transformers installed"]
-async fn legacy_qwen3_reads_reasoning_started_by_python() {
+async fn legacy_parsers_read_reasoning_started_by_python() {
     let dir = checkpoint(true);
     let tokenizer_file = dir.path().join("tokenizer.json");
     let mut tokenizer: Value = serde_json::from_slice(&fs::read(&tokenizer_file).unwrap()).unwrap();
@@ -512,38 +549,40 @@ async fn legacy_qwen3_reads_reasoning_started_by_python() {
     let _ = vocab.insert("<think>".to_string(), json!(103));
     fs::write(tokenizer_file, tokenizer.to_string()).unwrap();
 
-    let config = gateway_config(Some(dir.path()))
-        .parser(ParserChoice::Legacy)
-        .maybe_reasoning_parser(Some("qwen3"));
-    let (app, requests) = gateway_with_config(config, 3).await;
-    let state = register(&app, dir.path(), None).await;
-    assert_eq!(state["status"], "completed", "{state}");
+    for parser in ["qwen3", "glm45"] {
+        let config = gateway_config(Some(dir.path()))
+            .parser(ParserChoice::Legacy)
+            .maybe_reasoning_parser(Some(parser));
+        let (app, requests) = gateway_with_config(config, 3).await;
+        let state = register(&app, dir.path(), None).await;
+        assert_eq!(state["status"], "completed", "{parser}: {state}");
 
-    for stream in [false, true] {
-        let mut request = user_prompt();
-        request["chat_template_kwargs"] = json!({"marker":"reasoning"});
-        request["stream"] = json!(stream);
-        let (status, body) = call(&app, "POST", CHAT, request).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (mut thought, mut answer) = (String::new(), String::new());
-        if stream {
-            for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
-                if data == "[DONE]" {
-                    continue;
+        for stream in [false, true] {
+            let mut request = user_prompt();
+            request["chat_template_kwargs"] = json!({"marker":"reasoning"});
+            request["stream"] = json!(stream);
+            let (status, body) = call(&app, "POST", CHAT, request).await;
+            assert_eq!(status, StatusCode::OK, "{parser}: {body}");
+            let (mut thought, mut answer) = (String::new(), String::new());
+            if stream {
+                for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                    if data == "[DONE]" {
+                        continue;
+                    }
+                    let chunk: Value = serde_json::from_str(data).unwrap();
+                    let delta = &chunk["choices"][0]["delta"];
+                    thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+                    answer.push_str(delta["content"].as_str().unwrap_or_default());
                 }
-                let chunk: Value = serde_json::from_str(data).unwrap();
-                let delta = &chunk["choices"][0]["delta"];
-                thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
-                answer.push_str(delta["content"].as_str().unwrap_or_default());
+            } else {
+                let response: Value = serde_json::from_str(&body).unwrap();
+                let message = &response["choices"][0]["message"];
+                thought.push_str(message["reasoning_content"].as_str().unwrap_or_default());
+                answer.push_str(message["content"].as_str().unwrap_or_default());
             }
-        } else {
-            let response: Value = serde_json::from_str(&body).unwrap();
-            let message = &response["choices"][0]["message"];
-            thought.push_str(message["reasoning_content"].as_str().unwrap_or_default());
-            answer.push_str(message["content"].as_str().unwrap_or_default());
+            assert_eq!(thought.trim(), "thought", "{parser}: {body}");
+            assert_eq!(answer.trim(), "answer", "{parser}: {body}");
         }
-        assert_eq!(thought.trim(), "thought", "{body}");
-        assert_eq!(answer.trim(), "answer", "{body}");
+        assert_eq!(forwarded_ids(&requests).len(), 2);
     }
-    assert_eq!(forwarded_ids(&requests).len(), 2);
 }

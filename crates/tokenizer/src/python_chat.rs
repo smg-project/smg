@@ -184,12 +184,12 @@ async fn serve(
             }
         };
 
-        // An expired queued request has not touched the process. Only an
-        // interrupted exchange requires a fresh child and pipes.
         if reply.is_closed() || Instant::now() >= deadline {
             continue;
         }
-        let response = timeout_at(deadline, child.exchange(&request))
+        // Give each exchange its full budget and drain the reply even if the
+        // caller's deadline expires while the child is working.
+        let response = timeout(timing.request, child.exchange(&request))
             .await
             .map_err(|_| anyhow!("Python chat renderer timed out"))
             .and_then(|result| result);

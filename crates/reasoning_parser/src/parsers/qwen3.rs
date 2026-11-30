@@ -7,8 +7,6 @@ use crate::{
     traits::{ParseError, ParserConfig, ParserResult, ReasoningParser, DEFAULT_MAX_BUFFER_SIZE},
 };
 
-const THINK_START: &str = "<think>";
-
 /// Qwen3 reasoning parser.
 ///
 /// This parser requires explicit `<think>` tokens to enter reasoning mode
@@ -21,7 +19,7 @@ impl Qwen3Parser {
     /// Create a new Qwen3 parser.
     pub fn new() -> Self {
         let config = ParserConfig {
-            think_start_token: THINK_START.to_string(),
+            think_start_token: "<think>".to_string(),
             think_end_token: "</think>".to_string(),
             stream_reasoning: true,
             max_buffer_size: DEFAULT_MAX_BUFFER_SIZE,
@@ -42,7 +40,7 @@ impl Default for Qwen3Parser {
 
 impl ReasoningParser for Qwen3Parser {
     fn reasoning_in_prefill(&self, prompt: &str) -> Option<bool> {
-        Some(prompt.trim_end().ends_with(THINK_START))
+        self.base.reasoning_in_prefill(prompt)
     }
 
     fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ParserResult, ParseError> {

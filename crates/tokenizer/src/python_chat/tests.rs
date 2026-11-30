@@ -21,6 +21,7 @@ import sys
 import time
 
 print(json.dumps({"status": "ready", "parameters": ["continue_final_message"]}))
+delayed_renders = 0
 for line in sys.stdin:
     request = json.loads(line)
     content = request["messages"][0]["content"]
@@ -28,7 +29,11 @@ for line in sys.stdin:
         sys.exit(0)
     if content == "slow":
         time.sleep(10)
-    print(json.dumps({"status": "rendered", "prompt": str(os.getpid())}))
+    if content == "delayed":
+        time.sleep(1.25)
+        delayed_renders += 1
+    prompt = f"{os.getpid()}:{delayed_renders}:{content}"
+    print(json.dumps({"status": "rendered", "prompt": prompt}))
 "#;
 
 async fn render(renderer: &PythonChatRenderer, content: &str) -> Result<String> {
@@ -74,6 +79,39 @@ async fn waiting_for_queue_capacity_has_a_deadline() {
     assert!(error.to_string().contains("timed out"));
     drop(busy_queue);
     assert_eq!(render(&renderer, "ok").await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_caller_timeout_drains_the_late_reply_without_restarting_the_child() {
+    let timing = Timing {
+        request: Duration::from_secs(2),
+        ..TIMING
+    };
+    let renderer = PythonChatRenderer::load_with_script(Path::new("."), CHILD, timing)
+        .await
+        .unwrap();
+    let before = render(&renderer, "ok").await.unwrap();
+
+    let busy_queue = renderer.requests.reserve().await.unwrap();
+    let caller = render(&renderer, "delayed");
+    tokio::pin!(caller);
+    // Waiting for capacity uses enough of the caller's budget that the
+    // child's otherwise successful render outlasts the HTTP request.
+    assert!(timeout(Duration::from_millis(1250), &mut caller)
+        .await
+        .is_err());
+    drop(busy_queue);
+    let error = caller.await.unwrap_err();
+    assert!(TemplateFailure::is(&error), "{error:#}");
+    assert!(error.to_string().contains("timed out waiting for a reply"));
+
+    // Count the completed render so a skipped request or an undrained
+    // reply cannot look like a successful next render.
+    let pid = before.strip_suffix(":0:ok").unwrap();
+    assert_eq!(
+        render(&renderer, "ok").await.unwrap(),
+        format!("{pid}:1:ok")
+    );
 }
 
 #[tokio::test]

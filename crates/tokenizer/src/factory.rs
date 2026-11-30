@@ -611,13 +611,8 @@ async fn load_python_fallback(
         return;
     }
     let template_dir = dir.to_path_buf();
-    if let Err(error) = off_the_runtime(move || confirm_jinja_absent(&template_dir)).await {
-        // The tokenizer has already loaded. A template this loader did not
-        // select prevents Python rendering but leaves plain encoding usable.
-        state.set_python_fallback(Err(error.to_string()));
-        return;
-    }
     let result = async {
+        off_the_runtime(move || confirm_jinja_absent(&template_dir)).await?;
         let checkpoint = std::path::absolute(dir)?;
         if !checkpoint.join("tokenizer_config.json").is_file()
             && !checkpoint.join("config.json").is_file()
@@ -642,6 +637,7 @@ async fn load_python_fallback(
             tracing::warn!(source = %dir.display(), error = %format!("{error:#}"), "could not load Python chat renderer");
         }
     }
+    // The tokenizer remains available for plain encoding.
     state.set_python_fallback(result.map_err(|error| format!("{error:#}")));
 }
 

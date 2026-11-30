@@ -139,12 +139,17 @@ conversation at a time with `tokenize=False`. It passes text strings, parsed
 history tool arguments, and tool definitions. SMG encodes the returned prompt
 with its tokenizer and `add_special_tokens=false`. If there is no custom
 override, chat reports the missing renderer while the tokenizer remains
-available for plain text encoding.
-The 30-second render deadline includes time spent waiting in the queue. A
-timeout while exchanging messages or a pipe failure stops the child. The
-next render starts a replacement from the same checkpoint after a one-second
-backoff. The legacy `qwen3` parser recognizes a reasoning opener at the end
-of the rendered assistant prefix.
+available for plain text encoding. On a trusted registration, SMG logs a
+warning if the checkpoint advertises Jinja that SMG cannot select.
+
+A request has 30 seconds to queue and receive its render reply. Once the
+request reaches the subprocess, the exchange has its own 30-second budget.
+SMG drains the reply even after the caller times out. An exchange timeout
+or pipe failure stops the child. The next render starts a replacement from
+the same checkpoint after a one-second backoff. Legacy parsers based on
+`BaseReasoningParser` with explicit delimiters, such as Qwen3, GLM45, and
+Kimi, recognize their configured opener at the end of the rendered
+assistant prefix.
 
 This release covers text tokenizers that return one prompt string and have a
 vocabulary SMG can load. Worker-only bundles lack the Python modules. Support

@@ -40,6 +40,10 @@ impl Default for CohereCmdParser {
 }
 
 impl ReasoningParser for CohereCmdParser {
+    fn reasoning_in_prefill(&self, prompt: &str) -> Option<bool> {
+        self.base.reasoning_in_prefill(prompt)
+    }
+
     fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ParserResult, ParseError> {
         self.base.detect_and_parse_reasoning(text)
     }

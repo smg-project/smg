@@ -42,6 +42,45 @@ fn test_factory_creates_qwen3() {
 }
 
 #[test]
+fn explicit_reasoning_parsers_read_their_openers_in_prefill() {
+    let factory = ParserFactory::new();
+    for (name, opener, closer) in [
+        ("base", "<think>", "</think>"),
+        ("qwen3", "<think>", "</think>"),
+        ("glm45", "<think>", "</think>"),
+        ("kimi", "◁think▷", "◁/think▷"),
+        ("kimi_k25", "<think>", "</think>"),
+        ("deepseek_v31", "<think>", "</think>"),
+        ("deepseek_v4", "<think>", "</think>"),
+        ("cohere_cmd", "<|START_THINKING|>", "<|END_THINKING|>"),
+        ("nano_v3", "<think>", "</think>"),
+    ] {
+        let parser = factory.registry().create_parser(name).unwrap();
+        assert_eq!(
+            parser.reasoning_in_prefill(&format!("assistant\n{opener}\n\n")),
+            Some(true),
+            "{name}"
+        );
+        assert_eq!(
+            parser.reasoning_in_prefill(&format!("assistant\n{opener}{closer}\n")),
+            Some(false),
+            "{name}"
+        );
+        assert_eq!(
+            parser.reasoning_in_prefill("assistant\n"),
+            Some(false),
+            "{name}"
+        );
+    }
+
+    for name in ["deepseek_r1", "kimi_thinking"] {
+        let parser = factory.registry().create_parser(name).unwrap();
+        assert!(parser.is_in_reasoning(), "{name}");
+        assert_eq!(parser.reasoning_in_prefill("assistant\n"), None, "{name}");
+    }
+}
+
+#[test]
 fn test_factory_routes_dotted_qwen3_generations_to_qwen3() {
     let factory = ParserFactory::new();
     // The dotted generations keep <think> reasoning; the qwen3 substring

@@ -44,6 +44,11 @@ impl BaseReasoningParser {
 }
 
 impl ReasoningParser for BaseReasoningParser {
+    fn reasoning_in_prefill(&self, prompt: &str) -> Option<bool> {
+        (!self.config.always_in_reasoning)
+            .then(|| prompt.trim_end().ends_with(&self.config.think_start_token))
+    }
+
     fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ParserResult, ParseError> {
         // Check input size against buffer limit
         if text.len() > self.config.max_buffer_size {
