@@ -1877,7 +1877,6 @@ mod summary {
         let first = store.upsert(publisher("a", &["model-a"])).id();
         store.upsert(publisher("b", &["model-b"]));
         store.upsert(publisher("ab", &["model-a", "model-b"]));
-        store.publish_now();
         let blocks = stored(None, &chain(&[1, 2]));
         assert_eq!(
             store.drive(first, 0, batch(1), &blocks),
@@ -1901,7 +1900,6 @@ mod summary {
         let store = Kept::new();
         store.upsert(ranked("engine", 0, 2));
         let second = store.upsert(ranked("engine", 1, 2)).id();
-        store.publish_now();
         assert_eq!(store.drive(second, 1, batch(1), &[]), BatchOutcome::Applied);
         let summary = store.kv().summary(&[]);
         assert_eq!(
@@ -1943,7 +1941,6 @@ mod summary {
         let restated = |asked: &[&str]| {
             let store = Kept::new();
             let moves = store.upsert(publisher("moves", &["m", "n"])).id();
-            store.publish_now();
             let stores = |seq: u64| store.admit_through(moves, 0, batch(seq), &mut one_block(seq));
             assert_eq!(stores(1), BatchOutcome::Applied);
             let asked = named(asked);
