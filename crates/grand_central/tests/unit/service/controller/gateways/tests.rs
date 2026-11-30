@@ -958,6 +958,11 @@ fn a_veto_on_a_worker_with_no_row_is_dropped_and_nothing_of_it_is_kept() {
     assert_eq!(gateways.kept(A), 0);
     // Its clear finds nothing to lift.
     assert_eq!(seat.veto(unheld, BREAKER, None, t0), Vetoed::Shown);
+    // A `Hello` that lists the worker keeps nothing of it either.
+    let list = [(unheld, BREAKER, t0 + 5 * S)];
+    assert_eq!(seat.restore(&list, t0), 0);
+    assert!(!store.vetoed(A, unheld, t0));
+    assert_eq!(gateways.kept(A), 0);
 }
 
 /// A veto is about a worker's row and leaves with it: a worker removed

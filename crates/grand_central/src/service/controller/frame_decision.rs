@@ -1204,6 +1204,10 @@ fn record_of(
 /// ([`lease_events::stages_hear`]). No stage hears its issue, and the store
 /// reads the word where it tells the lease's dispatch.
 ///
+/// A decision is tested and filed under the world it took: a pick that
+/// world lists is filed with no further test, whatever a leave wrote
+/// since, and its lease ends as any lease ends.
+///
 /// # Errors
 ///
 /// The store's refusal: it stands under another term, or mints no id

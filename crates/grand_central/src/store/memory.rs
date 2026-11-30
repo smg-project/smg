@@ -995,11 +995,10 @@ impl MemoryStore {
 
     /// Tell the engine the models a write took its worker off, under the
     /// id that stands behind the write, and no word where it left none. A
-    /// replacement says it behind the build it pays and behind its own
-    /// word: a stage has retired the old id and carried its places to the
-    /// new one by then. A registration that stays under its id says it
-    /// behind its build and ahead of its own word
-    /// ([`MemoryStore::tell_leaving`]).
+    /// replacement says it behind the world it publishes and behind its
+    /// own word: a stage has retired the old id and carried its places to
+    /// the new one by then. A registration that stays under its id says it
+    /// ahead of its own word.
     fn tell_left(&self, id: WorkerId, models: &[String]) {
         if !models.is_empty() {
             self.tell_engine(&Membership::Left { id, models });

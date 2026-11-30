@@ -943,6 +943,13 @@ impl Writer {
 
     /// The one door every publication goes through: one world of what the
     /// writer holds. A publication never waits for a reader.
+    ///
+    /// A controller's world names in its runs of vetoes that world's
+    /// members alone. A veto is written for a worker with a row, under the
+    /// store's membership lock, by the store's two veto doors and no other
+    /// writer. A join lists its member in the world its write publishes. A
+    /// leave takes the member's vetoes out with its id. A cut laid whole
+    /// keeps its members' vetoes alone.
     fn publish(&mut self) -> Arc<StoreSnapshot> {
         // A world no reader holds any more is let go here, by a write.
         self.worlds

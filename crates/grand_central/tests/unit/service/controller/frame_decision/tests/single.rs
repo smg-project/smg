@@ -737,4 +737,9 @@ fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
     assert_eq!(lease.booked, worker);
     // The lease books its worker's count.
     assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (1, 1));
+    // It ends as any lease ends, here at its gateway's word, and frees
+    // what it booked and no more.
+    let ended = ReleaseReason::ClientGone;
+    assert!(store.released(GATEWAY, lease.id, None, ended));
+    assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (0, 0));
 }

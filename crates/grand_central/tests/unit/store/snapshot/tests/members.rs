@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::{facts, member, ASKER, MODEL};
 use crate::{
     engine::view::{Role, WorkerId},
-    store::{MembershipChange, MemoryStore, WorkerFacts},
+    store::{MembershipChange, MemoryStore, VetoWrite, WorkerFacts},
 };
 
 /// The workers [`ASKER`]'s run of vetoes names in the store's standing
@@ -83,4 +83,27 @@ fn a_join_again_under_the_id_that_left_is_listed_with_no_veto_of_the_life_before
     assert!(store.lists(back));
     assert_eq!(vetoed(&store), []);
     assert!(!store.vetoed(ASKER, back, now));
+}
+
+/// A veto on a worker with no row is written into no world, through
+/// either door of the store: a world's run names that world's members
+/// alone.
+#[test]
+fn a_veto_on_a_worker_with_no_row_is_written_into_no_world() {
+    let store = MemoryStore::new();
+    let stays = member(&store, "http://a:8000");
+    let gone = member(&store, "http://b:8000");
+    let revision = store.row(gone).expect("the row").revision;
+    store.remove(gone, revision).expect("removed");
+    let (now, published) = (Instant::now(), store.publications());
+    let until = now + Duration::from_secs(60);
+    store.gateway_veto(ASKER, gone, Some(until));
+    let noted = store.gateway_veto_noted(ASKER, gone, Some(until), None, false, now);
+    assert_eq!(noted, VetoWrite::NoRow);
+    assert_eq!(store.publications(), published, "no world of either");
+    assert_eq!(vetoed(&store), []);
+    // A veto on the member that stands is written, in a world that lists it.
+    store.gateway_veto(ASKER, stays, Some(until));
+    assert_eq!(vetoed(&store), [stays]);
+    assert!(store.lists(stays));
 }
