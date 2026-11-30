@@ -13,6 +13,12 @@
 //! The door reads the term this replica leads under at each write, so a job
 //! that ends behind a lost lead writes nothing.
 //!
+//! The door refuses a registration over a row another maker holds, where
+//! its dial reads that row's wire. A job that meets such a row at its
+//! address ends ahead of its dial ([`Jobs::held_by_another`]): the worker
+//! gets no call of it. An address its source lists with no scheme meets a
+//! row under either wire.
+//!
 //! A job's wait can end ahead of its run. Each engine sweeps the state such
 //! a run leaves at its end ([`Jobs::swept`]).
 
@@ -33,7 +39,7 @@ use smg_worker::{
     identity::endpoint::Endpoint,
     jobs::{
         queue::{JobHost, JobQueue, JobQueueConfig, JobRun, QueueJob},
-        WorkerJob, WorkerJobs,
+        WorkerJob, WorkerJobAsker, WorkerJobs,
     },
     registry::WorkerRegistry,
     settings::{
@@ -41,16 +47,16 @@ use smg_worker::{
     },
     worker::HealthCheckConfig,
     workflow::{
-        RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
-        WorkerRemovalWorkflowData, WorkflowHost, WORKER_REGISTRATION_WORKFLOW,
-        WORKER_REMOVAL_WORKFLOW,
+        find_workers_by_url, RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData,
+        WorkerRemovalRequest, WorkerRemovalWorkflowData, WorkflowHost,
+        WORKER_REGISTRATION_WORKFLOW, WORKER_REMOVAL_WORKFLOW,
     },
 };
 use wfaas::{ValidationError, WorkflowEngine, WorkflowId};
 
 use super::flags::ClientTls;
 use crate::worker_host::{
-    registration_into_store, removal_from_store, Members, MembershipWriter, Objects,
+    registrant_of, registration_into_store, removal_from_store, Members, MembershipWriter, Objects,
 };
 
 /// How long a starting worker is polled before its registration fails, in
@@ -129,6 +135,10 @@ pub(crate) struct Jobs {
     /// job that gave up earlier would free the address while its run went
     /// on to take the worker out.
     removal_wait: Duration,
+    /// The holder of the replica's worker objects: a registration reads
+    /// there who made the rows that stand at its address, ahead of its
+    /// dial ([`Self::held_by_another`]).
+    objects: Arc<Objects<Members>>,
 }
 
 impl Jobs {
@@ -191,6 +201,7 @@ impl Jobs {
             registration,
             removal,
             removal_wait,
+            objects: Arc::clone(objects),
         }))
     }
 
@@ -198,6 +209,35 @@ impl Jobs {
     /// weakly: whoever keeps the queue keeps the host beside it.
     pub(crate) fn queue(self: &Arc<Self>) -> Arc<dyn WorkerJobs> {
         JobQueue::new(JobQueueConfig::default(), Arc::downgrade(self))
+    }
+
+    /// Why a registration of the worker at `url` ends ahead of its dial: a
+    /// row stands at that address, the worker's own or a rank's, that
+    /// `asker` did not make. The door refuses the write over such a row
+    /// where the dial reads the row's wire. The answer is the store's
+    /// sentence of that row. `None` where every row there is the asker's,
+    /// and where none stands.
+    ///
+    /// The rows are read from the replica's worker objects, which follow
+    /// the store's rows: the workers the worker crate finds at the address
+    /// ([`find_workers_by_url`]). An address with a scheme finds the rows
+    /// of that scheme, as a registration's own step finds them behind its
+    /// dial. An address with no scheme, as some sources list one, finds
+    /// the rows of every scheme. So a row another maker holds under a wire
+    /// the worker no longer speaks ends the job too, where the door wrote
+    /// such a registration beside that row. A row that left a moment ago
+    /// is answered here until its object leaves: the pass behind it asks
+    /// again.
+    fn held_by_another(&self, url: &str, asker: &WorkerJobAsker) -> Option<String> {
+        let maker = registrant_of(asker, url).ok()?;
+        find_workers_by_url(&self.registry, url)
+            .iter()
+            .find_map(|standing| {
+                let object = self.registry.get_id_by_url(standing.url())?;
+                let row = self.objects.row_of(&object)?;
+                let refusal = row.made_by(&maker).err()?.to_string();
+                Some(refusal)
+            })
     }
 
     /// How long a registration's job waits for its run: the worker's whole
@@ -238,6 +278,13 @@ impl JobHost for Jobs {
     async fn execute(self: &Arc<Self>, job: &WorkerJob, _: &JobRun<'_>) -> Result<String, String> {
         match job {
             WorkerJob::Add { spec, mode, asker } => {
+                // A row another maker holds stands at the address: the job
+                // ends here, with the store's sentence, and its worker gets
+                // no call of it. The door refuses the write over such a row
+                // where the dial reads the row's wire.
+                if let Some(why) = self.held_by_another(&spec.url, asker) {
+                    return Err(format!("the registration ended ahead of its dial: {why}"));
+                }
                 let mut data = Registration::new(
                     (**spec).clone(),
                     mode.clone(),

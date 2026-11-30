@@ -254,7 +254,8 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
 - So does every probe of a worker under a private CA that no `--ca-cert-paths` file and no root of the host's trust store holds.
 - A worker whose row another maker holds is not the provider's. A `RegisterWorker` call's row is one such.
-- Where a source lists that worker too, a pass can ask its registration again. Such a registration writes nothing: the row stays its maker's.
+- Where a source lists that worker too, a pass can ask its registration again. Such a registration ends ahead of its dial: the worker gets no call of it, and the row stays its maker's.
+- A source that lists an address with no scheme meets such a row under either wire. A worker that changed its wire is then not registered until that maker's row is removed.
 
 ### Roles
 
