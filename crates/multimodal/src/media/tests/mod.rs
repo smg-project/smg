@@ -652,6 +652,75 @@ async fn a_sized_command_output_is_read_into_one_reservation() {
     assert_eq!(output.stdout.capacity(), bytes);
 }
 
+fn limited_video_budget(bytes: usize) -> super::VideoByteBudget {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let remaining = AtomicUsize::new(bytes);
+    super::VideoByteBudget {
+        reserve: Arc::new(move |bytes| {
+            remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(bytes)
+                })
+                .map(|_| ())
+                .map_err(|_| "request budget exhausted".to_string())
+        }),
+        usage: Mutex::default(),
+    }
+}
+
+#[tokio::test]
+async fn managed_stdout_admits_both_buffers_before_growing() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    const PLANNED: usize = 64;
+    const TARGET: usize = 128;
+    let payload = [42; PLANNED + 1];
+    for limit in [TARGET, PLANNED + TARGET] {
+        let charged = AtomicUsize::new(0);
+        let budget = super::VideoByteBudget {
+            reserve: Arc::new(move |bytes| {
+                charged
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        let total = used + bytes;
+                        (total <= limit).then_some(total)
+                    })
+                    .map(|_| ())
+                    .map_err(|_| "request budget exhausted".to_string())
+            }),
+            usage: Mutex::default(),
+        };
+        budget.admit(PLANNED, 0).unwrap();
+        let mut stdout = Vec::with_capacity(PLANNED);
+        let result = super::read_managed_video_stdout(
+            &mut &payload[..],
+            &mut stdout,
+            TARGET,
+            (&budget, None),
+        )
+        .await;
+        if limit == TARGET {
+            assert!(matches!(
+                result,
+                Err(MediaConnectorError::InputBudgetExhausted(_))
+            ));
+            assert_eq!(stdout.capacity(), PLANNED);
+            assert_eq!(stdout, payload[..PLANNED]);
+        } else {
+            result.unwrap();
+            assert_eq!(stdout.capacity(), TARGET);
+            assert_eq!(stdout, payload);
+            assert_eq!(budget.usage.lock().unwrap().peak, PLANNED + TARGET);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_refused_output_reservation_ends_the_decode() {
     // A decoder that is not there: a spawn tried first would answer for it.
@@ -1306,7 +1375,7 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     let budget = super::video_max_decoded_bytes();
     for (total_frames, fps) in [(1usize << 31, 30.0), (1_000, 1.0)] {
         let refused =
-            super::ensure_interval_picks_fit(total_frames, fps, full_hd, interval, budget);
+            super::ensure_interval_picks_fit(total_frames, fps, full_hd, interval, budget, None);
         assert!(
             matches!(
                 refused,
@@ -1322,24 +1391,45 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     // The smallest frames and an unsized probe are bounded through the picks'
     // records alone: the claim is refused, a clip within the budget passes.
     for frame_size in [3, 0] {
-        let refused = super::ensure_interval_picks_fit(1 << 31, 30.0, frame_size, interval, budget);
+        let refused =
+            super::ensure_interval_picks_fit(1 << 31, 30.0, frame_size, interval, budget, None);
         assert!(
             matches!(refused, Err(MediaConnectorError::DecodedTooLarge { .. })),
             "frame size {frame_size}: {refused:?}"
         );
-        assert!(super::ensure_interval_picks_fit(1_000, 1.0, frame_size, interval, budget).is_ok());
+        assert!(
+            super::ensure_interval_picks_fit(1_000, 1.0, frame_size, interval, budget, None)
+                .is_ok()
+        );
     }
-    assert!(super::ensure_interval_picks_fit(150, 30.0, full_hd, interval, budget).is_ok());
+    assert!(super::ensure_interval_picks_fit(150, 30.0, full_hd, interval, budget, None).is_ok());
     let even = VideoFetchConfig::default();
-    assert!(super::ensure_interval_picks_fit(1 << 31, 30.0, full_hd, even, budget).is_ok());
-    assert!(super::ensure_interval_picks_fit(1 << 31, f64::NAN, full_hd, interval, budget).is_ok());
+    assert!(super::ensure_interval_picks_fit(1 << 31, 30.0, full_hd, even, budget, None).is_ok());
+    assert!(
+        super::ensure_interval_picks_fit(1 << 31, f64::NAN, full_hd, interval, budget, None)
+            .is_ok()
+    );
     // The boundary, pinned with a small budget and no allocation: at 1 fps
     // every frame is a pick, so the count is the frame count; the records
     // alone price an unsized pick at 128 bytes, a one-pixel pick at 131.
     let small = 1usize << 20;
+    let record_bytes = 5 * super::PICK_RECORD_BYTES;
+    let request_budget = limited_video_budget(record_bytes);
+    super::ensure_interval_picks_fit(5, 1.0, 3, interval, small, Some(&request_budget)).unwrap();
+    assert!(matches!(
+        super::ensure_interval_picks_fit(6, 1.0, 3, interval, small, Some(&request_budget)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    assert_eq!(
+        request_budget.usage.lock().unwrap().pick_records,
+        record_bytes
+    );
     for (frame_size, fits, refused) in [(0, 8_192, 8_193), (3, 8_004, 8_005)] {
-        assert!(super::ensure_interval_picks_fit(fits, 1.0, frame_size, interval, small).is_ok());
-        let error = super::ensure_interval_picks_fit(refused, 1.0, frame_size, interval, small);
+        assert!(
+            super::ensure_interval_picks_fit(fits, 1.0, frame_size, interval, small, None).is_ok()
+        );
+        let error =
+            super::ensure_interval_picks_fit(refused, 1.0, frame_size, interval, small, None);
         assert!(
             matches!(error, Err(MediaConnectorError::DecodedTooLarge { limit, .. }) if limit == small),
             "frame size {frame_size}: {error:?}"

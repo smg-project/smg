@@ -478,13 +478,20 @@ impl PreprocessAdmission for EncoderPixels {
                         }
                     }
                     let processor = processors.image()?;
-                    images
-                        .iter()
-                        .filter_map(|image| {
-                            let size = image.size();
-                            processor.image_input_elements(size.width, size.height)
-                        })
-                        .fold(0usize, usize::saturating_add)
+                    images.iter().try_fold(0usize, |total, image| {
+                        let size = image.size();
+                        let elements = processor
+                            .image_input_elements(size.width, size.height)
+                            .ok_or_else(|| {
+                                MultiModalError::Validation(format!(
+                                    "managed Encoder cannot plan {} image pixels at {}x{}",
+                                    processor.model_name(),
+                                    size.width,
+                                    size.height
+                                ))
+                            })?;
+                        Ok::<_, MultiModalError>(total.saturating_add(elements))
+                    })?
                 }
                 MediaBatch::Videos(videos) => {
                     // The decoded input and a sampled-frame copy can coexist.
@@ -1257,7 +1264,7 @@ impl WorkerMediaPipeline {
                 return Err(WorkerMediaError::Invalid(format!(
                     "media_refs[{index}]: fps is a video hint; an image takes max_long_side_pixel \
                      alone"
-                )))
+                )));
             }
             Modality::Image => MediaContentPart::ImageUrl {
                 url: Arc::new(item.url),
@@ -1274,7 +1281,7 @@ impl WorkerMediaPipeline {
             other => {
                 return Err(WorkerMediaError::Invalid(format!(
                     "media_refs[{index}]: unsupported modality {other}"
-                )))
+                )));
             }
         })
     }
@@ -1304,7 +1311,7 @@ fn synthesize_anchor_token_ids(
             _ => {
                 return Err(WorkerMediaError::Invalid(
                     "managed encoder supports images and videos only".to_string(),
-                ))
+                ));
             }
         };
         let anchor = placeholders.get(modality).ok_or_else(|| {
@@ -1812,6 +1819,21 @@ mod tests {
             ],
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn managed_encoder_rejects_an_image_without_a_size_plan() {
+        let (_dir, pipeline) = vision_test_pipeline(
+            r#"{"model_type":"llava","image_token_index":32000}"#,
+            &[("<image>", 32000)],
+        )
+        .await;
+        let result = pipeline
+            .process_sglang_encoder_compact(vec![blank_png_item()], 32 * 1024 * 1024, 1, |_| Ok(()))
+            .await;
+
+        assert!(matches!(result, Err(WorkerMediaError::Invalid(message))
+            if message.contains("cannot plan llava image pixels")));
     }
 
     /// A blank 56x56 PNG as an image item.

@@ -1,4 +1,4 @@
-use super::super::*;
+use super::{super::*, limited_video_budget};
 use crate::{error::MediaFault, test_support::video_tools_available};
 
 fn cfg() -> VideoFetchConfig {
@@ -1277,12 +1277,12 @@ async fn a_rotated_clip_decodes_through_both_runners() {
     let config = up_to_cfg(4);
     let selection =
         FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
-    let headed = decode_video_with_ffmpeg_ppm(&path, config, metadata, Some(&selection))
+    let headed = decode_video_with_ffmpeg_ppm(&path, config, metadata, Some(&selection), None)
         .await
         .expect("the headed decode accepts the transposed frames");
     assert_eq!(headed.frames.len(), selection.frame_indices.len());
     assert_eq!((headed.frames[0].width, headed.frames[0].height), (48, 64));
-    let raw = decode_video_with_ffmpeg_raw(&path, config, metadata, Some(&selection))
+    let raw = decode_video_with_ffmpeg_raw(&path, config, metadata, Some(&selection), None)
         .await
         .expect("the raw decode frames the coded size");
     assert_eq!(raw.frames.len(), selection.frame_indices.len());
@@ -1311,6 +1311,23 @@ async fn a_container_size_the_decoder_disagrees_with_is_re_read_from_the_probe()
     let selection =
         FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
     let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+    let planned = selection.unique_count() * (32 * 48 * 3 + 64);
+    let budget = limited_video_budget(planned);
+    let refused = decode_video_with_ffmpeg_runners(
+        &path,
+        input_bytes,
+        config,
+        Some(metadata),
+        Some(&selection),
+        Some(&budget),
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    assert_eq!(budget.usage.lock().unwrap().peak, planned);
+
     let decoded = decode_video_with_ffmpeg_runners(
         &path,
         input_bytes,
@@ -1344,10 +1361,8 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     let selection =
         FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
     let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
-    let budget = VideoByteBudget {
-        reserve: Arc::new(|_| Ok(())),
-        usage: Mutex::default(),
-    };
+    let limit = 256 * 1024;
+    let budget = limited_video_budget(limit);
     probe_switch::UNAVAILABLE.with(|off| off.set(true));
     let decoded = decode_video_with_ffmpeg_runners(
         &path,
@@ -1359,15 +1374,17 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     )
     .await;
     probe_switch::UNAVAILABLE.with(|off| off.set(false));
-    assert_eq!(
-        budget.usage.lock().unwrap().peak,
-        ffmpeg_png_stdout_limit() + video_max_decoded_bytes() + 1,
-    );
     let DecodedVideoFrames::Images { frames, .. } = decoded.expect("the headed PNG runner") else {
         panic!("a size mismatch without a probe ends in the headed PNG runner");
     };
     assert_eq!(frames.len(), selection.frame_indices.len());
     assert_eq!((frames[0].width(), frames[0].height()), (64, 48));
+    let pixels: usize = frames.iter().map(|frame| frame.as_bytes().len()).sum();
+    let peak = budget.usage.lock().unwrap().peak;
+    assert!(
+        peak > pixels && peak <= limit,
+        "charged {peak} bytes for {pixels} bytes of pixels"
+    );
 }
 
 #[test]
@@ -2017,7 +2034,7 @@ async fn ffmpeg_path_decodes_exactly_the_sampled_source_frames() {
     };
     let selection = FrameSelection::from_metadata(overshoot, cfg()).expect("frame rate and count");
     assert_eq!(selection.frame_indices, vec![0, 20, 40, 60]);
-    let error = decode_video_with_ffmpeg_ppm(&path, cfg(), overshoot, Some(&selection))
+    let error = decode_video_with_ffmpeg_ppm(&path, cfg(), overshoot, Some(&selection), None)
         .await
         .expect_err("frame 60 does not exist");
     assert!(error.to_string().contains("expected 4"), "{error}");
@@ -2086,7 +2103,7 @@ async fn ffmpeg_path_converts_frames_like_the_engine_loader() {
     let (frames, sampling) = frames_and_sampling(decoded);
     let sampling = sampling.expect("ffprobe reports the frame rate and count");
     assert_eq!(sampling.frame_indices, selection.frame_indices);
-    let raw = decode_video_with_ffmpeg_raw(&path, cfg(), metadata, Some(&selection))
+    let raw = decode_video_with_ffmpeg_raw(&path, cfg(), metadata, Some(&selection), None)
         .await
         .expect("rawvideo decode");
     let raw: Vec<Vec<u8>> = raw
@@ -2095,9 +2112,10 @@ async fn ffmpeg_path_converts_frames_like_the_engine_loader() {
         .iter()
         .map(|frame| frame.data.to_vec())
         .collect();
-    let (png, _) = decode_video_with_ffmpeg_png(&path, cfg(), Some(metadata), Some(&selection))
-        .await
-        .expect("png decode");
+    let (png, _) =
+        decode_video_with_ffmpeg_png(&path, cfg(), Some(metadata), Some(&selection), None)
+            .await
+            .expect("png decode");
     let png: Vec<Vec<u8>> = png.iter().map(|frame| frame.to_rgb8().into_raw()).collect();
 
     for (runner, frames) in [("ppm", &frames), ("rawvideo", &raw), ("png", &png)] {
@@ -2275,4 +2293,42 @@ fn opencv_path_reports_the_source_fps_and_one_index_per_frame() {
     );
     assert_eq!(sampling.frame_indices.len(), video.frames.len());
     assert_eq!(sampling.frame_indices, vec![0, 19, 39, 59]);
+}
+
+#[cfg(feature = "opencv-video")]
+#[test]
+fn opencv_admits_a_larger_bgr_frame_even_when_the_rgb_output_fits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (index, width) in [100, 140, 60, 60].into_iter().enumerate() {
+        image::RgbImage::new(width, 100)
+            .save(dir.path().join(format!("frame-{index}.png")))
+            .expect("write frame");
+    }
+    let pattern = dir.path().join("frame-%d.png");
+    let open = || {
+        videoio::VideoCapture::from_file(pattern.to_str().unwrap(), videoio::CAP_IMAGES)
+            .expect("read images at their own dimensions")
+    };
+    let config = VideoFetchConfig {
+        min_frames: 4,
+        max_frames: 4,
+        ..cfg()
+    };
+    let initial = 5 * 100 * 100 * 3;
+    let budget = limited_video_budget(initial);
+    assert!(matches!(
+        decode_video_from_opencv_capture(open(), config, Some(&budget)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+
+    let peak = initial + 40 * 100 * 3;
+    let budget = limited_video_budget(peak);
+    let decoded = decode_video_from_opencv_capture(open(), config, Some(&budget))
+        .expect("the wider BGR frame fits");
+    let DecodedVideoFrames::Rgb { video, .. } = decoded else {
+        panic!("expected RGB");
+    };
+    assert_eq!(video.frames[1].width, 140);
+    assert!(video.data.len() < 4 * 100 * 100 * 3);
+    assert_eq!(budget.usage.lock().unwrap().peak, peak);
 }

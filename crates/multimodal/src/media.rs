@@ -13,7 +13,7 @@ use std::{
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
 use bytes::Bytes;
 use image::{
-    codecs::{jpeg::JpegDecoder, webp::WebPDecoder},
+    codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
     ImageDecoder as _,
 };
 #[cfg(feature = "opencv-video")]
@@ -1368,21 +1368,76 @@ struct VideoByteBudget {
 struct VideoByteUsage {
     peak: usize,
     retained: usize,
+    planned: usize,
+    output_growth: usize,
+    pick_records: usize,
 }
 
+// With one stdout buffer, its growth can reuse the full attempt's reservation.
+// Seek readers share the attempt and each receives a separate allowance.
+type VideoOutputReservation<'a> = (&'a VideoByteBudget, Option<usize>);
+
 impl VideoByteBudget {
+    fn admit_pick_records(&self, picks: usize) -> Result<(), MediaConnectorError> {
+        let mut usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
+        let bytes = picks.saturating_mul(PICK_RECORD_BYTES);
+        // Selection records stay live across the decoder's pixel phases.
+        reserve_input_bytes(
+            Some(self.reserve.as_ref()),
+            bytes.saturating_sub(usage.pick_records),
+        )?;
+        usage.pick_records = usage.pick_records.max(bytes);
+        Ok(())
+    }
+
     fn admit(&self, retained: usize, scratch: usize) -> Result<(), MediaConnectorError> {
         let mut usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
-        self.reserve_peak(&mut usage, retained.saturating_add(scratch))?;
+        let planned = retained.saturating_add(scratch);
+        self.reserve_peak(&mut usage, planned)?;
         usage.retained = retained;
+        usage.planned = planned;
+        usage.output_growth = 0;
         Ok(())
     }
 
     fn admit_resize(&self, observed: usize, scratch: usize) -> Result<(), MediaConnectorError> {
         let mut usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
         // Packed RGB data can retain spare capacity from the decoder.
-        let peak = usage.retained.max(observed).saturating_add(scratch);
-        self.reserve_peak(&mut usage, peak)
+        let retained = usage
+            .retained
+            .saturating_add(usage.output_growth)
+            .max(observed);
+        self.reserve_peak(&mut usage, retained.saturating_add(scratch))
+    }
+
+    fn grow_output(
+        &self,
+        output: &mut Vec<u8>,
+        target: usize,
+        allowance: Option<usize>,
+    ) -> Result<(), MediaConnectorError> {
+        let old = output.capacity();
+        let mut usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
+        let covered = allowance.unwrap_or(usage.planned).max(old);
+        // Growth can allocate the new buffer while the old one and other seek
+        // runs' outputs are still live. Keep the accounting and allocation together.
+        let extra = old.saturating_add(target).saturating_sub(covered);
+        let peak = usage
+            .planned
+            .saturating_add(usage.output_growth)
+            .saturating_add(extra);
+        self.reserve_peak(&mut usage, peak)?;
+        output
+            .try_reserve_exact(target - output.len())
+            .map_err(|error| {
+                out_of_memory(format!(
+                    "failed to reserve {target} output bytes for ffmpeg: {error}"
+                ))
+            })?;
+        usage.output_growth = usage
+            .output_growth
+            .saturating_add(target.saturating_sub(covered));
+        Ok(())
     }
 
     fn reserve_peak(
@@ -1873,6 +1928,7 @@ where
         frame_size,
         cfg,
         video_max_decoded_bytes(),
+        budget,
     )?;
     let frame_indices = sampled_frame_indices(total_frames, fps, cfg);
     if frame_indices.is_empty() {
@@ -1895,6 +1951,7 @@ where
         budget.admit(planned, frame_size)?;
     }
     let mut admitted_capacity = 0;
+    let mut admitted_bgr = frame_size;
     let mut rgb_output = None;
     let mut frames = Vec::new();
     frames.try_reserve(frame_indices.len()).map_err(|e| {
@@ -1959,8 +2016,20 @@ where
                 bgr_frame.rows()
             ))
         })?;
+        let frame_size = rawvideo_frame_size(decoded_width, decoded_height)?;
+        let mut bgr_grew = false;
+        if budget.is_some() {
+            // OpenCV can reveal a new frame's geometry only after retrieve.
+            // Account for its live Mat before growing RGB or reading again.
+            let bgr_bytes = bgr_frame
+                .step1(0)
+                .map_err(opencv_decode_error)?
+                .saturating_mul(bgr_frame.elem_size1())
+                .saturating_mul(decoded_height as usize);
+            bgr_grew = bgr_bytes > admitted_bgr;
+            admitted_bgr = admitted_bgr.max(bgr_bytes);
+        }
         if rgb_output.is_none() {
-            let frame_size = rawvideo_frame_size(decoded_width, decoded_height)?;
             let decoded_bytes = frame_size.checked_mul(unique_frame_count).ok_or_else(|| {
                 MediaConnectorError::VideoDecode(
                     "decoded video byte size overflow while reserving RGB frames".to_string(),
@@ -1968,7 +2037,7 @@ where
             })?;
             ensure_decoded_byte_limit(decoded_bytes)?;
             if let Some(budget) = budget {
-                budget.admit(decoded_bytes, frame_size)?;
+                budget.admit(decoded_bytes, admitted_bgr)?;
                 admitted_capacity = decoded_bytes;
             }
             rgb_output = Some(RgbOutputBuffer::with_capacity(decoded_bytes)?);
@@ -1976,7 +2045,6 @@ where
         let output = rgb_output.as_mut().ok_or_else(|| {
             MediaConnectorError::VideoDecode("missing OpenCV RGB output buffer".to_string())
         })?;
-        let frame_size = rawvideo_frame_size(decoded_width, decoded_height)?;
         let new_len = output.len().checked_add(frame_size).ok_or_else(|| {
             MediaConnectorError::VideoDecode(
                 "decoded video byte size overflow while appending RGB frame".to_string(),
@@ -1986,8 +2054,10 @@ where
         if let Some(budget) = budget {
             if new_len > admitted_capacity {
                 let capacity = new_len.max(admitted_capacity.saturating_mul(2));
-                budget.admit(capacity, admitted_capacity.saturating_add(frame_size))?;
+                budget.admit(capacity, admitted_capacity.saturating_add(admitted_bgr))?;
                 admitted_capacity = capacity;
+            } else if bgr_grew {
+                budget.admit(admitted_capacity, admitted_bgr)?;
             }
         }
         let (offset, len) = output.push_bgr(&bgr_frame, decoded_width, decoded_height)?;
@@ -2774,20 +2844,18 @@ fn ensure_interval_picks_fit(
     frame_size: usize,
     cfg: VideoFetchConfig,
     limit: usize,
+    budget: Option<&VideoByteBudget>,
 ) -> Result<(), MediaConnectorError> {
     let Some(rate) = interval_walk_rate(fps, cfg) else {
         return Ok(());
     };
     let pick_bytes = frame_size.saturating_add(PICK_RECORD_BYTES);
-    let budget_picks = limit / pick_bytes;
-    if interval_walk(total_frames, fps, rate)
-        .nth(budget_picks)
-        .is_some()
-    {
-        return ensure_decoded_bytes_within(
-            budget_picks.saturating_add(1).saturating_mul(pick_bytes),
-            limit,
-        );
+    let picks = interval_walk(total_frames, fps, rate)
+        .take((limit / pick_bytes).saturating_add(1))
+        .count();
+    ensure_decoded_bytes_within(picks.saturating_mul(pick_bytes), limit)?;
+    if let Some(budget) = budget {
+        budget.admit_pick_records(picks)?;
     }
     Ok(())
 }
@@ -2798,6 +2866,7 @@ fn ensure_interval_picks_fit(
 fn ensure_probed_interval_picks_fit(
     probed: VideoMetadata,
     cfg: VideoFetchConfig,
+    budget: Option<&VideoByteBudget>,
 ) -> Result<(), MediaConnectorError> {
     let (Some(total_frames), Some(fps)) = (probed.total_frames, probed.source_fps) else {
         return Ok(());
@@ -2813,6 +2882,7 @@ fn ensure_probed_interval_picks_fit(
         frame_size,
         cfg,
         video_max_decoded_bytes(),
+        budget,
     )
 }
 
@@ -2927,7 +2997,7 @@ async fn decode_video_with_ffmpeg(
     }
     let metadata = match metadata {
         Some(probed) => {
-            Some(interval_picks_fit_on_the_decoders_size(probed, cfg, input_path).await?)
+            Some(interval_picks_fit_on_the_decoders_size(probed, cfg, input_path, budget).await?)
         }
         None => None,
     };
@@ -2951,7 +3021,7 @@ async fn decode_video_with_ffmpeg(
     // answers that, and anything else that goes wrong with the seeks, but a
     // run past the process budget (the plan is at most half the sequential
     // decode's work, so that would run past it as well) and a run refused
-    // its memory, which ends the decode by rule. A probe that states
+    // memory during execution, which ends the decode by rule. A probe that states
     // no size (ffprobe's `0x0` for a stream whose codec parameters it could
     // not find) frames nothing for the seek runner, as for the headed and
     // raw ones: such a clip takes the sequential route, where the runner
@@ -2969,9 +3039,19 @@ async fn decode_video_with_ffmpeg(
         )
         .await?;
         let started = Instant::now();
-        reserve_ffmpeg_frames(budget, probed, Some(&selection), cfg, plan.segments.len())?;
-        match decode_video_with_ffmpeg_seek(input_path, probed, &selection, &plan).await {
-            Ok(video) => {
+        let seek =
+            match reserve_ffmpeg_frames(budget, probed, Some(&selection), cfg, plan.segments.len())
+            {
+                Ok(()) => Some(
+                    decode_video_with_ffmpeg_seek(input_path, probed, &selection, &plan, budget)
+                        .await,
+                ),
+                // The sequential runner needs less memory for the same picks.
+                Err(MediaConnectorError::InputBudgetExhausted(_)) => None,
+                Err(error) => return Err(error),
+            };
+        match seek {
+            Some(Ok(video)) => {
                 log_video_decode_backend_timing(
                     "ffmpeg_seek_file",
                     started,
@@ -2985,7 +3065,7 @@ async fn decode_video_with_ffmpeg(
                     sampling: Some(selection.sampling_info()),
                 });
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 log_video_decode_backend_timing(
                     "ffmpeg_seek_file",
                     started,
@@ -3005,6 +3085,7 @@ async fn decode_video_with_ffmpeg(
                     return Err(error);
                 }
             }
+            None => {}
         }
     }
     probed = decode_work_limit_on_the_decoders_size(
@@ -3135,7 +3216,8 @@ fn reserve_ffmpeg_frames(
         .map(FrameSelection::unique_count)
         .or_else(|| expected_sampled_frame_count(metadata, cfg));
     let Some(count) = count else {
-        return budget.admit(video_max_decoded_bytes(), 0);
+        // With an unknown frame count, the runner starts with an empty pipe buffer.
+        return budget.admit(0, 0);
     };
     let frame_size = rawvideo_frame_size(metadata.width, metadata.height)?;
     let pixels = checked_decoded_rgb_bytes(count, frame_size)?;
@@ -3186,7 +3268,8 @@ async fn decode_video_with_ffmpeg_runners(
         reserve_ffmpeg_frames(budget, metadata, selection, cfg, 0)?;
         let sample_fps = clip_sample_fps(selection, metadata.duration_seconds, cfg);
         let mut started = Instant::now();
-        let mut headed = decode_video_with_ffmpeg_ppm(input_path, cfg, metadata, selection).await;
+        let mut headed =
+            decode_video_with_ffmpeg_ppm(input_path, cfg, metadata, selection, budget).await;
         if metadata.from_container && headed.as_ref().is_err_and(is_frame_size_mismatch) {
             // The container's size is the muxer's; the probe's is the
             // decoder's. A headed decode whose frames were neither the
@@ -3218,7 +3301,8 @@ async fn decode_video_with_ffmpeg_runners(
                     reserve_ffmpeg_frames(budget, metadata, selection, cfg, 0)?;
                     started = Instant::now();
                     headed =
-                        decode_video_with_ffmpeg_ppm(input_path, cfg, metadata, selection).await;
+                        decode_video_with_ffmpeg_ppm(input_path, cfg, metadata, selection, budget)
+                            .await;
                 }
                 probed => {
                     // A probe that cannot run, or states no size, leaves the
@@ -3289,7 +3373,8 @@ async fn decode_video_with_ffmpeg_runners(
         }
 
         let started = Instant::now();
-        match decode_video_with_ffmpeg_raw(input_path, cfg, metadata, selection).await {
+        reserve_ffmpeg_frames(budget, metadata, selection, cfg, 0)?;
+        match decode_video_with_ffmpeg_raw(input_path, cfg, metadata, selection, budget).await {
             Ok(video) => {
                 log_video_decode_backend_timing("ffmpeg_raw_file", started, input_bytes, cfg, None);
                 return Ok(DecodedVideoFrames::Rgb {
@@ -3335,18 +3420,8 @@ async fn decode_video_png_frames(
     sampling: Option<VideoSamplingInfo>,
     budget: Option<&VideoByteBudget>,
 ) -> Result<DecodedVideoFrames, MediaConnectorError> {
-    // This fallback is used when a frame layout is absent or unreliable.
-    if let Some(budget) = budget {
-        // The encoded pipe remains live while PNG frames are materialized.
-        budget.admit(
-            0,
-            video_max_decoded_bytes()
-                .saturating_add(ffmpeg_png_stdout_limit())
-                .saturating_add(1),
-        )?;
-    }
     let started = Instant::now();
-    match decode_video_with_ffmpeg_png(input_path, cfg, metadata, selection).await {
+    match decode_video_with_ffmpeg_png(input_path, cfg, metadata, selection, budget).await {
         Ok((frames, sample_fps)) => {
             log_video_decode_backend_timing("ffmpeg_png_file", started, input_bytes, cfg, None);
             Ok(DecodedVideoFrames::Images {
@@ -3496,6 +3571,7 @@ async fn judged_on_the_decoders_size(
 ) -> Result<VideoMetadata, MediaConnectorError> {
     let refusal = match judge(metadata) {
         Ok(()) => return Ok(metadata),
+        Err(refusal @ MediaConnectorError::InputBudgetExhausted(_)) => return Err(refusal),
         Err(refusal) if metadata.from_container => refusal,
         Err(refusal) => return Err(refusal),
     };
@@ -3542,9 +3618,10 @@ async fn interval_picks_fit_on_the_decoders_size(
     probed: VideoMetadata,
     cfg: VideoFetchConfig,
     input_path: &Path,
+    budget: Option<&VideoByteBudget>,
 ) -> Result<VideoMetadata, MediaConnectorError> {
     judged_on_the_decoders_size(probed, input_path, |probed| {
-        ensure_probed_interval_picks_fit(probed, cfg)
+        ensure_probed_interval_picks_fit(probed, cfg, budget)
     })
     .await
 }
@@ -3650,6 +3727,48 @@ pub(crate) fn out_of_memory(message: String) -> MediaConnectorError {
     ))
 }
 
+// Read directly into already reserved capacity. At the boundary, a
+// small stack probe avoids a second allocation when stdout stops exactly there.
+async fn read_managed_video_stdout(
+    pipe: &mut (impl AsyncReadExt + Unpin),
+    stdout: &mut Vec<u8>,
+    limit: usize,
+    (budget, allowance): VideoOutputReservation<'_>,
+) -> Result<(), MediaConnectorError> {
+    while stdout.len() < limit {
+        if stdout.len() == stdout.capacity() {
+            let mut next = [0u8; 1];
+            if pipe
+                .read(&mut next)
+                .await
+                .map_err(MediaConnectorError::DecodeIo)?
+                == 0
+            {
+                break;
+            }
+            let capacity = stdout
+                .capacity()
+                .saturating_mul(2)
+                .max(32 * 1024)
+                .min(limit);
+            budget.grow_output(stdout, capacity, allowance)?;
+            stdout.push(next[0]);
+        }
+        let spare = stdout.capacity().min(limit) - stdout.len();
+        if spare == 0
+            || (&mut *pipe)
+                .take(spare as u64)
+                .read_buf(stdout)
+                .await
+                .map_err(MediaConnectorError::DecodeIo)?
+                == 0
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Runs a decoder command to completion under the video process timeout. A
 /// decoder this process cannot start (not installed, not executable) is this
 /// process's ([`MediaConnectorError::DecoderUnavailable`]), reported in the
@@ -3664,10 +3783,21 @@ pub(crate) fn out_of_memory(message: String) -> MediaConnectorError {
 /// decoded byte limit when its output passed that as well. Of its
 /// diagnostics the first [`VIDEO_COMMAND_TEXT_BYTES`] are kept.
 async fn run_video_command_output(
+    command: Command,
+    program: &'static str,
+    stdout_bytes: usize,
+    stdout_limit: usize,
+) -> Result<Output, MediaConnectorError> {
+    run_video_command_output_with_reservation(command, program, stdout_bytes, stdout_limit, None)
+        .await
+}
+
+async fn run_video_command_output_with_reservation(
     mut command: Command,
     program: &'static str,
     stdout_bytes: usize,
     stdout_limit: usize,
+    reservation: Option<VideoOutputReservation<'_>>,
 ) -> Result<Output, MediaConnectorError> {
     async fn read_pipe(
         pipe: &mut Option<impl AsyncReadExt + Unpin>,
@@ -3710,12 +3840,12 @@ async fn run_video_command_output(
         async { child.wait().await.map_err(MediaConnectorError::DecodeIo) },
         async {
             // One byte past the limit tells a longer output, and ends the run.
-            read_pipe(
-                &mut stdout_pipe,
-                &mut stdout,
-                stdout_limit.saturating_add(1),
-            )
-            .await?;
+            let limit = stdout_limit.saturating_add(1);
+            if let (Some(pipe), Some(reservation)) = (stdout_pipe.as_mut(), reservation) {
+                read_managed_video_stdout(pipe, &mut stdout, limit, reservation).await?;
+            } else {
+                read_pipe(&mut stdout_pipe, &mut stdout, limit).await?;
+            }
             if stdout.len() > stdout_limit {
                 ensure_decoded_byte_limit(stdout.len())?;
                 return Err(MediaConnectorError::VideoDecode(format!(
@@ -3764,8 +3894,16 @@ async fn run_video_command_checked(
     program: &'static str,
     stdout_bytes: usize,
     stdout_limit: usize,
+    reservation: Option<VideoOutputReservation<'_>>,
 ) -> Result<Output, MediaConnectorError> {
-    let output = run_video_command_output(command, program, stdout_bytes, stdout_limit).await?;
+    let output = run_video_command_output_with_reservation(
+        command,
+        program,
+        stdout_bytes,
+        stdout_limit,
+        reservation,
+    )
+    .await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(MediaConnectorError::VideoDecode(format!(
@@ -3780,6 +3918,7 @@ async fn decode_video_with_ffmpeg_ppm(
     cfg: VideoFetchConfig,
     metadata: VideoMetadata,
     selection: Option<&FrameSelection>,
+    budget: Option<&VideoByteBudget>,
 ) -> Result<DecodedRgbVideo, MediaConnectorError> {
     let frame_args = FfmpegFrameArgs::for_metadata(selection, metadata, cfg).await?;
     let frame_size = rawvideo_frame_size(metadata.width, metadata.height)?;
@@ -3830,7 +3969,14 @@ async fn decode_video_with_ffmpeg_ppm(
         .min(video_max_decoded_bytes() / 3)
         .saturating_mul(64);
     let stdout_limit = video_max_decoded_bytes().saturating_add(headers);
-    let output = run_video_command_checked(command, "ffmpeg", stdout_bytes, stdout_limit).await?;
+    let output = run_video_command_checked(
+        command,
+        "ffmpeg",
+        stdout_bytes,
+        stdout_limit,
+        budget.map(|budget| (budget, None)),
+    )
+    .await?;
 
     let mut video = parse_ppm_rgb_video(Bytes::from(output.stdout))?;
     if let Some(frame) = video.frames.first() {
@@ -3856,6 +4002,7 @@ async fn decode_video_with_ffmpeg_raw(
     cfg: VideoFetchConfig,
     metadata: VideoMetadata,
     selection: Option<&FrameSelection>,
+    budget: Option<&VideoByteBudget>,
 ) -> Result<DecodedRgbVideo, MediaConnectorError> {
     let frame_args = FfmpegFrameArgs::for_metadata(selection, metadata, cfg).await?;
     let frame_size = rawvideo_frame_size(metadata.width, metadata.height)?;
@@ -3891,7 +4038,14 @@ async fn decode_video_with_ffmpeg_raw(
     // Past the decoded byte limit and one frame, the frames counted below
     // pass the limit.
     let stdout_limit = video_max_decoded_bytes().saturating_add(frame_size);
-    let output = run_video_command_checked(command, "ffmpeg", stdout_bytes, stdout_limit).await?;
+    let output = run_video_command_checked(
+        command,
+        "ffmpeg",
+        stdout_bytes,
+        stdout_limit,
+        budget.map(|budget| (budget, None)),
+    )
+    .await?;
 
     let frame_count = output.stdout.len() / frame_size;
     checked_decoded_rgb_bytes(frame_count, frame_size)?;
@@ -3937,6 +4091,7 @@ async fn decode_video_with_ffmpeg_png(
     cfg: VideoFetchConfig,
     metadata: Option<VideoMetadata>,
     selection: Option<&FrameSelection>,
+    budget: Option<&VideoByteBudget>,
 ) -> Result<(Vec<image::DynamicImage>, f64), MediaConnectorError> {
     let (frame_args, sample_fps) = match selection.zip(metadata) {
         Some((selection, metadata)) => (
@@ -3965,14 +4120,44 @@ async fn decode_video_with_ffmpeg_png(
     // The decoder's limit lets the frame that crosses it through, and a
     // frame whose PNG is three times the limit and its fixed framing long
     // decodes past the limit.
-    let output = run_video_command_checked(command, "ffmpeg", 0, ffmpeg_png_stdout_limit()).await?;
+    let stdout_limit = ffmpeg_png_stdout_limit();
+    if let Some(budget) = budget {
+        // Frame sizes are unknown here. Charge pipe growth first, then pixels
+        // as their headers become available while the pipe remains live.
+        budget.admit(0, 0)?;
+    }
+    let output = run_video_command_checked(
+        command,
+        "ffmpeg",
+        0,
+        stdout_limit,
+        budget.map(|budget| (budget, None)),
+    )
+    .await?;
 
     let pngs = split_png_stream(&output.stdout)?;
     let mut frames = Vec::with_capacity(pngs.len());
     let mut decoded_bytes = 0usize;
+    let mut pixel_storage = 0usize;
     let mut max_frame_size = 0usize;
     for png in pngs {
-        let image = image::load_from_memory(png)?;
+        let image = if let Some(budget) = budget {
+            let mut limits = image::Limits::default();
+            let mut decoder = PngDecoder::with_limits(std::io::Cursor::new(png), limits.clone())?;
+            let bytes = decoder.total_bytes();
+            limits.reserve(bytes)?;
+            decoder.set_limits(limits)?;
+            let (width, height) = decoder.dimensions();
+            ensure_decoded_byte_limit(
+                decoded_bytes.saturating_add(rawvideo_frame_size(width, height)?),
+            )?;
+            pixel_storage =
+                pixel_storage.saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+            budget.admit(pixel_storage, output.stdout.capacity())?;
+            image::DynamicImage::from_decoder(decoder)?
+        } else {
+            image::load_from_memory(png)?
+        };
         let frame_size = rawvideo_frame_size(image.width(), image.height())?;
         decoded_bytes = decoded_bytes.checked_add(frame_size).ok_or_else(|| {
             MediaConnectorError::VideoDecode("PNG decoded byte size overflow".to_string())
@@ -3989,6 +4174,14 @@ async fn decode_video_with_ffmpeg_png(
     if let Some(selection) = selection {
         // Repeats are pixel copies here, so bound the expanded set before cloning.
         checked_decoded_rgb_bytes(selection.frame_indices.len(), max_frame_size)?;
+        if let Some(budget) = budget {
+            let expanded = frames
+                .iter()
+                .zip(&selection.unique_frames)
+                .map(|(frame, &(_, repeat))| frame.as_bytes().len().saturating_mul(repeat))
+                .fold(0usize, usize::saturating_add);
+            budget.admit(expanded, output.stdout.capacity())?;
+        }
         frames = selection.expand(frames)?;
     }
     Ok((frames, sample_fps))
@@ -4137,7 +4330,8 @@ async fn probe_video_info(input_path: &Path) -> Result<ProbedVideoInfo, MediaCon
             "json",
         ])
         .arg(input_path);
-    let output = run_video_command_checked(command, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES).await?;
+    let output =
+        run_video_command_checked(command, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES, None).await?;
 
     parse_ffprobe_video_info(&output.stdout)
 }
@@ -4159,7 +4353,8 @@ async fn probe_decoded_frame_count(input_path: &Path) -> Result<usize, MediaConn
             "json",
         ])
         .arg(input_path);
-    let output = run_video_command_checked(command, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES).await?;
+    let output =
+        run_video_command_checked(command, "ffprobe", 0, VIDEO_COMMAND_TEXT_BYTES, None).await?;
 
     let probe: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
         MediaConnectorError::VideoDecode(format!("failed to parse ffprobe output: {error}"))
@@ -4202,7 +4397,7 @@ async fn probe_frame_table(
         .saturating_mul(32)
         .min(video_max_input_bytes() / 4)
         .saturating_add(VIDEO_COMMAND_TEXT_BYTES);
-    let output = run_video_command_checked(command, "ffprobe", 0, listing_limit).await?;
+    let output = run_video_command_checked(command, "ffprobe", 0, listing_limit, None).await?;
 
     Ok(FrameTable::parse(&output.stdout))
 }
@@ -4244,6 +4439,7 @@ async fn decode_video_with_ffmpeg_seek(
     metadata: VideoMetadata,
     selection: &FrameSelection,
     plan: &SeekPlan,
+    budget: Option<&VideoByteBudget>,
 ) -> Result<DecodedRgbVideo, MediaConnectorError> {
     let frame_size = rawvideo_frame_size(metadata.width, metadata.height)?;
     let expected_bytes = checked_decoded_rgb_bytes(selection.unique_count(), frame_size)?;
@@ -4267,7 +4463,7 @@ async fn decode_video_with_ffmpeg_seek(
             // The decoder ends at its limit only after the frame that reaches it.
             let stdout_limit = output_limit.saturating_add(frame_size).saturating_add(64);
             let output =
-                run_video_command_checked(command, "ffmpeg", output_limit, stdout_limit).await?;
+                run_video_command_checked(command, "ffmpeg", output_limit, stdout_limit, budget.map(|budget| (budget, Some(stdout_limit.saturating_add(1))))).await?;
             // A run that comes back short ends the decode here, before the
             // other runs finish: its seek did not land where the plan says.
             let frames = if output.stdout.is_empty() {
@@ -4307,7 +4503,7 @@ async fn decode_video_with_ffmpeg_seek(
             return Err(MediaConnectorError::VideoDecode(format!(
                 "ffmpeg {VIDEO_COMMAND_TIMED_OUT} {:.3} seconds",
                 timeout.as_secs_f64()
-            )))
+            )));
         }
     };
     drop(active_decode);
@@ -4327,6 +4523,12 @@ async fn decode_video_with_ffmpeg_seek(
                 MediaConnectorError::VideoDecode("PPM frame offset overflow".to_string())
             })?;
             frames.push(frame);
+        }
+        if let Some(budget) = budget {
+            let needed = data.len().saturating_add(stdout.len());
+            if needed > data.capacity() {
+                budget.grow_output(&mut data, needed, Some(joined_bytes))?;
+            }
         }
         data.extend_from_slice(&stdout);
     }
