@@ -9,7 +9,7 @@ use super::*;
 /// `mine` on both sides, and the pair of another model under `other`. The
 /// second binding's profiles stand behind the first's, so a decision's
 /// trace names the same profiles as under the first binding alone.
-fn beside(mine: &str, other: &str) -> PolicySpec {
+pub(super) fn beside(mine: &str, other: &str) -> PolicySpec {
     let pair = |preset| PolicySpec::pair_presets(preset, preset).expect("the pair presets");
     let (mut document, second) = (pair(mine), pair(other));
     let mut binding = second.bindings[0].clone();

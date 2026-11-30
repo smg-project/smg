@@ -21,7 +21,10 @@
 //! Under `in-process`, `Engine::decide_pair_drawn` tries a pair's
 //! decision in which each side is asked by its draw.
 //! `Engine::pairs_drawn` says whether some binding's pair may be asked
-//! so, and `Engine::pair_drawn_for` whether the request's own may.
+//! so, `Engine::pairs_drawn_over` whether one may in a decision of its
+//! kind over lists of their sizes and of one partner class a side, for a
+//! request that states nothing a draw does not read, and
+//! `Engine::pair_drawn_for` whether the request's own may.
 //!
 //! This module is a child of the framework's because these functions read
 //! private fields of the engine and call private functions of that module
@@ -36,7 +39,10 @@ use super::{
     PairPools, Scratch, Set, ShedOver,
 };
 #[cfg(feature = "in-process")]
-use super::{run_side_drawn_written, DrawnSide, Marks, PairDrawn};
+use super::{
+    pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
+    WRITTEN_PAIR_FROM,
+};
 // The two imports under `cfg(doc)` hold names that only doc links of this
 // module use.
 #[cfg(doc)]
@@ -63,6 +69,22 @@ use crate::{
         pickers::target_of,
     },
 };
+
+/// Whether a request states what a pair asked by its draws does not read:
+/// a session key, a column of its own or named rows
+/// ([`carries_a_column`]), or a number beside no places
+/// ([`counts_no_place`]). The key is asked first: a host's keyed requests
+/// leave at one test. One
+/// predicate with two callers, each on the request's facts and the
+/// decision's constraints: the first line of the engine's question of a
+/// pair's draws ([`Engine::pair_drawn_for`]), and the word a pair's
+/// decision asks ahead of the road to that question
+/// ([`Engine::pairs_drawn_over`]).
+#[cfg(feature = "in-process")]
+#[inline]
+fn states_more_than_its_lists(facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
+    !facts.session_key.is_none() || carries_a_column(facts) || counts_no_place(cx)
+}
 
 impl Engine {
     /// The `pd-pair` plan, and the pair half of `epd`: the prefill profile
@@ -863,33 +885,99 @@ impl Engine {
         self.pairs_drawn
     }
 
+    /// Whether some binding's pair may be asked by its draws in this kind
+    /// of decision over lists of `rows`, for this request: the engine's
+    /// part of what a pair's decision asks second, behind
+    /// [`Self::pairs_drawn`]. `rests` says
+    /// that the decision's records rest: a pair whose draws are their
+    /// passes' is asked there alone, and a pick of two's where they are
+    /// read whole. Each list holds a pair's one floor of rows
+    /// ([`WRITTEN_PAIR_FROM`]). The request states nothing a draw does
+    /// not read ([`states_more_than_its_lists`]): no session key, no
+    /// column of its own or named rows, no number beside no places. And
+    /// the two are one pair by their classes' own word, written at their
+    /// build ([`PartnerClasses::one_pair_over`]): lists of more than one
+    /// partner class a side are told no here, and no draw is tried over
+    /// them. The cheapest test stands first: the kind and the floors read
+    /// what the call is handed, the request is asked its session key
+    /// first, and the classes' word is read behind them.
+    ///
+    /// The question behind this word ([`Self::pair_drawn_for`]) answers
+    /// the same no by itself, its first line by the same predicate. It
+    /// stands at the end of the road a decision lays for a draw: the
+    /// records' entry, the pool's facts and its binding's lookup. So a
+    /// pair of a kind no binding draws in pays none of that: under a
+    /// document whose pairs draw at rest alone, one with a worker that is
+    /// not available. Nor does a pair under the floor, nor a request with
+    /// a session key: a host's keyed requests, each of which the question
+    /// refuses.
+    ///
+    /// Asked by the records' word of the same decision
+    /// ([`PoolRecords::pair_drawn_now`](crate::engine::records::PoolRecords::pair_drawn_now)),
+    /// which asks its prefill list behind this. That word stands out of
+    /// line and this one is inlined into it: no value of either lives in
+    /// the pair's own function, which keeps a list's stamp loop in
+    /// registers.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pairs_drawn_over(
+        &self,
+        rests: bool,
+        rows: [usize; 2],
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        classes: &PartnerClasses,
+    ) -> bool {
+        self.pairs_drawn_in[usize::from(rests)]
+            && rows[0] >= WRITTEN_PAIR_FROM
+            && rows[1] >= WRITTEN_PAIR_FROM
+            && !states_more_than_its_lists(facts, cx)
+            && classes.one_pair_over(rows[0], rows[1])
+    }
+
     /// Whether each side of a pair may be
     /// asked by its draw ([`run_side_drawn_written`]), which writes the records
-    /// it asks about and no other. Both profiles are a pick of two whose
-    /// filters fold into one test of a row, each list holds its profile's
-    /// floor of rows, and the request states nothing the pair's whole
-    /// decision reads beside its two picks. Asked before a record is
-    /// written; answers the two profiles.
+    /// it asks about and no other. Each profile is a pick of two, or a
+    /// picker whose draw is its pass's where no row is refused, its filters
+    /// fold into one test of a row, each list holds a pair's floor of rows
+    /// ([`WRITTEN_PAIR_FROM`]), and the request states nothing the pair's whole
+    /// decision reads beside its two picks. The binding is asked in its
+    /// own kind of decision: one whose records rest (`PASS`) where its
+    /// draws are their passes', one that reads them whole under a pick of
+    /// two. In a decision that rests every row a draw names is written
+    /// with no veto, so no test refuses one and the draw hands out its
+    /// pass's targets: such a pair is asked there and nowhere else. Asked
+    /// before a record is written; answers the two profiles, for that
+    /// kind alone.
     #[cfg(feature = "in-process")]
-    pub(crate) fn pair_drawn_for(
+    pub(crate) fn pair_drawn_for<const PASS: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         rows: [usize; 2],
         cx: &Constraints<'_>,
-    ) -> Option<PairDrawn> {
-        if carries_a_column(facts) || counts_no_place(cx) || !facts.session_key.is_none() {
+    ) -> Option<PairDrawn<PASS>> {
+        if states_more_than_its_lists(facts, cx) {
             return None;
         }
         let entry = self.pair_entry(facts.model)?;
-        if !entry.pair_drawn {
+        // The binding's one byte says its kind ([`Entry::pair_drawn`]). A
+        // pair whose draws are their passes' is not asked where a list
+        // does not stand or a stage counts a session's requests: the
+        // decision then reads its records whole.
+        let kind = if PASS {
+            DrawnPair::ItsPass
+        } else {
+            DrawnPair::Two
+        };
+        if entry.pair_drawn != kind {
             return None;
         }
         let binding = &entry.binding;
         let decode_index = binding.decode_profile.unwrap_or(binding.profile);
         for (index, rows) in [(binding.profile, rows[0]), (decode_index, rows[1])] {
             let at = usize::from(index);
-            if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX)
+            if rows < WRITTEN_PAIR_FROM
                 || (self.marks[at].first() & (Marks::ENGINES | Marks::OWNS) != 0
                     && !pool.engines.is_empty())
             {
@@ -914,14 +1002,22 @@ impl Engine {
     /// of its own, joined as [`Self::decide_pair`] joins its two picks.
     /// `None` where a side's draw answers no pick: the caller then decides
     /// whole, over records it writes itself.
+    ///
+    /// One copy a kind of pair, the kind of the answer it is handed
+    /// ([`PairDrawn`]), each out of line: a pick of two's runs the code it
+    /// ran before a draw could be its pass's. `PASS` is a pair whose draws
+    /// are their passes' ([`DrawnPair::ItsPass`]): its prefills hand out
+    /// one target, which the join takes, and each side's trace is its
+    /// whole pass's.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair's facts, each side's rows with its writer, and the engine's scratch"
     )]
-    pub(crate) fn decide_pair_drawn(
+    #[inline(never)]
+    pub(crate) fn decide_pair_drawn<const PASS: bool>(
         &self,
-        drawn: PairDrawn,
+        drawn: PairDrawn<PASS>,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         prefills: DrawnSide<'_>,
@@ -950,9 +1046,11 @@ impl Engine {
             decode_ring_positions: None,
             ..*facts
         };
+        // One copy of the side's function a kind of side: the prefills'
+        // hand out one target where their draw is their pass's.
         let (fixed, rows, write) = prefills;
         let prefill_rows = fixed.len();
-        let prefill = run_side_drawn_written(
+        let prefill = run_side_drawn_written::<PASS, PASS>(
             self,
             prefill_index,
             &prefill_facts,
@@ -966,7 +1064,7 @@ impl Engine {
         let prefill_pick = prefill?;
         let prefill_target = prefill_pick.targets.iter().next()?;
         let (fixed, rows, write) = decodes;
-        let mut decision = Decision::Pick(run_side_drawn_written(
+        let mut decision = Decision::Pick(run_side_drawn_written::<PASS, false>(
             self,
             decode_index,
             &decode_facts,

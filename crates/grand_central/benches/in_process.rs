@@ -37,7 +37,9 @@
 //! then shed with no endpoint. `--no-room N` leaves the last `N` decodes of
 //! a pair's cell with no room at their host's gate: each pair then goes to
 //! a decode that has one. `--live-gates 1` has a pair's host read each
-//! place's worker at every answer of its gate. `--shadow twin` names a
+//! place's worker at every answer of its gate. `--classes 2` pairs each
+//! prefill of a pair's cell with the decodes of its own parity: two
+//! partner classes a side. `--shadow twin` names a
 //! copy of the cell's profile as its binding's shadow, so each decision is
 //! followed by its shadow profile's. `--shadow other` names that shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
@@ -594,6 +596,38 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // A pick of two's pair under the rule a gateway's routing settings
+    // write for the sticky override, with a session that comes back: a
+    // request with a session key is its rule's, and no draw is asked of
+    // it. What such a request pays for the draw's question is this cell's
+    // count on a change less its count on main.
+    Cell {
+        name: "pair_power_of_two_sessions",
+        document: || pair::kept_over("power_of_two"),
+        request: pair::returning,
+        ..Cell::PLAIN
+    },
+    // A pair whose two sides draw under `random`. Each side's draw is its
+    // pass's, so a request that states nothing beside its two lists is
+    // decided by its draws where its records rest. With `--no-room 1`, a
+    // place its host's gate refuses, or `--classes 2`, two partner classes
+    // a side, no draw decides the pair: what such a pair pays for the
+    // draw's question is its count on a change less its count on main.
+    Cell {
+        name: "pair_random",
+        document: || pair::of("random"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    // The same pair under the sticky override's rule, with a session that
+    // comes back (`pair_power_of_two_sessions`): no draw is asked of a
+    // request with a session key.
+    Cell {
+        name: "pair_random_sessions",
+        document: || pair::kept_over("random"),
+        request: pair::returning,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "pair_round_robin",
         document: || pair::of("round_robin"),
@@ -1023,6 +1057,10 @@ struct Run {
     /// profile decides, as its binding's canary; `0` names none.
     canary: u64,
     cell: Cell,
+    /// How many partner classes a side of a pair's cell holds: one, every
+    /// prefill beside every decode, or two, each prefill beside the
+    /// decodes of its own parity. The bench's `pair` file reads it.
+    classes: usize,
     /// The KiB a caller walks before each timed decision; `0` walks none.
     cold_kb: usize,
     decisions: u64,
@@ -1064,6 +1102,7 @@ fn run() -> Run {
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
+        classes: 1,
         cold_kb: 0,
         decisions: 1_000_000,
         engines: 1,
@@ -1091,6 +1130,7 @@ fn run() -> Run {
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
+            "--classes" => run.classes = number() as usize,
             "--cold-kb" => {
                 // Here, where the size is read: the bytes of a greater one
                 // can wrap, down to a run that walks nothing.
@@ -1337,15 +1377,15 @@ fn warm_stack() {
 fn main() {
     let run = run();
     // A pair's cell hands two lists and an encode request's three: such a
-    // run is its file's. A pair's cell alone runs refused or short of a
-    // room.
+    // run is its file's. A pair's cell alone runs refused, short of a
+    // room or in two partner classes.
     if pair::runs(&run) {
         return;
     }
     let open = run.refused == pair::Refused::No && run.no_room == 0 && !run.live_gates;
     assert!(
-        open,
-        "a pair's cell alone runs refused, short of a room or with live gates"
+        open && run.classes == 1,
+        "a pair's cell alone runs refused, short of a room, with live gates or in two classes"
     );
     if encode::runs(&run) {
         return;

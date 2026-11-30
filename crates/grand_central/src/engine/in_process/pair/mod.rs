@@ -666,7 +666,7 @@ impl<'a> PairLists<'a> {
             // beside either. The decode asked again writes one prefill: it
             // takes the prefills' kept answer and asks no prefill.
             let stands = spec.engine().rows_stand_under(facts.model, || false);
-            let live = live.rested_where(stands, |word| {
+            let mut live = live.rested_where(stands, |word| {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
                     && match held {
@@ -677,22 +677,44 @@ impl<'a> PairLists<'a> {
             });
             // The decodes' records read the key's count under their own
             // name, and are written at rest where the prefills' are.
-            let decode_live = live.counted_under(decode_key);
+            let mut decode_live = live.counted_under(decode_key);
             // Each side is asked by its draw where some binding's pair
-            // draws (one byte of the engine, asked first), the request
-            // states nothing beside its two lists and every row of a side
-            // pairs with every row of the other and is admitted. A retry
+            // draws (one byte of the engine, asked first), the decision is
+            // the pair's first (a decode asked again is no draw's, and
+            // leaves at that one test, ahead of the word), in this kind of
+            // decision over lists of a pair's floor and of one partner
+            // class a side, for a request with no session key, column,
+            // named rows or number beside no places, and no draw over
+            // the prefill list was refused by its host within the last
+            // tenth of a second (the records' word, one call, which asks
+            // the engine's own first), the request
+            // states nothing else beside its two lists and every row of
+            // a side pairs with every row of the other and is admitted.
+            // A decision that does not rest under a document whose pairs
+            // draw at rest alone, a pair under the floor and a request
+            // with a session key ask nothing more: none pays the
+            // question that would refuse it. A retry
             // names the workers it tried on any list, with ranks or
             // without, and is decided whole. The admission is asked
-            // behind the engine's own question and the lists' and ahead of
-            // the classes, every place once: a pair no draw is asked of
-            // pays none of it, and a pair with a refused row leaves for the
-            // whole pass before a class is read, and that pass stamps its
-            // rows from the answers and asks no place again. A side then
+            // behind the word, which read the classes' own, and behind the
+            // engine's own question and the lists', every place once: a
+            // pair no draw is asked of pays none of it, and a pair with a
+            // refused row leaves for the whole pass, and that pass stamps its
+            // rows from the answers and asks no place again. The refusal
+            // is written on the prefill list's records, and the list's
+            // pairs behind it are told no at the word. A side then
             // writes the records its draw asks about.
             let mut read = None;
             if spec.engine().pairs_drawn()
                 && held.is_none()
+                && PoolRecords::pair_drawn_now(
+                    spec.engine(),
+                    live.rests(),
+                    [prefill_records, decode_records],
+                    facts,
+                    cx,
+                    self.classes,
+                )
                 && said.is_none()
                 && facts.tried.is_empty()
                 && cx.excluded.is_empty()
@@ -719,9 +741,10 @@ impl<'a> PairLists<'a> {
                     asked = true;
                     gates.read(admission, sizes)
                 };
-                let pairs = || one_pair(classes, sizes);
                 // A row a draw writes is admitted: the draw is taken only
-                // where the admission refused no place.
+                // where the admission refused no place. A stamp reads the
+                // classes the call borrows, a value: behind the lists'
+                // second ask the decision calls nothing of its host.
                 let prefill_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
@@ -743,7 +766,7 @@ impl<'a> PairLists<'a> {
                             (decode_workers, &decode_live, &decode_stamp),
                         ),
                     ],
-                    (&mut admits, &pairs),
+                    &mut admits,
                     [&mut *prefills, &mut *decodes],
                     &mut buffers.scratch,
                 );
@@ -757,6 +780,16 @@ impl<'a> PairLists<'a> {
                 }
                 if asked {
                     read = Some(&buffers.gates);
+                    // The host's admission was asked ahead of the rows
+                    // the whole pass now writes, and takes its own time.
+                    // The decision rests on where both lists stand when
+                    // asked again behind it: anywhere else every record
+                    // is read from its worker object.
+                    live = live.rested_where(live.rests(), |word| {
+                        prefill_records.stands(workers, word)
+                            && decode_records.stands(decode_workers, word)
+                    });
+                    decode_live = live.counted_under(decode_key);
                 }
             }
             // The decode asked again reads one prefill, the held one.
@@ -1088,27 +1121,6 @@ pub(super) fn shed_over() -> Option<ShedOver> {
         // the buffers: its own decision was made on buffers of its own.
         Err(_) => SAID_APART.get(),
     })
-}
-
-/// Whether every prefill of a list of
-/// `prefills` rows pairs with every decode of a list of `decodes` rows:
-/// one class a side, the two pair, and neither is the other's first
-/// partner. Where the host's admission refuses none of them either
-/// ([`GatesRead::read`]), each side's whole pass keeps every row its draw
-/// may ask about.
-fn one_pair(classes: &PartnerClasses, (prefills, decodes): (usize, usize)) -> bool {
-    let (prefill_classes, decode_classes) = (classes.prefills(), classes.decodes());
-    let (Some(&prefill), Some(&decode)) = (prefill_classes.first(), decode_classes.first()) else {
-        return false;
-    };
-    prefill != 0
-        && decode != 0
-        && prefill_classes.len() >= prefills
-        && decode_classes.len() >= decodes
-        && prefill_classes.iter().all(|&class| class == prefill)
-        && decode_classes.iter().all(|&class| class == decode)
-        && classes.pairs(0, 0)
-        && !classes.pairs_first(0, 0)
 }
 
 /// Writes on the two lists' records what a pair's decision reads beside a

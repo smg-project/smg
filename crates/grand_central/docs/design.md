@@ -1919,13 +1919,21 @@ scorer and under another picker.
    if nothing had been drawn.
    A prefill and decode pair whose two sides both pick of two is decided on a draw of each side:
    the two records each side's draw names are written, and the pair is the one the whole pass
-   names for that seed. It is drawn so only where each list holds its side's floor of workers (8
-   or 16, as above) and no ranks of a data-parallel engine, and every worker of both lists
+   names for that seed. A pair whose two sides pick under `random` or `passthrough` is drawn so
+   too, from 8 workers a side, under a binding whose own pair rests (nothing its decision runs
+   reads a count a worker object holds): the prefill side's one record and the decode side's four
+   at most are written, with no read of a worker object, and the decision's targets and trace are
+   the whole pass's. Its host's admission answers ahead of those records, so both lists are asked
+   again behind it: a worker that turned not available meanwhile leaves the pair to the whole pass.
+   A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick
+   of two keeps that floor beside a profile of another kind, where a single request's draws from
+   16), and no ranks of a data-parallel engine, and every worker of both lists
    publishes its routing state available; where the request states nothing beside its two lists
    (no session key, no worker tried or excluded, no place, no held decode, no veto of its host);
    where each side holds one partner class and the host's admission refuses no place of either
    list; and where the document names no shadow and reads neither signal cells nor affinity.
-   Every other pair has every record of both lists written.
+   Every other pair has every record of both lists written. Behind a draw its host's admission
+   refused, that prefill list's pairs are decided whole for a tenth of a second of the host's clock.
    A request whose session key holds no pin is decided on a draw too, where its sessions rule
    leaves a new key to a profile whose picker takes turns and whose filters are one test of a
    worker's record. The worker the list's counter points at has its record written first, with no
