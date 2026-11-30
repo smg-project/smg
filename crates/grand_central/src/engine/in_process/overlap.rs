@@ -2768,6 +2768,14 @@ struct Asked<'a> {
 /// name, and by a decision asked for from inside another on its thread,
 /// which takes buffers of its own.
 ///
+/// Under a document a binding of which matches by a fact of the request,
+/// a model's requests are decided by more profiles than one, and a list
+/// keeps one table of holders. A request is named its holders where the
+/// profile that decides it reads them: any other is decided here with no
+/// holder named, and nothing is kept of where its prompt went. The
+/// engine's own single decision asks that ahead of the lookup, and enters
+/// past this test.
+///
 /// [`Engine::needs_for_phase`]: crate::engine::Engine::needs_for_phase
 /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
 #[expect(
@@ -2785,8 +2793,15 @@ pub fn decide<'p>(
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
-    decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
 ) -> Decision {
+    // Under a document a binding of which matches by a fact of the request
+    // a request is named its holders where the profile that decides it
+    // reads them, and any other takes the whole pass here.
+    let engine = spec.engine();
+    if engine.matches_requests() && !engine.names_holders(facts) {
+        return decide(facts);
+    }
     let hashed = || None;
     // No test of the pass's is handed here: a naming stands as made.
     let kept = |_: &RequestFacts<'_>, _: &[AffinityHolder]| None;

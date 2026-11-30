@@ -236,7 +236,9 @@ in document order with the request's facts. A lookup that finds its binding unde
 document runs none of that, so such a document pays nothing for the fields. A host also asks some
 things of a model alone. They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the
-bindings its requests can take, and `place_for` says that no pick alone decides the place.
+bindings its requests can take, and `place_for` says that no pick alone decides the place. A
+question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) answers there for the
+one profile among those bindings that reads holders.
 
 ### 3.2 Two documents
 
@@ -4617,7 +4619,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key, shadow, canary or `override: allowed`, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact, and the gateway and the stock controller, which say neither, refuse each by its path |
+| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key, shadow, canary or `override: allowed`, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact, and the gateway and the stock controller, which say neither, refuse each by its path |
 | Bindings by labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
 | `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process and drawn by the session key, or by the seed of a request that carries none (decision 7); a request that names another profile (`override: allowed`) is not drawn; refused by the field's own path: `tenants`, `header`, a pair's plan, a binding that names a shadow too, a document that matches by a fact of the request, a served controller, and a canary profile that would be named affinity rows or a ring place of its own or that shows its rows to a plugin |
 | An `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |

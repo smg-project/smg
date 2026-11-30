@@ -318,7 +318,10 @@ In this build a spec that states one of the four is refused where it also holds 
 | A binding with a `shadow`. | `bindings[N].shadow` |
 | A binding with a `canary`. | `bindings[N].canary` |
 | A binding with `override: allowed`. | `bindings[N].override` |
-| A profile with `prefix-affinity`, `warmup-slice` or `consistent-hash`. | `profiles.NAME` |
+| A profile with `consistent-hash`. | `profiles.NAME` |
+| A second profile with `prefix-affinity` or `warmup-slice`. | `profiles.NAME`, the second by name |
+
+Such a spec can hold one profile that reads who holds a prompt, under any number of bindings. The engine names a request its holders where that profile decides it. A request that another profile decides is not recorded for it. The profile learns of such a prompt from the workers' cache events alone.
 
 ### Overload
 

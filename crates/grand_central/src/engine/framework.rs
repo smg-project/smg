@@ -7737,6 +7737,28 @@ impl Engine {
         self.shadow_at(self.binding_position(model, phase)?)
     }
 
+    /// The word a host keeps of a list's model in its shadow word's place,
+    /// where its own lookup of the model's binding found `at`
+    /// ([`Self::binding_position`]): that binding's shadow word
+    /// ([`Self::shadow_at`]), and for a model whose requests are named
+    /// their holders by the request ([`Self::names_by_request`]) the word
+    /// that says so ([`Self::BY_REQUEST`]). No one binding takes such a
+    /// model's every request, so the lookup of the model alone misses, and
+    /// the word is found on that miss: a model one binding takes whole
+    /// pays nothing for it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn list_word_at(
+        &self,
+        at: Option<u32>,
+        model: &str,
+        phase: Phase,
+    ) -> Option<(u32, ShadowRows)> {
+        match at {
+            Some(at) => self.shadow_at(at),
+            None => self.asked_word(model, phase),
+        }
+    }
+
     /// Whether the single shadow of the binding at `at` is known to be
     /// held to the test of a row its live profile is held to
     /// ([`Self::keeps_for`]): the two profiles' tests are one as far as
@@ -7784,9 +7806,10 @@ impl Engine {
     /// ([`Self::affinity_rows_cap`]). One binding takes every request of the
     /// model and the phase, so a pool is decided by one profile and has one
     /// ruling. Where the model's first binding asks a fact of the request
-    /// the answer is `None`, as [`Self::profile_for`]'s is.
+    /// the ruling is that of the one profile of its bindings that reads
+    /// who holds a prompt: a pool still has one.
     pub fn warm_up_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
-        let (_, index, _) = self.resolve(model, phase)?;
+        let (_, index, _) = self.holders(model, phase)?;
         self.named_by[usize::from(index)].rule
     }
 
@@ -7817,7 +7840,7 @@ impl Engine {
     pub(crate) fn reads_sent_for(&self, model: &str, phase: Phase) -> bool {
         self.needs.sent_prefixes
             && self
-                .resolve(model, phase)
+                .holders(model, phase)
                 .is_some_and(|(_, index, _)| self.named_by[usize::from(index)].sent)
     }
 
@@ -7842,7 +7865,7 @@ impl Engine {
     /// Kept at the build, as [`Self::reads_sent_for`] is.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reads_sent_alone_for(&self, model: &str, phase: Phase) -> bool {
-        self.resolve(model, phase)
+        self.holders(model, phase)
             .is_some_and(|(_, index, _)| self.named_by[usize::from(index)].sent_alone)
     }
 
@@ -7857,7 +7880,7 @@ impl Engine {
     /// Kept at the build, as [`Self::reads_sent_for`] is.
     #[cfg(feature = "in-process")]
     pub(crate) fn reads_tree_alone_for(&self, model: &str, phase: Phase) -> bool {
-        self.resolve(model, phase)
+        self.holders(model, phase)
             .is_some_and(|(_, index, _)| self.named_by[usize::from(index)].tree_alone)
     }
 
@@ -7955,8 +7978,13 @@ impl Engine {
     /// for itself here: [`Self::needs_for`] is merged over a pair's two
     /// phases and a binding's sessions rule, and says where to ask. The cap
     /// is the profile's own, said once at the build: a decision reads it.
+    ///
+    /// For a model whose first binding asks a fact of the request the cap
+    /// is that of the one profile of its bindings that reads who holds a
+    /// prompt, as every word a host reads a list's table of holders by
+    /// is.
     pub fn affinity_rows_cap(&self, model: &str, phase: Phase) -> u32 {
-        self.resolve(model, phase)
+        self.holders(model, phase)
             .map_or(0, |(_, index, _)| self.named_by[usize::from(index)].cap)
     }
 
@@ -7968,8 +7996,19 @@ impl Engine {
     /// for a shadow alone say nothing of the live pick.
     #[cfg(feature = "in-process")]
     pub(crate) fn profile_reads_affinity(&self, model: &str, phase: Phase) -> bool {
-        self.resolve(model, phase)
+        self.holders(model, phase)
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
+    }
+
+    /// Whether the requests of `model` at `phase` are named their holders
+    /// by the request ([`Self::names_holders`]): no one binding takes the
+    /// model's every request, and a binding its requests can take names
+    /// the profile that reads who holds a prompt ([`Self::holders`]). A
+    /// host keeps that word of the model for a list
+    /// ([`Self::list_word_at`]), and asks each request of it its own.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn names_by_request(&self, model: &str, phase: Phase) -> bool {
+        self.resolve(model, phase).is_none() && self.asked_holders(model, phase).is_some()
     }
 
     /// The test the standing pass of the decision's profile asks of a row
@@ -8013,7 +8052,7 @@ impl Engine {
         facts: &'a RequestFacts<'a>,
         cx: &'a Constraints<'a>,
     ) -> Option<RowTest<'a>> {
-        let (_, index, _) = self.resolve(model, phase)?;
+        let (_, index, _) = self.holders(model, phase)?;
         self.keeps_at(index, facts, cx)
     }
 
@@ -8068,6 +8107,20 @@ impl Engine {
         let index = profile_index(&entry.binding, phase)?;
         let profile = self.profiles.get(usize::from(index))?;
         Some((entry, index, profile))
+    }
+
+    /// The place a question of a model's holders answers for: the binding
+    /// that takes the model's every request ([`Self::resolve`]). Where the
+    /// model's first binding asks a fact of the request, it is the one of
+    /// the model's bindings whose profile reads who holds a prompt
+    /// ([`Self::asked_holders`]): a host keeps one table of holders a list,
+    /// and reads it by that profile's cap, record and ruling. A request of
+    /// such a model is named its holders where its own profile reads them
+    /// ([`Self::names_holders`]).
+    #[inline]
+    fn holders(&self, model: &str, phase: Phase) -> Option<(&Entry, u16, &Profile)> {
+        self.resolve(model, phase)
+            .or_else(|| self.asked_holders(model, phase))
     }
 
     /// One profile over `candidates`: the `single` plan, or one encode item

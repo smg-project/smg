@@ -276,6 +276,18 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell behind a binding that asks a prompt's size:
+    // each turn's binding is found by its request, at each lookup its
+    // decision makes, and the turn is named its holders by its own word.
+    Cell {
+        name: "cache_aware_by_size",
+        document: by_size,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_held",
         document: || preset("cache_aware"),
@@ -618,6 +630,22 @@ fn keyed_by_block(name: &str) -> PolicySpec {
     let (block, deepest) = (applied.block_size(), document.view.max_block_hashes);
     document.view.boundaries = (1..=deepest).map(|blocks| blocks * block).collect();
     document.index.entry("*".into()).or_default().kind = IndexKind::Hash;
+    document
+}
+
+/// The `cache_aware_by_size` cell's document: the `cache_aware` preset
+/// behind a binding that takes the model's prompts of a million tokens and
+/// more for a profile that reads no holder. No turn of the cell is that
+/// long: the preset's own binding takes each, past the one that asks.
+fn by_size() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+    let plain = serde_json::from_str(plain).expect("a profile");
+    document.profiles.insert("plain".to_owned(), plain);
+    let mut long = document.bindings[0].clone();
+    long.profile = Some("plain".to_owned());
+    long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
+    document.bindings.insert(0, long);
     document
 }
 

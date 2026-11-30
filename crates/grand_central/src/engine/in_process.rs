@@ -355,7 +355,9 @@ pub(crate) struct PoolMembers {
     alone: OnceLock<(Box<str>, Option<AloneWord>)>,
     /// The model of the list's first whole decision under a document that
     /// names a shadow or a canary, whose binding names no canary, and the
-    /// document's word of that model's shadow ([`Self::second`]).
+    /// document's word of that model's shadow ([`Self::second`]). The word
+    /// of a model whose requests are named their holders by the request
+    /// stands in its place.
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     /// What a decision whose stages read affinity keeps of the list
     /// ([`Self::affinity`]): read at the list's first such decision, and by
@@ -459,13 +461,19 @@ impl PoolMembers {
     /// request asks the document each time. So a word that stands says
     /// "no canary" by standing, and a request under a document that names
     /// none runs what it ran before a binding could name one.
+    ///
+    /// Under a document a binding of which matches by a fact of the
+    /// request, the word of a model whose requests are named their holders
+    /// by the request stands in a shadow's place
+    /// ([`Engine::list_word_at`]): each request of it then asks its own
+    /// word where a shadowed one is decided ([`with_shadow::decide`]).
     fn second(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> Second {
         let find = || {
             let engine = spec.engine();
             let at = engine.binding_position(model, phase);
             match at.and_then(|at| engine.canary_at(at)) {
                 Some(canary) => Second::Canary(canary),
-                None => Second::Shadow(at.and_then(|at| engine.shadow_at(at))),
+                None => Second::Shadow(engine.list_word_at(at, model, phase)),
             }
         };
         if phase != Phase::Single {
@@ -1392,7 +1400,9 @@ impl Loaded<'_, '_> {
         said: &mut Option<Shadowed>,
     ) -> super::decision::Decision {
         // Under a document that names a shadow or a canary the list's word
-        // says whether this binding does.
+        // says whether this binding does. So it says which model's requests
+        // are named their holders by the request, under a document that
+        // matches by one.
         if self.document.any_second {
             let (model, phase) = (request.facts.model, request.facts.phase);
             match members.second(&self.document.spec, model, phase) {
