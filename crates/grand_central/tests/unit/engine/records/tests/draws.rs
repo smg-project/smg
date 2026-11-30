@@ -173,6 +173,58 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
     );
 }
 
+/// Under a temperature or a decay the cache-aware preset weighs every
+/// holder: its lists are named whole beside its sample of sixteen. A
+/// request named no more rows than the sample in each list is its draw's,
+/// before the records as behind them, and each row named has its record
+/// written beside the rows drawn. A request named one row more in either
+/// list is no draw's: every record is written first, and the decision is
+/// the one the engine makes over them.
+#[test]
+fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    let (workers, loads) = mixed_fleet(64);
+    let holders: Vec<AffinityHolder> = (0..17)
+        .map(|at| AffinityHolder {
+            row: at * 3 + 1,
+            overlap_blocks: if at < 8 { 12 } else { 6 },
+            predicted_blocks: 0,
+        })
+        .collect();
+    let warming: Vec<u32> = (0..17).map(|at| at * 3 + 2).collect();
+    let named = |held: usize, warm: usize| AffinityRows {
+        holders: &holders[..held],
+        warming: &warming[..warm],
+        ..AffinityRows::default()
+    };
+    for (temperature, decay) in [(Some(1.0), None), (None, Some(0.5))] {
+        let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    (prefix.temperature, prefix.decay) = (temperature, decay);
+                }
+            }
+        }
+        let sample = applied_of(document.clone())
+            .engine()
+            .sample_for(MODEL, Phase::Single);
+        assert_eq!(sample, 16, "{temperature:?} {decay:?}: the sample stands");
+        for converted in [false, true] {
+            let within = Some(named(16, 16));
+            let draws =
+                assert_drawn_as_written(&document, &workers, &loads, within, 400, converted);
+            assert_eq!(draws, 400, "{temperature:?} {decay:?}: within the sample");
+        }
+        for past in [named(17, 1), named(2, 17)] {
+            let draws =
+                assert_drawn_as_written(&document, &workers, &loads, Some(past), 100, false);
+            assert_eq!(draws, 0, "{temperature:?} {decay:?}: past the sample");
+        }
+    }
+}
+
 #[test]
 fn a_draw_that_keeps_nobody_widens_to_every_record() {
     // One worker in sixty-four is ready: nearly every draw of two lands on

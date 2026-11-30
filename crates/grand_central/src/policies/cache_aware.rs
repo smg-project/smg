@@ -510,10 +510,11 @@ fn under_gate(out: &mut [f32], best: u32) -> u32 {
 /// is drawn among them, nor where nobody holds anything, nor under the
 /// fleet KV gate. The draw weighs every holder of the request, as the
 /// classic policy reads each holder under its temperature: a stage that
-/// draws answers no row by row ([`Scorer::row_wise`]), so its profile
-/// takes no sample, the pool is read whole, and no draw's rows reach the
-/// stage. A stage with no temperature holds none of this: its passes are
-/// the ones it had.
+/// draws says so ([`Scorer::weighs_every_holder`]). Its profile keeps its
+/// sample and is named every holder. A request named no more of them than
+/// the sample is decided behind the draw, where each joins the rows
+/// drawn, and a request named more is read whole. A stage with no
+/// temperature holds none of this: its passes are the ones it had.
 ///
 /// Under a decay the same type (`TEMPERED`) stands a holder at its match
 /// divided by `1 + decay * x`, as the classic policy decays an overlap:
@@ -522,7 +523,7 @@ fn under_gate(out: &mut [f32], best: u32) -> u32 {
 /// with no report is not decayed. The holders of the highest standing take
 /// the ceiling, and under a temperature the standing that leads is drawn:
 /// one pass of its own does both (`rank_decayed`). A decay weighs every
-/// holder too, so the stage answers no row by row under one. A stage with
+/// holder too, and the stage says the same word under one. A stage with
 /// no decay holds none of it.
 #[derive(Debug)]
 pub struct PrefixAffinity<const TEMPERED: bool = false> {
@@ -789,9 +790,13 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// taken once and both tested, and the score is chosen by a table. A
     /// pool read whole keeps [`Self::rank`]: its rows come in the host's
     /// order decision after decision, its tests are predicted, and this
-    /// body costs it more instructions a row. Out of line, apart from
-    /// [`Self::rank_named`]: in one function with the passes of a pool
-    /// read whole, a pass behind a draw costs more instructions.
+    /// body costs it more instructions a row. Under a temperature the
+    /// match that takes the ceiling is drawn as that pass draws it
+    /// ([`Self::drawn`]): every holder joined the rows drawn
+    /// ([`Scorer::weighs_every_holder`]), so the draw weighs each. Out of
+    /// line, apart from [`Self::rank_named`]: in one function with the
+    /// passes of a pool read whole, a pass behind a draw costs more
+    /// instructions.
     #[inline(never)]
     fn rank_drawn(
         &self,
@@ -801,23 +806,27 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
     ) -> TieBand {
-        // A stage that draws answers no row by row: its profile takes no
-        // sample, so no draw's rows reach it. One that decays has taken
-        // its own pass.
-        debug_assert!(
-            !(TEMPERED && self.temperature > 0.0),
-            "no draw's rows reach a stage that draws"
-        );
         let whole = self.gates.whole(facts);
         // Nobody holding anything, the deepest match is zero without a
         // pass.
         let mut best = 0;
+        // The shallowest match above zero: read where the stage draws.
+        let mut low = u32::MAX;
         if !named.holders.is_empty() {
             for (o, &i) in out.iter_mut().zip(kept) {
                 let matched = self.matched(named.entry(i), whole);
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
+                if TEMPERED && matched > 0 {
+                    low = low.min(matched);
+                }
             }
+        }
+        // Holders of two matches or more: the one that takes the ceiling
+        // is drawn among every holder, each of which stands among the
+        // rows handed.
+        if TEMPERED && low < best {
+            best = self.drawn(facts, candidates, kept, out, low, best);
         }
         let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
         let held = if self.priced(facts) {
@@ -1086,14 +1095,22 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     }
 
     /// Row by row, unless the fleet's KV gate is configured: that gate
-    /// reads every row. Nor where the stage draws under a temperature or
-    /// decays under a decay: each weighs every holder of the request, as
-    /// the classic policy reads each holder under its selection
-    /// temperature and under its decay, and a sample's rows name the
-    /// deepest holders alone. The profile of such a stage takes no sample,
-    /// and its pool is read whole.
+    /// reads every row.
     fn row_wise(&self) -> bool {
-        !self.gates.kv_configured() && !(TEMPERED && self.temperature > 0.0) && !self.decays()
+        !self.gates.kv_configured()
+    }
+
+    /// Yes where the stage draws under a temperature or decays under a
+    /// decay: each weighs every holder of the request, as the classic
+    /// policy reads each holder under its selection temperature and under
+    /// its decay, and a sample's cap names the deepest holders alone.
+    /// Behind a draw the stage is then handed every holder beside the
+    /// rows drawn, and takes its draw and its decay's floor over them.
+    /// Under the fleet's KV gate the stage is not row-wise
+    /// ([`Self::row_wise`]): its profile then reads the pool whole,
+    /// whatever is said here.
+    fn weighs_every_holder(&self) -> bool {
+        (TEMPERED && self.temperature > 0.0) || self.decays()
     }
 
     /// A holder of the deepest match, a row under the gate, a row over it.
