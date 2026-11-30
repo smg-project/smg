@@ -114,8 +114,8 @@ fn leased_encode(
     (decision, encoders_of(answer.encode.as_ref()), filed)
 }
 
-/// Tells the store that `gateway`'s frames sent both sides of the pair
-/// `prefill` leads to its pick's first target.
+/// Tells `store` at `now` that the gateway's frames sent both sides of the
+/// pair `prefill` leads to its pick's first target.
 fn sent_both(store: &MemoryStore, prefill: &Lease, now: Instant) {
     let hand = open(store, GATEWAY);
     for side in [proto::Side::Prefill, proto::Side::Decode] {

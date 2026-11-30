@@ -4556,7 +4556,9 @@ for both sides at once. The decode call stands in two halves too (`Placement::de
 `Placement::decode_placed`, and the same on a pair's decode side). Its frame goes over a session
 of protocol 2 or later alone, which the link holds as it queues the frame. Where the frame left
 unanswered, or none of the answer's decodes can be sent to, the first decision's decode is sent
-and counted by nobody. What the gateway states beside a pair's lists crosses in no frame either,
+and counted by nobody. So it is where the answer is past its dispatch deadline at the second
+half: its side is released as abandoned. What the gateway states beside a pair's lists crosses
+in no frame either,
 and is read of the answer's targets the same way: the places a side may take, the
 gateway's vetoes, its pair classes and its admission. An encode request is its pair's one ask and
 states its items. Each item's encoder is read against the gateway's own word of its encoders the
