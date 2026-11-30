@@ -551,10 +551,12 @@ pub(super) fn written_with<'a>(
 /// policy names a size, the ring counts in it if each of those depths ends
 /// on a whole block of that size, one the view carries, as the document's
 /// own check reads it ([`ViewSpec::compare_depth`]): the key of a prompt
-/// that reaches a depth then ends at that depth. Any other size would end
-/// the key at another token, or leave it no whole block, which the
-/// controller's check refuses. Such settings are an unsupported setting of
-/// the other family, and the document plans the mode's own family alone.
+/// that reaches a depth then ends at that depth. The refusal says the two
+/// ways a size fails. A depth or a boundary ends on no whole block of it:
+/// the key would end at another token, or hold no block. Or a depth is
+/// more blocks of it than a request carries, which the controller's check
+/// refuses. Such settings are an unsupported setting of the other family,
+/// and the document plans the mode's own family alone.
 /// Sides of one binding that name a size beside a ring say one document
 /// together, as they did.
 fn rings_keep_their_depths(
@@ -589,7 +591,7 @@ fn rings_keep_their_depths(
         Some((_, binding)) => Err(unsupported(
             "block_size",
             format!("{} and {named}", own(binding)),
-            "a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own",
+            "a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries",
         )),
         None => Ok(()),
     }

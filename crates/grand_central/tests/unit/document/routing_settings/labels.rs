@@ -186,7 +186,7 @@ fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 48: a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own"
+                "block_size = 16 and 48: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
             )),
         );
     let fleet = many_routers(config(cache_aware_over(512)));
@@ -197,7 +197,7 @@ fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own"
+                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
             )),
         );
     assert_eq!(

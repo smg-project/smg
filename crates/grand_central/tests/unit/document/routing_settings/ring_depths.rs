@@ -86,6 +86,16 @@ fn two_families_refused(settings: &RoutingSettings) -> String {
     refusal.to_string()
 }
 
+/// The refusal of a ring beside blocks of `blocks`, whole: the ring's own
+/// size and the named one, then the two ways a named size fails.
+fn refused_beside(blocks: usize) -> String {
+    format!(
+        "block_size = 16 and {blocks}: a prefix ring counts its key in the document's one \
+         block size, and its depth or a cache boundary ends on no whole block of the size \
+         another binding's policy names, or holds more of those blocks than a request carries"
+    )
+}
+
 /// A prefix ring counts its key in the size another binding's policy
 /// names where its depth ends on a whole block of that size: a depth of
 /// 256 tokens beside blocks of 8, 32 or 64. Each of the ten settings then
@@ -119,9 +129,9 @@ fn a_ring_counts_in_a_named_size_its_depth_ends_on() {
 }
 
 /// A size that would end the ring's key short of its depth leaves the
-/// family out, as it did, by the sentence it had: blocks of 48, 96 or 100
-/// under a depth of 256 tokens, and blocks of 512, which the depth holds
-/// none of. The mode's own document stands. A gateway's check takes it
+/// family out, as it did, and the refusal says why: blocks of 48, 96 or
+/// 100 under a depth of 256 tokens, and blocks of 512, which the depth
+/// holds none of. The mode's own document stands. A gateway's check takes it
 /// where the depth holds a block of the size: a pair with the ring on one
 /// side counts it in the other side's size, as it did.
 #[test]
@@ -138,15 +148,8 @@ fn a_size_a_rings_depth_does_not_end_on_leaves_a_family_out_as_it_did() {
                 assert_eq!(validated(&own).err(), None, "{named}");
             }
             assert_eq!(settings.policy_document().as_ref(), Ok(&own), "{named}");
-            assert_eq!(
-                two_families_refused(&settings),
-                format!(
-                    "block_size = 16 and {blocks}: a prefix ring counts its key in the \
-                     document's one block size, and another binding's policy names another \
-                     size than the ring's own"
-                ),
-                "{named}"
-            );
+            let refused = two_families_refused(&settings);
+            assert_eq!(refused, refused_beside(blocks), "{named}");
         }
     }
 }
@@ -156,9 +159,11 @@ fn a_size_a_rings_depth_does_not_end_on_leaves_a_family_out_as_it_did() {
 /// more blocks than a request carries. Under a size that holds them all
 /// the ring's key ends at its whole depth: a depth of 100 tokens beside
 /// blocks of 20 is keyed through 100 tokens, where blocks of 16 keyed it
-/// through 96. A ring of 8 tokens beside blocks of 8 holds a block, and
-/// none of 16: its pair's own document has no start, and the document of
-/// both families has one.
+/// through 96. A size that fails one of them is refused in the one
+/// sentence: no block of 32 ends on a depth or a boundary of 100, and a
+/// depth of 4096 holds more blocks of 8 than a request carries. A ring of
+/// 8 tokens beside blocks of 8 holds a block, and none of 16: its pair's
+/// own document has no start, and the document of both families has one.
 #[test]
 fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     let beside = |depth: usize, boundaries: &[usize], blocks: usize| RoutingSettings {
@@ -192,6 +197,8 @@ fn a_named_size_holds_every_depth_a_gateways_check_reads() {
             assert_eq!(validated(&said).err(), None, "{named}");
         } else {
             assert_eq!(said, own, "{named}");
+            let refused = two_families_refused(&settings);
+            assert_eq!(refused, refused_beside(blocks), "{named}");
         }
     }
 
