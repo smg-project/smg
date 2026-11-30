@@ -2228,6 +2228,89 @@ async fn a_structural_tag_is_refused_under_a_backend_that_compiles_none() {
     }
 }
 
+/// Neither backend compiles an EBNF grammar, and `outlines` no bare JSON
+/// object: each is refused before the engine, naming what the backend
+/// compiles. The bare JSON object `lm-format-enforcer` compiles goes to the
+/// engine under it.
+#[tokio::test]
+async fn a_grammar_and_a_bare_json_object_go_by_what_the_backend_compiles() {
+    use vllm::sampling_params::Constraint;
+
+    for (configured, expected, compiles, compiles_an_object) in [
+        (
+            "outlines",
+            StructuredOutputBackend::Outlines,
+            "JSON schemas, regular expressions and choices",
+            false,
+        ),
+        (
+            "lm-format-enforcer",
+            StructuredOutputBackend::LmFormatEnforcer,
+            "JSON schemas, bare JSON objects, regular expressions and choices",
+            true,
+        ),
+    ] {
+        let mut model = model_info();
+        model.structured_outputs_backend = configured.to_string();
+        let mut h = harness(model, None).await;
+        let refusal = format!(
+            "`{configured}`, the structured-output backend this engine runs, compiles {compiles} \
+             only"
+        );
+        let mut request = generate_request("grammar1", true, Vec::new());
+        request.sampling_params.as_mut().unwrap().constraint =
+            Some(Constraint::Grammar("root ::= \"a\"".to_string()));
+        let status = h.client.generate(request).await.expect_err("refused");
+        assert!(
+            smg_grpc_client::is_constraint_refusal(&status),
+            "{configured}"
+        );
+        assert!(status.message().contains(&refusal), "{}", status.message());
+
+        let mut streams = Vec::new();
+        let mut request = generate_request("object1", true, Vec::new());
+        request.sampling_params.as_mut().unwrap().constraint = Some(Constraint::JsonObject(true));
+        let answer = h.client.generate(request).await;
+        if compiles_an_object {
+            streams.push(answer.expect("generate").into_inner());
+            // Nothing refused reached the engine: its next request is the object.
+            let engine_request = recv_add(&mut h.engine_in).await;
+            assert_eq!(engine_request.request_id, "object1", "{configured}");
+            let structured = engine_request
+                .sampling_params
+                .and_then(|sp| sp.structured_outputs)
+                .expect("structured outputs");
+            assert_eq!(structured.backend, expected, "{configured}");
+            assert_eq!(
+                structured.constraint,
+                StructuredOutputConstraint::JsonObject,
+                "{configured}"
+            );
+        } else {
+            let status = answer.expect_err("refused");
+            assert!(
+                smg_grpc_client::is_constraint_refusal(&status),
+                "{configured}"
+            );
+            assert!(status.message().contains(&refusal), "{}", status.message());
+        }
+        // Nothing refused reached the engine: its next request is the regex.
+        let mut request = generate_request("regex1", true, Vec::new());
+        request.sampling_params.as_mut().unwrap().constraint =
+            Some(Constraint::Regex("[0-9]+".to_string()));
+        streams.push(
+            h.client
+                .generate(request)
+                .await
+                .expect("generate")
+                .into_inner(),
+        );
+        let engine_request = recv_add(&mut h.engine_in).await;
+        assert_eq!(engine_request.request_id, "regex1", "{configured}");
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+}
+
 /// The request id is the Router's cancellation handle, so a live duplicate
 /// is refused; dropping the first stream aborts its engine request.
 #[tokio::test]
