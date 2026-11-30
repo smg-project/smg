@@ -4532,19 +4532,21 @@ refusal: such a document goes in force.
 
 A pushed document is not made from the gateway's own settings, and two more things of it do
 not move the gateway yet. The trees the gateway lends its engine were made with one block
-size. A push that states another (`view.block_size`) leaves their page as it was, and the
-gateway says so in one warning at each such push. And a start refuses a shadow profile on a
-single request's binding whose match leaves the `single` phase out. A push holds no such
-refusal: that shadow is loaded and never runs.
+size. A push of another size (`view.block_size`) leaves their page as it was. Where the pushed
+document reads those trees, the gateway says so in one warning at each such push. And a start
+refuses a shadow profile on a single request's binding whose match leaves the `single` phase
+out. A push holds no such refusal: that shadow is loaded and never runs.
 
 Two things a label's document cannot do are met behind a push's apply. A push can write a
 model's `index` entry anew. The trees of a size and a cadence that the document names no more
-are let go, with their timers, and a model that goes back to numbers it had starts from an
-empty tree. And a push can start a sample (`explain.sample`), and end one. A gateway under a
-controller restates a request's id on the request while the document in force keeps a sample,
-so a decision kept behind such a push stands under the id the response shows. While the
-document keeps none, a client's own value under that header stays as it came. A request that
-crossed the gateway's edge ahead of a push is decided with what stood under the header then.
+are let go, with their timers. Where another model still takes that size and cadence, its
+trees stay, and the trees of the model that left are emptied. A model that goes back to
+numbers it had starts from an empty tree. And a push can start a sample (`explain.sample`),
+and end one. A gateway under a controller restates a request's id on the request while the
+document in force keeps a sample, so a decision kept behind such a push stands under the id
+the response shows. While the document keeps none, a client's own value under that header
+stays as it came. A request that crossed the gateway's edge ahead of a push is decided with
+what stood under the header then.
 
 The gateway states one name to its controller, made once at the start: its host's name, a dash
 and its listen port, as `gateway-7c9f4-30000`. With no `HOSTNAME`, under port 0, or where the

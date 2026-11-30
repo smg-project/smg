@@ -1029,9 +1029,12 @@ impl PolicyRegistry {
     /// A pushed spec is not made from this gateway's settings, so two
     /// things a label's spec cannot do are met behind its apply. It can
     /// write a model's `index` entry anew: the stores of trees it names no
-    /// more are let go with their timers ([`LentTrees::retire`]). And it
-    /// can state another block size than the lent trees were made with:
-    /// they keep their page, and one warning says so.
+    /// more are let go with their timers, and a store that stays is
+    /// emptied of a model that left it ([`LentTrees::retire`]). And a spec
+    /// that reads the prefixes sent to each worker can have another block
+    /// size than the lent trees were made with: they keep their page, and
+    /// one warning says so. A spec that reads none is told nothing: no
+    /// tree is read under it.
     ///
     /// Only a gateway under a controller calls it, on the two targets that
     /// build the controller's client.
@@ -1044,7 +1047,7 @@ impl PolicyRegistry {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let trees = &self.lent_trees;
-        let block_size = spec.block_size();
+        let (block_size, reads) = (spec.block_size(), spec.needs().sent_prefixes);
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
@@ -1052,10 +1055,10 @@ impl PolicyRegistry {
         }
         if let Some(owner) = trees.get() {
             owner.retire();
-            if !owner.pages_by(block_size) {
+            if reads && !owner.pages_by(block_size) {
                 warn!(
                     block_size,
-                    "The pushed policy spec states a block size the lent trees were not made with: the trees keep their page until the gateway starts again, and a prompt's overlap is read by that page"
+                    "The pushed policy spec's block size is not the one the lent trees were made with: the trees keep their page until the gateway starts again, and a prompt's overlap is read by that page"
                 );
             }
         }

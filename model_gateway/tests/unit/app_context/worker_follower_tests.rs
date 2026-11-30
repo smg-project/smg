@@ -503,10 +503,11 @@ async fn a_pushed_spec_takes_the_three_steps_a_labels_spec_takes() {
 ///
 /// It can write a model's `index` entry anew. The store of trees its
 /// document names no more is let go with its timer, so a model whose entry
-/// reads its first numbers again starts from a tree made anew. And it can
-/// state another block size than the lent trees were made with. The trees
-/// keep their page and one warning says so. A push of the trees' own size
-/// says nothing.
+/// reads its first numbers again starts from a tree made anew. And a spec
+/// that reads the trees can have another block size than they were made
+/// with. The trees keep their page and one warning says so. A push of the
+/// trees' own size says nothing. Neither does a push that reads no sent
+/// prefixes, whatever its block size: no tree is read under it.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_cannot_take() {
@@ -528,14 +529,18 @@ async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_
     let engine = policies.engine().expect("the gateway's own engine");
     let start = in_force(&app).0;
 
-    // A push of the settings' own spec for a cache-aware policy whose trees
-    // are held to `max_tree_size` each second, in pages of `page` tokens.
-    let stages = StageRegistry::builtin();
-    let push = |number: u64, max_tree_size: usize, page: usize| {
+    // A cache-aware policy whose trees are held to `max_tree_size` each
+    // second, in pages of `page` tokens.
+    let cached = |max_tree_size: usize, page: usize| {
         let mut policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 1, max_tree_size);
         if let PolicyConfig::CacheAware { block_size, .. } = &mut policy {
             *block_size = page;
         }
+        policy
+    };
+    // A push of the settings' own spec for `policy`.
+    let stages = StageRegistry::builtin();
+    let push = |number: u64, policy: PolicyConfig| {
         let settings = RouterConfig {
             policy,
             ..config.clone()
@@ -547,23 +552,28 @@ async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_
         assert!(put.is_ok(), "the engine's next number");
     };
 
-    push(start + 1, 4096, 16);
+    push(start + 1, cached(4096, 32));
     let trees = policies.lent_trees().expect("the pushed spec lent them");
     let first = trees.token_tree(MODEL);
     // The next push sizes the model's trees anew, and the one behind it
     // writes the first numbers again.
-    push(start + 2, 8192, 16);
-    push(start + 3, 4096, 16);
+    push(start + 2, cached(8192, 32));
+    push(start + 3, cached(4096, 32));
     assert!(
         !Arc::ptr_eq(&first, &trees.token_tree(MODEL)),
         "the store the second document named no more was let go"
     );
-    assert!(!logs_contain("states a block size"), "the trees' own page");
+    let said = "block size is not the one the lent trees were made with";
+    assert!(!logs_contain(said), "the trees' own page");
 
-    push(start + 4, 4096, 32);
-    assert!(logs_contain(
-        "states a block size the lent trees were not made with"
-    ));
+    // The settings' spec for `round_robin` reads no sent prefixes, and its
+    // block size is not the trees' page.
+    push(start + 4, PolicyConfig::RoundRobin);
+    assert!(!trees.pages_by(engine.spec().block_size()));
+    assert!(!logs_contain(said), "no tree is read under it");
+
+    push(start + 5, cached(4096, 16));
+    assert!(logs_contain(said));
 }
 
 /// A push can start a sample (`explain.sample`), and end one. Under a

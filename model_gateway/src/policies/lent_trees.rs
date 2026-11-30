@@ -35,6 +35,7 @@
 //! these trees and these maps, each to a single request's decision alone.
 
 use std::{
+    collections::BTreeSet,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -251,8 +252,9 @@ impl LentTrees {
     /// gauge then reads the store swept last. Every document of a process's
     /// own making comes from its one configuration, whose sides share one
     /// index entry: the settings time a model one way for its life. A
-    /// controller's pushed spec can write a model's entry anew, and the
-    /// stores it leaves are let go behind its apply ([`Self::retire`]).
+    /// controller's pushed spec can write a model's entry anew. Behind its
+    /// apply the stores it leaves are let go, and a store that stays is
+    /// emptied of what it held for a model that left it ([`Self::retire`]).
     pub(crate) fn follow(&self, document: PolicySpec) -> PolicySpec {
         std::mem::replace(&mut *self.document.lock(), document)
     }
@@ -264,13 +266,27 @@ impl LentTrees {
     /// with its thread, and its trees go with the last table of the engine
     /// that still holds one.
     ///
+    /// A store that stays, for another model's entry, is emptied of what it
+    /// holds for a model that left it: one whose own entry states other
+    /// numbers now. The model's two trees are emptied by the size pass's
+    /// own call at no size ([`TokenTree::evict_tenant_by_size`]), as a
+    /// purge empties a tree ([`Self::forget_the_removed`]), and its
+    /// placement map loses every holder. So what a model keeps stands in
+    /// one store of each kind: the one its entry names. The emptied tree
+    /// and map stay under the model's name, since a store takes no model
+    /// out. A table the engine read before the change can still write a
+    /// prompt there, which the store bounds as it bounds every tree. The
+    /// store's pass still sets the model's gauges, by the emptied tree,
+    /// beside the pass of the store the model took: such a gauge reads the
+    /// pass that ran last.
+    ///
     /// The registry calls it behind the apply of a controller's pushed spec
     /// (`PolicyRegistry::put_pushed`), and nothing else does. A push can
     /// write a model's entry anew each time, and each size and cadence a
-    /// model took would keep its store and its timer for the gateway's
-    /// life. A model whose entry goes back to numbers it had starts from an
-    /// empty tree. A spec a worker's label builds leaves no store behind
-    /// ([`Self::follow`]).
+    /// model took would keep its prompts, its store and its timer for the
+    /// gateway's life. A model whose entry goes back to numbers it had
+    /// starts from an empty tree. A spec a worker's label builds leaves no
+    /// store behind ([`Self::follow`]).
     pub(crate) fn retire(&self) {
         let (sized, timed): (Vec<_>, Vec<_>) = {
             let document = self.document.lock();
@@ -284,25 +300,79 @@ impl LentTrees {
                 .unzip()
         };
         // Each store is taken out under its lock and dropped behind it: the
-        // drop waits for the timer's thread, and no ask waits with it.
-        let left = {
+        // drop waits for the timer's thread, and no ask waits with it. A
+        // store that stays is copied out there and walked behind the lock,
+        // as a purge walks it.
+        let (kept, left) = {
             let mut stores = self.stores.lock();
             let (kept, left): (Vec<_>, Vec<_>) = std::mem::take(&mut *stores)
                 .into_iter()
                 .partition(|store| sized.contains(&(store.max_size, store.sweep_s)));
+            let lent: Vec<_> = kept
+                .iter()
+                .map(|store| ((store.max_size, store.sweep_s), Arc::clone(&store.trees)))
+                .collect();
             *stores = kept;
-            left
+            (lent, left)
         };
         drop(left);
-        let left = {
+        for (numbers, trees) in kept {
+            // The store's walk by name is its size pass's own: at the
+            // largest size it evicts nothing.
+            let mut models = BTreeSet::new();
+            trees.evict_token_trees(usize::MAX, |model, _| {
+                models.insert(model.to_owned());
+            });
+            trees.evict_string_trees(usize::MAX, |model, _| {
+                models.insert(model.to_owned());
+            });
+            let stays = |entry: &IndexSpec| (entry.max_size, entry.sweep_s) == numbers;
+            for model in models.iter().filter(|model| !self.takes(model, stays)) {
+                if let Some(tree) = trees.token_tree(model) {
+                    tree.evict_tenant_by_size(0);
+                }
+                if let Some(tree) = trees.string_tree(model) {
+                    tree.evict_tenant_by_size(0);
+                }
+            }
+        }
+        let (kept, left) = {
             let mut stores = self.placements.lock();
             let (kept, left): (Vec<_>, Vec<_>) = std::mem::take(&mut *stores)
                 .into_iter()
                 .partition(|store| timed.contains(&(store.ttl_s, store.sweep_s)));
+            let lent: Vec<_> = kept
+                .iter()
+                .map(|store| ((store.ttl_s, store.sweep_s), Arc::clone(&store.maps)))
+                .collect();
             *stores = kept;
-            left
+            (lent, left)
         };
         drop(left);
+        for (numbers, maps) in kept {
+            // The store's walk by name is its sweep's own: at the longest
+            // lifetime it drops no holder.
+            let mut models = Vec::new();
+            maps.sweep(Duration::MAX, Instant::now(), |model, _| {
+                models.push(model.to_owned());
+            });
+            let stays = |entry: &IndexSpec| (entry.ttl_s, entry.sweep_s) == numbers;
+            for model in models.iter().filter(|model| !self.takes(model, stays)) {
+                if let Some(map) = maps.get(model) {
+                    map.clear();
+                }
+            }
+        }
+    }
+
+    /// Whether the model a store keeps under `key` takes that store still:
+    /// whether `stays` holds of its `index` entry in the document in force
+    /// ([`Self::entry_of`]). The unnamed model's key is the empty name's
+    /// too ([`normalize_model_key`]), and either name's entry keeps it.
+    fn takes(&self, key: &str, stays: impl Fn(&IndexSpec) -> bool) -> bool {
+        let unnamed = (key == normalize_model_key("")).then_some("");
+        let mut names = [Some(key), unnamed].into_iter().flatten();
+        names.any(|model| stays(&self.entry_of(model)))
     }
 
     /// Whether a token tree's page is `block_size` tokens: the block size
@@ -1452,6 +1522,33 @@ mod tests {
         assert_eq!(stores_of(&trees), [(128, 1), (64, 2)]);
     }
 
+    /// A store that stays, for the models that take it still, is emptied
+    /// of what it held for a model that left it: both of that model's
+    /// trees. A model that takes the store still keeps its prompts. So does
+    /// the unnamed model, kept under a name whose own entry now states
+    /// other numbers: the empty name's entry is the store's still.
+    #[test]
+    fn a_store_that_stays_is_emptied_of_the_model_that_left_it() {
+        let start = document(1_000_000, 3_600);
+        let trees = owner(start.clone());
+        let (left, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
+        let (stays, unnamed) = (filled(&trees, "plain"), filled(&trees, ""));
+        let mut later = start;
+        later.index.insert(MODEL.to_owned(), entry(64, 3_600));
+        let named = UNKNOWN_MODEL_ID.to_owned();
+        later.index.insert(named, entry(64, 3_600));
+        trees.follow(later);
+        trees.retire();
+
+        assert_eq!(stores_of(&trees), [(1_000_000, 3_600)], "the store stays");
+        assert_eq!((left.total_token_size(), words.total_char_size()), (0, 0));
+        let kept = (stays.total_token_size(), unnamed.total_token_size());
+        assert_eq!(kept, (512, 512), "their entries are the store's still");
+        // The model is handed the tree of its new entry's store.
+        assert!(!Arc::ptr_eq(&trees.token_tree(MODEL), &left));
+        assert!(Arc::ptr_eq(&trees.token_tree(""), &unnamed));
+    }
+
     /// The owner's page is the block size of the document it was made
     /// under, and it answers whether a later document's size is that page.
     #[test]
@@ -1805,5 +1902,29 @@ mod tests {
             1,
             "the store is gone and its sweep's thread has ended"
         );
+    }
+
+    /// A store of placement maps that stays is emptied of the map of a
+    /// model that left it, as a store of trees is. A model that takes the
+    /// store still keeps its holders.
+    #[test]
+    fn a_store_of_maps_that_stays_is_emptied_of_the_model_that_left_it() {
+        let mut start = document(128, 1);
+        start.index.clear();
+        start.index.insert("*".to_owned(), hashed(60, 3_600));
+        let maps = owner(start.clone());
+        let (left, stays) = (maps.placement_map(MODEL), maps.placement_map("plain"));
+        let now = Instant::now();
+        placed(&left, 1, "http://a:1", now);
+        placed(&stays, 1, "http://a:1", now);
+        let mut later = start;
+        later.index.insert(MODEL.to_owned(), hashed(30, 3_600));
+        maps.follow(later);
+        maps.retire();
+
+        assert_eq!(maps.placements.lock().len(), 1, "the store stays");
+        assert!(left.is_empty(), "the model left the store");
+        assert_eq!(held(&stays, 1), ["http://a:1"]);
+        assert!(!Arc::ptr_eq(&maps.placement_map(MODEL), &left));
     }
 }
