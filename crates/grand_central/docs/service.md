@@ -355,7 +355,13 @@ A gateway you host can call the standalone service. Use the generated client or 
 - After the 30 seconds every request passes. Two successes in a row close the breaker, and one failure opens it again.
 - A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default. A 429 records nothing.
 - A frame with no HTTP status is read by its class: a server's error and a timeout are failures.
-- A failed connect and a cancel record nothing, whatever status the frame states. Neither does a release, nor a request the gateway decided itself.
+- A failed connect and a cancel record nothing, whatever status the frame states. Neither does a release.
+- A request the gateway decided itself ends under the gateway's own id, which names no lease. Its completion is recorded by the same rules of status and class.
+- Two things stand in the lease's place there: the controller holds an object for the worker the frame says served, and that worker's role is the frame's side. A frame that fails either records nothing and is not refused. The encode side records nothing, as under a lease.
+- Nothing holds the number of such ends one gateway can say. Five failed ends in a row under own ids, with no good end between them from any gateway, hold the worker back for every gateway. A frame sent twice is counted twice.
+- The two kinds of end keep no order between them. A good end under a lease can be counted behind a failed end the gateway sent later under its own id.
+- A dispatch and a release under a gateway's own id are read whole and count nothing. No frame under such an id waits behind the leases' frames.
+- The SMG gateway sends no completion of a request it decided itself yet.
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 - A standby's breakers start closed when it takes the lead.
 - The breaker's own series do not show on `/metrics`: the controller installs no recorder for them.

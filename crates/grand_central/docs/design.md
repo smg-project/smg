@@ -4497,7 +4497,10 @@ gateway                                           controller (leader)
   worker object: failures in a row hold that worker back for every gateway. A request that
   the gateway placed by itself holds no lease on file, so it enters no count of requests in
   flight: its dispatch names no worker (decision 6). Its completion names the worker that served
-  it. Nothing counts it toward that worker's health yet **[planned]**. In process these tell the
+  it, under the gateway's own id. A controller records such a completion on that worker's
+  circuit breaker too, where it holds the worker in the role the completion's side names. Nothing
+  holds the number of such ends one gateway can say. The gateway sends no completion of such a
+  request yet **[planned]**. In process these tell the
   gateway's own engine the outcome: the regular HTTP router's typed and pass-through routes, the
   HTTP pair route, the multipart transcription route, and a single request and a pair on the
   gRPC wire (section 9.2).

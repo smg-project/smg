@@ -251,7 +251,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
         );
         given_up(&bed, &plain);
         let ended = a_completed(lease_of(&pinned).id, near);
-        lifecycle::completed(&bed.store, &hand, &ended).expect("the frame reads");
+        lifecycle::tests::completed(&bed.store, &hand, &ended).expect("the frame reads");
         let plain = bed.ask(sized(frame(5, 1_005), 1_000)).await;
         assert_eq!(
             picked(&plain),
