@@ -240,6 +240,17 @@ impl TokenTextTable {
         }
     }
 
+    /// Whether `id` is a special token the decode strips under
+    /// `skip_special_tokens`: [`Self::render`] reads nothing for it, wherever
+    /// it stands among the ids.
+    pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        skip_special_tokens
+            && usize::try_from(id)
+                .ok()
+                .and_then(|index| self.token.get(index))
+                .is_some_and(|token| matches!(token, Token::Special))
+    }
+
     /// The text of `ids` as the vocabulary's decoder renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 6);

@@ -191,6 +191,13 @@ impl PieceTable {
         let text = self.text_of(id);
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
     }
+
+    /// Whether `id` is a special token the decode strips under
+    /// `skip_special_tokens`: [`Self::render`] reads nothing for it, wherever
+    /// it stands among the ids.
+    pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        skip_special_tokens && matches!(self.piece(id), Piece::Special)
+    }
 }
 
 /// The byte a `<0xHH>` token stands for, exactly as the `ByteFallback`
