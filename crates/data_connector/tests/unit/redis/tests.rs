@@ -182,6 +182,8 @@ struct ScriptedIndex {
     /// The read runs newest first.
     newest_first: bool,
     asked: Vec<usize>,
+    /// How many times the links of one score were counted.
+    counted: usize,
 }
 
 impl LinkReads for ScriptedIndex {
@@ -189,7 +191,12 @@ impl LinkReads for ScriptedIndex {
         self.newest_first
     }
 
-    async fn links(&mut self, after: Option<&str>, count: usize) -> ConversationItemResult<Links> {
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
         if self.asked.len() == 1 {
             self.links
                 .retain(|(id, _)| Some(id.as_str()) != self.leaves);
@@ -206,10 +213,12 @@ impl LinkReads for ScriptedIndex {
         }
         self.asked.push(count);
         let cursor = after.and_then(|after| self.links.iter().position(|(id, _)| id == after));
-        let from = cursor.map_or(0, |at| at.saturating_sub(self.ties));
+        let from = cursor.map_or(0, |at| at.saturating_sub(self.ties) + skip);
         let asked = index_count(count, cursor.is_some()).unsigned_abs();
-        let ids: Vec<String> = self.links[from..]
+        let ids: Vec<String> = self
+            .links
             .iter()
+            .skip(from)
             .take(asked)
             .map(|(id, _)| id.clone())
             .collect();
@@ -218,6 +227,12 @@ impl LinkReads for ScriptedIndex {
             behind_cursor: cursor.is_some(),
             ids,
         })
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<usize> {
+        self.counted += 1;
+        let cursor = self.links.iter().position(|(id, _)| id == after);
+        Ok(cursor.map_or(0, |at| at.min(self.ties) + 1))
     }
 
     async fn rows(
@@ -266,6 +281,7 @@ async fn a_list_read_goes_on_past_rows_that_expired() {
         newer: 0,
         newest_first: false,
         asked: Vec::new(),
+        counted: 0,
     };
     let abxc = || vec![live("A"), live("B"), expired("X"), live("C")];
     let all_live = || vec![live("A"), live("B"), live("C"), live("D")];
@@ -532,6 +548,7 @@ async fn a_list_read_says_the_list_ended_only_behind_its_last_link() {
         newer: 0,
         newest_first: false,
         asked: Vec::new(),
+        counted: 0,
     };
     let run_of_33: String = (0..33).map(|i| format!("X{i} ")).collect();
     // 31 expired links and 33 live ones at one score: a read behind L2 answers them all.
@@ -767,7 +784,7 @@ async fn walk_by_batches(
     let mut count = limit;
     let mut first = true;
     loop {
-        let links = index.links(after.as_deref(), count).await.unwrap();
+        let links = index.links(after.as_deref(), count, 0).await.unwrap();
         if !first && !links.behind_cursor {
             break;
         }
@@ -827,6 +844,7 @@ async fn a_list_read_ends_the_list_where_no_link_follows_in_every_layout() {
                     newer: 0,
                     newest_first,
                     asked: Vec::new(),
+                    counted: 0,
                 };
                 for limit in 1..=3 {
                     for &cursor in &cursors {
@@ -853,4 +871,191 @@ async fn a_list_read_ends_the_list_where_no_link_follows_in_every_layout() {
         }
     }
     assert_eq!(layouts, 781);
+}
+
+/// A read behind a cursor that more links share the score of than the read asks for
+/// lists the rows behind the cursor: it does not answer an empty page over live rows.
+#[tokio::test]
+async fn a_list_read_behind_a_cursor_late_among_tied_links_lists_the_rows_behind_it() {
+    let live = |id: &str| (id.to_string(), true);
+    // 33 links that share the score of K and read before it, then K and A.
+    let mut links: Vec<_> = (0..33).map(|i| live(&format!("S{i}"))).collect();
+    links.extend([live("K"), live("A")]);
+    let mut index = ScriptedIndex {
+        links,
+        ties: 33,
+        leaves: None,
+        moves: None,
+        newer: 0,
+        newest_first: false,
+        asked: Vec::new(),
+        counted: 0,
+    };
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["A"],
+        "the rows behind K; the read said ended={ended} and asked the index {:?}",
+        index.asked
+    );
+}
+
+/// Over a cursor behind 0 to 110 links that share its score, with 0 to 3 live rows
+/// behind it, read in both orders in pages of 1, 2 and 3 rows. Where the first read
+/// holds a link behind the cursor, or the index did not fill it, the read lists the
+/// rows of the walk by batches and asks the index once, as before. Where it is full
+/// and holds none (`limit + 31` such links or more), the walk by batches lists no row:
+/// the read counts the links of the score once, asks the index `ties / (limit + 31)`
+/// further times, lists the rows behind the cursor that its last read holds, one at
+/// least where a row stands behind the cursor, and says the list ended only where it
+/// listed every row and the index did not fill that read.
+#[tokio::test]
+async fn a_list_read_reads_on_only_where_a_full_read_holds_no_link_behind_its_cursor() {
+    let mut read_on = 0;
+    for ties in 0..=110_usize {
+        for behind in 0..=3_usize {
+            let mut links: Vec<(String, bool)> =
+                (0..ties).map(|i| (format!("S{i}"), true)).collect();
+            links.push(("K".to_string(), true));
+            links.extend((0..behind).map(|i| (format!("A{i}"), true)));
+            for newest_first in [false, true] {
+                for limit in 1..=3_usize {
+                    let mut index = ScriptedIndex {
+                        links: links.clone(),
+                        ties,
+                        leaves: None,
+                        moves: None,
+                        newer: 0,
+                        newest_first,
+                        asked: Vec::new(),
+                        counted: 0,
+                    };
+                    let cursor = Some("K".to_string());
+                    let (items, ended) =
+                        list_walk(&mut index, cursor.clone(), limit).await.unwrap();
+                    let rows: Vec<String> = items.into_iter().map(|item| item.id.0).collect();
+                    let asked = std::mem::take(&mut index.asked);
+                    let by_batches = walk_by_batches(&mut index, cursor, limit).await;
+                    let case = (ties, behind, newest_first, limit);
+                    if ties < limit + 31 {
+                        assert_eq!(rows, by_batches, "{case:?}");
+                        assert_eq!((asked, index.counted), (vec![limit], 0), "{case:?}");
+                        continue;
+                    }
+                    read_on += 1;
+                    assert_eq!(by_batches, Vec::<String>::new(), "{case:?}");
+                    let further = ties / (limit + 31);
+                    assert_eq!(
+                        (asked, index.counted),
+                        (vec![limit; 1 + further], 1),
+                        "{case:?}"
+                    );
+                    // The last read starts at the last link of the read before it, so it
+                    // holds this many links behind the cursor at most.
+                    let held = limit + 31 - (ties - further * (limit + 31));
+                    let listed = behind.min(limit).min(held);
+                    let expected: Vec<String> = (0..listed).map(|i| format!("A{i}")).collect();
+                    assert_eq!(rows, expected, "{case:?}");
+                    assert!(behind == 0 || !rows.is_empty(), "{case:?}");
+                    assert_eq!(ended, listed == behind && behind < held, "{case:?}");
+                }
+            }
+        }
+    }
+    assert_eq!(read_on, 1872);
+}
+
+/// A link that leaves the index under a read that reads on lets the cursor slip behind
+/// the place the next read starts at. The read does not look for it past the links
+/// that shared its score: it asks the index once more and no further, whatever follows.
+#[tokio::test]
+async fn a_list_read_reads_on_no_further_than_the_links_that_share_its_cursors_score() {
+    let live = |id: String| (id, true);
+    // 32 links that share the score of K and read before it, K, then 200 rows.
+    let mut links: Vec<_> = (0..32).map(|i| live(format!("S{i}"))).collect();
+    links.push(live("K".to_string()));
+    links.extend((0..200).map(|i| live(format!("A{i}"))));
+    let mut index = ScriptedIndex {
+        links,
+        ties: 32,
+        leaves: Some("S0"),
+        moves: None,
+        newer: 0,
+        newest_first: false,
+        asked: Vec::new(),
+        counted: 0,
+    };
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    assert_eq!((items.len(), ended), (0, false));
+    assert_eq!((index.asked, index.counted), (vec![1, 1], 1));
+}
+
+/// With one row behind the cursor a further read can come back without the cursor. A
+/// link before the cursor left the index: the read starts at the row behind the cursor
+/// and the index does not fill it. Or the cursor itself left: the read starts at the
+/// head of the index. Such a read tells nothing of what stands behind the cursor, so
+/// the list read lists no row and does not say the list ended, as the first read alone
+/// would not.
+#[tokio::test]
+async fn a_list_read_that_loses_its_cursor_while_reading_on_does_not_end_the_list() {
+    for leaves in ["S0", "K"] {
+        // 32 links that share the score of K and read before it, K, then one row.
+        let mut links: Vec<_> = (0..32).map(|i| (format!("S{i}"), true)).collect();
+        links.extend([("K".to_string(), true), ("A".to_string(), true)]);
+        let mut index = ScriptedIndex {
+            links,
+            ties: 32,
+            leaves: Some(leaves),
+            moves: None,
+            newer: 0,
+            newest_first: false,
+            asked: Vec::new(),
+            counted: 0,
+        };
+        let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+            .await
+            .unwrap();
+        assert_eq!((items.len(), ended), (0, false), "{leaves} leaves");
+        assert_eq!(
+            (index.asked, index.counted),
+            (vec![1, 1], 1),
+            "{leaves} leaves"
+        );
+    }
+}
+
+/// The read's own cursor, behind a row that expired, late among links that share its
+/// score: that read of the index is read on too, so the page lists the row behind it.
+#[tokio::test]
+async fn a_list_read_reads_on_behind_its_own_cursor_too() {
+    // 64 links that share a score with the links behind them, K, a row that expired, A.
+    let mut links: Vec<_> = (0..64).map(|i| (format!("S{i}"), true)).collect();
+    links.extend([
+        ("K".to_string(), true),
+        ("E".to_string(), false),
+        ("A".to_string(), true),
+    ]);
+    let mut index = ScriptedIndex {
+        links,
+        ties: 64,
+        leaves: None,
+        moves: None,
+        newer: 0,
+        newest_first: false,
+        asked: Vec::new(),
+        counted: 0,
+    };
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((ids, ended), (vec!["A"], true));
+    // Behind K: a full read, one that ends at K, one from K on; behind the expired row:
+    // a full read that ends before it, one from K on.
+    assert_eq!((index.asked, index.counted), (vec![1, 1, 1, 32, 32], 2));
 }
