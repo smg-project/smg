@@ -148,6 +148,7 @@ use crate::{
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
 };
 
+mod partners;
 mod side_shadows;
 
 /// The filter a pair's shed names where the admission limit alone holds
