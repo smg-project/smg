@@ -82,44 +82,55 @@ impl StructuredOutputsBackendConfig {
 }
 
 /// The constraint kinds a backend compiles, by the names the request's
-/// `constraint` carries: a JSON schema, a regular expression, an EBNF
-/// grammar, a structural tag. A kind outside the set is refused before the
-/// engine, which would fail the request at grammar compile after admitting
-/// it.
+/// `constraint` carries: a JSON schema, a bare JSON object, a regular
+/// expression, an EBNF grammar, a choice, a structural tag. A kind outside
+/// the set is refused before the engine, which would fail the request at
+/// grammar compile after admitting it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstraintKinds {
     pub json_schema: bool,
+    /// A bare JSON object (`json_object`), which a backend can lack while it
+    /// compiles a JSON schema.
+    pub json_object: bool,
     pub regex: bool,
     pub ebnf: bool,
+    /// A choice among literal strings, which a backend can compile while it
+    /// compiles no EBNF grammar.
+    pub choice: bool,
     pub structural_tag: bool,
 }
 
 impl ConstraintKinds {
-    /// Every kind: the backends that compile all four, and a backend this
+    /// Every kind: the backends that compile them all, and a backend this
     /// adapter does not judge.
     pub const ALL: Self = Self {
         json_schema: true,
+        json_object: true,
         regex: true,
         ebnf: true,
+        choice: true,
         structural_tag: true,
     };
 
     /// No kind: an engine with its grammar backend disabled.
     pub const NONE: Self = Self {
         json_schema: false,
+        json_object: false,
         regex: false,
         ebnf: false,
+        choice: false,
         structural_tag: false,
     };
 
-    /// Whether the backend compiles `constraint`'s kind. A bare JSON object
-    /// is the backend's builtin JSON schema; a choice is the grammar xgrammar
-    /// compiles it as.
+    /// Whether the backend compiles `constraint`'s kind, each kind by its
+    /// own flag.
     fn compiles(self, constraint: ConstraintRef<'_>) -> bool {
         match constraint {
-            ConstraintRef::JsonSchema(_) | ConstraintRef::JsonObject => self.json_schema,
+            ConstraintRef::JsonSchema(_) => self.json_schema,
+            ConstraintRef::JsonObject => self.json_object,
             ConstraintRef::Regex(_) => self.regex,
-            ConstraintRef::Ebnf(_) | ConstraintRef::Choice => self.ebnf,
+            ConstraintRef::Ebnf(_) => self.ebnf,
+            ConstraintRef::Choice => self.choice,
             ConstraintRef::StructuralTag(_) => self.structural_tag,
         }
     }
@@ -129,8 +140,10 @@ impl ConstraintKinds {
     fn named(self) -> String {
         let names: Vec<&str> = [
             (self.json_schema, "JSON schemas"),
+            (self.json_object, "bare JSON objects"),
             (self.regex, "regular expressions"),
             (self.ebnf, "EBNF grammars"),
+            (self.choice, "choices"),
             (self.structural_tag, "structural tags"),
         ]
         .into_iter()
@@ -477,45 +490,62 @@ mod tests {
     }
 
     /// A kind the backend does not compile is refused, naming the backend
-    /// and what it compiles; the kinds it compiles pass.
+    /// and what it compiles; the kinds it compiles pass. Each kind goes by
+    /// its own flag: a choice passes where no EBNF grammar does and is
+    /// refused where the flag is clear, and so a bare JSON object beside a
+    /// JSON schema.
     #[test]
     fn a_kind_outside_the_backends_set_is_refused() {
-        let outlines = StructuredOutputsSupport::new(
-            Pinned(StructuredOutputBackend::Outlines),
-            ConstraintKinds {
-                json_schema: true,
-                regex: true,
-                ebnf: false,
-                structural_tag: false,
-            },
-        );
-        for constraint in [
-            ConstraintRef::Ebnf("root ::= \"a\""),
-            ConstraintRef::StructuralTag(r#"{"format":{}}"#),
-            ConstraintRef::Choice,
+        let grammar = ConstraintRef::Ebnf("root ::= \"a\"");
+        let tag = ConstraintRef::StructuralTag(r#"{"format":{}}"#);
+        let schema = ConstraintRef::JsonSchema(MULTIPLE_OF);
+        let regex = ConstraintRef::Regex("[0-9]+");
+        for (kinds, named, refused, passes) in [
+            (
+                ConstraintKinds {
+                    json_schema: true,
+                    regex: true,
+                    choice: true,
+                    ..ConstraintKinds::NONE
+                },
+                "JSON schemas, regular expressions and choices",
+                [grammar, tag, ConstraintRef::JsonObject],
+                [schema, regex, ConstraintRef::Choice],
+            ),
+            (
+                ConstraintKinds {
+                    json_schema: true,
+                    json_object: true,
+                    regex: true,
+                    ..ConstraintKinds::NONE
+                },
+                "JSON schemas, bare JSON objects and regular expressions",
+                [grammar, tag, ConstraintRef::Choice],
+                [schema, regex, ConstraintRef::JsonObject],
+            ),
         ] {
-            let refused =
-                refuse_unenforceable_constraint(Some(constraint), outlines).expect_err("refused");
-            assert!(
-                refused.contains(
-                    "`outlines`, the structured-output backend this engine runs, compiles JSON \
-                     schemas and regular expressions only"
-                ),
-                "{constraint:?}: {refused}"
-            );
+            let outlines =
+                StructuredOutputsSupport::new(Pinned(StructuredOutputBackend::Outlines), kinds);
+            for constraint in refused {
+                let refusal = refuse_unenforceable_constraint(Some(constraint), outlines)
+                    .expect_err("refused");
+                assert!(
+                    refusal.contains(&format!(
+                        "`outlines`, the structured-output backend this engine runs, compiles \
+                         {named} only"
+                    )),
+                    "{constraint:?}: {refusal}"
+                );
+            }
+            for constraint in passes {
+                assert_eq!(
+                    refuse_unenforceable_constraint(Some(constraint), outlines),
+                    Ok(()),
+                    "{constraint:?} under {named}"
+                );
+            }
         }
-        for constraint in [
-            ConstraintRef::JsonSchema(MULTIPLE_OF),
-            ConstraintRef::Regex("[0-9]+"),
-            ConstraintRef::JsonObject,
-        ] {
-            assert_eq!(
-                refuse_unenforceable_constraint(Some(constraint), outlines),
-                Ok(()),
-                "{constraint:?}"
-            );
-        }
-        // One kind reads without a conjunction, three with the serial form.
+        // One kind reads without a conjunction, more with the serial form.
         assert_eq!(
             ConstraintKinds {
                 json_schema: true,
@@ -530,7 +560,7 @@ mod tests {
                 ..ConstraintKinds::ALL
             }
             .named(),
-            "JSON schemas, regular expressions and EBNF grammars"
+            "JSON schemas, bare JSON objects, regular expressions, EBNF grammars and choices"
         );
     }
 
