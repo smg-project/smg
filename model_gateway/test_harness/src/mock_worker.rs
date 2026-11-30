@@ -1178,11 +1178,16 @@ async fn completions_handler(
 /// next opens, the way the public API streams a turn of parallel calls.
 const TWO_CALL_TURN: &str = "ask for two tools in one turn";
 
-fn asks_for_two_calls(payload: &serde_json::Value) -> bool {
+/// A Responses request whose `instructions` hold this text makes the mock's
+/// streamed tool turn close its call with no argument delta and no done
+/// event: the closing item alone carries the arguments.
+const NO_DELTA_TURN: &str = "close the call with no argument delta";
+
+fn instructions_hold(payload: &serde_json::Value, text: &str) -> bool {
     payload
         .get("instructions")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|text| text.contains(TWO_CALL_TURN))
+        .is_some_and(|held| held.contains(text))
 }
 
 /// The second call of a two-call turn: its item opened at output index 1,
@@ -1470,7 +1475,13 @@ async fn responses_handler(
                 // [DONE]
                 Ok(Event::default().data("[DONE]")),
             ];
-            if asks_for_two_calls(&payload) {
+            if instructions_hold(&payload, NO_DELTA_TURN) {
+                // The four argument deltas and their done event stand
+                // behind the three events that open the response and the
+                // call's item.
+                events.drain(3..8);
+            }
+            if instructions_hold(&payload, TWO_CALL_TURN) {
                 // Before `response.completed` and `[DONE]`.
                 let at = events.len() - 2;
                 events.splice(at..at, second_function_call_events());

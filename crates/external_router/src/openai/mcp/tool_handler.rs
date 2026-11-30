@@ -23,6 +23,16 @@ fn is_tool_call_item_type(item_type: &str) -> bool {
     is_function_call_type(item_type) || openai_bridge::is_hosted_tool_call_item_type(item_type)
 }
 
+/// The whole arguments on the closing item of a function call, where the
+/// item carries them.
+fn closing_item_arguments(parsed: &Value) -> Option<&str> {
+    let item = parsed.get("item")?;
+    if !is_function_call_type(item.get("type")?.as_str()?) {
+        return None;
+    }
+    item.get("arguments")?.as_str()
+}
+
 /// Action to take based on streaming event processing
 #[derive(Debug)]
 pub(crate) enum StreamAction {
@@ -135,6 +145,17 @@ impl FunctionCallInProgress {
 
     pub fn is_complete(&self) -> bool {
         !self.name.is_empty()
+    }
+
+    /// Lays the whole arguments a closing event carries into a buffer no
+    /// delta filled: an upstream may close a call without streaming its
+    /// arguments. What the deltas wrote is left as it stands.
+    fn lay_closing_arguments(&mut self, arguments: Option<&str>) {
+        if self.arguments_buffer.is_empty() {
+            if let Some(arguments) = arguments {
+                self.arguments_buffer.push_str(arguments);
+            }
+        }
     }
 
     pub fn effective_output_index(&self) -> usize {
@@ -293,6 +314,9 @@ impl StreamingToolHandler {
                 let done_output_index = extract_output_index(parsed);
                 if let Some(output_index) = done_output_index {
                     self.ensure_output_index(output_index);
+                    if let Some(call) = self.find_call_mut(output_index) {
+                        call.lay_closing_arguments(closing_item_arguments(parsed));
+                    }
                 }
                 // Only suppress the umbrella `output_item.done` when it is
                 // closing a tool-call item that we are intercepting — an
@@ -601,7 +625,9 @@ impl StreamingToolHandler {
     fn handle_arguments_done(&mut self, parsed: &Value) -> StreamAction {
         if let Some(output_index) = extract_output_index(parsed) {
             let assigned_index = self.ensure_output_index(output_index);
+            let arguments = parsed.get("arguments").and_then(|v| v.as_str());
             if let Some(call) = self.find_call_mut(output_index) {
+                call.lay_closing_arguments(arguments);
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
                 }
