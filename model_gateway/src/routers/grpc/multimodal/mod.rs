@@ -38,17 +38,44 @@ use crate::routers::{
     common::retry::mark_non_retryable, error, grpc::proto_wrapper::VLLM_MROPE_GRID_KEYS,
 };
 
-/// Whether the prepared images or videos of `model_id` carry mRoPE grids,
-/// so that a decode worker without a vision encoder cannot take them
-/// ([`MultimodalIntermediate::decode_side_needs_grids`]). Its spec, found
-/// from its `tokenizer` and `config` as the pipeline finds it, lays out a
-/// grid field ([`VLLM_MROPE_GRID_KEYS`]) for one of them, and its language
-/// model reads the grids. `None` if no spec matches the model.
+/// The pixel media of a request: its images and its videos. A request
+/// with either needs a vision encoder ([`request_needs_vision`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PixelMedia {
+    pub(crate) images: bool,
+    pub(crate) videos: bool,
+}
+
+impl PixelMedia {
+    /// The pixel media of a request whose media is `plan`.
+    pub(crate) fn of_plan(plan: &MediaPlan) -> Self {
+        let carries = |modality| plan.modalities().contains(&modality);
+        Self {
+            images: carries(Modality::Image),
+            videos: carries(Modality::Video),
+        }
+    }
+
+    /// Whether the request carries an image or a video.
+    pub(crate) fn any(self) -> bool {
+        self.images || self.videos
+    }
+}
+
+/// Whether the prepared `pixels` of a request to `model_id` carry mRoPE
+/// grids, so that a decode worker without a vision encoder cannot take them
+/// ([`MultimodalIntermediate::decode_side_needs_grids`]). The model's spec,
+/// found from its `tokenizer` and `config` as the pipeline finds it, lays
+/// out a grid field ([`VLLM_MROPE_GRID_KEYS`]) for the images or the videos
+/// of the request, and its language model reads the grids. The spec can lay
+/// out grids for one of them only: Nemotron Omni lays them out for videos.
+/// `None` if no spec matches the model.
 pub(crate) fn model_media_carries_mrope_grids(
     specs: &ModelRegistry,
     model_id: &str,
     tokenizer: &dyn TokenizerTrait,
     config: &MultimodalModelConfig,
+    pixels: PixelMedia,
 ) -> Option<bool> {
     let tokenizer = RegistryTokenizer(tokenizer);
     let metadata = ModelMetadata {
@@ -64,7 +91,8 @@ pub(crate) fn model_media_carries_mrope_grids(
     };
     Some(
         spec.language_model_reads_grids()
-            && (lays_out_grids(Modality::Image) || lays_out_grids(Modality::Video)),
+            && ((pixels.images && lays_out_grids(Modality::Image))
+                || (pixels.videos && lays_out_grids(Modality::Video))),
     )
 }
 

@@ -71,7 +71,7 @@ pub(crate) use context_length::{
     enforce_output_budget, selection_context_length, smallest_context_length, ContextRequirements,
 };
 pub(crate) use dispatch_metadata::prepare_dispatch_metadata;
-pub(crate) use encode::EncodeStage;
+pub(crate) use encode::{encode_handoff_carries, EncodeStage};
 /// The outcome the pipeline's reserve tests place in a cell; the resolvers
 /// of a cell are its own methods.
 #[cfg(test)]

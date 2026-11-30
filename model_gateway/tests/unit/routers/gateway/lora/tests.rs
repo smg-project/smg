@@ -15,7 +15,7 @@ use smg_worker::identity::basic::WorkerType;
 use super::*;
 use crate::{
     middleware::{RouteRequestMeta, TenantKey, TenantRequestMeta},
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::grpc::{backend_client::BasicWorkerBuilder, multimodal::PixelMedia},
 };
 
 fn worker(
@@ -347,8 +347,10 @@ fn an_adapter_request_goes_to_the_family_that_can_serve_it() {
 
 /// The adapter draw sees the request's media. It counts only SGLang
 /// workers. These state no prepared contract (`sglang_prepared`), so the EPD
-/// router cannot use the ready encode worker. An adapter request with media
-/// goes to the regular family, and the EPD family still takes text.
+/// router cannot use the ready encode worker, also with the prepared-input
+/// adapter on. IGW mode does not turn the adapter on. The test turns it on,
+/// so that the contract decides. An adapter request with media goes to the
+/// regular family, and the EPD family still takes text.
 #[test]
 fn an_adapter_request_with_media_needs_an_encode_worker_the_epd_router_can_use() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -372,6 +374,7 @@ fn an_adapter_request_with_media_needs_an_encode_worker_the_epd_router_can_use()
     }
     let mut gateway = Gateway::new(registry);
     gateway.enable_igw = true;
+    gateway.prepared_input = true;
     gateway.register_router(router_ids::GRPC_REGULAR, Arc::new(Capture("grpc")));
     gateway.register_router(router_ids::GRPC_EPD, Arc::new(Capture("grpc_epd")));
 
@@ -383,7 +386,13 @@ fn an_adapter_request_with_media_needs_an_encode_worker_the_epd_router_can_use()
     };
     for draw_index in 0..100 {
         assert_eq!(
-            draw(EpdDemand::PairAndEncoder { vision: true }),
+            draw(EpdDemand::PairAndEncoder {
+                pixels: PixelMedia {
+                    images: true,
+                    videos: false
+                },
+                samples: 1
+            }),
             "grpc",
             "draw {draw_index}"
         );

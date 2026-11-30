@@ -74,13 +74,12 @@ use crate::{
         factory::{router_ids, RouterId},
         grpc::{
             common::stages::{
-                decode_takes_vision, encodes_for, engine_binds_encode_plan, engine_places_encoders,
-                uses_overloaded_encoders,
+                decode_takes_vision, encode_handoff_carries, encodes_for, engine_binds_encode_plan,
+                engine_places_encoders, uses_overloaded_encoders,
             },
             multimodal::{
                 media_plan_chat, media_plan_messages, model_media_carries_mrope_grids,
-                request_needs_vision, worker_language_model_only, MediaPlan,
-                MultimodalConfigRegistry,
+                worker_language_model_only, MediaPlan, MultimodalConfigRegistry, PixelMedia,
             },
             regular::stages::{
                 decisions::supports_worker as supports_decisions_worker,
@@ -185,22 +184,24 @@ enum EpdDemand {
     Pair,
     /// A request with a media item (an image, audio or video): a pair, and
     /// an encode worker for it. The EPD router sends each media item to an
-    /// encode worker. With an image or a video (`vision`), that worker needs
-    /// a vision encoder.
-    PairAndEncoder { vision: bool },
+    /// encode worker. With an image or a video (`pixels`), that worker
+    /// needs a vision encoder. The handoff to that worker must carry the
+    /// request's `samples` ([`encode_handoff_carries`]).
+    PairAndEncoder { pixels: PixelMedia, samples: u32 },
 }
 
 impl EpdDemand {
-    /// The demand of a chat request, whose media is read as the gRPC chat
-    /// pipeline reads it.
+    /// The demand of a chat request, whose media and samples are read as
+    /// the gRPC chat pipeline reads them.
     fn of_chat(request: &ChatCompletionRequest) -> Self {
-        Self::of_plan(&media_plan_chat(&request.messages, &request.other))
+        let plan = media_plan_chat(&request.messages, &request.other);
+        Self::of_plan(&plan, request.choices())
     }
 
     /// The demand of a Messages request, whose media is read as the gRPC
-    /// Messages pipeline reads it.
+    /// Messages pipeline reads it. A Messages request has one sample.
     fn of_messages(request: &CreateMessageRequest) -> Self {
-        Self::of_plan(&media_plan_messages(&request.messages))
+        Self::of_plan(&media_plan_messages(&request.messages), 1)
     }
 
     /// The demand of a generate request. The gRPC generate pipeline sends
@@ -232,14 +233,15 @@ impl EpdDemand {
         registered
     }
 
-    /// The demand of a request whose media is `plan`. It needs vision as
-    /// the EPD router reads it ([`request_needs_vision`]).
-    fn of_plan(plan: &MediaPlan) -> Self {
+    /// The demand of a request whose media is `plan`, with `samples`
+    /// samples.
+    fn of_plan(plan: &MediaPlan, samples: u32) -> Self {
         if plan.is_empty() {
             Self::Pair
         } else {
             Self::PairAndEncoder {
-                vision: request_needs_vision(None, Some(plan)),
+                pixels: PixelMedia::of_plan(plan),
+                samples,
             }
         }
     }
@@ -281,15 +283,21 @@ pub struct Gateway {
     /// The policies' reading of the routing key, for a thread turn's lineage
     /// key; `None` where a gateway is built without them (tests).
     policies: Option<Arc<PolicyRegistry>>,
-    /// What the draw reads to tell if a model's images carry mRoPE grids;
-    /// `None` where a gateway is built without it (tests).
+    /// What the draw reads to tell if a model's images and videos carry
+    /// mRoPE grids; `None` where a gateway is built without it (tests).
     media_specs: Option<MediaSpecs>,
+    /// Whether the gRPC routers hand on media to an SGLang encode worker
+    /// as a prepared input. They turn it on only under
+    /// `--epd-disaggregation --backend sglang`, which IGW mode does not
+    /// take. Without it, the EPD router refuses a request with media on
+    /// such a worker ([`encode_handoff_carries`]).
+    prepared_input: bool,
 }
 
 /// The registries the gRPC pipeline finds a model's media spec in: its
 /// tokenizer, its cached config, and the specs. The family draw reads them
-/// to tell if a model's images carry mRoPE grids, and loads a config that
-/// is not cached.
+/// to tell if a model's images and videos carry mRoPE grids, and loads a
+/// config that is not cached.
 struct MediaSpecs {
     tokenizers: Arc<TokenizerRegistry>,
     configs: Arc<MultimodalConfigRegistry>,
@@ -307,8 +315,8 @@ enum ConfigLoad {
     Failed,
 }
 
-/// What the family draw knows of whether a model's images carry mRoPE
-/// grids.
+/// What the family draw knows of whether a request's images and videos
+/// carry mRoPE grids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MediaGrids {
     /// The model's media spec tells.
@@ -322,10 +330,10 @@ enum MediaGrids {
 }
 
 impl MediaGrids {
-    /// Whether the draw takes the images to carry grids. While the config
-    /// loads, they do, and [`Gateway::draw_family`] checks if that changes
-    /// its weights. If the spec cannot tell, they do not, as before, and the
-    /// EPD router decides.
+    /// Whether the draw takes the images and videos to carry grids. While
+    /// the config loads, they do, and [`Gateway::draw_family`] checks if
+    /// that changes its weights. If the spec cannot tell, they do not, as
+    /// before, and the EPD router decides.
     fn assumed(self) -> bool {
         match self {
             Self::Known(grids) => grids,
@@ -336,10 +344,11 @@ impl MediaGrids {
 }
 
 impl MediaSpecs {
-    /// What the draw knows of whether the images of `model_id` carry mRoPE
-    /// grids ([`model_media_carries_mrope_grids`]). If the model's config is
-    /// not cached, this starts a load of it ([`Self::load_config`]).
-    fn grids(&self, model_id: &str) -> MediaGrids {
+    /// What the draw knows of whether the `pixels` of a request to
+    /// `model_id` carry mRoPE grids ([`model_media_carries_mrope_grids`]). If
+    /// the model's config is not cached, this starts a load of it
+    /// ([`Self::load_config`]).
+    fn grids(&self, model_id: &str, pixels: PixelMedia) -> MediaGrids {
         // The tokenizer entry, found as the gRPC pipeline finds it.
         let entry = self
             .tokenizers
@@ -351,7 +360,8 @@ impl MediaSpecs {
         let Some(config) = self.configs.get(&entry.id) else {
             return self.load_config(&entry.id, &entry.source);
         };
-        model_media_carries_mrope_grids(&self.specs, model_id, entry.tokenizer.as_ref(), &config)
+        let tokenizer = entry.tokenizer.as_ref();
+        model_media_carries_mrope_grids(&self.specs, model_id, tokenizer, &config, pixels)
             .map_or(MediaGrids::Unknown, MediaGrids::Known)
     }
 
@@ -410,7 +420,7 @@ impl MediaSpecs {
                         tokenizer_id = %id,
                         error = %format!("{error:#}"),
                         "The family draw could not load the model's multimodal config; \
-                         it takes the model's images to carry no mRoPE grids"
+                         it takes the model's images and videos to carry no mRoPE grids"
                     );
                     // The failed loads of tokenizers removed since go too.
                     loads.retain(|id, _| tokenizers.get_by_id(id).is_some());
@@ -439,6 +449,7 @@ impl Gateway {
             threads: MessageThreads::new(),
             policies: None,
             media_specs: None,
+            prepared_input: false,
         }
     }
 
@@ -465,12 +476,12 @@ impl Gateway {
         self
     }
 
-    /// What the draw knows of whether the images of `model_id` carry mRoPE
-    /// grids ([`MediaSpecs::grids`]).
-    fn media_grids(&self, model_id: &str) -> MediaGrids {
+    /// What the draw knows of whether the `pixels` of a request to
+    /// `model_id` carry mRoPE grids ([`MediaSpecs::grids`]).
+    fn media_grids(&self, model_id: &str, pixels: PixelMedia) -> MediaGrids {
         self.media_specs
             .as_ref()
-            .map_or(MediaGrids::Unknown, |media| media.grids(model_id))
+            .map_or(MediaGrids::Unknown, |media| media.grids(model_id, pixels))
     }
 
     /// The gateway with its message threads in a store bounded as the
@@ -518,6 +529,8 @@ impl Gateway {
             )
             .with_thread_bounds(&memory);
         gateway.enable_igw = config.router_config.enable_igw;
+        // The gRPC routers read the flag from the same config.
+        gateway.prepared_input = app_context.router_config.is_sglang_epd();
         let gateway = Arc::new(gateway);
 
         if config.router_config.enable_igw {
@@ -671,7 +684,10 @@ impl Gateway {
     /// For a request with media, each worker of that pair also needs an
     /// encode worker that the EPD router can use: one that is available
     /// ([`Worker::is_available`]), has a vision encoder if the request needs
-    /// vision, and can encode for it ([`encodes_for`]). The EPD router does
+    /// vision, can encode for it ([`encodes_for`]), and has a handoff that
+    /// carries the request ([`encode_handoff_carries`]). A push handoff
+    /// carries one sample. A prepared-input handoff needs the prepared-input
+    /// adapter, which IGW mode does not turn on. The EPD router does
     /// not use a stalled encode worker. It uses an overloaded one only if
     /// overload shedding is off and Grand Central does not place the encode
     /// workers ([`uses_overloaded_encoders`]). Under Grand Central, the
@@ -679,16 +695,17 @@ impl Gateway {
     /// ([`engine_binds_encode_plan`]), and the engine must place encode
     /// workers for the pair's runtime ([`engine_places_encoders`]). For a
     /// request that needs vision, the decode worker of the pair must also
-    /// take mRoPE grids ([`decode_takes_vision`]) if the model's images carry
-    /// grids. The EPD router asks this of the prepared media. The draw runs
-    /// before the request is prepared, so it asks the model's spec
+    /// take mRoPE grids ([`decode_takes_vision`]) if the request's images or
+    /// videos carry grids. The EPD router asks this of the prepared media.
+    /// The draw runs before the request is prepared, so it asks the model's
+    /// spec, for each of the two that the request carries
     /// ([`Self::media_grids`]). If the spec needs a config that is not cached,
     /// the draw starts a load of it in the background. While the load runs,
     /// the draw cannot tell if a decode worker that does not take grids can
     /// serve. If that changes the weights, each family that can serve gets
     /// its registered weight, as in a draw by registered workers: a stalled
-    /// worker can serve, and the images carry no grids. If the spec cannot
-    /// tell, the images carry no grids, as before. The draw asks the engine
+    /// worker can serve, and the media carry no grids. If the spec cannot
+    /// tell, the media carry no grids, as before. The draw asks the engine
     /// and the media specs by the model's canonical id, as a router does,
     /// because a request can name the model by an alias.
     ///
@@ -755,12 +772,18 @@ impl Gateway {
             .as_ref()
             .map(|policies| policies.pd_pairing_mode())
             .unwrap_or_default();
-        let vision = matches!(epd, EpdDemand::PairAndEncoder { vision: true });
-        // What the draw knows of whether the model's images carry mRoPE
-        // grids, read once and only for a decode worker that does not take
-        // them.
+        let (pixels, samples) = match epd {
+            EpdDemand::PairAndEncoder { pixels, samples } => (pixels, samples),
+            EpdDemand::Refused | EpdDemand::GrpcRefused | EpdDemand::Pair => {
+                (PixelMedia::default(), 1)
+            }
+        };
+        let vision = pixels.any();
+        // What the draw knows of whether the request's images and videos
+        // carry mRoPE grids, read once and only for a decode worker that does
+        // not take them.
         let grids = OnceCell::new();
-        let media_grids = || *grids.get_or_init(|| self.media_grids(canonical_model_id()));
+        let media_grids = || *grids.get_or_init(|| self.media_grids(canonical_model_id(), pixels));
         // Whether the EPD router uses an overloaded encode worker when it
         // has no other.
         let overloaded = uses_overloaded_encoders(&self.worker_registry, self.policies.as_deref());
@@ -774,13 +797,19 @@ impl Gateway {
                 (encoder.is_available()
                     || (overloaded && vetoed_by_overload_alone(encoder.as_ref())))
                     && takes(pool, encoder.as_ref())
+                    && encode_handoff_carries(
+                        encoder.metadata().spec.runtime_type,
+                        self.prepared_input,
+                        samples,
+                    )
                     && (!engine || engine_places_encoders(encoder.metadata().spec.runtime_type))
                     && (!vision || !worker_language_model_only(encoder.as_ref()))
                     && encodes_for(encoder.as_ref(), worker)
             })
         };
         // The weights of the families whose workers `can_serve`.
-        // `carries_grids` tells if the model's images carry mRoPE grids.
+        // `carries_grids` tells if the request's images or videos carry mRoPE
+        // grids.
         let weights_of = |can_serve: fn(&dyn Worker) -> bool, carries_grids: &dyn Fn() -> bool| {
             let serves = |pool: RoutingPool, worker: &Arc<dyn Worker>| {
                 takes(pool, worker.as_ref()) && can_serve(worker.as_ref())
@@ -788,7 +817,7 @@ impl Gateway {
             // A pair serves if both of its workers can serve and, when
             // `encode` is given, each has an encode worker in that pool. With
             // `encode` and vision, the decode worker must also take mRoPE
-            // grids if the model's images carry them.
+            // grids if the request's images or videos carry them.
             let pair_serves = |wire: PdWire, encode: Option<RoutingPool>| {
                 let side_serves = |pool: RoutingPool, worker: &Arc<dyn Worker>| {
                     serves(pool, worker)
@@ -836,10 +865,10 @@ impl Gateway {
         for can_serve in checks {
             let weights = weights_of(can_serve, &|| media_grids().assumed());
             // While the config loads, the draw cannot tell if a decode worker
-            // that does not take grids can serve the images. If that changes
+            // that does not take grids can serve the media. If that changes
             // the weights, each family that can serve gets its registered
             // weight, so no more requests fail than in a draw by registered
-            // workers. Here a stalled worker can serve, and the images carry
+            // workers. Here a stalled worker can serve, and the media carry
             // no grids.
             if matches!(grids.get(), Some(MediaGrids::Loading))
                 && weights != weights_of(can_serve, &|| false)
@@ -3382,6 +3411,29 @@ mod tests {
         assert_drawn(&gateway, EpdDemand::Pair, workers, expected);
     }
 
+    /// The pixel media of a request with one image.
+    const AN_IMAGE: PixelMedia = PixelMedia {
+        images: true,
+        videos: false,
+    };
+
+    /// The pixel media of a request with one video.
+    const A_VIDEO: PixelMedia = PixelMedia {
+        images: false,
+        videos: true,
+    };
+
+    /// The demand of a request with media and one sample: an image if
+    /// `vision`, audio if not.
+    fn media_demand(vision: bool) -> EpdDemand {
+        let pixels = if vision {
+            AN_IMAGE
+        } else {
+            PixelMedia::default()
+        };
+        EpdDemand::PairAndEncoder { pixels, samples: 1 }
+    }
+
     /// Draws a router for a request to model `m` that needs `epd` many
     /// times. Asserts that only the `expected` families are drawn, each
     /// within 5 points of its share. `fleet` names the workers in the failure
@@ -3550,7 +3602,7 @@ mod tests {
         gateway.worker_registry.set_overload_shed(true);
         let shed = ("overload shedding", fleet);
         assert_drawn(&gateway, EpdDemand::Pair, shed, &registered);
-        let image = EpdDemand::PairAndEncoder { vision: true };
+        let image = media_demand(true);
         assert_drawn(&gateway, image, shed, &http);
         // Each fleet, with the shares of a text request and of a request
         // with media.
@@ -3617,12 +3669,7 @@ mod tests {
         ] {
             let gateway = named_family_gateway(&fleet);
             assert_drawn(&gateway, EpdDemand::Pair, &fleet, &text);
-            assert_drawn(
-                &gateway,
-                EpdDemand::PairAndEncoder { vision: true },
-                &fleet,
-                &media,
-            );
+            assert_drawn(&gateway, media_demand(true), &fleet, &media);
         }
     }
 
@@ -3660,12 +3707,7 @@ mod tests {
             }
             let fleet = format!("ready TokenSpeed encode worker, {serving:?} pair can serve");
             assert_drawn(&gateway, EpdDemand::Pair, &fleet, &[("grpc_epd", 1.0)]);
-            assert_drawn(
-                &gateway,
-                EpdDemand::PairAndEncoder { vision: true },
-                &fleet,
-                &[(media, 1.0)],
-            );
+            assert_drawn(&gateway, media_demand(true), &fleet, &[(media, 1.0)]);
         }
     }
 
@@ -3723,8 +3765,8 @@ mod tests {
                 .unwrap();
         }
         let fleet = "ready pair, ready encode worker with no vision encoder, stalled HTTP";
-        let image = EpdDemand::PairAndEncoder { vision: true };
-        let audio = EpdDemand::PairAndEncoder { vision: false };
+        let image = media_demand(true);
+        let audio = media_demand(false);
         assert_drawn(&gateway, image, fleet, &[("http", 1.0)]);
         assert_drawn(&gateway, audio, fleet, &[("grpc_epd", 1.0)]);
     }
@@ -3741,12 +3783,12 @@ mod tests {
             let gateway = media_spec_gateway(model.path()).await;
             let gateway =
                 named_families_over(gateway, &[(HTTP, WorkerType::Regular, Serving::Stalled)]);
-            assert_eq!(gateway.media_grids("m"), MediaGrids::Loading);
+            assert_eq!(gateway.media_grids("m", AN_IMAGE), MediaGrids::Loading);
             config_loads_end(&gateway).await;
-            assert_eq!(gateway.media_grids("m"), MediaGrids::Known(true));
+            assert_eq!(gateway.media_grids("m", AN_IMAGE), MediaGrids::Known(true));
             register_vllm_epd(&gateway, decode_vision);
             let fleet = format!("vLLM EPD, decode supports_vision={decode_vision}, stalled HTTP");
-            let media = |vision| EpdDemand::PairAndEncoder { vision };
+            let media = media_demand;
             assert_drawn(&gateway, media(true), &fleet, &[(image, 1.0)]);
             assert_drawn(&gateway, media(false), &fleet, &[("grpc_epd", 1.0)]);
             assert_drawn(&gateway, EpdDemand::Pair, &fleet, &[("grpc_epd", 1.0)]);
@@ -3846,18 +3888,28 @@ mod tests {
     /// vLLM pair whose decode worker has no vision encoder. So does a
     /// `minimax_m3_vl` model's image: its processor emits grids, but its
     /// language model reads none. A `qwen2_vl` model's image goes to HTTP.
-    /// A request that names the model's alias reads the same spec.
-    /// If the config cannot load, or the gateway has no media specs, the
-    /// spec cannot tell, and the image goes to the vLLM pair, as before.
+    /// A Nemotron Omni model lays out grids for its videos only, so its image
+    /// goes to the vLLM pair and its video to HTTP. The video of each other
+    /// model goes where its image goes. A request that names the model's
+    /// alias reads the same spec. If the config cannot load, or the gateway
+    /// has no media specs, the spec cannot tell, and the image goes to the
+    /// vLLM pair, as before.
     #[tokio::test]
     async fn an_image_needs_a_decode_worker_that_takes_grids_only_if_the_model_has_them() {
-        let image_demand = EpdDemand::PairAndEncoder { vision: true };
+        use MediaGrids::{Known, Unknown};
+        let image_demand = media_demand(true);
+        let video_demand = EpdDemand::PairAndEncoder {
+            pixels: A_VIDEO,
+            samples: 1,
+        };
         let by_workers = [("grpc_epd", 0.75), ("http", 0.25)];
-        for (model_type, grids, image) in [
-            (Some("llava"), MediaGrids::Known(false), "grpc_epd"),
-            (Some("minimax_m3_vl"), MediaGrids::Known(false), "grpc_epd"),
-            (Some("qwen2_vl"), MediaGrids::Known(true), "http"),
-            (None, MediaGrids::Unknown, "grpc_epd"),
+        let nemotron_omni = "NemotronH_Nano_Omni_Reasoning_V3";
+        for (model_type, grids, image, video) in [
+            (Some("llava"), Known(false), "grpc_epd", "grpc_epd"),
+            (Some("minimax_m3_vl"), Known(false), "grpc_epd", "grpc_epd"),
+            (Some("qwen2_vl"), Known(true), "http", "http"),
+            (Some(nemotron_omni), Known(false), "grpc_epd", "http"),
+            (None, Unknown, "grpc_epd", "grpc_epd"),
         ] {
             let model = model_dir(model_type);
             let gateway = media_spec_gateway(model.path()).await;
@@ -3869,16 +3921,17 @@ mod tests {
             );
             assert_drawn(&gateway, image_demand, &fleet, &by_workers);
             config_loads_end(&gateway).await;
-            assert_eq!(gateway.media_grids("m"), grids, "{model_type:?}");
+            assert_eq!(gateway.media_grids("m", AN_IMAGE), grids, "{model_type:?}");
             let fleet = format!(
                 "{model_type:?} once its config load ended, vLLM EPD, decode supports_vision=false"
             );
             assert_drawn(&gateway, image_demand, &fleet, &[(image, 1.0)]);
             assert_drawn_for(&gateway, "alias", image_demand, &fleet, &[(image, 1.0)]);
+            assert_drawn(&gateway, video_demand, &fleet, &[(video, 1.0)]);
         }
         let gateway = named_family_gateway(&[(HTTP, WorkerType::Regular, Serving::Stalled)]);
         register_vllm_epd(&gateway, "false");
-        assert_eq!(gateway.media_grids("m"), MediaGrids::Unknown);
+        assert_eq!(gateway.media_grids("m", AN_IMAGE), Unknown);
         let fleet = "no media specs, vLLM EPD, decode supports_vision=false";
         assert_drawn(&gateway, image_demand, fleet, &[("grpc_epd", 1.0)]);
     }
@@ -3894,12 +3947,12 @@ mod tests {
         let gateway =
             named_families_over(gateway, &[(HTTP, WorkerType::Regular, Serving::Overloaded)]);
         register_vllm_epd(&gateway, "false");
-        let image = EpdDemand::PairAndEncoder { vision: true };
+        let image = media_demand(true);
         let shares = [("grpc_epd", 0.75), ("http", 0.25)];
         let fleet = "vLLM EPD, decode supports_vision=false, overloaded HTTP";
         assert_drawn(&gateway, image, format!("{fleet}, config loads"), &shares);
         config_loads_end(&gateway).await;
-        assert_eq!(gateway.media_grids("m"), MediaGrids::Known(false));
+        assert_eq!(gateway.media_grids("m", AN_IMAGE), MediaGrids::Known(false));
         assert_drawn(&gateway, image, format!("{fleet}, config loaded"), &shares);
     }
 
@@ -3919,7 +3972,7 @@ mod tests {
         ];
         let gateway = named_families_over(gateway, &http);
         register_vllm_epd(&gateway, "false");
-        let image = EpdDemand::PairAndEncoder { vision: true };
+        let image = media_demand(true);
         let fleet = "vLLM EPD, decode supports_vision=false, 1 ready and 2 not-ready HTTP";
         let as_on_main = [("grpc_epd", 0.5), ("http", 0.5)];
         assert_drawn(
@@ -3929,7 +3982,7 @@ mod tests {
             &as_on_main,
         );
         config_loads_end(&gateway).await;
-        assert_eq!(gateway.media_grids("m"), MediaGrids::Known(true));
+        assert_eq!(gateway.media_grids("m", AN_IMAGE), MediaGrids::Known(true));
         assert_drawn(
             &gateway,
             image,
@@ -3963,7 +4016,7 @@ mod tests {
             .worker_registry
             .register(Arc::new(vision_decode.build()))
             .unwrap();
-        let image = EpdDemand::PairAndEncoder { vision: true };
+        let image = media_demand(true);
         let fleet = "vLLM EPD, decode workers with and without vision, stalled HTTP";
         assert_drawn(
             &gateway,
@@ -3972,7 +4025,7 @@ mod tests {
             &[("grpc_epd", 1.0)],
         );
         config_loads_end(&gateway).await;
-        assert_eq!(gateway.media_grids("m"), MediaGrids::Known(true));
+        assert_eq!(gateway.media_grids("m", AN_IMAGE), MediaGrids::Known(true));
         assert_drawn(
             &gateway,
             image,
@@ -3987,7 +4040,7 @@ mod tests {
     async fn a_config_load_keeps_nothing_of_a_removed_tokenizer() {
         let model = model_dir(Some("qwen2_vl"));
         let gateway = media_spec_gateway(model.path()).await;
-        assert_eq!(gateway.media_grids("m"), MediaGrids::Loading);
+        assert_eq!(gateway.media_grids("m", AN_IMAGE), MediaGrids::Loading);
         let media = gateway
             .media_specs
             .as_ref()
@@ -4019,13 +4072,16 @@ mod tests {
         assert_eq!(bytes, "grpc");
     }
 
-    /// A chat request needs vision for an image or a video, not for audio.
-    /// Every gRPC router refuses a generate request with media, whatever the
-    /// media is.
+    /// A chat request needs vision for an image or a video, not for audio,
+    /// and tells which of the two it carries. It has the samples it asks
+    /// for. Every gRPC router refuses a generate
+    /// request with media, whatever the media is.
     #[test]
     fn a_request_demands_what_its_media_needs() {
         use serde_json::json;
-        let media = |vision| EpdDemand::PairAndEncoder { vision };
+
+        use crate::routers::grpc::multimodal::request_needs_vision;
+        let media = media_demand;
         let generate = |field: Option<&str>| {
             let mut request = json!({"model": "m", "text": "hi"});
             if let Some(field) = field {
@@ -4043,9 +4099,34 @@ mod tests {
         };
         let image = json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}});
         let audio = json!({"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}});
+        let video = json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}});
         assert_eq!(chat(json!("hi")), EpdDemand::Pair);
         assert_eq!(chat(json!([image])), media(true));
         assert_eq!(chat(json!([audio])), media(false));
+        let pixels = |pixels| EpdDemand::PairAndEncoder { pixels, samples: 1 };
+        assert_eq!(chat(json!([video])), pixels(A_VIDEO));
+        let both = PixelMedia {
+            images: true,
+            videos: true,
+        };
+        assert_eq!(chat(json!([image, video, audio])), pixels(both));
+        // A request needs a vision encoder where the EPD router says it does.
+        for content in [json!([image]), json!([video]), json!([audio])] {
+            let request: ChatCompletionRequest =
+                body(json!({"model": "m", "messages": [{"role": "user", "content": content}]}));
+            let plan = media_plan_chat(&request.messages, &request.other);
+            let needs_vision = request_needs_vision(None, Some(&plan));
+            assert_eq!(PixelMedia::of_plan(&plan).any(), needs_vision, "{content}");
+        }
+        let samples =
+            json!({"model": "m", "n": 2, "messages": [{"role": "user", "content": [image]}]});
+        assert_eq!(
+            EpdDemand::of_chat(&body(samples)),
+            EpdDemand::PairAndEncoder {
+                pixels: AN_IMAGE,
+                samples: 2
+            }
+        );
     }
 
     /// Every gRPC router refuses a generate request with media, so it goes to
@@ -4138,8 +4219,11 @@ mod tests {
     /// hands on a prepared input. Where it places none, the EPD router
     /// refuses the request and the HTTP worker gets it. The TokenSpeed EPD
     /// family takes it under an encode plan, also under one that binds the
-    /// model by name to a request that names its alias. The SGLang one takes
-    /// it without Grand Central. Text goes to the EPD family.
+    /// model by name to a request that names its alias. With the
+    /// prepared-input adapter on, the SGLang one takes it without Grand
+    /// Central. IGW mode does not turn the adapter on. The test turns it on,
+    /// so that the engine rule decides for SGLang. Text goes to the EPD
+    /// family.
     #[test]
     fn under_grand_central_an_epd_family_takes_media_only_if_the_engine_places_encode_workers() {
         use smg_grand_central::document::{AppliedSpec, PolicySpec};
@@ -4160,7 +4244,7 @@ mod tests {
             PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
                 .expect("the EPD presets")
         };
-        let image = EpdDemand::PairAndEncoder { vision: true };
+        let image = media_demand(true);
         let fleet = [
             (GRPC, Encode, Yes),
             (GRPC, Prefill, Yes),
@@ -4209,14 +4293,15 @@ mod tests {
         assert_drawn(&gateway, EpdDemand::Pair, overloaded, &registered);
         assert_drawn(&gateway, image, overloaded, &[("http", 1.0)]);
         for (engine, media) in [(false, "grpc_epd"), (true, "http")] {
-            let gateway = if engine {
+            let mut gateway = if engine {
                 under(encode_plan())
             } else {
                 Gateway::new(Arc::new(WorkerRegistry::new()))
             };
+            gateway.prepared_input = true;
             let gateway = named_families_over(gateway, &[(HTTP, Regular, Stalled)]);
             register_sglang_epd(&gateway);
-            let sglang = ("SGLang, Grand Central", engine);
+            let sglang = ("SGLang with prepared input, Grand Central", engine);
             assert_drawn(&gateway, image, sglang, &[(media, 1.0)]);
             assert_drawn(&gateway, EpdDemand::Pair, sglang, &[("grpc_epd", 1.0)]);
         }
@@ -4252,6 +4337,39 @@ mod tests {
                 .build();
             gateway.worker_registry.register(Arc::new(worker)).unwrap();
         }
+    }
+
+    /// The EPD router hands on media to an SGLang encode worker only with
+    /// the prepared-input adapter on, which IGW mode does not turn on.
+    /// Without it, the router refuses the request with
+    /// `400 sglang_epd_not_enabled`, so an image goes to the stalled HTTP
+    /// worker. A vLLM encode worker's push handoff carries one sample, so
+    /// an image request with two samples goes to the HTTP worker too. Text
+    /// goes to the EPD family.
+    #[test]
+    fn an_epd_family_takes_media_only_if_its_encode_handoff_carries_the_request() {
+        use Serving::Stalled;
+        use WorkerType::Regular;
+        let image = |samples| EpdDemand::PairAndEncoder {
+            pixels: AN_IMAGE,
+            samples,
+        };
+        let stalled_http = [(HTTP, Regular, Stalled)];
+        for (prepared_input, media) in [(false, "http"), (true, "grpc_epd")] {
+            let mut gateway = Gateway::new(Arc::new(WorkerRegistry::new()));
+            gateway.prepared_input = prepared_input;
+            let gateway = named_families_over(gateway, &stalled_http);
+            register_sglang_epd(&gateway);
+            let sglang = ("SGLang EPD, stalled HTTP, prepared input", prepared_input);
+            assert_drawn(&gateway, image(1), sglang, &[(media, 1.0)]);
+            assert_drawn(&gateway, EpdDemand::Pair, sglang, &[("grpc_epd", 1.0)]);
+        }
+        let gateway = named_family_gateway(&stalled_http);
+        register_vllm_epd(&gateway, "true");
+        let vllm = "vLLM EPD, stalled HTTP";
+        assert_drawn(&gateway, image(1), vllm, &[("grpc_epd", 1.0)]);
+        assert_drawn(&gateway, image(2), vllm, &[("http", 1.0)]);
+        assert_drawn(&gateway, EpdDemand::Pair, vllm, &[("grpc_epd", 1.0)]);
     }
 
     /// The chat, generate and Messages routes tell the draw if the request
