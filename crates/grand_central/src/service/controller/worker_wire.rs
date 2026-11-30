@@ -1166,7 +1166,9 @@ fn over(
     if !spec.models.is_empty() {
         facts.models.clone_from(&spec.models);
     }
-    // The labels of record are the registration's, whole.
+    // The labels of record are the registration's, whole. The call that
+    // lays them then keeps one a registration in place is silent of: the
+    // engine's KV transfer id the standing row holds.
     facts.labels = spec
         .labels
         .iter()

@@ -361,7 +361,7 @@ fn a_term_lost_ahead_of_a_removal_leaves_the_rank_that_would_leave() {
 /// A door whose lead was lost behind the first of an add's three ranks
 /// and came back under a later term: the next leader's door, over the
 /// row the first attempt left.
-fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCalls) {
+pub(super) fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCalls) {
     let (_, feed) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {
         log: Arc::clone(&feed.log),

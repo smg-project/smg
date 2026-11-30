@@ -620,3 +620,54 @@ fn a_probe_behind_an_engine_id_on_an_object_the_holder_did_not_lay_writes_nothin
     assert!(Arc::ptr_eq(&replica.object(), &foreign));
     replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
 }
+
+/// A row at its bound of labels that holds no engine id label takes the
+/// adapter's write. The store measures no row at a holder's write, so the
+/// row passes its bound of labels by one, and the probe readies the
+/// worker: no worker stays unready for a label. A door holds a
+/// registration and a patch to the bound.
+#[test]
+fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
+    use crate::store::membership::FactPastBound;
+
+    let replica = Replica::new(1, true).expect("a laid worker");
+    let stated = replica.store.by_key(URL).expect("a row");
+    let full = (0..WorkerFacts::LABELS).map(|at| (format!("label-{at}"), "x".to_string()));
+    let patch = WorkerPatch {
+        labels: Some(full.collect()),
+        ..WorkerPatch::default()
+    };
+    let patched = replica
+        .objects
+        .patch(&replica.store, stated.id, patch, stated.revision);
+    assert!(patched.is_some());
+    let at_bound = replica.store.by_key(URL).expect("a row");
+    assert_eq!(at_bound.facts.labels.len(), WorkerFacts::LABELS);
+    assert_eq!(at_bound.facts.bounded(&Registrant::Control), Ok(()));
+
+    // The engine reports an id: the health loop's read leaves it in force.
+    assert!(replica
+        .object()
+        .refresh_kv_engine_id(Some("engine-1".to_string())));
+    let revision = replica.object().revision();
+    let answer =
+        replica
+            .adapter()
+            .probe_outcome(&replica.id, true, revision, ObjectStatus::Pending);
+    let readied = ProbeAnswer::Moved {
+        old: ObjectStatus::Pending,
+        new: ObjectStatus::Ready,
+    };
+    assert_eq!(answer, readied);
+    replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
+
+    let written = replica.store.by_key(URL).expect("a row");
+    let id = written.facts.labels.get("kv_engine_id");
+    assert_eq!(id.map(String::as_str), Some("engine-1"));
+    assert_eq!(written.facts.labels.len(), WorkerFacts::LABELS + 1);
+    let past = FactPastBound {
+        fact: "labels",
+        why: "a row holds at most 128 labels",
+    };
+    assert_eq!(written.facts.bounded(&Registrant::Control), Err(past));
+}
