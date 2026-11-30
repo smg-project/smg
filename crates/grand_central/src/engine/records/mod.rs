@@ -281,8 +281,9 @@ impl<'a> Live<'a> {
     /// These reads with every record of the decision written at rest: the
     /// row is copied with its health clear, and no worker object is read
     /// to fill it.
-    /// Only under a document no stage of which reads a count a worker
-    /// object alone holds ([`Engine::rows_stand`]), and only where `stand`
+    /// Only where `stands`: no stage the decision runs reads a count a
+    /// worker object alone holds, by its binding's word
+    /// ([`Engine::rows_stand_under`]). And only where `stand`
     /// says, of the process's word of published states
     /// ([`published_word`]), that every list of the decision stands under
     /// it ([`PoolRecords::stands`]) and that its host states no veto beside
@@ -294,9 +295,9 @@ impl<'a> Live<'a> {
     /// only where a row of the decision carries a veto or its host masks
     /// one, and then every record is read as it always was.
     #[must_use]
-    pub(crate) fn rested_where(self, engine: &Engine, stand: impl FnOnce(u64) -> bool) -> Self {
+    pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
         Self {
-            rest: engine.rows_stand() && stand(published_word()),
+            rest: stands && stand(published_word()),
             ..self
         }
     }
@@ -386,7 +387,7 @@ impl<'a> Live<'a> {
     /// request's whose every list is wholly available
     /// ([`Self::rested_where`]): its rows are written ready with no other
     /// bit, as the object would say, and their counts stay at rest, which
-    /// no stage of its document reads.
+    /// nothing the decision runs reads.
     #[inline]
     fn object(&self, worker: &dyn Worker, row: &mut Candidate) {
         if self.rest {
@@ -1146,7 +1147,7 @@ impl PoolRecords {
     /// a worker's status, its circuit breaker, its overload and liveness
     /// vetoes and its count of requests in flight. A pair's or an encode
     /// request's decision whose every list is wholly available, under a
-    /// document no stage of which reads a count, reads none of them: its
+    /// binding nothing of which reads a count, reads none of them: its
     /// records are written ready.
     ///
     /// A worker's load report with its sample's instant is the one the

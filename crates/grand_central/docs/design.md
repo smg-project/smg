@@ -1397,10 +1397,14 @@ among the kept reports too where it holds no entry of the worker: a drawn
 worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
 
 A pair's decision and an encode request's fill their records with no read of a worker object
-where every worker of their lists has published that it is available and neither a stage of
-the document nor a sessions rule reads a count: the records are written ready
-(`PoolRecords::stands`). The first decision behind a change of any published state asks each
-worker of its lists once, and a host's admission reads its workers as it did.
+where every worker of their lists has published that it is available and nothing the decision
+runs reads a count: the records are written ready (`PoolRecords::stands`). That word is the
+binding's own (`Engine::rows_stand_under`): the profiles of its pair's two sides and the
+shadow each names, its rule's placing assignment, and the encode side's profile too for a
+request that side lays its pass for. A scorer on a side the decision does not run, or under
+another binding, costs it no read. A stage that reads a count of a session's requests holds
+every binding of its document. The first decision behind a change of any published state asks
+each worker of its lists once, and a host's admission reads its workers as it did.
 
 The field `engine` numbers the list's data-parallel engines: records that state one number are
 ranks of one engine. `InProcess` writes the numbers once for a list, where it finds the list's

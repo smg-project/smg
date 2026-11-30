@@ -37,6 +37,7 @@ mod side_shadows;
 mod vetoed;
 
 mod affinity;
+mod binding_rest;
 mod decode_again;
 mod leases;
 mod selection;

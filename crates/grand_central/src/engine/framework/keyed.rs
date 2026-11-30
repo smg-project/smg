@@ -163,6 +163,8 @@ impl Engine {
             #[cfg(feature = "in-process")]
                 pair_drawn: _,
             override_allowed: _,
+            #[cfg(feature = "in-process")]
+                stands: _,
         } = entry;
         if binding.plan != Plan::Single {
             return None;
