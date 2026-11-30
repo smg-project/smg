@@ -2727,8 +2727,9 @@ mod tests {
             req.sampling_params.as_mut().unwrap().thinking_token_budget = Some(0);
             let direct = client.generate_sglang(req.clone()).await;
             req.request_id.clone_from(&binding.prefill_rid);
+            let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
             let managed = client
-                .generate_sglang_managed(req, &binding, Some(("http://enc:30000", 1, 0)), None)
+                .generate_sglang_managed(req, &binding, Some(&ext), None)
                 .await;
             if supported {
                 let _direct = direct.expect("all ranks support the budget");
