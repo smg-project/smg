@@ -279,8 +279,7 @@ async fn a_decode_calls_pick_inside_its_workers_registration_window_books_its_co
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);
-    let listed = bed.store.snapshot().booked_of(late);
-    assert_eq!(listed, None, "no world lists the worker yet");
+    assert!(bed.store.unlisted(late), "no world lists the worker yet");
     file(&bed.store, 1, other, bed.script.taken);
     let answer = bed.ask(call(1, id)).await;
     assert_eq!(pair_of(&answer).0[0], (prefill.0, Some(late.0)));

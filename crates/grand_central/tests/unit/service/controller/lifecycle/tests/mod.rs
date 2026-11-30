@@ -1507,8 +1507,8 @@ fn a_dispatch_inside_a_registrations_window_is_counted() {
     let written = objects.upsert(&store, stated("late"), Registrant::Control);
     let joined = written.expect("the store takes the write").id();
     issued_on(&store, 1, 1, joined, t0);
-    let listed = store.deciding(|world| world.booked_of(joined).is_some());
-    assert!(!listed, "the world lists the worker inside its window");
+    let waits = store.unlisted(joined);
+    assert!(waits, "the world lists the worker inside its window");
     dispatched(&store, &Hand::new(A), &a_dispatched(1), t0).expect("the frame reads");
     assert_eq!(sends(&count, joined), 1);
 }

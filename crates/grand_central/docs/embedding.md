@@ -113,6 +113,8 @@ A host built with `worker-host` can keep a worker object for each membership row
 
 - Make the holder with `Objects::new(registry)`.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
+- A host that files leases over the holder gives the store the holder's reader of counts once: `store.counted_by(move |row| objects.count_of(row))`. The call answers whether the store kept the reader: the first one stays.
+- A lease then counts on its worker's object from its booking to its end. With no reader, a lease books no count.
 - A row registered by a decided change around the holder (`MemoryStore::follow`) stands apart from the holder. The holder's registration of its key is refused until a snapshot is laid whole.
 - A standby and a `Watcher` also lay such a row at the next event that tells it and that the store takes.
 - The worker object's status is the one that counts. A status told the store the same way does nothing to the object.

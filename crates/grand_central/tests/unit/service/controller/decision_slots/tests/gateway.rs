@@ -59,8 +59,7 @@ fn late_single(bed: &Bed) -> WorkerId {
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);
-    let listed = bed.store.snapshot().booked_of(late);
-    assert_eq!(listed, None, "no world lists the worker yet");
+    assert!(bed.store.unlisted(late), "no world lists the worker yet");
     late
 }
 

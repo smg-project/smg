@@ -359,7 +359,7 @@ pub(crate) fn facts(incarnation: u64, tier: &str) -> WorkerFacts {
 pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemoryStore) {
     let _turn = objects.turn.lock();
     let (_, rows) = store.all_rows();
-    objects.reconcile(store, &rows);
+    objects.reconcile(&rows);
 }
 
 /// The cases' road to a store's table writes what the holder's write

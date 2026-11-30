@@ -48,8 +48,8 @@ pub(super) fn inside_removal<A: 'static>(
     on_let_go(move || {
         let (store, objects) = (&within.store, &within.objects);
         assert!(objects.leaving(), "the holder counts the removal");
-        let slot = store.deciding(|world| world.booked_of(id));
-        assert_eq!(slot, None, "the world the removal published");
+        let listed = store.deciding(|world| world.lists(id));
+        assert!(!listed, "the world the removal published");
         assert_eq!(objects.registry().len(), stood, "the object stands");
         *said.borrow_mut() = Some(asked(store, objects));
     });
@@ -151,7 +151,7 @@ fn a_decision_inside_a_removal_takes_a_member_inside_its_registration_window() {
     let row = store.row(late).expect("the row");
     objects.connect_row(store, late, row.revision);
     let older = store.snapshot();
-    assert_eq!(older.booked_of(late), None, "no world lists it yet");
+    assert!(!older.lists(late), "no world lists it yet");
     let now = Instant::now();
     let mut inside = inside_removal(&replica, leaves, move |store, objects| {
         let frame = frame_for(BOOKED, 1, 1);

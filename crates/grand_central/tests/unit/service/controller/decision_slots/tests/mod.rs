@@ -1249,8 +1249,7 @@ pub(crate) fn a_frame_under_the_second_files_watch(
             dispatch_deadline: now + DISPATCH_TTL,
             state: LeaseState::ISSUED,
         };
-        let booked = store.snapshot().booked_of(member);
-        let issued = store.issue_decided(record, booked, |_| ());
+        let issued = store.issue_decided(record, |_| ());
         issued.expect("minted under the store's term").id
     };
     let first = issue(1);
@@ -1384,15 +1383,15 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
 
 /// Takes the row of `worker` out of the bed's store around its holder,
 /// which is told nothing. The worker's object stands as it stood, and
-/// neither the standing world nor the store's table names a slot of its
-/// count: what the removal of a worker a world listed leaves between its
-/// store's write and its object's end.
+/// neither the standing world nor the store's table lists it: what the
+/// removal of a worker a world listed leaves between its store's write and
+/// its object's end.
 fn row_taken_out(bed: &Bed, worker: WorkerId) {
     let row = bed.store.row(worker).expect("the row");
     bed.store.remove(worker, row.revision).expect("removed");
-    let named = bed.store.snapshot().booked_of(worker);
-    assert_eq!(named, None, "the world names its slot");
-    assert_eq!(bed.store.filed_slot(worker), None, "the table names it");
+    let listed = bed.store.snapshot().lists(worker);
+    assert!(!listed, "the world lists it");
+    assert!(!bed.store.lists(worker), "the table lists it");
     let stands = bed.reads.objects.object(worker);
     assert!(stands.is_some(), "the worker's object left");
 }

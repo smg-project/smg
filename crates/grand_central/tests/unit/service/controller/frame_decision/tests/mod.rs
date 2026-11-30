@@ -359,6 +359,16 @@ fn stock_pair_plan() -> AppliedSpec {
     pair_plan(&StageRegistry::builtin(), r#"["healthy"]"#, draws)
 }
 
+/// What the leases on file book on the worker of the row `id`, as its
+/// object counts it. The holder is asked for the object, so the worker of
+/// a row the store holds no more reads too.
+fn load_of(objects: &Objects<Members>, id: WorkerId) -> usize {
+    let held = objects
+        .object(id)
+        .and_then(|object| objects.registry().get(&object));
+    held.expect("its object").load()
+}
+
 /// A ready member `name` of [`PAIRED`] on `role`'s side, on the HTTP wire,
 /// written through `objects`: one `only` alone dials where it names a
 /// gateway.
