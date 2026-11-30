@@ -968,12 +968,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///
     /// A shed keeps the stage of the demand that left nobody
     /// (`Shed::emptied_by`), as the door in process names it, and the
-    /// name of a request no binding takes (`binding`). Any other
-    /// stage of a controller's shed reads `controller`. So do the encode
-    /// pass's own stages, which name the shed of an encode request whose
-    /// demand no encoder meets. `wires` and `vision` also name the
-    /// controller's own shed of a gateway's reach and of an encode
-    /// request's media, as they do in process.
+    /// engine's two own names: of a request no binding takes (`binding`),
+    /// and of a request whose named worker cannot take it
+    /// (`target-worker`). Any other stage of a controller's shed reads
+    /// `controller`. So do the encode pass's own stages, which name the
+    /// shed of an encode request whose demand no encoder meets. `wires`
+    /// and `vision` also name the controller's own shed of a gateway's
+    /// reach and of an encode request's media, as they do in process.
     ///
     /// A request's places and its stalled and held rows are positions of
     /// its host's own list. They cross with no request, with a demand or
@@ -1005,8 +1006,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// available. The decision is held to the worker the number reaches,
     /// and the answer names that worker or sheds the request with no
     /// endpoint. The frame names `target-worker` for that shed, and this
-    /// handle reads it as `controller`, as it reads every stage but a
-    /// demand's ([`Self::asked`]).
+    /// handle keeps the name, as the door in process names it: a host
+    /// answers a shed under it as a decline ([`Self::asked`]).
     /// Where this gateway can be sent to no worker of the list, the request
     /// is decided as one that names no worker, with neither its session
     /// key nor its client's key, and the answer is that decision's. A

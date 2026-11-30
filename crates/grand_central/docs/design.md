@@ -3852,8 +3852,9 @@ process does.
 
 A frame that demands vision is held to the workers that take images. A registration states that bit
 (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it
-sends any other. A shed keeps its demand's stage through the handle, and any other stage reads
-`controller` there. So do the encode pass's own stages, which name the shed of an encode request
+sends any other. A shed keeps its demand's stage through the handle, and the engine's two own
+names, `binding` and `target-worker`. Any other stage reads `controller` there. So do the encode
+pass's own stages, which name the shed of an encode request
 whose demand no encoder meets. `wires` and `vision` also name the controller's own shed of a
 gateway's reach and of an encode request's media, as they do in process. What a worker states for
 the other demands crosses already **[built]**: a registration states it and the log's row tells it,
