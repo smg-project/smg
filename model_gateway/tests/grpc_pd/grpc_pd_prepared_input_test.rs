@@ -234,8 +234,7 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
     // A port the system hands out again carries what another test's
     // finished worker counted under it: one encode stands under the encode
     // worker's port here as such a count would. The test reads what its
-    // registration and its two turns add to the counts its workers start
-    // with.
+    // registration and its turns add to the counts its workers start with.
     AdminOps::register(&format!("grpc:{encode}")).record_encode();
     let before = ports.map(counted);
     let url = |port: u16| format!("grpc://127.0.0.1:{port}");
