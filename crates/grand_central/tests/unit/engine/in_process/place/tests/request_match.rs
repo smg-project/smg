@@ -65,3 +65,55 @@ fn a_request_is_placed_by_the_binding_its_prompt_size_names() {
     assert_eq!(placed_by(text(&at), "text-32"), ("long", Some(0)));
     assert_eq!(placed_by(Prompt::NONE, "none"), ("short", Some(1)));
 }
+
+/// A request is placed by the binding its tenant, its priority band or a
+/// header of it names, as its host states each one: the tenant by its
+/// text, the band by its number, and the header among the request's own.
+/// A request that states none of the three falls to the last binding. The
+/// host is one that states a tenant and a band.
+#[test]
+fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "reserved":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
+          "shared":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","tenant":"acme"},"profile":"reserved"},
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},
+           "profile":"reserved"},
+          {"match":{"model":"*","priority":{"min":10}},"profile":"reserved"},
+          {"match":{"model":"*"},"profile":"shared"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    // The host states each request's tenant and its band, and its catalog
+    // says so: the two fields validate over no other.
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(applied.expect("the document validates")));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let placed = |tenant: Option<&str>, priority: i32, headers: &dyn HeaderRead, id: &str| {
+        let request = PlaceRequest {
+            tenant,
+            priority,
+            headers,
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let profile = engine.place(&request).expect("a placement").profile;
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        (profile, record.binding)
+    };
+    let (gold, bronze) = ([("x-tier", "gold")], [("x-tier", "bronze")]);
+    assert_eq!(placed(Some("acme"), 0, &(), "acme"), ("reserved", Some(0)));
+    assert_eq!(placed(Some("other"), 0, &(), "other"), ("shared", Some(3)));
+    assert_eq!(placed(None, 0, &gold, "gold"), ("reserved", Some(1)));
+    assert_eq!(placed(None, 0, &bronze, "bronze"), ("shared", Some(3)));
+    assert_eq!(placed(None, 10, &(), "band-10"), ("reserved", Some(2)));
+    assert_eq!(placed(None, 9, &(), "band-9"), ("shared", Some(3)));
+    assert_eq!(placed(None, 0, &(), "plain"), ("shared", Some(3)));
+}

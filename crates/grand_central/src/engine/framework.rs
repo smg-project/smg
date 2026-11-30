@@ -87,7 +87,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Issuing, Stood};
 pub use keyed::PoolRows;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
-pub(crate) use request_match::RequestMatch;
+pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -6882,6 +6882,11 @@ impl Engine {
     /// binding, whatever binding covers their phase first. The host reads
     /// it at registration to choose the worker's stream.
     ///
+    /// Where the model's first binding asks a fact of the request, its
+    /// requests can take more than one binding: the answer is the union
+    /// over those bindings, with what each field they state reads of a
+    /// request.
+    ///
     /// Under a binding that says `override: allowed` the answer holds every
     /// profile's needs: a request of the binding reads what the profile it
     /// names reads.
@@ -7303,6 +7308,11 @@ impl Engine {
     /// The first binding that matches, as the spec orders them, and as the
     /// spec declared it: a sessions rule reads back with the assignment the
     /// document names, whichever assignment the engine places by.
+    ///
+    /// `None` too for a model whose first binding asks a fact of the
+    /// request beside its model and its phase: no one binding takes the
+    /// model's every request, and a request's own binding is found where
+    /// the request is decided.
     pub fn binding(&self, model: &str, phase: Phase) -> Option<&Binding> {
         self.entry(model, phase).map(|entry| &entry.binding)
     }
@@ -7455,6 +7465,9 @@ impl Engine {
 
     /// The profile a request resolves to for its phase; `None` when no
     /// binding matches or the binding's plan has no side for the phase.
+    /// `None` too for a model whose first binding asks a fact of the
+    /// request: its requests resolve to more than one profile
+    /// ([`Self::binding`]).
     pub fn profile_for(&self, model: &str, phase: Phase) -> Option<(u16, &Profile)> {
         self.resolve(model, phase)
             .map(|(_, index, profile)| (index, profile))
@@ -7466,8 +7479,10 @@ impl Engine {
     /// binding matches. A host that names a pool's warming rows enters it
     /// ([`WarmUpRule::list_warming_rows`]): it names a pool by one ruling, and
     /// a profile that applies two is named no rows
-    /// ([`Self::affinity_rows_cap`]). A binding is found by model and phase
-    /// alone, so a pool is decided by one profile and has one ruling.
+    /// ([`Self::affinity_rows_cap`]). One binding takes every request of the
+    /// model and the phase, so a pool is decided by one profile and has one
+    /// ruling. Where the model's first binding asks a fact of the request
+    /// the answer is `None`, as [`Self::profile_for`]'s is.
     pub fn warm_up_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         let (_, index, _) = self.resolve(model, phase)?;
         self.named_by[usize::from(index)].rule

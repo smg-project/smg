@@ -97,8 +97,8 @@ pub enum InTheWay {
     /// that decision's records, and one pick would make none.
     Shadow,
     /// The binding's `match` states a fact of the request beside the model
-    /// and the phase, as `prompt_tokens` does: which binding takes a
-    /// request is read off the request, and one pick reads none.
+    /// and the phase, as `prompt_tokens` and `tenant` do: which binding
+    /// takes a request is read off the request, and one pick reads none.
     RequestMatch,
 }
 

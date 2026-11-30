@@ -2790,10 +2790,28 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         not_in_build(&matching(r#"{"priority":{"max":-1}}"#)).1,
         "the priority matcher"
     );
+    // A header is honoured: its name is checked in shape and each of its
+    // values is named once, and a binding that states it validates, with
+    // values and with none.
     assert_eq!(
-        not_in_build(&matching(r#"{"header":{"name":"x-session-id"}}"#)).1,
-        "the header matcher"
+        bad_field(&matching(r#"{"header":{"name":"X-Session-Id"}}"#)),
+        "bindings[0].match.header.name"
     );
+    assert_eq!(
+        matching(r#"{"header":{"name":"x-session-id","values":["a","b","a"]}}"#)
+            .validate()
+            .err(),
+        Some(SpecError::Duplicate {
+            path: "bindings[0].match.header.values".into(),
+            name: "a".into()
+        })
+    );
+    for honoured in [
+        r#"{"header":{"name":"x-session-id"}}"#,
+        r#"{"header":{"name":"x-session-id","values":["a","b"]}}"#,
+    ] {
+        assert!(matching(honoured).validate().is_ok(), "{honoured}");
+    }
     assert_eq!(
         matching(r#"{"header":{"name":"x-other","values":["a"]}}"#)
             .validate()
@@ -2828,6 +2846,69 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         not_in_build(&matching(r#"{"labels":["large"]}"#)).1,
         "the label matcher"
     );
+}
+
+/// A binding matches by a tenant, or by a priority band, under a host that
+/// states that fact of each request, which its catalog says. Over any
+/// other catalog the field is refused by its own name, as it was before
+/// the engine could ask it: the stock catalog, the one the stock
+/// controller validates in, and one that says the other word alone. A
+/// field's shape is checked over each.
+#[test]
+fn a_tenant_and_a_priority_band_are_matched_under_a_host_that_states_them() {
+    type Says = fn(StageRegistry) -> StageRegistry;
+    let tenants: Says = StageRegistry::stating_tenants;
+    let priorities: Says = StageRegistry::stating_priorities;
+    for (matcher, path, what, says, other) in [
+        (
+            r#"{"tenant":"acme"}"#,
+            "bindings[0].match.tenant",
+            "the tenant matcher",
+            tenants,
+            priorities,
+        ),
+        (
+            r#"{"priority":{"min":3,"max":3}}"#,
+            "bindings[0].match.priority",
+            "the priority matcher",
+            priorities,
+            tenants,
+        ),
+    ] {
+        let document = spec_with_binding(&format!(r#"{{"match":{matcher},"profile":"p"}}"#));
+        let refused = Some(SpecError::NotInBuild {
+            path: path.to_owned(),
+            what,
+        });
+        for unsaid in [
+            StageRegistry::builtin(),
+            StageRegistry::builtin().without_lifecycle(),
+            other(StageRegistry::builtin()),
+        ] {
+            assert_eq!(document.validate_in(&unsaid, &[]).err(), refused, "{path}");
+        }
+        let said = says(StageRegistry::builtin());
+        assert!(document.validate_in(&said, &[]).is_ok(), "{path}");
+    }
+    // A host that states both takes a binding that states both, and a
+    // shape error stands over it as over any catalog.
+    let both = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
+    let stating = |m: &str| {
+        let binding = format!(r#"{{"match":{m},"profile":"p"}}"#);
+        spec_with_binding(&binding).validate_in(&both, &[])
+    };
+    assert!(stating(r#"{"tenant":"acme","priority":{"max":-1}}"#).is_ok());
+    for (matcher, path) in [
+        (r#"{"tenant":""}"#, "bindings[0].match.tenant"),
+        (r#"{"priority":{}}"#, "bindings[0].match.priority"),
+    ] {
+        match stating(matcher).err() {
+            Some(SpecError::BadField { path: at, .. }) => assert_eq!(at, path),
+            other => panic!("{matcher} validated as {other:?}"),
+        }
+    }
 }
 
 /// A binding's overload block names no number. Either one is refused by

@@ -822,6 +822,7 @@ pub struct HeaderMatch {
     pub name: String,
     /// The values that match; empty matches the header's presence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
     pub values: Vec<String>,
 }
 
