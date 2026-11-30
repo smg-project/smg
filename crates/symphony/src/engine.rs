@@ -443,6 +443,11 @@ fn assembler(
                 json::list::Framing::ObjectOrList { opener }
             },
         )),
+        // The dicts' reader takes every byte of the output, the family's call marker among
+        // them, wherever the prose writes it.
+        Some(CallSyntax::PythonDicts(opener)) => {
+            Box::new(pythonic::dicts::Assembler::new(index, ids, opener))
+        }
         Some(CallSyntax::Xml) => Box::new(tagged::xml::Assembler::new(index, id())),
         Some(CallSyntax::Attributed(tags)) => {
             Box::new(tagged::attributed::Assembler::new(index, id(), tags))

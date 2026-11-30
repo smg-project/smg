@@ -891,6 +891,11 @@ impl Format {
                 None => (pythonic::list_alone(*dialect, &named, count), false),
                 Some(markers) => (pythonic::calls(markers, *dialect, &named, count), true),
             },
+            // Sarashina's list of dicts stands alone in the turn, as Llama 4's list does. Its
+            // prose holds no call marker: the reader would take the calls behind one.
+            CallSyntax::PythonDicts(marker) => {
+                (pythonic::dicts_alone(&named, count, *marker), false)
+            }
             // The named-arguments calls sit in a block (DeepSeek V3.1's, V3's) or stand each from
             // its own opener (Mistral's): in a block, between the block's ways in and its close.
             CallSyntax::NamedArguments {
@@ -2756,6 +2761,30 @@ mod tests {
             assert!(tags[0]["content"].get("style").is_none());
             assert_eq!(tags[2]["content"]["json_schema"], value!({}));
         }
+    }
+
+    #[test]
+    fn sarashina_writes_the_list_of_dicts_alone_each_call_named_in_single_quotes() {
+        let tools = weather_tools();
+        let payload = |required: bool| {
+            formats::sarashina()
+                .grammar(&tools, required, false)
+                .expect("a grammar")
+                .payload()
+                .to_string()
+        };
+        // A required call is the list itself; with none required, prose that opens with
+        // neither bracket stands beside it.
+        let (list, free) = (payload(true), payload(false));
+        for tool in tools.iter().filter(|tool| !tool.function.name.is_empty()) {
+            // A tool without properties takes a JSON object there, which opens its own brace.
+            let opening = format!("{{'name': '{}', 'arguments': ", tool.function.name);
+            assert!(list.contains(&opening), "{list}");
+            assert!(free.contains(&opening), "{free}");
+        }
+        assert!(list.contains(r#""value":"}}""#), "{list}");
+        assert!(!list.contains(r"[^\\s\\[{]"), "{list}");
+        assert!(free.contains(r"[^\\s\\[{]"), "{free}");
     }
 
     #[test]
