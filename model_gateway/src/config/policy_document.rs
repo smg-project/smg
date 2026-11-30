@@ -478,7 +478,7 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 #[cfg(test)]
 mod tests {
     use smg_grand_central::{
-        document::PRESETS,
+        document::{PlanName, PRESETS},
         engine::{Candidate, Constraints, Filter, RequestFacts},
     };
 
@@ -1666,6 +1666,10 @@ mod tests {
                     .expect("the settings' document");
                 let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
                 assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
+                // The first binding is the one of three sides: a document
+                // of the pair's plan and a single request's holds two
+                // rules too.
+                assert_eq!(document.bindings[0].plan, Some(PlanName::Epd), "{row}");
                 let rules: Vec<bool> = document
                     .bindings
                     .iter()

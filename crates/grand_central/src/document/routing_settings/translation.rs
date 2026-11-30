@@ -469,7 +469,8 @@ pub(super) fn written_with<'a>(
     // many routers had its own document alone: its rings keep their blocks
     // too, so the single binding costs it no document that was taken. The
     // sticky override changes none of this: its rule reads no block, so
-    // the plan of two families keeps under it the size it has without it.
+    // the plan of three sides keeps under it the size it has without it,
+    // and so does the plan of two families where that one stands.
     let encode_mode = matches!(config.mode, ModeSettings::EncodePrefillDecode { .. });
     if !config.enable_igw || encode_mode {
         rings_keep_their_blocks(shared.block_size, &bound)?;
@@ -1481,12 +1482,14 @@ const OVERRIDE_INFLIGHT_CAP: u16 = 2;
 ///   these settings write says so.
 ///
 /// The rule names no header: the binding's `routing_key` block lists the
-/// key's sources ([`key_sources`]). It stands on a single request's binding
-/// and on a pair's. A pair may hold one side under `consistent_hashing`,
-/// which keeps the key's handling to itself. The binding's rule then names
-/// the other side and covers it alone (`sessions.sides`, written where the
-/// binding is). A pair with that policy on both sides gets no rule, and
-/// one with a `manual` side beside a side the override places is refused.
+/// key's sources ([`key_sources`]). It stands on a single request's
+/// binding, on a pair's, and on a binding of three sides, where it places
+/// the pair's two sides and no item. A pair may hold one side under
+/// `consistent_hashing`, which keeps the key's handling to itself. The
+/// binding's rule then names the other side and covers it alone
+/// (`sessions.sides`, written where the binding is), under either plan. A
+/// pair with that policy on both sides gets no rule, and one with a
+/// `manual` side beside a side the override places is refused.
 fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettingsError> {
     let sticky = &config.routing_key_override;
     let (ttl_s, sweep_s) = pin_times(

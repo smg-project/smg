@@ -6457,7 +6457,9 @@ mod tests {
     /// stage refused such a request by name while no gateway handed the
     /// engine its three lists. Under the manual policy in the regular mode
     /// it was refused as a model with no plan, pair or encode, while the
-    /// settings planned that gateway's single requests alone.
+    /// settings planned that gateway's single requests alone. Under the
+    /// sticky routing-key override the settings keep the plan of three
+    /// sides, so round robin's rows run again with the override on.
     #[test]
     fn a_gateway_of_many_routers_places_an_encode_request_in_every_mode() {
         use crate::config::{
@@ -6498,18 +6500,32 @@ mod tests {
             decode_vision: false,
             image_fanout: items,
         };
-        for (policy, mode) in policies
+        // Each policy in each mode, and round robin again under the sticky
+        // routing-key override: the settings keep the plan of three sides
+        // there, and the manual policy takes no rule of the override.
+        let rows = policies
             .iter()
-            .flat_map(|policy| modes().map(|mode| (policy, mode)))
-        {
-            let config = RouterConfig {
+            .flat_map(|policy| modes().map(move |mode| (policy, mode, false)))
+            .chain(modes().map(|mode| (&policies[0], mode, true)));
+        for (policy, mode, sticky) in rows {
+            let mut config = RouterConfig {
                 mode,
                 policy: policy.clone(),
                 connection_mode: ConnectionMode::Grpc,
                 enable_igw: true,
                 ..RouterConfig::default()
             };
-            let said = format!("the {} mode under {}", config.mode_type(), policy.name());
+            config.routing_key_override.enabled = sticky;
+            let said = format!(
+                "the {} mode under {}{}",
+                config.mode_type(),
+                policy.name(),
+                if sticky {
+                    " and the sticky override"
+                } else {
+                    ""
+                }
+            );
             let model = "epd-pairing";
             let registry = ec_registry(
                 model,
