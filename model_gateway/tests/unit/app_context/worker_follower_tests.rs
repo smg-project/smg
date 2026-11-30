@@ -1421,24 +1421,35 @@ fn link(app: &AppContext) -> Link {
 
 /// Places one request of [`MODEL`] as the regular HTTP router places it,
 /// by the gateway's own placer or by the two halves around the route's
-/// wait, and says whether the answer tells its end: a controller's
-/// placement does, since its lease hears the request, and the gateway's own
-/// does not under a spec whose stages keep nothing of a request.
+/// wait, and says whether the controller's answer placed it. The selection
+/// series says so: a controller's placement is counted there under the
+/// policy value `controller`, and one the gateway's own engine decides
+/// under the name of its own policy. Whether the answer tells its end says
+/// nothing of who placed it: a request the gateway's engine decides behind
+/// an ask tells the controller its end too.
 async fn placed_by_the_controller(app: &AppContext) -> bool {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
     let stated = Stated::nothing;
     let own = placement::OwnPlacer(policies.engine());
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let placed = match own.decider(policies) {
-        placement::Decider::Here(own) => {
+        placement::Decider::Here(own) => metrics::with_local_recorder(&recorder, || {
             own.select_single(workers, policies, MODEL, pool, None, inputs, stated)
-        }
+        }),
         placement::Decider::Controller(asking) => {
             let ask = asking.ask(workers, MODEL, pool, None, &inputs, stated());
-            ask.await.place(workers, policies, MODEL, inputs)
+            let asked = ask.await;
+            let place = || asked.place(workers, policies, MODEL, inputs);
+            metrics::with_local_recorder(&recorder, place)
         }
     };
-    placed.expect("a worker for the model").tells_end()
+    drop(placed.expect("a worker for the model"));
+    let counted = recorder.handle().render();
+    let mut selections = counted
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_selection_total{"));
+    selections.any(|line| line.contains("policy=\"controller\""))
 }
 
 /// Asks until the controller's answer places a request of [`MODEL`]
