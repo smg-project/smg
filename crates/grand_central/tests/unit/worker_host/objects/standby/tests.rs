@@ -1250,3 +1250,99 @@ fn a_cut_laid_whole_leaves_a_lane_for_each_row_that_asks_for_events() {
         );
     }
 }
+
+/// A follower of a leader's log reads a worker that came back as ready
+/// only behind the row that states its engine's new KV transfer id. The
+/// worker's engine goes and comes back as another process. The leader's
+/// health loop reads the new id behind the probe that passes, and the
+/// leader's adapter tells the log the row with the id, then the status.
+/// The follower is handed each event in the log's order: behind the row's
+/// event its object is built with the new id and is not ready yet, and
+/// behind the status's event it is ready.
+#[test]
+fn a_follower_of_a_recovery_reads_the_new_engine_id_ahead_of_the_ready_status() {
+    use smg_worker::health::port::{HealthSink, ProbeAnswer};
+
+    use crate::{
+        store::{HealthPolicy, Registrant},
+        worker_host::{HealthAdapter, SoleLead},
+    };
+
+    let standby = Replica::new();
+    let (store, objects, heard) = Replica::new().shared();
+    let stated = WorkerFacts {
+        labels: [("kv_engine_id".to_owned(), "engine-1".to_owned())].into(),
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..facts(1, "gold")
+    };
+    let registered = objects.upsert(&store, stated, Registrant::Control);
+    let row = registered.expect("registered").id();
+    let id = objects.object(row).expect("the row's object");
+    let leader = || objects.registry().get(&id).expect("it stands");
+    let (lead, term) = (Arc::new(SoleLead), SoleLead::TERM);
+    let adapter = HealthAdapter::new(Arc::clone(&objects), Arc::clone(&store), lead, term);
+    let probe = |passed: bool| {
+        let probed = leader();
+        adapter.probe_outcome(&id, passed, probed.revision(), probed.status())
+    };
+    let moved = |old, new| ProbeAnswer::Moved { old, new };
+
+    // What the follower's object holds: its status and the id in force.
+    let held = || {
+        let object = standby.object(A).expect("the row's object");
+        let registry = standby.objects.registry();
+        let object = registry.get(&object).expect("it stands");
+        (object.status(), object.kv_engine_id())
+    };
+    // The follower is handed each event its leader told since the last
+    // hand, in the log's order: each event, and what it holds behind it.
+    let handed = Cell::new(0);
+    let follow_each = || {
+        let mut behind = Vec::new();
+        for (change, row) in heard().into_iter().skip(handed.get()) {
+            assert!(hand(&standby, 1, change, row), "an event in its order");
+            handed.set(handed.get() + 1);
+            behind.push((change, held()));
+        }
+        behind
+    };
+    let (pending, not_ready, ready) = (
+        ObjectStatus::Pending,
+        ObjectStatus::NotReady,
+        ObjectStatus::Ready,
+    );
+    let engine = |id: &str| Some(id.to_owned());
+
+    // The worker registers and passes a probe: the follower's object is
+    // ready with the id the registration read.
+    assert_eq!(probe(true), moved(pending, ready));
+    follow_each();
+    assert_eq!(held(), (ready, engine("engine-1")));
+
+    // Its engine goes: a probe fails, and the follower's object is not
+    // ready.
+    assert_eq!(probe(false), moved(ready, not_ready));
+    follow_each();
+    assert_eq!(held(), (not_ready, engine("engine-1")));
+
+    // The engine comes back as another process. The health loop's read
+    // behind the probe that passes leaves its id in force on the leader's
+    // object, and the adapter is handed the probe.
+    assert!(leader().refresh_kv_engine_id(engine("engine-2")));
+    assert_eq!(probe(true), moved(not_ready, ready));
+
+    // The log tells the row with the id, then the status. Behind neither
+    // event is the follower's object ready with the id the engine left.
+    let (from, to) = (WorkerStatus::NotReady, WorkerStatus::Ready);
+    let relabelled = MembershipChange::Relabelled { id: row };
+    let readied = MembershipChange::StatusChanged { id: row, from, to };
+    let told = [
+        (relabelled, (not_ready, engine("engine-2"))),
+        (readied, (ready, engine("engine-2"))),
+    ];
+    assert_eq!(follow_each(), told);
+}
