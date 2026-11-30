@@ -554,7 +554,7 @@ async fn a_load_from_files_parses_off_the_runtime_thread() {
     factory::create_tokenizer_with_chat_template(source, None).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    load_from_source(source, None).await.unwrap();
+    load_from_source(source, None, false).await.unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -588,7 +588,7 @@ async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
 /// did before: the hub is not asked for it.
 #[tokio::test]
 async fn a_path_that_is_not_there_fails_as_it_did_on_the_runtime() {
-    let error = load_from_source("/no/such/tokenizer", None)
+    let error = load_from_source("/no/such/tokenizer", None, false)
         .await
         .err()
         .expect("nothing stands at the path");
