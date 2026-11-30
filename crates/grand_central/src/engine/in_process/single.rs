@@ -89,6 +89,7 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::Ro
 
 use super::{keys, overlap, place::Made, Loaded, PoolMembers};
 use crate::{
+    document::AppliedSpec,
     engine::{
         decision::{Decision, Shed, ShedReason, Trace, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
@@ -198,13 +199,35 @@ pub(super) fn alone(
     plain: Plain,
     members: &PoolMembers,
 ) -> Option<AlonePick> {
+    alone_by(own, maker.model(), plain, members, |spec, by_client| {
+        maker.states_session_key(spec) || (by_client && maker.states_client_key(spec))
+    })
+}
+
+/// [`alone`] by what a request states, for a caller that holds no maker of
+/// it: its `model`, and `states_key`, whether it states a key of its
+/// place's. The word is asked at the two kinds of place that ask a key and
+/// nowhere else, with the document and with whether a client's value
+/// counts behind a session's key (a ring's place). [`alone`] answers it by
+/// its maker. The call that picks a place ahead of its own maker
+/// ([`super::place`]) answers yes, so a request of such a place is handed
+/// to its decision: that call picks under a document none of whose places
+/// asks a key.
+#[inline]
+pub(super) fn alone_by(
+    own: Loaded<'_, '_>,
+    model: &str,
+    plain: Plain,
+    members: &PoolMembers,
+    states_key: impl FnOnce(&AppliedSpec, bool) -> bool,
+) -> Option<AlonePick> {
     debug_assert_eq!(plain.phase, Phase::Single, "a single request's");
     // The whole pass declines such a list by name.
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
         return None;
     }
     let spec = &own.document.spec;
-    let (profile, asks) = members.alone(spec, maker.model())?;
+    let (profile, asks) = members.alone(spec, model)?;
     let eligible = |state: RoutingState| state.eligible();
     let position = match asks {
         AloneAsks::Nothing => own.pick_ahead(profile, members, eligible)?,
@@ -217,8 +240,7 @@ pub(super) fn alone(
         // Both places end in one call of the draws. Two calls of them
         // stand out of line, 19 instructions a pick.
         AloneAsks::SessionKey | AloneAsks::RingKey => {
-            let by_client = asks == AloneAsks::RingKey;
-            if maker.states_session_key(spec) || (by_client && maker.states_client_key(spec)) {
+            if states_key(spec, asks == AloneAsks::RingKey) {
                 return None;
             }
             own.pick_assigned(members, eligible)?

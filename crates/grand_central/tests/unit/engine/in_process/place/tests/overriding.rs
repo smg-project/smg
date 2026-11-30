@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     document::spec::{Override, SpecError},
-    engine::{decision::PROFILE_OVERRIDE, in_process::single::ID_RUN},
+    engine::{
+        decision::PROFILE_OVERRIDE,
+        in_process::{document::SingleFirst, single::ID_RUN},
+    },
     tracking::lease::LeaseId,
 };
 
@@ -175,6 +178,54 @@ fn a_request_that_names_no_other_profile_is_placed_as_place_places_it() {
             Ok(placement) => assert!(locked && placement.profile == "turns", "{binding}"),
             Err(refused) => assert!(!locked && refused == DECLINED, "{binding}: {refused:?}"),
         }
+    }
+}
+
+/// A request is asked first what the spec that decides it has a single
+/// request asked first: the named profile's spec for a request that names
+/// a profile, the spec in force for one that names its binding's own.
+/// `turns`, the rotation's preset profile, has the place asked, ahead of
+/// the request's maker. `whole` is that profile with the `not-overloaded`
+/// filter left out. One pick always holds that test, so its place asks a
+/// whole decision. Under a binding that writes either, the requests that
+/// name `turns` take that rotation's turns, a worker each, and the
+/// requests that name `whole` between them take none.
+#[test]
+fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
+    for own in ["whole", "turns"] {
+        let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+        document.generation = 1;
+        let turns = document.profiles.remove("round_robin");
+        let turns = turns.expect("the preset's profile");
+        let mut whole = turns.clone();
+        whole.filter = vec!["healthy".into()];
+        document.profiles.insert("turns".to_owned(), turns);
+        document.profiles.insert("whole".to_owned(), whole);
+        let binding = &mut document.bindings[0];
+        binding.profile = Some(own.to_owned());
+        binding.profiles.clear();
+        binding.profile_override = Override::Allowed;
+        let engine = hosted(naming(&document));
+        let first = |name: &[u8]| {
+            let in_force = engine.in_force();
+            let named = in_force.named(0, name);
+            let named = named.expect("a profile the binding can name");
+            named.map_or(in_force.single_first, |named| named.single_first)
+        };
+        assert_eq!(first(b"turns"), SingleFirst::Place, "{own}");
+        assert_eq!(first(b"whole"), SingleFirst::Decision, "{own}");
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+        let mut turns = Vec::new();
+        for turn in 0..8 {
+            let (at, label) = went(&list, engine.place_overriding(&request, b"turns"));
+            assert_eq!(label, "turns", "{own}, turn {turn}");
+            turns.push(at);
+            let other = went(&list, engine.place_overriding(&request, b"whole"));
+            assert_eq!(other.1, "whole", "{own}, turn {turn}");
+        }
+        assert!(rotates(&turns), "{own}: {turns:?} are one rotation's");
     }
 }
 

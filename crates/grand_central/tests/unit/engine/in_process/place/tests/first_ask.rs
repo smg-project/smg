@@ -173,7 +173,7 @@ fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -
     };
     let made = Made::asked(engine.loaded(), request, &call);
     let mut whole = None;
-    let decided = decide(engine.loaded(), &made, &mut whole);
+    let decided = decide(engine.loaded(), &made, made.plain(), &mut whole);
     assert!(matches!(decided, Ok((None, _))), "a whole decision");
     let (outcome, later) = whole.expect("the decision");
     let named = places(&outcome.decision);

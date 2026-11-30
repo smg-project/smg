@@ -333,6 +333,20 @@ impl Engine {
         })
     }
 
+    /// Whether one pick of its profile's picker decides every single place
+    /// a binding of the document names ([`Self::place_for`]): each binding
+    /// that covers the single phase and whose plan has a side for it. A
+    /// document that names no single place answers yes. The engine of a
+    /// gateway's own process asks it once, where a document is put in
+    /// force: under such a document it asks a plain single request's place
+    /// ahead of the request's maker.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_alone(&self) -> bool {
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .all(|place| self.in_the_way(place).is_none())
+    }
+
     /// The picker of `profile`, an alone place this document answered
     /// ([`Self::place_for`]). `None` for a handle whose position is past
     /// this document's profiles: one that another document answered.

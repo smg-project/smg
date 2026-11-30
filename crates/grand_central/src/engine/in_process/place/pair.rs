@@ -113,7 +113,9 @@ pub(super) fn ask<'a>(
         ..Made::asked(engine, request, call)
     };
     let mut whole = None;
-    let decided = decide(engine, &made, &mut whole);
+    // No one pick decides a pair's place: the decision is asked for none,
+    // and the request's plain test is not made.
+    let decided = decide(engine, &made, None, &mut whole);
     // The route's rule panicked inside the decision, at the question of
     // where the prompt goes: the panic is the caller's, as a single's is.
     if let Some(panic) = made.panicked.take() {
