@@ -898,7 +898,9 @@ impl AppContextBuilder {
         // The overload veto's two words are read once below, where the
         // registration settings are made and the registry's shed word is set.
         // A supplied document this gateway refuses for them ends the start
-        // here, behind the document's own check and in the same form.
+        // here, behind the document's own check and in the same form. Under
+        // a controller each pushed spec sets the shed word again, and the
+        // pairing word with it (`PolicyRegistry::put_pushed`).
         router_config
             .supplied_overload_words()
             .map_err(|refused| format!("Grand Central: {refused}"))?;

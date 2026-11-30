@@ -155,12 +155,58 @@ impl RouterConfig {
     /// mean states too.
     pub(crate) fn pd_pairing_in_force(&self) -> PdPairingMode {
         match &self.policy_spec {
-            Some(document) if self.engine_decides() => match document.plans.pd_pair.pairing {
-                Pairing::Off => PdPairingMode::Off,
-                Pairing::Lenient => PdPairingMode::Lenient,
-                Pairing::Strict => PdPairingMode::Strict,
-            },
+            Some(document) if self.engine_decides() => Self::pd_pairing_of(document),
             _ => self.pd_pairing_mode,
+        }
+    }
+
+    /// How strictly `document` pairs a prefill with a decode, in this
+    /// gateway's form: its `plans.pd-pair.pairing`, which a document with
+    /// no pair plan says by the plan's default. No setting of a
+    /// configuration is read. A start reads its supplied document's word
+    /// here ([`Self::pd_pairing_in_force`]), and a gateway under a
+    /// controller the word of each document that controller pushes, where
+    /// the document takes force.
+    pub(crate) fn pd_pairing_of(document: &PolicySpec) -> PdPairingMode {
+        match document.plans.pd_pair.pairing {
+            Pairing::Off => PdPairingMode::Off,
+            Pairing::Lenient => PdPairingMode::Lenient,
+            Pairing::Strict => PdPairingMode::Strict,
+        }
+    }
+
+    /// The shed word `document`'s `overload` blocks say to this gateway's
+    /// routes, which read one word for the process. A binding with no
+    /// block says the block's default, and so does a document with no
+    /// binding. No setting of a configuration is read.
+    ///
+    /// A document whose bindings differ on the word says no one word. It
+    /// is answered in the words a start refuses it with
+    /// ([`Self::supplied_overload_words`]): the path of the first binding
+    /// that differs from the first, with both values.
+    ///
+    /// A gateway under a controller reads here the word of each document
+    /// that controller pushes, where the document takes force: on the two
+    /// targets that build the controller's client. A start reads its
+    /// supplied document's word beside the switch, in one pass.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn shed_word_of(document: &PolicySpec) -> Result<bool, String> {
+        let stock = OverloadSpec::default().shed_when_all_vetoed;
+        let mut words = document.bindings.iter().map(|binding| {
+            binding
+                .overload
+                .as_ref()
+                .map_or(stock, |block| block.shed_when_all_vetoed)
+        });
+        let first = words.next().unwrap_or(stock);
+        match (1..).zip(words).find(|(_, word)| *word != first) {
+            Some((at, word)) => Err(overload_word_differs(
+                at,
+                "shed_when_all_vetoed",
+                word,
+                ONE_SHED_WORD,
+            )),
+            None => Ok(first),
         }
     }
 
@@ -221,7 +267,7 @@ impl RouterConfig {
                     at,
                     "shed_when_all_vetoed",
                     block.shed_when_all_vetoed,
-                    "a gateway's routes read one shed word for the process",
+                    ONE_SHED_WORD,
                 ));
             }
         }
@@ -425,9 +471,13 @@ impl RouterConfig {
     }
 }
 
-/// The refusal of a supplied document whose binding `at` says `said` under
+/// Why the bindings of a gateway's document say the shed word once.
+const ONE_SHED_WORD: &str = "a gateway's routes read one shed word for the process";
+
+/// What is said of a document whose binding `at` says `said` under
 /// `field` of its `overload` block where the first binding says the other
-/// word. `one` is why a gateway reads the word once.
+/// word: a start's refusal of a supplied one, and the warning beside a
+/// pushed one. `one` is why a gateway reads the word once.
 fn overload_word_differs(at: usize, field: &str, said: bool, one: &str) -> String {
     format!(
         "bindings[{at}].overload.{field} = {said} is not the {} bindings[0] says, by its block or the block's default: {one}, so the bindings of its document say one word",

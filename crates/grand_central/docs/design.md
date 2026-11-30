@@ -4622,18 +4622,25 @@ At its shutdown the gateway leaves its controller behind the drain, so the worke
 followed while the requests in flight end. The reader and the keeper of the link end and are
 waited for, and the session ends there: the controller reads its end at the shutdown.
 
-Two words are not read from a pushed document yet: a pair's `pairing` and the overload block's
-`shed`. Each stays what the gateway's start made it: the word of the document the gateway was
-started with, else its own option (`--pd-pairing-mode`, `--worker-overload-shed`). So a request
-the gateway decides by itself, and today that is every request, is paired and shed by the
-start's words. Until a push sets them, an operator gives the two options the document's words.
-The shed word reaches no request today. Under a controller the gateway polls no load and builds
-a followed worker with no overload threshold, so it judges none overloaded, and the block's
-`enabled` has no reader there. A start refuses a document whose bindings differ on an overload
-word, and one whose block is on while the gateway has no threshold. A push holds neither
-refusal: such a document goes in force.
+Two words a gateway's routes read of a document follow each push that goes in force: a pair's
+`pairing` and the overload block's `shed_when_all_vetoed`. They are written behind the engine's
+apply, the pairing first, so one request decided between can read the new document beside a word
+of the one before. Each is the pushed document's alone: a document with no pair plan, and a
+binding with no block, say the document's defaults, and the gateway's own options
+(`--pd-pairing-mode`, `--worker-overload-shed`) are read no more. Until the first push the two
+are the start's. A route derives a pair's classes under the pairing it reads at the request, and
+a membership keeps the classes of each mode apart.
 
-A pushed document is not made from the gateway's own settings, and two more things of it do
+A start refuses a document whose bindings differ on an overload word, and one whose block is on
+while the gateway has no threshold. A push holds neither refusal: such a document goes in force.
+Where its bindings differ on the shed word the routes steer, and one warning line a push names
+the first binding that differs. The engine still sheds by each binding's own word, so no request
+is refused against its binding: a binding that sheds loses the routes' re-check of the chosen
+worker alone. The shed word reaches no request today. Under a controller the gateway polls no
+load and builds a followed worker with no overload threshold, so it judges none overloaded, and
+the block's `enabled` has no reader there.
+
+A pushed document is not made from the gateway's own settings, and two things of it do
 not move the gateway yet. The trees the gateway lends its engine were made with one block
 size. A push of another size (`view.block_size`) leaves their page as it was. Where the pushed
 document reads those trees, the gateway says so in one warning at each such push. And a start
@@ -4945,7 +4952,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for two of its words, its block size and a shadow outside the `single` phase, and decides each request by itself; it asks for no decision and reports no request (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and decides each request by itself; it asks for no decision and reports no request (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
@@ -5088,8 +5095,8 @@ too.
 The costs of (b):
 
 - The document comes by the controller's push. The controller sends it on the session, and the
-  gateway puts each push in force on its own engine. Two words of it, its block size and a
-  shadow outside the `single` phase do not move the gateway yet (section 11).
+  gateway puts each push in force on its own engine. Its block size and a shadow outside the
+  `single` phase do not move the gateway yet (section 11).
 - Gateways and controller must be built with the same stages.
 - The gateway decides without load reports and cache events, over a worker list that no longer
   changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.

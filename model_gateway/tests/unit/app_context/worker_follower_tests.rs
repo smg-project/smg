@@ -2,7 +2,8 @@
 //! the controller's worker list into the gateway's own registry, the
 //! gateway's own engine places a request on a worker only the controller was
 //! told, and a worker the controller removed is sent nothing more. The
-//! gateway's own engine comes to run the policy spec its controller pushes.
+//! gateway's own engine comes to run the policy spec its controller pushes,
+//! and that spec turns the two words the gateway's routes read of a spec.
 //! And the name the gateway states to its controller.
 //!
 //! The cases stand on the two targets that build the follower.
@@ -23,12 +24,22 @@ use smg_grand_central::{
         worker_follower::WorkerFollowerSettings,
     },
     store::{token, HealthPolicy, MemoryStore, Registrant, WorkerFacts},
-    worker_host::Objects,
+    worker_host::{self, Objects},
 };
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::routers::http::router::Router;
+use crate::{
+    config::PdPairingMode,
+    routers::{
+        common::{
+            pair_index::PdWire,
+            placement::{select_pair, PlacementFailure, PlacementInputs, Stated},
+            snapshot::WorkerRegistryExt,
+        },
+        http::router::Router,
+    },
+};
 
 const MODEL: &str = "sample-model";
 /// How long a step of another task may take: far more than a busy machine
@@ -1100,6 +1111,218 @@ async fn a_followed_pair_reads_the_connector_mode_a_registered_pair_reads() {
             assert_eq!(mode, connector_mode_for_worker(&registered), "{url}");
             assert_ne!(mode, KvConnectorMode::Passthrough, "{url}");
         }
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A model a prefill and a decode serve, and nobody else.
+const PAIRED: &str = "paired-model";
+
+/// A spec of one profile for every model's pair and for its single
+/// requests. `pairing` is its pair plan's word, and each `sheds` the shed
+/// word of a binding's `overload` block: the pair's binding, then the
+/// single requests'. `None` leaves the plan or the block out, and the spec
+/// then says its default.
+fn spec_of(pairing: Option<&str>, pair_sheds: Option<bool>, single_sheds: Option<bool>) -> String {
+    let plans = pairing.map_or_else(String::new, |word| {
+        format!("plans:\n  pd-pair: {{ pairing: {word} }}\n")
+    });
+    let block = |sheds: Option<bool>| {
+        sheds.map_or_else(String::new, |sheds| {
+            format!("    overload: {{ shed_when_all_vetoed: {sheds} }}\n")
+        })
+    };
+    format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, not-overloaded]\n    pick: random\n{plans}bindings:\n  - match: {{ model: \"*\", phase: [prefill, decode] }}\n    plan: pd-pair\n    profiles: {{ prefill: default, decode: default }}\n{}  - match: {{ model: \"*\" }}\n    profile: default\n{}",
+        block(pair_sheds),
+        block(single_sheds),
+    )
+}
+
+/// Tells the controller a worker of `model` at `url` in `role`, and makes
+/// its row ready there as a registration makes one. Nobody probes it.
+fn tell(
+    store: &MemoryStore,
+    holder: &Objects<worker_host::Members>,
+    url: &str,
+    role: Role,
+    model: &str,
+) {
+    let stated = WorkerFacts {
+        key: url.to_owned(),
+        engine: url.to_owned(),
+        incarnation: 1,
+        role,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        health: HealthPolicy {
+            probes: false,
+            ..HealthPolicy::default()
+        },
+        ..WorkerFacts::default()
+    };
+    let id = holder
+        .upsert(store, stated, Registrant::Control)
+        .expect("the controller's store takes the row")
+        .id();
+    let revision = holder.read_row(id).expect("the row stands").revision;
+    holder.connect_row(store, id, revision);
+}
+
+/// The two words a gateway's routes read of the spec in force: whether
+/// they shed, and how strictly they pair.
+fn words(app: &AppContext) -> (bool, PdPairingMode) {
+    (
+        app.worker_registry.overload_shed_enabled(),
+        app.policy_registry.pd_pairing_mode(),
+    )
+}
+
+/// Whether the gateway's own engine pairs [`PAIRED`]'s prefill with its
+/// decode now. The pair's classes are derived as a pair route derives
+/// them: under the pairing word the registry answers at this call. A pair
+/// nobody places is refused as one no class pairs.
+fn pairs(app: &AppContext) -> bool {
+    let snapshot = app
+        .worker_registry
+        .model_routing_snapshot(PAIRED)
+        .expect("the paired model's workers");
+    let classes = snapshot.pd_pairs(PdWire::Http, app.policy_registry.pd_pairing_mode());
+    let placed = select_pair(
+        &app.worker_registry,
+        &app.policy_registry,
+        PAIRED,
+        &classes,
+        None,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+    );
+    match placed {
+        Ok(_) => true,
+        Err(refused) => {
+            let no_class = matches!(refused.verdict, PlacementFailure::NoCompatiblePair { .. });
+            assert!(no_class, "{:?}", refused.verdict);
+            false
+        }
+    }
+}
+
+/// The spec a controller pushes turns the two words this gateway's routes
+/// read of a spec, which a start reads once: whether a request is shed
+/// where its workers are over their thresholds, and how strictly a prefill
+/// pairs with a decode. This gateway's own settings shed and pair
+/// strictly. Each of three pushed specs then rules both words, and the
+/// next request this gateway decides is answered by them: a single request
+/// for a worker over its thresholds, and a pair of a prefill and a decode
+/// whose descriptors nobody stated. A plan or a block a spec leaves out
+/// says the spec's default, never this gateway's own setting. Bindings
+/// that differ on the shed word leave the routes to steer.
+#[tokio::test]
+async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    // The first spec steers, by its blocks' default, and pairs leniently.
+    std::fs::write(file.path(), spec_of(Some("lenient"), None, None))
+        .expect("the first spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            worker_overload_shed: true,
+            pd_pairing_mode: PdPairingMode::Strict,
+            ..RouterConfig::default()
+        };
+        // Until the first push the pairing word is the start's.
+        let start = PolicyRegistry::of_config(&config);
+        assert_eq!(start.pd_pairing_mode(), PdPairingMode::Strict);
+        let app = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts");
+        let app = Arc::new(app);
+
+        // A worker for single requests, and a prefill and a decode that
+        // state no descriptor: a pair under every word but the strict one.
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        tell(&store, &holder, "http://127.0.0.1:1", Role::Prefill, PAIRED);
+        tell(&store, &holder, "http://127.0.0.1:2", Role::Decode, PAIRED);
+        until("the three workers the controller told", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 3 && workers.iter().all(|worker| worker.is_healthy())
+        })
+        .await;
+        // Nothing judges a followed worker under a controller: the case
+        // puts the single worker over its thresholds itself.
+        let over = || {
+            let workers = app.worker_registry.get_all();
+            let single = workers.iter().find(|worker| worker.url() == url);
+            let single = single.expect("the worker for single requests");
+            app.worker_registry.set_worker_overloaded(single, true);
+        };
+        let router = Router::new(&app).await.expect("the HTTP router");
+
+        // Under the first spec the request is sent, and the pair is one.
+        until("the first spec's two words", || {
+            words(&app) == (false, PdPairingMode::Lenient)
+        })
+        .await;
+        over();
+        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert!(pairs(&app));
+
+        // The next spec sheds in both bindings and pairs strictly: the
+        // request is shed, and no class pairs.
+        std::fs::write(file.path(), spec_of(Some("strict"), Some(true), Some(true)))
+            .expect("the next spec is written");
+        until("the next spec's two words", || {
+            words(&app) == (true, PdPairingMode::Strict)
+        })
+        .await;
+        over();
+        assert_eq!(generate(&router).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert!(!pairs(&app));
+
+        // The last spec names no pair plan, and its pair's binding alone
+        // sheds. The plan's default pairs leniently, whatever this gateway's
+        // own setting says. The bindings say no one shed word, so the routes
+        // steer: the single request, whose binding steers, is sent.
+        std::fs::write(file.path(), spec_of(None, Some(true), None))
+            .expect("the last spec is written");
+        until("the last spec's two words", || {
+            words(&app) == (false, PdPairingMode::Lenient)
+        })
+        .await;
+        over();
+        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+        assert!(pairs(&app));
 
         stop.send(()).expect("the controller still serves");
     };
