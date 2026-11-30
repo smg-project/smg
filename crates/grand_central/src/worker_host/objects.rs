@@ -42,10 +42,9 @@ use super::object::runtime;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 use super::{
-    credentials::{Credentials, RegistrationInFlight},
     found::engine_of,
     kv_tables::KvTables,
-    membership_writer::{MembershipWriteOutcome, MembershipWriteRefused, RowRevision},
+    membership_writer::RowRevision,
     object::{builder, dial_address, external, status, takes_default, thresholds, unchecked},
     remainder::RowRemainder,
     steps::DISCOVERY,
@@ -199,25 +198,14 @@ impl Held {
 /// set: a row that states others is laid again.
 /// A row whose facts and revision both stand keeps its object: one built
 /// again from them would state the same row, and its replacement would
-/// start every read of its worker again. A credential the host kept since
-/// is no fact of a row: the object takes it at its next build. Any other
+/// start every read of its worker again. Any other
 /// row is laid again and
 /// keeps its place: its object is replaced under its id in the registry,
 /// which carries the standing object's running state over. An entry's
 /// revision never moves under an object that stands.
 ///
-/// With a keeper ([`Self::with_credentials`]), a cut laid whole has the
-/// keeper forget the rows that left, whoever wrote the removal. An entry
-/// goes with its last row. A cut
-/// laid whole lays the cut's own rows, then reads the status the table
-/// holds for each. A write
-/// the store refuses reads no row. The
-/// keeper's clock is read ahead of the pass: a row bound behind that read
-/// stays, and a later pass forgets it where it left.
-/// Two turns forget with no read. A write call that takes a row
-/// out has the keeper forget that row. [`Self::lay_again`] has it forget
-/// each bound row that holds no object: an answer may bind a row that
-/// left before it.
+/// A cut laid whole lays the cut's own rows, then reads the status the
+/// table holds for each. A write the store refuses reads no row.
 ///
 /// The holder is the registry's one writer: an object any other writer left
 /// under a row's URL is replaced by the row's.
@@ -310,9 +298,6 @@ pub struct Objects<G> {
     registry: Arc<WorkerRegistry<G>>,
     /// What makes an object's engine connection, where the host handed one.
     connector: Option<Arc<dyn EngineConnector>>,
-    /// What the host keeps for its workers, by the address they dial and
-    /// the row a registration wrote.
-    credentials: Option<Arc<Credentials>>,
     /// The one credential the host's own discovery stamps on the workers
     /// it finds, where the host handed one
     /// ([`Self::with_found_credential`]).
@@ -329,13 +314,9 @@ pub struct Objects<G> {
     /// ([`Self::state_overload_switch`]). On until a host says otherwise.
     /// Written under the holder's turn, so every build reads one word.
     defaults_on: AtomicBool,
-    /// One registration that keeps its credential at a time, from its keep
-    /// to the lay-again its keeper's answer asks for ([`Self::keeping`]).
-    keeping: Mutex<()>,
     /// The holder's turn: one runs at a time. It is held through a write
     /// of the holder's own ([`mod@write`]), a standby's event, a cut laid
-    /// whole, a door's read, a first copy, a lay-again and the overload
-    /// switch.
+    /// whole, a door's read, a first copy and the overload switch.
     ///
     /// The order of the locks, said here once: a door's turn or a document
     /// door's lock, then this one, then an object's mutation lock, then
@@ -416,12 +397,10 @@ impl<G: Generation> Objects<G> {
         Self {
             registry,
             connector: None,
-            credentials: None,
             found: None,
             host_local_unchecked: false,
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
-            keeping: Mutex::new(()),
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
             leaving: AtomicU32::new(0),
@@ -464,31 +443,6 @@ impl<G: Generation> Objects<G> {
         self
     }
 
-    /// Hand each object the credential the keeper holds for its row, at
-    /// the address it dials, when it is built. The host supplies the
-    /// keeper. An object is built without a credential if there is no
-    /// keeper, or no registration of this host bound its row.
-    #[must_use]
-    pub fn with_credentials(mut self, credentials: Arc<Credentials>) -> Self {
-        self.credentials = Some(credentials);
-        self
-    }
-
-    /// The keeper the holder reads at an object's build, where the host
-    /// handed one ([`Self::with_credentials`]). The registration line that
-    /// keeps is handed no keeper: the holder keeps for it in this one, so
-    /// the line's write and the build read one keeper.
-    pub fn credentials(&self) -> Option<&Arc<Credentials>> {
-        self.credentials.as_ref()
-    }
-
-    /// Whether the host handed the holder a keeper
-    /// ([`Self::with_credentials`]). A registration line that keeps is
-    /// built over such a holder alone.
-    pub(super) fn keeps_credentials(&self) -> bool {
-        self.credentials.is_some()
-    }
-
     /// Hand the object of each row the host's own discovery made
     /// ([`DISCOVERY`]) `credential`, when it is built: the one key such a
     /// host calls every worker it finds with. It is the host's own, read
@@ -498,10 +452,8 @@ impl<G: Generation> Objects<G> {
     /// that applies its leader's rows, and the replica that takes the
     /// lead behind it.
     ///
-    /// A row of any other maker takes none of it. A credential the keeper
-    /// holds for a row stands over it ([`Self::with_credentials`]). An
-    /// object takes it at its build: one that stands keeps what it was
-    /// built with.
+    /// A row of any other maker takes none of it. An object takes it at
+    /// its build: one that stands keeps what it was built with.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "the stock controller's holder hands it")
@@ -512,18 +464,10 @@ impl<G: Generation> Objects<G> {
         self
     }
 
-    /// The credential the object of the row `id` takes at `address`, the
-    /// one it dials, where `maker` made the row: what the keeper holds for
-    /// the row there, else the host's found credential for a row its own
-    /// discovery made.
-    fn credential_of(&self, address: &str, id: WorkerId, maker: &Registrant) -> Option<String> {
-        let kept = self
-            .credentials
-            .as_ref()
-            .and_then(|credentials| credentials.of(address, id));
-        if kept.is_some() {
-            return kept;
-        }
+    /// The credential the object of a row takes, where `maker` made the
+    /// row: the host's found credential for a row its own discovery made,
+    /// and none for a row of any other maker.
+    fn credential_of(&self, maker: &Registrant) -> Option<String> {
         match maker {
             Registrant::Provider(by) if by.provider() == DISCOVERY => self.found.clone(),
             Registrant::Provider(_) | Registrant::Control => None,
@@ -549,53 +493,6 @@ impl<G: Generation> Objects<G> {
         self.held.read().tables.clone()
     }
 
-    /// Lay again the object of each row that dials the address of `facts`
-    /// and holds another credential than its row takes now. Each is built
-    /// anew from its row and takes its standing object's place, under its
-    /// id and with its running state. A registration calls it where its
-    /// token's answer says so
-    /// ([`KeptCredential::accepted`](super::KeptCredential::accepted),
-    /// [`KeptCredential::put_back`](super::KeptCredential::put_back)),
-    /// with the facts it kept. The call takes the holder's turn and reads
-    /// no store: each object is built anew from the row read back from it,
-    /// and `store` is handed the row's count. The keeper forgets first, by
-    /// the objects that stand: an answer may have bound a row that left
-    /// before it. The call reads the keeper as a build does:
-    /// where a registration is in flight at the address, an object that
-    /// holds what it stated marks the flight, and its put-back says so.
-    /// Return how many objects were laid again: none where no keeper was
-    /// handed in, where no row dials the address, or where each object
-    /// there holds what its row takes.
-    pub fn lay_again(&self, store: &MemoryStore, facts: &WorkerFacts) -> usize {
-        let _turn = self.turn.lock();
-        if self.credentials.is_none() {
-            return 0;
-        }
-        self.forget_left(self.keeper_clock());
-        let address = dial_address(facts);
-        let stale: Vec<WorkerId> = {
-            let held = self.held.read();
-            held.rows
-                .values()
-                .filter(|laid| {
-                    let remainder = &laid.remainder;
-                    engine_of(laid.object.as_ref()) == address
-                        && self
-                            .credential_of(address, remainder.standing.row, &remainder.maker)
-                            .as_ref()
-                            != laid.object.api_key()
-                })
-                .map(|laid| laid.remainder.standing.row)
-                .collect()
-        };
-        let mut laid = 0;
-        for row in stale.into_iter().filter_map(|id| self.row(id)) {
-            self.lay(store, &row);
-            laid += 1;
-        }
-        laid
-    }
-
     /// State the overload switch of the host's document in force: whether
     /// the defaults of [`Self::with_overload_thresholds`] are stated at
     /// all. Off, the object of an engine's row states its row's own
@@ -607,9 +504,9 @@ impl<G: Generation> Objects<G> {
     /// an engine's row that names none for a signal the defaults state.
     /// Each is built anew from the row as the holder holds it, read back
     /// from its standing object, and takes that object's place, under its
-    /// id and with its running state, as a credential's lay-again does
-    /// ([`Self::lay_again`]). A row that names both of its own, and an
-    /// external row, keep their objects. The same word again lays nothing.
+    /// id and with its running state. A row that names both of its own,
+    /// and an external row, keep their objects. The same word again lays
+    /// nothing.
     /// The call holds the holder's turn from the word to the last lay, so
     /// every build reads one word. It reads no row of `store`: a row the
     /// holder has not read yet, and another life of a row under its id,
@@ -623,7 +520,7 @@ impl<G: Generation> Objects<G> {
     ///
     /// An object laid again loses its overload verdict until its worker's
     /// next load report, the verdict of its row's own threshold too: the
-    /// registry's replacement releases it, as at a credential's lay-again.
+    /// registry's replacement releases it.
     /// One laid with no threshold, which no report judges, keeps none that
     /// a report set inside that replacement: the holder releases it again
     /// behind the registry's swap.
@@ -671,89 +568,6 @@ impl<G: Generation> Objects<G> {
             laid += 1;
         }
         laid
-    }
-
-    /// Run `write`, the write of a registration that keeps its credential,
-    /// in a turn of its own, and return its answer. `write` is the whole of
-    /// it: the keep, the door's write, the keeper's answer and the
-    /// lay-again that answer asks for. One runs at a time, so a credential
-    /// is settled and its object laid again before the next registration
-    /// reads either.
-    ///
-    /// `over` is the object a guarded write replaces, the one its asker
-    /// read and built from. A registration that states another credential
-    /// alone moves no row and lays another object, so an object changes
-    /// while its row's revision stands. The call refuses the write as
-    /// moved, ahead of it, where another object stands under `url` by then.
-    fn keeping<T>(
-        &self,
-        url: &str,
-        over: Option<&Arc<dyn Worker>>,
-        write: impl FnOnce() -> T,
-    ) -> Result<T, MembershipWriteRefused> {
-        let _turn = self.keeping.lock();
-        if let Some(seen) = over {
-            let stands = self.registry.get_by_url(url);
-            if !stands.is_some_and(|stands| Arc::ptr_eq(&stands, seen)) {
-                return Err(MembershipWriteRefused::Moved);
-            }
-        }
-        Ok(write())
-    }
-
-    /// One registration that keeps its credential, whole, in a turn of its
-    /// own ([`Self::keeping`]). The holder keeps what `stated` holds, the
-    /// facts and the credential of the registration's first worker, ahead
-    /// of `write`: a row's object may be built inside the door's turn.
-    /// `write` writes the rows at the door, as a guarded write over `over`
-    /// under `url` where it names one. The holder answers its keeper with
-    /// the door's answer, with no await between the two: the rows the door
-    /// wrote are accepted, and a refusal puts back what stood. Where the
-    /// keeper says an object may hold another credential than its row
-    /// takes, the holder lays the address again and hands `store` each
-    /// row's count ([`Self::lay_again`]).
-    ///
-    /// One registration is in flight at an address: a second is refused
-    /// ahead of `write` ([`RegistrationInFlight`]), and its caller tries
-    /// again. A registration that states no worker keeps nothing and
-    /// writes all the same, and so does one over a holder with no keeper.
-    pub(super) fn register_keeping(
-        &self,
-        store: &MemoryStore,
-        stated: Option<(&WorkerFacts, Option<String>)>,
-        (url, over): (&str, Option<&Arc<dyn Worker>>),
-        write: impl FnOnce() -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>,
-    ) -> Result<Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>, RegistrationInFlight>
-    {
-        let whole = || {
-            let kept = match (&self.credentials, stated) {
-                (Some(credentials), Some((facts, credential))) => {
-                    Some((credentials.keep(facts, credential)?, facts))
-                }
-                _ => None,
-            };
-            let answer = write();
-            if let Some((kept, facts)) = kept {
-                let rows: Vec<WorkerId> = answer
-                    .iter()
-                    .flatten()
-                    .filter_map(MembershipWriteOutcome::written_row)
-                    .collect();
-                let again = if rows.is_empty() {
-                    kept.put_back()
-                } else {
-                    kept.accepted_rows(&rows)
-                };
-                if again {
-                    self.lay_again(store, facts);
-                }
-            }
-            Ok(answer)
-        };
-        match self.keeping(url, over, whole) {
-            Ok(answer) => answer,
-            Err(moved) => Ok(Err(moved)),
-        }
     }
 
     /// The registry the objects stand in.
@@ -906,38 +720,6 @@ impl<G: Generation> Objects<G> {
     /// Whether no object stands.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// The keeper's clock, read ahead of a pass of the forgetting: a row a
-    /// registration bound behind it is kept by that pass.
-    fn keeper_clock(&self) -> Option<u64> {
-        self.credentials
-            .as_ref()
-            .map(|credentials| credentials.taken())
-    }
-
-    /// Have the keeper forget the rows that left: each row a registration
-    /// bound that no longer stands here, by the keeper's clock as it read
-    /// ahead of the pass. One pass over the keeper's rows, behind a cut
-    /// laid whole and at a lay-again.
-    fn forget_left(&self, read: Option<u64>) {
-        let (Some(credentials), Some(read)) = (&self.credentials, read) else {
-            return;
-        };
-        let held = self.held.read();
-        credentials.forget_left(read, |row| held.objects.contains_key(&row));
-    }
-
-    /// Have the keeper forget the one row `left`, where no object stands
-    /// for it any more: a write took it out. No other bound row is asked
-    /// about.
-    /// A row bound for a write the holder has not read yet so stays.
-    fn forget_one(&self, read: Option<u64>, left: WorkerId) {
-        let (Some(credentials), Some(read)) = (&self.credentials, read) else {
-            return;
-        };
-        let held = self.held.read();
-        credentials.forget_left(read, |row| row != left || held.objects.contains_key(&row));
     }
 
     /// A cut's rows, whole: the objects of rows that went are dropped
@@ -1095,7 +877,7 @@ impl<G: Generation> Objects<G> {
         if let Some(connector) = &self.connector {
             worker = worker.engine_connector(Arc::clone(connector));
         }
-        if let Some(credential) = self.credential_of(dial_address(&row.facts), row.id, &row.maker) {
+        if let Some(credential) = self.credential_of(&row.maker) {
             worker = worker.api_key(credential);
         }
         Arc::new(worker.build())

@@ -49,14 +49,9 @@
 //! holder ([`RowRevision`]), with every fact of the row the object does not
 //! hold as stated: inside the crate the two together state the row
 //! (`Objects::row_of`). No credential and no connector is a row's fact. A
-//! host hands the holder its connector ([`Objects::with_connector`]). It
-//! keeps its workers' credentials in [`Credentials`] and hands the keeper
-//! to the holder ([`Objects::with_credentials`]). A credential is bound to
-//! the rows its registrations wrote: a row no registration of this host
-//! stated takes none. Where a registration's answer says so, the host has
-//! the holder lay the address's objects again ([`Objects::lay_again`]).
-//! [`registration_into_store_keeping_credentials`] has the holder make these
-//! calls, with the keeper the holder was built with.
+//! host hands the holder its connector ([`Objects::with_connector`]). An
+//! object takes one credential alone: the worker key a controller is
+//! started with, on the rows its own discovery made.
 //!
 //! # The adapters
 //!
@@ -113,7 +108,6 @@
 //! drives. The collector under it starts a task for each worker it streams
 //! and ends them at the stop. It names nothing of the controller.
 
-mod credentials;
 mod found;
 mod health;
 mod kv;
@@ -133,7 +127,6 @@ pub(crate) mod reach;
 mod remainder;
 pub(crate) mod steps;
 
-pub use credentials::{Credentials, KeptCredential, RegistrationInFlight};
 #[cfg(feature = "controller")]
 pub(crate) use found::stated;
 pub use found::{facts, pairing_descriptor};
@@ -162,10 +155,9 @@ pub use object::object;
 pub(crate) use object::{dial_address, runtime};
 pub use objects::Objects;
 pub use steps::{
-    registrant_of, registration_into_store, registration_into_store_keeping_credentials,
-    removal_from_store, remover_of, DrainWorkersInStore, NoCredentials, RegistrantError,
-    RemoveWorkersFromStore, WriteWorkersToStore, DISCOVERY, DRAIN_WORKERS_IN_STORE_STEP,
-    REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
+    registrant_of, registration_into_store, removal_from_store, remover_of, DrainWorkersInStore,
+    RegistrantError, RemoveWorkersFromStore, WriteWorkersToStore, DISCOVERY,
+    DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
 };
 
 #[cfg(all(test, feature = "controller"))]

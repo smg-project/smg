@@ -41,18 +41,6 @@ pub enum MembershipWriteOutcome {
     Removed(WorkerId),
 }
 
-impl MembershipWriteOutcome {
-    /// The row a registration's write stands on: the new one of a
-    /// replacement. A removal's answers name no such row.
-    pub(super) fn written_row(&self) -> Option<WorkerId> {
-        match *self {
-            Self::Registered(row) | Self::InPlace(row) | Self::Unmoved(row) => Some(row),
-            Self::Another { new, .. } => Some(new),
-            Self::Draining(_) | Self::Removed(_) => None,
-        }
-    }
-}
-
 /// A write the door refused. Nothing was written, with one exception: a
 /// registration's rows refused as [`MembershipWriteRefused::NotLeading`] behind
 /// their first write keep the rows written before the lead was lost.
@@ -148,12 +136,7 @@ pub struct RowRevision {
 }
 
 /// The object a guarded write replaces, named by the write's verb: the
-/// object its asker read and built from.
-///
-/// An object can change while its row's revision stands: a registration
-/// that states another credential alone lays another. So a registration
-/// line that keeps credentials refuses the write as moved where another
-/// object stands for the row by then. A door holds the write against no
+/// object its asker read and built from. A door holds the write against no
 /// object, and reads the verb.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
@@ -164,15 +147,6 @@ pub enum Over<'a> {
     /// An update in place. It moves what it names: a threshold the built
     /// worker does not state stays the row's.
     Updated(&'a Arc<dyn Worker>),
-}
-
-impl<'a> Over<'a> {
-    /// The object the write replaces.
-    pub fn object(self) -> &'a Arc<dyn Worker> {
-        match self {
-            Self::Replaced(object) | Self::Updated(object) => object,
-        }
-    }
 }
 
 /// One row a registration states.
