@@ -366,6 +366,7 @@ The lists below take the rows in that order.
 - A stage that says `source: index` reads cache events alone, and no such record.
 - A decision that reads a column can write a placement there: each side of a pair's, and a single request's whose profile is handed a whole column. A profile that shows its rows to a plugin is handed one.
 - A single request that is named its rows writes none under an index of the kind `tree`. Under the kind `hash` it can write one for a request of token ids.
+- Under `tree` such a request writes one where its profile's `prefix-affinity` reads an accounting time (`accounting_ttl_ms`), for a model whose KV tables hold a block. [Stages](stages.md#prefix-affinity) has the stage's rule.
 - It writes for the first target its maker says the caller sends to. On the stock controller that is the pick's first. Under an encode request it writes none where the maker says the caller sends to a placed encoder no more.
 - It writes none for a pick the sessions rule keeps from the profile.
 - A model's record takes its room from the index's `max_size`, and has room for one placement at least. The index's `kind` says how the record is keyed. [Index](policy-spec.md#index) has both rules.
@@ -374,7 +375,11 @@ The lists below take the rows in that order.
 - A decision does not wait to write its placement. A write that meets the record's lock held is kept by its thread. A write that eight newer ones push out, or that its thread ends with, is left out.
 - A kept write is written on only where its thread comes to a record's write again, whether or not the pick there adds a placement.
 - Which record names a request's holders, this one or the model's KV tables, is by the kind of index, by the profile's stages and by the request. [The cache records](design.md#45-the-cache-records) in the design has the rule.
-- Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column.
+- Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
+- Under an accounting time a placement names its worker for that many milliseconds after its last send. Behind the time it is passed over, not forgotten: it stays until the record's bound takes it.
+- The time is told by the decision clock, the `now` each request states, in milliseconds. A controller reads its own process's record by its own clock. A gateway that asks a controller keeps neither.
+- A write its thread keeps is stamped at its pick, whenever it is written. Another thread reads it only once it is written, so a time shorter than that wait tells another thread nothing.
+- A record read under a time holds four bytes a block more, in a column of its own. A record no decision reads under a time holds none of it.
 - The store tells the engine each word of its membership. The record forgets a worker that left, was replaced, stopped serving a model or changed its role.
 - As a rule the record stands across a new spec. A new spec can start a model's record anew: one that states another `kind` for the model's index, or other `view.boundaries` under a `hash` index.
 - A standby starts with an empty record.

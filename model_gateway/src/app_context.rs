@@ -2233,27 +2233,32 @@ mod tests {
     }
 
     /// Under Grand Central a `cache_aware` policy with a selection
-    /// temperature, or with an overlap decay, starts its engine and places
-    /// its requests. The settings write each on the stage that reads a
-    /// prompt's holders. That stage draws among them, and decays each by
-    /// its backlog: a conversation's next turns go back to the one worker
-    /// its first turn was sent to, which is drawn among nobody and stands
-    /// at its own floor.
+    /// temperature, with an overlap decay, or with an accounting time
+    /// starts its engine and places its requests. The settings write each
+    /// on the stage that reads a prompt's holders. That stage draws among
+    /// them, and decays each by its backlog: a conversation's next turns
+    /// go back to the one worker its first turn was sent to, which is
+    /// drawn among nobody and stands at its own floor. No worker of the
+    /// case reports a cache event, so the accounting time reads nothing.
     ///
     /// The classic policy draws among the holders of a prefix the same way
     /// (`model_gateway/src/policies/cost/default.rs`, `AffinityGroupPicker`)
     /// and decays them so (`model_gateway/src/policies/cache_aware.rs`,
-    /// `apply_overlap_decay`).
+    /// `apply_overlap_decay`). It books a dispatch for its accounting time
+    /// beside its index of cache events alone (`resolve_selection`).
     #[tokio::test]
-    async fn the_start_under_a_temperature_or_a_decay_runs_its_engine_and_places_requests() {
-        for decay in [false, true] {
-            a_start_places_a_conversation(decay).await;
+    async fn the_start_under_a_temperature_a_decay_or_an_accounting_time_places_requests() {
+        for setting in [
+            "selection_temperature",
+            "overlap_decay",
+            "selection_accounting_ttl_ms",
+        ] {
+            a_start_places_a_conversation(setting).await;
         }
     }
 
-    /// One start of the case above: under an overlap decay where `decay`,
-    /// else under a selection temperature.
-    async fn a_start_places_a_conversation(decay: bool) {
+    /// One start of the case above, under the setting named.
+    async fn a_start_places_a_conversation(setting: &str) {
         use openai_protocol::worker::RuntimeType;
 
         use crate::routers::common::{
@@ -2265,13 +2270,14 @@ mod tests {
         if let PolicyConfig::CacheAware {
             selection_temperature,
             overlap_decay,
+            selection_accounting_ttl_ms,
             ..
         } = &mut policy
         {
-            if decay {
-                *overlap_decay = 0.5;
-            } else {
-                *selection_temperature = 0.05;
+            match setting {
+                "selection_temperature" => *selection_temperature = 0.05,
+                "overlap_decay" => *overlap_decay = 0.5,
+                _ => *selection_accounting_ttl_ms = 200,
             }
         }
         let mut config = config_with_policy(policy);
@@ -2822,11 +2828,11 @@ mod tests {
         // ends by the refusal alone.
         let mut refused = hashed.clone();
         if let PolicyConfig::CacheAware {
-            selection_accounting_ttl_ms,
+            balance_uncached_credit,
             ..
         } = &mut refused.policy
         {
-            *selection_accounting_ttl_ms = 200;
+            *balance_uncached_credit = true;
         }
         assert!(
             refused.policy_document_in_force().is_ok(),
@@ -2834,7 +2840,7 @@ mod tests {
         );
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses an accounting time"
+            "the check refuses the uncached credit"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 

@@ -1218,7 +1218,12 @@ decided inside its string tree, by classic's own key, under such a profile and w
 model's index holds. Under a tree index a
 single request with token ids of a model whose index holds a block reads the index alone, where
 the table its decision takes read the index as holding one and a prefix stage of its profile
-reads cache events. Under a profile that reads its holders in a tree alone
+reads cache events. Where that stage writes an accounting time (`accounting_ttl_ms`), such a
+request reads the engine's record of sent prefixes beside the index, and its pick is written
+there: a placement names its worker for that many milliseconds after its last send, as the
+classic policy's booked dispatch does beside its index of cache events. A hash index reads no
+such time, as the classic policy's hash index books none. Under a profile that reads its
+holders in a tree alone
 it can be decided inside its token tree beside that index. Under a tree index a single request that
 is named its rows is named no holder where no tree decides it and the index does not name it.
 Under a hash index the gateway lends the model's placement map in the trees' place. Under a
@@ -2151,7 +2156,8 @@ The types the two engines shared stay where they were moved ahead of the deletio
   the answer (`DecisionGuard::holding`).
 - The record of sent prefixes leaves the single decision. Under a tree index that is built: no
   decision that is named its rows reads or writes it there, a request of a side's phase asked
-  alone among them. The two trees a request is then decided in are the host's own, lent
+  alone among them, but one whose prefix stage reads an accounting time, for a model whose
+  index holds a block (section 4.5). The two trees a request is then decided in are the host's own, lent
   (section 4.5). The record has not left a side of a pair, nor a single decision handed its
   column whole: a tree's match fills no column yet. Under a hash index it has left a request
   decided inside a placement map its host lends: that map names it alone, whatever the index

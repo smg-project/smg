@@ -92,7 +92,7 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A request that names its profile (`override: allowed`) through an SMG gateway or the stock controller. Neither hands the engine a name yet, and each refuses a document that writes the word. A host that links the library hands one with `InProcess::place_overriding`.
 - A `canary` under `pd-pair` or `epd`, or through the stock controller. A `canary` by `tenants` under a host that states no request's tenant: an SMG gateway states none yet. A `canary` on a `single` binding is decided in a host's own process, by `percent`, by `tenants` or by `header`. It stands beside a `shadow` on that binding, and in a document that matches on a fact of the request.
 - A canary profile that would read cached-block rows or a hash ring place of its own. A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
-- Two settings of `prefix-affinity`: `accounting_ttl_ms` and `spill.uncached_credit`.
+- One setting of `prefix-affinity`: `spill.uncached_credit`.
 - The record of sent prefixes on a standby. A standby starts with an empty record.
 - A word for a controller's answer the host gave up: one none of whose targets held, or one held past its dispatch deadline. The host's own engine decides such a request. `Asked::unavailable` reads `None` for it, as for a request the call does not ask, and both placements name a profile of the host's own.
 - The wire's `prompt_text`. A controller does not hash a foreign host's text yet. It answers such a request `Busy`, as before.
