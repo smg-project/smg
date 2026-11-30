@@ -522,7 +522,7 @@ fn text_the_scanner_cuts_before_a_marker_keeps_its_borrow_of_the_delta() {
 /// allocate today, delta by delta: the call's id and its start's events, the fragments the JSON
 /// syntax owns as the value grows, the close's events; the text cut before the opener is
 /// borrowed.
-const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [4, 4, 7, 2, 2];
+const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [4, 4, 6, 2, 2];
 
 /// A call opened at the end of a text delta, fed its arguments in three deltas and closed:
 /// what each delta allocates is the call's own (its id, its name, the fragments the syntax
@@ -579,5 +579,70 @@ fn a_call_boundary_allocates_the_calls_own_and_no_copy_of_the_cut_text() {
         ),
         "the output ends with its three calls counted: {:?}",
         out.as_slice()
+    );
+}
+
+/// The calls in each half of the long turn: enough for a cost that grows with the calls before
+/// a call to show, since the second half would then allocate three times what the first does.
+const LONG_TURN_HALF: usize = 256;
+
+/// A table whose header carries the call's id settles each id against the ids the output gave
+/// already, and a call costs the same wherever it stands in the turn: the engine holds those
+/// ids once, as a set. Copied to every call's reader, the list cost each call a copy of every
+/// id before it, and a turn of calls the square of their count.
+#[test]
+fn a_call_whose_header_carries_its_id_costs_the_same_late_in_a_long_turn() {
+    let table = Table::named("kimi_k2").expect("the table whose header carries the id");
+    let mut engine = Engine::new(table.format(), Declared::shared(tools()));
+    let mut out = Events::new();
+    engine
+        .feed(
+            Input::Prompt {
+                token_ids: &[],
+                text: "",
+            },
+            &mut out,
+        )
+        .expect("prompt");
+    black_box(out.drain());
+    allocations_for_delta(&mut engine, &mut out, "<|tool_calls_section_begin|>");
+    let call = |place: usize| {
+        format!(
+            "<|tool_call_begin|>functions.lookup_0:{place}<|tool_call_argument_begin|>\
+             {{\"key\": \"k7\"}}<|tool_call_end|>"
+        )
+    };
+    let mut half = |from: usize| -> usize {
+        (from..from + LONG_TURN_HALF)
+            .map(|place| allocations_for_delta(&mut engine, &mut out, &call(place)))
+            .sum()
+    };
+    let early = half(0);
+    let late = half(LONG_TURN_HALF);
+    assert!(
+        late <= early + early / 10,
+        "the second {LONG_TURN_HALF} calls of a turn allocated {late} times and the first \
+         {early}: what a call costs does not grow with the calls before it"
+    );
+    // The ids are the headers' own, so the set is what settled them: a call the reader gave a
+    // minted id would prove nothing about the ids the headers carry.
+    let last = call(2 * LONG_TURN_HALF);
+    let mut read = Events::new();
+    engine
+        .feed(
+            Input::Delta {
+                token_ids: &[],
+                text: &last,
+                spans: &[],
+            },
+            &mut read,
+        )
+        .expect("delta");
+    let suffix = format!(":{}", 2 * LONG_TURN_HALF);
+    assert!(
+        read.iter()
+            .any(|event| matches!(event, Event::ToolCallStart { id, .. } if id.ends_with(&suffix))),
+        "the call's id is its header's: {:?}",
+        read.as_slice()
     );
 }
