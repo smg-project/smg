@@ -1498,3 +1498,38 @@ async fn a_record_that_cannot_be_read_takes_no_late_result_without_an_atomic_che
         .expect("the record is still there");
     assert_eq!(stored.raw_response["status"], "cancelled");
 }
+
+/// A work that holds `N` bytes across its wait: its future is at least that
+/// large.
+async fn work_holding<const N: usize>() -> Result<(), Value> {
+    let room = [0u8; N];
+    tokio::task::yield_now().await;
+    std::hint::black_box(&room);
+    Ok(())
+}
+
+/// The size of the future a streamed background response's task runs over
+/// `work`.
+fn stream_task_size<F>(work: F) -> usize
+where
+    F: Future<Output = Result<(), Value>>,
+{
+    let registry = Arc::new(BackgroundResponses::new(1));
+    let slot = registry.admit("resp_1").unwrap();
+    let task = BackgroundStream::new(slot).run(storage(), None, work);
+    size_of_val(&task)
+}
+
+#[test]
+fn a_streams_task_holds_its_work_once() {
+    // The work lies in a block of its own and the task holds a pointer to
+    // it, whatever the work's size. Handed on by value through the
+    // lifecycle, the task held room for the work at every step.
+    let (small, large) = (work_holding::<1024>(), work_holding::<8192>());
+    assert!(size_of_val(&large) >= 8192);
+    assert_eq!(
+        stream_task_size(small),
+        stream_task_size(large),
+        "the task of a streamed background response does not grow with its work"
+    );
+}
