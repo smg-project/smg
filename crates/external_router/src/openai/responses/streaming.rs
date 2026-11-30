@@ -1615,8 +1615,16 @@ pub(super) fn handle_streaming_with_tool_interception(
 
         // The loop's end, answered or stopped at the tool-call allowance: the
         // final response once, shaped once, the terminal event from it, the
-        // same value the record, the sentinel.
-        let mut final_response = match handler.accumulator.into_final_response() {
+        // same value the record, the sentinel. What the upstream said of a
+        // turn it ended unfinished is read by the end at a client's call
+        // alone: the stop at the tool-call limit leaves the status
+        // `completed` and names its own reason.
+        let accumulator = if end == ToolLoopEnd::ClientCall {
+            handler.accumulator
+        } else {
+            handler.accumulator.without_unfinished_outcome()
+        };
+        let mut final_response = match accumulator.into_final_response() {
             Some(resp) => resp,
             None => {
                 warn!("Final response unavailable; skipping synthetic completion event");

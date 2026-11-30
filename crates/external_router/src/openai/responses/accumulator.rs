@@ -123,6 +123,13 @@ impl StreamingResponseAccumulator {
         }
     }
 
+    /// The accumulator without what [`Self::keep_unfinished_outcome`] kept:
+    /// its fallback response reads `completed`.
+    pub fn without_unfinished_outcome(mut self) -> Self {
+        self.unfinished_outcome.clear();
+        self
+    }
+
     /// Whether the stream carried its `response.completed`.
     pub fn is_completed(&self) -> bool {
         self.completed_response.is_some()

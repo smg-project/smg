@@ -981,6 +981,10 @@ const COMPLETED_WITH_BOTH_CALLS: &str = "event: response.completed\ndata: {\"typ
 const EMPTY_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
                                \"response.function_call_arguments.done\",\"sequence_number\":2,\
                                \"item_id\":\"fc_1\",\"output_index\":0}";
+/// [`EMPTY_CALL_DONE`] for the call of [`LATER_CALL_ADDED`].
+const LATER_EMPTY_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
+                                     \"response.function_call_arguments.done\",\
+                                     \"sequence_number\":7,\"item_id\":\"fc_3\",\"output_index\":2}";
 
 /// What the stub upstream of [`a_turn_cut_behind_its_first_call`] does
 /// behind the first complete call of its tool turn.
@@ -1027,6 +1031,11 @@ enum Cut {
     /// [`Cut::ClientCall`] with a terminal event that ends the turn
     /// unfinished behind the closed call for `app_fn`.
     ClientCallThenTerminal(&'static str),
+    /// A later call of the session opens behind the first call, an empty
+    /// `function_call_arguments.done` event leaves it waiting for its
+    /// closing item, and the turn then ends unfinished with the given
+    /// terminal event: the call is handed over at that event.
+    WaitingCallThenTerminal(&'static str),
     /// The request declares `app_fn` itself; a call for it opens behind
     /// the first call and still streams when a later call of the session
     /// is streamed whole; the stream then breaks.
@@ -1156,6 +1165,11 @@ async fn a_limited_turn_cut_behind_its_first_call(
             ][..],
         ]
         .concat(),
+        Cut::WaitingCallThenTerminal(event) => [
+            &first_call[..],
+            &[LATER_CALL_ADDED, LATER_EMPTY_CALL_DONE, event][..],
+        ]
+        .concat(),
         Cut::OpenClientCallThenWholeCall => [
             &first_call[..],
             &[
@@ -1218,7 +1232,8 @@ async fn a_limited_turn_cut_behind_its_first_call(
                     | Cut::ClientCall
                     | Cut::ClientCallListed
                     | Cut::ClientCallListedWithoutId
-                    | Cut::ClientCallThenTerminal(_) => head.boxed(),
+                    | Cut::ClientCallThenTerminal(_)
+                    | Cut::WaitingCallThenTerminal(_) => head.boxed(),
                 }
             };
             async move {
@@ -1766,6 +1781,53 @@ fn a_fallback_response_keeps_what_the_upstream_said_of_an_unfinished_turn() {
     ));
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["error"]["code"], "server_error");
+}
+
+/// Only the end at a client's call reads what the upstream said of an
+/// unfinished turn. A call that waits for its closing item is handed over
+/// at the terminal event that ends the turn unfinished; with the tool-call
+/// allowance spent, the stop at the limit builds the final response from
+/// that turn and keeps the outcome the stop writes.
+#[tokio::test]
+async fn a_limited_turn_the_upstream_ends_unfinished_reads_the_limit_stops_outcome() {
+    use serde_json::json;
+
+    use crate::{
+        openai::responses::accumulator::StreamingResponseAccumulator, test_support::http_client,
+    };
+
+    const FAILED_WITH_ERROR: &str = "event: response.failed\ndata: {\"type\":\"response.failed\",\
+        \"sequence_number\":5,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\
+        \"created_at\":1,\"model\":\"m\",\"status\":\"failed\",\"error\":{\"code\":\
+        \"server_error\",\"message\":\"the upstream failed\"},\"output\":[]}}";
+
+    let mut accumulator = StreamingResponseAccumulator::new();
+    accumulator.ingest_event(
+        Some("response.created"),
+        r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}"#,
+    );
+    accumulator.keep_unfinished_outcome(&json!({
+        "type": "response.failed",
+        "response": { "status": "failed", "error": { "code": "server_error" } }
+    }));
+    let response = accumulator
+        .without_unfinished_outcome()
+        .into_final_response()
+        .expect("a fallback response");
+    assert_eq!(response["status"], "completed");
+    assert!(response.get("error").is_none());
+
+    let (_, text) = a_limited_turn_cut_behind_its_first_call(
+        Cut::WaitingCallThenTerminal(FAILED_WITH_ERROR),
+        Some(1),
+        http_client(),
+    )
+    .await;
+    assert!(
+        text.contains(r#""incomplete_details":{"reason":"max_tool_calls"}"#),
+        "{text}"
+    );
+    assert!(!text.contains("the upstream failed"), "{text}");
 }
 
 /// A call whose `function_call_arguments.done` event carried no arguments
