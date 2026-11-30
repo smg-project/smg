@@ -675,7 +675,9 @@ impl<'a> PairLists<'a> {
             // name, and are written at rest where the prefills' are.
             let mut decode_live = live.counted_under(decode_key);
             // Each side is asked by its draw where some binding's pair
-            // draws (one byte of the engine, asked first) in this kind of
+            // draws (one byte of the engine, asked first), the decision is
+            // the pair's first (a decode asked again is no draw's, and
+            // leaves at that one test, ahead of the word), in this kind of
             // decision over lists of a pair's floor and of one partner
             // class a side, for a request with no session key, column,
             // named rows or number beside no places, and no draw over
@@ -700,6 +702,7 @@ impl<'a> PairLists<'a> {
             // writes the records its draw asks about.
             let mut read = None;
             if spec.engine().pairs_drawn()
+                && held.is_none()
                 && PoolRecords::pair_drawn_now(
                     spec.engine(),
                     live.rests(),
@@ -708,7 +711,6 @@ impl<'a> PairLists<'a> {
                     cx,
                     self.classes,
                 )
-                && held.is_none()
                 && said.is_none()
                 && facts.tried.is_empty()
                 && cx.excluded.is_empty()
