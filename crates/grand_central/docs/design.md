@@ -4361,7 +4361,9 @@ one host that overlap. No option names a gateway.
 
 A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does. The task on
 the registry's events submits the load, from the row's labels or the gateway's own tokenizer
-path.
+path. The gateway opens no cache-event stream to such a worker: a registration's steps open one,
+and the list does not. Under `cache_aware` the engine then reads only the prefixes this gateway
+sent it.
 
 Of the list itself four things are not built. The dial is plain. Under TLS the contract holds
 the name to the certificate's subject, and the change that brings TLS settles the name there.
