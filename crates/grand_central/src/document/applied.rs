@@ -102,6 +102,9 @@ pub struct AppliedSpec {
     /// Whether a hash ring keyed by a prefix alone reads those hashes
     /// ([`Self::hashes_keyed_on_rings_alone`]).
     rings_alone: bool,
+    /// Whether nothing reads a block of a request
+    /// ([`Self::reads_no_block`]).
+    no_block: bool,
     /// The document's `view.max_block_hashes`: no read is past it.
     max_block_hashes: u32,
     /// The view's block size: a request that names none is counted by it.
@@ -205,6 +208,10 @@ impl AppliedSpec {
                 .bindings
                 .iter()
                 .all(|binding| binding.shadow.is_none());
+        // A stage can read what the workers hold of a request and declare
+        // none of its hashes: the lookup that names a request's holders
+        // then reads the size of one block, whatever the depth says.
+        let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
         Self {
             engine,
             #[cfg(feature = "in-process")]
@@ -217,6 +224,7 @@ impl AppliedSpec {
             depth: depth.read,
             named_alone: depth.by_stage == HashDepth::Unread,
             rings_alone,
+            no_block,
             signal_columns,
             max_block_hashes: document.view.max_block_hashes,
             block_size: Gates::of(None, None, document.view.block_size).block_size,
@@ -320,6 +328,7 @@ impl AppliedSpec {
             depth: HashDepth::Unread,
             named_alone: true,
             rings_alone: false,
+            no_block: true,
             signal_columns: Arc::default(),
             max_block_hashes: ViewSpec::default().max_block_hashes,
             block_size: Gates::default().block_size,
@@ -568,18 +577,24 @@ impl AppliedSpec {
         self.rings_alone
     }
 
-    /// Whether nothing under this generation reads a block hash of a
-    /// request: no stage declares the hashes and no lookup reads them, so
-    /// [`Self::block_hashes_read`] answers `0` for every kind and size.
-    /// The engine's own call then makes no hashes' value of a request's
-    /// prompt and looks up no model's block size for it: it writes the
-    /// prompt's sizes into the request's facts, and no size of a block.
+    /// Whether nothing under this generation reads a block of a request:
+    /// no stage declares the hashes, so [`Self::block_hashes_read`]
+    /// answers `0` for every kind and size, and no stage reads what the
+    /// workers hold of a request. A stage can read that and declare no
+    /// hash: the lookup that names a request's holders then counts the
+    /// request's blocks by the size of one. Both are asked of every
+    /// profile's stages, live and shadow, a plugin's row among them: the
+    /// engine's needs fold them all in, as the depth does, so a shadow
+    /// needs no test of its own here. The engine's own call makes
+    /// no hashes' value of a prompt no block of which is read and looks up
+    /// no model's block size for it: it writes the prompt's sizes into the
+    /// request's facts, and no size of a block.
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine's own placing call reads it")
     )]
     pub(crate) const fn reads_no_block(&self) -> bool {
-        matches!(self.depth, HashDepth::Unread)
+        self.no_block
     }
 
     /// What the host must feed under this generation

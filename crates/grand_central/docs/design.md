@@ -2433,12 +2433,13 @@ The stage's own ring keys a request by its block hashes. A request that states a
 ring is keyed by none, so the one call hashes no block of it: a single request, under a document
 where no other stage reads the hashes or what the workers hold of a request, and no binding names
 a shadow.
-
-Under a document no stage of which declares a request's hashes, the one call makes no value of
-them. It writes the prompt's sizes into the request's facts and looks up no model's block size:
-such a request states a block size of `0`, which reads the view's.
 The items of an encode request are placed on that one ring too, each by its own text, where the
 encode profile's ring stage reads it.
+
+Under a document no stage of which declares a request's hashes, and none of which reads what the
+workers hold of it, the one call makes no value of them. It writes the prompt's sizes into the
+request's facts and looks up no model's block size: such a request states a block size of `0`,
+which reads the view's.
 
 A pair is lent the one ring for its two lists, and where its two sides read it by one word, one
 list of places is both sides'. Where they read it by two forms, or cut a prompt at two depths, each

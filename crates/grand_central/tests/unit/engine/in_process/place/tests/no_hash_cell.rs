@@ -193,6 +193,133 @@ fn a_request_under_a_document_that_reads_blocks_is_made_as_before() {
     }
 }
 
+/// A stage that reads what the workers hold of a request and declares none
+/// of its hashes, as a host's own stage and a plugin's row can. It orders
+/// nothing.
+#[derive(Debug)]
+struct Holds;
+
+impl Lifecycle for Holds {}
+
+impl Scorer for Holds {
+    fn name(&self) -> &'static str {
+        "reads-holders"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(0.0);
+        TieBand::NORMALIZED
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            affinity: true,
+            ..Needs::default()
+        }
+    }
+}
+
+/// A host that knows one block size for every model: four tokens, which
+/// is not the view's.
+struct Learned;
+
+impl CacheIndexes for Learned {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        None
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        Some(4)
+    }
+}
+
+/// A stage can read what the workers hold of a request and declare none of
+/// its hashes: the stock `warmup-slice` does, and a host's own stage can.
+/// The lookup that names a request's holders counts the request's blocks
+/// by the size of one for such a stage. Under a document whose stages
+/// declare no hashes and one of which reads the holders, a request is made
+/// as before, field for field: the cell is filled, and the size of a block
+/// is its model's size of record, which is not the view's. The stage is
+/// the stock slice as a profile's one scorer, the slice in a shadow profile
+/// alone under a live profile that reads no block, and a host's own stage
+/// beside a preset that reads none.
+#[test]
+fn a_request_under_a_document_that_reads_what_workers_hold_is_made_as_before() {
+    let mut sliced = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    sliced.generation = 1;
+    for profile in sliced.profiles.values_mut() {
+        profile.score = vec!["warmup-slice".into()];
+    }
+    let slice = sliced.profiles.values().next().cloned();
+    let mut shadowed = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    shadowed.generation = 1;
+    shadowed
+        .profiles
+        .insert("slice".into(), slice.expect("the sliced profile"));
+    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("slice".into()));
+    let mut stages = StageRegistry::builtin();
+    let added = stages.scorer("reads-holders", || Box::new(Holds));
+    added.expect("a free name");
+    let mut held = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    held.generation = 1;
+    for profile in held.profiles.values_mut() {
+        profile.score.push("reads-holders".into());
+    }
+    let held = AppliedSpec::validate_in(&held, &stages, &[]);
+    let held = InProcess::new(held.expect("the document validates"));
+    let engines = [
+        ("warmup-slice alone", engine_of(&sliced)),
+        ("warmup-slice in a shadow alone", engine_of(&shadowed)),
+        ("a stage that reads holders", held),
+    ];
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ids: Vec<u32> = (500..800).collect();
+    let text: String = (0..300).map(|at| format!("{at:04}")).collect();
+    for (name, engine) in engines {
+        engine.affinity.set_indexes(Arc::new(Learned));
+        let engine = hosted(engine);
+        let spec = engine.standing_spec();
+        let needs = spec.needs();
+        let hashes = needs.token_hashes || needs.text_hashes;
+        assert!(needs.affinity && !hashes, "{name}: holders, no hashes");
+        assert!(!spec.reads_no_block(), "{name}");
+        assert_ne!(spec.block_size(), 4, "{name}: the view's size");
+        for (tokens, text) in prompts(&ids, &text) {
+            let said = format!("{name}, ids {}, text {}", tokens.is_some(), text.is_some());
+            let request = PlaceRequest {
+                prompt: Prompt {
+                    tokens,
+                    text,
+                    seeds: SEEDS,
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let call = Call::default();
+            let made = Made::asked(engine.loaded(), &request, &call);
+            let facts = made.make(spec).facts;
+            let value = PromptHashes::under_document(spec, Some(4), tokens, text, SEEDS);
+            let before = by_value(&value, tokens, text);
+            assert_eq!(
+                beside_the_block_size(&facts),
+                beside_the_block_size(&before),
+                "{said}"
+            );
+            assert_eq!(facts.block_hashes, before.block_hashes, "{said}");
+            assert_eq!(facts.block_size, before.block_size, "{said}");
+            let prompted = tokens.is_some() || text.is_some();
+            assert_eq!(call.hashes.get().is_some(), prompted, "{said}: the cell");
+            assert_eq!(facts.block_size > 0, prompted, "{said}: a block's size");
+            // Token ids are counted by the model's size of record, which
+            // a size of `0` would read as the view's.
+            if tokens.is_some() {
+                assert_eq!(facts.block_size, 4, "{said}: the size of record");
+            }
+        }
+    }
+}
+
 /// A document put in force turns the word for the next request made: under
 /// one that reads no block a request states no size of a block and fills no
 /// cell, under one that reads blocks it is hashed, and under the next that
