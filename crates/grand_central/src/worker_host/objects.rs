@@ -26,12 +26,13 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use smg_worker::{
-    connection::engine::EngineConnector,
+    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
     identity::basic::Worker,
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
-    worker::WorkerStatus as ObjectStatus,
+    worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
+use tracing::warn;
 
 #[cfg(feature = "in-process")]
 use super::found::pairing_descriptor;
@@ -302,6 +303,10 @@ pub struct Objects<G> {
     /// it finds, where the host handed one
     /// ([`Self::with_found_credential`]).
     found: Option<String>,
+    /// The HTTP clients the object of a worker the host's own discovery
+    /// found dials with, where the host handed them
+    /// ([`Self::with_found_http_clients`]).
+    found_clients: Option<Arc<WorkerHttpClientCache>>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
     /// The overload thresholds an object built from an engine's row states
@@ -398,6 +403,7 @@ impl<G: Generation> Objects<G> {
             registry,
             connector: None,
             found: None,
+            found_clients: None,
             host_local_unchecked: false,
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
@@ -464,14 +470,24 @@ impl<G: Generation> Objects<G> {
         self
     }
 
-    /// The credential the object of a row takes, where `maker` made the
-    /// row: the host's found credential for a row its own discovery made,
-    /// and none for a row of any other maker.
-    fn credential_of(&self, maker: &Registrant) -> Option<String> {
-        match maker {
-            Registrant::Provider(by) if by.provider() == DISCOVERY => self.found.clone(),
-            Registrant::Provider(_) | Registrant::Control => None,
-        }
+    /// Hand the object of each row the host's own discovery made
+    /// ([`DISCOVERY`]) its HTTP client from `clients`, when it is built:
+    /// one that presents the host's client identity and trusts its private
+    /// CAs. They are the host's own, read at its start, as its found
+    /// credential is ([`Self::with_found_credential`]). So a replica that
+    /// did not register a found row dials that row's worker with them all
+    /// the same, where it was started with the same files.
+    ///
+    /// A row of any other maker keeps the worker crate's own client. An
+    /// object takes its client at its build: one that stands keeps it.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands them")
+    )]
+    #[must_use]
+    pub(crate) fn with_found_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
+        self.found_clients = Some(clients);
+        self
     }
 
     /// Hand the holder the KV tables its rows' lanes are made in. The
@@ -877,8 +893,25 @@ impl<G: Generation> Objects<G> {
         if let Some(connector) = &self.connector {
             worker = worker.engine_connector(Arc::clone(connector));
         }
-        if let Some(credential) = self.credential_of(&row.maker) {
-            worker = worker.api_key(credential);
+        // What the host handed the holder for the rows its own discovery
+        // made: its found credential, and the clients such a worker is
+        // dialed with. A row of any other maker takes neither. A row
+        // states no pool and no HTTP version of its own.
+        if matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY) {
+            if let Some(credential) = &self.found {
+                worker = worker.api_key(credential.clone());
+            }
+            if let Some(clients) = &self.found_clients {
+                match clients.get(&HttpPoolConfig::default(), false) {
+                    Ok(client) => worker = worker.http_client(client),
+                    Err(reason) => warn!(
+                        worker = ?row.id,
+                        reason,
+                        "the HTTP client of a found worker was not built: its object dials with \
+                         the worker crate's own"
+                    ),
+                }
+            }
         }
         Arc::new(worker.build())
     }

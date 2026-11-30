@@ -202,9 +202,12 @@ fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() 
 
     for started_with in [Some(KEY), None] {
         let (store, log) = replica();
-        let key = started_with.map(str::to_owned);
+        let found = FoundDial {
+            credential: started_with.map(str::to_owned),
+            ..FoundDial::default()
+        };
         let overload = Config::DEFAULT_WORKER_OVERLOAD;
-        let objects = WorkerObjects::stating(Arc::clone(&store), overload, key).holder();
+        let objects = WorkerObjects::stating(Arc::clone(&store), overload, found).holder();
         let follower = Follower::new(Arc::clone(&store), log, Arc::clone(&objects));
         follow(&follower, &led, Instant::now());
         let key_at = |url: &str| {

@@ -7,7 +7,7 @@ mod lead;
 mod load_monitor;
 mod prober;
 
-pub(crate) use holder::WorkerObjects;
+pub(crate) use holder::{FoundDial, WorkerObjects};
 pub(crate) use lead::ElectedLead;
 pub(crate) use load_monitor::LoadMonitor;
 pub(crate) use prober::Prober;

@@ -155,9 +155,10 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
 | `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. |
 | `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | The key the controller calls discovered workers with, or a file that holds it alone: see [the worker key](#the-worker-key). |
+| `--client-cert-path`, `--client-key-path`, `--ca-cert-paths` | none | A client certificate, its key and CA certificates, as PEM files, for the dial of discovered workers: see [the client identity](#the-client-identity). |
 | `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | Kubernetes: the label selectors of encode, prefill and decode pods. Under any provider they select the roles too. |
 
-- The check interval is refused with no provider. So is a key flag.
+- The check interval is refused with no provider. So is a key flag, and so is a flag of the client identity.
 - The file and Consul providers refuse a record outside the selected roles. Slurm refuses job names that do not fit them.
 
 ### Kubernetes
@@ -223,6 +224,19 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - Start every replica with the same key. A standby builds the object of each found worker's row with the key its own start gave. So the replica that takes the lead calls those workers with it at once, and registers none again.
 - A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls. While such a replica leads, the load polls of those workers fail and no new one is registered.
 
+### The client identity
+
+- `--client-cert-path` and `--client-key-path` name a client certificate and its key, as PEM files. They come together: one alone is refused.
+- `--ca-cert-paths` names CA certificates, as PEM files. It takes several paths, and the flag repeats.
+- The files are read once, at the start, and only when a provider is selected. A flag of them with no provider is refused.
+- A file that cannot be read and an empty one are refused at the start, under the flag that names the file, with its path. No PEM prints.
+- A CA file is held to its kind there. One that holds no certificate, or a certificate that does not read, is refused under `--ca-cert-paths` with its path.
+- A certificate and a key that make no identity are refused at the start, under `--client-cert-path`.
+- The controller dials every worker its discovery finds over HTTP with them. It presents the certificate, and it verifies the worker's certificate against the CAs beside the roots of the host's trust store.
+- A registration's dials carry them, and so do the health probes and the load polls behind it. A gRPC worker's channel is clear text and takes neither. A worker that a `RegisterWorker` call registered is dialed without them.
+- Start every replica with the same files, as with the worker key. A standby builds the object of each found worker's row with a client that holds what its own start gave.
+- A replica started without them dials found workers without them. A worker that requires mTLS refuses those dials: while such a replica leads, the probes of those workers fail and no new one is registered.
+
 ### What a pass writes
 
 - A registration runs a gateway's registration steps on the worker. It then writes the worker's row as provider `discovery`, under the term the replica leads.
@@ -237,8 +251,8 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 
 ### What a pass does not register
 
-- The controller dials a found worker with no client identity and no CA of its own, and no flag sets either.
-- A worker that requires mTLS is never registered: every probe of it fails. So does every probe of a worker under a private CA that the host's trust store does not hold.
+- A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
+- So does every probe of a worker under a private CA that no `--ca-cert-paths` file and no root of the host's trust store holds.
 - A worker whose row another maker holds is not the provider's. A `RegisterWorker` call's row is one such.
 - Where a source lists that worker too, a pass can ask its registration again. Such a registration writes nothing: the row stays its maker's.
 

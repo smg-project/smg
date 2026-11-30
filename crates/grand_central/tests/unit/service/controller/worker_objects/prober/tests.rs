@@ -17,7 +17,7 @@ use super::{super::lead::tests::lasting, *};
 use crate::{
     engine::view::{WireModes, WorkerId},
     service::{
-        controller::Config,
+        controller::{worker_objects::FoundDial, Config},
         elector::{ElectError, Elector},
     },
     store::{
@@ -90,7 +90,7 @@ impl Replica {
             Arc::clone(&store),
             dials,
             Config::DEFAULT_WORKER_OVERLOAD,
-            None,
+            FoundDial::default(),
         ));
         let elector = Elector::alone("replica", lasting())?;
         let prober = Arc::new(Prober::new(Arc::clone(&workers), elector.fence()));

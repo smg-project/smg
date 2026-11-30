@@ -106,6 +106,6 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - The audit mode of the apply call.
 - `StepDown` to a named successor. The election hands the lease to no named replica, and the call answers a name as not served.
 - Flags for the timing of a discovery registration, and a found worker's cache-event word written again at an apply.
-- A client identity and a private CA for the dial of a found worker.
+- TLS on a gRPC worker's channel. The channel is clear text, so the client identity and the private CAs of a controller's start reach its HTTP workers alone.
 - A registration that ends ahead of its dial where another maker holds the worker's row.
 - A gateway that asks a standalone controller for its decisions.
