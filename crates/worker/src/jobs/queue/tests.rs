@@ -264,6 +264,192 @@ async fn a_claim_dropped_before_its_slot_leaves_no_pending_record() {
     drop(held);
 }
 
+/// A job that can run a hook while it is placed among the kept jobs:
+/// between its caller's refused claim and that caller's take of the next
+/// kept job, where only another thread could otherwise act. A job that is
+/// no removal is of another kind: its end leaves a removal's claim alone.
+#[derive(Clone)]
+struct Hooked {
+    name: &'static str,
+    removal: bool,
+    at_merge: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl QueueJob for Hooked {
+    const REGISTRATION_TYPE: &'static str = "Other";
+
+    fn job_type(&self) -> &'static str {
+        if self.removal {
+            "Removal"
+        } else {
+            "Other"
+        }
+    }
+
+    fn key(&self) -> &str {
+        "one-key"
+    }
+
+    fn shown_key(_job_type: &str, key: &str) -> String {
+        key.to_string()
+    }
+
+    fn is_removal(&self) -> bool {
+        self.removal
+    }
+
+    fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
+        if let Some(at_merge) = &newer.at_merge {
+            at_merge();
+        }
+        Err((held, newer))
+    }
+}
+
+/// A holder of another kind in flight and the removal `x` kept behind it.
+/// Returns the removal `y`, whose placing removes the key's status entry as
+/// the holder's end write would: the caller that submits `y` then takes `x`,
+/// the first job kept.
+async fn kept_x_and_hooked_y(
+    queue: &JobQueue<Script<Hooked>>,
+    started: &mut mpsc::UnboundedReceiver<Hooked>,
+) -> Hooked {
+    let plain = |name, removal| Hooked {
+        name,
+        removal,
+        at_merge: None,
+    };
+    assert_eq!(
+        queue.submit_or_defer(plain("holder", false)).await,
+        Ok(true)
+    );
+    assert_eq!(next(started).await.name, "holder");
+    assert_eq!(queue.submit_or_defer(plain("x", true)).await, Ok(false));
+    let statuses = queue.status_map.clone();
+    Hooked {
+        name: "y",
+        removal: true,
+        at_merge: Some(Arc::new(move || {
+            statuses.remove("one-key");
+        })),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slot() {
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Hooked>::new(false);
+    let y = kept_x_and_hooked_y(&queue, &mut started).await;
+    let held = queue.tx.reserve().await.unwrap();
+    let mut leaves = Box::pin(queue.submit_or_defer(y));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
+        .await
+        .is_err());
+    // A job of another kind holds the key when the caller leaves, as one
+    // submitted during the wait does: the holder, its record written back.
+    queue.status_map.insert(
+        "one-key".to_string(),
+        JobStatus::processing("Other", "one-key"),
+    );
+    drop(leaves);
+    drop(held);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .is_err(),
+        "x ran beside the job that holds its key"
+    );
+    // The holder ends: its end runs what is kept, x at the front.
+    release.send(()).unwrap();
+    assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
+    assert_eq!(next(&mut started).await.name, "y");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_job_runs_when_the_job_in_flight_ended_before_its_taker_left() {
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Hooked>::new(false);
+    let y = kept_x_and_hooked_y(&queue, &mut started).await;
+    let held = queue.tx.reserve().await.unwrap();
+    let mut leaves = Box::pin(queue.submit_or_defer(y));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
+        .await
+        .is_err());
+    // The holder ends while the caller waits for a slot: its end finds the
+    // key claimed and runs none of the kept jobs.
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .is_err(),
+        "the holder's end ran a kept job past the claim"
+    );
+    drop(leaves);
+    // No job is left to run what is kept: the put-back starts their turn.
+    assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
+    assert_eq!(next(&mut started).await.name, "y");
+    drop(held);
+}
+
+#[test]
+fn a_kept_job_put_back_where_no_runtime_is_entered_stays_at_the_front() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (queue, leaves, _held) = runtime.block_on(async {
+        let ScriptQueue {
+            host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Hooked>::new(false);
+        let y = kept_x_and_hooked_y(&queue, &mut started).await;
+        let held = queue.tx.clone().reserve_owned().await.unwrap();
+        let taker = queue.clone();
+        let mut leaves = Box::pin(async move { taker.submit_or_defer(y).await });
+        assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
+            .await
+            .is_err());
+        (queue, leaves, (host, started, release, held))
+    });
+    // The caller's future is dropped outside the runtime: no task can take
+    // up the turn of the kept jobs, and they wait for the next job's end.
+    drop(leaves);
+    let kept = queue.kept.get("one-key").expect("x and y are kept");
+    let names: Vec<_> = kept.removals.iter().map(|job| job.name).collect();
+    assert_eq!(names, ["x", "y"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_job_runs_once_when_the_caller_that_took_it_submits_it() {
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Hooked>::new(false);
+    let y = kept_x_and_hooked_y(&queue, &mut started).await;
+    assert_eq!(queue.submit_or_defer(y).await, Ok(true));
+    assert_eq!(next(&mut started).await.name, "x");
+    assert_eq!(next(&mut started).await.name, "y");
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .is_err(),
+        "x ran twice"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_job_calls_the_hosts_failed_hook_before_its_status_turns_terminal() {
     let ScriptQueue {
