@@ -554,6 +554,12 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>> {
+        // A count of 0 lists no item. The walk below tests the count behind each
+        // push, so it would never end on a count of 0 and would list every item.
+        if params.limit == 0 {
+            return Ok(Vec::new());
+        }
+
         let store = self.inner.read();
         let Some(map) = store.links.get(conversation_id) else {
             return Ok(Vec::new());
