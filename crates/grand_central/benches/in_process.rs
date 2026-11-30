@@ -495,6 +495,15 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // A pair of a session that comes back, under the rule a gateway's
+    // routing settings write for the sticky override: the rule places both
+    // sides and keeps the pair from their profiles.
+    Cell {
+        name: "pair_sessions",
+        document: pair::kept,
+        request: pair::returning,
+        ..Cell::PLAIN
+    },
     // A pair under a sessions rule whose decode is asked for once its
     // session's key has ended. Each turn's session is new, so the call
     // claims its decode and dates that claim by the pair's lease.
@@ -503,6 +512,15 @@ const CELLS: &[Cell] = &[
         document: pair::sessions,
         request: pair::session_later,
         words: pair::call_claims,
+        ..Cell::PLAIN
+    },
+    // The pair of `pair_sessions` under the document of three sides: what
+    // the rule's pair pays for a side it does not use, counted against that
+    // cell, the same two sides and the same rule under the pair plan.
+    Cell {
+        name: "pair_sessions_three_sided",
+        document: pair::kept_three_sided,
+        request: pair::returning,
         ..Cell::PLAIN
     },
     Cell {

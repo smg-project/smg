@@ -469,7 +469,8 @@ pub(super) fn written_with<'a>(
     // many routers had its own document alone: its rings keep their blocks
     // too, so the single binding costs it no document that was taken. The
     // sticky override changes none of this: its rule reads no block, so
-    // the plan of two families keeps under it the size it has without it.
+    // the plan of three sides keeps under it the size it has without it,
+    // and so does the plan of two families where that one stands.
     let encode_mode = matches!(config.mode, ModeSettings::EncodePrefillDecode { .. });
     if !config.enable_igw || encode_mode {
         rings_keep_their_blocks(shared.block_size, &bound)?;
@@ -930,7 +931,8 @@ struct Bound {
     /// that side where the pair's other side runs another policy.
     manual_side: Option<&'static str>,
     /// The plan has an encode side. No session rule places an item, so
-    /// the manual policy's rule places the plan's other sides alone.
+    /// the manual policy's rule and the sticky override's each place the
+    /// plan's other sides alone.
     encode_side: bool,
     /// The sides whose keyed requests the sticky override places
     /// ([`override_places`]), by name. With the override on, a side that
@@ -1033,6 +1035,10 @@ impl Bound {
     /// by its own profile, as the gateway's own routing places each side
     /// by its own policy. Beside a side the sticky override places, one
     /// manual side is refused: a binding holds one rule.
+    ///
+    /// The sticky override's rule places the sides the override places,
+    /// and never an encode side either: a single request's side, or a
+    /// pair's, with an encode side ahead of them or with none.
     fn write(
         self,
         config: &RoutingSettings,
@@ -1048,16 +1054,6 @@ impl Bound {
                 within_a_block(key, config)?;
             }
             if !self.overridden.is_empty() {
-                // The settings write the override's rule for a single
-                // request and for a pair. Under a plan with an encode side
-                // they write none yet.
-                if sides > 2 {
-                    return Err(unsupported(
-                        "routing_key_override.enabled",
-                        true,
-                        "the sticky sessions' rule places a single request or the two sides of a pair, and this plan has an encode side",
-                    ));
-                }
                 // The gateway's sticky map places a role at a time. It
                 // asks the role's policy, and leaves the role to one
                 // that keeps the key's handling to itself: `manual` and
@@ -1067,7 +1063,12 @@ impl Bound {
                 // with one such side is refused below. Beside a side
                 // under `consistent_hashing` the rule names the side
                 // the override places, and covers it alone.
-                let named = (self.overridden.len() < sides).then(|| {
+                //
+                // The map has no role for an encoder, so the rule
+                // places every side of the plan but an encode side, as
+                // the manual policy's does.
+                let placed = sides - usize::from(self.encode_side);
+                let named = (self.overridden.len() < placed).then(|| {
                     self.overridden
                         .iter()
                         .map(|&side| side.to_owned())
@@ -1478,12 +1479,14 @@ const OVERRIDE_INFLIGHT_CAP: u16 = 2;
 ///   these settings write says so.
 ///
 /// The rule names no header: the binding's `routing_key` block lists the
-/// key's sources ([`key_sources`]). It stands on a single request's binding
-/// and on a pair's. A pair may hold one side under `consistent_hashing`,
-/// which keeps the key's handling to itself. The binding's rule then names
-/// the other side and covers it alone (`sessions.sides`, written where the
-/// binding is). A pair with that policy on both sides gets no rule, and
-/// one with a `manual` side beside a side the override places is refused.
+/// key's sources ([`key_sources`]). It stands on a single request's
+/// binding, on a pair's, and on a binding of three sides, where it places
+/// the pair's two sides and no item. A pair may hold one side under
+/// `consistent_hashing`, which keeps the key's handling to itself. The
+/// binding's rule then names the other side and covers it alone
+/// (`sessions.sides`, written where the binding is), under either plan. A
+/// pair with that policy on both sides gets no rule, and one with a
+/// `manual` side beside a side the override places is refused.
 fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettingsError> {
     let sticky = &config.routing_key_override;
     let (ttl_s, sweep_s) = pin_times(

@@ -38,6 +38,29 @@
 //! that a gateway's ring walks in that order: no row records a ring's
 //! order, and that proof is the gateway's, with its recorder.
 //!
+//! A row under the sticky routing-key override states the sticky map's
+//! `assignment`, and a request of it the routing key its header carries.
+//! The gateway's sticky map places each side of the pair under that key
+//! and no encoder: it asks the encode policy itself, with each item's own
+//! key (`PolicyRegistry::select_worker_for_model` in
+//! `model_gateway/src/policies/registry.rs`; `encode_selection_over` and
+//! `assign_encode_workers` in
+//! `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
+//! Such a row replays through the one call of a host in process
+//! ([`InProcess::place`]), under the engine of the document a gateway's
+//! routing settings give for it ([`RoutingSettings::policy_document`]):
+//! the encode mode with the row's three policies, and the override on
+//! with the row's assignment. A request's key travels as its header, and
+//! a request that states `loads` writes them on the worker objects first.
+//! Each placement is told sent on both sides and then ended, as its host
+//! tells it. The pair replays pick for pick. An item's encoder replays
+//! pick for pick too, or on the ring as the encoder its key took first in
+//! the row, whatever routing key the requests carry. A row that places
+//! its items on the ring replays a second time, with a ring lent as the
+//! request's own and built from the row's answers: there an item is held
+//! to its recorded encoder, which the walk reaches first from the item's
+//! own key and from no routing key.
+//!
 //! A row records the handoff's form on its encoders. The gateway reads a
 //! prefill's form as it reads an encoder's, from the runtime, so a prefill
 //! here states the form its runtime's encoders state in the row.
@@ -60,15 +83,19 @@ use std::{sync::Arc, time::Instant};
 
 use serde::Deserialize;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{
+        AppliedSpec, Assignment, LoadMetricSetting, ModeSettings, PolicySettings, PolicySpec,
+        RoutingKeyOverrideSettings, RoutingSettings,
+    },
     engine::{
         fingerprint, Decision, EncodeClasses, EncodeItems, EncodeLists, EncodeMember, EncodePlaced,
-        EncoderFacts, FixedFacts, Identity, InProcess, LendsLists, LentList, ListCell,
-        PairAdmission, PairLists, PartnerClasses, Phase, Request as HostRequest, RequestFacts,
-        RequestMaker, WorkerLists,
+        EncoderFacts, FixedFacts, HeaderRead, Identity, InProcess, LendsLists, LentList, ListCell,
+        PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, Request as HostRequest,
+        RequestFacts, RequestMaker, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     store::{EncodeHandoff, EncodeOffer},
+    tracking::{Outcome as Ended, Side as Sent, TransportClass},
 };
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
@@ -161,6 +188,14 @@ struct Request {
     /// Each item is encoded on its own; without it a pushing runtime
     /// places the items as one key.
     fanout: bool,
+    /// The routing key the request's header carries, in a row under the
+    /// sticky routing-key override.
+    #[serde(default)]
+    key: Option<String>,
+    /// The requests the router holds on each prefill and on each decode,
+    /// from this request on.
+    #[serde(default)]
+    loads: Option<[Vec<u32>; 2]>,
 }
 
 impl Request {
@@ -209,6 +244,11 @@ struct Row {
     prefill_policy: String,
     decode_policy: String,
     encode_policy: String,
+    /// The sticky map's assignment, in a row under the sticky routing-key
+    /// override: in the spelling the gateway's configuration and this
+    /// crate's document share.
+    #[serde(default)]
+    assignment: Option<Assignment>,
     encoders: Vec<Encoder>,
     prefills: Vec<Prefill>,
     decodes: Vec<Decode>,
@@ -363,6 +403,18 @@ fn replay(row: &Row) -> Vec<String> {
             }
             Answer::Refused { .. } => {}
         }
+    }
+    if let Some(assignment) = row.assignment {
+        let sticky = |lent| decided_sticky(row, assignment, &classes, &of_encoders, lent);
+        found.extend(sticky(false));
+        if row.encode_policy != FEWEST {
+            found.extend(
+                sticky(true)
+                    .into_iter()
+                    .map(|why| format!("on a ring lent for the items: {why}")),
+            );
+        }
+        return found;
     }
     found.extend(decided(row, &classes, &of_encoders, false));
     // A row that places its items on the ring, a second time: with a ring
@@ -793,6 +845,224 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
     found
 }
 
+/// The header a request's routing key travels in.
+const HEADER: &str = "x-smg-routing-key";
+
+/// The document a gateway's routing settings give for a row under the
+/// sticky routing-key override: the encode mode with the row's three
+/// policies, the override on under the row's assignment, and every other
+/// setting at its default. The main policy is the recorder's, which no
+/// request of a row reads. Or the settings' refusal, in its own words.
+fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> {
+    let side = |policy: &str| match policy {
+        FEWEST => Ok(PolicySettings::PowerOfTwo {
+            load_metric: LoadMetricSetting::LeastRequests,
+        }),
+        "consistent_hashing" => Ok(PolicySettings::ConsistentHashing),
+        other => Err(format!("a policy this replay does not build: {other}")),
+    };
+    let settings = RoutingSettings {
+        policy: PolicySettings::Random,
+        mode: ModeSettings::EncodePrefillDecode {
+            encode_policy: Some(side(&row.encode_policy)?),
+            prefill_policy: Some(side(&row.prefill_policy)?),
+            decode_policy: Some(side(&row.decode_policy)?),
+        },
+        routing_key_override: RoutingKeyOverrideSettings {
+            enabled: true,
+            headers: vec![HEADER.into()],
+            eviction_interval_secs: 60,
+            max_idle_secs: 14_400,
+            assignment_mode: assignment,
+        },
+        ..RoutingSettings::default()
+    };
+    settings.policy_document().map_err(|err| err.to_string())
+}
+
+/// What of the answers of a row under the sticky routing-key override does
+/// not replay, request by request, through the one call of a host in
+/// process under the settings' own document ([`sticky_spec`]). With
+/// `lent`, each request whose answer placed keys states a ring built from
+/// that answer ([`ByAnswer`]) as its own, and every key is held to its
+/// recorded encoder.
+fn decided_sticky(
+    row: &Row,
+    assignment: Assignment,
+    classes: &EncodeClasses,
+    offers: &[EncodeOffer],
+    lent: bool,
+) -> Vec<String> {
+    let applied = sticky_spec(row, assignment)
+        .and_then(|spec| AppliedSpec::validate(&spec).map_err(|err| err.to_string()));
+    let applied = match applied {
+        Ok(applied) => applied,
+        Err(refusal) => return vec![format!("refused here: {refusal}")],
+    };
+    // The engine as a host holds it: for the life of the process.
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let ring = row.encode_policy != FEWEST;
+    let fleet = Fleet::of(row);
+    let of_encoders: Vec<EncoderFacts> = classes.encoder_facts(offers);
+    let prefill_classes: Vec<u32> = (0..row.prefills.len())
+        .map(|at| classes.prefill_class(at))
+        .collect();
+    let lists = EncodeLists::of(
+        PairLists::of(fleet.lent(0), fleet.lent(1), &fleet.partners, &Open),
+        fleet.lent(2),
+        &of_encoders,
+        &prefill_classes,
+    );
+    let place = |list: usize, worker: &Arc<dyn Worker>| {
+        let mut listed = fleet.lists[list].iter();
+        listed.position(|listed| Arc::ptr_eq(listed, worker))
+    };
+    // On the ring, the encoder each item's key took first in the row.
+    let mut owners: Vec<(&str, u32)> = Vec::new();
+    let mut found = Vec::new();
+    let answered = row.requests.iter().zip(&row.outcome.sequence);
+    for (at, (request, answer)) in answered.enumerate() {
+        if let Some(loads) = &request.loads {
+            for (list, loads) in fleet.lists.iter().zip(loads) {
+                for (object, &want) in list.iter().zip(loads) {
+                    while object.load() < want as usize {
+                        object.increment_load();
+                    }
+                    while object.load() > want as usize {
+                        object.decrement_load();
+                    }
+                }
+            }
+        }
+        let keys: Vec<Identity<'_>> = (request.items.iter())
+            .map(|item| Identity::plain(item))
+            .collect();
+        let digest = Identity::hashed(fingerprint(request.items.concat().as_bytes()));
+        // On a lent ring the answer's keys are the ring's, and the one key
+        // carries the text the gateway placed it by.
+        let of_answer = match answer {
+            Answer::Placed {
+                keys: placed_by,
+                encoders: recorded,
+                ..
+            } if lent && !placed_by.is_empty() => Some(ByAnswer {
+                keys: placed_by,
+                encoders: recorded,
+                listed: row.encoders.len(),
+            }),
+            _ => None,
+        };
+        let one_text = (of_answer.as_ref())
+            .filter(|ring| ring.keys != request.items.as_slice())
+            .and_then(|ring| ring.keys.first());
+        let mut items = EncodeItems::default();
+        items.keys = &keys;
+        items.one = match one_text {
+            Some(text) => Some(Identity::plain(text)),
+            None => (!request.fanout && !keys.is_empty()).then_some(digest),
+        };
+        items.references = request.references;
+        items.decode_images = request.decode_images;
+        let keyed;
+        let headers: &dyn HeaderRead = match &request.key {
+            Some(key) => {
+                keyed = [(HEADER, key.as_str())];
+                &keyed
+            }
+            None => &(),
+        };
+        let mut asked = PlaceRequest::of(MODEL, WorkerLists::Encode(lists));
+        asked.headers = headers;
+        asked.media.images = u16::from(request.images);
+        asked.ring = of_answer.as_ref().map(|ring| ring as &dyn LentRing);
+        asked.encode = Some(items);
+        let mut placement = match (engine.place(&asked), answer) {
+            (Ok(placement), Answer::Placed { .. }) => placement,
+            (Ok(_), Answer::Refused { name }) => {
+                found.push(format!("request {at}: refused as {name}, placed here"));
+                continue;
+            }
+            (Err(Unplaced::Shed { emptied_by, .. }), Answer::Refused { name }) => {
+                let here = refusal(emptied_by);
+                if here != name {
+                    found.push(format!(
+                        "request {at}: refused as {name}, replayed {here} (the stage {emptied_by})"
+                    ));
+                }
+                continue;
+            }
+            (Err(unplaced), _) => {
+                found.push(format!("request {at}: no placement: {unplaced:?}"));
+                continue;
+            }
+        };
+        let Answer::Placed {
+            prefill,
+            decode,
+            offered,
+            keys: placed_by,
+            encoders: recorded,
+            ..
+        } = answer
+        else {
+            continue;
+        };
+        let pair = (
+            place(0, &placement.worker),
+            placement
+                .decode
+                .as_ref()
+                .and_then(|decode| place(1, decode)),
+        );
+        if pair != (Some(*prefill), Some(*decode)) {
+            found.push(format!(
+                "request {at}: the pair of prefill {prefill} and decode {decode}, replayed {pair:?}"
+            ));
+        }
+        let one = *placed_by != request.items;
+        if placement.encoders.one() != one {
+            found.push(format!(
+                "request {at}: the items placed as one key: {one}, replayed {}",
+                placement.encoders.one()
+            ));
+        }
+        let here: Vec<u32> = (placement.encoders.workers().iter())
+            .filter_map(|encoder| place(2, encoder))
+            .filter_map(|at| u32::try_from(at).ok())
+            .collect();
+        let same = if ring && !lent {
+            // A ring's owner is not one identity in the gateway's ring and
+            // this crate's: a key is held to the encoders it was offered,
+            // and to the encoder it took first in the row.
+            here.len() == recorded.len()
+                && here.iter().all(|encoder| offered.contains(encoder))
+                && (placed_by.iter().map(String::as_str).zip(&here)).all(|(key, &encoder)| {
+                    match owners.iter().find(|(owned, _)| *owned == key) {
+                        Some(&(_, first)) => first == encoder,
+                        None => {
+                            owners.push((key, encoder));
+                            true
+                        }
+                    }
+                })
+        } else {
+            here == *recorded
+        };
+        if !same {
+            found.push(format!(
+                "request {at}: the encoders {recorded:?} of the offered {offered:?}, replayed {here:?}"
+            ));
+        }
+        for side in [Sent::Prefill, Sent::Decode] {
+            placement.sent(side);
+        }
+        for side in [Sent::Prefill, Sent::Decode] {
+            placement.ended(side, Ended::reported(200, TransportClass::Ok));
+        }
+    }
+    found
+}
+
 /// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
@@ -823,7 +1093,7 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
 /// names' order, so a copied row is its sheet's row under one renaming: the
 /// pair index's rule for a copied row holds these rows to that too.
 pub const INLINE: &str = r#"{
-  "recorded_from": "34d16e297798f0c08fee632191abecb64893122f",
+  "recorded_from": "ac4b6ec576dd12a6ee36f8a3f09285d0d926c52f",
   "policy": "encode_pair",
   "rows": [
     {

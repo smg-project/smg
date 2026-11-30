@@ -6445,22 +6445,21 @@ mod tests {
     }
 
     /// A gateway of many routers mounts this stage in every mode, and its
-    /// routing settings plan an encode side in each, with exceptions. A pair
-    /// mode whose main policy has no document plans its pair alone. Outside
-    /// the encode mode, a gateway whose sticky routing-key override places
-    /// a side of the pair (a regular configuration's sides run its main
-    /// policy) plans the pair and no encode side. Each such gateway answers
-    /// a request that carries items as a model with no encode plan. A
-    /// regular configuration names no side, so each side of its pair takes
-    /// the main policy, the manual one too. Started in the regular or in
-    /// the prefill-decode mode with Grand Central on, it places a request
-    /// that carries items as a gateway in the encode mode does: the pair's
-    /// prefill, and each item on the encoder that pairs with it. A request
-    /// with no item is placed as its pair alone. The
+    /// routing settings plan an encode side in each, with one exception. A
+    /// pair mode whose main policy has no document plans its pair alone,
+    /// and answers a request that carries items as a model with no encode
+    /// plan. A regular configuration names no side, so each side of its
+    /// pair takes the main policy, the manual one too. Started in the
+    /// regular or in the prefill-decode mode with Grand Central on, it
+    /// places a request that carries items as a gateway in the encode mode
+    /// does: the pair's prefill, and each item on the encoder that pairs
+    /// with it. A request with no item is placed as its pair alone. The
     /// stage refused such a request by name while no gateway handed the
     /// engine its three lists. Under the manual policy in the regular mode
     /// it was refused as a model with no plan, pair or encode, while the
-    /// settings planned that gateway's single requests alone.
+    /// settings planned that gateway's single requests alone. Under the
+    /// sticky routing-key override the settings keep the plan of three
+    /// sides, so round robin's rows run again with the override on.
     #[test]
     fn a_gateway_of_many_routers_places_an_encode_request_in_every_mode() {
         use crate::config::{
@@ -6501,18 +6500,32 @@ mod tests {
             decode_vision: false,
             image_fanout: items,
         };
-        for (policy, mode) in policies
+        // Each policy in each mode, and round robin again under the sticky
+        // routing-key override: the settings keep the plan of three sides
+        // there, and the manual policy takes no rule of the override.
+        let rows = policies
             .iter()
-            .flat_map(|policy| modes().map(|mode| (policy, mode)))
-        {
-            let config = RouterConfig {
+            .flat_map(|policy| modes().map(move |mode| (policy, mode, false)))
+            .chain(modes().map(|mode| (&policies[0], mode, true)));
+        for (policy, mode, sticky) in rows {
+            let mut config = RouterConfig {
                 mode,
                 policy: policy.clone(),
                 connection_mode: ConnectionMode::Grpc,
                 enable_igw: true,
                 ..RouterConfig::default()
             };
-            let said = format!("the {} mode under {}", config.mode_type(), policy.name());
+            config.routing_key_override.enabled = sticky;
+            let said = format!(
+                "the {} mode under {}{}",
+                config.mode_type(),
+                policy.name(),
+                if sticky {
+                    " and the sticky override"
+                } else {
+                    ""
+                }
+            );
             let model = "epd-pairing";
             let registry = ec_registry(
                 model,
@@ -7411,6 +7424,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The encode mode under the sticky routing-key override, with Grand
+    /// Central on. The stage hands the engine a request's headers with its
+    /// item, and the rule the routing settings write pins the pair by the
+    /// request's key: a key's requests keep one prefill and one decode, and
+    /// another key takes a pair of its own. Both sides run round robin,
+    /// which moves on between two requests it places. The classic sticky
+    /// map pins each role of the pair so and no encoder
+    /// (`PolicyRegistry::select_worker_for_model`). No classic policy is
+    /// made or asked.
+    #[test]
+    fn a_keyed_item_request_keeps_its_pair_under_the_sticky_override_and_the_engine() {
+        use smg_grand_central::document::AppliedSpec;
+
+        use crate::{
+            config::{
+                types::{RoutingKeyOverrideConfig, RoutingMode},
+                RouterConfig,
+            },
+            routers::common::placement::tests::engine_on,
+        };
+
+        let model = "epd-sticky";
+        let (vllm, cpu) = (RuntimeType::Vllm, "ECCPUConnector");
+        let config = RouterConfig {
+            mode: RoutingMode::EncodePrefillDecode {
+                encode_urls: vec![],
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            connection_mode: ConnectionMode::Grpc,
+            routing_key_override: RoutingKeyOverrideConfig {
+                enabled: true,
+                ..RoutingKeyOverrideConfig::default()
+            },
+            ..RouterConfig::default()
+        };
+        let policies =
+            PolicyRegistry::for_engine(config.policy.clone(), config.routing_key_override.clone());
+        let document = config
+            .policy_document()
+            .expect("the encode mode's document under the override");
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        engine_on(&policies, spec);
+        let fleet = [
+            (WorkerType::Encode, vllm, cpu, true),
+            (WorkerType::Prefill, vllm, cpu, true),
+            (WorkerType::Prefill, vllm, cpu, true),
+            (WorkerType::Prefill, vllm, cpu, true),
+            (WorkerType::Decode, vllm, cpu, true),
+            (WorkerType::Decode, vllm, cpu, true),
+            (WorkerType::Decode, vllm, cpu, true),
+        ];
+        let stage = WorkerSelectionStage::new(
+            named_fleet(model, 9520, &fleet),
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let pair_of = |key: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-smg-routing-key", key.parse().unwrap());
+            let inputs = PlacementInputs {
+                headers: Some(&headers),
+                ..PlacementInputs::default()
+            };
+            let (encoders, prefill, decode, _) = stage
+                .select_encode_prefill_decode_workers(
+                    model,
+                    inputs,
+                    &[vec![1]],
+                    one_image(false),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("the EPD set is selected for {key}"));
+            assert_eq!(encoders.len(), 1, "{key}");
+            (prefill.url().to_owned(), decode.url().to_owned())
+        };
+        let first = pair_of("talk-1");
+        for _ in 0..3 {
+            assert_eq!(pair_of("talk-1"), first, "a key's requests keep its pair");
+        }
+        let second = pair_of("talk-2");
+        assert_ne!(second.0, first.0, "another key's prefill");
+        assert_ne!(second.1, first.1, "another key's decode");
+        assert_eq!(pair_of("talk-2"), second, "the second key's pin");
+        assert_eq!(pair_of("talk-1"), first, "the first key's pin stands");
+        assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
     }
 
     /// The route's one rule holds for a request that carries an item and

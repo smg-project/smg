@@ -478,7 +478,7 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 #[cfg(test)]
 mod tests {
     use smg_grand_central::{
-        document::PRESETS,
+        document::{PlanName, PRESETS},
         engine::{Candidate, Constraints, Filter, RequestFacts},
     };
 
@@ -1611,12 +1611,13 @@ mod tests {
     /// override. Its routers share one sticky map (`create_igw_routers` in
     /// `routers/factory.rs`), which pins a key a role at a time. So under
     /// every policy the override places, the validator takes the
-    /// configuration, the settings say the pair's binding ahead of the
-    /// binding of every other request, each with the override's rule, and
-    /// the gateway hosts that document. A regular configuration says it as
-    /// a pair configuration does. A pair under `bucket` stays the
-    /// validator's own refusal, and the mode with an encode side keeps its
-    /// refusal by the setting's name.
+    /// configuration, the settings say the binding of three sides ahead
+    /// of the binding of every other request, each with the override's
+    /// rule, and the gateway hosts that document. A regular configuration
+    /// says it as a pair configuration does. A pair under `bucket` stays
+    /// the validator's own refusal. The mode with an encode side says its
+    /// own three sides with the rule, and the gateway hosts that document
+    /// too: the rule places the pair's two sides and no item.
     #[test]
     fn a_gateway_of_many_routers_starts_under_the_sticky_override() {
         use crate::config::validation::ConfigValidator;
@@ -1665,6 +1666,10 @@ mod tests {
                     .expect("the settings' document");
                 let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
                 assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
+                // The first binding is the one of three sides: a document
+                // of the pair's plan and a single request's holds two
+                // rules too.
+                assert_eq!(document.bindings[0].plan, Some(PlanName::Epd), "{row}");
                 let rules: Vec<bool> = document
                     .bindings
                     .iter()
@@ -1684,13 +1689,17 @@ mod tests {
                 decode_policy: None,
             },
         );
-        assert!(matches!(
-            encode.policy_document(),
-            Err(RoutingSettingsError::UnsupportedSetting {
-                setting: "routing_key_override.enabled",
-                ..
-            })
-        ));
+        let document = encode
+            .policy_document_in_force()
+            .expect("the encode mode's document");
+        let hosted = encode.hosted_policy(&document, &StageRegistry::builtin());
+        assert!(hosted.is_ok(), "the encode mode: {:?}", hosted.err());
+        let rules: Vec<bool> = document
+            .bindings
+            .iter()
+            .map(|binding| binding.sessions.is_some())
+            .collect();
+        assert_eq!(rules, [true, true], "the encode mode");
     }
 
     /// The gateway keeps its tenant header to itself: a document that reads

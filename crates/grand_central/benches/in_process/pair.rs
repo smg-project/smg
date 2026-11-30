@@ -10,6 +10,11 @@
 //! `pair_round_robin_three_sided` places the same pair under a document of
 //! three sides, whose encode side places nothing of a pair.
 //!
+//! `pair_sessions` places a pair of a session that comes back, under the
+//! rule a gateway's routing settings write for the sticky override
+//! ([`kept`], [`returning`]), and `pair_sessions_three_sided` the same pair
+//! under a document of three sides ([`kept_three_sided`]).
+//!
 //! `pair_sessions_later` states the later decode under a sessions rule,
 //! each turn for a session of its own ([`sessions`], [`session_later`]).
 //! Its decode is asked for once the session's key has ended: a key ends at
@@ -79,7 +84,7 @@ use std::{
 };
 
 use smg_grand_central::{
-    document::{AppliedSpec, Assignment, PolicySpec},
+    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
     engine::{
         prefills_full, Decided, Decision, DecodeVerdict, Demands, Identity, InProcess, LendsLists,
         LiftedVeto, PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, Plain,
@@ -187,6 +192,44 @@ pub(super) fn sessions() -> PolicySpec {
 pub(super) fn session_later(seed: u64) -> Request<'static> {
     let mut request = later(seed);
     request.facts.session_key = Identity::hashed(seed.max(1));
+    request
+}
+
+/// [`sessions`] under the word a gateway's routing settings write for the
+/// sticky override's rule: a pair the rule places is kept from the profiles
+/// of its two sides.
+pub(super) fn kept() -> PolicySpec {
+    let mut document = sessions();
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the rule").rule_placed = RulePlaced::Untold;
+    document
+}
+
+/// [`kept`]'s rule on the binding of the document of three sides
+/// ([`encode::ringed`]): the rule places the pair's two sides, and the
+/// encode side places nothing of a pair.
+pub(super) fn kept_three_sided() -> PolicySpec {
+    let pair = kept();
+    let mut document = encode::ringed();
+    for header in pair.view.headers {
+        if !document.view.headers.contains(&header) {
+            document.view.headers.push(header);
+        }
+    }
+    let rule = pair.bindings.into_iter().next();
+    document.bindings[0].sessions = rule.and_then(|binding| binding.sessions);
+    document
+}
+
+/// The sessions of the cells `pair_sessions` and
+/// `pair_sessions_three_sided`, which come back in turn.
+const RETURNING: u64 = 64;
+
+/// A pair's request of one of [`RETURNING`] sessions: past the first turn
+/// of each, a request finds its session's two pins.
+pub(super) fn returning(seed: u64) -> Request<'static> {
+    let mut request = request(seed);
+    request.facts.session_key = Identity::hashed(seed % RETURNING + 1);
     request
 }
 
