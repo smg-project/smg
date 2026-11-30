@@ -212,6 +212,8 @@ See also [Signals a decision can read](embedding.md#signals-a-decision-can-read)
 - Under `open` a failed filter keeps its workers, a failed scorer scores flat and a failed picker ranks the combined scores.
 - Under `closed` a failed filter keeps no worker and a failed picker names none. The request is then shed under the plugin's name.
 - A scorer scores flat under both words. The validator refuses `closed` for a plugin that a profile names under `score`.
+- A gRPC plugin's hello lists the stages it serves, and the validator does not read it. A place the hello leaves out takes the `failure` word at every decision.
+- The runtime says so in one warning line, and no counter moves. Under `closed` every decision of that profile then takes the closed answer.
 - The validator refuses a name that no loaded plugin bears, and an entry that no profile names.
 - It also refuses a profile that names a loaded plugin where `plugins` leaves the plugin out.
 - A later spec that changes an entry builds anew the profiles that name its plugin, and no other. Where it builds anew the place a plugin hears through, the plugin still hears a request in flight to its end.

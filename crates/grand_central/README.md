@@ -163,7 +163,7 @@ A host can add stages of its own in three ways:
 
 - **A Rust stage.** Implement `Filter`, `Scorer` or `Picker` and register it in the host's stage catalog. See [Register a Rust stage](docs/extending.md#register-a-rust-stage) and the [example program](../../examples/grand-central).
 - **A WebAssembly component.** Compile a component for the `smg:policy` package and load it in the host. See [Load a WebAssembly component](docs/extending.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit). A policy spec can name a loaded component: see [Name a plugin in a spec](docs/extending.md#name-a-plugin-in-a-spec).
-- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto).
+- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto). A policy spec can name a loaded plugin of either kind.
 
 ## Reference
 
@@ -190,6 +190,6 @@ A host can add stages of its own in three ways:
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` beyond a share of a `single` binding's requests: by tenants or a header, on a pair, or in the standalone service.
 - A `canary` in a spec that matches on a prompt size, a header, a tenant or a priority.
-- A plugin loaded with no host code. A policy spec names a WebAssembly plugin that host code loaded, and no gRPC plugin yet.
+- A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).
