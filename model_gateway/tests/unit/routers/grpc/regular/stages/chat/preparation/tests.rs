@@ -488,11 +488,11 @@ fn a_sets_kept_calls_reach_a_constraint_over_the_rendered_list_alone() {
 
 /// The stage hands the constraint what the prepared set of the tools the
 /// template rendered keeps for forced calls: of two requests that force a
-/// call over one list the first builds the constraint and the second reads
-/// it, so both are given the same constraint and the set keeps one behind
-/// each. A named function is forced over one tool of that list, not over the
-/// list: behind them, two requests that name one function each are given a
-/// constraint of their own, and the set keeps nothing more.
+/// call over one list the first builds the constraint and keeps it, and the
+/// second keeps nothing more: both are given the same constraint and the set
+/// keeps one behind each. A named function is forced over one tool of that
+/// list, not over the list: behind them, two requests that name one function
+/// each are given a constraint of their own, and the set keeps nothing more.
 #[test]
 fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendered() {
     use std::sync::Arc;
@@ -600,11 +600,11 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendere
     assert_eq!(
         (required_first.1, required_second.1),
         (1, 1),
-        "the first request builds the constraint and keeps it, the second reads it"
+        "the first request builds the constraint and keeps it, the second keeps nothing more"
     );
     assert_eq!(
         required_first.0, required_second.0,
-        "the constraint read is the one built"
+        "both are given the same constraint"
     );
     assert_ne!(
         named_first.0, named_second.0,

@@ -357,8 +357,9 @@ async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_thro
 
 /// The stage hands the constraint what the prepared set of the tools its
 /// template rendered keeps for forced calls: of two forced requests over one
-/// list the first builds the constraint and the second reads it, so both are
-/// given the same constraint and the set keeps one behind each.
+/// list the first builds the constraint and keeps it, and the second keeps
+/// nothing more: both are given the same constraint and the set keeps one
+/// behind each.
 #[test]
 fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendered() {
     use std::sync::Arc;
@@ -449,13 +450,13 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendere
         }
         behind_each
     });
-    let [(built, behind_the_first), (read, behind_the_second)] = behind_each.as_slice() else {
+    let [(first, behind_the_first), (second, behind_the_second)] = behind_each.as_slice() else {
         panic!("two requests");
     };
     assert_eq!(
         (*behind_the_first, *behind_the_second),
         (1, 1),
-        "the first request builds the constraint and keeps it, the second reads it"
+        "the first request builds the constraint and keeps it, the second keeps nothing more"
     );
-    assert_eq!(built, read, "the constraint read is the one built");
+    assert_eq!(first, second, "both are given the same constraint");
 }

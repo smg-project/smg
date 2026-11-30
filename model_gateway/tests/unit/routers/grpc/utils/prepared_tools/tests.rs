@@ -637,7 +637,8 @@ fn the_kept_constraints_give_way_before_the_table_starts_over() {
 /// own weight, so a text one byte over the set's bound is refused and one
 /// that reaches it is kept; and the table's generation, stepped where the
 /// table starts over, so a set of the table before keeps nothing more and
-/// charges the table that stands nothing.
+/// charges the table that stands nothing. The next request of the same tools
+/// is handed those very constraints, so it reads what the first kept.
 #[test]
 fn a_kept_sets_constraints_are_handed_its_weight_and_the_tables_generation() {
     let _serial = SERIAL.lock().unwrap();
@@ -645,6 +646,11 @@ fn a_kept_sets_constraints_are_handed_its_weight_and_the_tables_generation() {
     let tools = [tool("handed_set", "kept with its own weight")];
     let (_, calls) = prepare_tools_with_calls(&tools).unwrap();
     let calls = calls.expect("kept");
+    let (_, again) = prepare_tools_with_calls(&tools).unwrap();
+    assert!(
+        Arc::ptr_eq(&calls, &again.expect("handed")),
+        "the next request of a kept set is handed the very constraints of the first"
+    );
     let (_, before) =
         prepare_tools_with_calls(&[tool("handed_before", "kept by the table before")]).unwrap();
     let before = before.expect("kept");

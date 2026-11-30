@@ -3159,6 +3159,27 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
     assert!(texts.len() > 1, "the parts move the text: {}", texts.len());
     // The first request's constraint went when the fifth was kept: built again, the same bytes.
     assert_eq!(asked(base, &tools), anew(base, &tools).0);
+
+    // A request reads what its set keeps: a text planted under a key no request above asked is
+    // what the request of that key is given, and no build writes that text.
+    let planted = Parts {
+        one_call: true,
+        reasoning_open: true,
+        ..base
+    };
+    let (_, key) = anew(planted, &tools);
+    calls.keep(
+        key,
+        KeptCall {
+            text: Arc::from("planted"),
+            opens_with_free_text: false,
+        },
+    );
+    assert_eq!(
+        asked(planted, &tools).0,
+        "planted",
+        "the request reads the kept text"
+    );
 }
 
 /// What a kept set gives back is what `calls_tag` built, in each shape its type can take: a
