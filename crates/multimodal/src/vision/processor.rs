@@ -316,7 +316,8 @@ pub trait VisionPreProcessor: Send + Sync {
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError>;
 
     /// Estimate the number of image tensor elements from the decoded dimensions.
-    /// A processor without an estimate leaves admission to the actual output.
+    /// Generic preprocessing can use the actual output when no estimate is available.
+    /// Managed SGLang compact encoding requires an estimate before allocating image tensors.
     fn image_input_elements(&self, _width: u32, _height: u32) -> Option<usize> {
         None
     }

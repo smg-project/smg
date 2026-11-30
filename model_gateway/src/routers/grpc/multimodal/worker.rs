@@ -51,7 +51,7 @@ use super::{
     config::{
         MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig, VisionProcessors,
     },
-    encoder_budget::ItemOverEncoderBudget,
+    encoder_budget::{check_image_size_feature_budget, ItemOverEncoderBudget},
     media_verdict, mm_settings,
     pixel_cache::pixel_cache_with_budget,
     plan::{prepare_placeholder_tokens, validate_rendered_media_anchors, MediaPlan},
@@ -480,16 +480,27 @@ impl PreprocessAdmission for EncoderPixels {
                     let processor = processors.image()?;
                     images.iter().try_fold(0usize, |total, image| {
                         let size = image.size();
-                        let elements = processor
-                            .image_input_elements(size.width, size.height)
-                            .ok_or_else(|| {
-                                MultiModalError::Validation(format!(
-                                    "managed Encoder cannot plan {} image pixels at {}x{}",
-                                    processor.model_name(),
-                                    size.width,
-                                    size.height
-                                ))
-                            })?;
+                        let Some(elements) =
+                            processor.image_input_elements(size.width, size.height)
+                        else {
+                            // Let preprocessing report the processor's own size refusal.
+                            if matches!(
+                                check_image_size_feature_budget(
+                                    processor.as_ref(),
+                                    std::slice::from_ref(image),
+                                    None
+                                ),
+                                Ok(Some(_))
+                            ) {
+                                return Ok(total);
+                            }
+                            return Err(MultiModalError::Validation(format!(
+                                "managed Encoder cannot plan {} image pixels at {}x{}",
+                                processor.model_name(),
+                                size.width,
+                                size.height
+                            )));
+                        };
                         Ok::<_, MultiModalError>(total.saturating_add(elements))
                     })?
                 }
@@ -1836,11 +1847,38 @@ mod tests {
             if message.contains("cannot plan llava image pixels")));
     }
 
+    #[tokio::test]
+    async fn managed_encoder_preserves_qwen_image_size_refusal() {
+        let (_dir, pipeline) = vision_test_pipeline(
+            r#"{"model_type":"qwen3_vl","image_token_id":32000,"vision_config":{"patch_size":16,"temporal_patch_size":2,"spatial_merge_size":2}}"#,
+            &[("<|image_pad|>", 32000)],
+        )
+        .await;
+        let result = pipeline
+            .process_sglang_encoder_compact(
+                vec![blank_png_item_with_size(300, 1)],
+                32 * 1024 * 1024,
+                1,
+                |_| Ok(()),
+            )
+            .await;
+
+        assert!(matches!(result, Err(WorkerMediaError::Media {
+            fault: WorkerMediaFault::Client,
+            code: MediaErrorCode::InvalidRequest,
+            message,
+        }) if message.contains("aspect ratio < 200:1")));
+    }
+
     /// A blank 56x56 PNG as an image item.
     fn blank_png_item() -> WorkerMediaItem {
+        blank_png_item_with_size(56, 56)
+    }
+
+    fn blank_png_item_with_size(width: u32, height: u32) -> WorkerMediaItem {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::new(56, 56))
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         WorkerMediaItem::new(
