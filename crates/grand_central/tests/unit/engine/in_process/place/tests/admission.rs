@@ -1061,28 +1061,23 @@ fn a_ruled_request_and_a_refused_turn_turn_one_rotation_of_their_workers() {
     }
 }
 
-/// A KNOWN DIFFERENCE, AS IT STANDS: one set of workers turns two
-/// rotations where two roads reach it. Three workers, and a rule that
-/// refuses the second. Under the preset, a ruled request's first attempt
-/// is one pick among the two others, by the short path's pass, which
-/// names their set by its workers. A ruled retry that tried the second
-/// is decided whole among the same two, and the whole decision names
-/// their set by its rows. A first attempt, a retry, a first attempt and
-/// two retries read the third, the first, the first, the third, the
-/// first. Each rotation is even, so the shares are.
+/// One set of workers turns one rotation on both of its roads. Three
+/// workers, and a rule that refuses the second. Under the preset, a ruled
+/// request's first attempt is one pick among the two others, by the short
+/// path's pass. A ruled retry that tried the second is decided whole
+/// among the same two. The pass names their set as the whole decision
+/// names the rows it kept, by each one's id and DP rank, so the two turn
+/// one rotation. A first attempt, a retry, a first attempt and two
+/// retries read the third, the first, the third, the first, the third,
+/// on each of round robin's roads.
 ///
-/// The gateway's classic selection turns one rotation for both: it names
-/// the narrowed set by its workers each time
-/// (`model_gateway/src/policies/round_robin.rs`). From its second turn on
-/// it reads the third, the first, the third, the first, the third. Under
-/// a profile that scores, a whole decision decides both requests, and the
-/// engine reads those five.
+/// The gateway's classic selection turns one rotation for both too
+/// (`model_gateway/src/policies/round_robin.rs`): from its second turn on
+/// it reads the same five.
 #[test]
-fn one_set_of_workers_turns_two_rotations_where_two_roads_reach_it() {
-    let classic = [2, 0, 2, 0, 2];
-    let stands = [2, 0, 0, 2, 0];
-    let reads = [stands, classic, stands];
-    for ((road, fresh), five) in turning().into_iter().zip(reads) {
+fn a_ruled_first_attempt_and_a_ruled_retry_turn_one_rotation_of_their_workers() {
+    let five = [2, 0, 2, 0, 2];
+    for (road, fresh) in turning() {
         let list = pool(3);
         let members = PublishedList::new(Arc::clone(&list));
         let engine = fresh();

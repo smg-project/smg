@@ -74,7 +74,6 @@ mod with_shadow;
 
 use std::{
     cell::RefCell,
-    hash::Hasher,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::{
@@ -86,7 +85,6 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use rustc_hash::FxHasher;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
 pub(crate) use self::document::Loaded;
@@ -116,10 +114,11 @@ use super::{
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
-    view::{FixedFacts, Phase, WireModes, WorkerId},
+    view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
     document::spec::AppliedSpec,
+    policies::round_robin::RoundRobin,
     stages::Lifecycle,
     store::GatewayId,
     tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
@@ -940,8 +939,7 @@ impl Loaded<'_, '_> {
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
-        let word = &members.rotation.0;
-        pick_by(picker, &members.workers, word, admits, |_| ())
+        pick_by(picker, members, admits, |_| ())
     }
 
     /// [`Self::pick_over`] ahead of a whole decision over `members`: a
@@ -958,8 +956,7 @@ impl Loaded<'_, '_> {
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let engine = self.document.spec.engine();
-        let word = &members.rotation.0;
-        pick_by(picker, &members.workers, word, admits, |pool| {
+        pick_by(picker, members, admits, |pool| {
             hand_turn_back(engine, profile, pool);
         })
     }
@@ -972,7 +969,7 @@ impl Loaded<'_, '_> {
     /// worker.
     ///
     /// It is the pass a plain request's refused turn takes, over those
-    /// places alone ([`among`]): each worker there is read once, and the
+    /// places alone ([`among_listed`]): each worker there is read once, and the
     /// workers that pass `admits` take turns by the rotation of their own
     /// set, in strict order. No turn of the list is taken, so none is
     /// handed back where nobody passes: the whole decision behind it draws
@@ -987,10 +984,12 @@ impl Loaded<'_, '_> {
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let workers = &members.workers;
-        let listed = places
-            .iter()
-            .filter_map(|&at| Some((workers.get(at as usize)?, at)));
-        among_listed(picker, listed, admits)
+        let rows = rows_of(members)?;
+        let listed = places.iter().filter_map(|&at| {
+            let place = at as usize;
+            Some((workers.get(place)?, at, rows.get(place)?))
+        });
+        among_listed(picker, listed, RoundRobin::name_of, admits)
     }
 
     /// The draws of the assignment `random` over `members`, ahead of a
@@ -1801,21 +1800,22 @@ fn pick_alone_by(
     })
 }
 
-/// [`InProcess::pick`] by one test of a worker's read, compiled once a
-/// test: the picker's own pick over the pool's word, then the pass where
-/// that pick left the pool open. Where neither keeps a worker,
-/// `kept_nobody` is handed the pool as the pick was handed it.
+/// [`InProcess::pick`] over `members` by one test of a worker's read,
+/// compiled once a test: the picker's own pick over the pool's word, then
+/// the pass where that pick left the pool open ([`among_recorded`]).
+/// Where neither keeps a worker, `kept_nobody` is handed the pool as the
+/// pick was handed it.
 #[inline(always)]
 fn pick_by(
     picker: &dyn Picker,
-    workers: &[Arc<dyn Worker>],
-    word: &AtomicU64,
+    members: &PoolMembers,
     admits: impl Fn(RoutingState) -> bool + Copy,
     kept_nobody: impl FnOnce(&PoolWord<'_>),
 ) -> Option<usize> {
+    let workers: &[Arc<dyn Worker>] = &members.workers;
     let pool = PoolWord {
         rows: workers.len(),
-        word,
+        word: &members.rotation.0,
     };
     let picked = pick_alone_by(picker, &pool, workers, admits);
     if picked.is_some() {
@@ -1826,7 +1826,7 @@ fn pick_by(
     let picked = if picker.asks_every_worker() {
         None
     } else {
-        among(picker, workers, admits)
+        among_recorded(picker, members, admits)
     };
     if picked.is_none() {
         kept_nobody(&pool);
@@ -1834,51 +1834,111 @@ fn pick_by(
     picked
 }
 
+/// The rows of `members` as the list's records keep them, one a worker
+/// in the list's order, each with the id and the DP rank a whole decision
+/// reads of its worker: what a pass over the list names a set of its
+/// workers by ([`among_listed`]). `None` for a list made with no records
+/// ([`InProcess::pool_members`]), which no host lends: a pass makes none,
+/// so it keeps nobody of such a list, and the whole decision behind it
+/// makes them and picks.
+#[inline(always)]
+fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
+    let rows = members.records.get()?.fixed();
+    debug_assert_eq!(rows.len(), members.workers.len(), "one row a worker");
+    Some(rows)
+}
+
+/// The pass behind a pick that left its pool open ([`pick_by`]): over
+/// every worker of `members`, each named by its row of the list's records
+/// ([`among_listed`], [`rows_of`]). The rows are read here and nowhere
+/// ahead: a pick that finds its worker reads no record.
+///
+/// Out of line: such a pick runs none of it, and pays for none of its
+/// room.
+#[cold]
+#[inline(never)]
+fn among_recorded(
+    picker: &dyn Picker,
+    members: &PoolMembers,
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    let listed = members.workers.iter().zip(rows_of(members)?).zip(0u32..);
+    let listed = listed.map(|((worker, row), at)| (worker, at, row));
+    among_listed(picker, listed, RoundRobin::name_of, admits)
+}
+
 /// [`InProcess::pick_among`] by one test of a worker's read: the workers
-/// of `workers` that pass, listed in the thread's list, their set named by
-/// their handles' addresses in the list's order (one word hashed a worker,
-/// and nothing of a worker read for it), and the picker's pick among them.
+/// of `workers` that pass, listed in the thread's list, and the picker's
+/// pick among them. The engine keeps no record of a caller's own list, so
+/// each worker is named by its handle's address: one word a worker, and
+/// nothing of a worker read for it.
 #[inline(always)]
 fn among(
     picker: &dyn Picker,
     workers: &[Arc<dyn Worker>],
     admits: impl Fn(RoutingState) -> bool,
 ) -> Option<usize> {
-    among_listed(picker, workers.iter().zip(0u32..), admits)
+    let listed = workers.iter().zip(0u32..);
+    let listed = listed.map(|(worker, at)| (worker, at, worker));
+    let named = |worker: &Arc<dyn Worker>| Arc::as_ptr(worker).addr() as u64;
+    among_listed(picker, listed, named, admits)
 }
 
-/// [`among`] over the workers `listed` hands, each with its place in its
-/// list, in the list's order: every worker of a list, or the workers at
-/// the places a call is held to ([`Loaded::pick_held`]). The set is named
-/// by the workers that pass and by nothing of how they were listed: one
-/// set of workers turns one rotation, whichever of the two listed it.
+/// The pass over the workers `listed` hands, in their list's order, each
+/// with its place in the list and with what `named` reads its name of:
+/// every worker of a list, or the workers at the places a call is held to
+/// ([`Loaded::pick_held`]). The workers that pass `admits` are listed in
+/// the thread's list, and the picker picks among them.
+///
+/// Their set is named by the names of the workers that pass, folded in
+/// the list's order ([`RoundRobin::key_with`]), and by nothing of how
+/// they were listed. A worker of a list the engine keeps records of is
+/// named as a whole decision names its row ([`RoundRobin::name_of`]). So
+/// one set of such workers turns one rotation, whichever road reaches it:
+/// this pass behind a plain request's refused turn or over a rule's
+/// workers, or a whole decision that kept the same rows. A worker that
+/// does not pass is named by nothing: `named` is asked of the others
+/// alone.
 #[inline(always)]
-fn among_listed<'w>(
+fn among_listed<'w, N>(
     picker: &dyn Picker,
-    listed: impl Iterator<Item = (&'w Arc<dyn Worker>, u32)>,
+    listed: impl Iterator<Item = (&'w Arc<dyn Worker>, u32, N)>,
+    named: impl Fn(N) -> u64,
     admits: impl Fn(RoutingState) -> bool,
 ) -> Option<usize> {
-    let pass = |passed: &mut Vec<u32>| {
-        passed.clear();
-        let mut set = FxHasher::default();
-        for (worker, at) in listed {
-            if admits(worker.routing_state()) {
-                passed.push(at);
-                set.write_usize(Arc::as_ptr(worker).addr());
-            }
-        }
-        if passed.is_empty() {
-            return None;
-        }
-        let at = picker.pick_among(set.finish(), passed.len());
-        passed.get(at).map(|&position| position as usize)
-    };
     PASSED.with(|passed| match passed.try_borrow_mut() {
-        Ok(mut passed) => pass(&mut passed),
+        Ok(mut passed) => pass_listed(&mut passed, picker, listed, named, admits),
         // A picker asked for a pick from inside its own, on this thread:
         // that pick takes a list of its own.
-        Err(_) => pass(&mut Vec::new()),
+        Err(_) => pass_listed(&mut Vec::new(), picker, listed, named, admits),
     })
+}
+
+/// [`among_listed`] with the list its pass writes: `passed` is emptied,
+/// takes the place of each worker that passes, and is what the picker's
+/// pick is read in. Compiled into each of the two places that hand a
+/// list: a pass builds no value to call it by.
+#[inline(always)]
+fn pass_listed<'w, N>(
+    passed: &mut Vec<u32>,
+    picker: &dyn Picker,
+    listed: impl Iterator<Item = (&'w Arc<dyn Worker>, u32, N)>,
+    named: impl Fn(N) -> u64,
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    passed.clear();
+    let mut set = RoundRobin::KEY_OF_NONE;
+    for (worker, at, name) in listed {
+        if admits(worker.routing_state()) {
+            passed.push(at);
+            set = RoundRobin::key_with(set, named(name));
+        }
+    }
+    if passed.is_empty() {
+        return None;
+    }
+    let at = picker.pick_among(set, passed.len());
+    passed.get(at).map(|&position| position as usize)
 }
 
 thread_local! {
