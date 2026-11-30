@@ -858,7 +858,8 @@ pub(crate) fn constraint_for(
             vocabulary,
             continues,
         )?;
-        // The set is asked first: a request that keeps nothing copies no tag.
+        // The set is asked first: a request handed no set copies no tag. One handed a set copies
+        // its tag before `keep` reads the room, also where a weight bound then refuses it.
         if let Some((calls, key)) = kept {
             if let Some(call) = built.to_keep() {
                 calls.keep(key, call);

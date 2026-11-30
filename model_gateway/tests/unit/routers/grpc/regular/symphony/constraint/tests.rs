@@ -3223,14 +3223,18 @@ fn a_kept_tag_reads_back_as_it_was_built_and_only_a_tables_tag_is_kept() {
     }
 }
 
-/// A forced call reads a kept constraint only where a template prepared the very list the call
-/// is forced over, and then the one built anew: the Messages road in its forced forms (`any`,
-/// `any` held to one call, a named tool) and a chat request's allowed tools in the required
-/// mode, whose narrowed list the template renders itself. A chat named function (the template
-/// renders every tool, the call is forced over one), a list a message's own tools lengthen and
-/// a set over the table's bounds have no kept set: each is built for its request and keeps
-/// nothing. A refusal is never kept, and a kept constraint never answers a request the table
-/// refuses.
+/// A forced call reads a kept constraint only where its preparation hands it the set of the very
+/// list the call is forced over, and then the one built anew: the Messages road in its forced
+/// forms (`any`, `any` held to one call, a named tool), whose template and constraint read one
+/// list. The chat stage hands a set for the slice the template rendered alone
+/// (`kept_for_callable`, held by that stage's own case), so a choice that narrows the tools is
+/// asked here as the stage asks it, with no set: a named function (the template renders every
+/// tool, the call is forced over one) and allowed tools in the required mode (the template
+/// renders the narrowed list, the constraint reads a second list of the same tools) are each
+/// built for the request and keep nothing, also where the narrowed list has a set of its own.
+/// A list a message's own tools lengthen and a set over the table's bounds have no kept set
+/// and keep nothing either. A refusal is never kept, and a kept constraint never answers a
+/// request the table refuses.
 #[tokio::test]
 async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_its_callable_list() {
     use crate::routers::grpc::utils::{
@@ -3261,6 +3265,37 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
             let read = forced_asked(asks, &registry, callable, &plain).expect("a tag");
             assert_eq!(told(&read), fresh, "{case}");
             forced_calls(callable).map_or(0, |calls| calls.kept().len())
+        })
+    };
+    // The same asked with no kept set handed, as the chat stage asks a choice that narrows the
+    // tools: the one built anew both times, and how many constraints the set of the list the
+    // template rendered keeps behind each.
+    let unhanded = |asks: Asks<'_>,
+                    rendered: &[Tool],
+                    callable: &[Tool],
+                    one_call: bool,
+                    case: &str|
+     -> [usize; 2] {
+        let fresh =
+            told(&forced_anew(&registry, MODEL, callable, one_call, &plain).expect("a tag"));
+        let Ok(table) = reading(ParserChoice::Symphony, &registry, MODEL, &plain) else {
+            panic!("a table reads {MODEL}");
+        };
+        [0, 1].map(|_| {
+            let read = constraint_for(
+                &table,
+                asks,
+                callable,
+                None,
+                false,
+                false,
+                symphony::GrammarStart::Unknown,
+                TagVocabulary::Current,
+            )
+            .expect("a tag");
+            assert_eq!(told(&read), fresh, "{case}");
+            let calls = forced_calls(rendered).expect("the template's preparation kept the set");
+            calls.kept().len()
         })
     };
 
@@ -3314,7 +3349,13 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
     let callable = function.callable_tools();
     assert_eq!(callable.len(), 1);
     assert_eq!(
-        twice(Asks::Chat(&function), &callable, true, "a named function"),
+        unhanded(
+            Asks::Chat(&function),
+            &declared,
+            &callable,
+            true,
+            "a named function"
+        ),
         [0, 0]
     );
     assert!(
@@ -3326,19 +3367,31 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
         "nothing is kept with the rendered set"
     );
 
-    // Allowed tools in the required mode: the template renders the narrowed list itself.
+    // Allowed tools in the required mode: the template renders the narrowed list, the constraint
+    // reads a second list of the same tools, and the chat stage hands it no set.
     let offered = [tool("kept_forms_allowed_a"), tool("kept_forms_allowed_b")];
     let allowed = request(
         json!({"tools": offered, "tool_choice": {"type": "allowed_tools",
         "mode": "required", "tools": [{"type": "function", "name": "kept_forms_allowed_a"}]}}),
     );
     let rendered = request_as_rendered(&allowed);
-    prepare_tools(rendered.tools.as_deref().expect("rendered tools")).expect("prepared");
+    let narrowed = rendered.tools.as_deref().expect("rendered tools");
+    prepare_tools(narrowed).expect("prepared");
     let callable = allowed.callable_tools();
     assert_eq!(callable.len(), 1);
+    assert!(
+        !std::ptr::eq(narrowed, &callable[..]),
+        "the list rendered and the list callable are two lists"
+    );
     assert_eq!(
-        twice(Asks::Chat(&allowed), &callable, false, "allowed tools"),
-        [1, 1]
+        unhanded(
+            Asks::Chat(&allowed),
+            narrowed,
+            &callable,
+            false,
+            "allowed tools"
+        ),
+        [0, 0]
     );
     assert!(
         forced_calls(&offered).is_none(),
