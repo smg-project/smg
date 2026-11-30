@@ -78,7 +78,9 @@ fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
 /// The controller's door states none: its log carries no descriptor. A row
 /// that states none pairs by what its labels report, so the row's labels
 /// hold every pairing fact the worker's spec holds: its pairing protocol
-/// and its KV connector are laid among them.
+/// and its KV connector are laid among them. So is the KV transfer engine
+/// id in force on the worker, and the policy its spec states for
+/// constrained decoding, under its label ([`ConstrainedDecoding::LABEL`]).
 pub fn facts(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> WorkerFacts {
     reading(worker, standing).0
 }
@@ -108,7 +110,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         // Values wider than a row's fields take the largest value they hold.
         dp_rank: u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX),
         dp_size: u16::try_from(spec.dp_size.unwrap_or(1)).unwrap_or(u16::MAX),
-        labels: labels(spec),
+        labels: labels(spec, worker.kv_engine_id()),
         zone: standing.zone.clone(),
         pairing: standing.pairing.clone(),
         encode: standing.encode.clone(),
@@ -151,19 +153,28 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
 /// row's object takes it back into its own field.
 pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
+/// The label a row holds its worker's KV transfer engine id under: the id
+/// a handoff to the worker is minted for. A row's object takes it back into
+/// its own field, as it takes the connector.
+pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
+
 /// The labels a row takes of a worker: the worker's own, and among them
 /// three facts its spec may hold. One is its policy for constrained
 /// decoding, under the label a worker reads where its spec states none
-/// ([`ConstrainedDecoding::LABEL`]). The others are its
-/// two pairing facts, its operator's pairing protocol and
-/// its KV connector, each under the label a worker's pairing facts read it
-/// from. A worker reads its spec ahead of that label, so the spec's value
-/// stands over a label of the name, and a blank protocol on the spec, which
-/// a worker reads as none, takes the label out. The object a holder builds
-/// of the row holds the protocol as its label and the connector in its own
-/// field again, and offers a partner what this worker offers
-/// ([`pairing_descriptor`]).
-fn labels(spec: &WorkerSpec) -> BTreeMap<String, String> {
+/// ([`ConstrainedDecoding::LABEL`]). The others are its two pairing facts,
+/// its operator's pairing protocol and its KV connector, each under the
+/// label a worker's pairing facts read it from. A worker reads its spec
+/// ahead of that label, so the spec's value stands over a label of the
+/// name, and a blank protocol on the spec, which a worker reads as none,
+/// takes the label out. The object a holder builds of the row holds the
+/// protocol as its label and the connector in its own field again, and
+/// offers a partner what this worker offers ([`pairing_descriptor`]).
+///
+/// `engine_id` is the KV transfer engine id in force on the worker: the one
+/// its engine last reported where a health loop read it again, else its
+/// spec's. It is laid under its own label, over a label of the name. A
+/// worker in force of none leaves the label as it stands.
+fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, String> {
     let mut labels: BTreeMap<String, String> = spec
         .labels
         .iter()
@@ -187,6 +198,9 @@ fn labels(spec: &WorkerSpec) -> BTreeMap<String, String> {
     }
     if let Some(connector) = spec.kv_connector.as_deref().filter(|name| !name.is_empty()) {
         labels.insert(KV_CONNECTOR_LABEL.to_owned(), connector.to_owned());
+    }
+    if let Some(id) = engine_id.filter(|id| !id.is_empty()) {
+        labels.insert(KV_ENGINE_ID_LABEL.to_owned(), id);
     }
     labels
 }

@@ -12,7 +12,7 @@ use smg_worker::{
     workflow::build_model_card,
 };
 
-use super::found::KV_CONNECTOR_LABEL;
+use super::found::{KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::view::{Role, WireModes},
     store::{HealthPolicy, Overload, WorkerFacts, WorkerRow, WorkerStatus},
@@ -63,18 +63,23 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    // A row holds its worker's KV connector as a label, where the reading
-    // of a worker wrote it. One that names a connector leaves the labels
-    // for the object's own field, as a registration takes it: a host's
-    // dispatch reads the field. An empty one names none. A registration
-    // drops it. Here it stays a label, so the reading of the object states
-    // every label of the row again.
-    if spec
-        .labels
-        .get(KV_CONNECTOR_LABEL)
-        .is_some_and(|connector| !connector.is_empty())
-    {
-        spec.kv_connector = spec.labels.remove(KV_CONNECTOR_LABEL);
+    // A row holds its worker's KV connector and its KV transfer engine id
+    // as labels, where the reading of a worker wrote them. One that names
+    // something leaves the labels for the object's own field, as a
+    // registration takes it: a host's dispatch reads the fields. An empty
+    // one names nothing. A registration drops it. Here it stays a label,
+    // so the reading of the object states every label of the row again.
+    for (label, field) in [
+        (KV_CONNECTOR_LABEL, &mut spec.kv_connector),
+        (KV_ENGINE_ID_LABEL, &mut spec.kv_engine_id),
+    ] {
+        if spec
+            .labels
+            .get(label)
+            .is_some_and(|named| !named.is_empty())
+        {
+            *field = spec.labels.remove(label);
+        }
     }
     // Each card as a registration builds one, by the worker crate's own
     // conversion: from the row's labels. A row holds no card of an

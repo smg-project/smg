@@ -685,3 +685,56 @@ fn a_rows_connector_stands_on_each_object_laid_of_it() {
     replica.write(stated(None, "copper"));
     assert_eq!(held("copper"), None);
 }
+
+/// A row holds its worker's KV transfer engine id as a label, and every
+/// object the holder lays of the row is built with it: the one a write
+/// adds, the one a patch of another label lays in its place, and the one
+/// laid once the id's own label moves, as a follower lays a row its
+/// controller wrote again. A row that drops the label states none.
+#[test]
+fn a_rows_engine_id_stands_on_each_object_laid_of_it() {
+    let stated = |id: Option<&str>, tier: &str| {
+        let mut labels = BTreeMap::from([("tier".to_string(), tier.to_string())]);
+        if let Some(id) = id {
+            labels.insert("kv_engine_id".to_string(), id.to_string());
+        }
+        WorkerFacts {
+            labels,
+            ..facts(A, 1)
+        }
+    };
+    let replica = Replica::new();
+    let held = |tier: &str| {
+        let object = replica.at(A);
+        let spec = object.metadata().spec.clone();
+        assert_eq!(spec.labels.get("tier").map(String::as_str), Some(tier));
+        assert!(!spec.labels.contains_key("kv_engine_id"));
+        assert_eq!(object.kv_engine_id(), spec.kv_engine_id);
+        spec.kv_engine_id.clone()
+    };
+
+    replica.write(stated(Some("engine-1"), "gold"));
+    assert_eq!(held("gold").as_deref(), Some("engine-1"));
+    replica.patch(
+        A,
+        WorkerPatch {
+            labels: Some(stated(Some("engine-1"), "silver").labels),
+            ..WorkerPatch::default()
+        },
+    );
+    assert_eq!(held("silver").as_deref(), Some("engine-1"));
+
+    // The id's own label moves, by a write and by a patch, then leaves.
+    replica.write(stated(Some("engine-2"), "silver"));
+    assert_eq!(held("silver").as_deref(), Some("engine-2"));
+    replica.patch(
+        A,
+        WorkerPatch {
+            labels: Some(stated(Some("engine-3"), "silver").labels),
+            ..WorkerPatch::default()
+        },
+    );
+    assert_eq!(held("silver").as_deref(), Some("engine-3"));
+    replica.write(stated(None, "silver"));
+    assert_eq!(held("silver"), None);
+}

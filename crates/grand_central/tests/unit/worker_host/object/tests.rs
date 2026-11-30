@@ -344,7 +344,8 @@ fn a_pair_rows_connector_label_is_its_objects_connector() {
         let tier = HashMap::from([("tier".to_string(), "gold".to_string())]);
         assert_eq!(spec.labels, tier, "the connector's label left the labels");
 
-        // What a registration states of the same worker.
+        // The builder a registration ends in, given the connector it took
+        // out of the labels.
         let registered = <BasicWorkerBuilder>::new(key)
             .worker_type(kind)
             .connection_mode(ConnectionMode::Grpc)
@@ -387,11 +388,78 @@ fn a_pair_rows_connector_label_is_its_objects_connector() {
         let named = (!connector.is_empty()).then_some(connector);
         assert_eq!(spec.kv_connector.as_deref(), named);
         assert_eq!(spec.labels.contains_key("kv_connector"), named.is_none());
-        assert_eq!(
-            spec.labels.len(),
-            stated.labels.len() - named.iter().count()
-        );
+        // The engine id's label names an id, and leaves for its field too.
+        assert_eq!(spec.kv_engine_id.as_deref(), Some("engine-1"));
+        let left = named.iter().count() + 1;
+        assert_eq!(spec.labels.len(), stated.labels.len() - left);
         let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
         assert_eq!(read.labels, stated.labels, "{connector:?}");
     }
+}
+
+/// A row holds its worker's KV transfer engine id as a label. The object
+/// built of the row is built with it, as a registration takes it out of
+/// the labels: its own field states it and it is the id in force, which a
+/// host's handoff to the worker is minted for. The reading of the object
+/// gives the row's labels back, and once another id is in force on the
+/// object the reading states that one. An empty label names no id and
+/// stays a label.
+#[test]
+fn a_rows_engine_id_label_is_its_objects_engine_id() {
+    let key = "grpc://pair-host:9000";
+    let stated = WorkerFacts {
+        role: Role::Prefill,
+        wire_modes: WireModes::GRPC,
+        bootstrap_port: Some(8998),
+        labels: [
+            ("kv_connector", "MooncakeConnector"),
+            ("kv_engine_id", "engine-1"),
+            ("tier", "gold"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect(),
+        ..at(key)
+    };
+    let made = object(&row(stated.clone()));
+    let spec = &made.metadata().spec;
+    assert_eq!(spec.kv_engine_id.as_deref(), Some("engine-1"));
+    assert_eq!(made.kv_engine_id().as_deref(), Some("engine-1"));
+    let tier = HashMap::from([("tier".to_string(), "gold".to_string())]);
+    assert_eq!(spec.labels, tier, "both labels left the labels");
+
+    // The builder a registration ends in, given what it took out of the
+    // labels.
+    let registered = <BasicWorkerBuilder>::new(key)
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .kv_connector("MooncakeConnector")
+        .kv_engine_id("engine-1")
+        .bootstrap_port(Some(8998))
+        .label("tier", "gold")
+        .build();
+    let theirs = &registered.metadata().spec;
+    assert_eq!(spec.kv_connector, theirs.kv_connector);
+    assert_eq!(spec.kv_engine_id, theirs.kv_engine_id);
+    assert_eq!(made.kv_engine_id(), registered.kv_engine_id());
+    assert_eq!(spec.labels, theirs.labels);
+
+    // The reading states the row's labels again, then the id in force.
+    let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+    assert_eq!(read.labels, stated.labels);
+    assert!(made.refresh_kv_engine_id(Some("engine-2".to_string())));
+    let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+    let id = read.labels.get("kv_engine_id").map(String::as_str);
+    assert_eq!(id, Some("engine-2"));
+    assert_eq!(read.labels.len(), stated.labels.len());
+
+    let empty = WorkerFacts {
+        labels: BTreeMap::from([("kv_engine_id".to_string(), String::new())]),
+        ..at(key)
+    };
+    let made = object(&row(empty.clone()));
+    assert_eq!(made.metadata().spec.kv_engine_id, None);
+    assert_eq!(made.kv_engine_id(), None);
+    let read = crate::worker_host::facts(made.as_ref(), Some(&empty));
+    assert_eq!(read.labels, empty.labels);
 }

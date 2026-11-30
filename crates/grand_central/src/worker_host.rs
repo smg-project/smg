@@ -27,7 +27,7 @@
 //! | `engine_kind` | `runtime_type`, as the worker crate parses the name; unspecified where it knows none |
 //! | `models` | `models`, one card an id, completed from `labels` as a registration completes one, with at most 4,096 class labels over a row's cards; no id is the wildcard |
 //! | `dp_rank`, `dp_size` | `dp_size` where the width is above one, and `dp_rank` with it unless the row is the engine whole: under its engine's own address at rank 0; else neither |
-//! | `labels` | `labels`, less a `kv_connector` label that names a KV connector: that one is the object's `kv_connector`, as a registration takes it, and [`facts()`] writes the label back. An empty one stays a label |
+//! | `labels` | `labels`, less a `kv_connector` label that names a KV connector and a `kv_engine_id` label that names a KV transfer engine id: each is the object's field of the name, as a registration takes it, and [`facts()`] writes the label back. An empty one stays a label. [`facts()`] lays the spec's `pairing_protocol` and its `constrained_decoding` under the labels of those names too, each over a label of the name |
 //! | `kv_block_size` | `kv_block_size` |
 //! | `bootstrap_port` | `bootstrap_port` |
 //! | `health` | the health checks: the two thresholds, the interval and the timeout in whole seconds, the checks off where the policy's probes are |
@@ -40,7 +40,7 @@
 //!
 //! No fact of a row lands in the other fields of a worker's spec, and a
 //! row's object holds each at the worker crate's default: `provider`,
-//! `priority`, `cost`, `kv_role`, `kv_engine_id`, `pairing_protocol`,
+//! `priority`, `cost`, `kv_role`, `pairing_protocol`,
 //! `constrained_decoding`, `max_connection_attempts`,
 //! `load_monitor_interval_secs`, `multimodal_tensor_transport`,
 //! `multimodal_shm_min_bytes`, `zmq_handshake_address`, and the spec's own
@@ -49,6 +49,14 @@
 //! the label. `bootstrap_host` is no fact of a row either: the worker crate
 //! derives it at the object's build, from its address where its wire
 //! carries a host.
+//!
+//! One of these facts can move behind an object's build: the KV transfer
+//! engine id in force on it, which a host's health loop reads again of an
+//! engine that came back. [`facts()`] reads the id in force. On a replica
+//! that leads, [`HealthAdapter`] has the row written again where the id
+//! left the one the object was built with, ahead of the status the same
+//! probe gives, and the object laid in its place is built with it. The
+//! engine's own word stands over a label an operator wrote.
 //!
 //! A new object starts at its row's status. A replacement takes the
 //! standing object's running state, including its status. From there an
