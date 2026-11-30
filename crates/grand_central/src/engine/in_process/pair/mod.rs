@@ -660,7 +660,8 @@ impl<'a> PairLists<'a> {
             // both lists are wholly available and the host states no veto
             // beside either. The decode asked again writes one prefill: it
             // takes the prefills' kept answer and asks no prefill.
-            let live = live.rested_where(spec.engine(), |word| {
+            let stands = spec.engine().rows_stand_under(facts.model, || false);
+            let live = live.rested_where(stands, |word| {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
                     && match held {

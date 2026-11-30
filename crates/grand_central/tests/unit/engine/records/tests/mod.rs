@@ -50,6 +50,14 @@ fn applied(preset: &str) -> AppliedSpec {
     applied_of(PolicySpec::preset(preset).expect("a built-in preset"))
 }
 
+/// Whether a decision under `spec` may write its rows at rest, by the
+/// engine's word for the binding of [`MODEL`]
+/// ([`Engine::rows_stand_under`]): the document's own word where it
+/// stands whole.
+fn stands_of(spec: &AppliedSpec) -> bool {
+    spec.engine().rows_stand_under(MODEL, || false)
+}
+
 /// A snapshot that holds one report a worker of `queued`, by position:
 /// that many queued tokens, sampled `ago` before now.
 fn reports(queued: &[i32], ago: Duration) -> (Arc<LoadSnapshot>, Instant) {
@@ -236,7 +244,7 @@ fn the_manual_preset_rests_its_rows_under_a_rule_that_assigns_at_random() {
         let spec = applied_of(document);
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };
@@ -281,7 +289,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     let mut rows = Vec::new();
     let mut read = |at: usize| {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pools[at].stands(lists[at], word));
+            .rested_where(stands_of(&spec), |word| pools[at].stands(lists[at], word));
         let (written, _) = pools[at].write(lists[at], &live, &mut rows);
         let routable = written.iter().filter(|row| row.health.routable());
         let in_flight = written.iter().map(|row| row.in_flight);
@@ -309,7 +317,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     let pool = PoolRecords::new(&mixed, &spec, &clock);
     for _ in 0..2 {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&mixed, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&mixed, word));
         let (written, _) = pool.write(&mixed, &live, &mut rows);
         assert_eq!(written[0].in_flight, 1);
     }
@@ -327,7 +335,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     for spec in [applied("least_load"), applied_of(keyed)] {
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
         let (written, _) = pool.write(&workers, &live, &mut rows);
         assert_eq!(written[2].in_flight, 1);
     }
@@ -350,7 +358,7 @@ fn a_document_whose_picker_reads_no_count_rests_its_rows() {
     let mut read = |spec: AppliedSpec| {
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };

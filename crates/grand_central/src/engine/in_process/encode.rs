@@ -462,8 +462,13 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             // The rows are filled with no read of a worker object where
             // the three lists are wholly available and the host states no
-            // veto beside any.
-            let live = live.rested_where(spec.engine(), |word| {
+            // veto beside any. A request the encode side lays no pass for
+            // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
+            // no stage of the encode profile, and is asked the pair's word.
+            // The engine asks which only where a binding answers.
+            let laid = || items.lays_a_pass(facts.media.holds_pixels());
+            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let live = live.rested_where(stands, |word| {
                 pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
