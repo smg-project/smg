@@ -1431,9 +1431,16 @@ impl Prefixes {
 /// asked at every slash or bracket of a text. Where one of the first bytes
 /// is common in text, a text dense in it goes on by the split search
 /// ([`Pair`]).
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per tokenizer, never moved once built; a box adds a load to a search call"
+// Expected on x86-64, where the finder of the split search keeps its widest
+// vector state and the variants differ by more than the lint allows; on
+// aarch64 they do not, and an expectation that is not met fails a lint with
+// warnings denied.
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "one per tokenizer, never moved once built; a box adds a load to a search call"
+    )
 )]
 enum Search {
     Packed(packed::Searcher),
