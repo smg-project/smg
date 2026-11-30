@@ -4,6 +4,7 @@ mod asked;
 mod encode;
 mod lent_ring;
 mod lent_ring_shadows;
+mod no_hash_cell;
 mod overriding;
 mod pair;
 mod prompt_entry;

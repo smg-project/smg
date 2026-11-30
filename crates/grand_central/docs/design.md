@@ -1432,7 +1432,7 @@ pub struct RequestFacts<'a> {
     pub prompt_bytes: u32,         // the text's bytes; `prompt_size()` is the tokens, else these over four
     pub block_hashes: &'a [u64],   // one hash for each whole block of the prompt, in order
     pub hash_kind: HashKind,       // the blocks are token blocks or text blocks
-    pub block_size: u32,           // tokens (or bytes) in one block
+    pub block_size: u32,           // tokens (or bytes) in one block; 0 reads the view's
     pub namespace_seed: u64,       // the cache partition, as one seed
     pub session_key: Identity<'a>, // the routing key, derived as the binding says
     pub client_key: u64,           // fingerprint of the client's key, 0 if none
@@ -2459,6 +2459,11 @@ where no other stage reads the hashes or what the workers hold of a request, and
 a shadow.
 The items of an encode request are placed on that one ring too, each by its own text, where the
 encode profile's ring stage reads it.
+
+Under a document no stage of which declares a request's hashes, and none of which reads what the
+workers hold of it, the one call makes no value of them. It writes the prompt's sizes into the
+request's facts and looks up no model's block size: such a request states a block size of `0`,
+which reads the view's.
 
 A pair is lent the one ring for its two lists, and where its two sides read it by one word, one
 list of places is both sides'. Where they read it by two forms, or cut a prompt at two depths, each
