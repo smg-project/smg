@@ -799,11 +799,13 @@ impl<G: Generation> Asked<'_, G> {
     /// stands then. Until its ends are told the placement owes them
     /// ([`Placement::owes_events`]), so a host that keeps the sides of a
     /// placement that owes keeps this one's ([`Placement::sides`]).
-    /// Nothing is told of a decode the engine takes again behind the
-    /// prefill's answer ([`Placement::decode_again`],
-    /// [`Placement::decode_placed`]): the tell read the first decode's
-    /// row. A controller records a tell on the circuit breaker of the
-    /// worker it names.
+    /// A decode the engine takes again behind the prefill's answer is told
+    /// under its own row where the decode call's second half took it
+    /// ([`Placement::decode_placed`]), which reads that row. Nothing is
+    /// told of one the placement's own call took
+    /// ([`Placement::decode_again`]): the tell read the first decode's
+    /// row, and that call reads no other. A controller records a tell on
+    /// the circuit breaker of the worker it names.
     ///
     /// A route's rule that panics passes its panic to the caller, and the
     /// answer's lease is given up at the unwinding, as abandoned.
@@ -1017,7 +1019,15 @@ impl<G: Generation> DecodeAsked<'_, G> {
         let Some(answer) = self.answer.take() else {
             return match self.refused {
                 Some(out_of_turn) => Err(refused(out_of_turn)),
-                None => placement.decode_taken(request).map(Arc::clone),
+                None => {
+                    // The host's own engine takes the decode. A placement
+                    // that tells its controller each side's end tells this
+                    // decode's under the row of the very object taken: the
+                    // row is read for such a placement and for no other.
+                    let decode = Arc::clone(placement.decode_taken(request)?);
+                    placement.tells_decode(|| served_row(self.objects, &decode));
+                    Ok(decode)
+                }
             };
         };
         let objects = self.objects;

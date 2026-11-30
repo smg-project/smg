@@ -1622,11 +1622,14 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     }
 }
 
-/// One call of `get_weather` for each registry table with one tag a call whose layout says what
-/// its template writes between two calls, the Qwen3 tables aside: the table's name, that text,
-/// and the call as the acceptor above reads its tag. That is the call as the tag writes it but
-/// for `glm` and `iquest`, whose tags write the arguments in the `glm_xml` style where the
-/// acceptor reads a schema's leaf as one JSON value.
+/// One call of `get_weather` for each registry table whose layout says what its template writes
+/// between two calls and whose tag is built from its markers (the tags of Kimi K2 and Muse Spark
+/// are written from the layout), the Qwen3 tables aside: the table's name, that text, and the
+/// call as the acceptor above reads its tag. That is the call as the tag writes it but for `glm`
+/// and `iquest`, whose tags write the arguments in the `glm_xml` style where the acceptor reads
+/// a schema's leaf as one JSON value. DeepSeek V3.1 writes the calls of a turn in one block, so
+/// its row is the block of one call: the text between two calls is written inside the block,
+/// and two blocks stand back to back.
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     (
         "qwen2.5",
@@ -1684,6 +1687,11 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
         "longcat",
         "\n",
         "<longcat_tool_call>get_weather\n<longcat_arg_key>city</longcat_arg_key>\n<longcat_arg_value>Paris</longcat_arg_value>\n</longcat_tool_call>",
+    ),
+    (
+        "deepseek_v3.1",
+        "",
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
     ),
 ];
 

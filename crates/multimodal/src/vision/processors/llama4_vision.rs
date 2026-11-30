@@ -25,8 +25,9 @@
 //!
 //! # Token Count
 //!
-//! For LLaMA 4, tokens = num_tiles * (tile_size / patch_size)²
-//! where patch_size is typically 14, giving 576 tokens per tile.
+//! For LLaMA 4, tokens = num_tiles * (tile_size / patch_size)² / 4: the
+//! pixel shuffle packs four of a tile's 576 patches into one embedding, so a
+//! tile takes 144 positions in the prompt (the global tile counts as one).
 
 use std::{
     borrow::Cow,
@@ -65,6 +66,10 @@ pub(crate) const DEFAULT_MAX_PATCHES: usize = 16;
 /// Patch size used in vision encoder.
 pub(crate) const PATCH_SIZE: usize = 14;
 
+/// Embedding positions of one tile at the default tile size, patch size and
+/// pixel shuffle ratio of 0.5: a quarter of the tile's 576 patches.
+pub(crate) const DEFAULT_TOKENS_PER_TILE: usize = (TILE_SIZE as usize / PATCH_SIZE).pow(2) / 4;
+
 /// LLaMA 4 Vision image processor.
 ///
 /// Implements tile-based processing with dynamic resolution selection.
@@ -76,6 +81,9 @@ pub struct Llama4VisionProcessor {
     max_patches: usize,
     /// Whether to resize to max canvas (upscale aggressively).
     resize_to_max_canvas: bool,
+    /// Embedding positions one tile takes in the prompt: its patches behind
+    /// the pixel shuffle. The feature count is counted in them.
+    tokens_per_tile: usize,
     /// Normalization mean.
     mean: [f64; 3],
     /// Normalization std.
@@ -95,6 +103,7 @@ impl Llama4VisionProcessor {
             tile_size: TILE_SIZE,
             max_patches: DEFAULT_MAX_PATCHES,
             resize_to_max_canvas: false,
+            tokens_per_tile: DEFAULT_TOKENS_PER_TILE,
             mean: LLAMA4_MEAN,
             std: LLAMA4_STD,
         }
@@ -110,6 +119,7 @@ impl Llama4VisionProcessor {
                 .unwrap_or(TILE_SIZE),
             max_patches: config.max_image_tiles.unwrap_or(DEFAULT_MAX_PATCHES),
             resize_to_max_canvas: false,
+            tokens_per_tile: DEFAULT_TOKENS_PER_TILE,
             mean: config
                 .image_mean
                 .as_ref()
@@ -121,6 +131,14 @@ impl Llama4VisionProcessor {
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(LLAMA4_STD),
         }
+    }
+
+    /// The processor counting `tokens_per_tile` embedding positions a tile:
+    /// the figure the model's prompt expansion writes, which follows the
+    /// pixel shuffle ratio of the model config.
+    pub(crate) fn with_tokens_per_tile(mut self, tokens_per_tile: usize) -> Self {
+        self.tokens_per_tile = tokens_per_tile;
+        self
     }
 
     /// Refuse a tile size of zero, which the canvas divides by, and a tile
@@ -396,7 +414,9 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// Calculate number of image tokens for a given aspect ratio.
+    /// The feature tokens of an image on a canvas of `aspect_ratio` tiles:
+    /// the embedding positions its prompt expansion takes, the unit of the
+    /// engine's encoder budget.
     pub(crate) fn calculate_num_tokens_for_aspect_ratio(
         &self,
         aspect_ratio: (usize, usize),
@@ -409,8 +429,7 @@ impl Llama4VisionProcessor {
         } else {
             num_tiles
         };
-        let tokens_per_tile = (self.tile_size as usize / PATCH_SIZE).pow(2);
-        total_tiles * tokens_per_tile
+        total_tiles * self.tokens_per_tile
     }
 }
 
@@ -783,18 +802,12 @@ mod tests {
     #[test]
     fn test_token_count_calculation() {
         let processor = Llama4VisionProcessor::new();
-        // 1x1 tile: 576 tokens
-        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((1, 1)), 576);
-        // 2x2 tiles + 1 global: 5 * 576 = 2880 tokens
-        assert_eq!(
-            processor.calculate_num_tokens_for_aspect_ratio((2, 2)),
-            2880
-        );
-        // 1x2 tiles + 1 global: 3 * 576 = 1728 tokens
-        assert_eq!(
-            processor.calculate_num_tokens_for_aspect_ratio((1, 2)),
-            1728
-        );
+        // 1x1 tile: 144 embedding positions
+        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((1, 1)), 144);
+        // 2x2 tiles + 1 global: 5 * 144 = 720
+        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((2, 2)), 720);
+        // 1x2 tiles + 1 global: 3 * 144 = 432
+        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((1, 2)), 432);
     }
 
     #[test]

@@ -1005,6 +1005,17 @@ pub trait Picker: Lifecycle + Debug {
     /// of them: a picker that keeps a rotation a set turns that set's own.
     /// Asked with one worker or more. The default takes the first.
     ///
+    /// `set` is a name and nothing else: one word for one set of workers,
+    /// call after call, and nothing of a worker is read out of it. Over a
+    /// list the engine keeps records of, which is every list its host
+    /// lends, it is made of the rows of the workers that passed: each
+    /// one's id and DP rank, in the list's order. The crate's own rotation
+    /// names the rows a whole decision kept the same way, so one set of
+    /// workers turns one rotation on both roads, and a worker registered
+    /// again at its address keeps its set's name. Over a caller's own
+    /// list the engine keeps no record, and the name is made of the
+    /// workers' handles: such a list keeps names of its own.
+    ///
     /// The pass is a pool's, behind a pick that left the pool open
     /// ([`Picker::pick_alone`]). For the crate's own rotation it is also
     /// the pass over the workers a request's rule takes, where the call
@@ -2056,13 +2067,11 @@ impl Scratch {
     /// ([`ShedOver`]). Each such decision takes the word back where it
     /// begins and writes it where it makes such a shed, so the word is
     /// that decision's alone: `None` behind its every other answer. An
-    /// encode decision that hands its pair's decision a part of a list
-    /// says none of the pair's two: that decision judged the part, or
-    /// asked no question behind it ([`PairPools::part`]). A caller reads
-    /// the word behind a decision's shed as saturated, behind an encode
-    /// decision's shed under the places' name, and behind nothing else:
-    /// a request that is answered ahead of both decisions leaves the
-    /// word of the one before.
+    /// encode decision's word of the pair's two lists is its pair's
+    /// decision's. A caller reads the word behind a decision's shed as
+    /// saturated, behind an encode decision's shed under the places'
+    /// name, and behind nothing else: a request that is answered ahead
+    /// of both decisions leaves the word of the one before.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(
@@ -7975,6 +7984,37 @@ impl Engine {
     pub(crate) fn head_rule_of(&self, (own, decode): RingProfiles) -> Option<HeadRule<'_>> {
         let own = self.head_places.get(own?)?;
         own.with(decode.and_then(|at| self.head_places.get(at)))
+    }
+
+    /// Whether a ring a request's caller lends places every request the
+    /// profile at `at` decides: each scorer of the profile that reads a
+    /// ring places by a request's heads, cut by one rule
+    /// ([`HeadPlaces::Rule`]), and no binding runs the profile as a
+    /// shadow. A request under any other profile may be stated no place.
+    /// A profile of two rules is stated none, and so is one with a scorer
+    /// that reads the ring by another place than a head's
+    /// ([`Self::head_rule_of`]). A shadow is lent the ring by its live
+    /// profile's word, and none beside a live profile that reads the ring
+    /// by another place. A ring of the prefix form then keys the request
+    /// by its own block hashes. This word compares no two profiles: it
+    /// answers `false` for every shadow, one at its live profile's own
+    /// depth too.
+    ///
+    /// The document's check asks this word over a catalog that lends its
+    /// ring
+    /// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)):
+    /// it holds the prefix depths of every other profile to the view's
+    /// blocks.
+    pub(crate) fn placed_by_a_lent_ring(&self, at: usize) -> bool {
+        let by_one_rule = matches!(self.head_places.get(at), Some(HeadPlaces::Rule(..)));
+        let shadowed = |entry: &Entry| {
+            let shadows = [entry.binding.shadow, entry.binding.decode_shadow];
+            shadows
+                .into_iter()
+                .flatten()
+                .any(|shadow| usize::from(shadow) == at)
+        };
+        by_one_rule && !self.bindings.iter().any(shadowed)
     }
 
     /// How what makes a request of `phase` for `model` cuts it into the

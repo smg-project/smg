@@ -444,6 +444,13 @@ fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
             continue;
         };
         budgeted += 1;
+        // The rate handed to the clips is the loader's under this placement:
+        // a default of the family's own would bound every clip by it.
+        assert_eq!(
+            video_sampling(spec, &config, None, None, None, None).0,
+            None,
+            "{name}"
+        );
 
         // (the start's budget, the request's count, the budget in force)
         for (start, request, budget) in [
@@ -1132,7 +1139,9 @@ async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() 
 /// A count of frames the request states reaches the clips the gateway's own
 /// pipeline fetches: under every family sampled as [`FrameSampling::UpTo`]
 /// the one-second clip of eight frames comes back as the two frames the
-/// request asks for, where the family's own budget keeps all eight.
+/// request asks for, where the family's own budget keeps all eight. A rate
+/// the request states bounds them as the engine's loader counts, and clips
+/// of different frames share no hash.
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -1201,18 +1210,38 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
             transparency: TransparencyPolicy::KeepAlpha,
             encoder_budget: None,
         };
-        // (the count the request states, the frames of the clip fetched)
-        for (count, frames) in [(None, 8), (NonZeroU16::new(2), 2)] {
+        // (the rate and the count the request states, the frames of the clip
+        // fetched): the clip is one second long, so a rate of 5 gives five of
+        // its eight frames, as the engine's loader takes the smaller of its
+        // count and `floor(duration x rate)`. A rate of 2 is the rate a clip
+        // is sampled at when none is stated.
+        let mut identities = HashMap::new();
+        for (rate, count, frames) in [
+            (None, None, 8),
+            (None, NonZeroU16::new(2), 2),
+            (Some(5.0), None, 5),
+            (Some(5.0), NonZeroU16::new(2), 2),
+            (Some(2.0), None, 2),
+        ] {
             let plan = MediaPlan::new([MediaContentPart::VideoUrl {
                 url: url.clone(),
                 uuid: None,
                 fps: None,
                 max_long_side_pixel: None,
             }])
-            .with_request_words(|| (None, count), || (None, None));
+            .with_request_words(|| (rate, count), || (None, None));
 
             let fetched = fetch_media(plan, &ctx).await.unwrap();
-            assert_eq!(fetched.counts().video_frames, frames, "{name}: {count:?}");
+            assert_eq!(
+                fetched.counts().video_frames,
+                frames,
+                "{name}: {rate:?} {count:?}"
+            );
+            // Clips of different frames never share the identity the caches
+            // and the engine key off.
+            if let Some(seen) = identities.insert(fetched.videos[0].hash.clone(), frames) {
+                assert_eq!(seen, frames, "{name}: {rate:?} {count:?} shares a hash");
+            }
         }
     }
     assert!(budgeted > 0, "no family's placement reads a frame budget");

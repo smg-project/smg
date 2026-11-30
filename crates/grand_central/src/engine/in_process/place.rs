@@ -1842,11 +1842,9 @@ pub enum Unplaced {
         /// the rule took no worker of: the prefill side where the rule
         /// refuses the named prefill, whatever it would say of the
         /// decodes, and the decode side where it takes that prefill and
-        /// no decode. An encode request the pass is laid for answers
-        /// the shed under the rule's name on no side. Its first
-        /// decision's shed with no endpoint keeps its side, and so does
-        /// one made where no prefill of the lists pairs with a decode:
-        /// the rule is not asked behind either.
+        /// no decode. A first decision's shed with no endpoint made where
+        /// no prefill of the lists pairs with a decode keeps its side: the
+        /// rule is not asked behind it.
         /// `None` too under the budget, and for what the call does not
         /// place.
         side: Option<PairSide>,
@@ -1865,10 +1863,7 @@ pub enum Unplaced {
     /// refused: its caller waits for a prefill's room and places it again.
     /// A rule the request states is asked before the call answers this:
     /// at the count of a request that names its worker, and else behind
-    /// the call's first decision. An encode request the pass is laid for
-    /// that names no worker is the exception: where its first decision
-    /// says the wait, it is answered this with the rule asked of no
-    /// worker.
+    /// the call's first decision.
     /// Outside that default, a prefill at its limit with no open partner
     /// makes no request wait: a request with no other prefill is answered
     /// its shed. A document with no capacity filter never answers this.
@@ -2319,8 +2314,8 @@ enum Named {
     /// Its prefill alone: the decode is each decision's pick. The pair is
     /// held to that worker's place, and its call asks again as any pair's
     /// does. Where the route's rule then takes no worker of a list, the
-    /// call's shed names that list's side, the named prefill's first, and
-    /// none for a request the encode pass is laid for ([`pair::again`]).
+    /// call's shed names that list's side, the named prefill's first
+    /// ([`pair::again`]).
     Prefill,
     /// Both workers. Such a pair stands on one pair of places: a decision
     /// of it books the decode with its prefill under every document, and
@@ -3004,15 +2999,10 @@ impl InProcess {
     /// budget. Behind the first of them, and behind a first decision that
     /// sheds the request as saturated over a list of its pair, the rule
     /// is asked of the pair's two lists, and the later decisions are
-    /// made among the workers it takes on each, as a pair's are. A
-    /// request with no item whose decode is held to no images is its
-    /// pair's alone: its first shed with no endpoint goes to the rule as
-    /// a pair's does, and so does the wait its first decision says. One
-    /// that states an item, or holds its decode to
-    /// the ones that take images, keeps such a shed and that wait, and
-    /// its pair's
-    /// decision asks no question of a shed: it is answered as it was
-    /// before the question stood. A shed made for the encoders
+    /// made among the workers it takes on each, as a pair's are. Its
+    /// first shed with no endpoint for a side of its pair goes to the
+    /// rule as a pair's does, with an item and with none, and so does
+    /// the wait its first decision says. A shed made for the encoders
     /// stands, and no rule is asked behind it: the rule narrows nothing of
     /// them. An encoder is read by its state alone:
     /// the route's rule is asked of the pair's two workers and of its two

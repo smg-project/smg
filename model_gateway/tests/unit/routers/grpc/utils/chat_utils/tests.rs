@@ -3709,3 +3709,141 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
     }
     assert_eq!(&messages[2..], untouched.as_slice());
 }
+
+/// A chat request, to a model whose tool messages take tool references, that
+/// declares `tools` and holds one tool message for each of `contents`.
+fn tool_reference_request(tools: Vec<Value>, contents: Vec<Value>) -> ChatCompletionRequest {
+    let mut messages = vec![json!({"role": "user", "content": "Find a tool"})];
+    messages.extend(
+        contents.into_iter().map(
+            |content| json!({"role": "tool", "tool_call_id": "call_search", "content": content}),
+        ),
+    );
+    serde_json::from_value(json!({
+        "model": "glm-5.3-flash",
+        "messages": messages,
+        "tools": tools
+    }))
+    .unwrap()
+}
+
+fn function_tool(name: &str) -> Value {
+    json!({"type": "function", "function": {"name": name}})
+}
+
+fn tool_reference(name: &str) -> Value {
+    json!({"type": "tool_reference", "name": name})
+}
+
+/// A request reads its tool declarations for its tool references a fixed
+/// number of times over, whatever the count of the references and of the
+/// tool messages that hold them. Every reference names the last declared
+/// tool, the order in which a scan reads the most.
+#[test]
+fn tool_references_read_the_declarations_a_fixed_number_of_times_over() {
+    for count in [1_024usize, 4_096, 16_384] {
+        let names: Vec<String> = (0..count).map(|index| format!("tool_{index:05}")).collect();
+        let last = tool_reference(&names[count - 1]);
+        let shapes = [
+            (
+                "one tool message",
+                vec![Value::Array(vec![last.clone(); count])],
+            ),
+            ("a tool message a reference", vec![json!([last]); count]),
+        ];
+        for (shape, contents) in shapes {
+            let tools = names.iter().map(|name| function_tool(name)).collect();
+            let request = tool_reference_request(tools, contents);
+            let before = declarations_read();
+            assert_eq!(
+                validate_chat_template_content_parts(&request, MediaListing::AsRendered),
+                Ok(()),
+                "{shape}, {count} references"
+            );
+            let read = declarations_read() - before;
+            let bound = (SCANNED_TOOL_REFERENCES as u64 + 1) * count as u64;
+            assert!(
+                read <= bound,
+                "{shape}: {count} references over {count} tools read {read} declarations, \
+                 above {bound}"
+            );
+        }
+    }
+}
+
+/// The first references of a request scan its declarations and the ones
+/// behind them read the names gathered once: a reference to the first
+/// declared tool reads one declaration while it scans, the first reference
+/// behind the scanned ones reads every declaration once, and no reference
+/// behind that one reads any. A request with no reference reads none.
+#[test]
+fn the_scanned_tool_references_end_at_their_count() {
+    const TOOLS: usize = 100;
+    let names: Vec<String> = (0..TOOLS).map(|index| format!("tool_{index:03}")).collect();
+    let scanned = SCANNED_TOOL_REFERENCES;
+    for (references, read) in [
+        (0, 0),
+        (1, 1),
+        (scanned, scanned),
+        (scanned + 1, scanned + TOOLS),
+        (scanned + 1_000, scanned + TOOLS),
+    ] {
+        let content = if references == 0 {
+            json!("no reference")
+        } else {
+            Value::Array(vec![tool_reference(&names[0]); references])
+        };
+        let tools = names.iter().map(|name| function_tool(name)).collect();
+        let request = tool_reference_request(tools, vec![content]);
+        let before = declarations_read();
+        assert_eq!(
+            validate_chat_template_content_parts(&request, MediaListing::AsRendered),
+            Ok(()),
+            "{references} references"
+        );
+        assert_eq!(
+            declarations_read() - before,
+            read as u64,
+            "{references} references"
+        );
+    }
+}
+
+/// A part of a tool message that holds tool references is judged alike while
+/// the references scan the declarations and once the names are gathered: a
+/// declared function is accepted; a name no function tool declares, a missing
+/// name and a name that is no string are refused in one sentence, and a part
+/// that is no reference in another.
+#[test]
+fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
+    const UNDECLARED: &str = "tool_reference.name must name a function available to the template";
+    const MIXED: &str = "tool_reference content must contain only tool references";
+    let tools = vec![
+        function_tool("search"),
+        function_tool("weather"),
+        json!({"type": "custom", "function": {"name": "shell"}}),
+    ];
+    let rows = [
+        (tool_reference("weather"), Ok(())),
+        (tool_reference("undeclared"), Err(UNDECLARED)),
+        (tool_reference("shell"), Err(UNDECLARED)),
+        (json!({"type": "tool_reference"}), Err(UNDECLARED)),
+        (
+            json!({"type": "tool_reference", "name": 42}),
+            Err(UNDECLARED),
+        ),
+        (json!({"type": "text", "text": "extra"}), Err(MIXED)),
+    ];
+    for ahead in [1, SCANNED_TOOL_REFERENCES] {
+        for (last, verdict) in &rows {
+            let mut content = vec![tool_reference("search"); ahead];
+            content.push(last.clone());
+            let request = tool_reference_request(tools.clone(), vec![Value::Array(content)]);
+            assert_eq!(
+                validate_chat_template_content_parts(&request, MediaListing::AsRendered),
+                verdict.map_err(str::to_owned),
+                "{ahead} references ahead of {last}"
+            );
+        }
+    }
+}

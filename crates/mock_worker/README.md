@@ -215,6 +215,18 @@ mock's `mock-worker: ` prefix, ahead of the request's media batches. A worker
 that states no `enable_lora` serves every selector, where an engine with no
 adapters refuses them all; no answer differs by its adapter.
 
+A request that asks hidden states (`return_hidden_states`) on the SGLang wire
+is held to the cap the worker's server args state, by the two entries the
+engine reads from its own launch (the admin API's info patch,
+`/admin/info/{port}`, states them): a `return_hidden_states_mode` of `last`
+refuses the ask, `full` or a true `enable_return_hidden_states` passes it, and
+any other stated value refuses it, `INVALID_ARGUMENT` with the engine's text
+behind the mock's `mock-worker: ` prefix, ahead of the request's media
+batches. The flag is true as a boolean `true` and as the string `true` or `1`
+in any case; any other string is false. A worker that states neither entry
+passes the ask, as an engine without the cap does; no answer of the mock
+carries hidden states.
+
 **ZMQ** (`--zmq-handshake <ipc://…> --zmq-count N [--zmq-start-index I]`):
 mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
@@ -776,7 +788,10 @@ what the engine says; the file replays later with no engine behind it.
   not read as a request of its wire: a replay holds nothing of such a
   call, and where its request reaches the script it finds what other
   calls of its key left, or nothing), as lines
-  `--script` reads: `input_ids`, `output_ids` (`"output_text": ""` for an
+  `--script` reads: `input_ids` (for a decode request of the SGLang wire's
+  prepared-input road that a decode worker takes, the prompt ids of its
+  layout), `output_ids`
+  (`"output_text": ""` for an
   answer of no tokens), `chunks` (the tokens of each frame in turn, as the
   engine cut a streamed answer; a frame may hold none, and where no frame
   held a token the output is the one of the completion: its cuts hold none
@@ -854,7 +869,12 @@ what the engine says; the file replays later with no engine behind it.
   Once a recorded line is held, a gRPC worker of the process fails a request
   that finds nothing with `INTERNAL` and the key it missed (and whether the
   prompt is recorded, asked otherwise) instead of going on to its engine: a
-  recording is replayed whole, or the test learns what was not recorded. A
+  recording is replayed whole, or the test learns what was not recorded. Where
+  the prompt is recorded, asked otherwise, the worker's error log line says
+  the status's words and then what the request asked, as a record file states
+  it under `recorded.asked`, so the two read side by side; the line holds up
+  to 2,048 bytes of the ask and, behind a longer one, the count of the bytes
+  it leaves out; the status says no ask. A
   record file with no line beside its info file (what a session with no
   `Generate` call leaves) is such a recording: every request fails so. The
   HTTP and ZMQ workers do not read what a request asks, so no recorded line

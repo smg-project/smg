@@ -452,6 +452,7 @@ fn ffprobe_metadata_prefers_short_video_stream_over_long_container() {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     };
     let metadata = VideoMetadata {
         width: info.width.expect("video width"),
@@ -731,6 +732,7 @@ fn effective_sample_fps_tracks_min_and_max_frame_clamps() {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     };
 
     assert_eq!(effective_sample_fps(Some(1.0), cfg), 4.0);
@@ -902,6 +904,7 @@ fn sampled_frame_indices_preserve_min_frames_for_short_clips() {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     };
     let indices = super::sampled_frame_indices(1, 30.0, cfg);
     assert_eq!(indices, vec![0, 0, 0, 0]);
