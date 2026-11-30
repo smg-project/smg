@@ -477,12 +477,12 @@ fn run_of(runs: &[GatewayRun], gateway: GatewayId) -> Option<&GatewayRun> {
 }
 
 /// The gateways' vetoes as the writer keeps them: per gateway its vetoed
-/// workers by id, each with its ends. Replaced whole at each of the
-/// three writes that change them, all rare: a veto's write, a gateway's
-/// leaving that takes its whole list, and a leave's write, which takes
-/// the departed worker's vetoes with its row and drops a veto past its
-/// end. A world carries the lists themselves, a run a gateway
-/// ([`GatewayRun`]).
+/// workers by id, each with its ends. Replaced whole at each of the four
+/// writes that change them, all rare: a veto's write, a gateway's leaving
+/// that takes its whole list, a leave's write, which takes the departed
+/// worker's vetoes with its row and drops a veto past its end, and a cut
+/// laid whole, which keeps the vetoes on its members alone. A world
+/// carries the lists themselves, a run a gateway ([`GatewayRun`]).
 #[derive(Debug, Default)]
 struct Vetoes {
     by_gateway: FxHashMap<GatewayId, Arc<[(WorkerId, VetoEnds)]>>,

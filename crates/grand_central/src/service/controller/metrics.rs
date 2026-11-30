@@ -268,6 +268,9 @@ pub(crate) struct Scraped {
     pub(crate) outside: [u32; 2],
 }
 
+/// The store's counts alone, for a case that reads no member outside a
+/// list. No scrape is built so: the gauge is never rendered unread.
+#[cfg(test)]
 impl From<StoreStats> for Scraped {
     fn from(store: StoreStats) -> Self {
         let outside = [0; 2];

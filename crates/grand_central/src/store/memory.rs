@@ -711,10 +711,9 @@ impl MemoryStore {
     }
 
     /// Apply a generation: every world from here on is published under
-    /// `spec`, the first at once, with the standing membership, each row's
-    /// engine family, zone and labels read under the generation's own
-    /// lists. The store's one entry for a generation; a store starts under
-    /// [`AppliedSpec::unbound`].
+    /// `spec`, the first at once, with the members' ids as they stand. The
+    /// store reads no row for it. The store's one entry for a generation;
+    /// a store starts under [`AppliedSpec::unbound`].
     ///
     /// The number only rises. A generation whose number is not above the
     /// standing one is refused by naming the standing one, and nothing is
