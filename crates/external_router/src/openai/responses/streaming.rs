@@ -1070,6 +1070,12 @@ async fn relay_upstream_stream(
                                         )
                                     });
                                 if let Some(terminal) = terminal {
+                                    // What the upstream says of the turn
+                                    // it ends unfinished stays for a final
+                                    // response built from this turn.
+                                    if let Some(event) = parsed.as_ref() {
+                                        handler.accumulator.keep_unfinished_outcome(event);
+                                    }
                                     // A call that waits for its closing
                                     // item is handed over first, as it was
                                     // at its empty `arguments.done` event:

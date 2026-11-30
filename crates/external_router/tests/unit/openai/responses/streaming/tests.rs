@@ -1018,9 +1018,15 @@ enum Cut {
     /// [`Cut::ClientCall`] with a terminal event that lists the turn's
     /// items.
     ClientCallListed,
+    /// [`Cut::ClientCallListed`] with a call for `app_fn` that carries no
+    /// `id`, in its own events and in the terminal event's list alike.
+    ClientCallListedWithoutId,
     /// [`Cut::ClientCall`] with no terminal event: the connection breaks
     /// behind the closed call for `app_fn`.
     ClientCallThenBreak,
+    /// [`Cut::ClientCall`] with a terminal event that ends the turn
+    /// unfinished behind the closed call for `app_fn`.
+    ClientCallThenTerminal(&'static str),
     /// The request declares `app_fn` itself; a call for it opens behind
     /// the first call and still streams when a later call of the session
     /// is streamed whole; the stream then breaks.
@@ -1124,7 +1130,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
             ][..],
         ]
         .concat(),
-        Cut::ClientCallListed | Cut::ClientCallThenBreak => [
+        Cut::ClientCallListed | Cut::ClientCallListedWithoutId | Cut::ClientCallThenBreak => [
             &first_call[..],
             &[
                 CLIENT_CALL_ADDED,
@@ -1132,11 +1138,22 @@ async fn a_limited_turn_cut_behind_its_first_call(
                 CLIENT_CALL_DONE,
                 CLIENT_CALL_ITEM_DONE,
             ][..],
-            if matches!(cut, Cut::ClientCallListed) {
-                &[COMPLETED_WITH_BOTH_CALLS][..]
-            } else {
+            if matches!(cut, Cut::ClientCallThenBreak) {
                 &[][..]
+            } else {
+                &[COMPLETED_WITH_BOTH_CALLS][..]
             },
+        ]
+        .concat(),
+        Cut::ClientCallThenTerminal(event) => [
+            &first_call[..],
+            &[
+                CLIENT_CALL_ADDED,
+                CLIENT_CALL_DELTA,
+                CLIENT_CALL_DONE,
+                CLIENT_CALL_ITEM_DONE,
+                event,
+            ][..],
         ]
         .concat(),
         Cut::OpenClientCallThenWholeCall => [
@@ -1155,6 +1172,11 @@ async fn a_limited_turn_cut_behind_its_first_call(
     }
     .join("\n\n")
         + "\n\n";
+    let cut_turn = if matches!(cut, Cut::ClientCallListedWithoutId) {
+        cut_turn.replace("\"id\":\"fc_9\",", "")
+    } else {
+        cut_turn
+    };
     let answer = [CREATED, IN_PROGRESS, DELTA, COMPLETED].join("\n\n") + "\n\n";
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
     let seen = Arc::clone(&requests);
@@ -1194,7 +1216,9 @@ async fn a_limited_turn_cut_behind_its_first_call(
                     | Cut::End
                     | Cut::Nowhere
                     | Cut::ClientCall
-                    | Cut::ClientCallListed => head.boxed(),
+                    | Cut::ClientCallListed
+                    | Cut::ClientCallListedWithoutId
+                    | Cut::ClientCallThenTerminal(_) => head.boxed(),
                 }
             };
             async move {
@@ -1220,7 +1244,9 @@ async fn a_limited_turn_cut_behind_its_first_call(
         cut,
         Cut::ClientCall
             | Cut::ClientCallListed
+            | Cut::ClientCallListedWithoutId
             | Cut::ClientCallThenBreak
+            | Cut::ClientCallThenTerminal(_)
             | Cut::OpenClientCallThenWholeCall
     ) {
         body["tools"] = json!([
@@ -1624,6 +1650,122 @@ async fn a_turn_cut_behind_a_closed_client_call_ends_the_loop_there() {
         ["mcp_call/lookup", "function_call/app_fn"],
         "{text}"
     );
+}
+
+/// A function call's `id` is optional: a client's call that carries none is
+/// told in the upstream's own list by its type and `call_id`, and stands
+/// once all the same.
+#[tokio::test]
+async fn a_client_call_with_no_id_stands_once_in_the_final_response() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallListedWithoutId, http_client()).await;
+    assert_eq!(requests.len(), 1, "the call waits for the client: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
+}
+
+/// Only the item a caller took leaves the upstream's own list: an item of
+/// another type under the taken call's `call_id` stays, and so does a call
+/// nobody took.
+#[test]
+fn an_item_nobody_took_stays_in_the_upstreams_own_list() {
+    use crate::openai::responses::accumulator::StreamingResponseAccumulator;
+
+    let mut accumulator = StreamingResponseAccumulator::new();
+    accumulator.ingest_event(
+        Some("response.output_item.done"),
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_9","name":"app_fn","arguments":"{}"}}"#,
+    );
+    accumulator.ingest_event(
+        Some("response.completed"),
+        r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","call_id":"call_9","name":"app_fn","arguments":"{}"},{"type":"custom_tool_call","call_id":"call_9","name":"app_fn","input":""},{"type":"function_call","call_id":"call_8","name":"app_fn","arguments":"{}"}]}}"#,
+    );
+    assert!(accumulator.take_output_item(0).is_some());
+
+    let response = accumulator
+        .into_final_response()
+        .expect("the upstream's payload");
+    let kept: Vec<String> = response["output"]
+        .as_array()
+        .expect("the listed items")
+        .iter()
+        .map(|item| format!("{}/{}", item["type"], item["call_id"]))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            r#""custom_tool_call"/"call_9""#,
+            r#""function_call"/"call_8""#
+        ]
+    );
+}
+
+/// A turn the upstream itself ends unfinished behind a closed call of the
+/// client ends the loop there as well, and the final response keeps what
+/// the upstream said of the turn, as the non-streamed loop keeps it.
+#[tokio::test]
+async fn a_turn_the_upstream_ends_unfinished_behind_a_client_call_keeps_its_outcome() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallThenTerminal(INCOMPLETE), http_client())
+            .await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""incomplete_details":{"reason":"max_output_tokens"}"#),
+        "{text}"
+    );
+}
+
+/// The fallback response of a turn the upstream ended unfinished reads the
+/// `status`, `incomplete_details` and `error` the upstream gave it; that of
+/// any other turn reads `completed`.
+#[test]
+fn a_fallback_response_keeps_what_the_upstream_said_of_an_unfinished_turn() {
+    use crate::openai::responses::accumulator::StreamingResponseAccumulator;
+
+    let fallback = |unfinished: Option<&str>| {
+        let mut accumulator = StreamingResponseAccumulator::new();
+        accumulator.ingest_event(
+            Some("response.created"),
+            r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}"#,
+        );
+        if let Some(event) = unfinished {
+            accumulator.keep_unfinished_outcome(&serde_json::from_str(event).expect("an event"));
+        }
+        accumulator
+            .into_final_response()
+            .expect("a fallback response")
+    };
+
+    let completed = fallback(None);
+    assert_eq!(completed["status"], "completed");
+    assert!(completed.get("incomplete_details").is_none());
+
+    let incomplete = fallback(Some(
+        r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+    ));
+    assert_eq!(incomplete["status"], "incomplete");
+    assert_eq!(
+        incomplete["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+
+    let failed = fallback(Some(
+        r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"the upstream failed"}}}"#,
+    ));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error"]["code"], "server_error");
 }
 
 /// A call whose `function_call_arguments.done` event carried no arguments

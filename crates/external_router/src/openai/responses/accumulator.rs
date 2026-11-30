@@ -21,6 +21,13 @@ pub(crate) struct StreamingResponseAccumulator {
     /// The ids of the items taken out of the collected ones: the final
     /// `response.completed` payload lists none of them either.
     taken_item_ids: HashSet<String>,
+    /// The taken items that carry no `id` (a function call's is optional),
+    /// each by its type and `call_id`.
+    taken_calls_without_id: Vec<(String, String)>,
+    /// What the upstream said of a turn it ended unfinished: the `status`,
+    /// `incomplete_details` and `error` of its `response.incomplete` or
+    /// `response.failed` payload. The fallback response reads them.
+    unfinished_outcome: serde_json::Map<String, Value>,
     /// Captured error payload (if the upstream stream fails midway).
     encountered_error: Option<Value>,
 }
@@ -32,6 +39,8 @@ impl StreamingResponseAccumulator {
             completed_response: None,
             output_items: Vec::new(),
             taken_item_ids: HashSet::new(),
+            taken_calls_without_id: Vec::new(),
+            unfinished_outcome: serde_json::Map::new(),
             encountered_error: None,
         }
     }
@@ -67,20 +76,51 @@ impl StreamingResponseAccumulator {
         if let Some(mut response) = self.completed_response.take() {
             // An item a caller took and placed itself is not listed again
             // by the upstream's own payload.
-            if !self.taken_item_ids.is_empty() {
+            if !self.taken_item_ids.is_empty() || !self.taken_calls_without_id.is_empty() {
                 if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
-                    output.retain(|item| {
-                        !item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| self.taken_item_ids.contains(id))
-                    });
+                    output.retain(|item| !self.is_taken(item));
                 }
             }
             return Some(response);
         }
 
         self.build_fallback_response()
+    }
+
+    /// Whether `item` of the upstream's own payload is one a caller took:
+    /// told by its `id` or, where it carries none, by its type and
+    /// `call_id`.
+    fn is_taken(&self, item: &Value) -> bool {
+        let text = |key: &str| item.get(key).and_then(Value::as_str);
+        match text("id") {
+            Some(id) => self.taken_item_ids.contains(id),
+            None => text("type")
+                .zip(text("call_id"))
+                .is_some_and(|(item_type, call_id)| {
+                    self.taken_calls_without_id
+                        .iter()
+                        .any(|(taken_type, taken_call)| {
+                            taken_type == item_type && taken_call == call_id
+                        })
+                }),
+        }
+    }
+
+    /// Keeps what the upstream said of the turn it ends unfinished by
+    /// `event` (a `response.incomplete` or `response.failed` event): the
+    /// `status`, `incomplete_details` and `error` of its payload. A
+    /// fallback response built from this turn reads them where it would
+    /// read `completed`, as the non-streamed loop keeps them.
+    pub fn keep_unfinished_outcome(&mut self, event: &Value) {
+        let Some(response) = event.get("response") else {
+            return;
+        };
+        for key in ["status", "incomplete_details", "error"] {
+            if let Some(value) = response.get(key) {
+                self.unfinished_outcome
+                    .insert(key.to_string(), value.clone());
+            }
+        }
     }
 
     /// Whether the stream carried its `response.completed`.
@@ -91,17 +131,22 @@ impl StreamingResponseAccumulator {
     /// Moves the item the stream closed at the upstream output index
     /// `index` out of the collected output items: a caller that places the
     /// item itself does not meet it in the final response again: neither in
-    /// the fallback response nor, by its `id`, in the upstream's
-    /// `response.completed` payload. Where the stream closed that index
-    /// more than once, every such item leaves and the last is returned.
+    /// the fallback response nor in the upstream's `response.completed`
+    /// payload, where it is told by its `id` or, with none, by its type and
+    /// `call_id`. Where the stream closed that index more than once, every
+    /// such item leaves and the last is returned.
     pub fn take_output_item(&mut self, index: usize) -> Option<Value> {
         let mut taken = None;
         self.output_items.retain_mut(|(closed_at, item)| {
             if *closed_at != index {
                 return true;
             }
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
+            let text = |key: &str| item.get(key).and_then(Value::as_str);
+            if let Some(id) = text("id") {
                 self.taken_item_ids.insert(id.to_string());
+            } else if let Some((item_type, call_id)) = text("type").zip(text("call_id")) {
+                self.taken_calls_without_id
+                    .push((item_type.to_string(), call_id.to_string()));
             }
             taken = Some(item.take());
             false
@@ -164,6 +209,9 @@ impl StreamingResponseAccumulator {
 
         if let Some(obj) = response.as_object_mut() {
             obj.insert("status".to_string(), Value::String("completed".to_string()));
+            // A turn the upstream itself ended unfinished keeps what the
+            // upstream said of it.
+            obj.append(&mut self.unfinished_outcome);
 
             self.output_items.sort_by_key(|(index, _)| *index);
             let outputs: Vec<Value> = std::mem::take(&mut self.output_items)
