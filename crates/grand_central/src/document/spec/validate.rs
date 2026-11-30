@@ -590,8 +590,10 @@ const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
     "a profile a request names in a document that matches by a fact of the request";
 const CANARY_BESIDE_A_REQUEST_MATCH: &str =
     "a canary in a document that matches by a fact of the request";
-const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a fact of the request";
+const RING_BESIDE_A_REQUEST_MATCH: &str =
+    "a hash ring in a document that matches by a fact of the request";
+const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
+    "a second profile that reads who holds a prompt in a document that matches by a fact of the request";
 
 /// Notes what this build lacks in the binding `b` of a document one of
 /// whose bindings matches by a fact of the request. Such a document's
@@ -1407,6 +1409,9 @@ impl PolicySpec {
             reports: LoadReportReader::new(build.max_report_age_ms()),
             signals: &signal_columns,
         };
+        // The profiles that read who holds a prompt, counted where a
+        // binding matches by a fact of the request.
+        let mut holders = 0_u32;
         for (name, profile) in &self.profiles {
             let built = check_profile(
                 name,
@@ -1423,14 +1428,23 @@ impl PolicySpec {
                         scoped_stages.insert(name.as_str(), stage);
                     }
                 }
-                // A host names a request's holders, and states its place
-                // on a lent ring, by what it asks of the request's model
-                // alone: beside a binding that matches by a fact of the
-                // request, no such profile is in this build.
+                // A host states a request's place on a lent ring by what it
+                // asks of the request's model alone: beside a binding that
+                // matches by a fact of the request, no profile that reads a
+                // ring is in this build. A host keeps one table of a list's
+                // holders, read by one profile's cap, record and ruling: such
+                // a document holds one profile that reads who holds a
+                // prompt, bound or not, and the second in the names' order
+                // is refused.
                 let reads = built.needs();
-                if matches_requests && (reads.affinity || reads.ring) {
-                    let path = format!("profiles.{name}");
-                    deferred.note(path, HOLDERS_BESIDE_A_REQUEST_MATCH);
+                if matches_requests && reads.ring {
+                    deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
+                } else if matches_requests && reads.affinity {
+                    holders += 1;
+                    if holders > 1 {
+                        let path = format!("profiles.{name}");
+                        deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
+                    }
                 }
                 if built.picker.by_assignment() {
                     by_assignment.push(name.as_str());

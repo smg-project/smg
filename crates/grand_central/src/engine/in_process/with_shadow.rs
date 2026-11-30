@@ -214,6 +214,16 @@ impl InProcess {
 /// counted here, with the engine's faults, whatever becomes of the lease
 /// after it.
 ///
+/// A list keeps one more word in a shadow's place: that of a model whose
+/// requests are named their holders by the request
+/// ([`Engine::BY_REQUEST`]), under a document a binding of which matches
+/// by a fact of the request. No shadow stands there. Such a request is
+/// decided here alone, by its own word ([`single::ByRequest`]): named its
+/// holders where the profile that decides it reads them
+/// ([`Engine::names_holders`]), and by the whole pass with nothing kept
+/// of its prompt where another does. A request of any other model never
+/// asks.
+///
 /// Out of line, as [`issued`] is.
 #[inline(never)]
 #[expect(
@@ -230,8 +240,13 @@ pub(super) fn decide(
     now: Instant,
     binding: (u32, ShadowRows),
 ) -> (Decision, Option<Shadowed>) {
-    let mut outcome = Shadow::NotDue;
     let spec = &own.document.spec;
+    if binding.0 == Engine::BY_REQUEST.0 {
+        let whole = single::ByRequest(spec.engine().names_holders(&request.facts));
+        let decision = single::decide(own, request, members, maker, late, loads, now, whole);
+        return (decision, None);
+    }
+    let mut outcome = Shadow::NotDue;
     let lends = |shadow| maker.shadow_ring(spec, shadow);
     let whole = WithShadow {
         binding: (binding.0, binding.1, &lends),

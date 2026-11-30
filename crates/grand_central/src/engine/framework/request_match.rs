@@ -396,6 +396,73 @@ impl Engine {
         reads
     }
 
+    /// The place the holders' questions asked of a model alone answer for,
+    /// where no one binding takes the model's every request
+    /// ([`Self::holders`]'s miss): the first of the bindings a request of
+    /// `model` can take at `phase` whose profile reads who holds a prompt.
+    /// The validator leaves a document that matches by a request one such
+    /// profile, so the answer is that profile whichever binding names it
+    /// first. `None` where none of them reads holders, under a document
+    /// that states no request field, and for a model no binding names.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_holders(
+        &self,
+        model: &str,
+        phase: Phase,
+    ) -> Option<(&Entry, u16, &Profile)> {
+        let by_model = self.by_model.as_deref()?;
+        if by_model.asked.is_empty() {
+            return None;
+        }
+        for (at, entry) in self.bindings.iter().enumerate() {
+            if !entry.binding.matches_as(&entry.glob, model, phase) {
+                continue;
+            }
+            if let Some(index) = profile_index(&entry.binding, phase) {
+                let needs = self.profile_needs.get(usize::from(index));
+                if needs.is_some_and(|needs| needs.affinity) {
+                    return Some((entry, index, self.profiles.get(usize::from(index))?));
+                }
+            }
+            if by_model.asks(at).is_none() {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Whether the request of `facts` is named who holds its prompt, under
+    /// a document a binding of which matches by a fact of the request: a
+    /// binding of the request's phase reads the holders, and the profile
+    /// the request resolves to reads them by its own stages
+    /// ([`Self::profile_reads_affinity`] by a request). A model's requests
+    /// are decided by more profiles than one there, and a host keeps one
+    /// table of holders a list: a request another profile decides is named
+    /// no holder, and nothing is kept of where its prompt went. `false`
+    /// where no binding takes the request.
+    ///
+    /// A host asks it of a request whose list keeps the word of such a
+    /// model ([`Self::BY_REQUEST`]), ahead of the lookup that names
+    /// holders, and that lookup's own entry asks it for a caller that
+    /// brings its whole decision. Cold and out of line: a request under a
+    /// document that states no request field never comes here.
+    #[cfg_attr(
+        not(any(test, feature = "in-process")),
+        expect(
+            dead_code,
+            reason = "the engine over worker lists asks it of a request whose list keeps the word of such a model"
+        )
+    )]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn names_holders(&self, facts: &RequestFacts<'_>) -> bool {
+        self.phase_needs[slot(facts.phase)].affinity
+            && self
+                .resolve_of(facts, facts.phase)
+                .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
+    }
+
     /// The binding that names `model` and `phase` first, with its place,
     /// where it asks a request field: the place no pick alone decides
     /// ([`Self::place_for`]'s miss). `None` under a document that states no
@@ -407,6 +474,37 @@ impl Engine {
         let at = first(&self.bindings, model, phase)?;
         by_model.asks(at)?;
         self.bindings.get(at)
+    }
+
+    /// The word of a list whose model's requests are named their holders
+    /// by the request ([`Self::list_word_at`]), in its shadow word's
+    /// place: no binding stands at its position, and it names no shadow.
+    #[cfg(feature = "in-process")]
+    pub(crate) const BY_REQUEST: (u32, super::ShadowRows) = (u32::MAX, super::ShadowRows::Unnamed);
+
+    /// [`Self::list_word_at`] where the lookup of the model alone misses:
+    /// [`Self::BY_REQUEST`] for a model whose requests are named their
+    /// holders by the request, and `None` for any other, a model no
+    /// binding names among them.
+    ///
+    /// Cold and out of line: a model one binding takes whole never comes
+    /// here.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_word(&self, model: &str, phase: Phase) -> Option<(u32, super::ShadowRows)> {
+        self.names_by_request(model, phase)
+            .then_some(Self::BY_REQUEST)
+    }
+
+    /// Whether a binding of the document asks a fact of the request
+    /// ([`Self::match_requests`]): a request's binding is then found by
+    /// the request, and what a host keeps of a model's binding for a list
+    /// is no request's own.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn matches_requests(&self) -> bool {
+        let by_model = self.by_model.as_deref();
+        by_model.is_some_and(|table| !table.asked.is_empty())
     }
 
     /// Whether the binding at `at` asks a request field

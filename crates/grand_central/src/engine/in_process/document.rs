@@ -134,7 +134,12 @@ pub(in crate::engine) struct InForce {
     /// Whether a binding of the document names a second profile: a shadow
     /// or a canary ([`SHADOWS`], [`CANARIES`]), read once, here. A whole
     /// decision of a single request pays one test of it, and a place
-    /// picked alone pays none.
+    /// picked alone pays none. It is set too under a document one of whose
+    /// bindings matches by a fact of the request beside a profile that
+    /// reads who holds a prompt: a list then keeps, in a shadow word's
+    /// place, the word of a model whose requests are named their holders
+    /// by the request
+    /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at)).
     pub(super) any_second: bool,
     /// Whether the document keeps a sample of its decisions: its
     /// `explain.sample` is not zero
@@ -211,7 +216,8 @@ impl InForce {
         let needs = spec.needs();
         let seat_flags = spec.engine().seat_flags();
         let any_shadow = seat_flags & SHADOWS != 0;
-        let any_second = seat_flags & (SHADOWS | CANARIES) != 0;
+        let any_second = seat_flags & (SHADOWS | CANARIES) != 0
+            || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
         Self {
             hears,
