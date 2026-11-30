@@ -448,3 +448,40 @@ async fn an_empty_tools_list_is_planned_as_the_request_without_a_tools_message()
         ]
     );
 }
+
+/// What the template's prepared set keeps for its forced calls reaches the
+/// constraint only where the constraint reads the very list the template
+/// rendered: a choice that narrows the tools asks a tag of another list.
+#[test]
+fn a_sets_kept_calls_reach_a_constraint_over_the_rendered_list_alone() {
+    use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+    let _serial = PREPARED_TOOLS_SERIAL.lock().unwrap();
+    let handed = |choice: Value| {
+        let request = request(json!({
+            "model": "kept-calls",
+            "messages": [user()],
+            "tools": [tool("handed_first"), tool("handed_second")],
+            "tool_choice": choice,
+        }));
+        let rendered = utils::request_as_rendered(&request);
+        let listed = rendered.tools.as_deref().expect("rendered tools");
+        prepare_tools(listed).expect("prepared");
+        let kept = forced_calls(listed).expect("the template's preparation kept the set");
+        let callable = request.callable_tools_for(ProviderProfile::for_model(&request.model));
+        kept_for_callable(Some(&kept), Some(listed), &callable).is_some()
+    };
+    assert!(handed(json!("required")), "every tool: the rendered list");
+    assert!(
+        !handed(json!({"type": "function", "function": {"name": "handed_first"}})),
+        "a named function: every tool rendered, one callable"
+    );
+    assert!(
+        !handed(
+            json!({"type": "allowed_tools", "mode": "required", "tools": [
+                {"type": "function", "name": "handed_first"}
+            ]})
+        ),
+        "allowed tools: the subset rendered and the subset callable are two lists"
+    );
+}

@@ -31,7 +31,9 @@ use crate::{
     routers::grpc::{
         common::stages::helpers::TagForStart,
         spec::{scans_for_tool_calls_for, ChatResponseSpec},
-        utils::{ModelNames, Names, TagVocabulary, WorkerDecoding},
+        utils::{
+            ForcedCallKey, ForcedCalls, KeptCall, ModelNames, Names, TagVocabulary, WorkerDecoding,
+        },
     },
 };
 
@@ -761,10 +763,13 @@ pub(crate) fn constraint(
     vocabulary: TagVocabulary,
     templates: &Templates,
 ) -> PreparedConstraint {
+    use crate::routers::grpc::utils::forced_calls;
+
     constraint_for(
         &reading(parser, names, asks.model(), templates)?,
         asks,
         tools,
+        forced_calls(tools).as_deref(),
         reasoning_open,
         thought_closed,
         start,
@@ -789,11 +794,20 @@ pub(crate) fn constraint(
 /// apply outside its format. `thought_closed` says the prompt closed the thought itself and wrote
 /// the template's text after it, which the calls' tag then owes nothing of; where the template
 /// writes nothing after the close, the thought is over and a JSON answer is asked as after it
-/// ([`AnswerTag::for_start`]). The tests ask through `constraint`, which reads the decision first.
+/// ([`AnswerTag::for_start`]). `kept` is what the prepared set of `tools` keeps for its forced
+/// calls, handed down by the preparation that found or kept that very list ([`ForcedCalls`]): a
+/// forced call reads its tag there where a request of the same parts built it before, and adds
+/// the one it builds. The tests ask through `constraint`, which reads the decision first and
+/// finds the set by its tools.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the ask, the tools and their kept set, where prompt and engines leave the model"
+)]
 pub(crate) fn constraint_for(
     read: &Reading,
     asks: Asks<'_>,
     tools: &[Tool],
+    kept: Option<&ForcedCalls>,
     reasoning_open: bool,
     thought_closed: bool,
     start: GrammarStart,
@@ -812,7 +826,27 @@ pub(crate) fn constraint_for(
     }
     let continues = asks.continues();
     if let Some(one_call) = asks.forced_call(tools) {
-        return calls_tag(
+        // The tag is a function of the tools and of the parts of the key alone, so a request
+        // reads the one a request of the same tools and parts built before it, kept with the
+        // tools' prepared set (`utils::prepared_tools`) and handed down by the preparation; a
+        // refusal is never kept, and a tool list no template prepared keeps nothing.
+        let kept = kept.map(|calls| {
+            let key = ForcedCallKey {
+                table: Arc::downgrade(&format),
+                compiled,
+                one_call,
+                reasoning_open,
+                thought_closed,
+                start,
+                vocabulary,
+                continues,
+            };
+            (calls, key)
+        });
+        if let Some(call) = kept.as_ref().and_then(|(calls, key)| calls.get(key)) {
+            return Ok(Prepared::of_kept(call, start));
+        }
+        let built = calls_tag(
             &format,
             compiled,
             asks.model(),
@@ -823,7 +857,14 @@ pub(crate) fn constraint_for(
             start,
             vocabulary,
             continues,
-        );
+        )?;
+        // The set is asked first: a request that keeps nothing copies no tag.
+        if let Some((calls, key)) = kept {
+            if let Some(call) = built.to_keep() {
+                calls.keep(key, call);
+            }
+        }
+        return Ok(built);
     }
     Ok(match asks.answer_schema() {
         Some(schema) => {
@@ -1003,6 +1044,48 @@ pub(crate) enum Prepared {
 }
 
 impl Prepared {
+    /// A forced call's tag as its tools' prepared set keeps it for the requests that follow
+    /// ([`constraint_for`]): the structural tag's text and whether it opens with free text.
+    /// Nothing for a call the table has no tag for, which the older registry decides anew, nor
+    /// for a constraint of another kind, which is built for its request as before.
+    fn to_keep(&self) -> Option<KeptCall> {
+        let (constraint, opens_with_free_text) = match self {
+            Self::Constraint {
+                constraint,
+                table: true,
+                ..
+            } => (constraint, false),
+            Self::OpensWithFreeText { constraint, .. } => (constraint, true),
+            _ => return None,
+        };
+        let ToolConstraint::StructuralTag(text) = constraint else {
+            return None;
+        };
+        Some(KeptCall {
+            text: Arc::from(text.as_str()),
+            opens_with_free_text,
+        })
+    }
+
+    /// What [`calls_tag`] gave the request `call` was kept from ([`Self::to_keep`]), for a
+    /// request of the same tools and key parts, `start` among them.
+    fn of_kept(call: KeptCall, start: GrammarStart) -> Self {
+        let constraint = ToolConstraint::StructuralTag(String::from(&*call.text));
+        let first_token = start == GrammarStart::FirstToken;
+        if call.opens_with_free_text {
+            Self::OpensWithFreeText {
+                constraint,
+                first_token,
+            }
+        } else {
+            Self::Constraint {
+                constraint,
+                first_token,
+                table: true,
+            }
+        }
+    }
+
     /// What holds a forced call where the table's tag opens with free text
     /// ([`Self::OpensWithFreeText`]): the constraint `schema` gives, the forced call's JSON
     /// schema, which holds the model to the call wherever the engine starts the grammar; or the
