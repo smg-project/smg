@@ -332,8 +332,8 @@ impl MemoryStore {
         // The session pins take the steps of the writes the cut stands
         // for, ahead of the world that lists its members: no decision reads
         // a new row before its pins stand under its id. Until that world
-        // stands, a member the last one listed under its old id reads as in
-        // no pool: a request of its key is placed by the rule, as inside a
+        // stands, a pin renamed here names a worker the standing world does
+        // not list: a request of its key is placed by the rule, as inside a
         // replacement ([`Self::pins_follow`]).
         let left = previous.into_iter().map(|(id, held)| (id, held.row.facts));
         let (follows, ended) = workers.lay_gone(left, Instant::now(), self.pins_absence());
@@ -461,8 +461,8 @@ impl MemoryStore {
 
     /// A decided membership change, written under the write's hold of the
     /// membership lock: the tables, the epoch and the
-    /// journal's telling, the build
-    /// the write owes or pays, the word to the stages and the session
+    /// journal's telling, the world
+    /// the write shows, the word to the stages and the session
     /// pins. One body for every writer that hands a change with the
     /// row it leaves: [`Self::follow`] hands a leader's, and where the
     /// replica keeps worker objects their holder hands the ones it decided
@@ -576,7 +576,7 @@ impl MemoryStore {
                 // to the one the table held, where an entry is told: the
                 // two are one row. A host with no journal tells nothing,
                 // and a gateway's refresh of a worker's models sets a fact
-                // of its object behind the build.
+                // of its object behind the write.
                 debug_assert!(
                     workers.journal.is_none() || *left == *held,
                     "a row its holder read back is the row the table held"
@@ -727,8 +727,7 @@ impl MemoryStore {
     ///
     /// No member moved, so the store's epoch stays and no watcher is told:
     /// the members are published as they stood, under the new generation,
-    /// whatever its pairing mode, and a build the membership writes left
-    /// owed is left to its window. An apply takes the workers lock and then
+    /// whatever its pairing mode. An apply takes the workers lock and then
     /// the load lock, as a membership write does: a writer's wait, never a
     /// decision's.
     ///
@@ -1005,7 +1004,7 @@ impl MemoryStore {
         }
     }
 
-    /// The models a replaced incarnation stood in a pool of and its
+    /// The models a replaced incarnation served in its role and its
     /// successor does not ([`left_models`]), from the row a replacement
     /// took out and the row it put in: none where either is not there.
     fn replaced_models(old: Option<WorkerRow>, new: Option<&Row>) -> Vec<String> {
@@ -1111,13 +1110,11 @@ impl MemoryStore {
     /// name `new` where they named `old`, in the standing engine's
     /// table. Under the workers lock and behind the
     /// registration's own word, at the store's own write and at a
-    /// followed one. A registration leaves its build owed: no decision
-    /// reads the new row before its pins stand under its id. A
-    /// replacement has paid its build, and a decision between that build
-    /// and this call reads a pin no pool holds: that one request is
-    /// placed by the rule. Renamed ahead of that build, the pin would
-    /// read as in no pool to the old world's decisions for the build's
-    /// whole time.
+    /// followed one. The write's world stands by then and lists `new`: a
+    /// decision between that world and this call reads a pin on a worker
+    /// its world does not list, and that one request is placed by the
+    /// rule. Renamed ahead of that world, the pin would name a worker the
+    /// standing world did not list yet.
     fn pins_follow(&self, old: WorkerId, new: WorkerId) {
         self.world.load().spec().engine().pins_follow(old, new);
     }
@@ -1796,7 +1793,7 @@ impl MemoryStore {
         // the ones the table's row serves: the object was laid from that
         // row. A host with no journal is handed none and held to nothing
         // here: a gateway's refresh of a worker's models sets them on its
-        // object behind the build.
+        // object behind the write.
         debug_assert!(
             models
                 .as_deref()

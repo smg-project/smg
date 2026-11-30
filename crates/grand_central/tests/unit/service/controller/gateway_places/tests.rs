@@ -398,6 +398,8 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
 /// under two runs of one gateway in turn, and `two-gateways`, each run of
 /// 64 vetoes on workers of another model; and `bound` and `past`, as many
 /// gateways as a table holds joins and one more, two such vetoes each.
+/// `ended` asks under two worlds in turn, between which another gateway's
+/// veto ended and left the store's lists: the asking gateway's run stands.
 /// A lent form asks by the road the environment names ([`Road`]).
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
@@ -419,10 +421,11 @@ fn measure_one_ask() {
         "lent-vetoed" => return measure_over_a_lent_list(workers, asks, (4, 0)),
         "elsewhere" => return measure_over_a_lent_list(workers, asks, (0, elsewhere)),
         "mixed" => return measure_over_a_lent_list(workers, asks, (4, elsewhere)),
-        "miss" => return measure_round(workers, asks, 64, (1, true)),
-        "two-gateways" => return measure_round(workers, asks, 64, (2, false)),
-        "bound" => return measure_round(workers, asks, 2, (JOINS, false)),
-        "past" => return measure_round(workers, asks, 2, (JOINS + 1, false)),
+        "miss" => return measure_round(workers, asks, 64, (1, Turn::Moved)),
+        "ended" => return measure_round(workers, asks, 64, (1, Turn::Ended)),
+        "two-gateways" => return measure_round(workers, asks, 64, (2, Turn::None)),
+        "bound" => return measure_round(workers, asks, 2, (JOINS, Turn::None)),
+        "past" => return measure_round(workers, asks, 2, (JOINS + 1, Turn::None)),
         _ => {}
     }
     let reach = ListReach::new((0..workers).map(|at| {
@@ -570,30 +573,72 @@ fn measure_over_a_lent_list(workers: usize, asks: usize, (own, elsewhere): (usiz
     });
 }
 
+/// What the two worlds of a round differ by ([`measure_round`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Nothing: the asks go under one world.
+    None,
+    /// The asking gateway's run: one veto's end moves.
+    Moved,
+    /// Another gateway's veto, which ended and left the store's lists.
+    /// The asking gateway's run stands.
+    Ended,
+}
+
 /// [`measure_over_a_lent_list`] with its asks going round: each of
 /// `gateways` gateways holds a standing veto on `elsewhere` workers of
-/// another model, and the asks go round the gateways. With `turning` they
-/// go under two worlds in turn, which hold two runs of the one gateway:
-/// each ask finds the join of the other run, and makes its own.
-fn measure_round(
-    workers: usize,
-    asks: usize,
-    elsewhere: usize,
-    (gateways, turning): (usize, bool),
-) {
+/// another model, and the asks go round the gateways. With a `turn` they
+/// go under two worlds in turn. Where the gateway's run moved between
+/// them, each ask finds the join of the other run and makes its own.
+/// Where another gateway's veto ended, the two hold one run of the asking
+/// gateway, and each ask reads its join.
+fn measure_round(workers: usize, asks: usize, elsewhere: usize, (gateways, turn): (usize, Turn)) {
     over_a_lent_list(
         workers,
         (0, elsewhere),
         gateways,
         |store, list, reach, others| {
             let now = Instant::now();
-            let older = store.snapshot();
-            if turning {
+            let older = match turn {
+                Turn::Ended => {
+                    // A gateway that never asks vetoes for a millisecond.
+                    let other = GatewayId(ASKER.0 + 1);
+                    let ends = now + Duration::from_millis(1);
+                    let written =
+                        store.gateway_veto_noted(other, others[0], Some(ends), None, false, now);
+                    assert_eq!(written, VetoWrite::Written);
+                    let older = store.snapshot();
+                    while Instant::now() <= ends {
+                        std::thread::yield_now();
+                    }
+                    let key = String::from("http://spare:8000");
+                    let spare = WorkerFacts {
+                        key: key.clone(),
+                        engine: key,
+                        incarnation: 1,
+                        role: Role::Single,
+                        models: vec![String::from("model-c")],
+                        dp_size: 1,
+                        wire_modes: HTTP,
+                        ..WorkerFacts::default()
+                    };
+                    // A member joins and leaves: its leave lets the ended veto go.
+                    let spare = store.upsert(spare).id();
+                    let revision = store.row(spare).expect("the row").revision;
+                    store.remove(spare, revision).expect("removed");
+                    let left = store.snapshot().gateway_vetoes(other).is_none();
+                    assert!(left, "the ended veto left the store's lists");
+                    older
+                }
+                Turn::None | Turn::Moved => store.snapshot(),
+            };
+            if turn == Turn::Moved {
                 // One veto's end moves: another run of the same vetoes.
                 let until = Some(now + Duration::from_secs(7_200));
                 let written = store.gateway_veto_noted(ASKER, others[0], until, None, false, now);
                 assert_eq!(written, VetoWrite::Written);
             }
+            let turning = turn != Turn::None;
             let worlds = [older, store.snapshot()];
             let askers: Vec<Asking> = (ASKER.0..)
                 .take(gateways)
@@ -602,9 +647,9 @@ fn measure_round(
             let (mut buffers, mut joins) = (GatewayPlaces::default(), Joins::default());
             let road = Road::named();
             let mut read = 0;
-            let (mut asker, mut turn) = (0, 0);
+            let (mut asker, mut under) = (0, 0);
             for _ in 0..asks {
-                let world = std::hint::black_box(&worlds[turn]);
+                let world = std::hint::black_box(&worlds[under]);
                 let asking = askers[asker];
                 let vetoes = world.gateway_vetoes(asking.gateway);
                 let tables = (&mut buffers, &mut joins);
@@ -617,7 +662,7 @@ fn measure_round(
                 } else {
                     asker + 1
                 };
-                turn = usize::from(turning && turn == 0);
+                under = usize::from(turning && under == 0);
             }
             // Each answer names the whole list.
             assert_eq!(std::hint::black_box(read), asks * workers);

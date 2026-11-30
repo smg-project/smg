@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use super::{super::taken_of_members, leaving::inside_removal, *};
 use crate::{
-    store::{Registrant, StoreSnapshot},
+    service::controller::gateway_places::{Asking, GatewayPlaces, Taken},
+    store::{MembershipChange, Registrant, StoreSnapshot},
     worker_host::tests::JournaledReplica,
 };
 

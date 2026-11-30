@@ -16,7 +16,7 @@ use crate::{
 fn vetoed(store: &MemoryStore) -> Vec<WorkerId> {
     store.with_snapshot(|world| {
         let run = world.gateway_vetoes(ASKER);
-        run.vetoes.iter().map(|&(id, _)| id).collect()
+        run.vetoes().iter().map(|&(id, _)| id).collect()
     })
 }
 
@@ -64,7 +64,7 @@ fn a_leave_takes_its_members_vetoes_out_in_the_world_it_publishes() {
     assert!(!store.lists(leaves) && store.lists(stays));
     assert_eq!(vetoed(&store), [stays]);
     assert!(before.lists(leaves), "the world before the leave");
-    assert_eq!(before.gateway_vetoes(ASKER).vetoes.len(), 2);
+    assert_eq!(before.gateway_vetoes(ASKER).vetoes().len(), 2);
 }
 
 /// A member back under the id that left is listed again when its write

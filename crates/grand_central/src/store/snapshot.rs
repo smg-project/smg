@@ -685,13 +685,14 @@ impl StoreSnapshot {
     }
 }
 
-/// The models `old` stands in a pool of and `new` does not, where both are
+/// The models `old` serves in its role and `new` does not, where both are
 /// one worker's facts under one registration: every model of the old list
 /// where the role moved, and the old list less the new where it did not.
-/// None where the worker left no pool: a refresh, an offer that moved
-/// inside its pools, a model added. The names move out of the facts the
-/// write replaced, which end here: a write that takes no model off frees
-/// them whole ahead of its world and allocates nothing for the list.
+/// None where the worker left no model: a refresh, an offer that moved
+/// among the models it keeps, a model added. The names move out of the
+/// facts the write replaced, which end here: a write that takes no model
+/// off frees them whole ahead of its world and allocates nothing for the
+/// list.
 pub(super) fn left_models(old: WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
     let mut models = old.models;

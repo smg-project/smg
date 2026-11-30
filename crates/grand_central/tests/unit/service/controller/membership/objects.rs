@@ -232,6 +232,49 @@ fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
     outside(&store, &objects)[0]
 }
 
+/// A measurement for the Numbers table, not a check: what a scrape's walk
+/// of the holder's rows costs ([`outside`]), in release under Callgrind, by
+/// the difference of two runs that differ in their walks alone. The run is
+/// named in the environment, `OUTSIDE_WALK=<rows>:<walks>`, and with none
+/// nothing is walked. The rows stand under a list that names one engine
+/// family, every second row outside it.
+#[test]
+#[ignore = "a measurement for the Numbers table, run by name"]
+fn measure_a_scrapes_walk() {
+    let Some(run) = std::env::var_os("OUTSIDE_WALK") else {
+        return;
+    };
+    let run = run.to_string_lossy();
+    let mut named = run
+        .split(':')
+        .map(|n| n.parse::<usize>().expect("a number"));
+    let (rows, walks) = (named.next().expect("rows"), named.next().expect("walks"));
+    let (store, door, objects) = held_door();
+    store
+        .apply(listing(1, &["listed"]))
+        .expect("above the unbound start");
+    for at in 0..rows {
+        let url = format!(
+            "grpc://10.{}.{}.{}:8000",
+            at >> 16,
+            (at >> 8) & 255,
+            at & 255
+        );
+        let runtime = if at % 2 == 0 { "listed" } else { "another" };
+        let stated = proto::WorkerSpec {
+            runtime: runtime.to_owned(),
+            ..unchecked(&url)
+        };
+        door.register(&operator(), under(TERM), &ask(stated, Mode::Add))
+            .expect("one row");
+    }
+    let mut read = 0;
+    for _ in 0..walks {
+        read += std::hint::black_box(outside(&store, &objects))[0] as usize;
+    }
+    assert_eq!(read, rows / 2 * walks);
+}
+
 /// The holder counts the rows outside a list of engine families by the
 /// worker crate's reading of a row's runtime name, the reading its
 /// objects are built by. Two registrations that
