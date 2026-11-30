@@ -339,7 +339,16 @@ def test_launcher_complete_and_window_validation():
     args.port = 30000
 
 
-def test_plugin_register_hooks_by_role(monkeypatch):
+@pytest.mark.parametrize(
+    "queue", ["process_disagg_prefill_transfer_queue", "process_disagg_prefill_inflight_queue"]
+)
+def test_plugin_register_hooks_by_role(monkeypatch, queue):
+    """Attach the release hook to the completion queue exposed by this scheduler."""
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(Scheduler=SimpleNamespace(**{queue: lambda: []})),
+    )
     registered = []
     monkeypatch.setitem(
         sys.modules,
@@ -353,6 +362,11 @@ def test_plugin_register_hooks_by_role(monkeypatch):
     monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
     epd_plugin.register()
     targets = {t for t, _, _ in registered}
+    assert [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_inflight_owners
+    ] == [(f"sglang.srt.managers.scheduler.Scheduler.{queue}", "after")]
     assert any(t.endswith("._add_request_to_queue") for t in targets)
     assert any(t.endswith("._get_multimodal_inputs") for t in targets)
 
