@@ -831,7 +831,8 @@ impl Placement<'_> {
     /// decode's own object in the holder the first half named. The
     /// decode's end is told under that row. A decode the holder keeps no
     /// row for, or has laid another object in the place of, is told
-    /// nothing of.
+    /// nothing of. A placement whose prefill and first decode both read
+    /// no row tells nothing, and this half reads no row for it either.
     ///
     /// # Errors
     ///

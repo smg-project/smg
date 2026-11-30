@@ -294,7 +294,14 @@ fn decided_itself<'a, G: Generation>(
         return answer;
     };
     if link.stands() {
-        let row = |worker: &Arc<dyn Worker>| served_row(objects, worker);
+        // The row this very object stands for, by one read of the holder:
+        // none where the holder keeps no row for it, or has laid another
+        // object in its place. An end is told of the object that served. A
+        // key's next life stands under the same address with a row of its
+        // own, and a list lent before it may still hold the old life's
+        // object: an end told under the address's row would count on a
+        // worker that never served the request.
+        let row = |worker: &Arc<dyn Worker>| objects.row_standing(worker);
         let rows = [
             row(&placement.worker),
             placement.decode.as_ref().and_then(row),
@@ -304,17 +311,6 @@ fn decided_itself<'a, G: Generation>(
         }
     }
     answer
-}
-
-/// The controller's row this very `worker` object stands for: none where
-/// the holder keeps no row for it, or has laid another object in its
-/// place. An end is told of the object that served. A key's next life
-/// stands under the same address with a row of its own, and a list lent
-/// before it may still hold the old life's object: an end told under the
-/// address's row would count on a worker that never served the request.
-fn served_row<G: Generation>(objects: &Objects<G>, worker: &Arc<dyn Worker>) -> Option<WorkerId> {
-    let object = objects.registry().get_id_by_url(worker.url())?;
-    Some(objects.standing_of(&object, worker)?.row)
 }
 
 /// The frame `request` is asked by over `link`, with the block hashes left
@@ -1025,7 +1021,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
                     // decode's under the row of the very object taken: the
                     // row is read for such a placement and for no other.
                     let decode = Arc::clone(placement.decode_taken(request)?);
-                    placement.tells_decode(|| served_row(self.objects, &decode));
+                    placement.tells_decode(|| self.objects.row_standing(&decode));
                     Ok(decode)
                 }
             };
