@@ -2,7 +2,7 @@ use axum::response::Response;
 use serde_json::{value::to_raw_value, Map, Value};
 use smg_worker::identity::basic::{RuntimeType, Worker};
 
-use super::request_body::{RawBody, RequestBodyError};
+use super::request_body::RawBody;
 use crate::routers::error;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,28 +73,6 @@ pub(super) fn translate(
         }
     }
     Ok(())
-}
-
-pub(super) fn prepare_regular(
-    bytes: Vec<u8>,
-    budget: Option<i64>,
-    worker: &dyn Worker,
-) -> Result<Vec<u8>, RequestBodyError> {
-    let Some(budget) = budget else {
-        return Ok(bytes);
-    };
-    let format = wire(worker.metadata().spec.runtime_type);
-    if format == BudgetWire::Passthrough {
-        return Ok(bytes);
-    }
-    let mut body = RawBody::parse(&bytes).map_err(RequestBodyError::Serialize)?;
-    translate(&mut body, format, budget).map_err(RequestBodyError::ThinkingBudget)?;
-    if body.mutated() {
-        body.to_bytes(Some(bytes.len()))
-            .map_err(RequestBodyError::Serialize)
-    } else {
-        Ok(bytes)
-    }
 }
 
 pub(super) fn prepare_pair<'a>(
