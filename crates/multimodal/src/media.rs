@@ -35,7 +35,7 @@ use crate::{
     data_url::{base64_payload, data_url_payload},
     fetch_policy::{MediaHostPolicy, MediaHostResolver},
     hasher::{hash_audio, hash_image_with_transparency, hash_video_with_config},
-    jpeg_turbo::{decode_jpeg_rgb, end_is_served, is_jpeg},
+    jpeg_turbo::{decode_jpeg_rgb, end_is_served, header_part, is_jpeg},
     types::{ImageSize, TransparencyPolicy},
     video_seek::{FrameTable, SeekPlan, SeekSegment},
     vision::{orientation::oriented, transforms::resize_catmull_rom_rgb},
@@ -5804,12 +5804,37 @@ pub(crate) fn encoded_image_size(
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
+    // The JPEG decoder copies all it is handed before it reads the header,
+    // so it is handed the part before the first scan, which holds the size
+    // and the orientation tag. Where that part does not read, the whole file
+    // is read and its answer stands, a refusal too.
+    let header = header_part(bytes).and_then(|part| header_of(part).ok());
+    let ((width, height), orientation) = match header {
+        Some(header) => header,
+        None => header_of(bytes)?,
+    };
+    let (width, height) = if orientation_swaps_axes(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let (width, height) = max_long_side_pixel
+        .and_then(|cap| capped_dimensions(width, height, cap))
+        .unwrap_or((width, height));
+    Ok((ImageSize::new(width, height), orientation))
+}
+
+/// The dimensions and the orientation tag the header of `bytes` states, as
+/// the `image` crate's decoder of its format reads them (`NoTransforms` where
+/// it reads no tag).
+fn header_of(
+    bytes: &[u8],
+) -> Result<((u32, u32), image::metadata::Orientation), MediaConnectorError> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(MediaConnectorError::Io)?;
     let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
     let mut decoder = reader.into_decoder()?;
-    let (width, height) = decoder.dimensions();
     // The decoder has parsed a JPEG's header by now; its own orientation call
     // would parse every table of it a second time.
     let walked = if jpeg {
@@ -5820,15 +5845,7 @@ pub(crate) fn encoded_image_size(
     let orientation = walked
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let (width, height) = if orientation_swaps_axes(orientation) {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let (width, height) = max_long_side_pixel
-        .and_then(|cap| capped_dimensions(width, height, cap))
-        .unwrap_or((width, height));
-    Ok((ImageSize::new(width, height), orientation))
+    Ok((decoder.dimensions(), orientation))
 }
 
 /// The EXIF orientation of a JPEG, from its header alone; absent or
