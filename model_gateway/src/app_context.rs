@@ -160,6 +160,17 @@ impl ListFollower {
         }
         keeper.stop().await;
     }
+
+    /// Whether the keeper has taken a first snapshot of its controller's
+    /// worker list ([`LinkKeeper::has_first_snapshot`]): what the gateway's
+    /// readiness waits for. A follower that left its controller answers no,
+    /// as one that went with its context does: the gateway is stopping.
+    pub(crate) fn has_first_snapshot(&self) -> bool {
+        let following = self.0.lock();
+        following
+            .as_ref()
+            .is_some_and(|following| following.keeper.has_first_snapshot())
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3422,6 +3433,52 @@ pub(crate) mod testing {
             .set(WorkflowEngines::new(&context.router_config))
             .ok();
         context
+    }
+
+    /// The follower of a case that needs no context: on the two targets
+    /// that build one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod follower {
+        use std::sync::Arc;
+
+        use smg_grand_central::{
+            service::worker_follower::{LinkKeeper, WorkerFollowerSettings},
+            store::MemoryStore,
+            worker_host::Objects,
+        };
+        use tokio::sync::oneshot;
+
+        use crate::{
+            app_context::{Following, ListFollower},
+            routers::common::snapshot::ModelWorkerSnapshot,
+        };
+
+        impl ListFollower {
+            /// A follower that keeps the link and reads no pushed spec,
+            /// started as the crate's worker follower is: for a case that
+            /// follows a controller's list over a bare registry, where no
+            /// engine stands to put a spec in force on.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the stand-in for the reader's task ends at once"
+            )]
+            pub(crate) fn start(
+                settings: WorkerFollowerSettings,
+                store: Arc<MemoryStore>,
+                objects: Arc<Objects<ModelWorkerSnapshot>>,
+                after_event: impl Fn() + Send + Sync + 'static,
+            ) -> Self {
+                let keeper = LinkKeeper::start(settings, store, objects, after_event);
+                let (reader, _) = oneshot::channel();
+                let read = tokio::spawn(async {});
+                let following = Following {
+                    keeper,
+                    reader,
+                    read,
+                };
+                Self(parking_lot::Mutex::new(Some(following)))
+            }
+        }
     }
 }
 
