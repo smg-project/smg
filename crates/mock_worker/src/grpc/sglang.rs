@@ -20,7 +20,9 @@ use sg::{
 };
 use smg_grpc_client::{
     common_proto as common, sglang_encoder_proto as enc,
-    sglang_managed::{proto as epd, validate_binding, validate_encode_plan, VERSION},
+    sglang_managed::{
+        proto as epd, validate_binding, validate_encode_plan, validate_prepared_request, VERSION,
+    },
     sglang_proto as sg,
 };
 use tonic::{Request, Response, Status};
@@ -628,8 +630,11 @@ enum Prepared {
 
 /// Read a request's prepared control as `role` takes it, refusing what the
 /// engine refuses of a gateway that slipped. A worker with no role takes no
-/// prepared input, and a request of the road carries no raw media: its
-/// encode worker took the references. A prefill worker's request is the one
+/// prepared input, and a request of the road is one the client crate's
+/// `validate_prepared_request` passes, as the engine holds it: its sampling
+/// parameters with at most one sequence asked, and no raw media (its encode
+/// worker took the references), input embeddings, media identity, LoRA name
+/// or hidden states asked. A prefill worker's request is the one
 /// its control's binding names as the prefill side, carries no layout, and
 /// names the encoder's endpoint where its control counts media; it exports
 /// a layout that carries the binding and its own prompt ids. A decode
@@ -639,9 +644,10 @@ enum Prepared {
 /// control, is refused. A worker with a role refuses a layout that comes
 /// with no control, and reads a control in its engine's order: a binding
 /// that is missing or not whole (the client crate's `validate_binding`) is
-/// refused first, then another version than the wire's, then raw media,
-/// then a timeout of zero; a prefill worker then holds the control's encode
-/// plan to the client crate's `validate_encode_plan`, as the engine does.
+/// refused first, then another version than the wire's, then a request the
+/// road does not carry, then a timeout of zero; a prefill worker then holds
+/// the control's encode plan to the client crate's `validate_encode_plan`,
+/// as the engine does.
 /// Ahead of that rule it refuses a control that counts media and names no
 /// single endpoint, also where the control lists its encoders: the engine
 /// reads the single endpoint only where no list stands, so the mock refuses
@@ -689,12 +695,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
             control.version
         )));
     }
-    if req.mm_inputs.is_some() || !req.extra_mm_inputs.is_empty() {
-        return Err(Status::invalid_argument(
-            "mock-worker: a prepared request carries no raw media, its encode worker took the \
-             references",
-        ));
-    }
+    validate_prepared_request(req).map_err(|refusal| {
+        Status::new(
+            refusal.code(),
+            format!(
+                "mock-worker: a prepared request is not one the engine takes: {}",
+                refusal.message()
+            ),
+        )
+    })?;
     if control.timeout_ms == 0 {
         return Err(Status::invalid_argument(
             "mock-worker: a prepared control names its timeout, got zero",
@@ -2353,6 +2362,86 @@ mod tests {
             .generate(Request::new(split(&[1, 1])))
             .await
             .expect("a whole split plan is served");
+    }
+
+    /// A worker with a role holds a prepared request to the client crate's
+    /// `validate_prepared_request`, as its engine: on either side a request
+    /// with no sampling parameters, with two sequences asked, with input
+    /// embeddings, a media identity, a LoRA name, hidden states asked, raw
+    /// media or extra media is refused in the engine's words behind the
+    /// mock's prefix, and the request with none of them is taken.
+    #[test]
+    fn a_worker_with_a_role_refuses_a_prepared_request_the_road_does_not_carry() {
+        let mut whole = request("sw-e12-p", &[1, 9, 9, 2], false);
+        whole.prepared_control = prepared_control("sw-e12");
+        let spoiled = |spoil: fn(&mut sg::GenerateRequest)| {
+            let mut req = whole.clone();
+            spoil(&mut req);
+            req
+        };
+        for role in [Role::Prefill, Role::Decode] {
+            for (what, req) in [
+                (
+                    "no sampling parameters",
+                    spoiled(|req| req.sampling_params = None),
+                ),
+                (
+                    "two sequences asked",
+                    spoiled(|req| {
+                        req.sampling_params = Some(sg::SamplingParams {
+                            n: 2,
+                            ..Default::default()
+                        });
+                    }),
+                ),
+                (
+                    "input embeddings",
+                    spoiled(|req| req.input_embeds = vec![0.5]),
+                ),
+                (
+                    "a media identity",
+                    spoiled(|req| req.media_identity = Some(Box::default())),
+                ),
+                (
+                    "a LoRA name",
+                    spoiled(|req| req.lora_id = "adapter".to_string()),
+                ),
+                (
+                    "hidden states asked",
+                    spoiled(|req| req.return_hidden_states = true),
+                ),
+                (
+                    "raw media",
+                    spoiled(|req| req.mm_inputs = Some(Box::default())),
+                ),
+                (
+                    "extra media",
+                    spoiled(|req| req.extra_mm_inputs = vec![Default::default()]),
+                ),
+            ] {
+                let status = prepared(Some(role), &req)
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?}, {what}: refused, not taken"));
+                assert_eq!(
+                    status.code(),
+                    Code::InvalidArgument,
+                    "{role:?}, {what}: {status:?}"
+                );
+                assert_eq!(
+                    status.message(),
+                    "mock-worker: a prepared request is not one the engine takes: prepared \
+                     inputs require n=1 without raw media, LoRA or hidden states",
+                    "{role:?}, {what}"
+                );
+            }
+        }
+        assert!(
+            matches!(
+                prepared(Some(Role::Prefill), &whole),
+                Ok(Prepared::Export(_))
+            ),
+            "the request with none of them is taken"
+        );
     }
 
     /// A worker reads a prepared control ahead of the request's media

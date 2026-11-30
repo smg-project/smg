@@ -17,7 +17,7 @@ use prost::Message;
 use smg_grpc_client::{
     sglang_managed::{
         normalized_capabilities, proto, validate_binding, validate_capabilities,
-        validate_encode_plan, validate_manifest, Limits, VERSION,
+        validate_encode_plan, validate_manifest, validate_prepared_request, Limits, VERSION,
     },
     sglang_proto as sg,
 };
@@ -116,18 +116,7 @@ pub(super) fn generate(
     {
         return Err(Status::failed_precondition("prepared contract mismatch"));
     }
-    if request.mm_inputs.is_some()
-        || !request.extra_mm_inputs.is_empty()
-        || !request.input_embeds.is_empty()
-        || request.media_identity.is_some()
-        || request.sampling_params.as_ref().is_none_or(|p| p.n > 1)
-        || !request.lora_id.is_empty()
-        || request.return_hidden_states
-    {
-        return Err(Status::invalid_argument(
-            "prepared inputs require n=1 without raw media, LoRA or hidden states",
-        ));
-    }
+    validate_prepared_request(&request)?;
     if control.timeout_ms == 0 || control.timeout_ms > config.max_duration_ms {
         return Err(Status::invalid_argument("invalid prepared timeout"));
     }

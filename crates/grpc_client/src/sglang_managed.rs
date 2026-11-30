@@ -436,6 +436,25 @@ pub fn validate_binding(binding: &proto::InputBinding) -> Result<(), Status> {
     Ok(())
 }
 
+/// Require a request the prepared road carries: its sampling parameters
+/// with at most one sequence asked, and none of raw media, extra media,
+/// input embeddings, a media identity, a LoRA name or hidden states asked.
+pub fn validate_prepared_request(request: &GenerateRequest) -> Result<(), Status> {
+    if request.mm_inputs.is_some()
+        || !request.extra_mm_inputs.is_empty()
+        || !request.input_embeds.is_empty()
+        || request.media_identity.is_some()
+        || request.sampling_params.as_ref().is_none_or(|p| p.n > 1)
+        || !request.lora_id.is_empty()
+        || request.return_hidden_states
+    {
+        return Err(Status::invalid_argument(
+            "prepared inputs require n=1 without raw media, LoRA or hidden states",
+        ));
+    }
+    Ok(())
+}
+
 /// Require a whole encode plan in a prefill control. With no endpoint list
 /// the plan is the single one: no per-encoder counts, and an endpoint where
 /// media is counted. With a list the media is split: at least one item, no
@@ -636,6 +655,7 @@ mod tests {
     use smg_worker::pd::prepared_input::PreparedInputCapability;
 
     use super::{proto::*, *};
+    use crate::sglang_proto::{MultimodalInputs, SamplingParams};
 
     fn sample_binding() -> InputBinding {
         InputBinding {
@@ -1345,6 +1365,86 @@ mod tests {
                 (status.code(), status.message()),
                 (tonic::Code::InvalidArgument, "invalid prepared encode plan"),
                 "{what}: {refused:?}"
+            );
+        }
+    }
+
+    /// A request of the prepared road, by cases: the two the rule lets
+    /// through, and each thing it refuses, all with the one code and the one
+    /// text.
+    #[test]
+    fn a_prepared_request_passes_only_where_the_road_carries_it() {
+        let whole = || GenerateRequest {
+            sampling_params: Some(SamplingParams::default()),
+            ..Default::default()
+        };
+        let sequences = |n: u32| GenerateRequest {
+            sampling_params: Some(SamplingParams {
+                n,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (what, passed) in [
+            ("no count of sequences", whole()),
+            ("one sequence", sequences(1)),
+        ] {
+            assert!(validate_prepared_request(&passed).is_ok(), "{what}");
+        }
+        for (what, refused) in [
+            (
+                "raw media",
+                GenerateRequest {
+                    mm_inputs: Some(Box::default()),
+                    ..whole()
+                },
+            ),
+            (
+                "extra media",
+                GenerateRequest {
+                    extra_mm_inputs: vec![MultimodalInputs::default()],
+                    ..whole()
+                },
+            ),
+            (
+                "input embeddings",
+                GenerateRequest {
+                    input_embeds: vec![0.5],
+                    ..whole()
+                },
+            ),
+            (
+                "a media identity",
+                GenerateRequest {
+                    media_identity: Some(Box::default()),
+                    ..whole()
+                },
+            ),
+            ("no sampling parameters", GenerateRequest::default()),
+            ("two sequences", sequences(2)),
+            (
+                "a LoRA name",
+                GenerateRequest {
+                    lora_id: "adapter".into(),
+                    ..whole()
+                },
+            ),
+            (
+                "hidden states asked",
+                GenerateRequest {
+                    return_hidden_states: true,
+                    ..whole()
+                },
+            ),
+        ] {
+            let status = validate_prepared_request(&refused).expect_err(what);
+            assert_eq!(
+                (status.code(), status.message()),
+                (
+                    tonic::Code::InvalidArgument,
+                    "prepared inputs require n=1 without raw media, LoRA or hidden states"
+                ),
+                "{what}"
             );
         }
     }
