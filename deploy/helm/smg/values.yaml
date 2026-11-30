@@ -32,6 +32,19 @@ router:
   #    --policy choices; values.schema.json lists them).
   policy: cache_aware
 
+  # -- The address of a Grand Central controller's gateway listener, as
+  #    host:port. "" (the default) leaves the router on its own. With an
+  #    address the router goes under that controller: the chart passes
+  #    --grand-central on and --grand-central-address, the gateway follows
+  #    the controller's worker list and its engine runs the policy spec the
+  #    controller pushes. The controller supplies the workers, so the gateway
+  #    refuses the address at its start beside worker URLs (workerUrls, the
+  #    role workers, the chart's workers), a discovery provider or the mesh.
+  #    The release's own controller is reached at
+  #    <fullname>-grand-central:<grandCentral.ports.gateway> (README, Grand
+  #    Central).
+  grandCentralAddress: ""
+
   # -- Disaggregated serving: the roles the gateway's --pd-disaggregation and
   #    --epd-disaggregation take. mode "" (the default) is a regular fleet, "pd"
   #    prefill and decode workers, "epd" encode, prefill and decode workers. The
@@ -401,7 +414,8 @@ router:
 # =============================================================================
 # The standalone Grand Central (smg-grand-central): a Deployment of its
 # own beside the router, with its Service. Off by default. The controller
-# runs on its own today: nothing in this chart points the router at it.
+# runs on its own until router.grandCentralAddress names it: nothing else
+# in this chart points the router at it.
 # A null removes a value's default. With the controller on, the schema
 # refuses a null for every value below whose default is not empty, so none
 # is left to the cluster's or the controller's own default. The security
