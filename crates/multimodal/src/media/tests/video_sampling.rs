@@ -881,8 +881,9 @@ fn up_to_selection_follows_the_container_claim_and_the_stream_length() {
             frame_indices: vec![0],
         }
     );
-    // No frame rate either: the loader reads such a clip as zero seconds long and
-    // still takes its first frame; the prompt side is handed the rate as zero.
+    // No frame rate either, and still no frame claimed: no loader rate stands here, so
+    // the length is never read; the pick over no frames is the loader's one frame at
+    // least, the first, as above. The prompt side is handed the rate as zero.
     assert_eq!(
         FrameSelection::from_metadata(metadata(None, None), cfg).map(|bare| bare.sampling_info()),
         Some(VideoSamplingInfo {
