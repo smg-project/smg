@@ -3174,32 +3174,43 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        let own = self.under(&document);
-        match request.lists {
-            // Whether a binding names a target source was decided when the
-            // document was applied: under one that names none, a request
-            // pays this test and no read of a header.
-            WorkerLists::Pair(ref lists) if own.document.spec.names_target() => {
-                target::pair(own, request, lists, None)
-            }
-            WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut Call::default()),
-            // What a single request over a list is asked first was decided
-            // where the document was put in force: a request pays this one
-            // test of it.
-            WorkerLists::Single(list) => match own.document.single_first {
-                SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
-                SingleFirst::Place => place_ahead(own, request, list),
-                SingleFirst::Target => target::single(own, request, list),
-            },
-            WorkerLists::None => single(own, request, None, &mut Call::default()),
-            // A pair's lists and an encode request's are read where the
-            // request holds them: a copy of either here costs every request
-            // a larger frame.
-            WorkerLists::Encode(ref lists) if own.document.spec.names_target() => {
-                target::encode(own, request, lists)
-            }
-            WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
+        placed_under(self.under(&document), request)
+    }
+}
+
+/// [`InProcess::place`] under the document `own` reads: the one in force,
+/// or the one that document holds for the profile a request names
+/// ([`InProcess::place_overriding`]).
+#[inline(always)]
+fn placed_under<'a>(
+    own: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+) -> Result<Placement<'a>, Unplaced> {
+    match request.lists {
+        // Whether a binding names a target source was decided when the
+        // document was applied: under one that names none, a request
+        // pays this test and no read of a header.
+        WorkerLists::Pair(ref lists) if own.document.spec.names_target() => {
+            target::pair(own, request, lists, None)
         }
+        WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut Call::default()),
+        // What a single request over a list is asked first was decided
+        // where the document was put in force: a request pays this one
+        // test of it. A document held for a profile a request names says
+        // its own.
+        WorkerLists::Single(list) => match own.document.single_first {
+            SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
+            SingleFirst::Place => place_ahead(own, request, list),
+            SingleFirst::Target => target::single(own, request, list),
+        },
+        WorkerLists::None => single(own, request, None, &mut Call::default()),
+        // A pair's lists and an encode request's are read where the
+        // request holds them: a copy of either here costs every request
+        // a larger frame.
+        WorkerLists::Encode(ref lists) if own.document.spec.names_target() => {
+            target::encode(own, request, lists)
+        }
+        WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
     }
 }
 

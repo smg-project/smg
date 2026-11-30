@@ -6381,14 +6381,13 @@ struct Entry {
     /// decision asks. A document's check refuses a canary under a pair's
     /// plan: the day a pair's is built it joins this word. A request that
     /// names its own profile ([`Engine::allow_override`]) asks this word
-    /// of no binding.
-    /// The name is a single request's: a document's check refuses the
-    /// word under a pair's plan, and a request over a pair's lists or an
-    /// encode request's is decided with its name ignored. The day a
-    /// pair's plan takes the name, such a request is held to the
-    /// document's whole word ([`Engine::rows_stand`]) and is asked by no
-    /// draw of its binding ([`Engine::pair_drawn_for`]): the binding's
-    /// words say nothing of a profile it does not name.
+    /// of no binding of this engine: the binding's words say nothing of a
+    /// profile it does not name. Such a request, a pair's among them, is
+    /// decided under the document held for that name. That document's
+    /// binding names the profile, on both sides of a pair, and its own
+    /// engine holds that binding's words: this one
+    /// ([`Engine::rows_stand`]) and the word of a pair's draws
+    /// ([`Engine::pair_drawn_for`]).
     ///
     /// Written once when the engine is built. A binding of the single
     /// plan holds the word of its one profile and its shadow, which no

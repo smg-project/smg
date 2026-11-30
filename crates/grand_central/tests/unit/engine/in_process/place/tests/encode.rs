@@ -2,6 +2,7 @@
 
 mod limit;
 mod named;
+mod overriding;
 mod rows;
 mod ruled;
 mod sessions;

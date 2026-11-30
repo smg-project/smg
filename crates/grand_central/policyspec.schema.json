@@ -1461,7 +1461,7 @@
           ]
         },
         "override": {
-          "description": "Whether a request may name the profile that decides it (default\n`locked`). `allowed` is the `single` plan's.",
+          "description": "Whether a request may name the profile that decides it (default\n`locked`). One name speaks for both sides of a pair.",
           "$ref": "#/$defs/Override"
         },
         "admission": {
@@ -1922,7 +1922,7 @@
       "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",
       "oneOf": [
         {
-          "description": "A request that names a profile of the document is decided by it.\nUnder the `single` plan alone.",
+          "description": "A request that names a profile of the document is decided by it:\non both sides of a pair, whose encode side stays the binding's.",
           "type": "string",
           "const": "allowed"
         },

@@ -2145,20 +2145,18 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     assert!(single.validate().is_ok());
 }
 
-/// A binding that says `override: allowed` validates under the single plan
-/// in the build of a host that hands the engine the profile a request
-/// names, as its catalog says (`StageRegistry::naming_profiles`). In that
-/// build the word is refused by the field's path under each plan of a
-/// pair, where one name says no side, with that reason. A build without
-/// the engine over worker lists has no call that takes a name, and no
-/// catalog that says so.
+/// A binding that says `override: allowed` validates under every plan in
+/// the build of a host that hands the engine the profile a request names,
+/// as its catalog says (`StageRegistry::naming_profiles`): one name speaks
+/// for both sides of a pair. A build without the engine over worker lists
+/// has no call that takes a name, and no catalog that says so.
 ///
 /// A host that hands no name refuses the word under every plan, in the
 /// words it was refused in before. The stock catalog is such a host's, and
 /// so is the catalog of a host that makes some of the lifecycle's calls
 /// only. `locked`, the default, validates in each.
 #[test]
-fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
+fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
     let bound = |plan: &str, word: &str| {
         let profiles = match plan {
             "single" => r#""profile":"p""#,
@@ -2178,12 +2176,8 @@ fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
     #[cfg(feature = "in-process")]
     {
         let naming = StageRegistry::builtin().naming_profiles();
-        assert_eq!(lacks("single", &naming), None);
-        let pair = "a request that names its profile under the pd-pair plan";
-        let three = "a request that names its profile under the epd plan";
-        assert_eq!(lacks("pd-pair", &naming), Some((at(), pair)));
-        assert_eq!(lacks("epd", &naming), Some((at(), three)));
         for plan in ["single", "pd-pair", "epd"] {
+            assert_eq!(lacks(plan, &naming), None, "{plan}");
             let locked = bound(plan, "locked").validate_in(&naming, &[]);
             assert!(locked.is_ok(), "{plan}");
         }

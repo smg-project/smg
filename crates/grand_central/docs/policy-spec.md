@@ -781,10 +781,25 @@ A request that names no profile is decided by `chat`.
 - A name the binding cannot take declines the request under `profile-override`. The request takes the profile it names or none.
 - An empty name names no profile, and so does the binding's own profile's name.
 - A placement and a kept decision name the profile that decided.
-- The word belongs to the `single` plan. A spec that says `override: allowed` under `pd-pair` or `epd` is refused.
-- A spec that matches on a fact of the request (`match.prompt_tokens`, `match.header`, `match.tenant`, `match.priority`) refuses the word too.
+- A spec that matches on a fact of the request (`match.prompt_tokens`, `match.header`, `match.tenant`, `match.priority`) refuses the word.
 - For a binding that says the word, the engine tells its host every profile's needs. A named request reads what its profile reads.
 - Such a spec is validated once more for each other profile when it is applied. A spec without the word pays nothing.
+
+**Under `pd-pair` and `epd`.** One name speaks for both sides of the pair.
+
+- A named request is decided as the same spec would decide it with `profiles.prefill` and `profiles.decode` of its binding both written as that name.
+- A request that names the profile of one side is decided by that profile on both sides. No request names one side alone.
+- Under `epd` the encode side stays the binding's. `profiles.encode` picks a named request's encoders too.
+- The binding's own profile is the one that both sides hold. A binding whose two sides differ has none, and every name is another profile there.
+- A profile that cannot decide both sides is one the binding cannot take. A `manual` picker is one where the sessions rule's `sides` leaves a side out.
+- A pair's placement keeps the name. Under `plans.pd-pair.decode: after-prefill` the decode decided again is decided by that profile, under the spec in force at that call. The host hands the name once.
+
+**Limits.**
+
+- A spec applied between a pair's two decisions may leave the binding unable to take the name. The decode decided again is then declined under `profile-override`.
+- That decline comes with the prefill sent already. The decode that the first decision named still stands, booked nowhere: the host sends to it or answers its client.
+- Behind a spec whose binding says `locked`, the name is ignored: the binding's decode side decides.
+- The engine keeps a pair's name by a number. A process numbers 65,535 distinct profile names that a request may name. A pair that names one past them is declined.
 
 **Who can name a profile today.**
 
@@ -807,7 +822,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
 | `match.labels` | A list that is not empty. | Each label once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
-| `override` | `allowed` in a host that hands the engine no name, and under `pd-pair` and `epd` in any host. | See [A request that names its profile](#a-request-that-names-its-profile). |
+| `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | `admission.enabled` | `true`. | |
 | `sessions.issue_session_id` | `true`. | |
 
