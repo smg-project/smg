@@ -371,6 +371,8 @@ async fn a_gzip_body_is_buffered_and_decoded_and_any_other_coding_streams_as_it_
         assert_eq!(resp.status(), StatusCode::OK, "{codings:?}");
         let captured = captured.lock().await;
         let (headers, body) = captured.last().unwrap();
+        let encodings = headers.get_all(CONTENT_ENCODING);
+        assert!(encodings.iter().eq(codings.iter().copied()), "{codings:?}");
         assert_eq!(
             body.as_ref(),
             CHAT_GZIP,
