@@ -21,15 +21,20 @@ use smg_worker::{
 };
 use tokio::{
     sync::watch,
-    time::{sleep, timeout},
+    time::{self, sleep, timeout},
 };
 use tonic::Status;
+use tracing::{
+    subscriber::{DefaultGuard, NoSubscriber},
+    Dispatch,
+};
 
 use super::{
     super::{host::Host, Discovery, Started},
     EventSignals, Passed,
 };
 use crate::{
+    document::operator::test_support::Logged,
     engine::view::{WireModes, WorkerId},
     service::{
         controller::{
@@ -60,6 +65,11 @@ const RANKED: &str = "grpc://10.0.0.5:9000";
 const MODEL: &str = "served";
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(1);
+/// The pause between a wake's two passes: the check interval's default. No
+/// case's clock reaches it but one that moves a paused clock there.
+const PAUSE: Duration = Duration::from_secs(30);
+/// The check interval of a case's own provider ([`leading`]).
+const INTERVAL: Duration = Duration::from_secs(1);
 /// The workers one model's index holds at once: the worker host's own
 /// ceiling of its KV tables.
 const BOUND: usize = 1_024;
@@ -506,6 +516,92 @@ async fn polled(mut running: impl Future<Output = Infallible> + Unpin, times: us
     }
 }
 
+/// Polls `serving`, a discovery's task, `times` times: it ends at none of
+/// them.
+async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
+    for _ in 0..times {
+        tokio::select! {
+            biased;
+            () = &mut serving => panic!("the task ended"),
+            () = future::ready(()) => {}
+        }
+    }
+}
+
+/// The lines this thread says while it stands, by a subscriber of the
+/// case's own. A second dispatcher stays registered beside it: with one
+/// alone a line is on or off by the thread that reaches it first, and a
+/// case beside this one reaches it under none.
+struct Lines {
+    written: Logged,
+    _beside: Dispatch,
+    _kept: DefaultGuard,
+}
+
+impl Lines {
+    fn kept() -> Self {
+        let written = Logged::default();
+        let writer = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        Self {
+            written,
+            _beside: Dispatch::new(NoSubscriber::default()),
+            _kept: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// The lines the passes said since the last read.
+    fn passes(&self) -> Vec<String> {
+        let said = mem::take(&mut *self.written.0.lock());
+        let said = String::from_utf8(said).expect("a line is text");
+        said.lines()
+            .filter(|line| line.contains("state their cache-event signal again"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// A discovery's task under a lead of its own, over the bed's rows: a file
+/// source that is never read, with a check interval of [`INTERVAL`], and
+/// the signals' passes at the bed's door beside the watch `told`. The
+/// elector is handed back: its fence reads the lead until a case leaves it.
+fn leading(bed: &Bed, told: watch::Receiver<u64>) -> (Discovery, Elector) {
+    let lease = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_deadline: Duration::from_secs(30),
+        ..ElectionSettings::default()
+    };
+    let mut elector = Elector::alone("controller", lease).expect("a candidate");
+    elector.tick(Instant::now()).expect("the lead");
+    let source = DiscoveryConfig::File(FileDiscoveryConfig {
+        path: "unread.json".into(),
+        check_interval_secs: INTERVAL.as_secs(),
+    });
+    let settings = RuntimeDiscoveryConfig::from_config(&source, Some(Roles::Regular));
+    let signals = EventSignals::new(&bed.objects, &bed.store, Arc::<Asked>::clone(&bed.door));
+    let task = Discovery {
+        settings: settings.expect("a file source"),
+        host: Arc::new(Host::new(Arc::clone(bed.objects.registry()), None)),
+        fence: elector.fence(),
+        _jobs: None,
+        signals: Some((signals, told)),
+    };
+    (task, elector)
+}
+
+/// A provider's start: its task ends at no word.
+async fn started() -> Started {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the runner holds the handle of the case's provider"
+    )]
+    let provider = tokio::spawn(future::pending::<()>());
+    Ok(provider)
+}
+
 /// An apply that turns the index on: a pass turns the word of each row a
 /// discovery made, in one write of the row in place, under the row's own
 /// maker. The row keeps its id and its life, and steps one revision. A
@@ -646,7 +742,7 @@ async fn a_generation_told_during_a_pass_asks_one_more_pass() {
     }
     bed.enter("cache_aware", 1);
     let (entered, told) = watch::channel(1_u64);
-    let running = bed.signals.run(told);
+    let running = bed.signals.run(told, PAUSE);
     tokio::pin!(running);
 
     // The task's first pass: the spec entered ahead of it.
@@ -707,7 +803,7 @@ async fn a_lead_lost_in_a_pass_ends_it_and_the_next_lead_settles_the_rest() {
     bed.ahead(move |_| leads.store(true, Relaxed));
     bed.leads.store(true, Relaxed);
     let (_entered, told) = watch::channel(1_u64);
-    let running = bed.signals.run(told);
+    let running = bed.signals.run(told, PAUSE);
     tokio::pin!(running);
     polled(&mut running, 8).await;
     assert!(bed.asks(STREAMS) && bed.asks(OTHER));
@@ -967,42 +1063,17 @@ async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
     let bed = Bed::new();
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
     bed.enter("cache_aware", 1);
-    let lease = ElectionSettings {
-        duration: Duration::from_secs(60),
-        renew_deadline: Duration::from_secs(30),
-        ..ElectionSettings::default()
-    };
-    let mut elector = Elector::alone("controller", lease).expect("a candidate");
-    elector.tick(Instant::now()).expect("the lead");
-    let source = DiscoveryConfig::File(FileDiscoveryConfig {
-        path: "unread.json".into(),
-        check_interval_secs: 1,
-    });
-    let settings = RuntimeDiscoveryConfig::from_config(&source, Some(Roles::Regular));
     let (entered, told) = watch::channel(1_u64);
-    let signals = EventSignals::new(&bed.objects, &bed.store, Arc::<Asked>::clone(&bed.door));
-    let task = Discovery {
-        settings: settings.expect("a file source"),
-        host: Arc::new(Host::new(Arc::clone(bed.objects.registry()), None)),
-        fence: elector.fence(),
-        _jobs: None,
-        signals: Some((signals, told)),
-    };
+    let (task, _elector) = leading(&bed, told);
     let (standing, _) = watch::channel(ElectionObservation::default());
     let (stop, _) = watch::channel(false);
-    // The provider's start waits for the case's word, and its task ends
-    // at no word.
+    // The provider's start waits for the case's word.
     let (go, gone) = watch::channel(false);
     let start = || {
         let mut gone = gone.clone();
         async move {
             let _ = gone.wait_for(|go| *go).await;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the runner holds the handle of the case's provider"
-            )]
-            let provider = tokio::spawn(future::pending::<()>());
-            Started::Ok(provider)
+            started().await
         }
     };
     let serve = task.run_with(standing.subscribe(), stop.subscribe(), start);
@@ -1022,4 +1093,242 @@ async fn a_term_passes_while_its_provider_starts_and_while_it_runs() {
     };
     let both = async { tokio::join!(serve, case) };
     timeout(WAIT, both).await.expect("the case ends in time");
+}
+
+/// A wake passes twice. The first pass leaves an engine's two rows: another
+/// writer moves the higher rank's row under both asks, and the rank 0 row is
+/// held back. Its line says one more pass follows. No pass runs ahead of the
+/// check interval. At the interval the second pass writes both rows, and its
+/// line says none follows. None does: at two intervals a row whose signal a
+/// spec moved with no word of the document door keeps it.
+#[tokio::test(start_paused = true)]
+async fn a_row_a_pass_left_is_written_one_check_interval_later_and_no_pass_follows() {
+    let lines = Lines::kept();
+    let bed = Bed::new();
+    bed.lay_ranks(RANKED);
+    let (lower, upper) = (rank_url(RANKED, 0), rank_url(RANKED, 1));
+    bed.enter("cache_aware", 1);
+    // Another writer's patch of the higher rank's row, ahead of both asks
+    // of the first pass.
+    let (objects, store) = (Arc::clone(&bed.objects), Arc::clone(&bed.store));
+    let patched = upper.clone();
+    bed.ahead(move |turn| {
+        if turn <= 2 {
+            relabel(&objects, &store, &patched, &format!("turn-{turn}"));
+        }
+    });
+    let (_entered, told) = watch::channel(1_u64);
+    let running = bed.signals.run(told, PAUSE);
+    tokio::pin!(running);
+
+    polled(&mut running, 8).await;
+    assert_eq!(
+        bed.turns(),
+        2,
+        "two asks for the moved row, none for rank 0"
+    );
+    assert!(!bed.asks(&lower) && !bed.asks(&upper), "both rows are left");
+    let said = lines.passes();
+    let [first] = said.as_slice() else {
+        panic!("one line of the first pass: {said:?}");
+    };
+    for word in ["moving=1", "held=1", "once_more=true"] {
+        assert!(first.contains(word), "{word} in {first}");
+    }
+
+    time::advance(PAUSE - POLL).await;
+    polled(&mut running, 8).await;
+    assert_eq!(bed.turns(), 2, "no pass ahead of the interval");
+
+    time::advance(POLL).await;
+    polled(&mut running, 8).await;
+    assert!(bed.asks(&lower) && bed.asks(&upper), "the second pass");
+    assert_eq!(bed.turns(), 4);
+    let said = lines.passes();
+    let [second] = said.as_slice() else {
+        panic!("one line of the second pass: {said:?}");
+    };
+    for word in ["moved=2", "held=0", "once_more=false"] {
+        assert!(second.contains(word), "{word} in {second}");
+    }
+
+    // A spec that moves the signal with no word of the door: no third pass.
+    bed.enter("least_load", 2);
+    for _ in 0..2 {
+        time::advance(PAUSE).await;
+        polled(&mut running, 8).await;
+    }
+    assert!(
+        bed.asks(&lower) && bed.asks(&upper),
+        "no pass at two intervals"
+    );
+    assert_eq!(bed.turns(), 4);
+}
+
+/// A generation told during a wake's wait takes the second pass's place: it
+/// passes at once, as a wake of its own, and the wait it took over ends with
+/// no pass. Its own second pass comes one interval behind its first.
+#[tokio::test(start_paused = true)]
+async fn a_generation_told_in_the_wait_passes_at_once_and_once_more_behind_it() {
+    let bed = Bed::new();
+    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
+    bed.enter("cache_aware", 1);
+    let (entered, told) = watch::channel(1_u64);
+    let running = bed.signals.run(told, PAUSE);
+    tokio::pin!(running);
+    polled(&mut running, 8).await;
+    assert_eq!(
+        (bed.asks(STREAMS), bed.turns()),
+        (true, 1),
+        "the first pass"
+    );
+
+    // One millisecond short of the interval, the door tells a generation.
+    time::advance(PAUSE - POLL).await;
+    bed.enter("least_load", 2);
+    entered.send(2).expect("the task holds the watch");
+    polled(&mut running, 8).await;
+    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "at once");
+
+    // The first wake's interval ends. A spec that entered with no word of
+    // the door moved the signal, and no pass reads it.
+    bed.enter("cache_aware", 3);
+    time::advance(POLL).await;
+    polled(&mut running, 8).await;
+    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "no pass");
+
+    // One interval behind the generation's first pass.
+    time::advance(PAUSE - POLL - POLL).await;
+    polled(&mut running, 8).await;
+    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 2), "not yet");
+    time::advance(POLL).await;
+    polled(&mut running, 8).await;
+    assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 3), "its second");
+}
+
+/// A second pass that finds each signal as the spec asks it takes no turn
+/// of the door, writes neither the store nor the leader's log, and says no
+/// line. Neither does a first pass that finds the same.
+#[tokio::test(start_paused = true)]
+async fn a_second_pass_that_finds_each_signal_standing_asks_nothing_and_says_no_line() {
+    let lines = Lines::kept();
+    let bed = Bed::new();
+    for url in [STREAMS, OTHER] {
+        bed.lay(url, WireModes::GRPC, discovery(url));
+    }
+    bed.enter("cache_aware", 1);
+    let (entered, told) = watch::channel(1_u64);
+    let running = bed.signals.run(told, PAUSE);
+    tokio::pin!(running);
+    polled(&mut running, 8).await;
+    assert_eq!(lines.passes().len(), 1, "the first pass wrote two rows");
+    let written = bed.counted();
+    assert_eq!(written.0, 2);
+
+    time::advance(PAUSE).await;
+    polled(&mut running, 8).await;
+    assert_eq!(bed.counted(), written, "the second pass");
+
+    // A generation that moves no signal: two passes, and nothing of either.
+    bed.enter("cache_aware", 2);
+    let entered_at = bed.counted();
+    entered.send(2).expect("the task holds the watch");
+    polled(&mut running, 8).await;
+    time::advance(PAUSE).await;
+    polled(&mut running, 8).await;
+    assert_eq!(bed.counted(), entered_at, "a wake that moves no signal");
+    assert_eq!(lines.passes(), Vec::<String>::new());
+}
+
+/// A row the first pass did not read: a registration whose turn stood
+/// astride the generation's entry states the earlier generation's signal,
+/// and its object is laid behind the pass's listing. That pass found no
+/// signal to move and counted nothing. The wake's second pass reads the row
+/// and writes it all the same.
+#[tokio::test(start_paused = true)]
+async fn a_row_the_first_pass_did_not_read_is_written_by_the_second() {
+    let bed = Bed::new();
+    bed.enter("cache_aware", 1);
+    let (_entered, told) = watch::channel(1_u64);
+    let running = bed.signals.run(told, PAUSE);
+    tokio::pin!(running);
+    polled(&mut running, 8).await;
+
+    // Laid at the holder behind the first pass, with the signal off.
+    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
+    time::advance(PAUSE - POLL).await;
+    polled(&mut running, 8).await;
+    assert_eq!((bed.asks(STREAMS), bed.turns()), (false, 0));
+
+    time::advance(POLL).await;
+    polled(&mut running, 8).await;
+    assert_eq!((bed.asks(STREAMS), bed.turns()), (true, 1));
+}
+
+/// The discovery's task hands the passes its provider's check interval. A
+/// row laid behind the term's first pass with the earlier signal is a row
+/// that pass did not read. With no generation told, the term's second pass
+/// writes it one check interval behind the first, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_term_passes_once_more_its_check_interval_behind_a_pass() {
+    let bed = Bed::new();
+    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
+    bed.enter("cache_aware", 1);
+    let (_entered, told) = watch::channel(1_u64);
+    let (task, _elector) = leading(&bed, told);
+    let (standing, _) = watch::channel(ElectionObservation::default());
+    let (stop, _) = watch::channel(false);
+    let serve = task.run_with(standing.subscribe(), stop.subscribe(), started);
+    tokio::pin!(serve);
+
+    served(&mut serve, 16).await;
+    assert_eq!(
+        (bed.asks(STREAMS), bed.turns()),
+        (true, 1),
+        "the first pass"
+    );
+    bed.lay(OTHER, WireModes::GRPC, discovery(OTHER));
+
+    time::advance(INTERVAL - POLL).await;
+    served(&mut serve, 16).await;
+    assert_eq!((bed.asks(OTHER), bed.turns()), (false, 1), "not yet");
+
+    time::advance(POLL).await;
+    served(&mut serve, 16).await;
+    assert_eq!((bed.asks(OTHER), bed.turns()), (true, 2), "the second pass");
+}
+
+/// A term that ends during a wake's wait passes no more: the task drops
+/// the passes with the term's provider. A row the first pass did not read
+/// keeps its signal past the interval, and the door is asked nothing.
+#[tokio::test(start_paused = true)]
+async fn a_term_that_ends_in_the_wait_passes_no_more() {
+    let bed = Bed::new();
+    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
+    bed.enter("cache_aware", 1);
+    let (_entered, told) = watch::channel(1_u64);
+    let (task, mut elector) = leading(&bed, told);
+    let (standing, _) = watch::channel(ElectionObservation::default());
+    let (stop, _) = watch::channel(false);
+    let serve = task.run_with(standing.subscribe(), stop.subscribe(), started);
+    tokio::pin!(serve);
+
+    served(&mut serve, 16).await;
+    assert_eq!(
+        (bed.asks(STREAMS), bed.turns()),
+        (true, 1),
+        "the first pass"
+    );
+    bed.lay(OTHER, WireModes::GRPC, discovery(OTHER));
+
+    // The replica leaves the lead in the wait, and the election says so.
+    elector
+        .step_down(None, Instant::now())
+        .expect("the lead is left");
+    standing.send_replace(ElectionObservation::default());
+    served(&mut serve, 16).await;
+
+    time::advance(INTERVAL).await;
+    served(&mut serve, 16).await;
+    assert_eq!((bed.asks(OTHER), bed.turns()), (false, 1), "no pass");
 }

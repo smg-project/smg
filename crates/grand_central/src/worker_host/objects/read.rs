@@ -91,7 +91,9 @@ impl<G: Generation> Objects<G> {
 
     /// Every row whose facts name `engine`, as [`Self::read_row`] reads
     /// one: its plain row, or each rank that stands. In no order. Asked
-    /// once a registration at a door: no decision reads it.
+    /// once a registration at a door, and once a row that a host's pass
+    /// over its found rows' event signals reads in its second half: no
+    /// decision reads it.
     pub(crate) fn records_of(&self, engine: &str) -> Vec<WorkerRow> {
         let _turn = self.turn.lock();
         let dialing: Vec<WorkerId> = {

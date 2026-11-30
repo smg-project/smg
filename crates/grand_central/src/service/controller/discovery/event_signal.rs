@@ -6,8 +6,9 @@
 //! last one did not, or stop reading it, and an apply writes no row. So
 //! while this replica leads, its discovery states the signal of the rows it
 //! made again ([`EventSignals::run`]): at each start of its provider under
-//! a term, and behind each generation the document door tells. The apply
-//! is answered ahead of the pass.
+//! a term, and behind each generation the document door tells. Each of
+//! those passes is followed by one more, the provider's check interval
+//! later. The apply is answered ahead of the pass.
 //!
 //! A pass reads each row off the replica's worker objects, outside the
 //! door, and asks what the generation in force gives it
@@ -39,7 +40,8 @@
 //! replica lays the rows again in the order of the leader's log, which is
 //! the order of the writes. A pass that ends between two rows of an engine
 //! leaves its rank 0 row without the signal: the engine has no events
-//! stream until the next pass, which starts one over every lane.
+//! stream until the next pass, which starts one over every lane. Behind a
+//! wake's first pass that is one check interval, as below.
 //!
 //! # What a pass leaves
 //!
@@ -48,6 +50,23 @@
 //! in a pass. A row that left or drains is skipped. A pass that meets a
 //! door which does not lead ends there: the next lead's first pass settles
 //! the rows it left.
+//!
+//! # The second pass
+//!
+//! A pass can leave a row for the next one: a row it held back, a row
+//! another writer moved under both asks, a row the door refused, the rows
+//! behind the one where a door that does not lead ended it, and a row it
+//! did not read (the Limits). A start and a generation told are each a
+//! wake, and a wake passes twice: at once, and once more the provider's
+//! check interval later, whatever the first pass left. A pass cannot
+//! count a row it did not read. A generation told ahead of the second
+//! pass takes its place.
+//!
+//! So behind a wake's first pass the next pass comes one check interval
+//! later. Behind its second pass none follows: a row that pass leaves
+//! keeps its signal until the next generation or the next start, and a
+//! row that never settles is asked twice a wake. The line a pass says
+//! tells which of the two it was.
 //!
 //! # Limits
 //!
@@ -62,12 +81,15 @@
 //!
 //! A registration whose turn stands astride a generation's entry states
 //! the earlier generation's signal. A pass that listed the worker objects
-//! ahead of that row's object does not read the row, and the row keeps
-//! that signal until the next pass.
+//! ahead of that row's object does not read the row. That pass is the
+//! generation's first, so the row keeps that signal for one check
+//! interval: the second pass reads it.
 //!
 //! A door that refuses for an instant under a lead that goes on ends the
 //! pass as a lost lead does, and no next lead comes: the rows it left keep
-//! their signal until the next pass.
+//! their signal until the next pass. That is one check interval where the
+//! door ended a wake's first pass, and the next wake where it ended the
+//! second.
 //!
 //! An engine whose rank 0 row holds the signal while a row above it waits
 //! for it was left so by another writer: a registration whose turn stands
@@ -75,10 +97,10 @@
 //! pass gives the higher rank's row the signal and starts no stream, so
 //! that rank's index begins with the blocks stored from then on.
 
-use std::{convert::Infallible, future, sync::Arc};
+use std::{convert::Infallible, future, sync::Arc, time::Duration};
 
 use smg_worker::{registry::WorkerId as ObjectId, worker::ConnectionMode};
-use tokio::{sync::watch, task};
+use tokio::{sync::watch, task, time};
 use tracing::info;
 
 use crate::{
@@ -129,44 +151,63 @@ impl EventSignals {
         }
     }
 
-    /// Passes for as long as it is polled: one now, then one behind each
-    /// generation `entered` tells. One pass runs at a time, and a
-    /// generation told while it runs asks for one more behind it. The
-    /// caller polls it while the replica leads under one term, beside the
-    /// term's provider, and drops it where that provider ends: a pass stops
-    /// between two rows.
+    /// Passes for as long as it is polled, twice a wake. A wake is the
+    /// start, or a generation `entered` tells. Its first pass runs at once.
+    /// Its second runs `pause` behind the first: it states the rows the
+    /// first left, and the rows the first did not read. A generation told
+    /// ahead of the second pass takes its place, as a wake of its own.
+    /// Behind a wake's second pass nothing passes until the next wake, so a
+    /// row that never settles is asked twice a wake and no more.
     ///
-    /// A pass that wrote a row, that the door refused one or that held one
-    /// back says one line: its counts, and nothing of a worker, beside the
-    /// generation told ahead of it. A pass that a door which does not lead
-    /// ended says none: the door's own audit line stands for each row it
-    /// wrote.
-    pub(super) async fn run(&self, mut entered: watch::Receiver<u64>) -> Infallible {
+    /// One pass runs at a time, and a generation told while it runs is the
+    /// next wake. The caller polls this while the replica leads under one
+    /// term, beside the term's provider, and drops it where that provider
+    /// ends: a pass stops between two rows, and a wait ends with no pass.
+    pub(super) async fn run(
+        &self,
+        mut entered: watch::Receiver<u64>,
+        pause: Duration,
+    ) -> Infallible {
         loop {
             // Marked read ahead of the pass: a generation told while the
             // pass runs is another change of the watch.
             let generation = *entered.borrow_and_update();
-            // A door that does not lead ended the pass. Where the lead is
-            // lost, the term's end stops this task and the next lead
-            // passes again.
-            match self.pass().await {
-                Ok(passed) if passed != Passed::default() => info!(
-                    generation,
-                    moved = passed.moved,
-                    left = passed.left,
-                    moving = passed.moving,
-                    refused = passed.refused,
-                    held = passed.held,
-                    "found workers' rows state their cache-event signal again under the spec in force"
-                ),
-                Ok(_) | Err(_) => {}
+            self.passed(generation, true).await;
+            tokio::select! {
+                biased;
+                () = told(&mut entered) => continue,
+                () = time::sleep(pause) => {}
             }
-            if entered.changed().await.is_err() {
-                break;
-            }
+            self.passed(generation, false).await;
+            told(&mut entered).await;
         }
-        // The document door is gone: no generation is told again.
-        future::pending().await
+    }
+
+    /// One pass, and its line. A pass that wrote a row, that the door
+    /// refused one or that held one back says one line: its counts, and
+    /// nothing of a worker. Beside them stand `generation`, the one told
+    /// ahead of the pass's wake, and `once_more`: whether one more pass
+    /// follows this one, the check interval later. So a line that counts a
+    /// row left says how long the row waits. A pass that a door which does
+    /// not lead ended says none: the door's own audit line stands for each
+    /// row it wrote.
+    async fn passed(&self, generation: u64, once_more: bool) {
+        // A door that does not lead ended the pass. Where the lead is
+        // lost, the term's end stops this task and the next lead passes
+        // again.
+        match self.pass().await {
+            Ok(passed) if passed != Passed::default() => info!(
+                generation,
+                moved = passed.moved,
+                left = passed.left,
+                moving = passed.moving,
+                refused = passed.refused,
+                held = passed.held,
+                once_more,
+                "found workers' rows state their cache-event signal again under the spec in force"
+            ),
+            Ok(_) | Err(_) => {}
+        }
     }
 
     /// One pass over the worker objects this replica holds: each row whose
@@ -280,6 +321,14 @@ impl EventSignals {
             &row.facts.key,
             &|standing| standing.unwrap_or(&row.facts).clone(),
         )
+    }
+}
+
+/// Waits for the next generation the document door tells: for ever where
+/// that door is gone, since no generation is told again.
+async fn told(entered: &mut watch::Receiver<u64>) {
+    if entered.changed().await.is_err() {
+        future::pending::<()>().await;
     }
 }
 
