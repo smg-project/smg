@@ -10,7 +10,9 @@
 //! - `demands`: a frame that states its request's hard demands;
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
-//! - `named`: a frame whose request names its worker.
+//! - `named`: a frame whose request names its worker;
+//! - `vetoes`: a veto where the worker list and the world disagree on a
+//!   worker's models.
 
 use std::{
     collections::BTreeSet,
@@ -84,6 +86,7 @@ mod named;
 mod pair;
 mod sessions;
 mod single;
+mod vetoes;
 
 /// A gateway that is not the cases' own.
 const OTHER: GatewayId = GatewayId(12);

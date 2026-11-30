@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use super::{Entry, Event, Log, LogPositionLost};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
-    engine::view::{Role, WorkerId},
+    engine::view::WorkerId,
     store::{
         identity, GatewayId, Journal, MembershipChange, MemoryStore, OutsideLists, Position,
         StoreCheckpoint, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
@@ -986,10 +986,9 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
         let at = later();
         store.publish(at);
         let world = store.snapshot();
-        let mut standing = world
-            .gateway_vetoes("m", Role::Single, ASKER)
-            .standing_at(at);
-        standing.any(|veto| veto.id == kept && veto.held)
+        let listed = [(kept, 0)];
+        let mut standing = world.gateway_vetoes(ASKER).standing_among(&listed, at);
+        standing.any(|veto| veto.held)
     };
     assert!(held(&store));
     assert!(store.restore_from(leader.checkpoint()));

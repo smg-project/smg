@@ -928,6 +928,15 @@ impl PoolRecords {
         self.places.get(at).map(|&(_, place)| place)
     }
 
+    /// The list's ids in rising order, each with its place: what
+    /// [`Self::place_of`] searches. A reader that holds ids in rising
+    /// order joins the two in one pass. Empty where two rows of the list
+    /// carry one id.
+    #[cfg(feature = "controller")]
+    pub(crate) fn by_id(&self) -> &[(WorkerId, u32)] {
+        &self.places
+    }
+
     /// Whether an engine of the list holds several rows, as a data-parallel
     /// engine holds one for each of its ranks ([`Engines`]).
     #[must_use]

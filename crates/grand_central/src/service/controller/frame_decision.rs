@@ -291,7 +291,8 @@ fn decide_at(
             let members = front.members_of(lent);
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
-            let vetoes = world.gateway_vetoes(model, role, gateway).standing_at(now);
+            let vetoes = world.gateway_vetoes(gateway);
+            let vetoes = vetoes.standing_among(records.by_id(), now);
             let asking = Asking::of(gateway, frame);
             let decided = match taken_of(places, leaving, (reach, records), asking, vetoes) {
                 Taken::Held(held) => {
@@ -366,8 +367,11 @@ fn taken_of<'a>(
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
+    // Each place a veto or a hold states is one of `records`, and it is
+    // read in `reach`.
+    debug_assert_eq!(reach.workers().len(), records.len(), "one list");
     match leaving {
-        None => places.taken(reach, records, asking, vetoes),
+        None => places.taken(reach, asking, vetoes),
         Some(leaving) => taken_of_members(places, leaving, (reach, records), asking, vetoes),
     }
 }
@@ -398,10 +402,15 @@ fn taken_of<'a>(
 /// worker is held back here. A decision under an older world takes the
 /// worker under the vetoes that world holds on it.
 ///
-/// A world's vetoes name its own members, and the hold names none of
-/// them: no place is stated twice. Out of line and cold: a decision that
-/// read no such write holds no part of it. This road pays one lookup, or
-/// two, a worker of the list.
+/// No place is stated twice: a count of the places held back reads one
+/// entry a place. A world can hold a veto on a worker it names no slot
+/// for, one written inside the worker's registration window. Where that
+/// worker is no member the hold states its place, and its veto is passed
+/// over. Each worker is asked once whether it is a member: the store's
+/// lookup reads what stands, and a removal's build moves it under a
+/// decision. Out of line and cold: a decision that read no such write
+/// holds no part of it. This road pays one lookup, or two, a worker of
+/// the list, and one allocation where a worker of the list is no member.
 #[cold]
 #[inline(never)]
 fn taken_of_members<'a>(
@@ -412,9 +421,15 @@ fn taken_of_members<'a>(
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
     let member = |id| world.booked_of(id).is_some() || store.filed_slot(id).is_some();
-    let left = records.ids().iter().filter(|&&id| !member(id));
-    let left = left.map(|&id| StandingVeto { id, held: true });
-    places.taken(reach, records, asking, vetoes.chain(left))
+    // The places of the workers that are no member, read once and ahead
+    // of the vetoes. The ids go by place: the places rise.
+    let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
+    let left: Vec<u32> = left.map(|(place, _)| place).collect();
+    // A veto on a worker the hold names is passed over: the hold states
+    // that place.
+    let vetoes = vetoes.filter(|veto| left.binary_search(&veto.place).is_err());
+    let hold = left.iter().map(|&place| StandingVeto { place, held: true });
+    places.taken(reach, asking, vetoes.chain(hold))
 }
 
 /// `decision` with what the lease of its pick takes of its request, read
@@ -780,32 +795,33 @@ fn decide_sides(
     let (decision, _) = match generation.as_deref() {
         Some(generation) => {
             // One side as the decision reads it: the list its role lends,
-            // its records, who may dial its workers, and the gateway's
-            // vetoes on them.
+            // its records, and who may dial its workers.
             let side = |role| {
                 let lent = objects.lent(generation, role);
                 let records = front.members_of(lent).records(spec, front.clock());
-                let vetoes = world.gateway_vetoes(model, role, gateway);
-                (lent, records, objects.reach(generation, role), vetoes)
+                (lent, records, objects.reach(generation, role))
             };
-            let (prefill, prefill_records, prefill_reach, prefill_vetoes) = side(Role::Prefill);
-            let (decode, decode_records, decode_reach, decode_vetoes) = side(Role::Decode);
+            let (prefill, prefill_records, prefill_reach) = side(Role::Prefill);
+            let (decode, decode_records, decode_reach) = side(Role::Decode);
             if prefill_records.is_empty() || decode_records.is_empty() {
                 front.decide_without_lease(&over_none(), now)?
             } else {
                 let asking = Asking::of(gateway, frame);
-                let vetoes = prefill_vetoes.standing_at(now);
+                // The gateway's vetoes are one run whatever the role: each
+                // side reads it against its own list.
+                let vetoes = world.gateway_vetoes(gateway);
+                let standing = vetoes.standing_among(prefill_records.by_id(), now);
                 let list = (prefill_reach, prefill_records);
-                let prefills = taken_of(places, leaving, list, asking, vetoes);
-                let vetoes = decode_vetoes.standing_at(now);
+                let prefills = taken_of(places, leaving, list, asking, standing);
+                let standing = vetoes.standing_among(decode_records.by_id(), now);
                 let list = (decode_reach, decode_records);
-                let decodes = taken_of(decode_places, leaving, list, asking, vetoes);
+                let decodes = taken_of(decode_places, leaving, list, asking, standing);
                 // The encoders as a request with a key reads them. Any
                 // other request reads none: every place, and no veto.
                 let encoders = if keyed {
-                    let (_, records, reach, vetoes) = side(Role::Encode);
-                    let vetoes = vetoes.standing_at(now);
-                    taken_of(encoder_places, leaving, (reach, records), asking, vetoes)
+                    let (_, records, reach) = side(Role::Encode);
+                    let standing = vetoes.standing_among(records.by_id(), now);
+                    taken_of(encoder_places, leaving, (reach, records), asking, standing)
                 } else {
                     Taken::Held(Held {
                         places: None,
@@ -1501,8 +1517,8 @@ pub(crate) fn decide_decode(
     let decision = match listed.filter(|(.., records)| !records.is_empty()) {
         Some((generation, decode, records)) => {
             let reach = objects.reach(generation, Role::Decode);
-            let vetoes = world.gateway_vetoes(model, Role::Decode, gateway);
-            let vetoes = vetoes.standing_at(now);
+            let vetoes = world.gateway_vetoes(gateway);
+            let vetoes = vetoes.standing_among(records.by_id(), now);
             let asking = Asking::of(gateway, frame);
             let decided = match taken_of(decode_places, leaving, (reach, records), asking, vetoes) {
                 Taken::Held(decodes) => {

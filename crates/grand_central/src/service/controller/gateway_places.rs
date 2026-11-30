@@ -17,8 +17,10 @@
 //!   gateway's wires take are counted ([`GatewayPlaces::undialed`]).
 //! - **Vetoes.** A standing veto of the gateway on a worker it may take
 //!   holds that worker's position back, and holds it for good while the
-//!   veto's hold stands ([`StandingVeto`]). A veto on a worker the list
-//!   does not hold, or that is no place, says nothing.
+//!   veto's hold stands ([`StandingVeto`]). A veto on a worker that is
+//!   no place says nothing. The store hands the vetoes on the list's own
+//!   workers, each by its place: a veto on a worker the list does not
+//!   hold never reaches here.
 //! - **Nothing left.** Where the gateway dials a worker and its wires
 //!   take every one, or it hints a subset of 0, the frame is shed under
 //!   that stage and the engine is asked nothing ([`Taken::Emptied`]).
@@ -38,7 +40,6 @@ use super::wire::Checked;
 use crate::{
     engine::{
         decision::{SUBSET_HINT, WIRES},
-        records::PoolRecords,
         view::WireModes,
     },
     store::{snapshot::StandingVeto, GatewayId, Reachability},
@@ -107,18 +108,16 @@ pub(crate) struct GatewayPlaces {
 }
 
 impl GatewayPlaces {
-    /// What `asking` may take of the list whose workers' reach is `reach`
-    /// and whose records are `records`, under the gateway's standing
-    /// `vetoes`, read by worker id. The workers its wires take are counted
-    /// for [`Self::undialed`].
+    /// What `asking` may take of the list whose workers' reach is `reach`,
+    /// under the gateway's standing `vetoes` on that list's workers, each
+    /// by its worker's place. The workers its wires take are counted for
+    /// [`Self::undialed`].
     pub(crate) fn taken<'a>(
         &'a mut self,
         reach: &ListReach,
-        records: &PoolRecords,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
     ) -> Taken<'a> {
-        debug_assert_eq!(reach.workers().len(), records.len(), "one list");
         self.places.clear();
         self.stalled.clear();
         self.held.clear();
@@ -158,18 +157,17 @@ impl GatewayPlaces {
             // gateway's own: it then takes every place, and states none.
             narrowed = self.places.len() != reach.workers().len();
         }
-        for veto in vetoes {
-            let Some(place) = records.place_of(veto.id) else {
-                continue;
-            };
+        // By `for_each`: the store's read of a run is one pass of its own.
+        vetoes.for_each(|StandingVeto { place, held }| {
+            debug_assert!((place as usize) < reach.workers().len(), "of the list");
             if narrowed && self.places.binary_search(&place).is_err() {
-                continue;
+                return;
             }
             self.stalled.push(place);
-            if veto.held {
+            if held {
                 self.held.push(place);
             }
-        }
+        });
         // The vetoes come by worker id, the positions go by place.
         self.stalled.sort_unstable();
         self.held.sort_unstable();
