@@ -229,7 +229,7 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
 /// gateway with no ask for a build anywhere: its registration is in force
 /// when the call answers, and no loop of the served controller pays for it.
 #[tokio::test]
-async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
+async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     use smg_grand_central::service::proto::{
         register_worker_request::Mode, worker_event::Event, RegisterWorkerRequest, WireMode,
         WorkerSpec,
