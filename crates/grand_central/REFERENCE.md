@@ -90,7 +90,6 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A pair's shadows at an encode request's first decision, beside a side its sessions rule or its picker's assignment places and through a served controller, and plugin stages in a shadow profile. An encode request that names a worker and is answered as a pair is shadowed as a pair.
 - `admission` on a binding, and `issue_session_id` in a sessions rule.
 - A request that names its profile (`override: allowed`) through an SMG gateway or the stock controller. Neither hands the engine a name yet, and each refuses a document that writes the word. A host that links the library hands one with `InProcess::place_overriding`.
-- `override: allowed` under `pd-pair` and `epd`. One name says no side of a pair, and a document that writes the word there is refused.
 - A `canary` under `pd-pair` or `epd`, or through the stock controller. A `canary` by `tenants` under a host that states no request's tenant: an SMG gateway states none yet. A `canary` on a `single` binding is decided in a host's own process, by `percent`, by `tenants` or by `header`. It stands beside a `shadow` on that binding, and in a document that matches on a fact of the request.
 - A canary profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage.
 - Two settings of `prefix-affinity`: `accounting_ttl_ms` and `spill.uncached_credit`.

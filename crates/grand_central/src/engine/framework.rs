@@ -6390,14 +6390,13 @@ struct Entry {
     /// decision asks. A document's check refuses a canary under a pair's
     /// plan: the day a pair's is built it joins this word. A request that
     /// names its own profile ([`Engine::allow_override`]) asks this word
-    /// of no binding.
-    /// The name is a single request's: a document's check refuses the
-    /// word under a pair's plan, and a request over a pair's lists or an
-    /// encode request's is decided with its name ignored. The day a
-    /// pair's plan takes the name, such a request is held to the
-    /// document's whole word ([`Engine::rows_stand`]) and is asked by no
-    /// draw of its binding ([`Engine::pair_drawn_for`]): the binding's
-    /// words say nothing of a profile it does not name.
+    /// of no binding of this engine: the binding's words say nothing of a
+    /// profile it does not name. Such a request, a pair's among them, is
+    /// decided under the document held for that name. That document's
+    /// binding names the profile, on both sides of a pair, and its own
+    /// engine holds that binding's words: this one
+    /// ([`Engine::rows_stand`]) and the word of a pair's draws
+    /// ([`Engine::pair_drawn_for`]).
     ///
     /// Written once when the engine is built. A binding of the single
     /// plan holds the word of its one profile and its shadow, which no
@@ -8044,12 +8043,23 @@ impl Engine {
     /// its shadow's, and the profile's marks. Nothing where the model has
     /// no pair binding, and for the encode side of a `pd-pair` binding,
     /// which names none. One lookup of the binding answers both.
+    ///
+    /// Under a pair binding that says `override: allowed` the decode side
+    /// holds every profile's needs and marks: a pair that names its
+    /// profile is decided by it on that side, whatever binding covers the
+    /// decode phase first. The encode side stays the binding's own.
     fn pair_side(&self, model: &str, side: Phase) -> (Needs, Marks) {
-        let held = self.pair_binding(model).and_then(|binding| {
+        let held = self.pair_entry(model).and_then(|entry| {
+            let binding = &entry.binding;
             let index = usize::from(profile_index(binding, side)?);
             let needs = self.profile_needs.get(index).copied().unwrap_or_default();
             let marks = self.marks.get(index).copied().unwrap_or_default();
-            Some((needs.or(self.shadow_needs(binding, side)), marks))
+            let reads = (needs.or(self.shadow_needs(binding, side)), marks);
+            if entry.override_allowed && side == Phase::Decode {
+                Some(self.with_every_profile(reads))
+            } else {
+                Some(reads)
+            }
         });
         held.unwrap_or_default()
     }
@@ -8058,6 +8068,7 @@ impl Engine {
     /// to, where that binding's plan pairs (`pd-pair` or `epd`). Both sides
     /// of a pair decision run under it ([`Self::decide_pair`]), whatever
     /// binding covers the decode phase first.
+    #[cfg(any(test, feature = "in-process"))]
     fn pair_binding(&self, model: &str) -> Option<&Binding> {
         self.pair_entry(model).map(|entry| &entry.binding)
     }

@@ -1309,8 +1309,8 @@ pub struct CanarySpec {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Override {
-    /// A request that names a profile of the document is decided by it.
-    /// Under the `single` plan alone.
+    /// A request that names a profile of the document is decided by it:
+    /// on both sides of a pair, whose encode side stays the binding's.
     Allowed,
     /// The binding's profile decides every request: a name is ignored.
     #[default]
@@ -1479,7 +1479,7 @@ pub struct BindingSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default
-    /// `locked`). `allowed` is the `single` plan's.
+    /// `locked`). One name speaks for both sides of a pair.
     #[serde(rename = "override", skip_serializing_if = "is_default")]
     pub profile_override: Override,
     /// Fairness admission; reserved in v1.

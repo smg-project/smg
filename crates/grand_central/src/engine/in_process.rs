@@ -1677,9 +1677,6 @@ impl<M: LendsLists> Decides<M> for InProcess {
         self.decide_at(maker, move || now)
     }
 
-    // The guard asks only where the pair's prefill is held and its decode
-    // stands chosen. A call that hands no pair's lists is decided over no
-    // worker, and its guard keeps the decode the first pick named.
     fn decide_decode_under(
         &self,
         _: GatewayId,
@@ -1687,8 +1684,27 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        let document = self.in_force();
-        let own = self.under(&document);
+        self.decode_decided(&self.in_force(), maker, held, now)
+    }
+}
+
+impl InProcess {
+    /// The engine's decode entry ([`Decides::decide_decode_under`]) under
+    /// `document`: the one in force, or the one that document holds for
+    /// the profile a pair named (`InProcess::decode_named`).
+    ///
+    /// The guard asks only where the pair's prefill is held and its decode
+    /// stands chosen. A call that hands no pair's lists is decided over no
+    /// worker, and its guard keeps the decode the first pick named.
+    #[inline(always)]
+    fn decode_decided(
+        &self,
+        document: &InForce,
+        maker: &impl LendsLists,
+        held: &HeldDecision<'_>,
+        now: Instant,
+    ) -> Result<DecideOutcome, DecisionRefused> {
+        let own = self.under(document);
         self.caught(|| {
             let mut request = own.made(maker);
             Ok(match maker.workers() {

@@ -1131,10 +1131,13 @@ fn check_binding_rules(
             deferred.note(path, what);
         }
     }
-    if b.profile_override == Override::Allowed {
-        if let Some(lacks) = override_lacks(b.plan.unwrap_or_default(), cx.names_profiles) {
-            deferred.note(at.field("override"), lacks);
-        }
+    // The name reaches the engine through the call of a host that decides
+    // in its own process (`InProcess::place_overriding`), and such a host
+    // says on its catalog that it hands names. One that hands none refuses
+    // the word under every plan: it would take a word that does nothing
+    // there. One name speaks for both sides of a pair.
+    if b.profile_override == Override::Allowed && !cx.names_profiles {
+        deferred.note(at.field("override"), "the profile override header");
     }
     if b.admission.as_ref().is_some_and(|a| a.enabled) {
         return Err(SpecError::Reserved {
@@ -1143,27 +1146,6 @@ fn check_binding_rules(
         });
     }
     Ok(shadow)
-}
-
-/// What this build lacks for a binding that says `override: allowed`, as
-/// the refusal prints it ahead of "is not in this build". `None` where the
-/// build runs the word.
-///
-/// The name reaches the engine through the call of a host that decides in
-/// its own process (`InProcess::place_overriding`). A host says on its
-/// catalog that it hands names (`names`). One that hands none refuses the
-/// word under every plan, in the words it always did: it would take a
-/// word that does nothing there.
-///
-/// A request names one profile, so the word is the `single` plan's: a
-/// pair's binding holds a profile a side, and one name says neither.
-fn override_lacks(plan: PlanName, names: bool) -> Option<&'static str> {
-    match plan {
-        _ if !names => Some("the profile override header"),
-        PlanName::Single => None,
-        PlanName::PdPair => Some("a request that names its profile under the pd-pair plan"),
-        PlanName::Epd => Some("a request that names its profile under the epd plan"),
-    }
 }
 
 /// The binding's plan and sides, resolved to profile positions.
