@@ -17,8 +17,8 @@ use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery, WorkerRowsQuery,
-    GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
+    asked, gateway_name, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery,
+    WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
@@ -1665,7 +1665,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
         dp_rank: u16::MAX,
         waits_until: Some(t0 + 2 * far),
     };
-    let row = lease_row(&widest, &gateways, t0 + far);
+    let row = lease_row(&widest, gateway_name(gateway, &gateways), t0 + far);
     assert_eq!(message::encoded_len(8, &row), WIDEST);
     const { assert!(LEASE_ROWS * WIDEST <= LEASES_BYTES) };
 

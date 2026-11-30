@@ -131,7 +131,8 @@ This page says what a decision books and what the service refuses. It also cover
 - It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
 - The leases slice of `GetSnapshot` keeps bounds of its own: 3,000 rows and 1 MiB, the longest on file first, whatever cap is asked.
 - A call that asks the leases reads each deciding thread's file of leases in one pass. A decision that meets the pass waits for it: under a millisecond as measured. Nothing asks the slice on a timer.
-- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set. It is the same part at each call, so a call does not see the rest.
+- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
+- Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
 - The gateways slice of `GetSnapshot` tells each gateway the controller holds, by name, under the cap and 512 KiB. It tells every gateway whatever models are asked.
 - A gateway row's `leases` reads 0, and its zone reads empty where the `Hello` stated one over 256 bytes. No decision of a placed decide stream waits for the slice: a stream can at its open, and at its first request under a new term.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.

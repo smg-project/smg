@@ -597,9 +597,11 @@ impl Gateways {
         (!self.over(row, now)).then(|| Presence(row.ended.subscribe()))
     }
 
-    /// The subject of `gateway` where the table holds its row, standing or
-    /// inside its grace period: the name an operator's snapshot tells a
-    /// lease's gateway by. One hold of the table's lock, for one row.
+    /// The subject of `gateway` where the table holds its row: the name an
+    /// operator's snapshot tells a lease's gateway by. The row is one whose
+    /// session stands or one inside its grace period. It is also one whose
+    /// period is over, until the sweep takes it. One hold of the table's
+    /// lock, for one row.
     pub(crate) fn subject(&self, gateway: GatewayId) -> Option<String> {
         let table = self.table.lock();
         table.rows.get(&gateway).map(|row| row.subject.clone())

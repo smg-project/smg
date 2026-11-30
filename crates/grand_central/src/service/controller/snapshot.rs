@@ -99,12 +99,20 @@
 //! each file of leases, one file at a time, for one pass over a bounded
 //! part of it. That file's deciding thread waits for the pass at its next
 //! issue, as does a session's frame that is applied in place, and nothing
-//! of another file waits. A file past the bound is read that far, the same
-//! part at each call: the call does not see the rest, and its answer says
-//! `truncated`. The call is an operator's: no timer, no watch and no
-//! health read asks the slice.
+//! of another file waits. The call is an operator's: no timer, no watch
+//! and no health read asks the slice.
 //!
-//! The gateways slice takes two locks more, one after the other and
+//! A file past the bound is read that far, and the answer says
+//! `truncated`. Each call reads from the table's start, in the table's
+//! order, and no call goes on where another stopped. That order is no
+//! order of age. The rows are then the longest on file of the part read: a
+//! side in the rest is not told, however long it waits.
+//!
+//! The lease rows name their gateways from the presence table, behind the
+//! last file's turn. Its lock is taken once for each gateway among the
+//! rows, for one row's name.
+//!
+//! The gateways slice takes that lock once, and one lock more behind it,
 //! neither under another. The presence table's is held for a copy of each
 //! row's plain fields. A `Hello`, a session's end, a veto frame, a
 //! `SpecAck`, the table's sweep and a read of the spec's acknowledgements
@@ -530,7 +538,8 @@ fn serving(asked: &SnapshotQuery, read: &Rows) -> FxHashSet<WorkerId> {
 ///
 /// The files' turns are taken here and nowhere else in a take: each alone,
 /// for one pass ([`MemoryStore::longest_on_file`]). The names are read
-/// behind the last turn, a row at a time.
+/// behind the last turn, once for each gateway among the rows
+/// ([`gateway_name`]).
 fn lease_rows(
     asked: &SnapshotQuery,
     told: Option<&FxHashSet<WorkerId>>,
@@ -541,8 +550,12 @@ fn lease_rows(
     let (sides, mut cut) = held.store.longest_on_file(most, told);
     let mut rows = Vec::with_capacity(sides.len());
     let mut bytes = 0_usize;
+    let mut names = FxHashMap::<GatewayId, String>::default();
     for side in &sides {
-        let row = lease_row(side, held.gateways, now);
+        let name = names
+            .entry(side.gateway)
+            .or_insert_with(|| gateway_name(side.gateway, held.gateways));
+        let row = lease_row(side, name.clone(), now);
         bytes = bytes.saturating_add(message::encoded_len(8, &row));
         if bytes > LEASES_BYTES {
             cut = true;
@@ -553,23 +566,28 @@ fn lease_rows(
     (rows, cut)
 }
 
-/// A side in flight as the leases slice tells it at `now`. Its gateway is
-/// named by the subject the presence table holds, and by its fingerprint
-/// where the table holds no row of it. That form is no gateway's name,
-/// since a name holds no blank. The request is named by the fingerprint of
-/// its id, the most significant byte first: the store keeps no id in
-/// clear.
+/// The name the leases slice tells `gateway` by: the subject the presence
+/// table holds, and its fingerprint where the table holds no row of it.
+/// That form is no gateway's name, since a name holds no blank. One hold
+/// of the table's lock.
+fn gateway_name(gateway: GatewayId, gateways: &Gateways) -> String {
+    gateways
+        .subject(gateway)
+        .unwrap_or_else(|| format!("fingerprint {:016x}", gateway.0))
+}
+
+/// A side in flight as the leases slice tells it at `now`, under its
+/// gateway's name ([`gateway_name`]). The request is named by the
+/// fingerprint of its id, the most significant byte first: the store keeps
+/// no id in clear.
 ///
 /// The age counts from the instant the side's lease was issued, a pair's
 /// decode side from its prefill's. A side that waits for its dispatch
 /// tells what is left of its dispatch deadline.
-fn lease_row(side: &SideOnFile, gateways: &Gateways, now: Instant) -> proto::LeaseRow {
+fn lease_row(side: &SideOnFile, gateway_id: String, now: Instant) -> proto::LeaseRow {
     let left = side.waits_until.map_or(Duration::ZERO, |deadline| {
         deadline.saturating_duration_since(now)
     });
-    let gateway_id = gateways
-        .subject(side.gateway)
-        .unwrap_or_else(|| format!("fingerprint {:016x}", side.gateway.0));
     proto::LeaseRow {
         lease: Some(wire::lease(&side.lease, left)),
         gateway_id,

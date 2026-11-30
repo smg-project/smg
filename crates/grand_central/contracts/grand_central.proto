@@ -1346,8 +1346,10 @@ message SessionRow {
 // A call makes each deciding thread wait one bounded pass over its own
 // file of leases: an operator's call, not a poll. The pass reads a file
 // as far as 4,096 sides, a pair counted as two. A longer file is read
-// that far, the same part at each call: the call does not see the rest,
-// and `truncated` is set.
+// that far, and `truncated` is set. Each call reads from the table's
+// start, in the table's order, which is no order of age. The rows are
+// then the longest on file of the part read: a side in the rest is not
+// told, however long it waits.
 message LeaseRow {
   // The side's lease. `dispatch_ttl_ms` is what is left of its dispatch
   // deadline at the snapshot, and zero on a dispatched side.
