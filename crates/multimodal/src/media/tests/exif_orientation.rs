@@ -197,6 +197,21 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
             jpeg_with_orientation(9),
             NoTransforms,
         ),
+        (
+            "an APP0 segment of length 5 is stepped over",
+            header(&[&segment(0xE0, b"JFI"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP0 segment of length 7 is stepped over",
+            header(&[&segment(0xE0, b"JFIF\0"), sideways]),
+            Rotate90,
+        ),
+        (
+            "a comment of length 6 is stepped over",
+            header(&[&segment(0xFE, b"JFIF"), sideways]),
+            Rotate90,
+        ),
     ];
     for tag in 1..=8 {
         let expected = Orientation::from_exif(tag).expect("a tag of one to eight");
@@ -229,6 +244,56 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
         );
         let (_, tag) = encoded_image_size(&bytes, None).expect("size");
         assert_eq!(tag, read, "{layout}: the header read");
+    }
+}
+
+/// The decoder's parse reads five bytes of an `APP0` body once its length
+/// passes five, so at a length of 6 it reads one byte past the segment and
+/// loses the marker behind it. The walk gives nothing for such a header; the
+/// header read gives what the decoder's orientation call gives, and the frame
+/// decodes to the size the header read planned.
+#[test]
+fn an_app0_segment_of_length_six_is_left_to_the_decoder() {
+    use image::metadata::Orientation::{NoTransforms, Rotate90};
+
+    let tagged = jpeg_with_orientation(6);
+    let sideways = &tagged[2..2 + EXIF_SEGMENT];
+    let upside_down = &jpeg_with_orientation(3)[2..2 + EXIF_SEGMENT];
+    let plain = [&tagged[..2], &tagged[2 + EXIF_SEGMENT..]].concat();
+    let short = segment(0xE0, b"JFIF");
+
+    let layouts = [
+        (
+            "the EXIF segment behind it is lost",
+            with_header(&plain, &[short.as_slice(), sideways].concat()),
+            NoTransforms,
+        ),
+        (
+            "the EXIF segment before it is kept, the one behind it is lost",
+            with_header(&plain, &[sideways, short.as_slice(), upside_down].concat()),
+            Rotate90,
+        ),
+    ];
+    for (layout, bytes, expected) in layouts {
+        let read = JpegDecoder::new(std::io::Cursor::new(bytes.as_slice()))
+            .and_then(|mut decoder| decoder.orientation())
+            .expect("the decoder reads the header");
+        assert_eq!(read, expected, "{layout}: what the decoder reads");
+        assert_eq!(parsed_jpeg_orientation(&bytes), None, "{layout}: the walk");
+        assert_eq!(
+            jpeg_orientation(&bytes),
+            read,
+            "{layout}: no header read first"
+        );
+        let (size, tag) = encoded_image_size(&bytes, None).expect("size");
+        assert_eq!(tag, read, "{layout}: the header read");
+        let img = decode_frame_bytes(&bytes, None, TransparencyPolicy::KeepAlpha, Some(tag))
+            .expect("decode");
+        assert_eq!(
+            img.dimensions(),
+            (size.width, size.height),
+            "{layout}: the decoded size"
+        );
     }
 }
 

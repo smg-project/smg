@@ -5811,9 +5811,11 @@ fn jpeg_orientation(bytes: &[u8]) -> image::metadata::Orientation {
 /// the last `APP1` segment whose body begins with `Exif\0\0` and goes on
 /// behind it; nothing behind the first scan header is read.
 ///
-/// `None` where the walk does not reach a scan header: the caller asks the
-/// decoder then. Call it only behind a header parse that succeeded, since the
-/// parse refuses segments this walk steps over.
+/// `None` where the walk does not reach a scan header, and at an `APP0`
+/// segment whose length is 6, where that parse reads one byte past the segment
+/// and so loses the marker behind it: the caller asks the decoder then. Call
+/// it only behind a header parse that succeeded, since the parse refuses
+/// segments this walk steps over.
 fn parsed_jpeg_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
     use image::metadata::Orientation;
     let mut exif = None;
@@ -5841,6 +5843,12 @@ fn parsed_jpeg_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation>
             }
             // The length counts its own two bytes.
             let length = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+            // That parse reads five bytes of an `APP0` body once the length
+            // passes five, so at a length of 6 it reads one byte past the
+            // segment: the decoder answers for such a header.
+            if byte == 0xE0 && length == 6 {
+                return None;
+            }
             let body = bytes.get(at + 2..at + length)?;
             if byte == 0xE1 {
                 if let Some(payload) = body.strip_prefix(b"Exif\0\0") {
