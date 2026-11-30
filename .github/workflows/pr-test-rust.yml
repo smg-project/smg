@@ -254,7 +254,8 @@ jobs:
 
   python-unit-tests:
     needs: build-wheel
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
+    # Run wheel consumers on hosted Linux to avoid a second queue in the CPU pool.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -2209,7 +2210,7 @@ jobs:
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.docs-only != 'true'
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
+    runs-on: ubuntu-24.04
     # The mock worker and its dependencies build cold, about two minutes of
     # the job.
     timeout-minutes: 40
