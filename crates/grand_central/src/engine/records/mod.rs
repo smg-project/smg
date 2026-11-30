@@ -302,6 +302,29 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Whether a list the decision writes behind a call of its host is
+    /// written by these reads as they stand, where `word` is the
+    /// process's word as [`Self::rested_where`] read it: yes where they
+    /// are not at rest, which loads nothing, and where the word reads
+    /// the same still. A host's call takes its own time: a worker that
+    /// publishes a veto inside it is read behind it
+    /// ([`Self::read_whole`]), as a decision not at rest reads it.
+    #[must_use]
+    pub(crate) fn stands_still(&self, word: u64) -> bool {
+        !self.rest || published_word() == word
+    }
+
+    /// These reads with every record read from its worker object: for a
+    /// list written behind a call of its host inside which a published
+    /// state moved ([`Self::stands_still`]).
+    #[must_use]
+    pub(crate) fn read_whole(self) -> Self {
+        Self {
+            rest: false,
+            ..self
+        }
+    }
+
     /// These reads for a decision over the one list whose own word is
     /// `word`, the word a pick over the list alone counts its turns in: the
     /// pool's facts made by them lend it ([`PoolFacts::word`]), so a picker
