@@ -274,6 +274,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - `--grand-central-address HOST:PORT` puts the SMG gateway under the service. It needs `--grand-central on`.
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
 - It asks for no decision and reports no request yet. Its own engine decides over the followed list.
+- Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
+- Its `/readiness` answers 503 until the service's first worker list has arrived.
 - Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.

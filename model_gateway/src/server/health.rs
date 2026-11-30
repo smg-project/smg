@@ -57,8 +57,22 @@
 //! sets the same flag. From then on only the dedicated probe listener still
 //! accepts connections, so a new probe is answered there alone:
 //! `/readiness` with the same `503`, until the process exits.
+//!
+//! # Under a controller
+//!
+//! A gateway under a controller (`--grand-central-address`) serves the
+//! controller's worker list. Until its follower has taken a first snapshot
+//! of that list whole, `/readiness` reports `503` on both listeners, with a
+//! reason that names the option. The drain's `503` comes first. From then
+//! on the registry holds the list, and readiness is derived from it as on
+//! any gateway. It stays so while the controller is away: the gateway keeps
+//! the list it last followed.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -90,6 +104,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    app_context::ListFollower,
     config::{
         bind_socket_addr, types::PdPairingMode, ReadinessRoleConfig, RouterConfig, RoutingMode,
     },
@@ -110,6 +125,25 @@ use crate::{
 /// shorter than the metrics collectors' 3s checkpoint: readiness gates
 /// traffic, so a flip should land within one probe interval.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The reason `/readiness` gives while a gateway under a controller has
+/// taken no first snapshot of the controller's worker list.
+pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
+    "no worker list from the controller yet (--grand-central-address)";
+
+/// Whether `follower` has taken a first snapshot of its controller's worker
+/// list.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_first_snapshot(follower: &ListFollower) -> bool {
+    follower.has_first_snapshot()
+}
+
+/// No follower exists on this target: a controller's address is refused at
+/// the start.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn has_first_snapshot(follower: &ListFollower) -> bool {
+    match *follower {}
+}
 
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
@@ -286,6 +320,11 @@ pub struct ReadinessRolesSnapshot {
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
     inflight_tracker: Arc<InFlightRequestTracker>,
+    /// The follower of a controller's worker list, where the gateway is
+    /// under a controller: readiness waits for its first snapshot. It is
+    /// held weakly. The dedicated listener keeps this state until the
+    /// process exits, and the follower's task ends with its context.
+    follower: Option<Weak<ListFollower>>,
 }
 
 impl std::fmt::Debug for ProbeState {
@@ -302,9 +341,33 @@ impl ProbeState {
     /// previous behaviour for an empty registry). The first recompute by
     /// the maintainer replaces it.
     pub fn new(inflight_tracker: Arc<InFlightRequestTracker>) -> Arc<Self> {
+        Self::following(inflight_tracker, None)
+    }
+
+    /// [`Self::new`] over the follower of a controller's worker list, where
+    /// the gateway is under a controller (`--grand-central-address`):
+    /// readiness then waits for the follower's first snapshot
+    /// ([`Self::readiness_response`]). With no follower it is [`Self::new`].
+    pub(crate) fn following(
+        inflight_tracker: Arc<InFlightRequestTracker>,
+        follower: Option<&Arc<ListFollower>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
             inflight_tracker,
+            follower: follower.map(Arc::downgrade),
+        })
+    }
+
+    /// Whether a gateway under a controller still waits for the first
+    /// snapshot of the controller's worker list. Never under no controller.
+    /// A follower that is gone went with its context: the gateway is
+    /// stopping, and it waits on.
+    fn waits_for_the_controllers_list(&self) -> bool {
+        self.follower.as_ref().is_some_and(|follower| {
+            !follower
+                .upgrade()
+                .is_some_and(|follower| has_first_snapshot(&follower))
         })
     }
 
@@ -501,6 +564,14 @@ impl ProbeState {
     /// serves everything else. PD/EPD responses additionally expose the
     /// cached per-role capacity decision. Both bodies carry the per-model
     /// section (`models`).
+    ///
+    /// A gateway under a controller reports not-ready, behind the drain's
+    /// answer, until its follower has taken a first snapshot of the
+    /// controller's worker list (`NO_LIST_FROM_THE_CONTROLLER`): one more
+    /// flag read, and none under no controller. The follower lays a snapshot's
+    /// workers into the registry one after another, so the cached state can
+    /// read ready over a part of the first list. The follower's word comes
+    /// behind the whole of it.
     pub fn readiness_response(&self) -> Response {
         if self.inflight_tracker.is_draining() {
             return mark_probe(
@@ -509,6 +580,18 @@ impl ProbeState {
                     Json(json!({
                         "status": "not ready",
                         "reason": "draining"
+                    })),
+                )
+                    .into_response(),
+            );
+        }
+        if self.waits_for_the_controllers_list() {
+            return mark_probe(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "status": "not ready",
+                        "reason": NO_LIST_FROM_THE_CONTROLLER
                     })),
                 )
                     .into_response(),
@@ -574,7 +657,7 @@ fn mark_probe(mut response: Response) -> Response {
 /// event can fall between snapshot and subscription): workers registered
 /// before this call are reflected the moment it returns.
 ///
-/// The task holds the worker and tokenizer registries by [`Weak`](std::sync::Weak) and
+/// The task holds the worker and tokenizer registries by [`Weak`] and
 /// `upgrade()`s them each iteration, stopping the moment the owning server
 /// drops them. Holding strong `Arc`s would form a reference cycle — the
 /// registry owns the event `Sender`, so a task that also owned a registry
