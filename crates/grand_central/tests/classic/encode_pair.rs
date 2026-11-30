@@ -43,11 +43,18 @@
 //! here states the form its runtime's encoders state in the row.
 //!
 //! The recorder writes three forms, and a row states what this crate's
-//! encode rule reads of two of them, a push and a rendezvous. Of the third,
-//! a prepared input, a row states no contract yet. A row with an encoder of
-//! that form loads with its sheet and is not replayed: the replay names the
-//! row and its first such encoder as one defect, and goes on to the sheet's
-//! other rows.
+//! encode rule reads of each: a role on a connector under a push, nothing
+//! under a rendezvous, and under a prepared input the contract of an
+//! encoder and of a prefill, one text each. An encoder of that third form
+//! may state the limit of running requests its registration holds, which
+//! its worker object carries here as a host's does.
+//!
+//! A request placed on a pair of that third form under consistent hashing
+//! records more of the gateway's ring: where each key stands, and the
+//! offered encoders in the order the ring's walk reaches them from there.
+//! Its second replay lends that ring ([`ByWalk`]) and holds each key to its
+//! recorded encoder: the encode policy passes an encoder at its load bound,
+//! so the walk's first encoder is not always the key's.
 
 use std::{sync::Arc, time::Instant};
 
@@ -90,8 +97,8 @@ const PERMANENT: [&str; 3] = [
 enum Form {
     Push,
     Rendezvous,
-    /// `prepared_input` in a row. A row states no contract for the form
-    /// ([`handoff`]).
+    /// `prepared_input` in a row, whose encoders and prefills state a
+    /// contract.
     PreparedInput,
 }
 
@@ -109,6 +116,13 @@ struct Encoder {
     references: bool,
     open: bool,
     in_flight: u32,
+    /// The contract the gateway states for it under a prepared input.
+    #[serde(default)]
+    contract: Option<String>,
+    /// The limit of running requests its registration states, where the
+    /// row records one.
+    #[serde(default)]
+    limit: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +134,9 @@ struct Prefill {
     in_flight: u32,
     /// The decodes the gateway pairs it with, by index.
     partners: Vec<u32>,
+    /// The contract the gateway states for it under a prepared input.
+    #[serde(default)]
+    contract: Option<String>,
 }
 
 /// A decode as the gateway reads it: whether its registration says it
@@ -167,6 +184,14 @@ enum Answer {
         keys: Vec<String>,
         /// Each key's encoder, by index.
         encoders: Vec<u32>,
+        /// Where each key stands on the gateway's ring, where the row
+        /// records it: for a pair that takes a prepared input.
+        #[serde(default)]
+        places: Vec<u64>,
+        /// The offered encoders in the order that ring's walk reaches them
+        /// from each key's place, where the row records it.
+        #[serde(default)]
+        walks: Vec<Vec<u32>>,
     },
     Refused {
         name: String,
@@ -196,32 +221,24 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// A row's form in this crate's words: `None` for the one form a row
-/// states no contract for, a prepared input.
-fn handoff(form: Option<Form>) -> Option<EncodeHandoff> {
+/// A row's form in this crate's words.
+fn handoff(form: Option<Form>) -> EncodeHandoff {
     match form {
-        Some(Form::Push) => Some(EncodeHandoff::Push),
-        Some(Form::Rendezvous) => Some(EncodeHandoff::Rendezvous),
-        Some(Form::PreparedInput) => None,
-        None => Some(EncodeHandoff::None),
+        Some(Form::Push) => EncodeHandoff::Push,
+        Some(Form::Rendezvous) => EncodeHandoff::Rendezvous,
+        Some(Form::PreparedInput) => EncodeHandoff::PreparedInput,
+        None => EncodeHandoff::None,
     }
 }
 
 /// Each worker's end of the encode handoff in this crate's shape: the
 /// encoders', then the prefills'. A row has none, and the error says why,
-/// when an encoder states the form a row holds no contract for, or when the
-/// encoders of a prefill's runtime state two forms, which leaves that
-/// prefill no one form.
+/// when the encoders of a prefill's runtime state two forms, which leaves
+/// that prefill no one form.
 fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
-    let mut forms = Vec::with_capacity(row.encoders.len());
-    for (at, encoder) in row.encoders.iter().enumerate() {
-        let Some(form) = handoff(encoder.handoff) else {
-            return Err(format!(
-                "encoder {at} states the prepared-input form, and the row holds no contract for it: the row is not replayed"
-            ));
-        };
-        forms.push(form);
-    }
+    let forms: Vec<EncodeHandoff> = (row.encoders.iter())
+        .map(|encoder| handoff(encoder.handoff))
+        .collect();
     let form_of = |runtime: &str| {
         let mut stated = row
             .encoders
@@ -245,6 +262,7 @@ fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
             offer.consumer = false;
             offer.connector.clone_from(&encoder.connector);
             offer.references = encoder.references;
+            offer.contract.clone_from(&encoder.contract);
             offer
         })
         .collect();
@@ -258,6 +276,7 @@ fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
             offer.consumer = prefill.ec_consumer;
             offer.connector.clone_from(&prefill.connector);
             offer.references = false;
+            offer.contract.clone_from(&prefill.contract);
             Some(offer)
         })
         .collect::<Option<Vec<_>>>()
@@ -392,16 +411,27 @@ fn address(list: &str, at: usize) -> String {
 }
 
 /// One worker object of a row's list: ready or not, with the requests the
-/// router holds on it as its object's own count.
-fn object(list: &str, at: usize, role: WorkerType, open: bool, in_flight: u32) -> Arc<dyn Worker> {
-    let object = <BasicWorkerBuilder>::new(address(list, at))
+/// router holds on it as its object's own count, and with `limit` as the
+/// limit of running requests its registration states, where the row
+/// records one.
+fn object(
+    list: &str,
+    at: usize,
+    role: WorkerType,
+    (open, in_flight): (bool, u32),
+    limit: Option<u16>,
+) -> Arc<dyn Worker> {
+    let mut made = <BasicWorkerBuilder>::new(address(list, at))
         .worker_type(role)
         .model(ModelCard::new(MODEL))
         .health_config(HealthCheckConfig {
             disable_health_check: true,
             ..HealthCheckConfig::default()
-        })
-        .build();
+        });
+    if let Some(limit) = limit {
+        made = made.label("max_running_requests", limit.to_string());
+    }
+    let object = made.build();
     object.set_status(if open {
         WorkerStatus::Ready
     } else {
@@ -452,12 +482,18 @@ impl Fleet {
             let mut of_runtime = row.encoders.iter().filter(|w| w.runtime == runtime);
             of_runtime.any(|w| w.handoff == Some(Form::Push))
         };
-        let prefills = (row.prefills.iter().enumerate())
-            .map(|(at, w)| object("prefill", at, WorkerType::Prefill, w.open, w.in_flight));
-        let decodes = (row.decodes.iter().enumerate())
-            .map(|(at, w)| object("decode", at, WorkerType::Decode, w.open, w.in_flight));
-        let encoders = (row.encoders.iter().enumerate())
-            .map(|(at, w)| object("encode", at, WorkerType::Encode, w.open, w.in_flight));
+        let prefills = (row.prefills.iter().enumerate()).map(|(at, w)| {
+            let held = (w.open, w.in_flight);
+            object("prefill", at, WorkerType::Prefill, held, None)
+        });
+        let decodes = (row.decodes.iter().enumerate()).map(|(at, w)| {
+            let held = (w.open, w.in_flight);
+            object("decode", at, WorkerType::Decode, held, None)
+        });
+        let encoders = (row.encoders.iter().enumerate()).map(|(at, w)| {
+            let held = (w.open, w.in_flight);
+            object("encode", at, WorkerType::Encode, held, w.limit)
+        });
         // The gateway holds the decodes of a pushing runtime to what their
         // registration says of images, and no other runtime's.
         let said = [
@@ -563,11 +599,42 @@ impl LentRing for ByAnswer<'_> {
     }
 }
 
+/// A caller's ring read off one recorded answer that states its keys'
+/// places and walks: a request placed on a pair that takes a prepared
+/// input. A key the answer placed stands where the gateway's ring put it,
+/// and the walk from there reaches the offered encoders in the order that
+/// ring's walk reached them. Nothing of the order is this replay's own.
+#[derive(Debug)]
+struct ByWalk<'a> {
+    /// The keys the answer placed.
+    keys: &'a [String],
+    /// Each placed key's place on the gateway's ring.
+    places: &'a [u64],
+    /// The offered encoders in the order of the walk from each key's place.
+    walks: &'a [Vec<u32>],
+}
+
+impl LentRing for ByWalk<'_> {
+    fn position(&self, key: &str) -> u64 {
+        let at = self.keys.iter().position(|placed| placed == key);
+        let place = at.and_then(|at| self.places.get(at));
+        place.copied().unwrap_or(u64::MAX)
+    }
+
+    fn walk(&self, position: u64, take: &mut dyn FnMut(&str) -> bool) {
+        let at = self.places.iter().position(|place| *place == position);
+        let reached = at.and_then(|at| self.walks.get(at));
+        let _ = (reached.into_iter().flatten()).any(|&at| take(&address("encode", at as usize)));
+    }
+}
+
 /// What of one row's answers the decision does not replay, request by
 /// request. `offers` are the ends its encoders state, in the row's order.
 /// With `lent`, each request whose answer placed keys is lent a ring for
-/// its items, built from that answer ([`ByAnswer`]), the one key carries
-/// its recorded text, and every key is held to its recorded encoder.
+/// its items, the one key carries its recorded text, and every key is held
+/// to its recorded encoder. The ring is the answer's own record of the
+/// gateway's ring where it states one ([`ByWalk`]), and else one built
+/// from the answer ([`ByAnswer`]).
 fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: bool) -> Vec<String> {
     let Some(engine) = engine(row) else {
         return vec!["a policy this replay does not build".to_string()];
@@ -599,10 +666,12 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
         let digest = Identity::hashed(fingerprint(request.items.concat().as_bytes()));
         // On a lent ring the answer's keys are the ring's: its own ring of
         // this answer, and the one key by the text the gateway placed it by.
-        let (of_answer, one_text) = match answer {
+        let (of_answer, of_walk, one_text) = match answer {
             Answer::Placed {
                 keys: placed_by,
                 encoders: recorded,
+                places,
+                walks,
                 ..
             } if lent && !placed_by.is_empty() => {
                 let of_answer = ByAnswer {
@@ -610,10 +679,15 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
                     encoders: recorded,
                     listed: row.encoders.len(),
                 };
+                let of_walk = (!walks.is_empty()).then_some(ByWalk {
+                    keys: placed_by,
+                    places,
+                    walks,
+                });
                 let one = (*placed_by != request.items).then(|| placed_by.first());
-                (Some(of_answer), one.flatten())
+                (Some(of_answer), of_walk, one.flatten())
             }
-            _ => (None, None),
+            _ => (None, None, None),
         };
         let one = match one_text {
             Some(text) => Some(Identity::plain(text)),
@@ -624,7 +698,11 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
         items.one = one;
         items.references = request.references;
         items.decode_images = request.decode_images;
-        items.ring = of_answer.as_ref().map(|ring| ring as &dyn LentRing);
+        items.ring = match (&of_walk, &of_answer) {
+            (Some(ring), _) => Some(ring as &dyn LentRing),
+            (None, Some(ring)) => Some(ring as &dyn LentRing),
+            (None, None) => None,
+        };
         let seed = at as u64 + 1;
         let id = seed.to_le_bytes();
         // The request as its host makes it for the prefill phase: held to
@@ -655,6 +733,7 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
                     offered,
                     keys: placed_by,
                     encoders: recorded,
+                    ..
                 },
                 Decision::Pick(pick),
             ) => {
@@ -744,7 +823,7 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
 /// names' order, so a copied row is its sheet's row under one renaming: the
 /// pair index's rule for a copied row holds these rows to that too.
 pub const INLINE: &str = r#"{
-  "recorded_from": "4ba2a6431357be5411a2383cdc4916b41471d722",
+  "recorded_from": "34d16e297798f0c08fee632191abecb64893122f",
   "policy": "encode_pair",
   "rows": [
     {
@@ -977,6 +1056,60 @@ pub const INLINE: &str = r#"{
       "outcome": {"sequence": [
         {"refused": {"name": "encode_vision_unsupported"}},
         {"placed": {"prefill": 0, "decode": 0, "offered": [0], "keys": ["01"], "encoders": [0]}}
+      ]}
+    },
+    {
+      "name": "prepared-an-owner-at-its-own-limit-is-passed",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "encode_policy": "consistent_hashing",
+      "encoders": [
+        {"runtime": "kappa", "handoff": "prepared_input", "ec_producer": false, "connector": null, "images": true, "references": true, "open": true, "in_flight": 2, "contract": "7:weights;9:processor;8:bfloat16;1:a;"},
+        {"runtime": "kappa", "handoff": "prepared_input", "ec_producer": false, "connector": null, "images": true, "references": true, "open": true, "in_flight": 2, "contract": "7:weights;9:processor;8:bfloat16;1:a;", "limit": 2},
+        {"runtime": "kappa", "handoff": "prepared_input", "ec_producer": false, "connector": null, "images": true, "references": true, "open": true, "in_flight": 2, "contract": "7:weights;9:processor;8:bfloat16;1:a;"}
+      ],
+      "prefills": [
+        {"runtime": "kappa", "ec_consumer": false, "connector": null, "open": true, "in_flight": 0, "partners": [0], "contract": "7:weights;9:processor;8:bfloat16;1:a;"}
+      ],
+      "decodes": [
+        {"runtime": "kappa", "images": true, "open": true, "in_flight": 0}
+      ],
+      "requests": [
+        {"items": ["01"], "references": false, "images": true, "decode_images": false, "fanout": true},
+        {"items": ["04"], "references": false, "images": true, "decode_images": false, "fanout": true},
+        {"items": ["06"], "references": false, "images": true, "decode_images": false, "fanout": true}
+      ],
+      "outcome": {"sequence": [
+        {"placed": {"prefill": 0, "decode": 0, "offered": [0, 1, 2], "keys": ["01"], "encoders": [2], "places": [8990451476558726738], "walks": [[1, 2, 0]]}},
+        {"placed": {"prefill": 0, "decode": 0, "offered": [0, 1, 2], "keys": ["04"], "encoders": [0], "places": [12855596765954078318], "walks": [[0, 2, 1]]}},
+        {"placed": {"prefill": 0, "decode": 0, "offered": [0, 1, 2], "keys": ["06"], "encoders": [2], "places": [11368160932617108262], "walks": [[2, 0, 1]]}}
+      ]}
+    },
+    {
+      "name": "prepared-a-prefill-is-offered-the-encoders-of-its-contract",
+      "prefill_policy": "power_of_two:least_requests",
+      "decode_policy": "power_of_two:least_requests",
+      "encode_policy": "consistent_hashing",
+      "encoders": [
+        {"runtime": "kappa", "handoff": "prepared_input", "ec_producer": false, "connector": null, "images": true, "references": true, "open": true, "in_flight": 0, "contract": "7:weights;9:processor;8:bfloat16;1:a;"},
+        {"runtime": "kappa", "handoff": "prepared_input", "ec_producer": false, "connector": null, "images": true, "references": true, "open": true, "in_flight": 0, "contract": "7:weights;9:processor;8:bfloat16;1:b;"},
+        {"runtime": "kappa", "handoff": "prepared_input", "ec_producer": false, "connector": null, "images": true, "references": true, "open": true, "in_flight": 0, "contract": "7:weights;9:processor;8:bfloat16;1:a;"}
+      ],
+      "prefills": [
+        {"runtime": "kappa", "ec_consumer": false, "connector": null, "open": true, "in_flight": 0, "partners": [0], "contract": "7:weights;9:processor;8:bfloat16;1:a;"}
+      ],
+      "decodes": [
+        {"runtime": "kappa", "images": true, "open": true, "in_flight": 0}
+      ],
+      "requests": [
+        {"items": ["01"], "references": false, "images": true, "decode_images": false, "fanout": true},
+        {"items": ["04"], "references": false, "images": true, "decode_images": false, "fanout": true},
+        {"items": ["06"], "references": false, "images": true, "decode_images": false, "fanout": true}
+      ],
+      "outcome": {"sequence": [
+        {"placed": {"prefill": 0, "decode": 0, "offered": [0, 2], "keys": ["01"], "encoders": [2], "places": [8990451476558726738], "walks": [[2, 0]]}},
+        {"placed": {"prefill": 0, "decode": 0, "offered": [0, 2], "keys": ["04"], "encoders": [0], "places": [12855596765954078318], "walks": [[0, 2]]}},
+        {"placed": {"prefill": 0, "decode": 0, "offered": [0, 2], "keys": ["06"], "encoders": [2], "places": [11368160932617108262], "walks": [[2, 0]]}}
       ]}
     },
     {

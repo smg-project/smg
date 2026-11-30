@@ -189,9 +189,10 @@ fn a_key_with_no_place_on_a_lent_ring_is_held_to_the_bound_too() {
     }
 }
 
-/// The pass places one item of a prepared input. A request that carries
-/// several is declined behind its pair under the items' name, and no item
-/// is placed on an encoder.
+/// The pass places one item of a prepared input. No encoder of that form
+/// takes a request that carries several: where no other encoder takes it,
+/// it is declined under the items' name, and no item is placed on an
+/// encoder.
 #[test]
 fn several_items_of_a_prepared_input_are_declined_under_the_items_name() {
     let mut bed = fleet([0; 4], [None; 4], TEXTS[0]);
