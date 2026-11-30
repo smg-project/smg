@@ -738,10 +738,11 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
 /// than the status stood.
 ///
 /// The bits are read behind the holder's read of the status, and the
-/// object can move between the two. The row tells the time only where its
-/// bits are the ones that status states ([`states`]): never one status's
-/// bits with the time another stood. A row whose status is being moved
-/// reads zero.
+/// object can move between the two. The row tells the time only where
+/// that status stands behind the bits too, and the bits are the ones it
+/// states ([`stands`]). So it never tells one status's bits with the time
+/// another stood. A row whose status is being moved, or moved under these
+/// reads, reads zero.
 ///
 /// A replica counts from its own write, or from its own lay of the
 /// leader's word. So a new leader's time trails the old leader's write by
@@ -754,7 +755,7 @@ fn health_row(
     stood: Option<(ObjectStatus, Duration)>,
 ) -> proto::HealthRow {
     let (health, _) = records::object_stated(object);
-    let stood = stood.and_then(|(status, stood)| states(status, health).then_some(stood));
+    let stood = stood.and_then(|(status, stood)| stands(object, status, health).then_some(stood));
     let failed = object
         .runtime_state()
         .map_or(0, |state| state.consecutive_failures());
@@ -768,11 +769,20 @@ fn health_row(
     }
 }
 
-/// Whether `health` is what an object in `status` states of itself: ready
-/// in the ready status alone, and being drained in the draining one alone.
-/// The other bits move with no status.
-fn states(status: ObjectStatus, health: Health) -> bool {
-    health.healthy == (status == ObjectStatus::Ready)
+/// Whether the time `status` has stood is a row's to tell beside `health`,
+/// the bits read off `object` behind the holder's read of that status.
+///
+/// The object's status is read once more here, behind the bits, and it
+/// must be `status` still. A move between the reads tells no time,
+/// whatever bits the two statuses state.
+///
+/// The bits must be the ones `status` states: ready in the ready status
+/// alone, and being drained in the draining one alone. They are another
+/// status's where a move went there and back around their read, as a move
+/// that is taken back does. The other bits move with no status.
+fn stands(object: &dyn Worker, status: ObjectStatus, health: Health) -> bool {
+    object.status() == status
+        && health.healthy == (status == ObjectStatus::Ready)
         && health.draining == (status == ObjectStatus::Draining)
 }
 

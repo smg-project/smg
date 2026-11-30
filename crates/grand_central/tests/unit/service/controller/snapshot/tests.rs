@@ -20,9 +20,9 @@ use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, gateway_name, health_row, in_turn, lease_row, served, taken, Held, Readers, Rows,
-    SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES,
-    SNAPSHOTS_WAITING,
+    asked, gateway_name, health_row, in_turn, lease_row, records, served, stands, taken, Held,
+    Readers, Rows, SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS,
+    SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
@@ -1213,8 +1213,9 @@ fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
 /// A health row never tells one status's bits with the time another
 /// stood. The holder reads the status the time is of, and the row's bits
 /// are read behind it, as a decision reads them. A move of the object
-/// between the two reads leaves the row its bits and no time: a probe's
-/// verdict either way, and a drain.
+/// between the two reads leaves the row its bits and no time. The moves
+/// are a probe's verdict either way, a verdict between two statuses that
+/// state the same bits, and a drain.
 #[test]
 fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -1233,18 +1234,19 @@ fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     let id = objects.object(row).expect("the row's object");
     let registry = objects.registry().as_ref();
     let revision = registry.get(&id).expect("it stands").revision();
-    // One probe of one moves the worker: the status it left, then the one
-    // it took, with no word to the holder yet.
+    // One probe, judged with no word to the holder yet: the object's move,
+    // the status it left and the one it took, where the probe moved it.
     let probe = |passed: bool| {
         let launched = registry.get(&id).expect("it stands").status();
-        let verdict = HealthSink::probe_outcome(registry, &id, passed, revision, launched);
-        let ProbeAnswer::Moved { old, new } = verdict else {
-            panic!("one probe of one moves the worker: {verdict:?}");
-        };
-        (old, new)
+        match HealthSink::probe_outcome(registry, &id, passed, revision, launched) {
+            ProbeAnswer::Moved { old, new } => Some((old, new)),
+            ProbeAnswer::Stood(_) => None,
+            stale @ ProbeAnswer::Stale => panic!("the registry judges the probe: {stale:?}"),
+        }
     };
     // The tell behind a verdict dates the status the object stands in.
-    let tell = |moved: (ObjectStatus, ObjectStatus)| {
+    let tell = |moved: Option<(ObjectStatus, ObjectStatus)>| {
+        let moved = moved.expect("the probe moved the object");
         let told = objects.tell_status(&store, &id, revision, moved, &|| true);
         assert!(told.stands().is_some(), "the store took the status");
     };
@@ -1266,22 +1268,106 @@ fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     let moved = Cell::new(None);
 
     // Ready at the holder's read, and not ready at the read of the bits.
-    let fails = || moved.set(Some(probe(false)));
+    let fails = || moved.set(probe(false));
     assert_eq!(torn(&fails), (0, 0), "a ready worker's minute");
-    tell(moved.take().expect("the verdict's move"));
+    tell(moved.take());
     // Not ready at the holder's read, and ready at the read of the bits.
-    let passes = || moved.set(Some(probe(true)));
+    let passes = || moved.set(probe(true));
     assert_eq!(torn(&passes), (healthy, 0), "a minute out of rotation");
-    tell(moved.take().expect("the verdict's move"));
-    // Not ready at the holder's read, and drained at the read of the bits:
-    // the two statuses differ in the draining bit alone.
+    tell(moved.take());
+    // Not ready at the holder's read, and failed at the read of the bits.
+    // The two statuses state the same bits: the status read again behind
+    // the bits tells the move.
     tell(probe(false));
+    let stood = (probe(false), probe(false));
+    assert_eq!(
+        stood,
+        (None, None),
+        "two failed probes of the three that fail it"
+    );
+    assert_eq!(torn(&fails), (0, 0), "a not ready worker's minute");
+    let failed = Some((ObjectStatus::NotReady, ObjectStatus::Failed));
+    assert_eq!(moved.get(), failed, "the third failed probe");
+    tell(moved.take());
+    // Failed at the holder's read, and drained at the read of the bits.
     let drains = || {
         let drained = |_: &Arc<dyn Worker>| ((), Some(ObjectStatus::Draining));
         let written = registry.apply_if_revision(&id, revision, drained);
         assert!(written.is_some(), "the object drains");
     };
     assert_eq!(torn(&drains), (draining, 0), "a minute before the drain");
+}
+
+/// The time a status has stood is told beside the bits that status states
+/// alone. Bits read inside a move that went there and back are another
+/// status's. The status read again behind them is the dated one, and the
+/// bits still tell no time with it: by the ready bit, and by the draining
+/// bit.
+#[test]
+fn a_time_is_not_told_beside_the_bits_of_a_move_that_went_there_and_back() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    let revision = object.revision();
+    // The bits a decision reads of the object now.
+    let bits = || records::object_stated(object.as_ref()).0;
+    // Whether the time of `status` is told beside `health`.
+    let told = |status: ObjectStatus, health| stands(object.as_ref(), status, health);
+    assert!(told(ObjectStatus::Ready, bits()), "a ready worker at rest");
+
+    // A probe's verdict moves the ready object, its bits are read, and a
+    // tell under a term that ended takes the move back.
+    let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
+    let ProbeAnswer::Moved { old, new } = verdict else {
+        panic!("one failed probe of one moves a ready worker: {verdict:?}");
+    };
+    let moved = bits();
+    let refused = objects.tell_status(&store, &id, revision, (old, new), &|| false);
+    assert!(refused.stands().is_none(), "the store took no word");
+    assert_eq!(
+        object.status(),
+        ObjectStatus::Ready,
+        "the move is taken back"
+    );
+    assert!(
+        !told(ObjectStatus::Ready, moved),
+        "the bits of a not ready worker"
+    );
+    assert!(told(ObjectStatus::Ready, bits()), "at rest again");
+
+    // Another writer drains a not ready object and puts it back: the two
+    // statuses differ in the draining bit alone.
+    let write = |status: ObjectStatus| {
+        let lays = |_: &Arc<dyn Worker>| ((), Some(status));
+        let written = registry.apply_if_revision(&id, revision, lays);
+        assert!(written.is_some(), "the registry's own write");
+    };
+    write(ObjectStatus::NotReady);
+    let stood = bits();
+    write(ObjectStatus::Draining);
+    let drained = bits();
+    write(ObjectStatus::NotReady);
+    assert!(
+        told(ObjectStatus::NotReady, stood),
+        "a not ready worker at rest"
+    );
+    assert!(
+        !told(ObjectStatus::NotReady, drained),
+        "the bits of a drain"
+    );
 }
 
 /// A health row's `probe_failures` is the count the worker's next health
