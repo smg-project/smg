@@ -4441,10 +4441,12 @@ and counted by nobody. What the gateway states beside a pair's lists crosses in 
 and is read of the answer's targets the same way: the places a side may take, the
 gateway's vetoes, its pair classes and its admission. An encode request is its pair's one ask and
 states its items. Each item's encoder is read against the gateway's own word of its encoders the
-same way. No frame of an encode request states the number a request names its worker by: the
-gateway's own engine decides such a request. The gateway reads why no answer came, ahead of the
-second half (`Asked::unavailable`): the link's own record of the cause. No series counts by it
-yet.
+same way. Where that word or the classes of its prefills are of another length than their list, a
+request with items is not asked. The gateway's own engine declines it, as with no controller. An
+answer to one whose lists turned so across the wait is given up, whatever it says. No frame of an
+encode request states the number a request names its worker by: the gateway's own engine decides
+such a request. The gateway reads why no answer came, ahead of the second half
+(`Asked::unavailable`): the link's own record of the cause. No series counts by it yet.
 
 ## 12. User stages **[partly]**
 

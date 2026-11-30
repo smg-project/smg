@@ -1474,6 +1474,133 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     assert!(silent(&mut peer));
 }
 
+/// A host's engine whose document binds an encode request's plan: its own
+/// decision places such a request.
+fn encoding() -> InProcess {
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let mut document = presets.expect("presets");
+    document.generation = 1;
+    engine_of(&document)
+}
+
+/// Facts or classes of another length than their list are the host's
+/// mistake: its own engine declines a request with items for them, under
+/// the column's name. Under a controller the host reads that decline word
+/// for word, and its controller is asked nothing: facts longer than the
+/// encoder list and shorter than it, classes longer than the prefill list
+/// and shorter than it. The call does not ask such a request, and states
+/// no cause. Where a column turns so across the wait, the answer is given
+/// up, whatever it says: a pick, whose lease is released once as a commit
+/// that failed, a shed and a queue. Columns that fit are placed by the
+/// answer, and so is a request whose items state no key, which reads
+/// neither column: the host's own engine places both.
+#[tokio::test(start_paused = true)]
+async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it() {
+    let mut peer = Peer::new(5);
+    peer.read_hello().await;
+    let pair = PairHost::of(encoding(), 2, 2, &peer);
+    let host = &pair.host;
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let open = EncodeLists::of(
+        pair.lists(&Open),
+        pair.encoders.lent(),
+        &[HANDS; 2],
+        &[1, 1],
+    );
+    let facts = |facts| EncodeLists { facts, ..open };
+    let classes = |prefill_classes| EncodeLists {
+        prefill_classes,
+        ..open
+    };
+    let stated = |id, three, items| PlaceRequest {
+        request_id: Some(id),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let told = || {
+        let beside = placed_on(&[pair.encoder(0).0], false);
+        (pairs_of(&[pair.rows(0)]), Some(beside))
+    };
+    let wrong = [
+        ("\u{1}", facts(&[HANDS; 3])),
+        ("\u{2}", facts(&[HANDS; 1])),
+        ("\u{3}", classes(&[1, 1, 1])),
+        ("\u{4}", classes(&[1])),
+    ];
+    let column = |own: &Option<Unplaced>| {
+        matches!(
+            own,
+            Some(Unplaced::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by: "encode-column",
+                ..
+            })
+        )
+    };
+    for (id, three) in wrong {
+        let stated = stated(id, three, items);
+        let asked = host.ask(&stated).await;
+        let unsent = poll(pin!(peer.requests.next())).is_pending();
+        assert!(unsent, "ask {id:?}: no controller is asked");
+        assert!(asked.unavailable().is_none(), "ask {id:?}: no cause");
+        let own = host.engine.place(&stated).err();
+        assert!(column(&own), "ask {id:?}: {own:?}");
+        assert_eq!(asked.place(&stated).err(), own, "ask {id:?}");
+        assert!(silent(&mut peer), "ask {id:?}");
+    }
+
+    // Asked over columns that fit, and stated again beside one that does
+    // not: each answer is given up for the engine's decline.
+    let fits = stated("\u{5}", open, items);
+    let turned = stated("\u{5}", facts(&[HANDS; 3]), items);
+    let own = host.engine.place(&turned).err();
+    assert!(column(&own), "{own:?}");
+    let (pick, beside) = told();
+    let (_, asked) = host.asked_beside(&mut peer, &fits, pick, beside).await;
+    assert_eq!(asked.place(&turned).err(), own, "behind a pick");
+    assert_eq!(report(&mut peer).await, released_whole());
+    let unpicked = |outcome| {
+        Answer::Decision(proto::Decision {
+            outcome: Some(outcome),
+            ..proto::Decision::default()
+        })
+    };
+    let shed = proto::Shed {
+        reason: proto::ShedReason::Saturated.into(),
+        emptied_by: "capacity".to_owned(),
+        ..proto::Shed::default()
+    };
+    let answers = [
+        unpicked(Told::Shed(shed)),
+        unpicked(Told::Queue(proto::Queue::default())),
+    ];
+    for told in answers {
+        let (_, asked) = host.asked_beside(&mut peer, &fits, told, None).await;
+        assert_eq!(asked.place(&turned).err(), own, "behind a shed or a queue");
+    }
+    assert!(silent(&mut peer), "one release: the pick's");
+
+    let (told, beside) = told();
+    let (_, asked) = host.asked_beside(&mut peer, &fits, told, beside).await;
+    assert!(host.engine.place(&fits).is_ok());
+    let placement = asked.place(&fits).expect("a placement");
+    assert_eq!(placement.profile, "controller");
+    assert_eq!(placement.encoders.workers().len(), 1);
+    drop(placement);
+
+    let no_key = stated("\u{6}", facts(&[HANDS; 3]), EncodeItems::default());
+    let told = pairs_of(&[pair.rows(0)]);
+    let (_, asked) = host.asked_beside(&mut peer, &no_key, told, None).await;
+    assert!(host.engine.place(&no_key).is_ok());
+    let placement = asked.place(&no_key).expect("a placement");
+    assert_eq!(placement.profile, "controller");
+    assert!(placement.encoders.workers().is_empty());
+}
+
 /// An encode request with items that names its worker is not asked: no
 /// frame of the encode phase states the number, and the host's engine
 /// holds the request's pair to that worker. Three lists with no item are

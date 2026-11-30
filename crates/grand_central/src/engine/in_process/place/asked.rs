@@ -69,6 +69,7 @@ use crate::{
         controller::MAX_REQUEST_ID,
         proto,
     },
+    store::EncodeHandoff,
     tracking::{
         decision_guard::DecodeAnswer,
         lease::{LeaseId, ReleaseReason, Said, Side},
@@ -162,8 +163,10 @@ impl InProcess {
     /// as their pair. A request over no list is not asked, nor one that
     /// states items over other lists than an encode request's three, nor
     /// an encode request with items that names its worker, which the
-    /// host's engine holds to that worker: the future answers at once, and
-    /// the host's engine answers them ([`Asked::place`]). Neither is a
+    /// host's engine holds to that worker, or whose facts or classes are
+    /// of another length than their list, which it declines: the future
+    /// answers at once, and the host's engine answers them
+    /// ([`Asked::place`]). Neither is a
     /// request while no session stands on the link, one whose `wait` is
     /// zero, or one whose hard demand the session's protocol does not
     /// state: nothing of such a request is sent.
@@ -258,15 +261,17 @@ fn frame<G: Generation>(
         WorkerLists::None => return Err(None),
     };
     // Items over other lists than an encode request's three are the
-    // engine's own call's to decline. A decode call is a pair's: it states
+    // engine's own call's to decline, and so are items beside a table of
+    // another length than its list. A decode call is a pair's: it states
     // no item, whatever its request. Its word is older than protocol 2, and
     // a controller of protocol 1 may predate it: the call is asked over a
     // session of protocol 2 or a later one. The link holds that for the
     // session that takes the frame, under its lock (`Link::ask`): the read
     // here spares the making of a frame that would not leave.
-    let declined = match decode_of {
-        Some(_) => lists[1].is_none() || !reads_demands(link.welcome().protocol),
-        None => request.encode.is_some() && lists[2].is_none(),
+    let declined = match (decode_of, &request.lists) {
+        (Some(_), _) => lists[1].is_none() || !reads_demands(link.welcome().protocol),
+        (None, WorkerLists::Encode(three)) => !columns_fit(three, request.encode.as_ref()),
+        (None, _) => request.encode.is_some(),
     };
     // The call's own rule states no cause, whatever the link's state.
     if declined {
@@ -466,6 +471,18 @@ fn encode_holds<G: Generation>(
     Some((taken, encoders))
 }
 
+/// Whether `place` of a host's list is among `stated`, places of that
+/// list in ascending order.
+fn among(stated: &[u32], place: usize) -> bool {
+    u32::try_from(place).is_ok_and(|place| stated.binary_search(&place).is_ok())
+}
+
+/// Whether a side may take `place` of its list: one of `places`, or any
+/// place where the host holds the side to no part of its list.
+fn taken(places: Option<&[u32]>, place: usize) -> bool {
+    places.is_none_or(|places| among(places, place))
+}
+
 /// Whether the host's own word lets a pair go to the prefill at place
 /// `prefill` and the decode at place `decode` of `lists`: what a pair's
 /// host states beside its lists, which a decision of its own engine reads
@@ -481,10 +498,6 @@ fn encode_holds<G: Generation>(
 /// decides such a pair itself, behind an answer none of whose targets
 /// holds.
 fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
-    let among = |stated: &[u32], place: usize| {
-        u32::try_from(place).is_ok_and(|place| stated.binary_search(&place).is_ok())
-    };
-    let taken = |places: Option<&[u32]>, place| places.is_none_or(|places| among(places, place));
     // A prefill that was sent is asked nothing more, behind its answer.
     let prefill_open =
         || taken(lists.prefill_places, prefill) && !among(lists.prefill_stalled, prefill);
@@ -494,6 +507,22 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
         && lists.classes.pairs(prefill, decode)
         && (behind || lists.admission.has_capacity(prefill))
         && lists.admission.has_room(decode)
+}
+
+/// Whether the two tables a host states beside an encode request's lists
+/// are one entry a row ([`EncodeLists::of`]): its facts one an encoder,
+/// its classes one a prefill. They are read for `items` that state a key:
+/// a request with none fits, whatever its host hands in them. The host's
+/// own engine declines a request with items beside a table of another
+/// length, under the column's name and ahead of every profile. So no
+/// controller is asked of such a request, and the answer to one whose
+/// tables turned so across the wait is given up, whatever it says: the
+/// engine's decline is the request's answer, as with no controller. No
+/// other column of the engine's test is a host's.
+fn columns_fit(lists: &EncodeLists<'_>, items: Option<&EncodeItems<'_>>) -> bool {
+    items.is_none_or(|items| items.keys.is_empty())
+        || (lists.facts.len() == lists.encoders.workers.len()
+            && lists.prefill_classes.len() == lists.pair.prefill.workers.len())
 }
 
 /// Each item's encoder as the answer names it beside its pick, in the
@@ -511,7 +540,8 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
 /// prefill at place `prefill`, processes the items' references itself
 /// where they are references, and pushes where the answer puts the items
 /// as one. What the host states beside its encoders crosses in no frame.
-/// The route's own rule is asked of no encoder.
+/// The route's own rule is asked of no encoder. The host's tables are one
+/// entry a row here, for items that state a key ([`columns_fit`]).
 fn encoders_hold<G: Generation>(
     objects: &Objects<G>,
     lists: &EncodeLists<'_>,
@@ -521,9 +551,6 @@ fn encoders_hold<G: Generation>(
 ) -> Option<Encoders> {
     let mut placed = EncodePlaced::new();
     wire::placed(told, decision, items, &mut placed).ok()?;
-    let among = |stated: &[u32], place: usize| {
-        u32::try_from(place).is_ok_and(|place| stated.binary_search(&place).is_ok())
-    };
     let registry = objects.registry();
     // The class the prefill names: no encoder hands to one of class 0.
     let class = lists.prefill_classes.get(prefill).copied();
@@ -534,7 +561,7 @@ fn encoders_hold<G: Generation>(
     // they are references, and pushes where the items go as one.
     let takes = |place: usize| {
         lists.facts.get(place).is_some_and(|of| {
-            let pushes = of.handoff == crate::store::EncodeHandoff::Push;
+            let pushes = of.handoff == EncodeHandoff::Push;
             class == Some(of.class) && (!items.references || of.references) && (!one || pushes)
         })
     };
@@ -543,9 +570,7 @@ fn encoders_hold<G: Generation>(
         let object = registry.get(&objects.object(encoder.id)?)?;
         let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
         let place = lists.encoders.workers.iter().position(stands)?;
-        let open = lists
-            .encoders_places
-            .is_none_or(|places| among(places, place))
+        let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
             && ready(object.as_ref());
@@ -638,7 +663,10 @@ impl<G: Generation> Asked<'_, G> {
     /// other: the controller gave no answer, or none of the answer's
     /// targets holds. In the second the answer's lease is given up first,
     /// as a commit that failed. A placement the engine made so says
-    /// nothing to the controller.
+    /// nothing to the controller. No target holds for an encode request
+    /// stated again with items beside facts or classes of another length
+    /// than their list, whatever the answer says: a shed and a queue are
+    /// given up for it too, and the engine declines it.
     ///
     /// A route's rule that panics passes its panic to the caller, and the
     /// answer's lease is given up at the unwinding, as abandoned.
@@ -659,6 +687,9 @@ impl<G: Generation> Asked<'_, G> {
         };
         let no_item = |taken| (taken, Encoders::default());
         let taken = match (picked(held.decision()), &request.lists) {
+            // The host's own engine declines such a request, whatever the
+            // answer says: a pick, a shed and a queue are each given up.
+            (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
             (Err(unplaced), _) => return Err(unplaced),
             (Ok(pick), WorkerLists::Single(list)) => {
                 holds(objects, request, *list, pick).map(no_item)
