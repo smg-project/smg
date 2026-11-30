@@ -434,6 +434,7 @@ let placement = asked.place(&request)?;
 - It takes the answer's first target whose worker stands in the request's list, is ready and passes the route's own rule.
 - The worker is the host's own object for the target's row. A row the watch has not told yet is passed over.
 - A pair's target needs both its workers, each in its own list. It also needs the host's own word of the pair: the places a side may take, the host's vetoes, its pair classes and its admission.
+- An encode request's items go to the encoders the answer names beside its pair. Each must stand in the host's encoder list, be ready, and take the items by the host's own word of it.
 - The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.
 - Its `profile` reads `controller`, and its `id` is the host's own id of the worker.
 - A controller's shed is the request's answer, as the engine's own shed is.
@@ -443,7 +444,7 @@ let placement = asked.place(&request)?;
 - The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - One call asks the controller once. The route's own rule crosses in no frame.
-- The call asks for a single request and for a pair. The host's engine decides an encode request.
+- The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
 - A pair is asked for both its sides at once, so the placement's decode never stands chosen.
 - An `Asked` that is dropped unplaced releases the answer's lease.
 
