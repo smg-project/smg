@@ -369,7 +369,7 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same two words, over the
+    /// their host. Every controller says the same three words, over the
     /// stock build's stages and over a host's own.
     ///
     /// It states each request's tenant and its priority band: a decision's
@@ -378,8 +378,15 @@ impl Controller {
     /// check resolved it. A frame that states no tenant is of none, and one
     /// that states no band is in band zero: a binding that matches by a
     /// tenant takes no request of a client that states none.
+    ///
+    /// It holds a binding's labels: every frame is decided through the
+    /// engine over worker lists, which holds a labelled binding's request
+    /// to the workers that carry the labels.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
-        catalog.stating_tenants().stating_priorities()
+        catalog
+            .stating_tenants()
+            .stating_priorities()
+            .holding_labels()
     }
 
     /// Validates the configuration, installs the process crypto provider,
@@ -403,7 +410,9 @@ impl Controller {
     /// is of none, and one that states no band is in band zero. A `single`
     /// binding's canary is served as in a host's own process: the frame
     /// carries the key or the seed its share is drawn by, and the tenant
-    /// a canary by tenants asks.
+    /// a canary by tenants asks. One a binding of which lists labels is
+    /// served too: each of that binding's requests is held to the workers
+    /// that carry them.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();

@@ -204,12 +204,24 @@ pub struct Match {
     pub tenant: Option<String>,             // the request's tenant, under a host that states it
     pub priority: Option<Bounds<i32>>,      // its priority band, a closed range, under such a host
     pub header: Option<HeaderMatch>,        // a header of the view: present, or one value of it
-    // labels are in the schema; a document that sets one is refused as not in this build
-    // (an empty list sets none)
+    // No fact of a request: the labels of the view a worker must carry to take the binding's
+    // requests, under a host whose catalog says that it holds them (below)
+    pub labels: Vec<String>,
 }
 ```
 
 A binding matches a request by its model and its phase. The first match in document order wins.
+A binding may list labels of the view in its match (`match.labels`). They choose no request: the
+binding takes the requests its other fields take. The engine over worker lists holds each one to
+the workers whose rows carry every label, as places of the request (`Constraints::places`), behind
+the one call the function that decides a made single request makes and ahead of every way that
+decision runs (`engine/in_process/binding_labels.rs`). Such a request is always made: no short
+answer of the engine takes it. A list asks the labels' word of a request where a binding its
+model's requests can take lists a label, and of no other (`Engine::holds_labels_for`). A list cuts
+the places of each binding's mask once
+(`PoolRecords::carrying_among`). A request none of whose workers carries the labels is shed with
+no endpoint under `binding-labels`, and no later binding is tried. The validator takes the field
+over a catalog that says its host holds labels (`StageRegistry::holding_labels`).
 A binding that says `override: allowed` lets a request name the profile
 that decides it. The validator takes the word in the build of a host that says it hands names
 (`StageRegistry::naming_profiles`), and refuses it in any other. For each profile the binding could name, the engine holds the document with
@@ -5019,7 +5031,8 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key or shadow, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway, which says neither, refuses each by its path |
-| Bindings by labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
+| A binding that holds its workers to labels (`match.labels`) | **[partly]** | built for a binding of the `single` plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it; the labels choose no request, a worker carries every one, and a request none of whose workers does is shed with no endpoint under `binding-labels`; refused under `pd-pair` and `epd`; an SMG gateway does not say the word yet and refuses the field as before, in a document its controller pushes too: a request it asks its controller for is held by the controller's decision, and one its own engine decides is placed under the document it kept; a request that names its worker by a number counts the workers the labels leave out |
+| A session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets it is refused as not in this build (`issue_session_id: false` sets none) |
 | `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the request's seed; refused by the field's own path: `tenants` over a catalog that does not say so, as the gateway's, a pair's plan, and a canary profile that would be named affinity rows or a ring place of its own |
 | An `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | A request that names its profile (`override: allowed`) | **[partly]** | built under every plan, and beside a binding that matches on a fact of the request, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept; an SMG gateway and the stock controller hand none yet, and each refuses the document as before |

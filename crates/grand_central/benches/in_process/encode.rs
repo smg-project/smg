@@ -408,6 +408,7 @@ pub(super) fn runs(run: &Run) -> bool {
     // A shadow profile decides beside a single request's decision, and the
     // rule for a list over its thresholds is a pair's cell's to run.
     assert!(run.shadow == Shadowed::No, "an encode cell runs no shadow");
+    assert!(run.labels == 0, "an encode cell lists no label");
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"

@@ -3,6 +3,7 @@ mod ahead;
 #[cfg(feature = "follower")]
 mod asked;
 mod bare;
+mod binding_labels;
 mod encode;
 mod first_ask;
 mod kept_names;

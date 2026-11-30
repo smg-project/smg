@@ -101,7 +101,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
 | `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 256 |
 | `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
-| `labels` | The worker labels a stage may read. | Up to 64 unique names. | Empty |
+| `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
 | `engines` | The engine families a stage may tell apart. | Up to 64 unique names. | Empty |
 
@@ -281,9 +281,11 @@ A binding matches a request on six fields:
 
 A binding takes a request when every field it states holds. The first binding that takes a request decides it, and a later one is not read. A request that no binding takes is declined, as a request for a model that no binding names is.
 
+A seventh field, `match.labels`, takes no request. It holds the binding's requests to the workers that carry labels: see [The workers' labels](#the-workers-labels).
+
 An empty `bindings` list works with one profile. That profile then serves every model under the plan `single`.
 
-A binding holds more than its match. The sections below cover the four fields that read the request, `overload`, `sessions`, `routing_key`, `shadow`, `canary`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+A binding holds more than its match. The sections below cover the four fields that read the request, a binding's labels, `overload`, `sessions`, `routing_key`, `shadow`, `canary`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
 
 ### The prompt's size
 
@@ -376,6 +378,33 @@ Such a spec can hold one profile that reads who holds a prompt, under any number
 A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profile) says how its requests are drawn there.
 
 A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
+
+### The workers' labels
+
+A binding can hold its requests to the workers that carry labels.
+
+```text
+view:
+  labels: [tier=gold]
+bindings:
+  - match: { model: "chat-*", labels: [tier=gold] }
+    profile: reserved
+  - match: { model: "chat-*" }
+    profile: shared
+```
+
+Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `gold`. The second binding takes none of them.
+
+- `match.labels` is the one `match` field that chooses no request. A binding takes the requests its other fields take, and no later binding is read for them.
+- Each entry is a selector that `view.labels` lists, written the same way. A worker must carry every one.
+- Where no worker of the request's list carries them, the request is shed with no endpoint. The shed names `binding-labels`, and a worker that registers with the labels takes the next request.
+- A request the engine declines for a subset hint or for its wires is declined ahead of that shed. A list of no worker is shed as under any binding.
+- The engine makes a whole decision for such a binding's requests. A host that asks for one pick of a picker gets none for it.
+- A request that names its worker by a number counts every worker, the ones the labels leave out too. A number that reaches one of those is shed.
+- A binding under `pd-pair` or `epd` that lists labels is refused.
+- The standalone service takes the field. The SMG gateway does not hold labels yet: it refuses the field by its path, in a spec the service pushes too.
+- A gateway under the service asks it for a single request's worker, and the service holds that request to the labels. A request the gateway's own engine decides is placed under the spec the gateway kept.
+- A host that embeds the engine says on its stage catalog that it holds labels. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the call.
 
 ### Overload
 
@@ -867,7 +896,7 @@ The validator checks each reserved field for shape and refuses its active use.
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | A tenant id. |
 | `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
-| `match.labels` | A list that is not empty. | Each label once. |
+| `match.labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | `admission.enabled` | `true`. | |

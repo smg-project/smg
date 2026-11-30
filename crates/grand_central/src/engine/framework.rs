@@ -67,6 +67,7 @@ use crate::{
 };
 
 mod alone;
+mod binding_labels;
 mod builder;
 mod canary;
 mod encode;
@@ -5826,6 +5827,9 @@ pub(crate) const SAMPLES_DECISIONS: u8 = 2;
 pub(crate) const SHADOWS: u8 = 4;
 /// A binding of the generation names a canary ([`Engine::decides_a_share`]).
 pub(crate) const CANARIES: u8 = 8;
+/// A binding of the generation holds its workers to labels
+/// ([`Engine::hold_to_labels`]).
+pub(crate) const LABELS: u8 = 16;
 
 /// Which of a profile's leading stages are ranks, read once when the engine
 /// is built: a stage that writes levels ([`ScoreSpread::Levels`]) and whose
@@ -6594,6 +6598,12 @@ struct Entry {
     /// it ([`Engine::allow_override`]). What the engine says a decision
     /// of the binding reads then holds every profile's needs.
     override_allowed: bool,
+    /// The label selectors the binding holds its workers to, a bit each
+    /// ([`Engine::hold_to_labels`]): zero where it lists none. No decision
+    /// narrows by it: the host of a labelled binding's request holds the
+    /// request to the rows that meet it, ahead of every entry, and a
+    /// debug build checks that it did.
+    labels: u64,
     /// Whether the rows of a decision under the binding may be written
     /// with no read of a worker object ([`Engine::rows_stand_under`]): the
     /// predicate of rest ([`rest_under`]) over everything such a decision
@@ -7413,6 +7423,7 @@ impl Engine {
                     #[cfg(feature = "in-process")]
                     pair_drawn,
                     override_allowed: false,
+                    labels: 0,
                     #[cfg(feature = "in-process")]
                     stands,
                     canary: None,
@@ -9567,6 +9578,7 @@ impl Engine {
         let Some((entry, index, profile)) = self.resolve_of(facts, facts.phase) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
+        binding_labels::debug_assert_held(entry.labels, candidates, cx);
         let Entry {
             binding,
             glob: _,
@@ -9576,6 +9588,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
                 pair_drawn: _,
             override_allowed: _,
+            labels: _,
             #[cfg(feature = "in-process")]
                 stands: _,
             canary,

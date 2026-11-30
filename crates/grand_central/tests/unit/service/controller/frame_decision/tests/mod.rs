@@ -86,6 +86,7 @@ mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod labelled;
 mod leaving;
 mod named;
 mod pair;

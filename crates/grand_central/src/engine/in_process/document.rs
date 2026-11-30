@@ -115,9 +115,26 @@ pub(in crate::engine) struct InForce {
     /// ([`Needs::signal_cells`](crate::document::spec::Needs::signal_cells)),
     /// read once, here. Under such a document a single request whose
     /// profile reads one is decided with its list's signal cells in its
-    /// facts ([`super::signals::decide`]), and any other document pays one
-    /// test of this word.
+    /// facts ([`super::signals::decide`]). A made single request's
+    /// decision tests the one word that stands ahead
+    /// ([`Self::asks_ahead`]), and the labels' road tests this one for the
+    /// request it holds.
     pub(super) signals: bool,
+    /// Whether a binding of the document holds its workers to labels
+    /// (`match.labels`,
+    /// [`Engine::hold_to_labels`](crate::engine::Engine::hold_to_labels)),
+    /// read once, here. Under such a document a made single request is
+    /// held to the workers that carry its binding's labels ahead of its
+    /// decision ([`super::binding_labels::decide`]).
+    pub(super) holds_labels: bool,
+    /// Whether a made single request is asked a word ahead of its
+    /// decision: a stage of the document reads a named signal
+    /// ([`Self::signals`]), or a binding of it holds its workers to labels
+    /// ([`Self::holds_labels`]). Read once, here: such a request's
+    /// decision tests this one word, then its list's
+    /// ([`PoolMembers::asks_ahead`](super::PoolMembers::asks_ahead)), and
+    /// a document of neither pays no other for the two.
+    pub(super) asks_ahead: bool,
     /// Whether a stage of the document that keeps load reports keeps a
     /// signal's column too ([`Engine::keepers_read_signals`]), read once,
     /// here. Under such a document a report the task tells states its
@@ -276,6 +293,7 @@ impl InForce {
         let any_second = seat_flags & (SHADOWS | CANARIES) != 0
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
+        let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
             && !samples
@@ -295,6 +313,8 @@ impl InForce {
             single_first,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
+            holds_labels,
+            asks_ahead: needs.signal_cells || holds_labels,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,

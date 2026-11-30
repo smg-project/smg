@@ -549,6 +549,9 @@ struct BindingContext<'a> {
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels (`StageRegistry::holding_labels`).
+    holds_labels: bool,
 }
 
 fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
@@ -589,10 +592,10 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
     listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
 
-/// Checks a binding's `match`. The answer is what the binding asks of a
-/// request beside its model and its phase, as the engine asks it
-/// ([`Engine::match_requests`]). A range's bound left out stands at the end
-/// of its numbers.
+/// Checks a binding's `match` but for its labels ([`check_labels`]). The
+/// answer is what the binding asks of a request beside its model and its
+/// phase, as the engine asks it ([`Engine::match_requests`]). A range's
+/// bound left out stands at the end of its numbers.
 fn check_matcher(
     m: &Match,
     cx: &BindingContext<'_>,
@@ -635,11 +638,65 @@ fn check_matcher(
         let least = prompt_tokens.min.unwrap_or(0);
         asked.prompt_size = Some((least, prompt_tokens.max.unwrap_or(u32::MAX)));
     }
-    if !m.labels.is_empty() {
-        check_unique(&m.labels, &at.field("labels"))?;
-        deferred.note(at.field("labels"), "the label matcher");
-    }
     Ok(asked)
+}
+
+/// Checks the labels of the `match` of the binding `b` (`match.labels`).
+/// The answer is the mask the binding holds its workers to, as the engine
+/// keeps it ([`Engine::hold_to_labels`]): for each entry, the bit of the
+/// selector of the document's view that the entry writes to the letter.
+/// An entry the view does not list is refused by its own path. Zero where
+/// the binding lists none, and where this build does not hold the field
+/// ([`labels_lack`]), which is noted by the field's path.
+fn check_labels(
+    b: &BindingSpec,
+    cx: &BindingContext<'_>,
+    at: &At,
+    deferred: &mut Deferred,
+) -> Result<u64, SpecError> {
+    let labels = &b.matcher.labels;
+    if labels.is_empty() {
+        return Ok(0);
+    }
+    let path = at.sub("match").field("labels");
+    check_unique(labels, &path)?;
+    if let Some(lacks) = labels_lack(b.plan.unwrap_or_default(), cx.holds_labels) {
+        deferred.note(path, lacks);
+        return Ok(0);
+    }
+    let mut mask = 0_u64;
+    for (entry, label) in labels.iter().enumerate() {
+        // A view lists `MAX_LABELS` selectors at the most, a bit each.
+        let listed = cx.view.labels.iter().position(|listed| listed == label);
+        let Some(bit) = listed else {
+            return Err(SpecError::LabelNotListed {
+                path: format!("{path}[{entry}]"),
+                name: label.clone(),
+            });
+        };
+        mask |= 1 << bit;
+    }
+    Ok(mask)
+}
+
+/// What this build lacks for a binding that lists labels in its `match`,
+/// as the refusal prints it ahead of "is not in this build". `None` where
+/// the build holds the field.
+///
+/// A host says on its catalog that it holds such a binding's requests to
+/// the workers that carry the labels (`holds`). One that does not refuses
+/// the field under every plan, in the words it always did: it would place
+/// the binding's requests on workers the binding leaves out.
+///
+/// The labels hold one list's workers, by one set of places. A pair's
+/// request is decided over two lists and an encode request's over three,
+/// so the field is the `single` plan's.
+fn labels_lack(plan: PlanName, holds: bool) -> Option<&'static str> {
+    match plan {
+        _ if !holds => Some("the label matcher"),
+        PlanName::Single => None,
+        PlanName::PdPair | PlanName::Epd => Some("the label matcher under a pair plan"),
+    }
 }
 
 /// What a host states of each request, by the word of its catalog: a
@@ -1240,17 +1297,19 @@ fn resolve_plan(
 }
 
 /// Checks the binding `b` and builds it. What it asks of a request beside
-/// its model and its phase is added to `asked`, which holds one for each
+/// its model and its phase is added to `asked`, and the mask of the labels
+/// it holds its workers to is added to `held`: each holds one for each
 /// binding in the document's order.
 fn check_binding(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
     needs: &mut Needs,
-    asked: &mut Vec<RequestMatch>,
+    (asked, held): (&mut Vec<RequestMatch>, &mut Vec<u64>),
     deferred: &mut Deferred,
 ) -> Result<Option<Binding>, SpecError> {
     let at = At::new(format!("bindings[{}]", cx.index));
     asked.push(check_matcher(&b.matcher, cx, &at, deferred)?);
+    held.push(check_labels(b, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
         note_beside_request_match(b, &at, deferred);
@@ -1580,6 +1639,9 @@ impl PolicySpec {
         // place in `bindings`.
         let (mut sheds, mut overridden) = (Vec::new(), Vec::new());
         let mut asked = Vec::with_capacity(self.bindings.len());
+        // The mask of labels each binding holds its workers to, by its
+        // place in the document.
+        let mut held = Vec::with_capacity(self.bindings.len());
         for (index, binding) in self.bindings.iter().enumerate() {
             let cx = BindingContext {
                 index,
@@ -1592,8 +1654,10 @@ impl PolicySpec {
                 stated,
                 matches_requests,
                 names_profiles: catalog.names_profiles(),
+                holds_labels: catalog.holds_labels(),
             };
-            let built = check_binding(binding, &cx, &mut needs, &mut asked, &mut deferred)?;
+            let matched = (&mut asked, &mut held);
+            let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
             if let Some(built) = built {
                 if binding
                     .overload
@@ -1667,6 +1731,12 @@ impl PolicySpec {
         // deferred check above passed.
         if matches_requests {
             engine.match_requests(asked);
+        }
+        // A binding that lists labels holds its workers to them.
+        for (at, mask) in held.into_iter().enumerate() {
+            if mask != 0 {
+                engine.hold_to_labels(at, mask);
+            }
         }
         // A canary this build takes is one of a binding of one profile:
         // the deferred check above passed every other. The engine takes

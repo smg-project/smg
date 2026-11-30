@@ -46,6 +46,17 @@
 //! under a document that names one. `--canary N` names a copy of the
 //! cell's profile as its binding's canary, for `N` in a hundred of the
 //! cell's requests: no request of the cell is then answered by one pick.
+//! `--labels N` has the cell's binding list one label, which the first
+//! worker of each `N` of the list carries: each request is then held to
+//! those workers, and none is answered by one pick. `0`, the default,
+//! lists none, and a run under an `N` over 0 says `N` on its row. A single
+//! request's cell alone takes the switch. `--labels-at K` has the
+//! document's binding at `K`, counted from 0, list that label in the place
+//! of the cell's own: the cell's requests are then held to no label, under
+//! a document that holds one. Under `--other-models 1` the binding at 0 is
+//! the other model's. In the cell `power_of_two_by_size` the binding at 1
+//! is the one behind the binding that asks a prompt's size: a turn could
+//! take it, and none does.
 //! `--other-models N` states `N` other
 //! models ahead of the cell's own, each bound to a copy of the cell's
 //! profile under a name of its own: the document then holds `N` more
@@ -133,6 +144,8 @@ mod handed;
 mod host;
 #[path = "in_process/indexed.rs"]
 mod indexed;
+#[path = "in_process/labelled.rs"]
+mod labelled;
 #[path = "in_process/pair.rs"]
 mod pair;
 #[path = "in_process/place.rs"]
@@ -268,7 +281,7 @@ impl Cell {
         reports: |_| (),
         request: plain,
         stores: |_, _| (),
-        validated: |document| AppliedSpec::validate(document).expect("a valid document"),
+        validated: labelled::applied,
         words: String::new,
     };
 
@@ -1257,6 +1270,12 @@ struct Run {
     /// with no conversation stored; `0` stores every conversation, and the
     /// head for every worker: the bench's `conversations` file reads it.
     holders: usize,
+    /// How many workers of the list share one that carries the label the
+    /// cell's binding lists, the first of each so many; `0` lists none.
+    labels: usize,
+    /// The place of the binding that lists that label, where it is not the
+    /// cell's own.
+    labels_at: Option<usize>,
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
@@ -1293,6 +1312,8 @@ fn run() -> Run {
         engines: 1,
         entry: "decide_at".to_owned(),
         holders: 0,
+        labels: 0,
+        labels_at: None,
         live_gates: false,
         no_room: 0,
         other_models: 0,
@@ -1327,6 +1348,8 @@ fn run() -> Run {
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
             "--holders" => run.holders = number() as usize,
+            "--labels" => run.labels = number() as usize,
+            "--labels-at" => run.labels_at = Some(number() as usize),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
@@ -1593,7 +1616,10 @@ fn main() {
         run.cell.name
     );
     let workers: Arc<[Arc<dyn Worker>]> = (0..run.workers)
-        .map(|at| ready_worker(&address(at), MODEL))
+        .map(|at| match run.labels {
+            every if every != 0 && at % every == 0 => labelled::worker(at),
+            _ => ready_worker(&address(at), MODEL),
+        })
         .collect();
     lend(&workers);
     if run.overloaded {
@@ -1649,6 +1675,13 @@ fn main() {
         });
         let others: Vec<_> = others.collect();
         document.bindings.splice(0..0, others);
+    }
+    if run.labels != 0 {
+        // The cell's own binding stands behind the other models' and the
+        // one a shadow of another model put ahead of it. Another binding
+        // lists the label where the run names its place.
+        let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
+        labelled::held(&mut document, run.labels_at.unwrap_or(own));
     }
     let spec = validated(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
@@ -1860,6 +1893,15 @@ fn measure(
     // document that holds them.
     if run.other_models > 0 {
         print!(" other_models={}", run.other_models);
+    }
+    // And a run whose binding holds its workers to a label: its decisions
+    // are whole, among the workers that carry it. Where another model's
+    // binding lists the label, they are of a document that holds one.
+    if run.labels > 0 {
+        print!(" labels={}", run.labels);
+        if let Some(at) = run.labels_at {
+            print!(" labels_at={at}");
+        }
     }
     // The words a file of its own adds, then the cell's, and the line's end.
     print!("{}", place::word());

@@ -163,6 +163,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
                 pair_drawn: _,
             override_allowed: _,
+            labels: _,
             #[cfg(feature = "in-process")]
                 stands: _,
             canary: _,
