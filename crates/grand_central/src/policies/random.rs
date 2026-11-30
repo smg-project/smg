@@ -29,8 +29,9 @@ pub(crate) fn profile() -> ProfileSpec {
 }
 
 /// A uniform draw over the survivors from the decision's seed, then further
-/// distinct draws as alternates. A place's pick is one draw of the calling
-/// thread's own and names no alternate ([`Picker::pick_alone`]).
+/// distinct draws as alternates. A place's pick is draws of the calling
+/// thread's own, drawn again while the worker drawn is refused,
+/// `DRAW_BOUND` at most, and names no alternate ([`Picker::pick_alone`]).
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Random;
@@ -61,6 +62,10 @@ impl Picker for Random {
     /// workers `keep` keeps, of the calling thread's own (`draw_alone`).
     /// Past the bound the pool is left to its caller's pass
     /// ([`Self::pick_among`]).
+    ///
+    /// In line: a caller that knows the picker builds the first draw in,
+    /// and a pool whose first draw lands runs no draw behind it.
+    #[inline]
     fn pick_alone(
         &self,
         pool: &PoolWord<'_>,
