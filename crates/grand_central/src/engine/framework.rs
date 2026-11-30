@@ -5016,6 +5016,12 @@ pub struct Engine {
     /// tally is its own.
     #[cfg(feature = "in-process")]
     sent_born: Vec<u64>,
+    /// The stages that hear on in the place of a stage an earlier
+    /// generation's build made ([`Lifecycle::lasting_part`]), each by its
+    /// place, beside the generation that hearing began under. Empty until
+    /// the engine carries one ([`Engine::keep_from`]).
+    #[cfg(feature = "in-process")]
+    heard_since: Vec<(StagePlace, u64)>,
     /// The number of the stage table a spec's build made the stages over
     /// (`StageRegistry::own`): none for an engine made in code.
     #[cfg(feature = "in-process")]
@@ -5089,6 +5095,36 @@ impl StagePlace {
             Self::Scorer { stage, .. } => Some(stage),
             Self::Picker { .. } => None,
         }
+    }
+
+    /// This place in the profile at `profile`.
+    #[cfg(feature = "in-process")]
+    fn in_profile(self, profile: usize) -> Self {
+        match self {
+            Self::Scorer { stage, .. } => Self::Scorer { profile, stage },
+            Self::Picker { .. } => Self::Picker { profile },
+        }
+    }
+
+    /// The stages of `profiles` that hear for something that outlives
+    /// them ([`Lifecycle::lasting_part`]), by their places and their names: in
+    /// the profiles' order, a profile's scorers ahead of its picker.
+    #[cfg(feature = "in-process")]
+    fn lasting_parts(profiles: &[Arc<Profile>]) -> Vec<(Self, &'static str)> {
+        let mut parts = Vec::new();
+        for (at, profile) in profiles.iter().enumerate() {
+            for (stage, weighted) in profile.scorers.iter().enumerate() {
+                if weighted.scorer.lasting_part().is_some() {
+                    let place = Self::Scorer { profile: at, stage };
+                    parts.push((place, weighted.scorer.name()));
+                }
+            }
+            if profile.picker.lasting_part().is_some() {
+                let place = Self::Picker { profile: at };
+                parts.push((place, profile.picker.name()));
+            }
+        }
+        parts
     }
 }
 
@@ -6518,6 +6554,8 @@ impl Engine {
             #[cfg(feature = "in-process")]
             sent_born: Vec::new(),
             #[cfg(feature = "in-process")]
+            heard_since: Vec::new(),
+            #[cfg(feature = "in-process")]
             stage_table: None,
             hears,
             stages_hear,
@@ -6610,6 +6648,14 @@ impl Engine {
     /// standing counts hold ([`Self::succeed`]). A profile kept keeps the
     /// generation its object was made under ([`Engine::stood_by`]).
     ///
+    /// A stage of a profile that is not kept holds nothing of an earlier
+    /// lease, and is told no word of one. What such a stage hears for may
+    /// outlive it, as a plugin does its stage ([`Lifecycle::lasting_part`]):
+    /// the stage of the same name this engine's build made in a profile
+    /// built anew then hears on in the standing one's place, by the part
+    /// it answers there ([`Self::carried_hearing`]). A standing stage of
+    /// that kind no such stage follows is heard for no more.
+    ///
     /// Nothing is kept across two stage tables that may build another
     /// stage under one name: the stock table's number, or one table of a
     /// host's own that took no stage between the two builds, is the same
@@ -6673,10 +6719,70 @@ impl Engine {
             self.sent_born[count] = born.unwrap_or(standing.generation);
             self.sent_credits[count] = Arc::clone(leader);
         }
+        self.heard_since = self.carried_hearing(standing, &kept);
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
             self.born[at] = standing.born[stood];
+        }
+    }
+
+    /// The stages this engine's build made that hear on in the place of a
+    /// standing one, each beside the generation that hearing began under:
+    /// what [`Self::keep_from`] carries, where `kept` names beside each
+    /// profile the standing one it keeps. A standing stage that hears for
+    /// something that outlives it ([`Lifecycle::lasting_part`]) and whose
+    /// profile is let go hands its hearing to the first stage of its name
+    /// that does so too in a profile built anew: one for one, each list in
+    /// its engine's order. The hearing began where the standing stage's
+    /// own was carried from, else under the generation its profile's
+    /// object was made. A stage carried to in a profile kept is carried
+    /// on.
+    ///
+    /// The same name is the same stage on one ground alone: both builds
+    /// read one stage table that took no stage between them, which is
+    /// where [`Self::keep_from`] calls this and no other caller does. The
+    /// pairing one for one leans on a second ground: of the stages of one
+    /// build that hear for one thing, one answers a part, as a plugin's
+    /// binder gives its lifecycle to one stage of a build. Where a host
+    /// has two stages of a name answer a part, each standing one is
+    /// followed by one built anew at most, in the engine's order.
+    #[cfg(feature = "in-process")]
+    fn carried_hearing(&self, standing: &Engine, kept: &[Option<usize>]) -> Vec<(StagePlace, u64)> {
+        let mut carried = Vec::new();
+        for (at, stood) in kept.iter().enumerate() {
+            let held = standing.heard_since.iter();
+            let held = held.filter(|(place, _)| Some(place.profile()) == *stood);
+            carried.extend(held.map(|&(place, since)| (place.in_profile(at), since)));
+        }
+        let since = |place: StagePlace| {
+            let held = standing.heard_since.iter().find(|(at, _)| *at == place);
+            held.map_or_else(|| standing.born[place.profile()], |&(_, since)| since)
+        };
+        let mut let_go = StagePlace::lasting_parts(&standing.profiles);
+        let_go.retain(|(place, _)| !kept.contains(&Some(place.profile())));
+        for (place, name) in StagePlace::lasting_parts(&self.profiles) {
+            if kept[place.profile()].is_some() {
+                continue;
+            }
+            let stood = let_go.iter().position(|(_, stood)| *stood == name);
+            if let Some(stood) = stood {
+                carried.push((place, since(let_go.remove(stood).0)));
+            }
+        }
+        carried
+    }
+
+    /// The part that hears on of the stage at `place`, one built since the
+    /// generations below `below`, where its hearing was carried from one
+    /// of them ([`Self::keep_from`]).
+    #[cfg(feature = "in-process")]
+    fn heard_on(&self, place: StagePlace, below: u64) -> Option<&dyn Lifecycle> {
+        let (_, since) = self.heard_since.iter().find(|(at, _)| *at == place)?;
+        if *since < below {
+            place.stage(&self.profiles).lasting_part()
+        } else {
+            None
         }
     }
 
@@ -6765,7 +6871,10 @@ impl Engine {
     /// earlier one than its own: its session table, and each profile whose
     /// object was made under that generation or an earlier one. A word of
     /// a lease issued under that generation is told to it: a stage built
-    /// since never heard the lease's issue, and hears no word of it.
+    /// since never heard the lease's issue, and hears no word of it. One
+    /// part of a stage built since is told too: the part that hears on in
+    /// the place of a stage that stood by that generation
+    /// ([`Self::keep_from`]).
     ///
     /// It is written for an earlier generation alone. Asked the engine's
     /// own generation or one above it, it answers every stage the engine

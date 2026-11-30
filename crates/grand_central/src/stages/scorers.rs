@@ -122,6 +122,10 @@ impl<S: ReadsLoad> Lifecycle for WithLoadReportAgeLimit<S> {
     fn hears(&self) -> EventSet {
         self.stage.hears()
     }
+
+    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+        self.stage.lasting_part()
+    }
 }
 
 impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {

@@ -71,6 +71,9 @@ fn a_report_age_limit_preserves_the_stages_methods() {
         fn needs_lifecycle(&self) -> bool {
             true
         }
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            Some(self)
+        }
     }
 
     impl Scorer for Probe {
@@ -237,6 +240,11 @@ fn a_report_age_limit_preserves_the_stages_methods() {
     assert_eq!(wrapped.said(&facts, &rows, 1), bare.said(&facts, &rows, 1));
     assert_eq!(wrapped.keeps_loads(), bare.keeps_loads());
     assert_eq!(wrapped.needs_lifecycle(), bare.needs_lifecycle());
+    // The part that hears on is the wrapped stage's, through the limit
+    // and through the box: a wrapper that did not forward the call would
+    // lose the part in silence.
+    assert!(bare.lasting_part().is_some());
+    assert!(wrapped.lasting_part().is_some());
 
     let tell = |stage: &dyn Scorer| {
         let lease = Lease::default();

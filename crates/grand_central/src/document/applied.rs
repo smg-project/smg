@@ -304,15 +304,19 @@ impl AppliedSpec {
     ///
     /// The engine keeps nothing across two stage tables that may build
     /// another stage under one name.
+    ///
+    /// The engine is asked whatever the two blocks say. A spec that keeps
+    /// no profile still hands on a hearing: what a standing stage heard
+    /// for may outlive it, as a plugin does, and the stage of its name
+    /// built anew then hears the leases in flight to their end
+    /// ([`Engine::keep_from`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_from(&mut self, standing: &Self) {
         let (new, old) = (&self.built_from, &standing.built_from);
-        if !new.view.same_but_for_headers(&old.view) || new.signals != old.signals {
-            return;
-        }
+        let read_alike = new.view.same_but_for_headers(&old.view) && new.signals == old.signals;
         let same = |name: &str| {
             let block = new.profiles.get(name);
-            block.is_some() && block == old.profiles.get(name)
+            read_alike && block.is_some() && block == old.profiles.get(name)
         };
         self.engine.keep_from(&standing.engine, same);
     }
