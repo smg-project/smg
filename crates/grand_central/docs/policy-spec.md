@@ -401,6 +401,7 @@ A binding with no block says the defaults.
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The switch and the shed word, from the spec it starts with. | At its start, a spec whose bindings differ on either word. |
+| A gateway under a controller | The shed word, from each spec its controller pushes. The switch has no reader there. | No pushed spec. Where the bindings differ on the shed word, its routes steer. |
 | A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - With `enabled: false` a gateway builds its workers with no default threshold, whatever its two threshold options say.
@@ -845,7 +846,7 @@ The engine picks the pair in this order:
 2. The decode profile then sees the workers compatible with the selected prefill.
 3. If it yields no target, the engine can try another prefill from the pick.
 
-`plans.pd-pair.pairing` says how strictly a prefill pairs with a decode. It rules the pair inside `epd` too.
+`plans.pd-pair.pairing` says how strictly a prefill pairs with a decode. It rules the pair inside `epd` too. A gateway under a controller pairs by the word of each spec its controller pushes.
 
 | `pairing` | What it rejects |
 |---|---|
