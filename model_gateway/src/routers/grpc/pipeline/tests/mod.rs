@@ -4352,9 +4352,11 @@ async fn a_stopped_test_worker_ends_once_its_port_refuses() {
         tokio::net::TcpStream::connect(("127.0.0.1", address.port())).await
     };
     let (dial, ()) = tokio::join!(dials, closes);
-    assert!(
-        dial.is_err(),
-        "the port took a dial behind the end of the worker's task"
+    let refused = dial.expect_err("the port took a dial behind the end of the worker's task");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "the port refuses the dial: {refused}"
     );
 }
 
