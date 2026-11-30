@@ -1315,7 +1315,14 @@ impl RequestMaker for Made<'_, '_> {
             ..RequestFacts::default()
         };
         let (tokens, text) = (request.prompt.tokens, request.prompt.text);
-        if tokens.is_some() || text.is_some() {
+        if spec.reads_no_block() {
+            // Nothing under the document reads a block of a request: no
+            // hashes' value is made and no cell is filled, and no model's
+            // block size is looked up. The prompt's sizes are written as
+            // that value writes them.
+            let (sized, seeds) = (spec.needs().prompt_size, request.prompt.seeds);
+            PromptHashes::sizes_into(&mut facts, tokens, text, sized, seeds);
+        } else if tokens.is_some() || text.is_some() {
             // Whether the request's caller's ring places it, under a
             // document whose prefix rings alone read the hashes. The
             // document's word is asked first: under any other document no

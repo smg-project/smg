@@ -568,6 +568,20 @@ impl AppliedSpec {
         self.rings_alone
     }
 
+    /// Whether nothing under this generation reads a block hash of a
+    /// request: no stage declares the hashes and no lookup reads them, so
+    /// [`Self::block_hashes_read`] answers `0` for every kind and size.
+    /// The engine's own call then makes no hashes' value of a request's
+    /// prompt and looks up no model's block size for it: it writes the
+    /// prompt's sizes into the request's facts, and no size of a block.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) const fn reads_no_block(&self) -> bool {
+        matches!(self.depth, HashDepth::Unread)
+    }
+
     /// What the host must feed under this generation
     /// ([`Engine::needs`]).
     #[must_use]

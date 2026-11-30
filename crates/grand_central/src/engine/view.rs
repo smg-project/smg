@@ -1199,8 +1199,11 @@ pub struct RequestFacts<'a> {
     /// on an event-fed request, the configured one on a tree-fed request;
     /// `0` reads the view's. Under the text kind it is the window's size in
     /// bytes, and a text request always states it: the wire refuses one
-    /// that carries hashes and states none. Last on the wire (the
-    /// numbering follows the record's order).
+    /// that carries hashes and states none. A request the engine's own
+    /// placing call makes under a document no stage of which declares the
+    /// request's hashes states `0`, of either kind: no block of it is
+    /// counted. Last on the wire (the numbering follows the record's
+    /// order).
     pub block_size: u32,
     /// The length of the request's text in characters, where the request
     /// gives text and no token ids and a stage of the document reads a
