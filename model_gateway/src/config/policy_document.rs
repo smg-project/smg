@@ -1715,18 +1715,16 @@ mod tests {
         }
     }
 
-    /// A gateway of many routers in the encode mode starts under a main
-    /// policy its check refuses: a cache-aware setting the build does not
-    /// run. The validator takes the configuration, and the document the
-    /// gateway hosts is the mode's three sides alone, as it was before the
-    /// mode bound a single request. A main policy the check takes binds one.
-    /// So does a main prefix ring of any depth and over any boundary, which
-    /// the stock check holds to the view's blocks: the gateway lends its
-    /// ring, and its own table of stages says so
-    /// (`RouterConfig::hosted_stages`). The document is checked as the start
-    /// checks it, over that table.
+    /// A gateway of many routers in the encode mode starts under each main
+    /// policy of this list, and the document it hosts binds a single request
+    /// beside the mode's three sides. No setting of the flags writes a stage
+    /// the build does not run. A main prefix ring of any depth and over any
+    /// boundary binds one too, which the stock check holds to the view's
+    /// blocks: the gateway lends its ring, and its own table of stages says
+    /// so (`RouterConfig::hosted_stages`). The document is checked as the
+    /// start checks it, over that table.
     #[test]
-    fn an_encode_gateway_of_many_routers_starts_under_a_main_policy_the_check_refuses() {
+    fn an_encode_gateway_of_many_routers_binds_a_single_request_under_each_main_policy() {
         use crate::config::validation::ConfigValidator;
         let ring = |prefix_token_count, cache_boundaries| PolicyConfig::PrefixHash {
             prefix_token_count,
@@ -1781,7 +1779,7 @@ mod tests {
                 cached("selection_accounting_ttl_ms"),
                 2,
             ),
-            ("the uncached credit", cached("balance_uncached_credit"), 1),
+            ("the uncached credit", cached("balance_uncached_credit"), 2),
             ("a cache-aware main policy that sets none", cached(""), 2),
         ] {
             let round_robin = Some(PolicyConfig::RoundRobin);

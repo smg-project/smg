@@ -5740,6 +5740,12 @@ pub struct Engine {
     /// entries, and one under two that no tally here has takes a copy of
     /// the sends that stand ([`Engine::succeed`]).
     pub(crate) sent_credits: Vec<Arc<DispatchCredit>>,
+    /// The engine holds one tally, and it counts every send whole: a
+    /// dispatch tells it in line ([`Self::dispatched_held`]). Said where
+    /// the tallies are set ([`Self::count_sends`]); until then, and under
+    /// any other list, a dispatch tells the tallies out of line, which is
+    /// right for every list.
+    sent_alone: bool,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -7591,6 +7597,7 @@ impl Engine {
             keepers,
             takers,
             sent_credits: Vec::new(),
+            sent_alone: false,
             #[cfg(feature = "in-process")]
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
@@ -7761,6 +7768,7 @@ impl Engine {
             self.sent_born[count] = born.unwrap_or(standing.generation);
             self.sent_credits[count] = Arc::clone(leader);
         }
+        self.count_sends();
         self.heard_since = self.carried_hearing(standing, &kept);
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
@@ -7915,6 +7923,7 @@ impl Engine {
         let counts = (0..self.sent_credits.len()).filter(|&at| made(born(at)));
         let count = |at| Arc::clone(&self.sent_credits[at]);
         hearing.sent_credits = counts.map(count).collect();
+        hearing.count_sends();
         hearing.sessions = Arc::clone(&self.sessions);
         hearing
     }
@@ -8230,6 +8239,17 @@ impl Engine {
         !self.sent_credits.is_empty()
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
+    }
+
+    /// Says how a dispatch tells the tallies of sends as they stand
+    /// ([`Self::dispatched_held`]): in line where the engine holds one
+    /// tally that counts every send whole. Called where the list is set:
+    /// at the build, at a keep and for the engine that hears on.
+    pub(crate) fn count_sends(&mut self) {
+        self.sent_alone = matches!(
+            self.sent_credits.as_slice(),
+            [one] if !one.credits_remainder()
+        );
     }
 
     /// `hears` with the dispatch a count of sends takes.

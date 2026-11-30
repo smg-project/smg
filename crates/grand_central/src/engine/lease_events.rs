@@ -93,6 +93,27 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
     })
 }
 
+/// The tokens of its prompt that the worker of a dispatch holds, by the
+/// statement of the decision the dispatch is held under
+/// ([`Pick::overlap`](super::decision::Pick::overlap)): the share stated,
+/// of the tokens `lease` states. The statement is of the pick's first
+/// target, so a dispatch that took another target states nothing
+/// ([`Lease::target_index`]). Nothing is stated either by a decision that
+/// states no share, as one a controller decided, or under a lease of no
+/// stated tokens. A count of sends that credits a send's remainder counts
+/// the send less this, and nothing else reads it.
+fn holding(decision: &Decision, lease: &Lease) -> u32 {
+    let Some(pick) = decision.pick().filter(|_| lease.target_index == 0) else {
+        return 0;
+    };
+    let overlap = pick.overlap();
+    if overlap.of == 0 {
+        return 0;
+    }
+    let held = u64::from(lease.tokens) * u64::from(overlap.blocks) / u64::from(overlap.of);
+    u32::try_from(held).map_or(lease.tokens, |held| held.min(lease.tokens))
+}
+
 /// Who hears a lease's words, as the lease's host says it. The rule tells
 /// them in its one order ([`single`], [`pair`]): a host says which engine
 /// is which.
@@ -179,9 +200,13 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 // count no hearer to reach.
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);
+                // What the worker holds of the prompt is the decision's
+                // own statement: a count that credits a send's remainder
+                // asks for it, and no other does.
+                let stated = || holding(held.decision, &lease);
                 hearers
                     .sends
-                    .dispatched_sent(&lease, &target, side, since, listed);
+                    .dispatched_held(&lease, &target, side, since, listed, stated);
             }
             let Some(engine) = hearers.issuing else {
                 return;
@@ -325,9 +350,16 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 // The test goes to the count by value, as a single's does.
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);
+                // A pair's pick states what its prefill holds, and nothing
+                // of its decode: a count counts a decode's send whole.
+                let side = dispatch.side;
+                let stated = || match side {
+                    Side::Prefill => holding(held.decision, &lease),
+                    Side::Single | Side::Decode | Side::Encode => 0,
+                };
                 hearers
                     .sends
-                    .dispatched_sent(&lease, &target, dispatch.side, since, listed);
+                    .dispatched_held(&lease, &target, side, since, listed, stated);
             }
             let Some(engine) = hearers.issuing else {
                 return;

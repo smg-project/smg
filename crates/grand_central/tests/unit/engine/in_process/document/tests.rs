@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
 use crate::{
-    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec},
+    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec, ScoreSpec, ScoreStage},
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
@@ -39,7 +39,7 @@ use crate::{
         view::{Candidate, RequestFacts, WorkerId},
     },
     policies::random::Random,
-    stages::{registry::StageRegistry, Lifecycle},
+    stages::{registry::StageRegistry, Lifecycle, DEFAULT_MEAN_PREFILL_TOKENS},
     store::{GatewayId, StaleGeneration},
     tracking::{
         lease::{EventKind, EventSet, Membership},
@@ -299,6 +299,81 @@ fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
         engine.follow_registry(&mut follow);
         assert_eq!(sends_to(&engine, &sent_to), 0, "behind the read owed");
     }
+}
+
+/// The `cache_aware` preset under the generation `number` and a hash
+/// index with a boundary at every block ([`keyed_by_block`]). Where
+/// `credits`, its `prefix-affinity` writes the uncached credit.
+fn keyed_cache_aware_under(number: u64, credits: bool) -> AppliedSpec {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = number;
+    let profile = document.profiles.get_mut("cache_aware");
+    for stage in &mut profile.expect("the preset's profile").score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = credits.then_some(true);
+        }
+    }
+    AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates")
+}
+
+/// The tokens the document in force counts as sent to the worker `to`
+/// names.
+fn tokens_sent_to(engine: &InProcess, to: &Target) -> u64 {
+    let row = Candidate {
+        id: to.id,
+        dp_rank: to.dp_rank,
+        ..Candidate::default()
+    };
+    let credit = &engine.standing_spec().engine().sent_credits[0];
+    credit.read(&RequestFacts::default(), &row).tokens
+}
+
+/// A later document that writes the uncached credit counts a send to a
+/// holder at what is left to prefill, from the call on. The standing
+/// document's one count counts every send whole, and its engine tells it
+/// a dispatch in line. The later document's count credits a send's
+/// remainder, so its engine asks what the pick's worker holds of the
+/// prompt, by the decision's own statement. A prompt sent again to the
+/// worker that holds all of it then counts the mean prefill of the
+/// profile's `least-load`, where it counted the whole prompt.
+#[test]
+fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_worker_holds() {
+    const PROMPT: u32 = 4_096;
+    let engine = InProcess::new(keyed_cache_aware_under(1, false));
+    engine.set_registry(handed(&registry(2)));
+    let members = PublishedList::new(pool(2));
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let send = |seed: u64| {
+        let mut asked = request();
+        asked.facts.seed = seed;
+        asked.facts.prompt_tokens = PROMPT;
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks::of(asked, Some(&members));
+        let now = Instant::now();
+        let decided = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now);
+        let mut guard = decided.expect("a decision");
+        let sent_to = guard.take(0).expect("the first target");
+        guard.dispatched(now);
+        sent_to
+    };
+    // The prompt's first send is a miss and its second names the holder:
+    // both count whole under the standing document.
+    let holder = send(0);
+    assert_eq!(tokens_sent_to(&engine, &holder), u64::from(PROMPT));
+    assert_eq!(send(1).id, holder.id, "the prompt goes back to its worker");
+    assert_eq!(tokens_sent_to(&engine, &holder), 2 * u64::from(PROMPT));
+
+    let applied = engine.apply(keyed_cache_aware_under(2, true));
+    applied.expect("a number above the standing one");
+    let stood = tokens_sent_to(&engine, &holder);
+    assert_eq!(send(2).id, holder.id, "the prompt goes back to its worker");
+    assert_eq!(
+        tokens_sent_to(&engine, &holder) - stood,
+        u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
+        "the holder of the whole prompt is sent the mean prefill"
+    );
 }
 
 /// The stock document `least_load` under the generation `number`, with a

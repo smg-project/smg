@@ -208,6 +208,9 @@
 //! same way. The bench tells no cache event, so no booked dispatch is read
 //! under a time: such a cell counts what the time costs a decision where
 //! the model's index holds no block.
+//! `--balance-uncached-credit true` sets the policy's uncached credit the
+//! same way: a pick on a holder of the prompt is booked what is left to
+//! prefill.
 //!
 //! No Criterion harness: a cell runs a fixed count of decisions, so the same
 //! binary counts instructions under callgrind (two counts, one difference).
@@ -343,6 +346,9 @@ struct Cell {
     /// The cache-aware policy's accounting time, in milliseconds; `0` books
     /// no dispatch.
     selection_accounting_ttl_ms: u64,
+    /// The cache-aware policy's uncached credit; `false` books every pick
+    /// its whole prompt.
+    balance_uncached_credit: bool,
 }
 
 fn cell() -> Cell {
@@ -373,6 +379,7 @@ fn cell() -> Cell {
         selection_temperature: 0.0,
         overlap_decay: 0.0,
         selection_accounting_ttl_ms: 0,
+        balance_uncached_credit: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -417,6 +424,7 @@ fn cell() -> Cell {
             "--selection-accounting-ttl-ms" => {
                 cell.selection_accounting_ttl_ms = value.parse().unwrap();
             }
+            "--balance-uncached-credit" => cell.balance_uncached_credit = value.parse().unwrap(),
             "--end" => {
                 cell.end = Some(match value.as_str() {
                     "passed" => Ended::Passed,
@@ -464,19 +472,22 @@ fn cell() -> Cell {
 fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
     // The cache-aware policy has no form of one word: its thresholds are
     // the ones the command line gives it with every switch left out, and
-    // its temperature, its decay and its accounting time are the cell's.
+    // its temperature, its decay, its accounting time and its uncached
+    // credit are the cell's.
     if name == "cache_aware" {
         let mut config = PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
         if let PolicyConfig::CacheAware {
             selection_temperature,
             overlap_decay,
             selection_accounting_ttl_ms,
+            balance_uncached_credit,
             ..
         } = &mut config
         {
             *selection_temperature = cell.selection_temperature;
             *overlap_decay = cell.overlap_decay;
             *selection_accounting_ttl_ms = cell.selection_accounting_ttl_ms;
+            *balance_uncached_credit = cell.balance_uncached_credit;
         }
         return config;
     }

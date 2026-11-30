@@ -2186,7 +2186,22 @@ mod tests {
         }
     }
 
-    /// One start of the case above, under the setting named.
+    /// Under Grand Central a `cache_aware` policy with the uncached credit
+    /// starts its engine and places its requests. The settings write it on
+    /// the stage that reads a prompt's holders: a send to a worker that
+    /// holds the request's head then counts the prompt left to prefill. A
+    /// conversation's next turns go back to the worker its first turn was
+    /// sent to.
+    ///
+    /// The classic policy books that remainder for the holder it picks
+    /// (`model_gateway/src/policies/cache_aware.rs`,
+    /// `select_final_from_affinity`).
+    #[tokio::test]
+    async fn the_start_under_the_uncached_credit_places_requests() {
+        a_start_places_a_conversation("balance_uncached_credit").await;
+    }
+
+    /// One start of the two cases above, under the setting named.
     async fn a_start_places_a_conversation(setting: &str) {
         use openai_protocol::worker::RuntimeType;
 
@@ -2200,12 +2215,14 @@ mod tests {
             selection_temperature,
             overlap_decay,
             selection_accounting_ttl_ms,
+            balance_uncached_credit,
             ..
         } = &mut policy
         {
             match setting {
                 "selection_temperature" => *selection_temperature = 0.05,
                 "overlap_decay" => *overlap_decay = 0.5,
+                "balance_uncached_credit" => *balance_uncached_credit = true,
                 _ => *selection_accounting_ttl_ms = 200,
             }
         }
@@ -2754,14 +2771,15 @@ mod tests {
         assert!(matches!(step(&supplied), Ok(Some(_))));
         assert!(!logs.contain(LINE), "a step of the start said it");
         // A setting the check refuses: the settings translate, and the start
-        // ends by the refusal alone.
+        // ends by the refusal alone. A hash index keys by the boundaries,
+        // and this one is given none.
         let mut refused = hashed.clone();
+        refused.cache_boundaries.clear();
         if let PolicyConfig::CacheAware {
-            balance_uncached_credit,
-            ..
+            cache_boundaries, ..
         } = &mut refused.policy
         {
-            *balance_uncached_credit = true;
+            cache_boundaries.clear();
         }
         assert!(
             refused.policy_document_in_force().is_ok(),
@@ -2769,7 +2787,7 @@ mod tests {
         );
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses the uncached credit"
+            "the check refuses a hash index with no boundary"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 

@@ -5,19 +5,16 @@
 //! says the same as a spec. The directory holds the corpus's items that
 //! state a spec document, under their numbers in the corpus, so the numbers
 //! have gaps. Every expected document must parse (the schema covers every
-//! field the corpus writes) and validate, or be refused only because this
-//! build lacks a stage, a plan, a matcher or a binding rule; any other
-//! refusal, and an item with no document, is a corpus or a validator
-//! defect. An item refused for a form this build lacks is named in
-//! [`NOT_IN_BUILD`], and the test fails once it validates. The per-item
-//! verdicts are printed as the corpus report.
+//! field the corpus writes) and validate: a refusal, and an item with no
+//! document, is a corpus or a validator defect. The per-item verdicts are
+//! printed as the corpus report.
 
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-use smg_grand_central::document::{PolicySpec, SpecError};
+use smg_grand_central::document::PolicySpec;
 
 /// The fenced YAML document under the item's `## Expected spec` heading.
 fn expected_document(item: &str) -> Option<&str> {
@@ -28,19 +25,6 @@ fn expected_document(item: &str) -> Option<&str> {
     Some(body[..end].trim_start_matches('\n'))
 }
 
-/// The items whose document names a form this build lacks, each with the
-/// validator's words for it: the first such form, where a document lacks
-/// several. The test fails when a listed item validates, so an entry leaves
-/// with the change that builds the last form its document lacks, and when
-/// an item is refused as not in this build in words this list does not give
-/// it.
-const NOT_IN_BUILD: &[(&str, &str)] = &[(
-    // The one setting of the document this build does not carry: the
-    // entry leaves with the change that builds it.
-    "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity uncached credit",
-)];
-
 /// The corpus's size: an item that leaves the directory or arrives in it,
 /// or takes an extension the walk does not read, is a defect, told after
 /// the report of the items that stand.
@@ -49,7 +33,6 @@ const ITEMS: usize = 28;
 enum Verdict {
     NoDocument,
     Accepted(String),
-    NotInBuild(String, &'static str),
     Refused(String),
 }
 
@@ -72,7 +55,6 @@ fn verdict(item: &str) -> Verdict {
                 needs.headers
             ))
         }
-        Err(SpecError::NotInBuild { path, what }) => Verdict::NotInBuild(path, what),
         Err(err) => Verdict::Refused(format!("validate: {err}")),
     }
 }
@@ -92,7 +74,7 @@ fn the_step_2_corpus_parses_and_every_item_names_its_verdict() {
         .collect();
     items.sort();
 
-    let (mut documents, mut accepted, mut not_in_build) = (0usize, 0usize, 0usize);
+    let (mut documents, mut accepted) = (0usize, 0usize);
     let mut defects = Vec::new();
     println!("| item | verdict |");
     println!("|---|---|");
@@ -110,20 +92,7 @@ fn the_step_2_corpus_parses_and_every_item_names_its_verdict() {
             Verdict::Accepted(summary) => {
                 documents += 1;
                 accepted += 1;
-                if NOT_IN_BUILD.iter().any(|(item, _)| *item == name) {
-                    defects.push(format!(
-                        "{name}: listed as not in this build, and it validates"
-                    ));
-                }
                 format!("ACCEPTED {summary}")
-            }
-            Verdict::NotInBuild(path, what) => {
-                documents += 1;
-                not_in_build += 1;
-                if !NOT_IN_BUILD.contains(&(name.as_str(), what)) {
-                    defects.push(format!("{name}: not listed as not in this build: {what}"));
-                }
-                format!("WELL-FORMED, not in this build: {what} ({path})")
             }
             Verdict::Refused(why) => {
                 documents += 1;
@@ -132,14 +101,6 @@ fn the_step_2_corpus_parses_and_every_item_names_its_verdict() {
             }
         };
         println!("| {name} | {line} |");
-    }
-    for (item, _) in NOT_IN_BUILD {
-        let listed = |path: &PathBuf| path.file_name().is_some_and(|name| name == *item);
-        if !items.iter().any(listed) {
-            defects.push(format!(
-                "{item}: listed as not in this build, and no such item"
-            ));
-        }
     }
     if items.len() != ITEMS {
         defects.push(format!(
@@ -150,7 +111,7 @@ fn the_step_2_corpus_parses_and_every_item_names_its_verdict() {
     }
     println!();
     println!(
-        "items {}, with a document {documents}, accepted {accepted}, well-formed but not in this build {not_in_build}, defects {}",
+        "items {}, with a document {documents}, accepted {accepted}, defects {}",
         items.len(),
         defects.len()
     );

@@ -9,7 +9,7 @@
 use std::{borrow::Cow, fs, path::Path};
 
 use clap::Parser;
-use smg_grand_central::document::{PolicySpec, RoutingSettingsError, SpecError, PRESETS};
+use smg_grand_central::document::{PolicySpec, RoutingSettingsError, PRESETS};
 use smg_worker::identity::basic::ConnectionMode;
 
 use super::{
@@ -294,14 +294,6 @@ const OTHERS: &[(&str, Verdict)] = &[
     ),
 ];
 
-/// The items whose document names a stage this build of the controller does
-/// not run yet, with the controller's word for it: the list of its own
-/// corpus test.
-const NOT_IN_BUILD: &[(&str, &str)] = &[(
-    "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity uncached credit",
-)];
-
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
     let Some(argv) = argv(item) else {
         return Ok(Verdict::Keywords);
@@ -346,14 +338,9 @@ fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
             serde_json::to_string(&expected).unwrap_or_default(),
         ));
     }
-    let listed = NOT_IN_BUILD.iter().find(|(item, _)| *item == name);
-    match (document.validate(), listed) {
-        (Ok(_), None) => Ok(Verdict::Converts),
-        (Err(SpecError::NotInBuild { what, .. }), Some((_, word))) if what == *word => {
-            Ok(Verdict::Converts)
-        }
-        (Ok(_), Some(_)) => Err("listed as not in this build, and it validates".to_string()),
-        (Err(refused), _) => Err(format!("the controller refuses the document: {refused}")),
+    match document.validate() {
+        Ok(_) => Ok(Verdict::Converts),
+        Err(refused) => Err(format!("the controller refuses the document: {refused}")),
     }
 }
 
@@ -377,8 +364,7 @@ fn each_corpus_item_converts_to_its_document_or_is_listed_with_its_reason() {
             Err(defect) => defects.push(format!("{name}: {defect}")),
         }
     }
-    let listed = OTHERS.iter().map(|(name, _)| name);
-    for listed in listed.chain(NOT_IN_BUILD.iter().map(|(name, _)| name)) {
+    for listed in OTHERS.iter().map(|(name, _)| name) {
         assert!(
             items.iter().any(|(name, _)| name == listed),
             "{listed} is listed and is no item of the corpus"
@@ -415,9 +401,6 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
 enum Fate {
     /// Its value lands in the document, and the controller runs it.
     Lands,
-    /// Its value lands in the document, and this build's controller does
-    /// not run that part yet: the controller's word for the part.
-    Deferred(&'static str),
     /// It is refused, this setting named.
     Refused(&'static str),
     /// The document is the same with it and without, and why.
@@ -443,15 +426,6 @@ const fn lands(
         context,
         values,
         fate: Fate::Lands,
-    }
-}
-
-const fn deferred(flag: &'static str, values: &'static [&'static str], word: &'static str) -> Row {
-    Row {
-        flag,
-        context: &[],
-        values,
-        fate: Fate::Deferred(word),
     }
 }
 
@@ -538,11 +512,7 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("balance-abs-threshold", &[], &["32"]),
     lands("balance-rel-threshold", &[], &["1.1"]),
     lands("balance-prefix-margin-tokens", &[], &["1024"]),
-    deferred(
-        "balance-uncached-credit",
-        &[],
-        "the prefix-affinity uncached credit",
-    ),
+    lands("balance-uncached-credit", &[], &[]),
     lands("bucket-adjust-interval-secs", BUCKET, &["10"]),
     lands("balance-token-usage-threshold", &[], &["0.3"]),
     lands("overload-token-usage-threshold", &[], &["0.9"]),
@@ -680,13 +650,6 @@ impl Row {
                 .validate()
                 .map(drop)
                 .map_err(|word| format!("the controller refuses its document: {word}")),
-            Fate::Deferred(word) => match landed(&with, &without)?.validate() {
-                Err(SpecError::NotInBuild { what, .. }) if what == word => Ok(()),
-                Ok(_) => Err(format!(
-                    "the controller runs its document, and it is listed as deferred: {word}"
-                )),
-                Err(other) => Err(format!("the controller refuses its document: {other}")),
-            },
             Fate::Refused(setting) => match &with {
                 Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
                     if *named == setting =>
@@ -817,23 +780,6 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
             .refusal()
             .is_some_and(|sentence| sentence.contains("Decode policy should not be allowed")),
         "{bucket:?}"
-    );
-
-    // A document this build's controller does not run yet: it prints, with
-    // the controller's word for the part.
-    let credited = printed(&["smg", "--balance-uncached-credit", "--print-policy-spec"]);
-    assert_ne!(
-        read_back(&credited),
-        PolicySpec::preset("cache_aware").expect("a preset")
-    );
-    assert!(
-        credited
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "profiles.cache_aware.score[1].prefix-affinity: "
-            )),
-        "{credited:?}"
     );
 }
 

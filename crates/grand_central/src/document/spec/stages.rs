@@ -127,7 +127,13 @@ pub struct SpillParams {
     /// The gate's floor from the held prefix, in tokens (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_margin_tokens: Option<u32>,
-    /// Credit a hit with its uncached remainder only (default false).
+    /// Count a send to a worker that holds the request's head at the
+    /// prompt it has left to prefill (default false). The profile's tally
+    /// of sends counts the send's tokens less the tokens its decision says
+    /// the worker holds, never under the mean prefill of the profile's
+    /// `least-load` and never over the whole prompt. A decode's send, a
+    /// send that states no size and a send whose decision states no
+    /// holding count whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncached_credit: Option<bool>,
 }

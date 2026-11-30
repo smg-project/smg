@@ -1551,46 +1551,39 @@ impl PolicySpec {
         // binding matches by a fact of the request.
         let mut holders = 0_u32;
         for (name, profile) in &self.profiles {
-            let built = check_profile(
-                name,
-                profile,
-                &self.view,
-                from,
-                &mut deferred,
-                &mut depth,
-                |settings| build.sent_under(settings),
-            )?;
-            if let Some((built, by_key, asked)) = built {
-                // A host states a request's place on a lent ring by what it
-                // asks of the request's model alone: beside a binding that
-                // matches by a fact of the request, no profile that reads a
-                // ring is in this build. A host keeps one table of a list's
-                // holders, read by one profile's cap, record and ruling: such
-                // a document holds one profile that reads who holds a
-                // prompt, bound or not, and the second in the names' order
-                // is refused.
-                let reads = built.needs();
-                if matches_requests && reads.ring {
-                    deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
-                } else if matches_requests && reads.affinity {
-                    holders += 1;
-                    if holders > 1 {
-                        let path = format!("profiles.{name}");
-                        deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
-                    }
+            let (built, by_key, asked) =
+                check_profile(name, profile, &self.view, from, &mut depth, |settings| {
+                    build.sent_under(settings)
+                })?;
+            // A host states a request's place on a lent ring by what it
+            // asks of the request's model alone: beside a binding that
+            // matches by a fact of the request, no profile that reads a
+            // ring is in this build. A host keeps one table of a list's
+            // holders, read by one profile's cap, record and ruling: such
+            // a document holds one profile that reads who holds a
+            // prompt, bound or not, and the second in the names' order
+            // is refused.
+            let reads = built.needs();
+            if matches_requests && reads.ring {
+                deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
+            } else if matches_requests && reads.affinity {
+                holders += 1;
+                if holders > 1 {
+                    let path = format!("profiles.{name}");
+                    deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
                 }
-                if built.picker.by_assignment() {
-                    by_assignment.push(name.as_str());
-                }
-                if by_key {
-                    keyed.push(build.len());
-                }
-                let within = accounting_of(profile);
-                if within != 0 {
-                    accounted.push((build.len(), within));
-                }
-                build.push(built, asked);
             }
+            if built.picker.by_assignment() {
+                by_assignment.push(name.as_str());
+            }
+            if by_key {
+                keyed.push(build.len());
+            }
+            let within = accounting_of(profile);
+            if within != 0 {
+                accounted.push((build.len(), within));
+            }
+            build.push(built, asked);
         }
         // A binding addresses its profile by position in the built vector,
         // which holds every document profile once the deferred check below
