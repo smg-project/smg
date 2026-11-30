@@ -10,7 +10,7 @@ cargo bench -p smg-grand-central --locked --bench decision
 
 - `--bench` names one target of the tables below. Each is a `[[bench]]` entry of the crate's manifest.
 - Some targets need a Cargo feature, which their rows name. Add `--features` with that name.
-- `in_process` and `decide_stream` are programs of their own. The first takes arguments and the second reads environment variables: the head of each file lists them.
+- `in_process`, `decide_stream` and `asked_placing` are programs of their own. The first and the third take arguments, and the second reads environment variables: the head of each file lists them.
 - Every other target runs under Criterion. A filter after `--` is a regular expression: only the rows whose ids match it run.
 - The head of each bench file says what its rows time.
 
@@ -77,6 +77,7 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 |---|---|
 | `elector` | The election's costs: the fence read before every decision, a holder's renewal, a follower's look, and a decision beside a renewing thread. |
 | `decide_stream` (feature `controller`) | A served controller's decision over loopback. The wire rows (round-trip percentiles, latency at an offered rate, decisions a second) do not run yet. Count cells read allocator calls a decision. |
+| `asked_placing` (feature `client`) | A request its host's own engine decides under a controller, over a session the bench serves: the placing, the kept side and the end told. Read by instructions. |
 | `kv_adapter` (feature `worker-host`) | A turn's two batches of cache events (its blocks stored, then evicted) through the worker host's adapter, beside the same writes on a bare index. |
 
 ## The gates

@@ -25,13 +25,11 @@ const HELLO: &str = "a gateway's own fact: it returns in the gateway's hello";
 const DISPATCHED: &str = "a new leader reads dispatched leases from the engines' in-flight \
                           snapshots and rebuilds credits from its own tally";
 const LEASES: &str = "no journal entry carries an issue or a lease's end yet";
-const PUBLISHED: &str = "every replica publishes its own world";
 
 /// The list: `(entry, fate)`, in the order of the store's files.
 const ENTRIES: &[(&str, EntryReplication)] = &[
     // A generation's apply is the one write among the first entries.
     ("new", Read),
-    ("with_publish_window", Read),
     ("journaled", Read),
     ("followed", Read),
     (
@@ -57,14 +55,8 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
     ("with_snapshot", Read),
     ("deciding", Read),
     ("micros", Read),
-    ("publish_now", Rebuilt(PUBLISHED)),
-    ("publish_due", Read),
-    ("publish", Rebuilt(PUBLISHED)),
-    ("wake_with", Read),
     ("stats", Read),
-    ("outside_lists", Read),
     ("publications", Read),
-    ("membership_builds", Read),
     // The membership side as a host reads it.
     ("epoch", Read),
     // A count is of the replica's own worker object: no journal names it.

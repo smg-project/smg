@@ -107,7 +107,6 @@ fn a_restore_tells_each_end_under_the_decider_whose_file_holds_its_lease() {
 fn a_watch_snapshot_keeps_a_members_local_tables() {
     let store = hosted(MemoryStore::new());
     let id = ready(&store, "http://a:1");
-    store.publish_now();
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, id, now);
     let leases: &MemoryStore = &store;
@@ -138,7 +137,6 @@ fn a_watch_snapshot_keeps_a_members_local_tables() {
 fn a_watch_snapshot_evicts_a_leavers_tables_and_its_lease_moves_no_other_count() {
     let store = hosted(MemoryStore::new());
     let left = store.upsert(facts("http://a:1", 1)).id();
-    store.publish_now();
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, left, now);
     let leases: &MemoryStore = &store;
@@ -245,7 +243,6 @@ fn a_watch_snapshot_publishes_the_cut_at_once_and_tells_the_members_once() {
     cut.epoch += 2;
     let epoch = cut.epoch;
     store.upsert(facts("http://owed:1", 1));
-    assert!(store.publish_due().is_some(), "a build is owed");
     heard.lock().expect("the stage heard").clear();
     let before = store.snapshot();
     assert!(store.watch_from(cut));
@@ -254,8 +251,6 @@ fn a_watch_snapshot_publishes_the_cut_at_once_and_tells_the_members_once() {
         "a world of the cut stands at once"
     );
     assert_eq!(store.epoch(), epoch);
-    assert_eq!(store.publish_due(), None);
-    assert_eq!(store.filed_members(), 0);
     let (_, rows) = store.all_rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, id);

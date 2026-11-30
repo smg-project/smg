@@ -23,7 +23,7 @@ use super::super::{
     with_shadow::tests::{Heard, Rule, Takes},
 };
 use crate::{
-    document::spec::{AppliedSpec, Assignment, PolicySpec, SpecError},
+    document::spec::{AppliedSpec, Assignment, Needs, PolicySpec, SpecError},
     engine::{
         decision::{Decision, ShadowKind},
         decision_engine::{Decided, Decides, DecisionEngine, Request},
@@ -834,4 +834,165 @@ fn a_shadow_beside_a_canary_by_tenants_sees_the_other_tenants() {
         assert_eq!(under("silver", seed), Some(LIVE), "seed {seed}");
         assert_eq!(counted(), before + 1, "seed {seed}: no kind moved");
     }
+}
+
+/// The least prompt the first binding of [`document_by_size`] takes, in
+/// tokens.
+const LONG: u32 = 1_000;
+
+/// [`document`] with its one binding made two that take the model's
+/// requests by the prompt's size. A prompt of [`LONG`] tokens or more is
+/// the first binding's, whose canary takes `percent` in a hundred. Every
+/// other request is the second's, which names the same profile and no
+/// canary.
+fn document_by_size(percent: u8) -> PolicySpec {
+    let mut document = document(percent, "");
+    let mut short = document.bindings[0].clone();
+    short.canary = None;
+    let long = &mut document.bindings[0];
+    long.matcher.prompt_tokens = serde_json::from_str(&format!(r#"{{"min":{LONG}}}"#)).ok();
+    assert!(long.matcher.prompt_tokens.is_some());
+    document.bindings.push(short);
+    document
+}
+
+/// [`stated`] with no key, for a prompt of `tokens` tokens.
+fn sized<'a>(seed: u64, tokens: u32) -> Request<'a> {
+    let mut request = stated(seed, None);
+    request.facts.prompt_tokens = tokens;
+    request
+}
+
+/// Under a document whose bindings take a model's requests by a fact of
+/// the request, a canary decides for its own binding alone. The engine
+/// finds a request's binding where it decides and asks that binding's
+/// canary there. A long prompt is the canary's by its seed, at the share,
+/// and a seed decided again falls on the side it fell on. A short prompt
+/// is the other binding's, and the canary's at no seed. The trace names
+/// the profile that decided, and a request the canary leaves is drawn as
+/// its binding's own profile draws it.
+#[test]
+fn a_canary_beside_a_request_match_decides_its_own_bindings_requests() {
+    let spec = AppliedSpec::validate(&document_by_size(50)).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut taken = 0;
+    for seed in 0..400 {
+        let long = whole(&engine, &members, sized(seed, LONG));
+        let canary = drawn(seed, 50);
+        let under = if canary { NEXT } else { LIVE };
+        assert_eq!(long.trace().made_under(), Some(under), "seed {seed}");
+        assert_eq!(long.trace().drew_first(), !canary, "seed {seed}");
+        if canary {
+            assert_eq!(first(&long), IDLE, "seed {seed}");
+            taken += 1;
+        }
+        let again = whole(&engine, &members, sized(seed, LONG));
+        assert_eq!(again.trace().made_under(), Some(under), "seed {seed} again");
+        let short = whole(&engine, &members, sized(seed, LONG - 1));
+        assert_eq!(short.trace().made_under(), Some(LIVE), "seed {seed}");
+        assert!(short.trace().drew_first(), "seed {seed}");
+    }
+    assert!(
+        (150..=250).contains(&taken),
+        "{taken} of 400 at a share of 50"
+    );
+}
+
+/// The canary may stand on the binding that asks nothing, behind one that
+/// asks. A short prompt is that binding's, and the canary's by its seed at
+/// the share. A long prompt is the asking binding's, which names no
+/// canary: it is the canary's at no seed.
+#[test]
+fn a_canary_on_the_binding_behind_a_request_match_decides_that_bindings_requests() {
+    let mut document = document_by_size(50);
+    // The canary moves from the binding that asks to the one behind it.
+    let canary = document.bindings[0].canary.take();
+    document.bindings[1].canary = canary;
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut taken = 0;
+    for seed in 0..400 {
+        let short = whole(&engine, &members, sized(seed, LONG - 1));
+        let canary = drawn(seed, 50);
+        let under = if canary { NEXT } else { LIVE };
+        assert_eq!(short.trace().made_under(), Some(under), "seed {seed}");
+        taken += u32::from(canary);
+        let long = whole(&engine, &members, sized(seed, LONG));
+        assert_eq!(long.trace().made_under(), Some(LIVE), "seed {seed}");
+        assert!(long.trace().drew_first(), "seed {seed}");
+    }
+    assert!(
+        (150..=250).contains(&taken),
+        "{taken} of 400 at a share of 50"
+    );
+}
+
+/// A canary by a header stands beside a request match too, and nothing is
+/// drawn: a long prompt that carries the header is the canary's at every
+/// seed, a long prompt without it is its binding's own, and a short prompt
+/// is the other binding's with the header and without it.
+#[test]
+fn a_canary_by_a_header_beside_a_request_match_asks_its_own_bindings_requests() {
+    let mut document = document_by_size(1);
+    document.view.headers.push("x-canary".to_owned());
+    let canary = format!(r#"{{ "profile": "next", {PRESENT} }}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let carried = [Header {
+        name: HEADER_AT,
+        value: "1",
+    }];
+    let under = |tokens: u32, headers: &[Header<'static>], seed: u64| {
+        let mut request = sized(seed, tokens);
+        request.facts.headers = headers;
+        whole(&engine, &members, request).trace().made_under()
+    };
+    for seed in 0..40 {
+        assert_eq!(under(LONG, &carried, seed), Some(NEXT), "seed {seed}");
+        assert_eq!(under(LONG, &[], seed), Some(LIVE), "seed {seed}");
+        assert_eq!(under(LONG - 1, &carried, seed), Some(LIVE), "seed {seed}");
+        assert_eq!(under(LONG - 1, &[], seed), Some(LIVE), "seed {seed}");
+    }
+}
+
+/// What a host reads of a model's requests holds the canary's needs under
+/// a document that matches by a fact of the request too. No one binding
+/// answers for the model there, so the engine answers by the bindings its
+/// requests can take, each with its canary. The three answers agree: for a
+/// model and a phase, for a phase, and over the bindings' rows. The
+/// canary's profile reads every worker's load here, and the bindings' own
+/// reads none.
+#[test]
+fn the_needs_of_a_matched_models_requests_hold_its_canarys() {
+    let said = |document: &PolicySpec| {
+        let spec = AppliedSpec::validate(document).expect("the document validates");
+        let engine = spec.engine();
+        let rows = engine.needs_rows();
+        let rows = rows.iter().filter(|row| row.1 == Phase::Single);
+        [
+            engine.needs_for(MODEL, Phase::Single),
+            engine.needs_for_phase(Phase::Single),
+            rows.fold(Needs::default(), |all, row| all.or(row.2)),
+        ]
+    };
+    let mut document = document_by_size(5);
+    let reads = PolicySpec::preset("least_load").expect("a built-in preset");
+    let reads = reads.profiles.into_values().next().expect("its profile");
+    document.profiles.insert("next".into(), reads);
+    let with = said(&document);
+    assert!(with[0].loads, "{:?}", with[0]);
+    assert_eq!(with, [with[0]; 3], "the canary's profile beside the own");
+
+    document.bindings[0].canary = None;
+    let without = said(&document);
+    assert!(!without[0].loads, "{:?}", without[0]);
+    assert_eq!(without, [without[0]; 3], "the bindings' own profile alone");
 }

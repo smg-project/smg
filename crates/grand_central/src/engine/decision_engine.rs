@@ -289,7 +289,11 @@ pub trait RequestMaker {
     ///
     /// Asked at most once a decision, and only where the host lends the
     /// request's place such a tree or map: never by a place one pick
-    /// decides, and never by an engine that reads its own rows.
+    /// decides, and never by an engine that reads its own rows. A pair's
+    /// decision asks once for its two sides, by the page of the first
+    /// side whose list holds a tree, the prefills' ahead of the decodes':
+    /// the other side walks its tree by the same entry where its page is
+    /// the same.
     ///
     /// [`CacheIndexes::token_tree`]: crate::engine::CacheIndexes::token_tree
     /// [`CacheIndexes::placement_map`]: crate::engine::CacheIndexes::placement_map
@@ -927,7 +931,9 @@ pub enum DecisionRefused {
 pub enum DecodeRefused {
     /// No lease of the gateway under that id.
     NoLease,
-    /// The lease was filed without a chosen decode side.
+    /// The lease was filed without a chosen decode side. The engine's own
+    /// call on a handle held over a link is refused by this name too,
+    /// whatever its decode stands as.
     NotChosen,
     /// The prefill side is waiting for dispatch or has ended.
     PrefillNotHeld,

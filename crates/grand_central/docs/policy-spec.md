@@ -362,12 +362,13 @@ In this build a spec that states one of the four is refused where it also holds 
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
 | A binding with `sessions`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
-| A binding with a `canary`. | `bindings[N].canary` |
 | A binding with `override: allowed`. | `bindings[N].override` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
 | A second profile with `prefix-affinity` or `warmup-slice`. | `profiles.NAME`, the second by name |
 
 Such a spec can hold one profile that reads who holds a prompt, under any number of bindings. The engine names a request its holders where that profile decides it. A request that another profile decides is not recorded for it. The profile learns of such a prompt from the workers' cache events alone.
+
+A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profile) says how its requests are drawn there.
 
 ### Overload
 
@@ -707,6 +708,15 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 - A session whose requests differ in the header falls on both sides. Under a `sessions` rule a pinned key keeps its worker, whichever profile decides. So the header moves a session's request only where no pin holds.
 - Beside a `shadow`, the shadow sees the requests of the other tenants, or the requests without the header. That is not a random share.
 
+**Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on any of its bindings:
+
+- The first binding whose match holds takes the request. Then that binding's canary takes the request or leaves it. A canary decides for its own binding alone.
+- Such a spec holds no `routing_key` and no `sessions` rule yet, so the engine's own call reads no key there. A canary by `percent` draws each request by its decision's seed.
+- The SMG gateway seeds each decision anew. So one prompt sent twice can fall on both sides.
+- A host that states a request's seed itself keeps the request on one side while it states that seed.
+- `tenants` and `header` draw nothing there, as elsewhere.
+- A request the canary leaves is decided as its binding's own profile decides it.
+
 **What a canary profile reads.** It decides over what the binding's own profile is handed:
 
 - It reads the cached-block rows named for the binding's profile, or none. So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
@@ -718,7 +728,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 | Path | What is refused |
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
-| `canary` | A canary under `pd-pair` or `epd`, in a spec that matches on a fact of the request, or through the stock controller. |
+| `canary` | A canary under `pd-pair` or `epd`, or through the stock controller. |
 | `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage. |
 
 **Limits.**

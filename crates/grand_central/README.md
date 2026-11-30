@@ -183,13 +183,12 @@ A host can add stages of its own in three ways:
 
 - An SMG gateway that asks a standalone service for its decisions.
 - A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside seven things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed`, a canary or a `consistent-hash` scorer.
+- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed` or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
 - A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` on a pair or in the standalone service. A `canary` by `tenants` in an SMG gateway too: the gateway states no request's tenant yet.
-- A `canary` in a spec that matches on a prompt size, a header, a tenant or a priority.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

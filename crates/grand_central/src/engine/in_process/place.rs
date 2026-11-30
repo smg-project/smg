@@ -105,6 +105,7 @@ use super::{
 };
 use crate::{
     document::{
+        routing_key::{KeptName, SourceRead},
         spec::{AppliedSpec, DecodePick},
         DerivedKey, DerivedKeys, KeySource,
     },
@@ -148,11 +149,26 @@ pub trait HeaderRead {
     /// The value of the header `name`, where the request carries it. `name`
     /// is lowercase, as a document writes it.
     fn header(&self, name: &str) -> Option<&[u8]>;
+
+    /// [`Self::header`] by a name parsed ahead. The engine parses a
+    /// document's names once, where the document is applied, and asks for
+    /// each header here: a reader that finds a header by a parsed name
+    /// parses none at a request. A reader that does not provide this is
+    /// asked by the name's text, the lowercase name [`Self::header`] is
+    /// handed. A name that is no HTTP header name is asked of
+    /// [`Self::header`], as the document writes it.
+    fn header_by(&self, name: &http::HeaderName) -> Option<&[u8]> {
+        self.header(name.as_str())
+    }
 }
 
 /// A request that carries no header.
 impl HeaderRead for () {
     fn header(&self, _: &str) -> Option<&[u8]> {
+        None
+    }
+
+    fn header_by(&self, _: &http::HeaderName) -> Option<&[u8]> {
         None
     }
 }
@@ -174,6 +190,50 @@ impl HeaderRead for http::HeaderMap {
     fn header(&self, name: &str) -> Option<&[u8]> {
         self.get(name).map(http::HeaderValue::as_bytes)
     }
+
+    fn header_by(&self, name: &http::HeaderName) -> Option<&[u8]> {
+        self.get(name).map(http::HeaderValue::as_bytes)
+    }
+}
+
+/// A request's headers as the engine's own call reads them for the names
+/// its document writes: by the name the document keeps parsed
+/// ([`HeaderRead::header_by`]), and by its text where the document keeps
+/// none.
+#[derive(Clone, Copy)]
+struct ByKeptName<'a>(&'a dyn HeaderRead);
+
+impl<'a> SourceRead<'a> for ByKeptName<'a> {
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self.0.header(name)
+    }
+
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.0.header_by(name)
+    }
+}
+
+/// The headers of `spec`'s view that a request carries, each named by its
+/// place in the view's list: what `own` answers for a header's name, and
+/// else the header's value where it is text. A value that is not text is
+/// passed over. A view lists 256 names at most: the range ends where
+/// they do.
+#[inline]
+fn shown<'a>(
+    spec: &AppliedSpec,
+    read: &'a dyn HeaderRead,
+    own: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<Header<'a>> {
+    let read = ByKeptName(read);
+    let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
+        let value = match own(name) {
+            Some(text) => text,
+            None => std::str::from_utf8(kept.read(name, &read)?).ok()?,
+        };
+        Some(Header { name: at, value })
+    };
+    let listed = spec.view_headers_kept().zip(0..=u8::MAX);
+    listed.filter_map(stated).collect()
 }
 
 /// A prompt's entry in a tree its caller lends, as the caller names it: the
@@ -962,13 +1022,12 @@ impl<'r, 'a> Made<'r, 'a> {
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
         };
-        let headers = request.headers;
-        let header = move |name: &str| headers.header(name);
+        let headers = ByKeptName(request.headers);
         let session = match said {
             Some(_) => None,
-            None => sources.session(&header, request.request_id),
+            None => sources.session(&headers, request.request_id),
         };
-        sources.derive_keys_from(session, header, place)
+        sources.derive_keys_from(session, headers, place)
     }
 
     /// The request's keys, the ring its decision is lent and where the
@@ -1366,17 +1425,34 @@ impl RequestMaker for Made<'_, '_> {
         let session_key = keys.session.map_or(Identity::NONE, |derived| derived.key);
         self.key.set(session_key.plain);
         // The headers the document's view shows a stage, each named by its
-        // place in that list. A value that is not text is passed over.
-        let headers = self.headers.get_or_init(|| {
-            let read = request.headers;
-            let stated = |(name, at): (&str, u8)| {
-                let value = std::str::from_utf8(read.header(name)?).ok()?;
-                Some(Header { name: at, value })
+        // place in that list. A value that is not text is passed over. A
+        // view that lists no header states none: no list is made for it,
+        // and the request's keys are not asked.
+        let headers: &[Header<'_>] = if spec.view_headers().next().is_none() {
+            &[]
+        } else {
+            // The header the routing value came from was read for the key.
+            // Where the key's text is that header's whole value, the text
+            // states the header and the header is read no second time.
+            let whole = keys.session.filter(|_| spec.hands_keys_whole());
+            let own = whole.and_then(|derived| match derived.source {
+                KeySource::Header(name) => derived.key.plain.map(|text| (name, text)),
+                KeySource::Rid => None,
+            });
+            let made = match own {
+                // Nothing of the key is handed to this list's maker: a
+                // request with no key pays nothing for the other's road.
+                None => self
+                    .headers
+                    .get_or_init(|| shown(spec, request.headers, |_| None)),
+                Some((from, text)) => self.headers.get_or_init(move || {
+                    shown(spec, request.headers, move |name| {
+                        (from == name).then_some(text)
+                    })
+                }),
             };
-            // A view lists 256 names at most: the range ends where they do.
-            let listed = spec.view_headers().zip(0..=u8::MAX);
-            listed.filter_map(stated).collect()
-        });
+            made.as_slice()
+        };
         let mut facts = RequestFacts {
             model: request.model,
             // The partition's, with a prompt or with none: a plugin's view
@@ -1404,7 +1480,7 @@ impl RequestMaker for Made<'_, '_> {
             attempt: request.attempt,
             tried: request.tried,
             budget_micros: self.budget_micros,
-            headers: headers.as_slice(),
+            headers,
             media: request.media,
             seed: fresh_seed(),
             ..RequestFacts::default()
@@ -1538,9 +1614,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
             return false;
         };
-        let headers = request.headers;
-        let header = move |name: &str| headers.header(name);
-        let session = sources.session(&header, request.request_id);
+        let session = sources.session(&ByKeptName(request.headers), request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         session.is_some()
@@ -1564,8 +1638,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
             return false;
         };
-        let headers = request.headers;
-        let client = sources.client(&move |name: &str| headers.header(name));
+        let client = sources.client(&ByKeptName(request.headers));
         self.said_client.set(Some(client));
         client.is_some()
     }

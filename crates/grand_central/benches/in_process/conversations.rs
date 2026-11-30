@@ -85,7 +85,7 @@ impl PromptEntry for Turn<'_> {
 /// A caller's conversations, made before its first turn: each one's full
 /// prompt, as token ids and as the block hashes its host states. A turn
 /// borrows the first tokens of one.
-struct Said {
+pub(super) struct Said {
     tokens: Vec<u32>,
     hashes: Vec<PromptHashes>,
 }
@@ -96,7 +96,7 @@ impl Said {
     /// caller's reach, so no two conversations hold the same block there.
     /// The ids fit: the run was held to that ahead of its callers
     /// ([`fits`]).
-    fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
+    pub(super) fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
         let conversations = turns.div_ceil(TURNS);
         let first = HEAD as u64 + caller * ids_of(turns);
         let mut last = first as u32 - 1;
@@ -116,7 +116,7 @@ impl Said {
 
     /// The prompt of the caller's turn `at`, and whether the turn carries a
     /// conversation on: a conversation's first turn does not.
-    fn turn(&self, at: u64) -> (Turn<'_>, bool) {
+    pub(super) fn turn(&self, at: u64) -> (Turn<'_>, bool) {
         let (conversation, step) = ((at / TURNS) as usize, (at % TURNS) as usize);
         let prompt = Turn {
             tokens: &self.tokens[conversation * FULL..][..BEGINS + step * GROWS],

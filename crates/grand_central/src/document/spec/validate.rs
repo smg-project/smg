@@ -697,8 +697,6 @@ const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
 const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
     "a profile a request names in a document that matches by a fact of the request";
-const CANARY_BESIDE_A_REQUEST_MATCH: &str =
-    "a canary in a document that matches by a fact of the request";
 const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
@@ -709,9 +707,10 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
 /// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin, a shadow's word, the binding a named profile stands in and
-/// a canary. So each of the six is refused there, by its own path, on
-/// every binding of the document.
+/// rule's pin, a shadow's word and the binding a named profile stands in.
+/// So each of the five is refused there, by its own path, on every binding
+/// of the document. A canary is taken: the engine asks it of a request
+/// where the decision finds the request's binding.
 fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
     let beside = [
         (
@@ -735,7 +734,6 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
             b.profile_override == Override::Allowed,
             OVERRIDE_BESIDE_A_REQUEST_MATCH,
         ),
-        ("canary", b.canary.is_some(), CANARY_BESIDE_A_REQUEST_MATCH),
     ];
     for (field, stated, what) in beside {
         if stated {
@@ -1444,6 +1442,10 @@ impl PolicySpec {
     /// ([`crate::stages::Lifecycle::needs_lifecycle`]) is in every host's
     /// build: that word's note names the ones the standalone controller
     /// makes.
+    ///
+    /// A catalog whose host handed it a judge ([`StageRegistry::judged_by`])
+    /// asks the judge first: its refusal is answered here, ahead of every
+    /// check of the document's content.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,
@@ -1461,6 +1463,8 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
+        // The host's own judge, ahead of every check of the content.
+        catalog.judged(self)?;
         if let Some(kind) = &self.kind {
             return Err(SpecError::Kind(kind.clone()));
         }

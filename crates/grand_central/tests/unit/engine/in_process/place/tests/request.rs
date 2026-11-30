@@ -139,10 +139,12 @@ fn a_request_is_made_of_what_its_caller_states() {
 
 /// A request states its id with no making. An engine that keeps a sample of
 /// its decisions asks it of a plain request, which is never made. A request
-/// with no id states an empty one.
+/// with no id states an empty one. The case's view lists a header: a making
+/// fills the request's list of them, and a view that lists none has no list
+/// made.
 #[test]
 fn a_request_states_its_id_with_no_making() {
-    let engine = preset("round_robin");
+    let engine = preset("manual");
     let request = PlaceRequest {
         request_id: Some("request-1"),
         ..PlaceRequest::of(MODEL, WorkerLists::None)

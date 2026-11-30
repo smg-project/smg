@@ -747,10 +747,15 @@ impl Watch {
     }
 
     /// The watch's next event, or none where the controller ended the
-    /// stream with no error: it ends a stream whose watcher took nothing
+    /// stream with no error. It ends a stream whose watcher took nothing
     /// for a while after an event, and the watcher opens the watch again
-    /// after the last event it took. A stream ended with a status tells it
-    /// ([`Error::Status`]): `ABORTED` where its replica stopped leading.
+    /// after the last event it took.
+    ///
+    /// A stream ended with a status tells it ([`Error::Status`]): `ABORTED`
+    /// where its replica stopped leading, and `UNAVAILABLE` where a standby
+    /// it watched is no longer synced with its leader. The watcher opens
+    /// the watch again after the last event it took there too.
+    ///
     /// This wait holds no bound of the client's: a fleet that does not
     /// change tells nothing. A peer gone silent ends it through the
     /// channel's keepalive ([`KEEPALIVE`]). A caller that brings its own

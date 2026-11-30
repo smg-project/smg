@@ -100,11 +100,11 @@
 //! [`WarmUpRule`]: crate::engine::WarmUpRule
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt, mem,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -443,12 +443,32 @@ pub trait CacheIndexes: Send + Sync {
     /// alone where it has one. It is asked for under a tree index alone:
     /// where the model has no index that holds a block, and beside one for
     /// a profile that reads its holders in a tree alone ([`Self::index`]).
-    /// A list's table asks at its read, at a side's phase too, though a
-    /// pair's decision reads a column and walks no tree.
+    /// A list's table asks at its read, at a side's phase too.
+    ///
+    /// A PAIR'S SIDES, A TREE A SIDE. The tree lent for the prefill phase
+    /// is of the prompts sent to the model's prefills, and the one for the
+    /// decode phase of those sent to its decodes: each side of a pair
+    /// whose own profile reads sent prefixes is decided inside its own
+    /// tree, for a request hashed by token blocks whose host names its
+    /// entry, where the model's index holds no block. That side's match
+    /// fills the side's column and stores the request for the side's
+    /// worker of the first target its caller sends to. The record of sent
+    /// prefixes is neither read nor written for it. The sides answer
+    /// apart: a side lent no tree reads the record, as both do under a
+    /// host that lends none. The entry is asked for once a decision, by
+    /// the page of the first side that holds a tree, the prefills' ahead
+    /// of the decodes' ([`RequestMaker::token_key`]). So a host makes its
+    /// two trees of one page: of two pages the side asked second reads
+    /// the record. A host lends a side's tree from its start: where a
+    /// list's earlier table was lent none, the one decision that reads
+    /// the first table lent one is decided by the record still.
+    ///
     /// `None`, the default, where the host keeps none: no request is then
     /// decided inside a token tree. This question lends the one tree a
     /// tokenized request reads, and [`Self::string_tree`] the one a request
     /// of text reads.
+    ///
+    /// [`RequestMaker::token_key`]: crate::engine::RequestMaker::token_key
     fn token_tree(&self, model: &str, phase: Phase) -> Option<Arc<TokenTree>> {
         let _ = (model, phase);
         None
@@ -462,9 +482,11 @@ pub trait CacheIndexes: Send + Sync {
     /// tokenized one is inside the token tree's, and the host keeps the
     /// tree the same way. Under a tree index it is asked for whatever
     /// [`Self::index`] answers: an index of cache events speaks of token
-    /// blocks, and says nothing of a request of text. `None`, the default,
-    /// where the host keeps none: no request is then decided inside a
-    /// string tree.
+    /// blocks, and says nothing of a request of text. A pair's side walks
+    /// no string tree: a pair's request of text reads the record of sent
+    /// prefixes on both sides, whatever the host lends. `None`, the
+    /// default, where the host keeps none: no request is then decided
+    /// inside a string tree.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
         let _ = (model, phase);
         None
@@ -1028,15 +1050,28 @@ impl PrefixRecord {
 }
 
 /// What is kept of one list of workers for the affinity stages, beside the
-/// list: its table, and the flag of the one decision that reads the table
-/// again.
+/// list: its table, the flag of the one decision that reads the table
+/// again, and the list's word of a side's trees.
 #[derive(Default)]
 pub struct PoolAffinity {
     table: ArcSwapOption<Table>,
     /// A decision is reading the table again. The others decide by the
     /// table that stands.
     reading: AtomicBool,
+    /// Whether a pair's side over the list may be decided inside a token
+    /// tree its host lends ([`sides_may_walk`]): zero, not known, until a
+    /// table of the list is read, then no ([`NO_TREE`]) until a table
+    /// finds the side such a tree, and yes from there on ([`A_TREE`]).
+    trees: AtomicU8,
 }
+
+/// A list's word of its side's trees ([`PoolAffinity::trees`]): the list's
+/// tables found its side no token tree to be decided inside. Under it
+/// stands zero, the word of a list no table of which was read yet.
+const NO_TREE: u8 = 1;
+/// A table of the list found its side a token tree to be decided inside
+/// ([`Table::side_tree`]).
+const A_TREE: u8 = 2;
 
 impl fmt::Debug for PoolAffinity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1181,6 +1216,14 @@ struct Table {
     ///
     /// [`Engine::side_reads_sent_alone`]: crate::engine::Engine::side_reads_sent_alone
     side_alone: bool,
+    /// Under a tree index, the profile that decides the place's side of
+    /// the model's pair reads sent prefixes ([`Engine::side_reads_sent`]).
+    /// Such a side can be decided inside the token tree its host lends for
+    /// the side's phase ([`Self::side_walks`]), and that tree is asked for
+    /// it ([`Self::sent`]).
+    ///
+    /// [`Engine::side_reads_sent`]: crate::engine::Engine::side_reads_sent
+    side_lent: bool,
     /// Under a tree index, the reader of a single decision over the place
     /// reads its request's holders in a tree alone: a scorer of it reads
     /// sent prefixes, and no stage of it reads a request's holders from
@@ -1344,6 +1387,7 @@ impl Table {
             record: None,
             alone: false,
             side_alone: false,
+            side_lent: false,
             tree_alone: false,
             lookup: false,
             hashes: false,
@@ -1501,13 +1545,20 @@ impl Table {
             table.alone = alone;
             table.side_alone = engine.side_reads_sent_alone(model, phase);
             table.boundaries = boundaries;
-            if cap != 0 && !hash {
+            // A pair's side whose own profile reads sent prefixes can be
+            // decided inside the token tree its host lends for the side's
+            // phase: the tree is asked for it too.
+            table.side_lent = !hash && engine.side_reads_sent(model, phase);
+            let single = cap != 0 && !hash;
+            if single {
                 // A reader of its holders in a tree alone is named nothing
                 // by the index: its tree is asked for beside an index too.
                 table.tree_alone = engine.reads_tree_alone_for(model, phase);
-                if !table.holds || table.tree_alone {
-                    table.sent = lent.and_then(|indexes| indexes.token_tree(named, phase));
-                }
+            }
+            if (single || table.side_lent) && (!table.holds || table.tree_alone) {
+                table.sent = lent.and_then(|indexes| indexes.token_tree(named, phase));
+            }
+            if single {
                 // A request of text reads no index: its tree is asked for
                 // beside one too.
                 table.sent_text = lent.and_then(|indexes| indexes.string_tree(named, phase));
@@ -2193,6 +2244,63 @@ impl Table {
         warming.sort_unstable();
     }
 
+    /// Fills a pair's side's `column` from the match of the token tree its
+    /// host lends for the side ([`walk_side`]): what the table read of each
+    /// worker, as [`Self::fill`] stands it, and for the workers of the list
+    /// among `sent`, the tenants of the deepest node the request's prefix
+    /// reaches, its first `blocks` blocks as sent to them. A column has an
+    /// entry a row, so nothing is capped and nothing drawn. The index and
+    /// the record of sent prefixes are not asked.
+    fn fill_sent(
+        &self,
+        sent: &[TenantId],
+        blocks: u32,
+        workers: &[Arc<dyn Worker>],
+        facts: &RequestFacts<'_>,
+        column: &mut Column,
+    ) {
+        let later = millis(facts.now_micros.saturating_sub(self.read_at));
+        column.stand(self.serial, &self.column, workers.len(), later);
+        // A match under one block, or of nothing behind the marker, names
+        // nobody: no row is looked up.
+        if blocks == 0 {
+            return;
+        }
+        for address in sent {
+            self.rows_at(workers, address, |row| {
+                if let Some(entry) = column.write(row) {
+                    entry.predicted_blocks = blocks;
+                }
+            });
+        }
+    }
+
+    /// The token tree a pair's side over the place can be decided inside:
+    /// its profile reads sent prefixes under a tree index
+    /// ([`Self::side_lent`]), the model's index holds no block, and the
+    /// host lends the place a token tree. Under an index that holds a
+    /// block the side reads the index and the record.
+    fn side_tree(&self) -> Option<&TokenTree> {
+        if !self.side_lent || self.holds {
+            return None;
+        }
+        self.sent.as_deref()
+    }
+
+    /// The table and its tree, where a pair's side over the place is
+    /// decided inside that tree: the place has a tree for its side
+    /// ([`Self::side_tree`]), and the request names its entry in a tree
+    /// of that page (`entry`). It is asked for a request hashed by token
+    /// blocks alone: one hashed by its text keeps to the other road
+    /// ([`sides_may_walk`]).
+    fn side_walks<'p>(
+        &self,
+        entry: &mut Entry<'p, impl FnOnce(usize) -> Option<TokenKey<'p>>>,
+    ) -> Option<(&Self, &TokenTree)> {
+        let sent = self.side_tree()?;
+        entry.names(sent.page_size()).then_some((self, sent))
+    }
+
     /// Fills `column`, one entry a worker of the list of `rows` workers in
     /// the list's order: what the table read of each worker, its age
     /// brought to the request's instant, and over it what the request's
@@ -2352,6 +2460,10 @@ impl Column {
     /// milliseconds past the table's read, and nothing of a request
     /// written. A row past the table's column holds nothing, just
     /// admitted, and an entry past the list is dropped.
+    // In line at its two callers, a side's fill from the record and from
+    // a tree's match: as a call it cost a pair's decision whose sides
+    // read the record 40 instructions, counted with Callgrind.
+    #[inline(always)]
     fn stand(&mut self, serial: u64, table: &[AffinityFacts], rows: usize, later: u32) {
         self.shown = true;
         let stands = self.of == serial && self.entries.len() == rows && self.later <= later;
@@ -3026,6 +3138,232 @@ pub(super) struct SideList<'a> {
     pub(super) ids: &'a [WorkerId],
 }
 
+/// A request's entry in the token trees its host lends a pair's sides, as
+/// its maker names it ([`RequestMaker::token_key`]). The maker is asked at
+/// most once a decision: by the first side whose table holds such a tree
+/// for the request, at that tree's page. Both sides walk by that one key.
+/// A key is made for a tree's page, so a side whose tree has another page
+/// than the one first asked by walks no tree: it reads the record of sent
+/// prefixes, as a side with no tree lent.
+///
+/// [`RequestMaker::token_key`]: crate::engine::RequestMaker::token_key
+struct Entry<'p, T> {
+    /// The maker's answer, until it is asked.
+    ask: Option<T>,
+    /// The page asked by, and the entry named there.
+    named: Option<(usize, TokenKey<'p>)>,
+}
+
+impl<'p, T: FnOnce(usize) -> Option<TokenKey<'p>>> Entry<'p, T> {
+    /// Whether the request names its entry in a token tree of `page`.
+    fn names(&mut self, page: usize) -> bool {
+        if let Some(ask) = self.ask.take() {
+            self.named = ask(page).map(|key| (page, key));
+        }
+        self.named.as_ref().is_some_and(|(of, _)| *of == page)
+    }
+}
+
+/// One side of a pair inside the match of the token tree its host lends for
+/// the side's phase, around `next`, the rest of the pair's decision, which
+/// leaves the decision in `decided`. The tree's walk hands its match here:
+/// the side's `column` is filled from it ([`Table::fill_sent`]), by the
+/// request's whole blocks the match holds behind the marker's ids, and
+/// `next` runs over the column. The same descent then writes the request
+/// for the side's worker it goes to, whose address `address` reads off the
+/// decision: nobody, where it answers none. The tree holds no lock across
+/// `next`, so the other side's walk runs inside this one's.
+///
+/// A side that walks no tree (`walks` is none) runs `next` over its column
+/// as its fill left it.
+fn walk_side<'w>(
+    walks: Option<((&Table, &TokenTree), &TokenKey<'_>)>,
+    workers: &'w [Arc<dyn Worker>],
+    facts: &RequestFacts<'_>,
+    column: &mut Column,
+    decided: &mut Option<Decision>,
+    address: impl Fn(&Decision) -> Option<&'w str>,
+    next: impl FnOnce(&[AffinityFacts], &mut Option<Decision>),
+) {
+    let Some(((table, sent), key)) = walks else {
+        return next(column.rows(), decided);
+    };
+    sent.match_and_insert_with(&key.tokens, |found| {
+        // The marker is no part of the prompt.
+        let matched = found.matched_token_count.saturating_sub(key.marker);
+        let blocks = table.blocks_of(matched, facts);
+        table.fill_sent(&found.matched_tenants, blocks, workers, facts, column);
+        next(column.rows(), decided);
+        decided.as_ref().and_then(&address)
+    });
+}
+
+/// Runs `with` over the table of `list` for the decisions of `phase`, held
+/// for the length of `with`: a side's walk of its tree runs under it, as a
+/// single decision's does. No table for a side that hands no list.
+fn in_table<T>(
+    (affinity, spec, facts): (&Affinity, &AppliedSpec, &RequestFacts<'_>),
+    list: Option<SideList<'_>>,
+    phase: Phase,
+    with: impl FnOnce(Option<&Table>) -> T,
+) -> T {
+    let Some(SideList { pool, workers, ids }) = list else {
+        return with(None);
+    };
+    debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
+    let asked = Asked {
+        affinity,
+        spec,
+        workers,
+        ids,
+        model: facts.model,
+        phase,
+        now: facts.now_micros,
+    };
+    pool.with_table(&asked, |table| with(Some(table)))
+}
+
+/// A pair's decision over its two lists where a side may be decided inside
+/// the token tree its host lends for the side's phase: what
+/// [`decide_by_columns`] decides, with each side's tree asked for. The
+/// engine's own pair decision takes this road where a list's tables say
+/// that a side may walk one ([`sides_may_walk`]), and a pair on the other
+/// road pays that question alone.
+///
+/// A SIDE INSIDE ITS TREE. Under a tree index a side whose own profile
+/// reads sent prefixes, whose host lends a token tree for the side's phase
+/// and whose request, hashed by token blocks, names its entry there
+/// (`token_key`) is decided inside that tree's match, where the model's
+/// index holds no block ([`Table::side_walks`]). The match fills the side's
+/// column, and the same descent writes the request for the side's worker.
+/// The record of sent prefixes is neither read nor written for that side.
+/// The two sides answer apart: one can walk its tree while the other reads
+/// the record, filled and written as on the other road. The entry is asked
+/// for once, so two trees are walked where their pages are equal
+/// ([`Entry`]): of two pages the prefills' tree is walked, the side asked
+/// first, and the decode side reads the record.
+///
+/// Each list's table is held for the decision ([`in_table`]). The
+/// prefills' walk runs around the decodes', which runs around `decide` and
+/// `turn`: no tree holds a lock across what it is handed. The first target
+/// the request's caller sends to is asked once behind the pick
+/// (`sends_to`), by the first side that keeps where the prompt went: a
+/// walking side's tree stores the request for its worker of that target,
+/// and a side that read its record writes it there ([`record_by_column`]),
+/// each where its profile is told of the side.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what `decide_by_columns` takes, and the request's entry in a tree"
+)]
+pub(super) fn decide_in_trees<'a, 'p>(
+    affinity: &Affinity,
+    spec: &AppliedSpec,
+    facts: &RequestFacts<'_>,
+    prefill: Option<impl Fn() -> SideList<'a>>,
+    decode: impl Fn() -> SideList<'a>,
+    columns: &mut [Column; 2],
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    sends_to: impl Fn(&Target) -> bool,
+    mut decide: impl FnMut(&[AffinityFacts], &[AffinityFacts]) -> Decision,
+    mut turn: impl FnMut(&mut Decision, &[AffinityFacts]),
+) -> Decision {
+    let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
+    let [prefill_column, decode_column] = columns;
+    // A side that reads no affinity shows no row: its copy stands on.
+    prefill_column.rest();
+    decode_column.rest();
+    let prefill_list = prefill.filter(|_| reads(Phase::Prefill));
+    let prefill_list = prefill_list.map(|list| list());
+    let decode_list = reads(Phase::Decode).then(decode);
+    let mut entry = Entry {
+        ask: Some(token_key),
+        named: None,
+    };
+    let mut in_tables = |prefill_table: Option<&Table>, decode_table: Option<&Table>| {
+        // The entry is asked for once, by the page of the first side that
+        // holds a tree: the prefills' ahead of the decodes'.
+        let prefill_walks = prefill_table.and_then(|table| table.side_walks(&mut entry));
+        let decode_walks = decode_table.and_then(|table| table.side_walks(&mut entry));
+        let key = entry.named.as_ref().map(|(_, key)| key);
+        // A side that walks no tree is filled as on the other road.
+        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, column: &mut Column| {
+            let rows = list?.workers.len();
+            let table = table?;
+            with_buffers(|buffers| table.fill(facts, table.side_alone, buffers, column, rows))
+        };
+        let prefill_read = prefill_table.filter(|_| prefill_walks.is_none());
+        let prefill_read = fill(prefill_read, prefill_list, prefill_column);
+        let decode_read = decode_table.filter(|_| decode_walks.is_none());
+        let decode_read = fill(decode_read, decode_list, decode_column);
+        // The target a side's prompt is kept for: none where the side's
+        // profile is not told of the side, and the caller is asked once.
+        let sent = OnceCell::new();
+        let sent_for = |decision: &Decision, side| {
+            let told = lease_events::stages_hear(decision, side);
+            let to = || *sent.get_or_init(|| sent_to(decision, &sends_to).copied());
+            told.then(to).flatten()
+        };
+        let prefill_workers = prefill_list.map_or(&[][..], |list| list.workers);
+        let decode_workers = decode_list.map_or(&[][..], |list| list.workers);
+        let prefill_address = |decision: &Decision| {
+            let at = sent_for(decision, Side::Prefill)?.position as usize;
+            Some(prefill_workers.get(at)?.url())
+        };
+        let decode_address = |decision: &Decision| {
+            let at = sent_for(decision, Side::Decode)?.pair?.decode_position as usize;
+            Some(decode_workers.get(at)?.url())
+        };
+        let mut decide_over = |prefills: &[AffinityFacts], decodes: &[AffinityFacts]| {
+            let mut decision = decide(prefills, decodes);
+            turn(&mut decision, prefills);
+            decision
+        };
+        let mut decided = None;
+        walk_side(
+            prefill_walks.zip(key),
+            prefill_workers,
+            facts,
+            prefill_column,
+            &mut decided,
+            prefill_address,
+            |prefills, decided| {
+                walk_side(
+                    decode_walks.zip(key),
+                    decode_workers,
+                    facts,
+                    decode_column,
+                    decided,
+                    decode_address,
+                    |decodes, decided| *decided = Some(decide_over(prefills, decodes)),
+                );
+            },
+        );
+        // A tree asks for the worker once, so the decision was made there.
+        // Were it not asked, the pair is decided here over the columns as
+        // they stand, and that tree stores nothing.
+        let (prefills, decodes) = (prefill_column.rows(), decode_column.rows());
+        let decision = decided.unwrap_or_else(|| decide_over(prefills, decodes));
+        if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
+            if let Some(sent) = sent_for(&decision, Side::Prefill) {
+                record_by_column(list.pool, Phase::Prefill, facts, read, prefills, sent.id);
+            }
+        }
+        if let (Some(read), Some(list)) = (decode_read, decode_list) {
+            if let Some(pair) = sent_for(&decision, Side::Decode).and_then(|sent| sent.pair) {
+                let id = pair.decode_id;
+                record_by_column(list.pool, Phase::Decode, facts, read, decodes, id);
+            }
+        }
+        decision
+    };
+    let kept = (affinity, spec, facts);
+    in_table(kept, prefill_list, Phase::Prefill, |prefill_table| {
+        in_table(kept, decode_list, Phase::Decode, |decode_table| {
+            in_tables(prefill_table, decode_table)
+        })
+    })
+}
+
 /// A pair's decision over its two lists' columns of who holds the prompt,
 /// the prefills' first, and what each side's record of sent prefixes keeps
 /// of where the prompt went. A pair's decision over its columns and an
@@ -3063,6 +3401,11 @@ pub(super) struct SideList<'a> {
 /// each where its side's fill read the record. A pair neither side of
 /// which read its record asks its caller nothing of the pick's targets:
 /// `sends_to` is not called.
+///
+/// No tree is asked for here. A side that may be decided inside a token
+/// tree its host lends is decided on a road of its own
+/// ([`decide_in_trees`]), which the engine's pair decision takes where its
+/// lists' tables say that one may ([`sides_may_walk`]).
 // In line at its two callers: as a call the two fills cost a pair's
 // decision whose sides read no affinity 25 instructions, counted with
 // Callgrind.
@@ -3283,11 +3626,64 @@ impl PoolAffinity {
     }
 
     /// Reads the list's table at the decision's instant and swaps it in.
+    /// The list's word of its side's trees takes what the table found: a
+    /// tree found once stands in the word.
     fn read(&self, asked: &Asked<'_>) -> Arc<Table> {
         let table = Arc::new(Table::read(asked));
+        let found = if table.side_tree().is_some() {
+            A_TREE
+        } else {
+            NO_TREE
+        };
+        self.trees.fetch_max(found, Ordering::Relaxed);
         self.table.store(Some(Arc::clone(&table)));
         table
     }
+}
+
+/// Whether a side of a pair over the two lists may be decided inside a
+/// token tree its host lends, by the lists' own words
+/// ([`PoolAffinity::trees`]) and the kind of the request's hashes. The
+/// engine's pair decision asks it ahead of its making and takes the road
+/// that asks for the trees where one may ([`decide_in_trees`]): a pair no
+/// side of which can walk a tree pays these two reads for that road and
+/// nothing else. A request hashed by its text walks no token tree, so it
+/// keeps to the other road whatever the words say. A list no table of
+/// which was read yet answers yes, and the road that asks reads its table.
+///
+/// A word is as old as its list's last table. The decision that reads a
+/// table anew where the words said no is decided as they said: by the
+/// record of sent prefixes, should that table find its side a tree. The
+/// word says yes from there on.
+#[inline]
+pub(super) fn sides_may_walk(
+    spec: &AppliedSpec,
+    kind: HashKind,
+    prefill: &PoolAffinity,
+    decode: &PoolAffinity,
+) -> bool {
+    let words = [prefill, decode].map(|pool| pool.trees.load(Ordering::Relaxed));
+    if words == [NO_TREE; 2] {
+        return false;
+    }
+    kind == HashKind::Token && (words.contains(&A_TREE) || settle(spec, prefill, decode))
+}
+
+/// [`sides_may_walk`] where neither list's word says yes and one is not
+/// known yet. A list whose side reads no affinity is read no table, so its
+/// word is written here: no. A list still unread then answers yes. Cold
+/// and out of line: it runs until the lists' first tables are read.
+#[cold]
+#[inline(never)]
+fn settle(spec: &AppliedSpec, prefill: &PoolAffinity, decode: &PoolAffinity) -> bool {
+    let mut may = false;
+    for (pool, phase) in [(prefill, Phase::Prefill), (decode, Phase::Decode)] {
+        if !spec.engine().needs_for_phase(phase).affinity {
+            pool.trees.fetch_max(NO_TREE, Ordering::Relaxed);
+        }
+        may |= pool.trees.load(Ordering::Relaxed) != NO_TREE;
+    }
+    may
 }
 
 /// The target a single decision's request goes to: the first target of a

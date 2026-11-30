@@ -882,12 +882,7 @@ fn a_kind_this_build_has_no_name_for_stands_and_clears_like_the_others() {
 /// What the published world's veto reader hands `gateway` of the worker
 /// at `now`: whether a hold stands on it, and whether a veto does.
 fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant) -> (bool, bool) {
-    // A registration is in force at its window's publication: the case
-    // asks for one.
-    store.publish_now();
     let world = store.snapshot();
-    let listed = store.row(worker).is_some() && !store.unlisted(worker);
-    assert!(listed, "the worker is published");
     let vetoes = world.gateway_vetoes(gateway);
     let veto = vetoes.standing_among(&[(worker, 0)], now).next();
     veto.map_or((false, false), |veto| (veto.held, true))
@@ -963,6 +958,11 @@ fn a_veto_on_a_worker_with_no_row_is_dropped_and_nothing_of_it_is_kept() {
     assert_eq!(gateways.kept(A), 0);
     // Its clear finds nothing to lift.
     assert_eq!(seat.veto(unheld, BREAKER, None, t0), Vetoed::Shown);
+    // A `Hello` that lists the worker keeps nothing of it either.
+    let list = [(unheld, BREAKER, t0 + 5 * S)];
+    assert_eq!(seat.restore(&list, t0), 0);
+    assert!(!store.vetoed(A, unheld, t0));
+    assert_eq!(gateways.kept(A), 0);
 }
 
 /// A veto is about a worker's row and leaves with it: a worker removed

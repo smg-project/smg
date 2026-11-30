@@ -141,16 +141,16 @@ service GrandCentral {
   // Gateway scope, server stream: a snapshot then the tail, resumable by seq
   // and term. The stream ends ABORTED when its replica stops leading, and
   // with no error when its watcher takes nothing for 30 s: the watcher
-  // resumes after the last event it took. A principal holds at most 4
-  // watches open at a replica: one more is refused RESOURCE_EXHAUSTED.
+  // resumes after the last event it took. A standby's stream ends
+  // UNAVAILABLE, with the leader that standby knows, when the standby is
+  // no longer synced with its leader's log: the watcher resumes the same
+  // way. A principal holds at most 4 watches open at a replica: one more
+  // is refused RESOURCE_EXHAUSTED.
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WorkerEvent);
-  // Control scope, unary. An answer says the row as written. A registration,
-  // its refresh and a patch owe a build of the pools: it starts within one
-  // publication window (20 ms) of their answer, and they are in force for
-  // decisions when it ends. A deregistration and a new incarnation's
-  // replacing of the old are in force at their answer: no decision made
-  // after it names the worker that left. So is a refresh that takes its
-  // worker off a model, for the pools it leaves.
+  // Control scope, unary. An answer says the row as written, and the write
+  // is in force for decisions at its answer: a registration, its refresh, a
+  // patch, a deregistration and a new incarnation's replacing of the old.
+  // No decision made after a leave's answer names the worker that left.
   rpc RegisterWorker(RegisterWorkerRequest) returns (WorkerEvent);
   rpc PatchWorker(PatchWorkerRequest) returns (WorkerEvent);
   rpc DeregisterWorker(DeregisterWorkerRequest) returns (WorkerEvent);
@@ -407,6 +407,11 @@ message ModelHashing {
 // An empty address means fenced, no leader known: re-resolve through Leader.
 message NotLeader {
   string leader_address = 1;
+  // Set at the end of a standby's Replicate stream alone, where the leader
+  // left for the successor a StepDown named: that replica's controller
+  // id. The named standby steps for the lease at once, and a standby that
+  // reads another's id steps one renew period later. Empty everywhere
+  // else: no other refusal names a successor.
   string successor_id = 2;
 }
 
@@ -685,7 +690,8 @@ message WatchWorkersRequest {
   // answers one SnapshotRequired and ends the stream, never a silent skip or
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
-  // as it applies. Each run of a controller starts its log at a place drawn
+  // as it applies, and ends it UNAVAILABLE where it is no longer synced.
+  // Each run of a controller starts its log at a place drawn
   // below 2^48. A later run can take a term again, at each start where the
   // lease is not shared and where a shared lease's record was lost, and the
   // draw keeps a position of another run outside the positions this run
@@ -1615,12 +1621,20 @@ message GroupLeader {
 }
 
 message StepDownRequest {
-  // A named successor is not served by this build: UNIMPLEMENTED.
+  // A standby's controller id: the wait below is for that standby alone,
+  // and the leader names it to the standbys as it leaves. The name is a
+  // preference: the election hands the lease to nobody, and the named
+  // standby takes it by stepping first. The leader's own id is
+  // INVALID_ARGUMENT, by this field's name. So is a name that no standby
+  // can state: one outside a controller id's letters, digits, '.', '_'
+  // and '-', or over 253 bytes. Empty names nobody.
   string successor = 1;
-  // Bounded wait for a synced successor; then the lease is released anyway.
-  // The wait is met by one standby that holds the leader's head as the call
-  // read it at its start. 30,000 at most: INVALID_ARGUMENT, by this field's
-  // name, above it.
+  // Bounded wait for a synced successor. The wait is met by one standby
+  // that holds the leader's head as the call read it at its start. With no
+  // successor named the lease is released when the wait ends, met or not.
+  // With one named an unmet wait is FAILED_PRECONDITION, by the name and by
+  // what the wait found, and the leader leads on. 30,000 at most:
+  // INVALID_ARGUMENT, by this field's name, above it.
   uint32 wait_ms = 2;
 }
 

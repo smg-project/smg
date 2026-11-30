@@ -145,9 +145,10 @@ fn the_retention_in_seconds_is_the_configured_days() {
 fn a_read_of_the_index_asks_no_count_it_cannot_hold() {
     let largest = isize::MAX.unsigned_abs();
     for (limit, behind_cursor, asked) in [
-        (0, false, 0),
-        (100, false, 100),
+        (0, false, 1),
+        (100, false, 101),
         (100, true, 132),
+        (largest - 1, false, isize::MAX),
         (largest, false, isize::MAX),
         (largest - 32, true, isize::MAX),
         (largest - 31, true, isize::MAX),
@@ -429,7 +430,7 @@ async fn a_list_read_goes_on_past_rows_that_expired() {
             "a link written again behind the cursor is listed once",
             ScriptedIndex {
                 moves: Some("A"),
-                ..script(vec![expired("X"), live("A"), live("B")])
+                ..script(vec![expired("X"), live("A"), live("B"), expired("Y")])
             },
             None,
             3,
@@ -515,8 +516,8 @@ async fn a_list_read_goes_on_past_rows_that_expired() {
 /// row it lists. A full page that a link follows does not say so: not where that link's
 /// row expired, not where 33 expired rows stand behind the page, not where links share
 /// one score, and not where a further batch read a link past the count. A read from the
-/// head that the index answers in full asks no id beyond its count, so a list that
-/// fills its first page exactly does not say it ended; behind a cursor it does.
+/// head asks one id beyond its count, so a list that fills its first page exactly says
+/// it ended, as it does behind a cursor, and a count of 0 says so over an empty list.
 #[tokio::test]
 async fn a_list_read_says_the_list_ended_only_behind_its_last_link() {
     // The links of a script in the order of a read: the row of an `X` link expired.
@@ -632,6 +633,36 @@ async fn a_list_read_says_the_list_ended_only_behind_its_last_link() {
             None,
             2,
             "A B",
+            true,
+        ),
+        (
+            "a link follows a full first page",
+            "A B C",
+            0,
+            None,
+            None,
+            2,
+            "A B",
+            false,
+        ),
+        (
+            "a limit of 0 over an empty list",
+            "",
+            0,
+            None,
+            None,
+            0,
+            "",
+            true,
+        ),
+        (
+            "a limit of 0 over a list that holds a link",
+            "A",
+            0,
+            None,
+            None,
+            0,
+            "",
             false,
         ),
         (
@@ -667,6 +698,26 @@ async fn a_list_read_says_the_list_ended_only_behind_its_last_link() {
         ),
         (
             "the cursor of a further batch is the last row",
+            "X A B",
+            0,
+            Some("B"),
+            None,
+            2,
+            "A",
+            true,
+        ),
+        (
+            "the cursor of a further batch is an expired link",
+            "A X B",
+            0,
+            Some("B"),
+            None,
+            2,
+            "A",
+            false,
+        ),
+        (
+            "an expired row before the last link of a whole first page",
             "X A",
             0,
             None,
@@ -676,7 +727,7 @@ async fn a_list_read_says_the_list_ended_only_behind_its_last_link() {
             true,
         ),
         (
-            "the cursor of a further batch is an expired link",
+            "an expired last link of a whole first page",
             "A X",
             0,
             None,
@@ -743,7 +794,7 @@ async fn walk_by_batches(
 /// 33 expired ones, read in both orders in pages of 1, 2 and 3 rows from the head and
 /// behind every live row: a read lists the rows the walk by batches lists, and it says
 /// the list ended exactly where no link stands behind its last row (with no row listed,
-/// behind its cursor), but for a first page that holds the whole list exactly.
+/// behind its cursor).
 #[tokio::test]
 async fn a_list_read_ends_the_list_where_no_link_follows_in_every_layout() {
     const SEGMENTS: [usize; 5] = [0, 1, 31, 32, 33];
@@ -795,13 +846,7 @@ async fn a_list_read_ends_the_list_where_no_link_follows_in_every_layout() {
                             .and_then(|id| links.iter().position(|(link, _)| link == id))
                             .or(cursor)
                             .map_or(0, |at| at + 1);
-                        let the_whole_list_exactly =
-                            cursor.is_none() && rows.len() == limit && links.len() == limit;
-                        assert_eq!(
-                            ended,
-                            behind == links.len() && !the_whole_list_exactly,
-                            "{case:?}: rows {rows:?}"
-                        );
+                        assert_eq!(ended, behind == links.len(), "{case:?}: rows {rows:?}");
                     }
                 }
             }

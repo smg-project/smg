@@ -60,7 +60,6 @@ mod lifecycle;
 mod membership;
 pub mod metrics;
 mod principal;
-mod publications;
 pub(crate) mod readiness;
 mod replication;
 mod run;
@@ -947,6 +946,7 @@ impl Controller {
             role,
             store,
             shared,
+            workers,
             lag,
             spec_file,
             listeners,
@@ -1010,14 +1010,6 @@ impl Controller {
         let teller = tell_role(readiness.clone(), stop.subscribe(), doors, role);
         tasks.spawn(async move {
             teller.await;
-            Ok(())
-        });
-        // The store's publications are paid by one loop on every replica,
-        // whoever wrote the rows: a followed row reaches the published
-        // world as a leader's own does.
-        let (published, publications_stop) = (Arc::clone(&store), stop.subscribe());
-        tasks.spawn(async move {
-            publications::run(&published, publications_stop).await;
             Ok(())
         });
         // The load monitor's counts are read where they are rendered: the
@@ -1121,6 +1113,12 @@ impl Controller {
             loads,
             decides: Arc::clone(shared.deciders.counts()),
             store: Arc::clone(&store),
+            outside: {
+                // Counted at each render, by the holder of the rows, under
+                // the lists of the generation that stands.
+                let (rows, store) = (workers.holder(), Arc::clone(&store));
+                Arc::new(move || store.deciding(|world| rows.outside(world.spec().lists())))
+            },
         });
         let mut admin_stop = stop.subscribe();
         tasks.spawn(async move {
@@ -1279,6 +1277,13 @@ impl Controller {
 /// word that nobody leads here. The word told again ends it, the drain's
 /// included; told at the change alone, the drain would leave that watch
 /// open to the end of the grace period.
+///
+/// A standby's watch reads its sync at that word too. A move of this loop
+/// falls at the sync's lapse and at each turn of the lag
+/// ([`Readiness::moved_by`]), and the word told there wakes each parked
+/// watch. A watch under no term then reads that its replica is no longer
+/// synced, and ends. Told at the change alone, such a watch would stay
+/// open and silent at a standby cut off from its leader.
 ///
 /// The word is the fence's from the first take on ([`Readiness::led`]). A
 /// take lands ahead of the serve's turn to serving, and a move in between

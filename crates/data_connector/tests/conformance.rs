@@ -294,6 +294,61 @@ async fn a_second_link_of_an_item_moves_it_and_the_item_lists_once(bundle: Stora
     assert_eq!(list(SortOrder::Asc).await, std::slice::from_ref(&ids[1]));
 }
 
+/// A listing asked for no item lists none, in both orders, over a conversation
+/// that holds items; asked for one item it lists one. Every backend reads the
+/// count as it stands.
+async fn a_listing_asked_for_no_item_lists_none(bundle: StorageBundle) {
+    let conversation = bundle
+        .conversation_storage
+        .create_conversation(NewConversation {
+            id: None,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("create conversation");
+    let items = bundle.conversation_item_storage;
+
+    // Two linked items, their ids unique to this run through the conversation's.
+    let base = Utc::now();
+    for (s, seconds) in [("a", 0), ("b", 1)] {
+        let id = ConversationItemId::from(format!("msg_{s}_{}", conversation.id.0).as_str());
+        items
+            .create_item(NewConversationItem {
+                id: Some(id.clone()),
+                response_id: None,
+                item_type: "message".to_string(),
+                role: Some("user".to_string()),
+                content: json!([]),
+                status: Some("completed".to_string()),
+                tenant: None,
+            })
+            .await
+            .expect("create item");
+        items
+            .link_item(&conversation.id, &id, base + TimeDelta::seconds(seconds))
+            .await
+            .expect("link item");
+    }
+
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        for (limit, rows) in [(0, 0), (1, 1)] {
+            let listed = items
+                .list_items(
+                    &conversation.id,
+                    ListParams {
+                        limit,
+                        order,
+                        after: None,
+                    },
+                )
+                .await
+                .expect("list items");
+            assert_eq!(listed.len(), rows, "limit {limit} under {order:?}");
+        }
+    }
+}
+
 /// A response and a conversation keep the tenant they were stored under, and
 /// the queries by safety identifier are scoped at the store: a caller of a
 /// tenant lists and deletes that tenant's records and the untenanted ones,
@@ -611,6 +666,11 @@ async fn the_memory_store_keeps_the_link_contract() {
 }
 
 #[tokio::test]
+async fn the_memory_store_keeps_the_list_count_contract() {
+    a_listing_asked_for_no_item_lists_none(memory_store().await).await;
+}
+
+#[tokio::test]
 async fn the_memory_store_keeps_the_tenant_contract() {
     responses_and_conversations_keep_their_tenant_and_the_identifier_queries_are_scoped(
         memory_store().await,
@@ -642,6 +702,15 @@ async fn the_redis_store_keeps_the_link_contract() {
         return;
     };
     a_second_link_of_an_item_moves_it_and_the_item_lists_once(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn the_redis_store_keeps_the_list_count_contract() {
+    let Some(bundle) = redis_store().await else {
+        return;
+    };
+    a_listing_asked_for_no_item_lists_none(bundle).await;
 }
 
 #[tokio::test]
@@ -683,6 +752,15 @@ async fn the_postgres_store_keeps_the_link_contract() {
 
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
+async fn the_postgres_store_keeps_the_list_count_contract() {
+    let Some(bundle) = postgres_store().await else {
+        return;
+    };
+    a_listing_asked_for_no_item_lists_none(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn the_postgres_store_keeps_the_tenant_contract() {
     let Some(bundle) = postgres_store().await else {
         return;
@@ -716,6 +794,15 @@ async fn the_oracle_store_keeps_the_link_contract() {
         return;
     };
     a_second_link_of_an_item_moves_it_and_the_item_lists_once(bundle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Oracle database; set DATA_CONNECTOR_TEST_ORACLE_URL and run with -- --ignored"]
+async fn the_oracle_store_keeps_the_list_count_contract() {
+    let Some(bundle) = oracle_store().await else {
+        return;
+    };
+    a_listing_asked_for_no_item_lists_none(bundle).await;
 }
 
 #[tokio::test]

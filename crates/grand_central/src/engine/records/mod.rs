@@ -87,7 +87,7 @@ use smg_worker::{
 };
 
 pub use self::single::decide;
-pub(crate) use self::single::decide_by_canary;
+pub(crate) use self::single::{decide_by_canary, decide_by_request};
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
     framework::{Engine, Scratch, WholeRows},
@@ -308,6 +308,12 @@ impl<'a> Live<'a> {
             rest: stands && stand(published_word()),
             ..self
         }
+    }
+
+    /// Whether the decision's records are written at rest
+    /// ([`Self::rested_where`]).
+    pub(crate) const fn rests(&self) -> bool {
+        self.rest
     }
 
     /// Whether a list the decision writes behind a call of its host is
@@ -765,6 +771,26 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The instant on the decision clock, in microseconds, before which
+    /// no pair over this list as its prefills is asked by its draws
+    /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
+    /// stands before it.
+    ///
+    /// One writer: a pair's draw whose question of its host's admission
+    /// answers no ([`Self::decide_pair_drawn`]). It stores its request's
+    /// instant and the window's length, a sum that saturates. One reader:
+    /// the word a pair's decision asks ahead of the road to its draws,
+    /// behind that word's other tests ([`Self::pair_drawn_now`]). So a
+    /// host that refuses a place pays the draw's wasted road once a
+    /// window, and a decision that is told no, or that draws, writes
+    /// nothing here.
+    ///
+    /// The instant is the host's own, as the request carries it
+    /// ([`RequestFacts::now_micros`](crate::engine::view::RequestFacts::now_micros)).
+    /// Two limits follow, each of speed alone. Under a host that hands
+    /// one instant to every decision a window never ends. A decision
+    /// stamped long before it is decided may write a window already past.
+    no_draw_before: AtomicU64,
     /// The key of the list's rows in their order, as a rotation keys the
     /// rows a pass kept: made once, here, and said to the engine's scratch
     /// with the rows a decision wrote whole ([`Self::whole_rows`]).
@@ -891,6 +917,7 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            no_draw_before: AtomicU64::new(0),
         }
     }
 
@@ -1736,7 +1763,9 @@ impl<'a> Singly<'a> {
     /// Writes into `row` the record of the worker `fixed` is the fixed
     /// half of: from the list's rows of the decision's snapshot where the
     /// list holds them, and by a look-up of the worker's own report where
-    /// it does not. What the worker object says is read here either way.
+    /// it does not. What the worker object says is read here either way,
+    /// or written ready by a decision whose records rest
+    /// ([`Live::object`]).
     #[inline]
     fn write(&self, fixed: &Candidate, row: &mut Candidate) {
         let at = fixed.position as usize;

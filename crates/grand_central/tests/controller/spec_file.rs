@@ -369,9 +369,9 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
 /// crate does. Under a file that lists one runtime and one zone, a worker
 /// registered in another spelling of that runtime stands inside the list of
 /// engine families. A second worker, of a name and a zone the lists do not
-/// hold, is the one member counted outside each list. One build counts
-/// both lists, so the scrape that counts the second worker's zone has read
-/// both rows.
+/// hold, is the one member counted outside each list. One walk of a
+/// scrape counts both lists, so the scrape that counts the second worker's
+/// zone has read both rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list() {
     use openai_protocol::worker::RuntimeType;

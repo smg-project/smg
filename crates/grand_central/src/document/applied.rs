@@ -19,7 +19,7 @@ use crate::document::spec::{
 use crate::engine::sticky_sessions::SessionTable;
 use crate::{
     document::{
-        routing_key::KeySources,
+        routing_key::{KeptName, KeySources},
         spec::{
             DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch, Pairing, PolicySpec,
             SpecError, ViewLists, ViewSpec, STOCK,
@@ -122,7 +122,9 @@ pub struct AppliedSpec {
     lists: ViewLists,
     /// The document's `view.headers`, in their order
     /// ([`AppliedSpec::view_headers`]).
-    view_headers: Box<[Box<str>]>,
+    /// Each stands with its name as a map of headers finds it
+    /// ([`AppliedSpec::view_headers_kept`]).
+    view_headers: Box<[(Box<str>, KeptName)]>,
     /// Each binding's routing key sources, by the binding's place in the
     /// document; none where a binding names none
     /// ([`AppliedSpec::key_sources_for`]).
@@ -136,6 +138,9 @@ pub struct AppliedSpec {
     /// bindings says so.
     #[cfg(feature = "in-process")]
     named: Box<[NamedProfile]>,
+    /// Whether every binding's sources hand a header's value whole
+    /// ([`AppliedSpec::hands_keys_whole`]).
+    keys_whole: bool,
     /// What the bindings say of the overload switch, taken together
     /// ([`AppliedSpec::overload_switch`]).
     overload_switch: OverloadSwitch,
@@ -241,11 +246,15 @@ impl AppliedSpec {
                 .view
                 .headers
                 .iter()
-                .map(|name| name.as_str().into())
+                .map(|name| (name.as_str().into(), KeptName::of(name)))
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             #[cfg(feature = "in-process")]
             named: Box::default(),
+            keys_whole: key_sources
+                .iter()
+                .flatten()
+                .all(KeySources::hands_values_whole),
             overload_switch: OverloadSwitch::of(&document.bindings),
             key_sources,
         }
@@ -349,6 +358,7 @@ impl AppliedSpec {
             names_target: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
+            keys_whole: true,
             overload_switch: OverloadSwitch::On,
         }
     }
@@ -696,7 +706,31 @@ impl AppliedSpec {
     /// [`Header`](crate::engine::view::Header), which names its header by
     /// its place here.
     pub fn view_headers(&self) -> impl Iterator<Item = &str> {
-        self.view_headers.iter().map(|name| &**name)
+        self.view_headers.iter().map(|(name, _)| &**name)
+    }
+
+    /// [`Self::view_headers`], each with its name as a map of headers
+    /// finds it ([`KeptName`]): the engine's own placing call reads a
+    /// request's headers by them.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) fn view_headers_kept(&self) -> impl Iterator<Item = (&str, &KeptName)> {
+        self.view_headers.iter().map(|(name, kept)| (&**name, kept))
+    }
+
+    /// Whether a routing key a header hands under this generation is that
+    /// header's whole value: no binding's sources take a lineage suffix off
+    /// ([`KeySources::derive`]). A key that leaves in the clear is then the
+    /// text of its header, and the engine's own call states that header to
+    /// a stage by the key's text: the header is read once a request.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) const fn hands_keys_whole(&self) -> bool {
+        self.keys_whole
     }
 }
 

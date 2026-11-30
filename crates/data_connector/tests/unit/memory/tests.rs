@@ -218,6 +218,55 @@ async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_des
     assert_eq!(list(SortOrder::Asc).await, ids[..101].to_vec());
 }
 
+/// A listing asked for no item lists none: in either order, from the head, behind
+/// a cursor the conversation holds and behind one it does not. Asked for one item
+/// over the same conversation it lists one.
+#[tokio::test]
+async fn a_listing_asked_for_no_item_lists_none() {
+    let store = MemoryConversationItemStorage::new();
+    let conv: ConversationId = "conv_zero".into();
+    let mut stamps = AddedAtSequence::new();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let item = store
+            .create_item(make_item("message", Some("user"), json!([])))
+            .await
+            .unwrap();
+        store
+            .link_item(&conv, &item.id, stamps.next_added_at())
+            .await
+            .unwrap();
+        ids.push(item.id);
+    }
+    let cursors = [
+        None,
+        Some(ids[1].0.clone()),
+        Some("msg_unknown".to_string()),
+    ];
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        for after in &cursors {
+            for (limit, rows) in [(0, 0), (1, 1)] {
+                let listed = store
+                    .list_items(
+                        &conv,
+                        ListParams {
+                            limit,
+                            order,
+                            after: after.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    listed.len(),
+                    rows,
+                    "limit {limit} {order:?} after {after:?}"
+                );
+            }
+        }
+    }
+}
+
 // ========================================================================
 // Response Tests
 // ========================================================================

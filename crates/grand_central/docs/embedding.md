@@ -11,6 +11,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 **The engine alone.**
 
 - Validate a `PolicySpec` to get an `Engine`.
+- A host with a check of its own hands it to its stage catalog (`StageRegistry::judged_by`). The validator asks it first, at every door that validates over the catalog. [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
 - Call `Engine::decide` with request facts, pool facts, rows, constraints and a reusable `Scratch`.
 
 **With booking.**
@@ -65,6 +66,8 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is rounded to a block. A request's size past 65,535 halves both numbers together until it fits.
 - Any other worker is a miss of the request's blocks.
 - Past the profile's sample the holders named are a draw.
+- A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`). Its column holds the match in whole blocks, a tree a side.
+- A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 
@@ -85,6 +88,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 - A profile is built anew too where one of its stages, built again, describes itself otherwise than the standing one. A host's own factory may build such a stage. A stage built again under another name is refused at validation.
 - A host with a stage table of its own validates both specs over the one table. A table built anew for each spec keeps no stage.
+- A judge of the host's own on that table builds no stage: the table keeps what it kept.
 - [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules, a tally of sends among them.
 
 **What starts anew.**
