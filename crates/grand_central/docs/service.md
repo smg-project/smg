@@ -310,7 +310,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS` and `SLICE_SPEC`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES` and `SLICE_SPEC`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
@@ -379,7 +379,12 @@ A gateway you host can call the standalone service. Use the generated client or 
 - One page's bytes bound a worker's row, its health and its sample together, so every slice asked ends at the same worker.
 - A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it. Its `probe_failures` and `since_ms` read zero: this build tells neither.
 - A load sample is the worker's last report, its ranks summed, aged at the call. A worker with no report has no sample.
-- Both slices are the leader's own state since it took the lead, and none of the log's.
+- The leases slice tells each side in flight, issued or dispatched: one row for a single's lease, two rows of one id for a pair's.
+- The lease rows come the longest on file first, and a cut keeps those: `limit` rows, and 3,000 rows or 1 MiB whatever is asked. With models named, they are the sides on the workers that serve one.
+- A lease row names its gateway by its subject, or by `fingerprint` and sixteen hex digits where the gateway holds no session. It names its request by the fingerprint of its id.
+- Reading the leases makes each deciding thread wait one pass over its own file of leases: under a millisecond as measured. Ask the slice as an operator does, and never on a timer.
+- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set. It is the same part at each call, so a call does not see the rest.
+- The health, the loads and the leases are the leader's own state since it took the lead, and none of the log's.
 
 **`StepDown`.**
 
