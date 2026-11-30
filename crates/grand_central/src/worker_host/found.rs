@@ -147,8 +147,9 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
 }
 
 /// The label a worker's KV connector is read from where its spec names
-/// none.
-const KV_CONNECTOR_LABEL: &str = "kv_connector";
+/// none. A row holds its worker's connector under it ([`labels`]), and a
+/// row's object takes it back into its own field.
+pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
 /// The labels a row takes of a worker: the worker's own, and among them the
 /// two pairing facts its spec may hold, its operator's pairing protocol and
@@ -156,8 +157,9 @@ const KV_CONNECTOR_LABEL: &str = "kv_connector";
 /// from. A worker reads its spec ahead of that label, so the spec's value
 /// stands over a label of the name, and a blank protocol on the spec, which
 /// a worker reads as none, takes the label out. The object a holder builds
-/// of the row holds the labels alone, and offers a partner what this worker
-/// offers ([`pairing_descriptor`]).
+/// of the row holds the protocol as its label and the connector in its own
+/// field again, and offers a partner what this worker offers
+/// ([`pairing_descriptor`]).
 fn labels(spec: &WorkerSpec) -> BTreeMap<String, String> {
     let mut labels: BTreeMap<String, String> = spec
         .labels

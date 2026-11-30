@@ -12,6 +12,7 @@ use smg_worker::{
     workflow::build_model_card,
 };
 
+use super::found::KV_CONNECTOR_LABEL;
 use crate::{
     engine::view::{Role, WireModes},
     store::{HealthPolicy, Overload, WorkerFacts, WorkerRow, WorkerStatus},
@@ -62,6 +63,19 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    // A row holds its worker's KV connector as a label, where the reading
+    // of a worker wrote it. One that names a connector leaves the labels
+    // for the object's own field, as a registration takes it: a host's
+    // dispatch reads the field. An empty one names none. A registration
+    // drops it. Here it stays a label, so the reading of the object states
+    // every label of the row again.
+    if spec
+        .labels
+        .get(KV_CONNECTOR_LABEL)
+        .is_some_and(|connector| !connector.is_empty())
+    {
+        spec.kv_connector = spec.labels.remove(KV_CONNECTOR_LABEL);
+    }
     // Each card as a registration builds one, by the worker crate's own
     // conversion: from the row's labels. A row holds no card of an
     // operator's and no alias.

@@ -311,3 +311,87 @@ fn a_rows_cards_hold_a_bounded_count_of_class_labels() {
         }
     }
 }
+
+/// A row holds its worker's KV connector as a label. The object built of a
+/// pair's row states it in its own field, as a registration takes it out
+/// of the labels. With the host its address gives and the port it states,
+/// that is what a host's dispatch reads a pair's handoff from. The object
+/// states each as the worker crate's own builder does for a registration
+/// of the same worker, and the reading of it gives the row's labels back.
+/// An empty label names no connector and stays a label.
+#[test]
+fn a_pair_rows_connector_label_is_its_objects_connector() {
+    let key = "grpc://pair-host:9000";
+    for (role, kind, connector) in [
+        (Role::Prefill, WorkerType::Prefill, "NixlConnector"),
+        (Role::Decode, WorkerType::Decode, "MooncakeConnector"),
+    ] {
+        let stated = WorkerFacts {
+            role,
+            wire_modes: WireModes::GRPC,
+            bootstrap_port: Some(8998),
+            labels: BTreeMap::from([
+                ("kv_connector".to_string(), connector.to_string()),
+                ("tier".to_string(), "gold".to_string()),
+            ]),
+            ..at(key)
+        };
+        let made = object(&row(stated.clone()));
+        let spec = &made.metadata().spec;
+        assert_eq!(spec.kv_connector.as_deref(), Some(connector));
+        assert_eq!(spec.bootstrap_host, "pair-host");
+        assert_eq!(spec.bootstrap_port, Some(8998));
+        let tier = HashMap::from([("tier".to_string(), "gold".to_string())]);
+        assert_eq!(spec.labels, tier, "the connector's label left the labels");
+
+        // What a registration states of the same worker.
+        let registered = <BasicWorkerBuilder>::new(key)
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc)
+            .kv_connector(connector)
+            .bootstrap_port(Some(8998))
+            .label("tier", "gold")
+            .build();
+        let theirs = &registered.metadata().spec;
+        assert_eq!(spec.kv_connector, theirs.kv_connector);
+        assert_eq!(spec.bootstrap_host, theirs.bootstrap_host);
+        assert_eq!(spec.bootstrap_port, theirs.bootstrap_port);
+        assert_eq!(spec.labels, theirs.labels);
+
+        // The reading of the object states the row's labels again.
+        let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+        assert_eq!(read.labels, stated.labels);
+    }
+
+    // Row to object to row states every label of the row again, the
+    // connector's among the other KV transfer and pairing labels. An empty
+    // one names no connector and stays a label.
+    for connector in ["NixlConnector", ""] {
+        let stated = WorkerFacts {
+            role: Role::Prefill,
+            wire_modes: WireModes::GRPC,
+            labels: [
+                ("kv_connector", connector),
+                ("kv_role", "kv_producer"),
+                ("kv_engine_id", "engine-1"),
+                ("pairing_protocol", "ring-a"),
+                ("tier", "gold"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+            ..at(key)
+        };
+        let made = object(&row(stated.clone()));
+        let spec = &made.metadata().spec;
+        let named = (!connector.is_empty()).then_some(connector);
+        assert_eq!(spec.kv_connector.as_deref(), named);
+        assert_eq!(spec.labels.contains_key("kv_connector"), named.is_none());
+        assert_eq!(
+            spec.labels.len(),
+            stated.labels.len() - named.iter().count()
+        );
+        let read = crate::worker_host::facts(made.as_ref(), Some(&stated));
+        assert_eq!(read.labels, stated.labels, "{connector:?}");
+    }
+}
