@@ -6390,8 +6390,8 @@ pub(crate) mod tests {
     #[test]
     /// Preserve vLLM reference requests when constructing the pixel-free decode request.
     fn clone_without_mm_pixels_keeps_vllm_media_refs() {
-        // The clone keeps the references; on the sequential path they are
-        // replaced by the prefill side's identity before decode is sent.
+        // The clone keeps the references: an identity-only decode side falls
+        // back to them when the prefill side returns no identity.
         let refs = vllm::MediaRefs {
             items: vec![vllm::MediaRef {
                 modality: smg_grpc_client::common_proto::Modality::Image as i32,
@@ -6413,6 +6413,37 @@ pub(crate) mod tests {
         };
         assert_eq!(decode.media_refs, Some(refs));
         assert!(decode.mm_inputs.is_none());
+    }
+
+    /// The clone for a side whose references another side's answer replaces
+    /// leaves them, and the pixels, on the original: the clone has neither,
+    /// and keeps the rest of the request (its prompt ids among it).
+    #[test]
+    fn clone_without_mm_pixels_or_media_refs_leaves_both_on_the_original() {
+        let mut request = media_refs_request("pd-refs-out", 1);
+        if let ProtoGenerateRequest::Vllm(req) = &mut request {
+            req.mm_inputs = Some(vllm::MultimodalInputs::default());
+        }
+        let clone = request.clone_without_mm_pixels_or_media_refs();
+        let ProtoGenerateRequest::Vllm(original) = request else {
+            panic!("expected vLLM request");
+        };
+        let ProtoGenerateRequest::Vllm(side) = clone else {
+            panic!("expected vLLM clone");
+        };
+        assert_eq!(
+            original.media_refs.map(|refs| refs.items.len()),
+            Some(1),
+            "the original keeps its references"
+        );
+        assert!(original.mm_inputs.is_some(), "and its pixels");
+        assert!(side.media_refs.is_none(), "the clone carries no references");
+        assert!(side.mm_inputs.is_none(), "nor pixels");
+        let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &side.input else {
+            panic!("the clone stays tokenized");
+        };
+        assert_eq!(tokenized.input_ids, vec![7, 8, 9]);
+        assert_eq!(side.request_id, "pd-refs-out");
     }
 
     /// Build a reference request for the PD clone and routing regression tests.
