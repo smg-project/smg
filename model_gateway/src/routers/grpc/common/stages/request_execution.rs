@@ -3335,6 +3335,25 @@ pub(crate) fn prefill_silence_response(
     response
 }
 
+/// How late the timer of a side's silence bound may be polled before the
+/// round it ended is void (see [`void_round`]).
+const LATE_POLL_TOLERANCE: Duration = Duration::from_millis(250);
+
+/// Until when a side waits on, unjudged, when the timer of its silence
+/// bound was polled later than `deadline` by more than
+/// [`LATE_POLL_TOLERANCE`]: the router itself did not run across the
+/// deadline, so the round says nothing about the worker, whose answer may
+/// sit unread. Nothing is judged and nothing is charged: the side waits on
+/// for the lateness, one `bound` at most, where an answer that sat unread
+/// ends the wait at once and a worker that is silent gets its verdict a
+/// round later. `None` when the timer was polled on time: the round is
+/// judged. The clock is read behind an elapsed timer alone.
+pub(crate) fn void_round(deadline: Instant, bound: Duration) -> Option<Instant> {
+    let now = Instant::now();
+    let late = now.saturating_duration_since(deadline);
+    (late > LATE_POLL_TOLERANCE).then(|| now + late.min(bound))
+}
+
 /// One check of a prefill side past its deadline, in `phase`: how much
 /// longer it waits (see [`liveness::prefill_side_reprieve`]), or the
 /// verdict that takes its place. Once its worker has answered nothing
@@ -3403,7 +3422,8 @@ fn judge_prefill_side(
 /// request's other encode sends alive past the request (see
 /// [`supervise_encode_sends`]). The first-response phase races the watch
 /// again ([`first_prefill_response_within`], through its own
-/// [`PrefillWait`]).
+/// [`PrefillWait`]). In both phases a round whose timer was polled late is
+/// void and judges nothing (see [`void_round`]).
 pub(crate) async fn dispatch_prefill_within(
     wait: PrefillWait,
     mut dispatch: SideDispatch,
@@ -3439,6 +3459,10 @@ pub(crate) async fn dispatch_prefill_within(
         };
         if let Ok(result) = timed {
             return result;
+        }
+        if let Some(later) = void_round(deadline, bound.bound) {
+            deadline = later;
+            continue;
         }
         match judge_prefill_side(
             &worker,
@@ -3529,6 +3553,10 @@ pub(crate) async fn first_prefill_response_within(
                     return Ok(first);
                 }
             }
+        }
+        if let Some(later) = void_round(deadline, bound.bound) {
+            deadline = later;
+            continue;
         }
         let more = judge_prefill_side(
             worker,

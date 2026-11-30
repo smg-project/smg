@@ -1590,3 +1590,177 @@ fn a_decode_side_that_answers_earns_its_workers_breaker_success_at_its_first_res
         );
     });
 }
+
+/// How long past a side's deadline the runtime's one worker stays held in
+/// the cases below.
+const HELD_PAST: Duration = Duration::from_secs(2);
+
+/// Runs `case` on a multi-thread runtime of one worker, driven from the
+/// test's own thread: every task the router spawns (the channels to its
+/// workers, their timers) shares that worker, so a task that holds it with
+/// no await is a stall of the router itself.
+#[expect(clippy::expect_used, reason = "test helper")]
+fn on_one_runtime_worker<F: std::future::Future<Output = ()>>(case: F) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(case);
+}
+
+/// Holds the runtime's one worker for `hold` with no await, `after` from
+/// now; the receiver resolves when the hold begins.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper; the holder task ends with its hold"
+)]
+fn hold_the_runtime_worker(after: Duration, hold: Duration) -> oneshot::Receiver<()> {
+    let (began, begins) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        let _ = began.send(());
+        std::thread::sleep(hold);
+    });
+    begins
+}
+
+/// A pair of mock workers behind a router whose breakers open at one
+/// failure, so that a single charge shows.
+async fn pair_charged_at_one_failure(
+    prefill_port: u16,
+    decode_port: u16,
+    runtime: RuntimeType,
+) -> (Box<dyn RouterTrait>, Vec<Arc<dyn Worker>>) {
+    build_pd_router_with(
+        &[
+            (prefill_port, WorkerType::Prefill),
+            (decode_port, WorkerType::Decode),
+        ],
+        runtime,
+        CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// A stall of the router itself is not a worker's silence. The runtime's
+/// one worker is held past a prefill side's bound while a chat asks a
+/// healthy pair: the side's timer is polled late, the round judges nothing,
+/// and the chat is answered when the router runs again. Nothing is charged:
+/// both breakers stay closed and the next chat is served.
+#[test]
+fn a_prefill_side_whose_timer_was_polled_late_is_not_given_up_on() {
+    on_one_runtime_worker(async {
+        let prefill_port = start_mock_grpc_worker(Duration::ZERO).await;
+        let decode_port = start_mock_grpc_worker(Duration::ZERO).await;
+        let (router, workers) =
+            pair_charged_at_one_failure(prefill_port, decode_port, RuntimeType::TokenSpeed).await;
+        let (status, body, _) = one_chat(router.as_ref(), false).await;
+        assert_eq!(status, http::StatusCode::OK, "a healthy pair: {body}");
+        hold_the_runtime_worker(Duration::ZERO, BOUND + HELD_PAST)
+            .await
+            .expect("the hold began");
+        let (status, body, elapsed) = one_chat(router.as_ref(), false).await;
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "answered behind the stall: {body}"
+        );
+        assert!(
+            elapsed >= BOUND,
+            "the hold outlasted the side's bound: {elapsed:?}"
+        );
+        for worker in &workers {
+            assert_eq!(
+                worker.circuit_breaker_state(),
+                CircuitState::Closed,
+                "nothing is charged for the router's own stall"
+            );
+        }
+        let (status, body, _) = one_chat(router.as_ref(), false).await;
+        assert_eq!(status, http::StatusCode::OK, "still served: {body}");
+    });
+}
+
+/// A worker that is silent behind such a stall is still given up on, one
+/// round later: the round the stall made late is void, the side waits on
+/// for the lateness, and the next round, polled on time, gives the verdict
+/// and charges the worker.
+#[test]
+fn a_silent_prefill_behind_a_late_timer_is_given_up_on_a_round_later() {
+    let prefill = Engine::new(Behaviour::HoldHeaders);
+    let prefill_calls = prefill.clone();
+    on_one_runtime_worker(async move {
+        let prefill_port = start_mock_engine(prefill).await;
+        let decode_port = start_mock_engine(Engine::new(Behaviour::Answer(Duration::ZERO))).await;
+        let (router, workers) =
+            pair_charged_at_one_failure(prefill_port, decode_port, RuntimeType::Vllm).await;
+        hold_the_runtime_worker(Duration::ZERO, BOUND + HELD_PAST)
+            .await
+            .expect("the hold began");
+        let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
+        assert_eq!(status, http::StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert!(body.contains("prefill_worker_silent"), "{body}");
+        assert!(
+            elapsed >= BOUND + HELD_PAST + HELD_PAST / 2,
+            "given up on a round behind the late poll, not at it: {elapsed:?}"
+        );
+        assert_eq!(
+            workers[0].circuit_breaker_state(),
+            CircuitState::Open,
+            "the silent prefill is charged"
+        );
+        assert_eq!(
+            workers[1].circuit_breaker_state(),
+            CircuitState::Closed,
+            "its decode partner is not"
+        );
+    });
+    assert_eq!(
+        prefill_calls.calls(),
+        1,
+        "not replayed on the silent prefill"
+    );
+}
+
+/// The same rule on a sequential decode side, whose bound gives its verdict
+/// with no judge behind it: the runtime's one worker is held past the
+/// side's bound while its first token is on its way; the token that sat
+/// unread is taken when the router runs again, and neither worker is
+/// charged.
+#[test]
+fn a_decode_side_whose_timer_was_polled_late_is_not_given_up_on() {
+    on_one_runtime_worker(async {
+        let prefill_port = start_mock_engine(Engine::new(Behaviour::Answer(Duration::ZERO))).await;
+        let decode_port =
+            start_mock_engine(Engine::new(Behaviour::Answer(Duration::from_millis(500)))).await;
+        let (router, workers) =
+            pair_charged_at_one_failure(prefill_port, decode_port, RuntimeType::Vllm).await;
+        let (status, body, _) = one_streaming_chat(router.as_ref()).await;
+        assert_eq!(status, http::StatusCode::OK, "a healthy pair: {body}");
+        drop(hold_the_runtime_worker(
+            Duration::from_millis(150),
+            BOUND + HELD_PAST,
+        ));
+        let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "answered behind the stall: {body}"
+        );
+        assert!(
+            elapsed >= BOUND,
+            "the hold outlasted the side's bound: {elapsed:?}"
+        );
+        for worker in &workers {
+            assert_eq!(
+                worker.circuit_breaker_state(),
+                CircuitState::Closed,
+                "nothing is charged for the router's own stall"
+            );
+        }
+    });
+}
