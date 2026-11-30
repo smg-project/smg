@@ -33,7 +33,7 @@ use crate::{
                 self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
                 ToolConstraint,
             },
-            utils::{self, ForcedCalls, Names},
+            utils::{self, CallTurns, ForcedCalls, Names},
         },
     },
 };
@@ -366,24 +366,42 @@ fn reading_of(
     symphony::reading(parser, &names, model, &components.templates).ok()
 }
 
+/// What the table that reads `model` says of an assistant turn with calls
+/// ([`CallTurns`]): the key under which its chat template takes the thought
+/// of such a turn (`Format::thought_key_beside_calls`) and whether that
+/// template writes the first call of a message and no other
+/// (`Format::one_call_a_message`), by the rule that reads the request
+/// ([`reading_of`]). The default where the legacy parsers read the model and
+/// where its table names neither. Asked once a request at most: the chat
+/// preparation asks before it renders a history that holds a thought beside
+/// calls or a turn of several calls.
+pub(crate) fn call_turns(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> CallTurns {
+    match reading_of(components, parser, model_id, model) {
+        Some(Reading::Table(format, _)) => CallTurns {
+            thought_key: format.thought_key_beside_calls(),
+            one_call_a_message: format.one_call_a_message(),
+        },
+        Some(Reading::Legacy | Reading::Fallback(_)) | None => CallTurns::default(),
+    }
+}
+
 /// The key under which the chat template of the table that reads `model`
-/// takes the thought of an assistant turn with calls
-/// (`Format::thought_key_beside_calls`), by the rule that reads the request
-/// ([`reading_of`]). `None` where the legacy parsers read the model and where
-/// its table names no key. Asked only for a turn that holds a thought beside
-/// calls: the chat preparation asks before it renders such a turn, the
-/// Responses tool loop before it carries a turn's thought into its next
-/// request.
+/// takes the thought of an assistant turn with calls ([`call_turns`]). `None`
+/// where the legacy parsers read the model and where its table names no key.
+/// Asked by the Responses tool loop before it carries a turn's thought into
+/// its next request.
 pub(crate) fn thought_key_beside_calls(
     components: &SharedComponents,
     parser: Option<ParserChoice>,
     model_id: &str,
     model: &str,
 ) -> Option<&'static str> {
-    match reading_of(components, parser, model_id, model)? {
-        Reading::Table(format, _) => format.thought_key_beside_calls(),
-        Reading::Legacy | Reading::Fallback(_) => None,
-    }
+    call_turns(components, parser, model_id, model).thought_key
 }
 
 /// Whether the chat template of the table that reads `model` joins the

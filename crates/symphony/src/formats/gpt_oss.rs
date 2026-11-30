@@ -91,6 +91,7 @@ pub fn gpt_oss() -> Format {
         .reads_undeclared_calls()
         .reads_thought_beside_calls_under("thinking")
         .joins_every_tool_description()
+        .writes_the_first_call_alone()
 }
 
 /// How a forced call is written: the commentary message to the tool, its header the recipient

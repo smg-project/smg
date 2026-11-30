@@ -437,6 +437,9 @@ pub struct Format {
     /// Whether the model's chat template joins the description of every declared tool to a
     /// text ([`Self::needs_tool_descriptions`]).
     needs_tool_descriptions: bool,
+    /// Whether the model's chat template writes the first call of an assistant message and no
+    /// other ([`Self::one_call_a_message`]).
+    one_call_a_message: bool,
     /// Whether the JSON of a call's arguments, as the layout writes it, holds none of the
     /// terminals that leave the call ([`Self::keeps_exits_out_of_json`]).
     keeps_exits_out_of_json: bool,
@@ -567,6 +570,7 @@ impl Format {
             reads_undeclared_calls: false,
             thought_key_beside_calls: None,
             needs_tool_descriptions: false,
+            one_call_a_message: false,
             keeps_exits_out_of_json: false,
             marker_tokens: Vec::new(),
             layout: None,
@@ -938,6 +942,15 @@ impl Format {
     #[must_use]
     pub(crate) fn joins_every_tool_description(mut self) -> Self {
         self.needs_tool_descriptions = true;
+        self
+    }
+
+    /// The model's chat template writes the first call of an assistant message and no other,
+    /// so a turn of several calls reaches it as one message a call
+    /// ([`Self::one_call_a_message`]).
+    #[must_use]
+    pub(crate) fn writes_the_first_call_alone(mut self) -> Self {
+        self.one_call_a_message = true;
         self
     }
 
@@ -1989,6 +2002,16 @@ impl Format {
         self.needs_tool_descriptions
     }
 
+    /// Whether the model's chat template writes the first call of an assistant message and no
+    /// other. A caller that renders a conversation for the template hands a turn that holds
+    /// several calls as one message a call, in the order of the calls, each followed by the
+    /// results of its call, or the prompt loses every call but the first and their results
+    /// follow no call. `false` for a table whose template writes every call of a message. The
+    /// variants answer as their table: the fact is one of the prompt.
+    pub fn one_call_a_message(&self) -> bool {
+        self.one_call_a_message
+    }
+
     /// The format's name.
     pub fn name(&self) -> &str {
         &self.name
@@ -2936,6 +2959,34 @@ mod tests {
         assert!(
             read > 0,
             "the registry lists no other table that takes a tool as declared"
+        );
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_takes_one_call_a_message() {
+        // Its model's chat template writes the first call of an assistant message and no
+        // other, so the table says so, and a caller hands a turn of several calls as one
+        // message a call. No other table of the registry says it, and the variants answer as
+        // the table.
+        let own = crate::formats::gpt_oss();
+        assert!(own.one_call_a_message());
+        assert!(own.clone().without_calls().one_call_a_message());
+        assert!(own.clone().without_reasoning().one_call_a_message());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().one_call_a_message(),
+                "{} takes one call a message",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "the registry lists no other table that takes every call of a message"
         );
     }
 

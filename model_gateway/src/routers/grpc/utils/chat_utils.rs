@@ -1032,19 +1032,38 @@ fn without_media_text(message: &ChatMessage) -> Option<ChatMessage> {
     Some(light)
 }
 
+/// What the table that reads a model says of an assistant turn with calls, as
+/// the model's chat template takes one: the answer of a caller that holds the
+/// workers' cards, given once for both facts since one decision of the table
+/// holds them. The default is the answer of every table that names neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallTurns {
+    /// The key under which the template takes the thought of such a turn
+    /// (`Format::thought_key_beside_calls`); `None` where it takes the key
+    /// every template is handed.
+    pub(crate) thought_key: Option<&'static str>,
+    /// Whether the template writes the first call of a message and no other
+    /// (`Format::one_call_a_message`).
+    pub(crate) one_call_a_message: bool,
+}
+
 fn process_content_format_keyed(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
-    thought_key: &dyn Fn() -> Option<&'static str>,
+    call_turns: &dyn Fn() -> CallTurns,
 ) -> Result<Vec<Value>, PromptError> {
     // The transform below writes a media part without its text under the
     // OpenAI format, and under the string format wherever the template has
     // placeholders: there the text stays out of the value from the start.
     let drops_media_text =
         matches!(content_format, ChatTemplateContentFormat::OpenAI) || placeholder_tokens.is_some();
-    messages
+    // What the model's table says of a turn with calls is asked once a walk,
+    // by the first turn that needs it: a history of such turns pays one ask.
+    let table = std::cell::OnceCell::new();
+    let mut several_calls = false;
+    let values = messages
         .iter()
         .map(|message| {
             let light = drops_media_text
@@ -1118,29 +1137,102 @@ fn process_content_format_keyed(
                 // refuses a content beside that key. The message's own fields
                 // are read first: only a turn that holds calls and a thought
                 // looks its content up and asks for the key.
-                let thought_beside_calls = matches!(
-                    message,
-                    ChatMessage::Assistant { tool_calls: Some(calls), reasoning, .. }
-                        if !calls.is_empty()
-                            && reasoning.text.as_deref().is_some_and(|text| !text.is_empty())
-                );
-                let key = (thought_beside_calls && hands_no_content(obj.get("content")))
-                    .then(thought_key)
-                    .flatten();
-                if let Some((key, thought)) =
-                    key.and_then(|key| Some((key, obj.remove("reasoning_content")?)))
+                if let ChatMessage::Assistant {
+                    tool_calls: Some(calls),
+                    reasoning,
+                    ..
+                } = message
                 {
-                    obj.insert(key.to_string(), thought);
+                    several_calls |= calls.len() > 1;
+                    let thought_beside_calls = !calls.is_empty()
+                        && reasoning
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| !text.is_empty());
+                    let key = (thought_beside_calls && hands_no_content(obj.get("content")))
+                        .then(|| table.get_or_init(call_turns).thought_key)
+                        .flatten();
+                    if let Some((key, thought)) =
+                        key.and_then(|key| Some((key, obj.remove("reasoning_content")?)))
+                    {
+                        obj.insert(key.to_string(), thought);
+                    }
                 }
             }
 
             Ok(message_json)
         })
-        .collect()
+        .collect::<Result<Vec<Value>, PromptError>>()?;
+
+    // A table may say its model's template writes the first call of a message
+    // and no other (`Format::one_call_a_message`): a turn of several calls is
+    // then handed as one message a call. Only a walk that met such a turn
+    // asks.
+    if several_calls && table.get_or_init(call_turns).one_call_a_message {
+        return Ok(one_call_a_message(messages, values, content_format));
+    }
+    Ok(values)
 }
 
-/// [`process_content_format_keyed`] for a caller that names no key for the
-/// thought of a turn with calls.
+/// The `values` of `messages` with every assistant turn of several calls
+/// handed as one message a call, in the order of the calls, for a template
+/// that writes the first call of a message and no other
+/// (`Format::one_call_a_message`). The first message keeps what the turn holds
+/// beside its calls (a thought, a content); each later one holds its call and
+/// the empty content a turn without content is handed. Of the tool messages
+/// that stand right behind the turn, each follows the message of the call it
+/// names; one that names no call of the turn follows them all, in its order.
+fn one_call_a_message(
+    messages: &[ChatMessage],
+    values: Vec<Value>,
+    content_format: ChatTemplateContentFormat,
+) -> Vec<Value> {
+    let mut split = Vec::with_capacity(values.len() + 1);
+    let mut values = values.into_iter();
+    let mut messages = messages.iter().peekable();
+    while let (Some(message), Some(mut turn)) = (messages.next(), values.next()) {
+        let (calls, later) = match (message, turn.get_mut("tool_calls")) {
+            (
+                ChatMessage::Assistant {
+                    tool_calls: Some(calls),
+                    ..
+                },
+                Some(Value::Array(handed)),
+            ) if calls.len() > 1 && handed.len() == calls.len() => (calls, handed.split_off(1)),
+            _ => {
+                split.push(turn);
+                continue;
+            }
+        };
+        // The tool messages right behind the turn, each under the id it names.
+        let mut results = Vec::new();
+        while let Some(ChatMessage::Tool { tool_call_id, .. }) =
+            messages.next_if(|next| matches!(next, ChatMessage::Tool { .. }))
+        {
+            results.push((tool_call_id.as_str(), values.next()));
+        }
+        let later = later.into_iter().map(|call| {
+            json!({
+                "role": "assistant",
+                "content": empty_content(content_format),
+                "tool_calls": [call],
+            })
+        });
+        for (call, message) in calls.iter().zip(std::iter::once(turn).chain(later)) {
+            split.push(message);
+            for (id, result) in &mut results {
+                if *id == call.id {
+                    split.extend(result.take());
+                }
+            }
+        }
+        split.extend(results.into_iter().filter_map(|(_, result)| result));
+    }
+    split
+}
+
+/// [`process_content_format_keyed`] for a caller that holds no table's answer
+/// on a turn with calls.
 #[cfg(test)]
 fn process_content_format_with_order(
     messages: &[ChatMessage],
@@ -1153,7 +1245,7 @@ fn process_content_format_with_order(
         content_format,
         placeholder_tokens,
         media_order,
-        &|| None,
+        &CallTurns::default,
     )
 }
 
@@ -1543,7 +1635,7 @@ pub(crate) fn process_chat_messages_with_placeholders(
         placeholder_tokens,
         media_order,
         provider,
-        &|| None,
+        &CallTurns::default,
         &|| false,
     )
     .map(|(processed, encoding, _)| (processed, encoding))
@@ -1567,12 +1659,16 @@ fn with_empty_descriptions(tools: &[Tool]) -> Vec<Tool> {
 /// the request's tools keeps for its forced calls (`prepared_tools`), where
 /// the table keeps the set: the chat preparation hands it to the constraint
 /// of a forced call over that very list, which then walks no tools.
-/// `thought_key` answers the key under which the template of the table that
-/// reads the model takes the thought of a turn with calls
-/// (`Format::thought_key_beside_calls`); it is asked only for a turn that
-/// holds calls, a thought and no content. A caller that holds no worker's
-/// cards (the bindings, through the two public functions) names no key, and
-/// its prompt keeps the thought under the key every template is handed.
+/// `call_turns` answers what the table that reads the model says of an
+/// assistant turn with calls ([`CallTurns`]): the key under which its
+/// template takes the thought of such a turn, and whether that template
+/// writes the first call of a message and no other, so that a turn of several
+/// calls is handed as one message a call, each followed by its results. It is
+/// asked once a request at most, and only where the history holds a turn with
+/// calls, a thought and no content, or a turn with several calls. A caller
+/// that holds no worker's cards (the bindings, through the two public
+/// functions) answers the default: its prompt keeps the thought under the
+/// key every template is handed, and every turn as one message.
 /// `needs_tool_descriptions` answers whether that template joins the
 /// description of every declared tool to a text
 /// (`Format::needs_tool_descriptions`); it is asked only for a request that
@@ -1585,7 +1681,7 @@ pub(crate) fn process_chat_messages_with_kept_calls(
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     provider: ProviderProfile,
-    thought_key: &dyn Fn() -> Option<&'static str>,
+    call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
 ) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     let (rendered, forced_calls) = {
@@ -1599,7 +1695,7 @@ pub(crate) fn process_chat_messages_with_kept_calls(
             content_format,
             placeholder_tokens,
             media_order,
-            thought_key,
+            call_turns,
         )?;
 
         // Process tool call arguments in assistant messages. Renderers that

@@ -174,11 +174,12 @@ pub(crate) async fn prepare_chat_like(
                 media.placeholders(),
                 media_order,
                 provider,
-                // Asked only for a turn that holds a thought beside calls:
-                // the table that reads the model is decided for it as
+                // Asked once at most, and only for a history that holds a
+                // thought beside calls or a turn of several calls: the table
+                // that reads the model is decided for it as
                 // `reading::prepare` decides it below.
                 &|| {
-                    reading::thought_key_beside_calls(
+                    reading::call_turns(
                         &ctx.components,
                         ctx.state.parser,
                         &ctx.input.model_id,

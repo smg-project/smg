@@ -19,7 +19,7 @@ pub(crate) use chat_utils::{
     encode_prompt_blocking, encode_texts_blocking, generate_tool_call_id, keep_first_tool_call,
     keep_first_tool_call_items, missing_tokenizer_response, parse_finish_reason,
     parse_json_schema_response, process_chat_messages_with_kept_calls, resolve_tokenizer,
-    send_error_sse, validate_chat_template_content_parts, CallIdFamily, InPlaceBudget,
+    send_error_sse, validate_chat_template_content_parts, CallIdFamily, CallTurns, InPlaceBudget,
     MediaListing, PromptError,
 };
 pub use chat_utils::{

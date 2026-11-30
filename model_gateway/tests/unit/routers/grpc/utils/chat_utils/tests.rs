@@ -3430,44 +3430,6 @@ fn a_root_message_reaches_the_template_with_its_date_and_location() {
     }
 }
 
-/// The arguments of an assistant turn's tool calls are parsed wherever the
-/// turn's fields stand, and nothing else is touched: a turn of another role
-/// that carries calls, a turn whose calls are no list and a value that is no
-/// object stay as they were.
-#[test]
-fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone() {
-    let call = json!({
-        "id": "call_1",
-        "type": "function",
-        "function": {"name": "lookup", "arguments": "{\"city\":\"Paris\"}"}
-    });
-    let mut calls_first = serde_json::Map::new();
-    calls_first.insert("tool_calls".to_string(), json!([call.clone()]));
-    calls_first.insert("content".to_string(), json!("Let me look."));
-    calls_first.insert("role".to_string(), json!("assistant"));
-    let untouched = vec![
-        json!({"role": "user", "content": "hi", "tool_calls": [call.clone()]}),
-        json!({"role": "assistant", "content": "hi", "tool_calls": null}),
-        json!({"role": 7, "tool_calls": [call.clone()]}),
-        json!("a bare text"),
-        json!(null),
-    ];
-    let mut messages = vec![
-        Value::Object(calls_first),
-        json!({"role": "assistant", "tool_calls": [call]}),
-    ];
-    messages.extend(untouched.iter().cloned());
-    process_tool_call_arguments(&mut messages);
-    for turn in &messages[..2] {
-        assert_eq!(
-            turn["tool_calls"][0]["function"]["arguments"],
-            json!({"city": "Paris"}),
-            "{turn}"
-        );
-    }
-    assert_eq!(&messages[2..], untouched.as_slice());
-}
-
 /// The thought of an assistant turn with calls is handed to the template under
 /// the key the model's table names for it, and only where the turn hands no
 /// content: the empty text a turn without content is handed, or an empty
@@ -3475,7 +3437,8 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
 /// of blanks alone, a text) keeps the thought under the key every template
 /// is handed, since such a template refuses a content beside its key. The
 /// message's own fields are read first: a turn without calls, a turn without
-/// a thought and a turn with a content never ask for the key.
+/// a thought and a turn with a content never ask for the key, and a walk asks
+/// once, however many such turns it holds.
 #[test]
 fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_content() {
     let turn = |content: Value, thought: Option<&str>, calls: bool| {
@@ -3498,7 +3461,10 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
     let handed = |message: ChatMessage, named: Option<&'static str>| {
         let key = || {
             asked.set(asked.get() + 1);
-            named
+            CallTurns {
+                thought_key: named,
+                ..CallTurns::default()
+            }
         };
         process_content_format_keyed(
             &[message],
@@ -3545,4 +3511,201 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
     let value = handed(turn(Value::Null, None, true), Some("thinking"));
     assert!(value.get("thinking").is_none(), "{value}");
     assert_eq!(asked.get(), 3);
+
+    // Two such turns in one walk: the table is asked once for both.
+    let asked = std::cell::Cell::new(0_usize);
+    let key = || {
+        asked.set(asked.get() + 1);
+        CallTurns {
+            thought_key: Some("thinking"),
+            ..CallTurns::default()
+        }
+    };
+    let values = process_content_format_keyed(
+        &[
+            turn(Value::Null, Some(thought), true),
+            turn(Value::Null, Some(thought), true),
+        ],
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+        &key,
+    )
+    .expect("the messages as template values");
+    assert!(
+        values.iter().all(|value| value["thinking"] == thought),
+        "{values:?}"
+    );
+    assert_eq!(asked.get(), 1);
+}
+
+/// A turn of several calls is handed as one message a call where the model's
+/// table says its template writes the first call of a message and no other:
+/// the first message keeps the thought and the content, each later one holds
+/// its call and the empty content, and each tool message right behind the
+/// turn follows the message of the call it names. A result that names no call
+/// of the turn follows them all, and a call with no result stands alone. A
+/// table that does not say so keeps the turn as one message. The walk asks
+/// once, and only where a turn holds several calls.
+#[test]
+fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so() {
+    let call = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}});
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": id});
+    let messages =
+        |turns: Value| serde_json::from_value::<Vec<ChatMessage>>(turns).expect("chat messages");
+    let asked = std::cell::Cell::new(0_usize);
+    let handed = |messages: &[ChatMessage], format, one_call_a_message| {
+        let table = || {
+            asked.set(asked.get() + 1);
+            CallTurns {
+                thought_key: Some("thinking"),
+                one_call_a_message,
+            }
+        };
+        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
+            .expect("the messages as template values")
+    };
+    // A message in short: its role, its thought, the ids of its calls, the id a result names.
+    let read = |values: &[Value]| -> Vec<String> {
+        values
+            .iter()
+            .map(|value| {
+                let mut short = value["role"].as_str().unwrap_or_default().to_string();
+                if let Some(thought) = value["thinking"].as_str() {
+                    short.push_str(&format!(" thinking={thought}"));
+                }
+                for call in value["tool_calls"].as_array().into_iter().flatten() {
+                    short.push_str(&format!(
+                        " call={}",
+                        call["id"].as_str().unwrap_or_default()
+                    ));
+                }
+                if let Some(id) = value["tool_call_id"].as_str() {
+                    short.push_str(&format!(" result={id}"));
+                }
+                short
+            })
+            .collect()
+    };
+    let text = ChatTemplateContentFormat::String;
+
+    // Three calls and a thought; the results stand out of order, one names no
+    // call of the turn, and one stands behind a later message.
+    let history = messages(json!([
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "reasoning_content": "THOUGHT",
+         "tool_calls": [call("a", "lookup"), call("b", "fetch"), call("c", "lookup")]},
+        result("b"),
+        result("x"),
+        result("a"),
+        {"role": "user", "content": "Go on"},
+        result("c"),
+    ]));
+    let split = handed(&history, text, true);
+    assert_eq!(
+        read(&split),
+        [
+            "user",
+            "assistant thinking=THOUGHT call=a",
+            "tool result=a",
+            "assistant call=b",
+            "tool result=b",
+            "assistant call=c",
+            "tool result=x",
+            "user",
+            "tool result=c",
+        ]
+    );
+    assert_eq!(
+        split[3],
+        json!({"role": "assistant", "content": "", "tool_calls": [call("b", "fetch")]})
+    );
+    assert_eq!(asked.get(), 1);
+
+    // A table that does not say so: the turn stays one message, where it stood.
+    assert_eq!(
+        read(&handed(&history, text, false)),
+        [
+            "user",
+            "assistant thinking=THOUGHT call=a call=b call=c",
+            "tool result=b",
+            "tool result=x",
+            "tool result=a",
+            "user",
+            "tool result=c",
+        ]
+    );
+    assert_eq!(asked.get(), 2);
+
+    // A turn of one call asks nothing. A content stays on the first message,
+    // calls with no result yet stand alone, and a later message holds the
+    // empty content of the template's format.
+    let pending = messages(json!([
+        {"role": "assistant", "content": "One.", "tool_calls": [call("a", "lookup")]},
+        result("a"),
+        {"role": "assistant", "content": "Two.",
+         "tool_calls": [call("b", "lookup"), call("c", "fetch")]},
+    ]));
+    assert_eq!(
+        read(&handed(&pending[..2], text, true)),
+        ["assistant call=a", "tool result=a"]
+    );
+    assert_eq!(asked.get(), 2);
+    for (format, empty) in [
+        (text, json!("")),
+        (ChatTemplateContentFormat::OpenAI, json!([])),
+    ] {
+        let split = handed(&pending, format, true);
+        assert_eq!(
+            read(&split),
+            [
+                "assistant call=a",
+                "tool result=a",
+                "assistant call=b",
+                "assistant call=c"
+            ],
+            "{format:?}"
+        );
+        assert_eq!(split[2]["content"], "Two.", "{format:?}");
+        assert_eq!(split[3]["content"], empty, "{format:?}");
+    }
+    assert_eq!(asked.get(), 4);
+}
+
+/// The arguments of an assistant turn's tool calls are parsed wherever the
+/// turn's fields stand, and nothing else is touched: a turn of another role
+/// that carries calls, a turn whose calls are no list and a value that is no
+/// object stay as they were.
+#[test]
+fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone() {
+    let call = json!({
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{\"city\":\"Paris\"}"}
+    });
+    let mut calls_first = serde_json::Map::new();
+    calls_first.insert("tool_calls".to_string(), json!([call.clone()]));
+    calls_first.insert("content".to_string(), json!("Let me look."));
+    calls_first.insert("role".to_string(), json!("assistant"));
+    let untouched = vec![
+        json!({"role": "user", "content": "hi", "tool_calls": [call.clone()]}),
+        json!({"role": "assistant", "content": "hi", "tool_calls": null}),
+        json!({"role": 7, "tool_calls": [call.clone()]}),
+        json!("a bare text"),
+        json!(null),
+    ];
+    let mut messages = vec![
+        Value::Object(calls_first),
+        json!({"role": "assistant", "tool_calls": [call]}),
+    ];
+    messages.extend(untouched.iter().cloned());
+    process_tool_call_arguments(&mut messages);
+    for turn in &messages[..2] {
+        assert_eq!(
+            turn["tool_calls"][0]["function"]["arguments"],
+            json!({"city": "Paris"}),
+            "{turn}"
+        );
+    }
+    assert_eq!(&messages[2..], untouched.as_slice());
 }

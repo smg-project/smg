@@ -268,8 +268,9 @@ async fn a_function_with_no_description_renders_through_the_chat_route() {
 }
 
 /// A history the client sends through the chat route holds the thought of a turn the same
-/// way: the thought of an assistant message with calls reaches the family's template in that
-/// message, under the key the template reads, beside every call of the turn.
+/// way: the thought of an assistant message with calls reaches the family's template under
+/// the key the template reads, in the message of the turn's first call; every call of the
+/// turn is a message of its own, followed by its result.
 #[tokio::test]
 async fn a_client_sent_chat_turn_keeps_its_thought_beside_its_calls() {
     let setup = family();
@@ -283,7 +284,7 @@ async fn a_client_sent_chat_turn_keeps_its_thought_beside_its_calls() {
     let first = chat.prompts.first().map_or("", String::as_str);
     assert!(
         first.contains(
-            "<assistant>[thinking CLIENT-THOUGHT][call lookup][call lookup]\n<tool>[content]\n<tool>[content]\n"
+            "<assistant>[thinking CLIENT-THOUGHT][call lookup]\n<tool>[content]\n<assistant>[call lookup]\n<tool>[content]\n"
         ),
         "{first}"
     );
@@ -373,6 +374,153 @@ async fn another_models_loop_carries_no_thought() {
         assert!(
             !next.contains("THOUGHT-TWO"),
             "{parser:?}, stream {stream}: {next}"
+        );
+    }
+}
+
+/// A template that takes the calls of a message as the family's own does: it writes the first
+/// call of an assistant message alone. It writes with a tool result the id of the call it
+/// answers, so a case can tell which call a result follows.
+const FIRST_CALL: &str = "\
+{%- for message in messages %}{{ '<' + message.role + '>' }}\
+{%- if message.thinking %}{{ '[thinking ' + message.thinking + ']' }}{% endif %}\
+{%- if message.tool_calls %}{{ '[call ' + message.tool_calls[0].function.name + ']' }}{% endif %}\
+{%- if message.tool_call_id %}{{ '[result ' + message.tool_call_id + ']' }}{% endif %}\
+{{- '\\n' }}{% endfor %}";
+
+/// What the family's template is handed of a turn that holds a thought and two calls, `lookup`
+/// then `fetch`, with both results behind them: one message a call, each followed by its own
+/// result, the thought in the first.
+const ONE_CALL_A_MESSAGE: &str = "<assistant>[thinking CLIENT-THOUGHT][call lookup]\n<tool>[result call_1]\n<assistant>[call fetch]\n<tool>[result call_2]\n";
+
+/// A chat request whose history holds one assistant turn with a thought and two calls,
+/// `lookup` then `fetch`, and then both results.
+fn two_calls(model: &str) -> Value {
+    let call = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}});
+    let tool = |name: &str| {
+        json!({"type": "function", "function": {
+            "name": name, "description": "Reads.",
+            "parameters": {"type": "object", "properties": {}},
+        }})
+    };
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "reasoning_content": "CLIENT-THOUGHT",
+             "tool_calls": [call("call_1", "lookup"), call("call_2", "fetch")]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "found"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "fetched"},
+        ],
+        "tools": [tool("lookup"), tool("fetch")],
+    })
+}
+
+/// Every call of a client-sent turn reaches the prompt, each followed by its own result: the
+/// family's template writes the first call of a message alone, so the chat route hands it the
+/// turn as one message a call, whichever parser the request chooses.
+#[tokio::test]
+async fn every_call_of_a_client_sent_turn_reaches_the_prompt_before_its_result() {
+    for parser in [None, Some("legacy"), Some("symphony")] {
+        let setup = Setup {
+            template: Some(FIRST_CALL),
+            parser,
+            ..Setup::default()
+        };
+        let chat = serve_chat(&[turn(ANSWER)], two_calls(setup.model), &setup).await;
+        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
+        let first = chat.prompts.first().map_or("", String::as_str);
+        assert!(
+            first.contains(ONE_CALL_A_MESSAGE),
+            "{parser:?}, THE PROMPT: {first:?}"
+        );
+    }
+}
+
+/// The Responses route hands such a turn the same way, plain and streamed: two calls the
+/// client sends side by side and then their outputs reach the family's template as one
+/// message a call, each followed by its own output.
+#[tokio::test]
+async fn every_call_of_a_client_sent_responses_turn_reaches_the_prompt_before_its_output() {
+    let input = json!([
+        {"type": "message", "role": "user", "content": "Hello"},
+        {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "CLIENT-THOUGHT"}]},
+        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call", "call_id": "call_2", "name": "fetch", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "found"},
+        {"type": "function_call_output", "call_id": "call_2", "output": "fetched"},
+    ]);
+    let tools = ["lookup", "fetch"].map(|name| {
+        json!({
+            "type": "function", "name": name, "description": "Reads.",
+            "parameters": {"type": "object", "properties": {}},
+        })
+    });
+    for stream in [false, true] {
+        let setup = Setup {
+            template: Some(FIRST_CALL),
+            tools: &tools,
+            ..Setup::default()
+        };
+        let served = serve_request(&[turn(ANSWER)], stream, input.clone(), &setup).await;
+        let first = prompt(&served, 0);
+        assert!(
+            first.contains(ONE_CALL_A_MESSAGE),
+            "stream {stream}, THE PROMPT: {first:?}"
+        );
+    }
+}
+
+/// A turn of several calls reaches the template of another model as one message, as before:
+/// the model's own table does not say its template writes the first call alone, and the
+/// legacy parsers read no table. The thought stays under the key every template is handed,
+/// whichever parser the request chooses.
+#[tokio::test]
+async fn another_models_turn_keeps_every_call_in_one_message() {
+    for parser in [None, Some("legacy"), Some("symphony")] {
+        let setup = Setup {
+            model: "qwen3-8b",
+            template: Some(JOINS),
+            tools: &[],
+            parser,
+        };
+        let chat = serve_chat(&[turn("The answer.")], two_calls(setup.model), &setup).await;
+        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
+        let first = chat.prompts.first().map_or("", String::as_str);
+        assert!(
+            first.contains(
+                "<assistant>[reasoning_content CLIENT-THOUGHT][call lookup][call fetch]\n<tool>[content]\n<tool>[content]\n"
+            ),
+            "{parser:?}, THE PROMPT: {first:?}"
+        );
+    }
+}
+
+/// A turn of the family's loop holds one call: a generation ends at the end of its first call,
+/// so a second call written behind it is never read, and the next prompt holds the thought
+/// beside that one call and its result. A turn of several calls reaches the template from a
+/// history the client sends alone.
+#[tokio::test]
+async fn a_loop_turn_ends_at_its_first_call() {
+    let both = format!("{THOUGHT}{CALL}<|start|>assistant{CALL}");
+    for stream in [false, true] {
+        let served = serve_request(
+            &[turn(&both), turn(ANSWER)],
+            stream,
+            json!("Hello"),
+            &family(),
+        )
+        .await;
+        assert_eq!(
+            (served.generations, served.tool_calls),
+            (2, 1),
+            "stream {stream}"
+        );
+        let next = served.prompts.last().map_or("", String::as_str);
+        assert!(
+            next.contains("<assistant>[thinking THOUGHT-ONE][call brave_web_search]\n<tool>")
+                && next.matches("[call ").count() == 1,
+            "stream {stream}, THE PROMPT: {next:?}"
         );
     }
 }
