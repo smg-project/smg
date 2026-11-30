@@ -1547,10 +1547,13 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
 /// the worker the pick named, by the fingerprint of its request's id. It
 /// waits for its dispatch at first, and reads dispatched once the gateway
 /// said so.
+///
+/// The gateway is told too, in the gateways slice: by its name, under the
+/// zone and the protocol its `Hello` said, with its one decide stream.
 #[tokio::test]
 async fn a_served_decisions_lease_is_told_in_a_snapshot() {
     use smg_grand_central::service::proto::{
-        snapshot_request::Slice, Dispatched, Side, SnapshotRequest,
+        snapshot_request::Slice, Dispatched, Locality, Side, SnapshotRequest,
     };
     const GATEWAY: &str = "gateway-s";
     const MODEL: &str = "model-s";
@@ -1609,6 +1612,10 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             gateway_id: GATEWAY.to_owned(),
             protocol_min: 1,
             protocol_max: 1,
+            locality: Some(Locality {
+                zone: "zone-s".to_owned(),
+                ..Locality::default()
+            }),
             ..Hello::default()
         };
         frames
@@ -1712,6 +1719,29 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // The gateway itself, while its session and its decide stream stand.
+        let asked = SnapshotRequest {
+            slices: vec![Slice::Gateways.into()],
+            ..SnapshotRequest::default()
+        };
+        let answer = operator
+            .get_snapshot(stating(Some("operator"), asked))
+            .await
+            .expect("the snapshot is served")
+            .into_inner();
+        let [row] = answer.gateways.as_slice() else {
+            panic!("one gateway row: {answer:?}");
+        };
+        assert_eq!(
+            (row.gateway_id.as_str(), row.zone.as_str(), row.protocol),
+            (GATEWAY, "zone-s", 1),
+            "{row:?}"
+        );
+        assert_eq!(
+            (row.decide_streams, row.idle_ms, row.leases),
+            (1, 0, 0),
+            "{row:?}"
+        );
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

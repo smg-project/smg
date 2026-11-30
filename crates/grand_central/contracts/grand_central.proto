@@ -1251,8 +1251,8 @@ message SnapshotRequest {
   bool plain_identifiers = 3;
   // Rows per slice at most; 0 sets no limit. A slice's rows are bounded by
   // the bytes of a page as well, whatever is asked. `truncated` says when
-  // either bound left a row out. The leases keep a bound of their own
-  // (LeaseRow).
+  // either bound left a row out. The leases and the gateways keep bounds
+  // of their own (LeaseRow, GatewayRow).
   uint32 limit = 4;
 }
 
@@ -1413,13 +1413,32 @@ message KvIndexSummary {
   uint32 models = 5;
 }
 
+// A gateway the controller's presence table holds: one whose session
+// stands, and one inside its grace period behind its last session's end.
+// The rows come by `gateway_id`, bytewise, and a cut keeps the first of
+// that order: `limit` rows, and a quarter of a page's bytes whatever is
+// asked. `models` names no gateway: every gateway is told whatever models
+// are asked. The leader's own state: no entry of the log carries a row.
 message GatewayRow {
+  // The gateway's verified subject, in clear.
   string gateway_id = 1;
+  // The generation of the last pushed policy spec the gateway's latest
+  // session accepted, and 0 before the first. A refusal moves nothing: it
+  // is read in GetPolicySpec's `acks`. Behind the session's end the number
+  // stays that session's.
   uint64 acknowledged_generation = 2;
+  // The decide streams the gateway holds open at this replica.
   uint32 decide_streams = 3;
+  // Not told: it reads 0. The leases slice names each lease's gateway.
   uint32 leases = 4;
+  // The zone the latest session's Hello stated. Empty where it stated
+  // none, and where it stated one over 256 bytes.
   string zone = 5;
+  // Since the gateway's last session ended, and 0 while one stands: not
+  // the time since a frame. The field's largest value for a longer time.
+  // A new leadership term starts a gone gateway's time anew.
   uint32 idle_ms = 6;
+  // The protocol version the gateway's latest session speaks.
   uint32 protocol = 7;
 }
 

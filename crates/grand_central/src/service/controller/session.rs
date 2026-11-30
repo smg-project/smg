@@ -417,7 +417,13 @@ async fn session(
         return Some(status);
     }
     let gateway = principal.gateway();
-    let seat = match shared.welcome(gateway, &principal.subject, term, now) {
+    let seat = match shared.welcome_hello(
+        gateway,
+        &principal.subject,
+        (protocol, hello.locality.as_ref()),
+        term,
+        now,
+    ) {
         Ok(seat) => seat,
         // The fence closed between this session's read and the table's.
         Err(Refused::Stepped { shown: None, .. }) => {

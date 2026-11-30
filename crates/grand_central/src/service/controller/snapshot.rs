@@ -1,7 +1,8 @@
 //! The operators' snapshot (design 5.1 and 8): the control scope's read of
 //! what this replica holds, a slice at a time, under the header every
-//! snapshot carries. This build serves five slices: the worker rows, their
-//! health, their load reports, the leases in flight, and the spec's status.
+//! snapshot carries. This build serves six slices: the worker rows, their
+//! health, their load reports, the leases in flight, the spec's status,
+//! and the gateways.
 //!
 //! **A slice asked for and not served is refused by its name, never
 //! answered empty.** An empty slice reads as a controller that holds
@@ -51,6 +52,18 @@
 //! the worker rows, so the answer fits a frame with both asked. The leases
 //! are this replica's own state too: no entry of the log carries a lease.
 //!
+//! **The gateways slice tells each gateway the presence table holds**
+//! ([`gateway_rows`]): one whose session stands, and one inside its grace
+//! period. The rows come by the gateways' names, bytewise, and `limit`
+//! keeps the first of that order. A quarter of a page's bytes bounds the
+//! slice ([`GATEWAYS_BYTES`]). Models name no gateway: the slice tells
+//! every gateway whatever models are asked. A row's `leases` is not told:
+//! it reads zero, and the leases slice names each lease's gateway.
+//!
+//! The gateways are this replica's own state too: no entry of the log
+//! carries a presence row. The day a standby serves the worker rows, the
+//! leases and the gateways do not ride along either.
+//!
 //! The rows come by one of three roads ([`read`]). A cut kept at the log's
 //! last watched write is shared with no copy, as a watch's start shares it
 //! ([`Feed::rows_at_head`](super::watch_workers::Feed::rows_at_head)).
@@ -91,6 +104,22 @@
 //! `truncated`. The call is an operator's: no timer, no watch and no
 //! health read asks the slice.
 //!
+//! The gateways slice takes two locks more, one after the other and
+//! neither under another. The presence table's is held for a copy of each
+//! row's plain fields. A `Hello`, a session's end, a veto frame, a
+//! `SpecAck`, the table's sweep and a read of the spec's acknowledgements
+//! wait there. So does a decide stream at its open, and at its first
+//! request under a new term.
+//!
+//! That read applies the take's rule first, as a `Hello`, a decide
+//! stream's read and the sweep do: behind a take it starts each gone
+//! gateway's period again. Then it copies and writes nothing.
+//!
+//! The lock of the open decide streams' counts is held for a copy of them:
+//! a decide stream's open and its end wait there. No decision of a placed
+//! stream takes either lock. The rows are built, ordered and measured
+//! outside both.
+//!
 //! **One snapshot is taken at a time, off the runtime's workers**
 //! ([`in_turn`]): one operator's copy is made at a time, and the take itself
 //! holds no thread a stream of the listener runs on. A watch's open and a
@@ -105,11 +134,17 @@ use std::{
 };
 
 use prost::encoding::message;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 use tonic::Status;
 
-use super::{gateways::Gateways, generations::Generations, watch_workers::Readers, wire};
+use super::{
+    decide::Streams,
+    gateways::{Gateways, Seen},
+    generations::Generations,
+    watch_workers::Readers,
+    wire,
+};
 use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},
     engine::{
@@ -119,7 +154,7 @@ use crate::{
     load::load_row,
     plugins::grpc::view,
     service::proto::{self, snapshot_request::Slice},
-    store::{memory::SideOnFile, MemoryStore},
+    store::{memory::SideOnFile, GatewayId, MemoryStore},
     worker_host::{Members, Objects},
 };
 
@@ -160,12 +195,24 @@ const LEASE_ROWS: usize = 3_000;
 /// the spec's status together stay under the 4 MiB of a frame.
 const LEASES_BYTES: usize = snapshot::PAGE_BYTES / 2;
 
+/// The bytes the gateway rows of one answer measure at most: a quarter of
+/// a page's. A page of worker rows with their health and their loads is
+/// 2 MiB, the leases 1 MiB and the gateways 512 KiB. That leaves 512 KiB
+/// of a frame's 4 MiB to the spec's status, the header and a first worker
+/// row past its page.
+const GATEWAYS_BYTES: usize = snapshot::PAGE_BYTES / 4;
+
 /// Whether this build serves `slice`: the worker rows, their health, their
-/// load reports, the leases in flight and the spec's status.
+/// load reports, the leases in flight, the spec's status and the gateways.
 const fn served(slice: Slice) -> bool {
     matches!(
         slice,
-        Slice::Workers | Slice::Health | Slice::Loads | Slice::Leases | Slice::Spec
+        Slice::Workers
+            | Slice::Health
+            | Slice::Loads
+            | Slice::Leases
+            | Slice::Spec
+            | Slice::Gateways
     )
 }
 
@@ -214,17 +261,20 @@ pub(crate) struct SnapshotQuery {
     loads: bool,
     leases: bool,
     spec: bool,
+    gateways: bool,
     rows: WorkerRowsQuery,
 }
 
-/// What the health, the loads and the leases slices read beside the rows.
-/// They are the worker objects, the store's standing vetoes and its files
-/// of leases, the load monitor's reports and the present gateways' names.
+/// What the health, the loads, the leases and the gateways slices read
+/// beside the rows. They are the worker objects, the store's standing
+/// vetoes and its files of leases, the load monitor's reports, the
+/// presence table and the open decide streams' counts.
 pub(crate) struct Held<'a> {
     pub(crate) objects: &'a Objects<Members>,
     pub(crate) store: &'a MemoryStore,
     pub(crate) loads: &'a LoadSnapshot,
     pub(crate) gateways: &'a Gateways,
+    pub(crate) streams: &'a Streams,
 }
 
 impl SnapshotQuery {
@@ -291,6 +341,7 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
         loads: named & bit(Slice::Loads) != 0,
         leases: named & bit(Slice::Leases) != 0,
         spec: named & bit(Slice::Spec) != 0,
+        gateways: named & bit(Slice::Gateways) != 0,
         rows: WorkerRowsQuery {
             models: request.models,
             // Zero leaves the bound of a page's bytes alone.
@@ -335,7 +386,8 @@ pub(crate) fn read(
 /// `term`: the header, then each slice asked. The rows are `read`'s. It is
 /// called once where the worker rows, their health or their loads are
 /// asked, or the leases by models, and never else: the slices tell of one
-/// read. The leases are read first ([`lease_rows`]).
+/// read. The leases are read first ([`lease_rows`]), and the gateways last
+/// ([`gateway_rows`]): they read no worker row.
 ///
 /// The spec slice of a controller with no spec source is refused ahead of
 /// the turn ([`SnapshotQuery::sourced`]), and the take keeps its own read
@@ -374,6 +426,11 @@ pub(crate) fn taken(
         Some(read) if of_workers => rows(asked, read, held, now),
         _ => Default::default(),
     };
+    let (gateways, shed) = if asked.gateways {
+        gateway_rows(asked, held, now)
+    } else {
+        Default::default()
+    };
     Ok(proto::Snapshot {
         term,
         generation: spec
@@ -385,9 +442,71 @@ pub(crate) fn taken(
         loads,
         leases,
         spec,
-        truncated: truncated || cut,
+        gateways,
+        truncated: truncated || cut || shed,
         ..proto::Snapshot::default()
     })
+}
+
+/// The rows of the gateways slice: each gateway the presence table holds
+/// at `now`, by its name, bytewise. They are the caller's limit of them at
+/// most, and they stop short of [`GATEWAYS_BYTES`] whatever a name
+/// measures. Whether a bound left a gateway out comes with them. Models
+/// name no gateway.
+///
+/// Two locks are taken, each alone: the table's for a copy of its rows'
+/// plain fields ([`Gateways::seen`]), then the open decide streams'
+/// ([`Streams::held`]). The rows are ordered, built and measured behind
+/// both.
+fn gateway_rows(
+    asked: &SnapshotQuery,
+    held: &Held<'_>,
+    now: Instant,
+) -> (Vec<proto::GatewayRow>, bool) {
+    let mut seen = held.gateways.seen(now);
+    let streams = held.streams.held();
+    // One name has one key, so no two rows of a table tie by name. The key
+    // stands behind the name all the same, for an order that is whole.
+    seen.sort_unstable_by(|one, other| {
+        let (one, other) = (
+            (&one.subject, one.gateway.0),
+            (&other.subject, other.gateway.0),
+        );
+        one.cmp(&other)
+    });
+    let mut cut = seen.len() > asked.rows.limit;
+    let mut rows = Vec::with_capacity(seen.len().min(asked.rows.limit));
+    let mut bytes = 0_usize;
+    for gateway in seen.into_iter().take(asked.rows.limit) {
+        let row = gateway_row(gateway, &streams, now);
+        bytes = bytes.saturating_add(message::encoded_len(13, &row));
+        if bytes > GATEWAYS_BYTES {
+            cut = true;
+            break;
+        }
+        rows.push(row);
+    }
+    (rows, cut)
+}
+
+/// A gateway as the gateways slice tells it at `now`. The row holds its
+/// name in clear, the generation its latest session last accepted and the
+/// decide streams it holds open at this replica. It holds what its latest
+/// `Hello` said of its zone and its protocol. Its idle time counts from
+/// the end of its last session, and reads zero while one stands. `leases`
+/// is not told: it reads zero.
+fn gateway_row(seen: Seen, streams: &FxHashMap<GatewayId, u32>, now: Instant) -> proto::GatewayRow {
+    proto::GatewayRow {
+        acknowledged_generation: seen.accepted,
+        decide_streams: streams.get(&seen.gateway).copied().unwrap_or(0),
+        leases: 0,
+        idle_ms: seen
+            .gone
+            .map_or(0, |gone| wire::millis(now.saturating_duration_since(gone))),
+        protocol: seen.protocol,
+        gateway_id: seen.subject,
+        zone: seen.zone,
+    }
 }
 
 /// The workers that serve a model `asked` names, out of the rows one take

@@ -586,6 +586,7 @@ impl Shared {
                 store: &shared.store,
                 loads: &loads,
                 gateways: &shared.gateways,
+                streams: &shared.streams,
             };
             snapshot::taken(
                 &asked,
@@ -634,6 +635,28 @@ impl Shared {
         now: Instant,
     ) -> Result<SessionPlace, Refused> {
         self.gateways.welcome(gateway, subject, term, now)
+    }
+
+    /// The seat of the session of a `Hello` that speaks `protocol` and
+    /// states `locality` ([`Self::welcome`]), with both kept in the
+    /// gateway's row for the operators' snapshot ([`SessionPlace::said`]).
+    /// The zone is the locality's, and none where the `Hello` states no
+    /// locality.
+    ///
+    /// # Errors
+    ///
+    /// The presence table's refusal of the seat.
+    pub(crate) fn welcome_hello(
+        &self,
+        gateway: GatewayId,
+        subject: &str,
+        (protocol, locality): (u32, Option<&proto::Locality>),
+        term: u64,
+        now: Instant,
+    ) -> Result<SessionPlace, Refused> {
+        let seat = self.welcome(gateway, subject, term, now)?;
+        seat.said(protocol, locality.map_or("", |said| said.zone.as_str()));
+        Ok(seat)
     }
 
     /// The presence table's task until `stop`: the sweep, and what rides
