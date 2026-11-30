@@ -1005,6 +1005,17 @@ pub trait Picker: Lifecycle + Debug {
     /// of them: a picker that keeps a rotation a set turns that set's own.
     /// Asked with one worker or more. The default takes the first.
     ///
+    /// `set` is a name and nothing else: one word for one set of workers,
+    /// call after call, and nothing of a worker is read out of it. Over a
+    /// list the engine keeps records of, which is every list its host
+    /// lends, it is made of the rows of the workers that passed: each
+    /// one's id and DP rank, in the list's order. The crate's own rotation
+    /// names the rows a whole decision kept the same way, so one set of
+    /// workers turns one rotation on both roads, and a worker registered
+    /// again at its address keeps its set's name. Over a caller's own
+    /// list the engine keeps no record, and the name is made of the
+    /// workers' handles: such a list keeps names of its own.
+    ///
     /// The pass is a pool's, behind a pick that left the pool open
     /// ([`Picker::pick_alone`]). For the crate's own rotation it is also
     /// the pass over the workers a request's rule takes, where the call

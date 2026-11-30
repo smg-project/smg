@@ -2449,7 +2449,7 @@ the decode side adds `has-room`.
 |---|---|---|---|
 | `random` | none | `random` | nothing: it draws from the decision's seed, and the one pick from the calling thread's own draw sequence |
 | `passthrough` | none | `passthrough` | nothing: the first survivor |
-| `round_robin` | none | `round-robin` | one counter for each worker list, which the one pick and a first attempt's whole decision both turn, at every list size; in a fixed table, one rotation for each set of surviving workers, which a refused turn, a retry and a request held to places turn (the one pick names a set by its workers, and a whole decision by its rows: decision 14), and one for each pool whose draw is handed no list counter |
+| `round_robin` | none | `round-robin` | one counter for each worker list, which the one pick and a first attempt's whole decision both turn, at every list size; in a fixed table, one rotation for each set of surviving workers, which a refused turn, a retry and a request held to places turn (each names a set by its rows, so one set turns one rotation), and one for each pool whose draw is handed no list counter |
 | `power_of_two` | `least-load` | `power-of-two` | a count of sends (section 6) |
 | `least_load` | `least-load` | `best` | the same |
 | `consistent_hashing` | `consistent-hash` | `best` | nothing where the host lends its ring and states the request's place; else one hash ring, of the workers its decisions have read; a request with no routing key and no client's value draws from the decision's seed, and its one pick from the calling thread's own draw sequence, eight draws at most |
@@ -5365,7 +5365,7 @@ for each run that is not played out.
 | Option | Cost |
 |---|---|
 | (a) A thread takes a list's turns in runs. | Where several threads decide, the order of the picks differs from classic's: requests decided together can share a worker while another has none, and the even share is bounded as above and not exact. |
-| (b) Every pick takes one step of the counter, as classic does. | From their own starts the two agree, with four known exceptions. One is a request that no worker can take (above). One is a retry with no untried worker available, whose list neither a wire nor a rule narrowed: classic steps its whole list once, and the engine's retry takes no turn (section 5.6). One is a pair or an encode request under a route's rule (section 14's row of `round_robin`). One is a set of workers that two roads reach. The one pick names a set by its workers, and a whole decision names it by its rows. So the workers behind a plain request's refused turn or behind a route's rule turn one rotation. The same workers behind a retry or a request that states a hard demand turn another, where classic turns one for all of them. Each is even. Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
+| (b) Every pick takes one step of the counter, as classic does. | From their own starts the two agree, with three known exceptions. One is a request that no worker can take (above). One is a retry with no untried worker available, whose list neither a wire nor a rule narrowed: classic steps its whole list once, and the engine's retry takes no turn (section 5.6). One is a pair or an encode request under a route's rule (section 14's row of `round_robin`). Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
 
 **Recorded, not decided.** (b) is on main. The maintainer's answer is open.
 
