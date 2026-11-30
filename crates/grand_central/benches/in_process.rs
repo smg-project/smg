@@ -81,6 +81,12 @@
 //! make `--decisions` timed decisions behind untimed first ones. The result
 //! is one line.
 //!
+//! The cells named `host_...` and `pair_host_...` decide under a preset
+//! with one stage a host registers itself, validated over that host's
+//! catalog: what such a stage costs beside the preset's own cell, with the
+//! word that spares its profile a pass over every worker and without it
+//! (the bench's `host` file).
+//!
 //! A time needs a quiet machine. A count of instructions does not: run a
 //! cell twice under callgrind with one caller and two values of
 //! `--decisions`, and divide the difference of the counts by the difference
@@ -123,6 +129,8 @@ mod counting_alloc;
 mod encode;
 #[path = "in_process/handed.rs"]
 mod handed;
+#[path = "in_process/host.rs"]
+mod host;
 #[path = "in_process/indexed.rs"]
 mod indexed;
 #[path = "in_process/pair.rs"]
@@ -239,6 +247,8 @@ struct Cell {
     /// What the cell stores behind its engine for a run's callers, ahead of
     /// the list's first request.
     stores: fn(&Run, &InProcess),
+    /// The cell's document validated, over the catalog of the cell's host.
+    validated: fn(&PolicySpec) -> AppliedSpec,
     /// The words the cell adds at the end of its result line.
     words: fn() -> String,
 }
@@ -246,8 +256,9 @@ struct Cell {
 impl Cell {
     /// A cell of plain requests that makes nothing behind its engine, whose
     /// callers ask the run's `decide`, which takes every run, which writes
-    /// nothing into its reports, which stores nothing for a run's callers
-    /// and whose line gains no word. An entry names itself and its document.
+    /// nothing into its reports, which stores nothing for a run's callers,
+    /// whose host adds no stage to the stock catalog and whose line gains
+    /// no word. An entry names itself and its document.
     const PLAIN: Self = Self {
         behind: |_| (),
         caller: None,
@@ -257,6 +268,7 @@ impl Cell {
         reports: |_| (),
         request: plain,
         stores: |_, _| (),
+        validated: |document| AppliedSpec::validate(document).expect("a valid document"),
         words: String::new,
     };
 
@@ -477,6 +489,66 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // A preset with one stage of its host's own (the bench's `host` file):
+    // a filter beside the hash ring's stages, a picker in the place of
+    // theirs, a scorer beside a pick of two, beside the hash ring's scorer
+    // and beside a profile that reads every row. A cell named `..._hinted`
+    // holds the stage as the extending page writes it, and its twin the
+    // stage with no word of its own. The `..._keyed` and `..._whole` cells
+    // hold the stage as the page writes it.
+    Cell {
+        name: "host_filter",
+        document: || host::filter(preset("consistent_hashing"), host::SILENT_FILTER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_filter_hinted",
+        document: || host::filter(preset("consistent_hashing"), host::FILTER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_picker",
+        document: || host::picker(preset("consistent_hashing"), host::SILENT_PICKER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_picker_hinted",
+        document: || host::picker(preset("consistent_hashing"), host::PICKER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer",
+        document: || host::scorer(preset("power_of_two"), host::SILENT_SCORER),
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer_hinted",
+        document: || host::scorer(preset("power_of_two"), host::SCORER),
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer_keyed",
+        document: || host::scorer(preset("consistent_hashing"), host::SCORER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer_whole",
+        document: || host::scorer(preset("least_load"), host::SCORER),
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "least_load",
         document: || preset("least_load"),
@@ -576,6 +648,20 @@ const CELLS: &[Cell] = &[
         name: pair::DEFAULT,
         document: || pair::of("round_robin"),
         request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "pair_host_scorer",
+        document: || host::scorer(pair::of("power_of_two"), host::SILENT_SCORER),
+        request: pair::request,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "pair_host_scorer_hinted",
+        document: || host::scorer(pair::of("power_of_two"), host::SCORER),
+        request: pair::request,
+        validated: host::validated,
         ..Cell::PLAIN
     },
     Cell {
@@ -1418,6 +1504,7 @@ fn main() {
         fits,
         request,
         stores,
+        validated,
         ..
     } = run.cell;
     fits(&run);
@@ -1486,7 +1573,7 @@ fn main() {
         let others: Vec<_> = others.collect();
         document.bindings.splice(0..0, others);
     }
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let spec = validated(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     stores(&run, engine);
@@ -1498,7 +1585,7 @@ fn main() {
         "--engines 2 on a cell whose callers make turns of their own"
     );
     let beside = (run.engines == 2).then(|| -> &'static InProcess {
-        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        let spec = validated(&document);
         Box::leak(Box::new(InProcess::new(spec)))
     });
     let mut receiver = None;
