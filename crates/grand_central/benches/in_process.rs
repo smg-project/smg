@@ -554,6 +554,8 @@ const CELLS: &[Cell] = &[
     },
     // The request of `pair_cache_aware` under that host: its maker names
     // no entry, so its decision asks for the sides' trees and walks none.
+    // Asked by the one call (`--entry place`) the request states its
+    // entry: each side walks its tree, and the call hashes no block.
     Cell {
         name: "pair_cache_aware_unnamed_lent",
         document: || pair::of("cache_aware"),

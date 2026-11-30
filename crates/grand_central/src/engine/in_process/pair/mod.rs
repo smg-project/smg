@@ -137,6 +137,7 @@ use crate::{
         framework::{pair_classes::PartnerClasses, Engine, Issuing, PairPools, Scratch, ShedOver},
         in_process::lists::LentList,
         lease_events,
+        prompt_hashes::PromptHashes,
         records::{vetoes, with_shadow::Lends, HeldCells, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
@@ -552,6 +553,7 @@ impl<'a> PairLists<'a> {
             request,
             held,
             |_| None,
+            overlap::no_list,
             |_| true,
             counted,
             None,
@@ -575,6 +577,11 @@ impl<'a> PairLists<'a> {
     /// side's ([`decide_decode_shadowed`]). A decision lent none asks no
     /// shadow and pays one test of its room.
     ///
+    /// `hashed` answers the request's whole list of block hashes where its
+    /// making left the list out: the road that asks for the trees asks it
+    /// for a side that walks none after all ([`overlap::decide_in_trees`]),
+    /// and the other road never does.
+    ///
     /// A first decision's pick states what its prefill holds of the request
     /// ([`overlap::state`]), where the request's own profile reads who
     /// holds the prompt at the prefill phase. The decode decided again
@@ -584,9 +591,9 @@ impl<'a> PairLists<'a> {
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's decision over its two lists, where its caller sends it, and its shadows' room"
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, and its shadows' room"
     )]
-    fn decide_sides<'p, const TREES: bool>(
+    fn decide_sides<'p, 'h, const TREES: bool>(
         &self,
         engine: Loaded<'_, '_>,
         (prefill, decode): (&PoolMembers, &PoolMembers),
@@ -595,6 +602,7 @@ impl<'a> PairLists<'a> {
         request: &mut Request<'_>,
         held: Option<&Target>,
         token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
@@ -960,6 +968,7 @@ impl<'a> PairLists<'a> {
                     || listed(decode, decode_records),
                     &mut buffers.columns,
                     token_key,
+                    hashed,
                     &sends_to,
                     over_columns,
                     turned,
@@ -1550,8 +1559,10 @@ pub(super) fn decide<'p>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
 ) -> Decision {
+    // A host's own maker hashes its request itself.
+    let hashed = overlap::no_list;
     decide_with(
-        own, lists, request, target, loads, now, token_key, sends_to, counted, None,
+        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, None,
     )
 }
 
@@ -1565,7 +1576,7 @@ pub(super) fn decide<'p>(
     clippy::too_many_arguments,
     reason = "a pair's decision as its entries ask it, and its shadows' room"
 )]
-fn decide_with<'p>(
+fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
@@ -1573,6 +1584,7 @@ fn decide_with<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
@@ -1592,11 +1604,14 @@ fn decide_with<'p>(
     let kind = request.facts.hash_kind;
     if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         return lists.decide_sides::<true>(
-            own, sides, loads, now, request, target, token_key, sends_to, counted, said,
+            own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said,
         );
     }
+    // The other road reads the list in the request's facts: a request made
+    // with none comes here never, since a list's word never goes down.
+    let hashed = overlap::no_list;
     lists.decide_sides::<false>(
-        own, sides, loads, now, request, target, token_key, sends_to, counted, said,
+        own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said,
     )
 }
 
@@ -1704,7 +1719,7 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, and its maker's three words"
 )]
-pub(super) fn decided<'p>(
+pub(super) fn decided<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
@@ -1712,6 +1727,7 @@ pub(super) fn decided<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
@@ -1721,7 +1737,7 @@ pub(super) fn decided<'p>(
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let decision = decide_with(
-        own, lists, request, target, loads, now, token_key, sends_to, counted, room,
+        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, room,
     );
     if shadowed {
         count_sides(own, said, held.is_some());

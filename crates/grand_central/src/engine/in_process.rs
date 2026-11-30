@@ -1117,7 +1117,14 @@ impl InProcess {
     /// shadow of a pair runs under a catch of its own here too
     /// (`pair::side_shadows`): its panic is counted the same and costs
     /// its request nothing.
-    #[inline]
+    ///
+    /// The catch is built into its caller, whatever the size of the
+    /// decision it guards. Left to the compiler's own count of that size
+    /// it stood out of line under the engine's own call
+    /// ([`place::decide`]), and that call's entry was then built into each
+    /// of its asks: about 30 instructions more on every decision the call
+    /// placed.
+    #[inline(always)]
     fn caught<R>(
         &self,
         decide: impl FnOnce() -> Result<R, DecisionRefused>,
@@ -1620,6 +1627,7 @@ impl Loaded<'_, '_> {
                     loads,
                     now,
                     |page| maker.token_key(page),
+                    || late?.hashed_whole(spec),
                     sends_to,
                     counted,
                     &lends,
@@ -1726,6 +1734,8 @@ impl InProcess {
                         loads,
                         now,
                         |page| maker.token_key(page),
+                        // The decode asked again is hashed at its making.
+                        overlap::no_list,
                         sends_to,
                         counted,
                         &lends,
