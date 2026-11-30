@@ -5779,3 +5779,27 @@ async fn prepared_prefill_refuses_an_invalid_encode_plan_before_the_engine() {
     wait_until(|| server.state.shared.registry.active() == 0).await;
     server.stop(Duration::from_secs(5)).unwrap();
 }
+
+/// A request the prepared road does not carry ends `Generate` before the
+/// scheduler hears of it, in the one text of the client crate's rule.
+#[tokio::test]
+async fn prepared_prefill_refuses_a_request_the_road_does_not_carry_before_the_engine() {
+    let Harness {
+        server,
+        mut engine_in,
+        mut client,
+        _dir,
+        ..
+    } = managed_harness("prefill").await;
+    let mut request = prefill_request("prefill-lora", PrefillStart::default());
+    request.lora_id = "adapter".into();
+    let status = client.generate(request).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(
+        status.message(),
+        "prepared inputs require n=1 without raw media, LoRA or hidden states"
+    );
+    assert_scheduler_idle(&mut engine_in).await;
+    wait_until(|| server.state.shared.registry.active() == 0).await;
+    server.stop(Duration::from_secs(5)).unwrap();
+}

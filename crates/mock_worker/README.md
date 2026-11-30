@@ -112,13 +112,21 @@ control; either one whose control carries no binding or a binding that is
 not whole (the client crate's `validate_binding`: both request names, a
 bootstrap with a host, a port and a room, the wire's layout contract, a
 processor contract and a model revision), is of another version than the
-wire's, or names a timeout of zero, one that still carries raw media, or a
+wire's, or names a timeout of zero, one the client crate's
+`validate_prepared_request` refuses (raw media or extra media, input
+embeddings, a media identity, no sampling parameters or more than one
+sequence asked, a LoRA name, hidden states asked), or a
 layout with no control; a worker with no role every request with a prepared
 control. A worker reads the control ahead of the request's media batches, as
 the engine does: a request both refuse draws the refusal of its control. The
 engine also holds the binding's contract names, the timeout's upper bound
 and a bound on the media items to its own configuration: the mock has none
-and reads none of them. Ahead of the encode plan a prefill worker refuses a
+and reads none of them. The engine holds a decode worker's layout to the
+client crate's `validate_manifest` (padded ids, the media items with their
+spans, the placeholder token ids); the mock's prefill worker answers a
+layout of the version, the binding and the prompt ids alone, and its decode
+worker reads the request name, the version, the binding and the prompt ids
+of a layout and no more. Ahead of the encode plan a prefill worker refuses a
 control that counts media and names no single endpoint, also where the
 control lists its encoders: the engine reads the single endpoint only where
 no list stands, so the mock refuses that one split plan the engine serves.
