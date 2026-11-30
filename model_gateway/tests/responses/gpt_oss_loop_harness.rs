@@ -45,6 +45,8 @@ pub(super) enum End {
     Finish(&'static str),
     /// The stream ends before its terminal frame.
     Eof,
+    /// The stream fails before its terminal frame.
+    Fails,
 }
 
 /// One scripted generation.
@@ -158,6 +160,9 @@ impl TokenSpeedAnswers for ScriptedTurns {
                     ..Default::default()
                 })),
             }));
+        }
+        if matches!(turn.end, End::Fails) {
+            items.push(Err(Status::internal("the scripted generation fails")));
         }
         Ok(Response::new(Box::pin(stream::iter(items))))
     }

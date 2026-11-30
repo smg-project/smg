@@ -519,3 +519,85 @@ async fn a_final_turn_tells_its_thought_once() {
     }
     assert!(misread.is_empty(), "{}", misread.join("\n"));
 }
+
+/// The type, the status and the text of each thought and message of an output.
+fn thoughts_and_messages(object: &Value) -> Vec<(&str, &str, &str)> {
+    object["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| matches!(item["type"].as_str(), Some("reasoning" | "message")))
+        .map(|item| {
+            (
+                item["type"].as_str().unwrap_or_default(),
+                item["status"].as_str().unwrap_or_default(),
+                item["content"][0]["text"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// A streamed final turn is stored as the stream told it, also where its
+/// stream ended or failed before a finish: the thought, or the text behind
+/// it, under the status its closing events carried.
+#[tokio::test]
+async fn a_final_turn_is_stored_as_the_stream_told_it() {
+    const THOUGHT: &str = "<|channel|>analysis<|message|>The search found it<|end|>";
+    const TEXT: &str = "<|channel|>final<|message|>The answer";
+    let call = [CALL, WHOLE, CLOSE].concat();
+    let answers = [THOUGHT, NEXT, TEXT].concat();
+    let mut ids = token_ids(&[call.as_str(), THOUGHT, answers.as_str()]);
+    let answers = ids.pop().unwrap();
+    let thinks = ids.pop().unwrap();
+    let calls = Turn {
+        output_ids: ids.pop().unwrap(),
+        prompt_tokens: 7,
+        end: End::Finish("stop"),
+    };
+    // The final turn, its end, and the item its stream closes last.
+    let rows = [
+        (
+            "a thought, the stream ends",
+            &thinks,
+            End::Eof,
+            ("reasoning", "completed"),
+        ),
+        (
+            "a thought, a stop",
+            &thinks,
+            End::Finish("stop"),
+            ("reasoning", "completed"),
+        ),
+        (
+            "a thought, the stream fails",
+            &thinks,
+            End::Fails,
+            ("reasoning", "in_progress"),
+        ),
+        (
+            "a text, the stream ends",
+            &answers,
+            End::Eof,
+            ("message", "completed"),
+        ),
+    ];
+
+    // Every row is read before any is judged, so one run shows all of them.
+    let mut misread = Vec::new();
+    for (name, output_ids, end, last) in rows {
+        let turn = Turn {
+            output_ids: output_ids.clone(),
+            prompt_tokens: 9,
+            end,
+        };
+        let served = serve(&[calls.clone(), turn], true).await;
+        let told = thoughts_and_messages(&served.response);
+        let stored = thoughts_and_messages(&served.stored);
+        if told.last().map(|item| (item.0, item.1)) != Some(last) || stored != told {
+            misread.push(format!(
+                "{name}: the stream told {told:?}, the record holds {stored:?}"
+            ));
+        }
+    }
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}

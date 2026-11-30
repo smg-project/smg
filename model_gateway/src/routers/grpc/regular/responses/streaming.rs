@@ -1255,6 +1255,17 @@ async fn execute_tool_loop_streaming_internal(
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));
+    // A generation whose stream ended or failed before its finish left its
+    // thought or its text open: they close before the final object is read,
+    // as the regular stream closes them, so the record holds what the stream
+    // told (a failed run leaves them in progress). A client that left at
+    // that instant does not stop the record: a close that could not be sent
+    // returns where the terminal event returned it before, behind the write
+    // of a stored foreground response.
+    if terminal_error.is_some() {
+        emitter.set_finish_reason(Some("failed"));
+    }
+    let closed = emitter.close_items(&tx).await;
     // The final object, read before the terminal event drains the emitter's
     // items; a background response needs its terminal record under the id
     // the client polls.
@@ -1276,9 +1287,11 @@ async fn execute_tool_loop_streaming_internal(
         // Written before its terminal event: a record that could not be
         // written ends the stream with response.failed.
         let not_stored = persist.await.err().map(|e| e.error_object());
+        closed?;
         let error = terminal_error.as_ref().or(not_stored.as_ref());
         emitter.emit_terminal(terminal_usage, error, &tx).await?;
     } else {
+        closed?;
         emitter
             .emit_terminal(terminal_usage, terminal_error.as_ref(), &tx)
             .await?;
