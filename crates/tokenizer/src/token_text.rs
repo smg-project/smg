@@ -251,6 +251,16 @@ impl TokenTextTable {
                 .is_some_and(|token| matches!(token, Token::Special))
     }
 
+    /// Whether the text [`Self::render`] gives ends in a replacement
+    /// character whenever `id` is the last of the ids: a kept token whose
+    /// text ends in one as the first token decoded and as a later one.
+    pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        self.kept(id, skip_special_tokens).is_some_and(|index| {
+            self.text_of(self.later[index]).ends_with('\u{FFFD}')
+                && self.text_of(self.first[index]).ends_with('\u{FFFD}')
+        })
+    }
+
     /// The text of `ids` as the vocabulary's decoder renders it.
     pub(crate) fn render(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> String {
         let mut out = String::with_capacity(ids.len() * 6);
