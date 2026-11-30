@@ -338,11 +338,14 @@ const TINY_PNG: &[u8] = &[
 #[test]
 fn a_base64_source_decodes_as_its_data_url() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let connector = connector_with_local_root(None);
     let data = STANDARD.encode(TINY_PNG);
     let data_url = format!("data:image/png;base64,{data}");
-    let from_data_url = MediaConnector::fetch_data_url(&data_url, ImageFetchConfig::default())
+    let from_data_url = connector
+        .fetch_data_url(&data_url, ImageFetchConfig::default())
         .expect("the data url decodes");
-    let from_base64 = MediaConnector::fetch_base64(&data, ImageFetchConfig::default())
+    let from_base64 = connector
+        .fetch_base64(&data, ImageFetchConfig::default())
         .expect("the base64 text decodes");
     assert_eq!(from_base64.raw_bytes, from_data_url.raw_bytes);
     assert_eq!(from_base64.hash, from_data_url.hash);
@@ -356,23 +359,25 @@ fn a_base64_source_decodes_as_its_data_url() {
 #[test]
 fn a_data_url_with_parameters_before_the_marker_decodes_the_same() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let connector = connector_with_local_root(None);
     let data = STANDARD.encode(TINY_PNG);
-    let plain = MediaConnector::fetch_data_url(
-        &format!("data:image/png;base64,{data}"),
-        ImageFetchConfig::default(),
-    )
-    .expect("the plain header decodes");
+    let plain = connector
+        .fetch_data_url(
+            &format!("data:image/png;base64,{data}"),
+            ImageFetchConfig::default(),
+        )
+        .expect("the plain header decodes");
     for header in [
         "data:image/png;charset=x;base64,",
         "data:image/png;charset=x;name=a.png;base64,",
     ] {
-        let frame =
-            MediaConnector::fetch_data_url(&format!("{header}{data}"), ImageFetchConfig::default())
-                .expect(header);
+        let frame = connector
+            .fetch_data_url(&format!("{header}{data}"), ImageFetchConfig::default())
+            .expect(header);
         assert_eq!(frame.raw_bytes, plain.raw_bytes, "{header}");
         assert_eq!(frame.hash, plain.hash, "{header}");
     }
-    let Err(error) = MediaConnector::fetch_data_url(
+    let Err(error) = connector.fetch_data_url(
         &format!("data:image/png;base64;charset=x,{data}"),
         ImageFetchConfig::default(),
     ) else {
@@ -381,6 +386,44 @@ fn a_data_url_with_parameters_before_the_marker_decodes_the_same() {
     assert_eq!(
         error.to_string(),
         "data URL parse error: only base64 encoded data URLs are supported"
+    );
+}
+
+#[tokio::test]
+async fn image_reserves_base64_capacity_and_full_source_pixels() {
+    use std::sync::{Arc, Mutex};
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(200, 100)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let encoded = STANDARD.encode(png.get_ref());
+    let charges = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&charges);
+    let connector = connector_with_local_root(None).with_byte_reservation(move |bytes| {
+        recorded.lock().unwrap().push(bytes);
+        Ok(())
+    });
+    let frame = connector
+        .fetch_image(
+            MediaSource::DataUrl(format!("data:image/png;base64,{encoded}").into()),
+            ImageFetchConfig {
+                max_long_side_pixel: Some(56),
+                ..ImageFetchConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(frame.size(), crate::ImageSize::new(56, 28));
+    assert_eq!(
+        *charges.lock().unwrap(),
+        [
+            encoded.len().div_ceil(4) * 3,
+            3 * (200 * 100 + 56 * 28) + 200 * 12
+        ]
     );
 }
 
@@ -809,23 +852,28 @@ async fn raw_inline_fetch_enforces_limit_for_each_media_type() {
 #[test]
 fn enforces_base64_payload_limit_before_and_after_decode() {
     for media in ["image", "video", "audio"] {
-        assert_eq!(decode_base64_with_limit("AAAA", 3, media).unwrap().len(), 3);
+        assert_eq!(
+            decode_base64_with_limit("AAAA", 3, media, None)
+                .unwrap()
+                .len(),
+            3
+        );
         assert!(matches!(
-            decode_base64_with_limit("AAAA", 2, media),
+            decode_base64_with_limit("AAAA", 2, media, None),
             Err(MediaConnectorError::PayloadTooLarge { media: actual, limit: 2 })
                 if actual == media
         ));
     }
 
     assert!(matches!(
-        decode_base64_with_limit("AAAAAAAAAAAAAAAA", 8, "audio"),
+        decode_base64_with_limit("AAAAAAAAAAAAAAAA", 8, "audio", None),
         Err(MediaConnectorError::PayloadTooLarge {
             media: "audio",
             limit: 8
         })
     ));
     assert!(matches!(
-        decode_base64_with_limit("AAAAAAAAAAAA", 8, "audio"),
+        decode_base64_with_limit("AAAAAAAAAAAA", 8, "audio", None),
         Err(MediaConnectorError::PayloadTooLarge {
             media: "audio",
             limit: 8
@@ -859,7 +907,7 @@ async fn collects_http_body_with_content_and_streaming_limits() -> Result<(), Me
         Bytes::from_static(b"12345"),
     )));
     assert!(matches!(
-        collect_http_body_with_limit(known_oversized, 4, "image").await,
+        collect_http_body_with_limit(known_oversized, 4, "image", None).await,
         Err(MediaConnectorError::PayloadTooLarge {
             media: "image",
             limit: 4
@@ -874,7 +922,7 @@ async fn collects_http_body_with_content_and_streaming_limits() -> Result<(), Me
         reqwest::Body::wrap_stream(oversized_stream),
     ));
     assert!(matches!(
-        collect_http_body_with_limit(unknown_oversized, 4, "video").await,
+        collect_http_body_with_limit(unknown_oversized, 4, "video", None).await,
         Err(MediaConnectorError::PayloadTooLarge {
             media: "video",
             limit: 4
@@ -888,9 +936,37 @@ async fn collects_http_body_with_content_and_streaming_limits() -> Result<(), Me
     let within_limit = reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
         within_limit_stream,
     )));
-    let body = collect_http_body_with_limit(within_limit, 4, "audio").await?;
+    let body = collect_http_body_with_limit(within_limit, 4, "audio", None).await?;
     assert_eq!(body, Bytes::from_static(b"1234"));
     Ok(())
+}
+
+#[tokio::test]
+async fn rejects_an_http_body_that_exhausts_the_request_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let charged = AtomicUsize::new(0);
+    let reserve = |additional| {
+        charged
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                let total = used + additional;
+                (total <= 4).then_some(total)
+            })
+            .map(|_| ())
+            .map_err(|_| "request budget exhausted".to_string())
+    };
+    let chunks = stream::iter([
+        Ok::<_, std::io::Error>(Bytes::from_static(b"123")),
+        Ok(Bytes::from_static(b"45")),
+    ]);
+    let response = reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(chunks)));
+    let fetched = collect_http_body_with_limit(response, 8, "image", Some(&reserve)).await;
+    assert!(matches!(
+        fetched,
+        Err(MediaConnectorError::InputBudgetExhausted(message))
+            if message == "request budget exhausted"
+    ));
+    assert_eq!(charged.load(Ordering::Relaxed), 3);
 }
 
 #[test]

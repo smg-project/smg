@@ -122,6 +122,9 @@ pub enum MediaConnectorError {
     DataUrl(String),
     #[error("{media} input payload exceeds the maximum size of {limit} bytes")]
     PayloadTooLarge { media: &'static str, limit: usize },
+    /// The caller's shared allowance cannot hold the next media buffer.
+    #[error("{0}")]
+    InputBudgetExhausted(String),
     /// The bytes the media would decode to are over the cap `knob` sets
     /// (`SMG_VIDEO_MAX_DECODED_BYTES`, `SMG_AUDIO_MAX_DECODED_BYTES`): a size
     /// refusal, the request's own
@@ -315,6 +318,7 @@ impl MediaConnectorError {
             | Self::Http(_)
             | Self::Io(_)
             | Self::Blocking(_)
+            | Self::InputBudgetExhausted(_)
             | Self::DecodeIo(_)
             | Self::DecoderUnavailable(_)
             | Self::Timeout { .. } => MediaErrorCode::FetchFailed,
@@ -330,9 +334,10 @@ impl MediaConnectorError {
         match self {
             Self::Http(http) => http_fault(http),
             Self::Timeout { .. } => MediaFault::Transient,
-            Self::Blocking(_) | Self::DecodeIo(_) | Self::DecoderUnavailable(_) => {
-                MediaFault::Internal
-            }
+            Self::Blocking(_)
+            | Self::DecodeIo(_)
+            | Self::DecoderUnavailable(_)
+            | Self::InputBudgetExhausted(_) => MediaFault::Internal,
             Self::InvalidImageLongSideCap { .. }
             | Self::InvalidSglangLongSideCap { .. }
             | Self::InvalidMaxLongSidePixel { .. }

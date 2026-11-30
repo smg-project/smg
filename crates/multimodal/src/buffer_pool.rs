@@ -92,6 +92,11 @@ const CLASSES: usize = (LARGEST / SMALLEST).trailing_zeros() as usize + 1;
 /// The capacity the lowest class holds idle at most, beside [`BOUND`].
 const LOWEST_BOUND: usize = 64 << 20;
 
+/// Upper bound on idle buffer capacity retained by the process-wide pool.
+pub const fn idle_capacity_bytes() -> usize {
+    LOWEST_BOUND + BOUND + LARGEST
+}
+
 /// The idle buffers, by class.
 pub(crate) struct BufferPool {
     inner: Mutex<Idle>,

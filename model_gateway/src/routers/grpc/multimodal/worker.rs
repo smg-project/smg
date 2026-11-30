@@ -35,13 +35,15 @@ use super::{
         CompactItemOptions, FloatsForDeviceNormalization, SglangCompactOutput, VllmAssembly,
     },
     capability::runtime_reads_format,
-    config::{MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig},
+    config::{
+        MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig, VisionProcessors,
+    },
     encoder_budget::ItemOverEncoderBudget,
     media_verdict, mm_settings,
     pixel_cache::pixel_cache_with_budget,
     plan::{prepare_placeholder_tokens, validate_rendered_media_anchors, MediaPlan},
-    process::process_multimodal_plan,
-    RegistryTokenizer,
+    process::{process_multimodal_plan_with_admission, PreprocessAdmission},
+    MediaBatch, RegistryTokenizer,
 };
 use crate::routers::grpc::proto_wrapper::vllm_mm_identity;
 
@@ -420,6 +422,105 @@ pub struct WorkerMediaOutput {
     pub identity: Option<vllm::MediaIdentity>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct EncoderPixelBudgetExhausted(String);
+
+/// Plans buffers that coexist during managed preprocessing and native handoff.
+struct EncoderPixels {
+    max_artifact_bytes: usize,
+    dtype: EncoderDtype,
+    copies: usize,
+    reserve: Arc<dyn Fn(usize) -> Result<(), String> + Send + Sync>,
+    planned: usize,
+}
+
+impl PreprocessAdmission for EncoderPixels {
+    /// Apply the request's reservation to media fetched by the shared client.
+    fn connector(&self, connector: &MediaConnector) -> Arc<MediaConnector> {
+        let reserve = self.reserve.clone();
+        Arc::new(connector.with_byte_reservation(move |bytes| reserve(bytes)))
+    }
+
+    /// Admit output before decoding images or allocating processor tensors.
+    fn admit(
+        &mut self,
+        batches: &[MediaBatch],
+        processors: &VisionProcessors,
+        resizes_source_images: bool,
+    ) -> anyhow::Result<()> {
+        let mut resize_bytes = 0usize;
+        let mut planned = 0usize;
+        for batch in batches {
+            let elements = match batch {
+                MediaBatch::Images(images) => {
+                    if resizes_source_images {
+                        // The model's source resize is deferred until lazy decode.
+                        for image in images {
+                            let size = image.size();
+                            resize_bytes = resize_bytes.saturating_add(
+                                (size.width as usize)
+                                    .saturating_mul(size.height as usize)
+                                    .saturating_mul(8),
+                            );
+                        }
+                    }
+                    let processor = processors.image()?;
+                    images.iter().try_fold(0usize, |total, image| {
+                        let size = image.size();
+                        Some(total.saturating_add(
+                            processor.image_input_elements(size.width, size.height)?,
+                        ))
+                    })
+                }
+                MediaBatch::Videos(videos) => {
+                    // Decode already reserved its cap. Hold another sampled frame
+                    // buffer here, then account for the processor's actual wire output.
+                    for video in videos {
+                        let bytes = video.rgb_video().map_or_else(
+                            || {
+                                video
+                                    .frames()
+                                    .iter()
+                                    .map(|frame| frame.as_bytes().len())
+                                    .sum()
+                            },
+                            |rgb| rgb.frames.iter().map(|frame| frame.len).sum(),
+                        );
+                        resize_bytes = resize_bytes.saturating_add(bytes);
+                    }
+                    continue;
+                }
+                MediaBatch::Audios(_) => None,
+            };
+            // Older processors without an estimate conservatively reserve half the CPU window.
+            let bytes = elements.map_or(self.max_artifact_bytes / self.copies / 2, |count| {
+                count.saturating_mul(self.dtype.element_size())
+            });
+            planned = planned.saturating_add(bytes);
+        }
+        self.reserve_bytes(resize_bytes.saturating_add(planned.saturating_mul(self.copies)))?;
+        self.planned = planned;
+        Ok(())
+    }
+}
+
+impl EncoderPixels {
+    /// Reconcile the plan with the assembled size before allocating SHM or inline IPC.
+    fn admit_artifact(&self, bytes: usize) -> anyhow::Result<()> {
+        self.reserve_bytes(
+            bytes
+                .saturating_sub(self.planned)
+                .saturating_mul(self.copies),
+        )
+    }
+
+    /// Preserve the overload classification when admission fails.
+    fn reserve_bytes(&self, bytes: usize) -> anyhow::Result<()> {
+        (self.reserve)(bytes).map_err(|message| EncoderPixelBudgetExhausted(message).into())
+    }
+}
+
 /// Why a request was refused or failed, by whose fault.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerMediaError {
@@ -427,6 +528,9 @@ pub enum WorkerMediaError {
     /// media than the model takes.
     #[error("{0}")]
     Invalid(String),
+    /// This managed encoder has insufficient CPU bytes to admit the request.
+    #[error("{0}")]
+    ResourceExhausted(String),
     /// The media the request names failed, by whose fault (see
     /// [`WorkerMediaFault`]): the request's own (a host that cannot be
     /// resolved or refuses the connection, its 4xx, a payload that is not the
@@ -897,12 +1001,23 @@ impl WorkerMediaPipeline {
             .await
     }
 
+    /// Upper bound of the pixel cache and idle processor buffers on the host.
+    pub fn host_cache_capacity_bytes(&self) -> usize {
+        self.components
+            .pixel_cache
+            .as_ref()
+            .map_or(0, |cache| cache.max_bytes())
+            .saturating_add(llm_multimodal::buffer_pool::idle_capacity_bytes())
+    }
+
     /// Preprocess items for Managed E into compact metadata + zero-copy `/dev/shm` (or inline)
     /// pixel bytes with Rust BLAKE3 item hashes, avoiding protobuf pixel serialization.
     pub async fn process_sglang_encoder_compact(
         &self,
         items: Vec<WorkerMediaItem>,
         max_artifact_bytes: usize,
+        tp_size: usize,
+        reserve: impl Fn(usize) -> Result<(), String> + Send + Sync + 'static,
     ) -> Result<SglangCompactOutput, WorkerMediaError> {
         let item_options: Vec<CompactItemOptions> = items
             .iter()
@@ -911,12 +1026,23 @@ impl WorkerMediaPipeline {
                 detail: item.detail,
             })
             .collect();
+        let dtype = super::serialize::wire_dtype(&self.assembly.encoder_dtype, true);
+        // The wire can coexist with a float processor output or a native copy per rank.
+        let copies = (1 + 4usize.div_ceil(dtype.element_size())).max(1 + tp_size);
+        let mut pixels = EncoderPixels {
+            max_artifact_bytes,
+            dtype,
+            copies,
+            reserve: Arc::new(reserve),
+            planned: 0,
+        };
         let output = self
             .process_inputs_inner(
                 None,
                 items,
                 RuntimeType::Sglang,
                 self.assembly.image_wire_dtype(),
+                Some(&mut pixels),
             )
             .await?;
         let encoder_dtype = self.assembly.encoder_dtype.clone();
@@ -930,11 +1056,17 @@ impl WorkerMediaPipeline {
                 spec_name,
                 &item_options,
                 max_artifact_bytes,
+                |size| pixels.admit_artifact(size),
             )
         })
         .await
         .map_err(|error| WorkerMediaError::Internal(format!("media assembly task: {error}")))?
-        .map_err(|error| WorkerMediaError::Invalid(format!("{error:#}")))
+        .map_err(|error| {
+            if error.is::<EncoderPixelBudgetExhausted>() {
+                return classify(error);
+            }
+            WorkerMediaError::Invalid(format!("{error:#}"))
+        })
     }
 
     /// Share SGLang assembly while applying a visual dtype only when explicitly supplied.
@@ -950,6 +1082,7 @@ impl WorkerMediaPipeline {
                 items,
                 RuntimeType::Sglang,
                 image_wire_dtype,
+                None,
             )
             .await?;
         let dtype = self.assembly.encoder_dtype.clone();
@@ -972,8 +1105,14 @@ impl WorkerMediaPipeline {
         runtime: RuntimeType,
         image_wire_dtype: Option<EncoderDtype>,
     ) -> Result<super::MultimodalOutput, WorkerMediaError> {
-        self.process_inputs_inner(Some(prompt_token_ids), items, runtime, image_wire_dtype)
-            .await
+        self.process_inputs_inner(
+            Some(prompt_token_ids),
+            items,
+            runtime,
+            image_wire_dtype,
+            None,
+        )
+        .await
     }
 
     /// Shared fetch, placeholder synthesis/validation, and preprocessing core.
@@ -983,6 +1122,7 @@ impl WorkerMediaPipeline {
         items: Vec<WorkerMediaItem>,
         runtime: RuntimeType,
         image_wire_dtype: Option<EncoderDtype>,
+        pixels: Option<&mut dyn PreprocessAdmission>,
     ) -> Result<super::MultimodalOutput, WorkerMediaError> {
         if items.is_empty() {
             return Err(WorkerMediaError::Invalid(
@@ -1019,7 +1159,7 @@ impl WorkerMediaPipeline {
             .map_err(|error| WorkerMediaError::Invalid(format!("{error:#}")))?;
         // Follow the destination engine's image loader. SGLang drops alpha,
         // while vLLM composites over white; model overrides still apply.
-        let output = process_multimodal_plan(
+        let output = process_multimodal_plan_with_admission(
             plan,
             &self.model_id,
             tokenizer,
@@ -1033,6 +1173,7 @@ impl WorkerMediaPipeline {
             None,
             super::transparency::runtime_transparency_policy(runtime),
             self.encoder_budget,
+            pixels,
         )
         .await
         .map_err(classify)?;
@@ -1197,6 +1338,15 @@ fn apply_processor_kwargs(
 /// caller's; anything else ours.
 fn classify(error: anyhow::Error) -> WorkerMediaError {
     let message = format!("{error:#}");
+    if error.chain().any(|cause| {
+        cause.is::<EncoderPixelBudgetExhausted>()
+            || matches!(
+                cause.downcast_ref::<MediaConnectorError>(),
+                Some(MediaConnectorError::InputBudgetExhausted(_))
+            )
+    }) {
+        return WorkerMediaError::ResourceExhausted(message);
+    }
     if error
         .chain()
         .any(|cause| cause.downcast_ref::<ItemOverEncoderBudget>().is_some())
@@ -2118,7 +2268,7 @@ mod tests {
                 uuid: None,
                 max_long_side_pixel: Some(1000),
             }]);
-            let routed = process_multimodal_plan(
+            let routed = super::super::process::process_multimodal_plan(
                 plan,
                 &pipeline.model_id,
                 pipeline.tokenizer.as_ref(),

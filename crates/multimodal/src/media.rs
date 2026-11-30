@@ -11,7 +11,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use image::{
     codecs::{jpeg::JpegDecoder, webp::WebPDecoder},
     ImageDecoder as _,
@@ -477,6 +477,8 @@ impl FetchSource {
     }
 }
 
+type ByteReservation<'a> = dyn Fn(usize) -> Result<(), String> + Send + Sync + 'a;
+
 #[derive(Clone)]
 pub struct MediaConnector {
     client: Client,
@@ -485,6 +487,7 @@ pub struct MediaConnector {
     allowed_local_media_path: Option<PathBuf>,
     fetch_timeout: Duration,
     video_fetch_timeout: Duration,
+    reserve_bytes: Option<Arc<ByteReservation<'static>>>,
 }
 
 impl MediaConnector {
@@ -520,7 +523,24 @@ impl MediaConnector {
             allowed_local_media_path,
             fetch_timeout: config.fetch_timeout,
             video_fetch_timeout: config.video_fetch_timeout,
+            reserve_bytes: None,
         })
+    }
+
+    /// Reserve request memory before buffering remote/base64 images and videos
+    /// and before decoding their pixels. Share the original transport and policy.
+    pub fn with_byte_reservation(
+        &self,
+        reserve: impl Fn(usize) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            reserve_bytes: Some(Arc::new(reserve)),
+            ..self.clone()
+        }
+    }
+
+    fn byte_reservation(&self, media: &str) -> Option<&ByteReservation<'_>> {
+        self.reserve_bytes.as_deref().filter(|_| media != "audio")
     }
 
     /// Fetch encoded image bytes without parsing the image header or pixels.
@@ -612,12 +632,21 @@ impl MediaConnector {
                 Ok((bytes, RawFetchSource::Url(parsed.to_string())))
             }
             MediaSource::DataUrl(data_url) => {
-                let bytes =
-                    decode_base64_with_limit(data_url_payload(&data_url)?.trim(), limit, media)?;
+                let bytes = decode_base64_with_limit(
+                    data_url_payload(&data_url)?.trim(),
+                    limit,
+                    media,
+                    self.byte_reservation(media),
+                )?;
                 Ok((bytes.into(), RawFetchSource::DataUrl))
             }
             MediaSource::Base64 { data, .. } => {
-                let bytes = decode_base64_with_limit(data.trim(), limit, media)?;
+                let bytes = decode_base64_with_limit(
+                    data.trim(),
+                    limit,
+                    media,
+                    self.byte_reservation(media),
+                )?;
                 Ok((bytes.into(), RawFetchSource::DataUrl))
             }
             MediaSource::InlineBytes(bytes) => {
@@ -647,14 +676,13 @@ impl MediaConnector {
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         match source {
             FetchSource::Url(url) => self.fetch_http_image(url, cfg).await,
-            FetchSource::DataUrl(data_url) => Self::fetch_data_url(data_url, cfg),
-            FetchSource::Base64 { data, .. } => Self::fetch_base64(data, cfg),
-            FetchSource::InlineBytes(bytes) => Self::decode_image(
+            FetchSource::DataUrl(data_url) => self.fetch_data_url(data_url, cfg),
+            FetchSource::Base64 { data, .. } => self.fetch_base64(data, cfg),
+            FetchSource::InlineBytes(bytes) => Self::image_frame(
                 bytes.clone(),
-                cfg.detail,
-                cfg.max_long_side_pixel,
-                cfg.transparency,
+                cfg,
                 ImageSource::InlineBytes,
+                self.byte_reservation("image"),
             ),
             FetchSource::File(path) => self.fetch_file(path, cfg).await,
         }
@@ -724,39 +752,39 @@ impl MediaConnector {
                 "image",
             )
             .await?;
-        Self::decode_image(
+        Self::image_frame(
             bytes,
-            cfg.detail,
-            cfg.max_long_side_pixel,
-            cfg.transparency,
+            cfg,
             ImageSource::Url {
                 url: parsed.to_string(),
             },
+            self.byte_reservation("image"),
         )
     }
 
     fn fetch_data_url(
+        &self,
         data_url: &str,
         cfg: ImageFetchConfig,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
-        Self::fetch_base64(data_url_payload(data_url)?, cfg)
+        self.fetch_base64(data_url_payload(data_url)?, cfg)
     }
 
     /// An image from its base64 text, a data URL's payload or a base64
     /// source: one bounded decode for both forms.
     fn fetch_base64(
+        &self,
         data: &str,
         cfg: ImageFetchConfig,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
-        let decoded =
-            decode_base64_with_limit(base64_payload(data)?, image_max_input_bytes(), "image")?;
-        Self::decode_image(
-            decoded.into(),
-            cfg.detail,
-            cfg.max_long_side_pixel,
-            cfg.transparency,
-            ImageSource::DataUrl,
-        )
+        let reserve = self.byte_reservation("image");
+        let decoded = decode_base64_with_limit(
+            base64_payload(data)?,
+            image_max_input_bytes(),
+            "image",
+            reserve,
+        )?;
+        Self::image_frame(decoded.into(), cfg, ImageSource::DataUrl, reserve)
     }
 
     async fn fetch_video_data_url(
@@ -773,8 +801,12 @@ impl MediaConnector {
         data: &str,
         cfg: VideoFetchConfig,
     ) -> Result<Arc<VideoClip>, MediaConnectorError> {
-        let decoded =
-            decode_base64_with_limit(base64_payload(data)?, video_max_input_bytes(), "video")?;
+        let decoded = decode_base64_with_limit(
+            base64_payload(data)?,
+            video_max_input_bytes(),
+            "video",
+            self.byte_reservation("video"),
+        )?;
         self.decode_video(decoded.into(), cfg, VideoSource::DataUrl)
             .await
     }
@@ -787,8 +819,12 @@ impl MediaConnector {
     }
 
     async fn fetch_audio_base64(&self, data: &str) -> Result<Arc<AudioClip>, MediaConnectorError> {
-        let decoded =
-            decode_base64_with_limit(base64_payload(data)?, audio_max_input_bytes(), "audio")?;
+        let decoded = decode_base64_with_limit(
+            base64_payload(data)?,
+            audio_max_input_bytes(),
+            "audio",
+            None,
+        )?;
         self.decode_audio(decoded.into(), AudioSource::DataUrl)
             .await
     }
@@ -800,12 +836,11 @@ impl MediaConnector {
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
         let canonical = self.allowed_local_path(path).await?;
         let bytes = read_file_with_limit(&canonical, image_max_input_bytes(), "image").await?;
-        Self::decode_image(
+        Self::image_frame(
             bytes,
-            cfg.detail,
-            cfg.max_long_side_pixel,
-            cfg.transparency,
+            cfg,
             ImageSource::File { path: canonical },
+            self.byte_reservation("image"),
         )
     }
 
@@ -949,7 +984,7 @@ impl MediaConnector {
             }
 
             let resp = resp.error_for_status()?;
-            return collect_http_body_with_limit(resp, limit, media)
+            return collect_http_body_with_limit(resp, limit, media, self.byte_reservation(media))
                 .await
                 .map_err(|err| match err {
                     MediaConnectorError::Http(http) if http.is_timeout() => timed_out(),
@@ -983,6 +1018,30 @@ impl MediaConnector {
         transparency: TransparencyPolicy,
         source: ImageSource,
     ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
+        Self::image_frame(
+            bytes,
+            ImageFetchConfig {
+                detail,
+                max_long_side_pixel,
+                transparency,
+            },
+            source,
+            None,
+        )
+    }
+
+    /// Plan an image's decode and check its reservation before any pixels are materialized.
+    fn image_frame(
+        bytes: Bytes,
+        cfg: ImageFetchConfig,
+        source: ImageSource,
+        reserve: Option<&ByteReservation<'_>>,
+    ) -> Result<Arc<ImageFrame>, MediaConnectorError> {
+        let ImageFetchConfig {
+            detail,
+            max_long_side_pixel,
+            transparency,
+        } = cfg;
         validate_max_long_side_pixel(max_long_side_pixel)?;
         ensure_input_byte_limit(bytes.len(), image_max_input_bytes(), "image")?;
         // The cap and the transparency policy change the decoded pixels, so
@@ -992,7 +1051,8 @@ impl MediaConnector {
         // The header is enough to plan the request by; the pixels are decoded
         // when preprocessing first asks for them, which a pixel-cache hit
         // never does.
-        let (size, orientation) = encoded_image_size(&bytes, max_long_side_pixel)?;
+        let (size, orientation) =
+            read_image_header(&bytes, max_long_side_pixel, transparency, reserve)?;
 
         Ok(Arc::new(
             ImageFrame::encoded(bytes, detail, source, hash, size, max_long_side_pixel)
@@ -1049,6 +1109,15 @@ impl MediaConnector {
             cfg.max_long_side_pixel,
             cfg.sampling,
         );
+        // Reserve the frame bound shared by all backends. A capped decode can
+        // briefly hold both the source frames and their resized copies.
+        if let Some(reserve) = self.byte_reservation("video") {
+            let frame_copies = 1 + usize::from(cfg.max_long_side_pixel.is_some());
+            reserve_input_bytes(
+                Some(reserve),
+                video_max_decoded_bytes().saturating_mul(frame_copies),
+            )?;
+        }
         let decoded = decode_video_frames(bytes.clone(), cfg).await?;
         // Cap here rather than in the ffmpeg filter chain: the rawvideo decoder
         // frames stdout using ffprobe's *pre-scale* dimensions and has no
@@ -1173,29 +1242,41 @@ fn ensure_input_byte_limit(
     checked_payload_length(0, input_bytes, limit, media).map(|_| ())
 }
 
+/// Charge storage to the caller's request before the connector allocates it.
+fn reserve_input_bytes(
+    reserve: Option<&ByteReservation<'_>>,
+    bytes: usize,
+) -> Result<(), MediaConnectorError> {
+    if let Some(reserve) = reserve.filter(|_| bytes > 0) {
+        reserve(bytes).map_err(MediaConnectorError::InputBudgetExhausted)?;
+    }
+    Ok(())
+}
+
 async fn collect_http_body_with_limit(
     mut response: reqwest::Response,
     limit: usize,
     media: &'static str,
+    reserve: Option<&ByteReservation<'_>>,
 ) -> Result<Bytes, MediaConnectorError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+    let declared = response.content_length().unwrap_or_default();
+    if declared > limit as u64 {
         return Err(MediaConnectorError::PayloadTooLarge { media, limit });
     }
-
-    // A declared length is within the cap (checked above), so the body fits
-    // one allocation; without it the buffer grows as chunks arrive.
-    let mut body = match response.content_length() {
-        Some(length) => BytesMut::with_capacity(length as usize),
-        None => BytesMut::new(),
-    };
+    let declared = declared as usize;
+    reserve_input_bytes(reserve, declared)?;
+    let mut body = Vec::with_capacity(declared);
     while let Some(chunk) = response.chunk().await? {
-        checked_payload_length(body.len(), chunk.len(), limit, media)?;
+        let total = checked_payload_length(body.len(), chunk.len(), limit, media)?;
+        if reserve.is_some() && total > body.capacity() {
+            // Admit the capacity, including slack, before accumulating the chunk.
+            let capacity = total.max(body.capacity().saturating_mul(2)).min(limit);
+            reserve_input_bytes(reserve, capacity - body.capacity())?;
+            body.reserve_exact(capacity - body.len());
+        }
         body.extend_from_slice(&chunk);
     }
-    Ok(body.freeze())
+    Ok(body.into())
 }
 
 /// Whether the connector fetches URLs of `scheme`: the request's own URL and
@@ -1220,6 +1301,7 @@ fn decode_base64_with_limit(
     encoded: &str,
     limit: usize,
     media: &'static str,
+    reserve: Option<&ByteReservation<'_>>,
 ) -> Result<Vec<u8>, MediaConnectorError> {
     // A padded base64 encoding of at most `limit` bytes needs no more than
     // ceil(limit / 3) * 4 input bytes. Reject longer strings before the base64
@@ -1230,6 +1312,7 @@ fn decode_base64_with_limit(
         return Err(MediaConnectorError::PayloadTooLarge { media, limit });
     }
 
+    reserve_input_bytes(reserve, encoded.len().div_ceil(4).saturating_mul(3))?;
     let decoded = BASE64_STANDARD.decode(encoded)?;
     checked_payload_length(0, decoded.len(), limit, media)?;
     Ok(decoded)
@@ -5208,7 +5291,7 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// crate's dependencies, and such a file is refused with a typed error that
 /// names the format.
 ///
-/// `header_orientation` is the tag [`encoded_image_size`] read from these
+/// `header_orientation` is the tag [`read_image_header`] read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without
 /// parsing the header again.
 pub(crate) fn decode_frame_bytes(
@@ -5752,12 +5835,12 @@ pub(crate) fn decode_image_bytes(
     decode_frame_bytes(bytes, max_long_side_pixel, transparency, None)
 }
 
-/// The dimensions the decode will produce, from the header alone (after the
-/// orientation tag, which swaps the axes for the 90-degree rotations), and
-/// that tag.
-pub(crate) fn encoded_image_size(
+/// Read the header once to plan the oriented size, cap and working pixels.
+fn read_image_header(
     bytes: &[u8],
     max_long_side_pixel: Option<u32>,
+    transparency: TransparencyPolicy,
+    reserve: Option<&ByteReservation<'_>>,
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
@@ -5774,10 +5857,70 @@ pub(crate) fn encoded_image_size(
     } else {
         (width, height)
     };
-    let (width, height) = max_long_side_pixel
-        .and_then(|cap| capped_dimensions(width, height, cap))
-        .unwrap_or((width, height));
+    let resized = max_long_side_pixel.and_then(|cap| capped_dimensions(width, height, cap));
+    if reserve.is_some() {
+        let color = decoder.color_type();
+        let pixel_bytes = |w: u32, h: u32, bytes_per_pixel: usize| {
+            (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(bytes_per_pixel)
+        };
+        // Native JPEG can emit RGB from a grayscale header.
+        let bytes_per_pixel = usize::from(color.bytes_per_pixel()).max(3);
+        let source_bytes = pixel_bytes(width, height, bytes_per_pixel);
+        let flatten = color.has_alpha() && transparency != TransparencyPolicy::KeepAlpha;
+        let resize_bytes = resized.map_or(0, |(w, h)| {
+            let rgb = flatten || matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgb16);
+            // The RGB fast path filters one f32 RGB row at a time. The
+            // generic resize holds a vertically filtered RGBA32F image.
+            let scratch = if rgb {
+                pixel_bytes(width, 1, 12)
+            } else {
+                pixel_bytes(width, h, 16)
+            };
+            pixel_bytes(w, h, if flatten { 3 } else { bytes_per_pixel }).saturating_add(scratch)
+        });
+        let orientation_bytes = if orientation == image::metadata::Orientation::NoTransforms {
+            0
+        } else {
+            source_bytes
+        };
+        let alpha_bytes = if !flatten {
+            0
+        } else if transparency == TransparencyPolicy::CompositeOverWhite
+            && !matches!(color, image::ColorType::Rgba8 | image::ColorType::Rgba16)
+        {
+            // Other alpha layouts first expand to RGBA8 before compositing.
+            pixel_bytes(width, height, 7)
+        } else {
+            pixel_bytes(width, height, 3)
+        };
+        let narrow_bytes = if color.bytes_per_pixel() > color.channel_count() {
+            pixel_bytes(width, height, usize::from(color.channel_count()))
+        } else {
+            0
+        };
+        let transform_bytes = orientation_bytes.max(alpha_bytes).max(narrow_bytes);
+        reserve_input_bytes(
+            reserve,
+            source_bytes.saturating_add(resize_bytes.max(transform_bytes)),
+        )?;
+    }
+    let (width, height) = resized.unwrap_or((width, height));
     Ok((ImageSize::new(width, height), orientation))
+}
+
+#[cfg(test)]
+pub(crate) fn encoded_image_size(
+    bytes: &[u8],
+    max_long_side_pixel: Option<u32>,
+) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
+    read_image_header(
+        bytes,
+        max_long_side_pixel,
+        TransparencyPolicy::KeepAlpha,
+        None,
+    )
 }
 
 /// The EXIF orientation of a JPEG, from its header alone; absent or
@@ -5810,7 +5953,7 @@ fn apply_max_long_side_pixel(
     image: image::DynamicImage,
     max_long_side_pixel: Option<u32>,
 ) -> image::DynamicImage {
-    // The same fit `encoded_image_size` promised from the header.
+    // The same fit promised by the header.
     match max_long_side_pixel.and_then(|cap| capped_dimensions(image.width(), image.height(), cap))
     {
         Some((width, height)) => {

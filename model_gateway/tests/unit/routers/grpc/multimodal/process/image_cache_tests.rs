@@ -12,6 +12,14 @@ use crate::routers::grpc::multimodal::{
     is_request_media_fault, processing_failed_response, settings::MultimodalSettings,
 };
 
+/// Exercise the regular image cache with its fail-fast worker behavior.
+async fn preprocess_modality(
+    media: &MediaBatch,
+    ctx: &PlanContext<'_>,
+) -> Result<PreprocessedEncoderInputs> {
+    super::preprocess_modality(media, ctx, false).await
+}
+
 #[derive(Default)]
 struct Calls {
     batches: Mutex<Vec<Vec<u32>>>,
@@ -463,6 +471,7 @@ async fn the_produced_count_is_held_to_the_budget_after_the_size_was() {
         &ctx,
         &metadata,
         &llm_tokenizer::MockTokenizer::new(),
+        false,
     )
     .await
     .err()

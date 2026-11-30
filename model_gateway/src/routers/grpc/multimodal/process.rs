@@ -10,9 +10,10 @@ use anyhow::{Context, Result};
 use futures::{future::try_join_all, StreamExt, TryStreamExt};
 use llm_multimodal::{
     AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, FrameSampling,
-    ImageFrame, MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec, PlaceholderRange,
-    PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement, TrackedMedia, TrackerOutput,
-    TransformError, TransparencyPolicy, VideoClip, VideoClipOptions, VisionPreProcessor,
+    ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec,
+    PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
+    TrackedMedia, TrackerOutput, TransformError, TransparencyPolicy, VideoClip, VideoClipOptions,
+    VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
 use rayon::prelude::*;
@@ -44,6 +45,20 @@ struct PreparedMultimodalPart {
     field_layouts: EncoderFieldLayouts,
     keep_on_cpu_keys: Vec<String>,
     encoder_input_key: Option<String>,
+}
+
+/// Optional admission supplied by a worker that budgets live media buffers.
+pub(super) trait PreprocessAdmission: Send {
+    /// Apply the request's byte reservation to the selected connector.
+    fn connector(&self, connector: &MediaConnector) -> Arc<MediaConnector>;
+
+    /// Admit the prepared shapes before any processor materializes pixels.
+    fn admit(
+        &mut self,
+        batches: &[MediaBatch],
+        processors: &VisionProcessors,
+        resizes_source_images: bool,
+    ) -> Result<()>;
 }
 
 /// What every step of a plan's processing reads: the components, the model
@@ -240,6 +255,39 @@ pub(crate) async fn process_multimodal_plan(
     transparency: TransparencyPolicy,
     encoder_budget: Option<usize>,
 ) -> Result<MultimodalOutput> {
+    process_multimodal_plan_with_admission(
+        plan,
+        model_id,
+        tokenizer,
+        token_ids,
+        components,
+        tokenizer_id,
+        tokenizer_source,
+        image_wire_dtype,
+        image_wire_cap,
+        transparency,
+        encoder_budget,
+        None,
+    )
+    .await
+}
+
+/// Run the same media plan with the worker's optional preallocation checks.
+#[expect(clippy::too_many_arguments)]
+pub(super) async fn process_multimodal_plan_with_admission(
+    plan: MediaPlan,
+    model_id: &str,
+    tokenizer: &dyn TokenizerTrait,
+    token_ids: Vec<u32>,
+    components: &MultimodalComponents,
+    tokenizer_id: &str,
+    tokenizer_source: &str,
+    image_wire_dtype: Option<EncoderDtype>,
+    image_wire_cap: Option<usize>,
+    transparency: TransparencyPolicy,
+    encoder_budget: Option<usize>,
+    admission: Option<&mut dyn PreprocessAdmission>,
+) -> Result<MultimodalOutput> {
     // A video part needs a decoder this process may lack, known at
     // start-up: refused up front, before any fetch or decode.
     if plan.count(Modality::Video) > 0 {
@@ -294,7 +342,13 @@ pub(crate) async fn process_multimodal_plan(
     };
 
     let media_started = Instant::now();
-    let fetched = fetch_media(plan, &ctx).await?;
+    let fetched = match &admission {
+        Some(admission) => {
+            let connector = admission.connector(&components.media_connector);
+            fetch_media_from(plan, &ctx, connector).await?
+        }
+        None => fetch_media(plan, &ctx).await?,
+    };
     timings.media_fetch_decode_ms = elapsed_ms(media_started);
     let counts = fetched.counts();
     let media_batches = fetched.batches()?;
@@ -306,7 +360,15 @@ pub(crate) async fn process_multimodal_plan(
 
     // Step 2: Preprocess media.
     let preprocess_started = Instant::now();
-    let prepared_parts = prepare_parts(media_batches, &ctx, &metadata, tokenizer).await?;
+    let managed = admission.is_some();
+    if let Some(admission) = admission {
+        admission.admit(
+            &media_batches,
+            &ctx.vision_processors,
+            spec.resizes_source_images(),
+        )?;
+    }
+    let prepared_parts = prepare_parts(media_batches, &ctx, &metadata, tokenizer, managed).await?;
     timings.preprocess_ms = elapsed_ms(preprocess_started);
 
     // Step 3: Compute prompt replacements and expand tokens.
@@ -399,6 +461,15 @@ fn video_sampling(
 /// Fetch and decode the plan's media through the tracker, under the spec's
 /// video sampling and the frames' transparency policy.
 async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> {
+    fetch_media_from(plan, ctx, ctx.components.media_connector.clone()).await
+}
+
+/// Fetch using a request-specific connector that shares the base transport.
+async fn fetch_media_from(
+    plan: MediaPlan,
+    ctx: &PlanContext<'_>,
+    connector: Arc<MediaConnector>,
+) -> Result<Fetched> {
     let (sample_fps, frame_sampling) = video_sampling(
         ctx.spec,
         ctx.model_config,
@@ -419,7 +490,7 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
             .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
             .unwrap_or(false);
     let aligned_sizes = resizes && !selected_resize;
-    let mut tracker = AsyncMultiModalTracker::new(ctx.components.media_connector.clone())
+    let mut tracker = AsyncMultiModalTracker::new(connector)
         .with_drain_on_error(ctx.components.drain_fetches_on_error)
         .with_fetch_observer(
             Metrics::interned_model_label(ctx.model_id),
@@ -482,11 +553,12 @@ async fn prepare_parts(
     ctx: &PlanContext<'_>,
     metadata: &ModelMetadata<'_>,
     tokenizer: &dyn TokenizerTrait,
+    managed: bool,
 ) -> Result<Vec<PreparedMultimodalPart>> {
     let preprocessed_parts = try_join_all(
         media_batches
             .iter()
-            .map(|media| preprocess_modality(media, ctx)),
+            .map(|media| preprocess_modality(media, ctx, managed)),
     )
     .await?;
 
@@ -674,6 +746,7 @@ fn image_prompt_tokens<'a>(
 async fn preprocess_modality(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
+    managed: bool,
 ) -> Result<PreprocessedEncoderInputs> {
     if let MediaBatch::Images(images) = media {
         if let Ok(processor) = ctx.vision_processors.image() {
@@ -691,7 +764,7 @@ async fn preprocess_modality(
             }
         }
     }
-    if let Some(preprocessed) = cached_images(media, ctx).await? {
+    if let Some(preprocessed) = cached_images(media, ctx, managed).await? {
         return Ok(preprocessed);
     }
     preprocess_batch(media, ctx).await
@@ -702,6 +775,7 @@ async fn preprocess_modality(
 async fn cached_images(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
+    managed: bool,
 ) -> Result<Option<PreprocessedEncoderInputs>> {
     let MediaBatch::Images(images) = media else {
         return Ok(None);
@@ -758,11 +832,31 @@ async fn cached_images(
             )
         })
         .collect::<Vec<_>>();
-    let parts = futures::stream::iter(tasks)
-        // Keep unique results aligned with their recorded positions.
-        .buffered(4)
-        .try_collect::<Vec<_>>()
-        .await?;
+    // Keep unique results aligned with their recorded positions.
+    let parts = if managed {
+        let mut queued = tasks.into_iter();
+        let mut running = futures::stream::FuturesOrdered::from_iter(queued.by_ref().take(4));
+        let mut completed = Vec::new();
+        while let Some(result) = running.next().await {
+            match result {
+                Ok(part) => completed.push(part),
+                Err(error) => {
+                    // Started blocking work can still own the request's reserved buffers.
+                    while running.next().await.is_some() {}
+                    return Err(error);
+                }
+            }
+            if let Some(task) = queued.next() {
+                running.push_back(task);
+            }
+        }
+        completed
+    } else {
+        futures::stream::iter(tasks)
+            .buffered(4)
+            .try_collect::<Vec<_>>()
+            .await?
+    };
     let layouts = ctx
         .spec
         .encoder_field_layouts_for(Modality::Image)
