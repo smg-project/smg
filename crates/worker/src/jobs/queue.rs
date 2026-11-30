@@ -12,7 +12,10 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::{mapref::entry::Entry, DashMap, DashSet};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot, Semaphore},
+};
 use tracing::{debug, error, field, warn};
 
 use self::slots::{Kept, Outcomes, Waiter, WaiterSlot};
@@ -277,6 +280,50 @@ impl<H: JobHost> Drop for Claim<'_, H> {
     }
 }
 
+/// A kept job while the caller that took it submits it (`submit_or_defer`).
+/// That caller's wait for a slot can be cancelled with it (a request dropped
+/// on a full queue), and the job may have been kept for another caller, who
+/// was told it will run: dropped during the wait, the job goes back to the
+/// front of the kept jobs and a task takes up their turn
+/// ([`JobQueue::run_kept`]), since the job that held the key may have ended
+/// with none left to run them. A job that holds the key by then runs them at
+/// its end. Dropped where no runtime is entered, the job stays kept for the
+/// next job's end under the key.
+struct Taken<'a, H: JobHost> {
+    queue: &'a JobQueue<H>,
+    url: &'a str,
+    job: Option<H::Job>,
+}
+
+impl<H: JobHost> Drop for Taken<'_, H> {
+    fn drop(&mut self) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        let queue = self.queue;
+        let job_type = job.job_type();
+        let url = self.url.to_string();
+        queue.kept.entry(url.clone()).or_default().place(job, false);
+        let Ok(runtime) = Handle::try_current() else {
+            debug!(
+                "No runtime is entered: the {} job put back for worker={} waits for the next job under its key",
+                job_type,
+                H::Job::shown_key(job_type, &url)
+            );
+            return;
+        };
+        let host = queue.host.clone();
+        let status_map = queue.status_map.clone();
+        let kept = queue.kept.clone();
+        let marks = queue.cancelled_before_start.clone();
+        runtime.spawn(async move {
+            if let Some(host) = host.upgrade() {
+                JobQueue::<H>::run_kept(&url, &host, &status_map, &kept, &marks).await;
+            }
+        });
+    }
+}
+
 impl<H: JobHost> JobQueue<H> {
     /// Starts a dispatcher and a task that expires old statuses. The queue
     /// keeps a weak reference to the host. Requires a running Tokio runtime.
@@ -448,7 +495,10 @@ impl<H: JobHost> JobQueue<H> {
     /// kept jobs in order. If the holder ended before the job was kept, this
     /// call tries to submit the next kept job. Returns `Ok(true)` when it
     /// submits from the same group it kept. Non-removals share a group and
-    /// removals are grouped by asker for this answer.
+    /// removals are grouped by asker for this answer. A kept job this call
+    /// took goes back to the front of the kept jobs when the caller leaves
+    /// before the job holds a slot, and the kept jobs run from there: at
+    /// once where no job holds the key, else when that job ends.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         if Self::claim_unless_in_flight(&self.status_map, &worker_url, job.job_type()) {
@@ -468,7 +518,17 @@ impl<H: JobHost> JobQueue<H> {
         } else {
             removal_asker.is_none()
         };
-        self.submit_inner(next, true, None).await.map(|()| own)
+        // Declared before the submission: when the caller leaves, the
+        // submission's claim goes first, so the turn this guard starts can
+        // claim the key.
+        let mut taken = Taken {
+            queue: self,
+            url: &worker_url,
+            job: Some(next.clone()),
+        };
+        let submitted = self.submit_inner(next, true, None).await;
+        taken.job = None;
+        submitted.map(|()| own)
     }
 
     /// Keeps `job` for `url` under the rules of [`Kept`].
