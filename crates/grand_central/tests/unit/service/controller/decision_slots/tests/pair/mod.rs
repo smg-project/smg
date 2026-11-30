@@ -421,6 +421,8 @@ async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_a
     }
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
     assert_eq!(bed.store.live(GATEWAY), 0);
+    // A document's shed is its decision: none is counted as no decision.
+    assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
 }
 
 /// The `random` picker, keeping what the engine tells it of each side.

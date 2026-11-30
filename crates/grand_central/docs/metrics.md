@@ -77,6 +77,11 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 
+**`smg_grand_central_decide_no_decision_total`.** Its `document_awaited` counts the requests of a controller that holds no spec.
+
+- Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
+- It answers each request `Busy` with no reason, and the request's gateway decides it.
+
 **`smg_policy_faults_total`.** This is the family an embedded gateway publishes.
 
 - It is read from the store at each scrape and counted over every engine the store built. So it never starts again at a new policy spec.

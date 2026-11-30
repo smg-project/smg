@@ -732,7 +732,8 @@ impl Generations {
     /// once the fence is open ([`Generations::nap`]). A replica that leads
     /// decides under no unbound generation all the same: until its first
     /// document lands a request is no decision, answered `Busy` with no
-    /// reason ([`AppliedSpec::mark_document_awaited`]).
+    /// reason, as under every unbound start (the deciders' count
+    /// `awaited`).
     ///
     /// Behind a generation the replica followed, nothing is applied: the
     /// start's bytes are as old as the start, and the watch reads the file

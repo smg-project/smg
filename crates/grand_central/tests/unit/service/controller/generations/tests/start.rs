@@ -91,11 +91,6 @@ fn a_deferred_document_that_does_not_run_refuses_the_start() {
     let unrun = LEAST_LOAD.replace("healthy", "no-such-stage");
     door.defer(unrun.into_bytes(), Format::Yaml)
         .expect_err("a stage this build lacks");
-    // A refused start waits for no document: the store takes no mark.
-    assert!(
-        !store.snapshot().spec().awaits_document(),
-        "a refused start marked the store"
-    );
     // Nothing is kept for a take, and the door has no source.
     assert!(!door.bound());
     door.at_take();
@@ -214,25 +209,27 @@ fn a_deferred_start_passes_its_document_under_the_doors_lock() {
     );
 }
 
-/// The unbound start waits for a document a start deferred, and for no
-/// other: a controller with no source and a replica alone that applied
-/// its file carry no mark. The mark ends at the first publication, by a
-/// take's road or by a followed generation's.
+/// A store runs the unbound start, which has no document, until its
+/// first publication and never behind it: with no source, with a start's
+/// document that waits for its replica's first lead, and until a followed
+/// generation stands. Every road of a publication leaves a document's
+/// digest: a file a replica alone applies, a take, and a generation that
+/// is followed. A controller makes no decision under the unbound start.
 #[test]
-fn the_unbound_start_awaits_a_deferred_document_alone() {
-    let awaits = |store: &MemoryStore| store.snapshot().spec().awaits_document();
+fn a_store_runs_the_unbound_start_until_its_first_publication() {
+    let unbound = |store: &MemoryStore| store.snapshot().spec().digest().is_none();
     let (store, alone) = generations();
-    assert!(!awaits(&store), "no source");
+    assert!(unbound(&store), "no source");
     yaml(&alone, RANDOM).expect("a valid document");
-    assert!(!awaits(&store), "a replica alone applied its file");
+    assert!(!unbound(&store), "a replica alone applied its file");
 
     let (store, door) = generations();
     door.defer(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
-    assert!(awaits(&store), "the start's document waits");
+    assert!(unbound(&store), "the start's document waits");
     door.at_take();
     assert_eq!(standing(&store).0, 1);
-    assert!(!awaits(&store), "it landed at the take");
+    assert!(!unbound(&store), "it landed at the take");
 
     let (_, leader) = generations();
     yaml(&leader, LEAST_LOAD).expect("a valid document");
@@ -240,16 +237,9 @@ fn the_unbound_start_awaits_a_deferred_document_alone() {
     standby
         .defer(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
-    assert!(awaits(&store));
+    assert!(unbound(&store));
     followed(&standby, &sent(&leader)).expect("above no generation");
-    assert!(!awaits(&store), "a followed generation stands");
-    // A start that passes its document behind a generation it followed
-    // marks nothing: a generation stands.
-    let (store, late) = generations();
-    followed(&late, &sent(&leader)).expect("above no generation");
-    late.defer(RANDOM.into(), Format::Yaml)
-        .expect("a valid document");
-    assert!(!awaits(&store), "no mark on a generation that stands");
+    assert!(!unbound(&store), "a followed generation stands");
 }
 
 /// The watch's sleep where the start's document waits: no longer than

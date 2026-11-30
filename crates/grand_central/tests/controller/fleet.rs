@@ -463,6 +463,16 @@ const CASE: Duration = Duration::from_secs(180);
 async fn linked_fleet(gateway: &str, workers: usize) -> Result<(Harness, Link), String> {
     let mut harness = Harness::start().await?;
     harness.apply("round_robin")?;
+    linked(harness, gateway, workers).await
+}
+
+/// [`linked_fleet`] behind its start: ready workers and a gateway's link,
+/// under the spec `harness` holds, or under none.
+async fn linked(
+    mut harness: Harness,
+    gateway: &str,
+    workers: usize,
+) -> Result<(Harness, Link), String> {
     harness.register(&FLEET[..workers]).await?;
     harness.feed();
     within("the workers are ready", ROOM, || {

@@ -313,6 +313,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
 - A request can be answered `Busy` with an unspecified reason, and its gateway then decides it. Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
+- A controller that holds no spec answers every request so. It sheds nothing: a shed is a spec's own word.
 
 **`WatchWorkers`.**
 

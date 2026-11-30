@@ -11,8 +11,8 @@ use smg_grand_central::service::{
     client::{self, blocking, Answer, Client, DecisionUnavailable, Link},
     controller::State,
     proto::{
-        completed::Class, decision::Outcome, gateway_frame, released, worker_event, Decision,
-        Dispatched, Hello, Lease, Released, ShedReason, WatchWorkersRequest,
+        busy, completed::Class, gateway_frame, released, worker_event, Dispatched, Hello, Lease,
+        Released, WatchWorkersRequest,
     },
 };
 use tokio::{
@@ -24,7 +24,7 @@ use tonic::{transport::Endpoint, Code};
 use crate::{
     ask,
     fleet::{within, Harness, Replica, ROOM},
-    keyed, linked_fleet, linked_pick, nth, session_of, ASKS, CASE, MODEL,
+    keyed, linked, linked_fleet, linked_pick, nth, session_of, ASKS, CASE, MODEL,
 };
 
 /// The blocking form of the reference client asks the same started
@@ -77,12 +77,10 @@ async fn the_blocking_client_asks_a_started_controller_from_a_thread_of_its_own(
             Some("blocking-gateway"),
             "the welcome names the gateway the client states"
         );
-        // No worker serves the model: the controller decides over no list,
-        // and the answer is a shed for want of endpoints under the stage
-        // `none`, whatever document is applied.
+        // The controller holds no spec: it decides nothing, and the answer
+        // is `Busy` with no reason, never a shed by a document nobody wrote.
         assert!(
-            matches!(&decided, Answer::Decision(Decision { outcome: Some(Outcome::Shed(shed)), .. }, _)
-                if shed.reason() == ShedReason::NoEndpoints && shed.emptied_by == "none"),
+            matches!(&decided, Answer::Busy(told) if told.reason() == busy::Reason::Unspecified),
             "{decided:?}"
         );
         // The watch: an open the controller refuses tells its status, and
@@ -295,6 +293,37 @@ async fn a_link_releases_the_lease_of_a_zero_budget_ask() {
             .await
             .expect("only the first and last leases remain");
         assert!(link.stands());
+        drop(link);
+        harness.stop().await.expect("a clean stop");
+    };
+    tokio::time::timeout(CASE, case)
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// A controller that holds no spec decides nothing. A gateway's ask over
+/// its link is answered `Busy` with no reason, so the gateway decides the
+/// request by itself: no shed is handed it, and the link stands. The first
+/// ask behind a spec's landing is picked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_that_holds_no_spec_leaves_an_ask_to_its_gateway() {
+    const GATEWAY: &str = "fleet-no-spec-link";
+    let case = async {
+        let harness = Harness::start().await.expect("the harness starts");
+        let (mut harness, link) = Box::pin(linked(harness, GATEWAY, 1))
+            .await
+            .expect("a ready worker and a link");
+        let unanswered = link.ask(ask(b"no-spec"), ROOM).await;
+        assert!(
+            matches!(&unanswered, Err(DecisionUnavailable::Busy(told))
+                if told.reason() == busy::Reason::Unspecified),
+            "{unanswered:?}"
+        );
+        assert!(link.stands(), "the link stands");
+        harness.apply("round_robin").expect("a spec lands");
+        linked_pick(&link, ask(b"spec"))
+            .await
+            .expect("a pick under the spec");
         drop(link);
         harness.stop().await.expect("a clean stop");
     };
