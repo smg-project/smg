@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -452,11 +453,11 @@ async def test_an_answer_tag_reaches_another_backend_as_its_schema(backend, sche
         engine=engine,
         # The servicer's own read, the one its constructor makes once.
         _structured_outputs_backend=handler.__globals__["_structured_outputs_backend"](engine),
-        _sampling_params_from_proto=_converter(),
         _tokenization_kwargs_from_proto=lambda _: {},
         _loads=Mock(),
         _notify_kv_transfer_rejected=AsyncMock(),
     )
+    servicer._sampling_params_from_proto = partial(_converter(), servicer)
     context = SimpleNamespace(abort=abort, invocation_metadata=lambda: ())
     assert [reply async for reply in handler(servicer, request, context)] == []
     assert seen == [{sent_as: schema if sent_as == "json" else tag}]
