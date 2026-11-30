@@ -173,6 +173,52 @@ fn a_document_says_what_a_single_request_is_asked_first() {
     assert_eq!(first_under(silent), SingleFirst::Place);
 }
 
+/// A canary draws its requests by a fact of each, so one pick decides no
+/// place of its binding and its document has a decision asked first. A
+/// rotation whose canary takes every request has the call place each plain
+/// request where the canary's profile sends it: on the idle worker, where
+/// the rotation's own turns would pass through all four. The same binding
+/// with no canary has the place asked.
+#[test]
+fn a_canarys_binding_has_a_decision_asked_first() {
+    let text = r#"{
+      "apiVersion": "smg.policy/v1",
+      "profiles": {
+        "live": { "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" },
+        "next": { "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-requests"], "pick": "best" }
+      },
+      "bindings": [
+        { "match": { "model": "*" }, "profile": "live", "canary": { "profile": "next", "percent": 100 } }
+      ]
+    }"#;
+    let mut document: PolicySpec = serde_json::from_str(text).expect("a policy document");
+    document.generation = 1;
+    let engine = hosted(engine_of(&document));
+    assert!(
+        !alone_under(engine),
+        "a canary stands in the one pick's way"
+    );
+    assert_eq!(first_under(engine), SingleFirst::Decision);
+    document.bindings[0].canary = None;
+    assert_eq!(first_under(&engine_of(&document)), SingleFirst::Place);
+
+    let list = pool(4);
+    for worker in &list[..3] {
+        (0..5).for_each(|_| worker.increment_load());
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    for _ in 0..8 {
+        let placement = engine.place(&request).expect("a placement");
+        assert_eq!(
+            place_in(&list, &placement),
+            3,
+            "the canary's profile decides"
+        );
+        assert_eq!(placement.profile, "next");
+    }
+}
+
 /// A plain request's place asked ahead of its maker is the place its
 /// decision answers. Two engines of one document start their lists at the
 /// same turn. One is asked through the call, which asks the place first,
