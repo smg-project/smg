@@ -19,7 +19,7 @@ use llm_tokenizer::{
         ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, TemplateFailure,
         TemplateRefusal, ThinkingKeyName,
     },
-    traits::{Encoding, PromptEncoding, Tokenizer},
+    traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer},
     StopRules, StopSequenceConfig, StopSequenceDecoder,
 };
 use openai_protocol::{
@@ -1424,7 +1424,7 @@ impl From<PromptError> for String {
 ///
 /// Returns the flat prompt only. A renderer that must encode the prompt itself
 /// (Kimi-K3) cannot be honored through this entry point; the gRPC pipeline
-/// uses `process_chat_messages_with_placeholders` and encodes what it
+/// uses `render_chat_messages` and encodes what it
 /// returns, and a caller outside it takes
 /// [`process_chat_messages_with_encoding`].
 pub fn process_chat_messages(
@@ -1483,132 +1483,177 @@ pub(crate) fn process_chat_messages_with_placeholders(
     media_order: MediaPartOrder,
     provider: ProviderProfile,
 ) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
-    let rendered = {
-        // Get content format and transform messages accordingly: the format
-        // of the template this request renders through, which a checkpoint
-        // may pick by whether the request declares tools.
-        let content_format =
-            tokenizer.chat_template_content_format_for_request(request.tools.is_some());
-        let mut transformed_messages = process_content_format_with_order(
-            &request.messages,
-            content_format,
+    let mut prepared = prepare_chat_template(
+        request,
+        tokenizer,
+        placeholder_tokens,
+        media_order,
+        provider,
+    )?;
+    let rendered = tokenizer
+        .apply_chat_template_with_encoding_owned(
+            std::mem::take(&mut prepared.messages),
+            prepared.params(),
+            prepared.assistant_prefix.as_deref(),
+        )
+        .map_err(|e| PromptError::of_render(&e))?;
+    Ok(finish_chat_render(placeholder_tokens, rendered))
+}
+
+pub(crate) async fn render_chat_messages(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
+    let Some(renderer) = tokenizer.python_chat_renderer() else {
+        return process_chat_messages_with_placeholders(
+            request,
+            tokenizer,
             placeholder_tokens,
             media_order,
-        )?;
+            provider,
+        );
+    };
+    let prepared = prepare_chat_template(
+        request,
+        tokenizer,
+        placeholder_tokens,
+        media_order,
+        provider,
+    )?;
+    let rendered = renderer
+        .render(
+            &prepared.messages,
+            prepared.params(),
+            prepared.assistant_prefix.as_deref(),
+        )
+        .await
+        .map_err(|e| PromptError::of_render(&e))?;
+    Ok(finish_chat_render(placeholder_tokens, rendered))
+}
 
-        // Process tool call arguments in assistant messages. Renderers that
-        // parse `arguments` strings themselves with the reference's tolerance,
-        // and templates that write them as the text the request sent, get
-        // them as written; every other template gets the parsed object the
-        // Transformers docs expect.
-        if !tokenizer.renderer_capabilities().raw_tool_call_arguments {
-            process_tool_call_arguments(&mut transformed_messages);
-        }
+struct PreparedChat {
+    messages: Vec<Value>,
+    tools: Option<Arc<PreparedTools>>,
+    kwargs: HashMap<String, Value>,
+    thinking: Option<bool>,
+    add_generation_prompt: bool,
+    continue_final_message: bool,
+    assistant_prefix: Option<String>,
+}
 
-        // The tools as the template reads them, prepared once per distinct
-        // tool set and shared by every request that carries the same tools.
-        let prepared_tools = request.tools.as_deref().map(prepare_tools).transpose()?;
-
-        let combined_template_kwargs =
-            build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
-                tokenizer.template_reads(name)
-            });
-
-        // A renderer may constrain JSON responses: the actual response format
-        // and the continuation the render will take (an explicit template
-        // argument over the request field) decide the check.
-        if matches!(
-            request.response_format,
-            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
-        ) {
-            let continuation = combined_template_kwargs
-                .get("continue_final_message")
-                .and_then(Value::as_bool)
-                .unwrap_or(request.continue_final_message);
-            let assistant_prefix = transformed_messages
-                .last()
-                .filter(|message| continuation && message["role"] == "assistant")
-                .and_then(|message| message["content"].as_str());
-            tokenizer
-                .renderer_capabilities()
-                .validate_json_response(request.separate_reasoning, assistant_prefix)
-                .map_err(|error| PromptError::Refused(error.to_string()))?;
-        }
-
-        let final_template_kwargs = if combined_template_kwargs.is_empty() {
-            None
-        } else {
-            Some(&combined_template_kwargs)
-        };
-
-        let continues_final_assistant = request.continues_final_assistant();
-        // Renderers that continue a trailing assistant message natively
-        // (Jinja templates, cut right after the message as transformers
-        // does; DeepSeek-V4.1: rendered without EOS and without a generation
-        // header) keep the message and are called without a generation
-        // prompt; other templates get the message popped and its content
-        // appended after the generation prompt as a prefix.
-        let native_continuation = continues_final_assistant
-            && tokenizer
-                .renderer_capabilities()
-                .native_assistant_continuation;
-
-        let params = ChatTemplateParams {
-            // A continued final message decides its header by the renderer
-            // (none natively, the emulation's otherwise); any other request's
-            // header is its own `add_generation_prompt`, `true` when absent.
-            add_generation_prompt: if continues_final_assistant {
-                !native_continuation
-            } else {
-                request.adds_generation_prompt()
-            },
-            continue_final_message: native_continuation,
-            tools: prepared_tools.as_deref().map(PreparedTools::tools),
-            prepared_tools: prepared_tools.as_deref(),
-            template_kwargs: final_template_kwargs,
-            // The tokenizer applies the toggle under the template's own key.
-            thinking: resolve_template_thinking(request, provider),
+impl PreparedChat {
+    fn params(&self) -> ChatTemplateParams<'_> {
+        ChatTemplateParams {
+            add_generation_prompt: self.add_generation_prompt,
+            continue_final_message: self.continue_final_message,
+            tools: self.tools.as_deref().map(PreparedTools::tools),
+            prepared_tools: self.tools.as_deref(),
+            template_kwargs: (!self.kwargs.is_empty()).then_some(&self.kwargs),
+            thinking: self.thinking,
             ..Default::default()
-        };
+        }
+    }
+}
 
-        // Handle assistant prefix for continue_final_message
-        let assistant_prefix = if continues_final_assistant && !native_continuation {
-            // Pop the last message to render it as the prefix. A trailing
-            // assistant role implies a non-empty list, so the `else` arm is
-            // only defensive.
-            let Some(mut last_msg) = transformed_messages.pop() else {
-                return Ok((
-                    ProcessedMessages {
-                        text: String::new(),
-                        unbilled_prompt_tokens: 0,
-                        continued_final_message: false,
-                        generation_prompt: false,
-                    },
-                    PromptEncoding::FromText,
-                ));
-            };
-            last_msg
+fn prepare_chat_template(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+) -> Result<PreparedChat, PromptError> {
+    let content_format =
+        tokenizer.chat_template_content_format_for_request(request.tools.is_some());
+    let mut messages = process_content_format_with_order(
+        &request.messages,
+        content_format,
+        placeholder_tokens,
+        media_order,
+    )?;
+    let capabilities = tokenizer.renderer_capabilities();
+    // The Transformers contract gives renderers parsed objects for history
+    // arguments. Some native renderers and Jinja templates read the raw string.
+    if !capabilities.raw_tool_call_arguments {
+        process_tool_call_arguments(&mut messages);
+    }
+
+    let tools = request.tools.as_deref().map(prepare_tools).transpose()?;
+    let mut kwargs =
+        build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
+            tokenizer.template_reads(name)
+        });
+    if tokenizer
+        .python_chat_renderer()
+        .is_some_and(|renderer| !renderer.declares(REASONING_EFFORT_KEY))
+    {
+        // Forward explicit template kwargs. The request's API-level effort
+        // becomes a Python kwarg only when the method declares it.
+        if let Some(effort) = request
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|args| args.get(REASONING_EFFORT_KEY))
+        {
+            kwargs.insert(REASONING_EFFORT_KEY.to_string(), effort.clone());
+        } else {
+            kwargs.remove(REASONING_EFFORT_KEY);
+        }
+    }
+
+    if matches!(
+        request.response_format,
+        Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+    ) {
+        let continuation = kwargs
+            .get("continue_final_message")
+            .and_then(Value::as_bool)
+            .unwrap_or(request.continue_final_message);
+        let assistant_prefix = messages
+            .last()
+            .filter(|message| continuation && message["role"] == "assistant")
+            .and_then(|message| message["content"].as_str());
+        capabilities
+            .validate_json_response(request.separate_reasoning, assistant_prefix)
+            .map_err(|error| PromptError::Refused(error.to_string()))?;
+    }
+
+    // A continued assistant turn stays in the conversation when the
+    // renderer can keep it open. Otherwise append its text after the header.
+    let continues = request.continues_final_assistant();
+    let native_continuation = continues && capabilities.native_assistant_continuation;
+    let assistant_prefix = if continues && !native_continuation {
+        messages.pop().and_then(|mut message| {
+            message
                 .get_mut("content")
                 .map(Value::take)
                 .and_then(prefill_text)
-        } else {
-            None
-        };
-
-        // Apply chat template with the (now possibly shorter) list of messages.
-        // The prefill goes into the same call so the text and its encoding are
-        // produced together and cannot drift apart.
-        tokenizer
-            .apply_chat_template_with_encoding_owned(
-                transformed_messages,
-                params,
-                assistant_prefix.as_deref(),
-            )
-            .map_err(|e| PromptError::of_render(&e))?
+        })
+    } else {
+        None
     };
+    Ok(PreparedChat {
+        messages,
+        tools,
+        kwargs,
+        thinking: resolve_template_thinking(request, provider),
+        add_generation_prompt: if continues {
+            !native_continuation
+        } else {
+            request.adds_generation_prompt()
+        },
+        continue_final_message: native_continuation,
+        assistant_prefix,
+    })
+}
 
+fn finish_chat_render(
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    rendered: ChatTemplateOutput,
+) -> (ProcessedMessages, PromptEncoding) {
     let text = anchor_rendered_markers(placeholder_tokens, &rendered.encoding, rendered.text);
-    Ok((
+    (
         ProcessedMessages {
             text,
             unbilled_prompt_tokens: rendered.unbilled_prompt_tokens,
@@ -1616,7 +1661,7 @@ pub(crate) fn process_chat_messages_with_placeholders(
             generation_prompt: rendered.generation_prompt,
         },
         rendered.encoding,
-    ))
+    )
 }
 
 /// The stop rules of a request, built once: its stop strings (visible when `no_stop_trim`,

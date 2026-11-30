@@ -113,6 +113,48 @@ Full documentation lives at **[lightseek.org/smg](https://lightseek.org/smg/)**.
 | [API Reference](https://lightseek.org/smg/reference/api/openai) | OpenAI-compatible endpoints |
 | [Kubernetes Setup](https://lightseek.org/smg/getting-started/service-discovery) | In-cluster discovery and production setup |
 
+### Python chat renderer fallback
+
+For text requests to `/v1/chat/completions`, SMG selects the renderer when
+it registers the tokenizer. Existing native selection rules take precedence,
+including the Rust renderer for DeepSeek V4.1. Otherwise SMG uses the explicit
+chat template or discovers Jinja in the checkpoint. Jinja load and render
+errors are reported through the existing error paths.
+
+Python fallback is disabled by default. Pass `--trust-remote-code` at SMG
+startup to allow it. When there is no Jinja, SMG loads the registered checkpoint
+with Transformers `AutoTokenizer` and `trust_remote_code=True`. Put
+`python3`, Transformers, and the tokenizer's Python dependencies in the
+gateway environment. A Hub registration uses one resolved commit for its
+tokenizer files and Python modules. SMG stages symlinked Python modules with
+their relative paths intact before loading them. A local registration uses
+the supplied directory or the directory beside the tokenizer file. An
+existing snapshot directory can pin a specific revision. Clients send
+messages and template kwargs through the existing API.
+
+The gateway reuses the Python tokenizer to render a single conversation with
+`tokenize=False`. It passes text strings, parsed history tool arguments, and
+tool definitions, then encodes the returned prompt with SMG's tokenizer and
+`add_special_tokens=false`. If there is no custom override, chat reports the
+missing renderer while the tokenizer remains available for plain text encoding.
+If the renderer exits or a render exceeds 30 seconds, re-register the
+tokenizer to start a new process.
+
+This release covers text tokenizers that return one prompt string and have a
+vocabulary SMG can load. Worker-only bundles lack the Python modules. Support
+for `AutoProcessor`, multimodal inputs and outputs, standalone encoder scripts
+such as `encoding/encoding.py::encode_messages()`, and Python token IDs or
+segment boundaries is deferred.
+
+Run the portable offline regression with Transformers installed.
+
+```sh
+cargo test -p smg --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
+```
+
+Set `SMG_TEST_PYTHON_CHAT_CHECKPOINT` to a local checkpoint and drop the skip
+to run the same token-ID comparison with that checkpoint.
+
 ## Contributing
 
 We welcome contributions! See the [Contributing Guide](https://lightseek.org/smg/contributing) for details.

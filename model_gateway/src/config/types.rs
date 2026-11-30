@@ -604,6 +604,9 @@ pub struct RouterConfig {
     /// Path of the chat template file: must exist, be readable and not be
     /// empty at configuration validation.
     pub chat_template: Option<String>,
+    /// Allow registered checkpoints to provide a Python chat renderer.
+    #[serde(default)]
+    pub trust_remote_code: bool,
     /// Alias → canonical model ID map. At worker creation, every alias whose
     /// canonical ID equals the worker's model ID is added to that model's
     /// `ModelCard.aliases`. This is the configuration entry for deployments
@@ -2100,6 +2103,7 @@ impl Default for RouterConfig {
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
+            trust_remote_code: false,
             disable_tokenizer_autoload: false,
             parser: ParserChoice::default(),
             model_aliases: HashMap::new(),

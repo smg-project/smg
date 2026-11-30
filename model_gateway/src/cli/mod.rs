@@ -1627,6 +1627,10 @@ struct ModelArgs {
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
 
+    /// Allow registered checkpoints to provide a custom Python chat renderer
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
+
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
     disable_tokenizer_autoload: bool,

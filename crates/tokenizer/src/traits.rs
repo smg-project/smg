@@ -10,6 +10,7 @@ use crate::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
     decode_activity::note_prefix_mismatch,
+    python_chat::PythonChatRenderer,
 };
 
 /// Type alias for token IDs
@@ -52,6 +53,8 @@ pub enum MediaHandling {
     /// The template renders media as plain text. Preserve authored content order
     /// and skip media processing; the resulting prompt needs only text tokenization.
     TemplateText,
+    /// Accept text conversations only.
+    TextOnly,
 }
 
 /// Renderer behaviours the gateway mirrors when it prepares a request, so
@@ -441,6 +444,11 @@ pub trait Tokenizer: Encoder + Decoder {
     /// The value is kept verbatim. Parser selection decides whether it
     /// describes a supported output format.
     fn response_template(&self) -> Option<&serde_json::Value> {
+        None
+    }
+
+    /// The async renderer loaded from a registered checkpoint without a native or Jinja renderer.
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
         None
     }
 

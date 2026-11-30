@@ -736,6 +736,7 @@ struct Router {
     tokenizer_cache_l1_max_memory: usize,
     tokenizer_path: Option<String>,
     tool_call_parser: Option<String>,
+    trust_remote_code: bool,
     trust_tenant_header: bool,
     upstream_http2: bool,
     upstream_pool_idle_timeout_secs: u64,
@@ -1545,6 +1546,7 @@ impl Router {
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
+            .trust_remote_code(self.trust_remote_code)
             .model_aliases(self.model_aliases.clone())
             .maybe_oracle(oracle)
             .maybe_postgres(postgres_config)
@@ -1827,6 +1829,7 @@ impl Router {
         tokenizer_cache_l1_max_memory = 52428800,
         tokenizer_path = None,
         tool_call_parser = None,
+        trust_remote_code = false,
         trust_tenant_header = false,
         upstream_http2 = false,
         upstream_pool_idle_timeout_secs = 3,
@@ -2059,6 +2062,7 @@ impl Router {
         tokenizer_cache_l1_max_memory: usize,
         tokenizer_path: Option<String>,
         tool_call_parser: Option<String>,
+        trust_remote_code: bool,
         trust_tenant_header: bool,
         upstream_http2: bool,
         upstream_pool_idle_timeout_secs: u64,
@@ -2347,6 +2351,7 @@ impl Router {
             tokenizer_cache_l1_max_memory,
             tokenizer_path,
             tool_call_parser,
+            trust_remote_code,
             trust_tenant_header,
             upstream_http2,
             upstream_pool_idle_timeout_secs,

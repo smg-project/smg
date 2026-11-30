@@ -1,6 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use hf_hub::api::tokio::{Api, ApiBuilder, ApiError};
+use hf_hub::{
+    api::{
+        tokio::{Api, ApiBuilder, ApiError, ApiRepo},
+        Siblings,
+    },
+    Repo, RepoType,
+};
 
 /// Environment variable for HuggingFace token
 /// Note: The hf-hub crate's from_env() doesn't read HF_TOKEN directly,
@@ -51,7 +57,9 @@ pub fn is_tokenizer_file(filename: &str) -> bool {
     filename.ends_with("tokenizer.json")
         || filename.ends_with("tokenizer_config.json")
         || filename.ends_with("special_tokens_map.json")
+        || filename.ends_with("added_tokens.json")
         || filename.ends_with("vocab.json")
+        || filename.ends_with("vocab.txt")
         || filename.ends_with("merges.txt")
         || filename.ends_with(".model")  // SentencePiece models
         || filename.ends_with(".tiktoken")
@@ -68,13 +76,41 @@ fn is_chat_template_file(filename: &str) -> bool {
 /// Attempt to download tokenizer files from Hugging Face
 /// Returns the directory containing the downloaded tokenizer files
 pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
-    let model_id = model_id.as_ref();
+    Ok(download_tokenizer_snapshot(model_id.as_ref()).await?.dir)
+}
+
+/// The tokenizer files and code come from the same Hub commit. Keep the
+/// repository listing so Python modules can be fetched only when needed.
+pub(crate) struct TokenizerSnapshot {
+    pub(crate) dir: PathBuf,
+    repo: ApiRepo,
+    files: Vec<Siblings>,
+}
+
+impl TokenizerSnapshot {
+    pub(crate) async fn download_python_modules(&self) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        for file in &self.files {
+            if file.rfilename.ends_with(".py") {
+                self.repo.get(&file.rfilename).await.with_context(|| {
+                    format!(
+                        "failed to fetch Python tokenizer module '{}'",
+                        file.rfilename
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn download_tokenizer_snapshot(
+    model_id: &Path,
+) -> anyhow::Result<TokenizerSnapshot> {
     let api = build_api()?;
     let model_name = model_id.display().to_string();
-
-    let repo = api.model(model_name.clone());
-
-    let info = match repo.info().await {
+    let info = match api.model(model_name.clone()).info().await {
         Ok(info) => info,
         Err(e) => {
             return Err(anyhow::anyhow!(
@@ -89,8 +125,12 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
         ));
     }
 
+    let repo = api.repo(Repo::with_revision(
+        model_name.clone(),
+        RepoType::Model,
+        info.sha,
+    ));
     let mut cache_dir = None;
-    let mut tokenizer_files_found = false;
 
     // First, identify all tokenizer files to download
     let tokenizer_files: Vec<_> = info
@@ -115,9 +155,13 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
         match repo.get(&sib.rfilename).await {
             Ok(path) => {
                 if cache_dir.is_none() {
-                    cache_dir = path.parent().map(|p| p.to_path_buf());
+                    // A matched file may be nested (for example
+                    // additional_chat_templates/tool_use.jinja).
+                    cache_dir = path
+                        .ancestors()
+                        .nth(Path::new(&sib.rfilename).components().count())
+                        .map(Path::to_path_buf);
                 }
-                tokenizer_files_found = true;
             }
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -128,12 +172,6 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
                 ));
             }
         }
-    }
-
-    if !tokenizer_files_found {
-        return Err(anyhow::anyhow!(
-            "No tokenizer files could be downloaded for model '{model_name}'."
-        ));
     }
 
     // The config files the loaders read beside the tokenizer (the model type
@@ -156,18 +194,13 @@ pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::R
         }
     }
 
-    match cache_dir {
-        Some(dir) => {
-            // Ensure we return the correct model directory, not a subfolder
-            // Some models have an "original" subfolder for PyTorch weights
-            // We want the main model directory that contains tokenizer files
-            let final_dir = resolve_model_cache_dir(&dir, &model_name);
-            Ok(final_dir)
-        }
-        None => Err(anyhow::anyhow!(
-            "Invalid HF cache path for model '{model_name}'"
-        )),
-    }
+    let dir = cache_dir
+        .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{model_name}'"))?;
+    Ok(TokenizerSnapshot {
+        dir,
+        repo,
+        files: info.siblings,
+    })
 }
 
 /// `true` when the Hub answered that the file is not in the repository (HTTP
@@ -207,68 +240,6 @@ pub async fn fetch_file(model_id: &str, filename: &str) -> anyhow::Result<PathBu
     let api = build_api()?;
     let path = api.model(model_id.to_string()).get(filename).await?;
     Ok(path)
-}
-
-/// Resolve the correct model cache directory
-/// Handles cases where files might be in subfolders (e.g., "original" folder)
-fn resolve_model_cache_dir(path: &Path, model_name: &str) -> PathBuf {
-    // Check if we're in a subfolder like "original"
-    if let Some(parent) = path.parent() {
-        if let Some(folder_name) = path.file_name() {
-            if folder_name == "original" {
-                // We're in the "original" subfolder, go up one level
-                return parent.to_path_buf();
-            }
-        }
-    }
-
-    // Check if the current path contains the model name components
-    // This helps ensure we're at the right directory level
-    let model_parts: Vec<&str> = model_name.split('/').collect();
-    if model_parts.len() >= 2 {
-        let expected_pattern = format!(
-            "models--{}--{}",
-            model_parts[0].replace("-", "--"),
-            model_parts[1].replace("-", "--")
-        );
-
-        if path.to_string_lossy().contains(&expected_pattern) {
-            // We're already at the correct level
-            return path.to_path_buf();
-        }
-
-        let mut current = path.to_path_buf();
-
-        // First check if current path already contains tokenizer files
-        if current.join("tokenizer.json").exists() || current.join("tokenizer_config.json").exists()
-        {
-            return current;
-        }
-
-        // If not, traverse up to find the model root, then look in snapshots
-        while let Some(parent) = current.parent() {
-            if parent.to_string_lossy().contains(&expected_pattern) {
-                let snapshots_dir = parent.join("snapshots");
-                if snapshots_dir.exists() && snapshots_dir.is_dir() {
-                    if let Ok(entries) = std::fs::read_dir(&snapshots_dir) {
-                        for entry in entries.flatten() {
-                            let snapshot_path = entry.path();
-                            if snapshot_path.is_dir()
-                                && (snapshot_path.join("tokenizer.json").exists()
-                                    || snapshot_path.join("tokenizer_config.json").exists())
-                            {
-                                return snapshot_path;
-                            }
-                        }
-                    }
-                }
-                return parent.to_path_buf();
-            }
-            current = parent.to_path_buf();
-        }
-    }
-
-    path.to_path_buf()
 }
 
 #[cfg(test)]

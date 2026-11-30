@@ -1,0 +1,433 @@
+//! Exercise registration and the production chat route, capturing the exact
+//! prompt ids at a loopback TokenSpeed backend.
+
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "a failed test fixture or request must fail the test"
+)]
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header::CONTENT_TYPE, Request, StatusCode},
+    Router,
+};
+use openai_protocol::model_card::ModelCard;
+use serde_json::{json, Value};
+use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto::GenerateRequest;
+use smg_worker::identity::basic::{RuntimeType, WorkerType};
+use tokio::{process::Command, time::timeout};
+use tower::ServiceExt as _;
+
+use crate::common::{
+    create_test_context,
+    engine_answers::TokenSpeedAnswers,
+    grpc_harness::{grpc_router, grpc_router_config, grpc_worker, serve_engine},
+    scripted_worker::ScriptedWorker,
+    test_app::create_test_app_with_context,
+};
+
+const MODEL: &str = "python-chat-renderer-fixture";
+const CHAT: &str = "/v1/chat/completions";
+const TOKENIZER: &str = r#"{
+    "version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+    "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"decoder":null,
+    "post_processor":{"type":"TemplateProcessing",
+        "single":[{"SpecialToken":{"id":"<bos>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],
+        "pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],
+        "special_tokens":{"<bos>":{"id":"<bos>","ids":[1],"tokens":["<bos>"]}}},
+    "model":{"type":"WordLevel","unk_token":"<unk>","vocab":{
+        "<unk>":0,"<bos>":1,"hello":2,"world":3,"Paris":4,"sunny":5,"weather":6,
+        "hint":7,"generate":8,"closed":9,"first":10,"reused":11,"checkpoint":12,"explicit":13
+    }}
+}"#;
+
+fn checkpoint(custom: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("tokenizer.json"), TOKENIZER).unwrap();
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"gpt2"}"#).unwrap();
+    let mut config = json!({"tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "<unk>"});
+    if custom {
+        config["tokenizer_class"] = json!("FixtureTokenizer");
+        config["auto_map"] =
+            json!({"AutoTokenizer": [null, "tokenization_fixture.FixtureTokenizer"]});
+        for (name, source) in [
+            (
+                "tokenization_fixture.py",
+                include_str!("fixtures/python_chat/tokenization_fixture.py"),
+            ),
+            (
+                "rendering_fixture.py",
+                include_str!("fixtures/python_chat/rendering_fixture.py"),
+            ),
+        ] {
+            fs::write(dir.path().join(name), source).unwrap();
+        }
+    }
+    fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+    dir
+}
+
+async fn gateway(trust_remote_code: bool) -> (Router, Arc<Mutex<Vec<GenerateRequest>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let backend = ScriptedWorker {
+        output_tokens: 0,
+        finish_reasons: vec!["stop"],
+        generation: Default::default(),
+        requests: Arc::clone(&requests),
+    };
+    let port = serve_engine(backend.into_server()).await;
+    let config = grpc_router_config()
+        .regular_mode(vec![])
+        .round_robin_policy()
+        .trust_remote_code(trust_remote_code)
+        .build_unchecked();
+    let context = create_test_context(config).await;
+    let worker = grpc_worker(
+        port,
+        WorkerType::Regular,
+        RuntimeType::TokenSpeed,
+        ModelCard::new(MODEL),
+    )
+    .build();
+    let router = grpc_router(&context, vec![Arc::new(worker)]).await;
+    (
+        create_test_app_with_context(Arc::from(router), context),
+        requests,
+    )
+}
+
+async fn call(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = timeout(Duration::from_secs(30), app.clone().oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+async fn register(app: &Router, source: &Path, template: Option<&Path>) -> Value {
+    let (status, body) = call(
+        app,
+        "POST",
+        "/v1/tokenizers",
+        json!({"name": MODEL, "source": source, "chat_template_path": template}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let accepted: Value = serde_json::from_str(&body).unwrap();
+    let path = format!("/v1/tokenizers/{}/status", accepted["id"].as_str().unwrap());
+    timeout(Duration::from_secs(90), async {
+        loop {
+            let (status, body) = call(app, "GET", &path, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let state: Value = serde_json::from_str(&body).unwrap();
+            if !matches!(state["status"].as_str(), Some("pending" | "processing")) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tokenizer registration should finish")
+}
+
+fn chat(messages: Value) -> Value {
+    json!({"model": MODEL, "messages": messages, "max_tokens": 8, "return_prompt_text": true})
+}
+
+fn user_prompt() -> Value {
+    chat(json!([{"role":"user", "content":"hello"}]))
+}
+
+fn forwarded_ids(requests: &Mutex<Vec<GenerateRequest>>) -> Vec<Vec<u32>> {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .tokenized
+                .as_ref()
+                .expect("tokenized prompt")
+                .input_ids
+                .clone()
+        })
+        .collect()
+}
+
+async fn assert_python_rendering_disabled(source: &Path) {
+    let (app, requests) = gateway(false).await;
+    let state = register(&app, source, None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+    let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(answer.contains("--trust-remote-code"), "{answer}");
+    assert!(forwarded_ids(&requests).is_empty());
+}
+
+#[tokio::test]
+async fn registered_python_renderer_requires_trust() {
+    let dir = checkpoint(true);
+    assert_python_rendering_disabled(dir.path()).await;
+}
+
+/// Run the checkpoint's API directly in a separate interpreter. Cases carry
+/// the expected conversation and kwargs after HTTP normalization.
+async fn reference(source: &Path, cases: Value) -> Vec<Vec<u32>> {
+    let output = Command::new("python3")
+        .args(["-c", r"
+import json
+import sys
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained(sys.argv[1], local_files_only=True, trust_remote_code=True)
+ids = []
+for messages, kwargs in json.loads(sys.argv[2]):
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
+    ids.append(tokenizer.encode(prompt, add_special_tokens=False))
+print(json.dumps(ids))
+"])
+        .arg(source)
+        .arg(cases.to_string())
+        .env("HF_HUB_OFFLINE", "1")
+        .env("TRANSFORMERS_OFFLINE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires python3 with Transformers installed"]
+async fn custom_autotokenizer_renders_chat_requests_and_is_reused() {
+    let dir = checkpoint(true);
+    // A Hub snapshot's symlink targets live in the blob store, where the
+    // module's relative imports do not exist under their source filenames.
+    #[cfg(unix)]
+    let (_snapshot, source) = {
+        let snapshot = tempfile::tempdir().unwrap();
+        let blobs = snapshot.path().join("blobs");
+        let checkout = snapshot.path().join("checkout");
+        fs::create_dir(&blobs).unwrap();
+        fs::create_dir(&checkout).unwrap();
+        for (index, entry) in fs::read_dir(dir.path()).unwrap().enumerate() {
+            let entry = entry.unwrap();
+            let blob = blobs.join(index.to_string());
+            fs::copy(entry.path(), &blob).unwrap();
+            symlink(blob, checkout.join(entry.file_name())).unwrap();
+        }
+        (snapshot, checkout)
+    };
+    #[cfg(not(unix))]
+    let source = dir.path().to_path_buf();
+    let (app, requests) = gateway(true).await;
+    let state = register(&app, &source, None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+    let messages = json!([
+        {"role":"user","content":[{"type":"text","text":"hello"},{"type":"text","text":"world"}]},
+        {"role":"assistant","tool_calls":[{"type":"function","id":"call_1","function":{
+            "name":"weather","arguments":"{\"city\":\"Paris\"}"
+        }}]},
+        {"role":"tool","tool_call_id":"call_1","content":"sunny"}
+    ]);
+    let tools = json!([{"type":"function","function":{
+        "name":"weather","parameters":{"type":"object"}
+    }}]);
+    let mut normalized = messages.clone();
+    normalized[0]["content"] = json!("hello\nworld");
+    normalized[1]["content"] = json!("");
+    normalized[1]["tool_calls"][0]["function"]["arguments"] = json!({"city":"Paris"});
+    let expected = reference(
+        dir.path(),
+        json!([
+            [normalized, {"tools":tools,"marker":"hint","add_generation_prompt":true}],
+            [normalized, {"tools":tools,"marker":"hint","add_generation_prompt":false}]
+        ]),
+    )
+    .await;
+
+    let mut request = chat(messages);
+    request["tools"] = tools;
+    request["tool_choice"] = json!("none");
+    request["chat_template_kwargs"] = json!({"marker":"hint","tokenize":true});
+    let (status, answer) = call(&app, "POST", CHAT, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer.contains("first hello"), "{answer}");
+
+    for (marker, code, detail) in [
+        ("fail", StatusCode::BAD_REQUEST, "fixture renderer refused"),
+        (
+            "non-string",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "must return str, got list",
+        ),
+    ] {
+        let mut bad = request.clone();
+        bad["chat_template_kwargs"]["marker"] = json!(marker);
+        let (status, answer) = call(&app, "POST", CHAT, bad).await;
+        assert_eq!(status, code, "{answer}");
+        assert!(answer.contains(detail), "{answer}");
+    }
+
+    let (status, answer) = call(
+        &app,
+        "POST",
+        CHAT,
+        chat(json!([{"role":"user","content":[{
+            "type":"image_url","image_url":{"url":"https://example.invalid/image.png"}
+        }]}])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(answer.contains("supports text messages only"), "{answer}");
+
+    request["stream"] = json!(true);
+    request["add_generation_prompt"] = json!(false);
+    let (status, answer) = call(&app, "POST", CHAT, request).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(
+        answer.contains("reused hello") && answer.contains("[DONE]"),
+        "{answer}"
+    );
+    assert_eq!(forwarded_ids(&requests), expected);
+    // The trusted renderer is still live in another gateway in this process.
+    assert_python_rendering_disabled(&source).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Transformers and SMG_TEST_PYTHON_CHAT_CHECKPOINT"]
+async fn local_checkpoint_matches_direct_python_render() {
+    let path = PathBuf::from(
+        std::env::var_os("SMG_TEST_PYTHON_CHAT_CHECKPOINT").expect("local checkpoint"),
+    );
+    assert!(path.is_dir(), "{}", path.display());
+    let (app, requests) = gateway(true).await;
+    let state = register(&app, &path, None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+    let messages = json!([{"role":"user","content":"Hello, SMG. 你好 e\u{301}!"}]);
+    let expected = reference(&path, json!([[messages, {"add_generation_prompt":true}]])).await;
+    let (status, answer) = call(&app, "POST", CHAT, chat(messages)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(forwarded_ids(&requests), expected);
+}
+
+#[tokio::test]
+#[ignore = "requires python3 with Transformers installed"]
+async fn inherited_transformers_method_cannot_render_without_a_template() {
+    let dir = checkpoint(false);
+    let (app, requests) = gateway(true).await;
+    let state = register(&app, dir.path(), None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+    let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(
+        answer.contains("no custom apply_chat_template override"),
+        "{answer}"
+    );
+    assert!(forwarded_ids(&requests).is_empty());
+}
+
+#[tokio::test]
+async fn native_v41_still_renders_a_checkpoint_with_python_code() {
+    let dir = checkpoint(true);
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"deepseek_v41"}"#,
+    )
+    .unwrap();
+    let (app, requests) = gateway(false).await;
+    let state = register(&app, dir.path(), None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+    let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer.contains("<｜begin▁of▁sentence｜>"), "{answer}");
+    assert_eq!(forwarded_ids(&requests).len(), 1);
+}
+
+#[tokio::test]
+async fn jinja_keeps_precedence_and_its_errors() {
+    let dir = checkpoint(true);
+    fs::write(
+        dir.path().join("chat_template.jinja"),
+        "checkpoint {{ messages[0].content }}",
+    )
+    .unwrap();
+    let explicit = tempfile::NamedTempFile::new().unwrap();
+    fs::write(explicit.path(), "explicit {{ messages[0].content }}").unwrap();
+    for (template, expected) in [(None, vec![12, 2]), (Some(explicit.path()), vec![13, 2])] {
+        let (app, requests) = gateway(false).await;
+        let state = register(&app, dir.path(), template).await;
+        assert_eq!(state["status"], "completed", "{state}");
+        let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(forwarded_ids(&requests), [expected]);
+    }
+
+    let (app, requests) = gateway(true).await;
+    fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{{ missing_function() }}",
+    )
+    .unwrap();
+    let state = register(&app, dir.path(), None).await;
+    assert_eq!(state["status"], "completed", "{state}");
+    let (status, answer) = call(&app, "POST", CHAT, user_prompt()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert!(
+        answer.contains("chat_template_render_failed") && answer.contains("missing_function"),
+        "{answer}"
+    );
+    assert!(forwarded_ids(&requests).is_empty());
+
+    let (app, _) = gateway(true).await;
+    fs::write(dir.path().join("chat_template.jinja"), "{% if %}").unwrap();
+    let state = register(&app, dir.path(), None).await;
+    assert_eq!(state["status"], "failed", "{state}");
+    assert!(
+        state["message"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to add template"),
+        "{state}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("tiktoken.model"), "YQ== 0\n").unwrap();
+    fs::write(
+        dir.path().join("chat_template.json"),
+        r#"{"chat_template":[]}"#,
+    )
+    .unwrap();
+    let (app, _) = gateway(false).await;
+    let state = register(&app, dir.path(), None).await;
+    assert_eq!(state["status"], "failed", "{state}");
+    assert!(
+        state["message"]
+            .as_str()
+            .unwrap()
+            .contains("chat_template.json does not contain a valid template"),
+        "{state}"
+    );
+}

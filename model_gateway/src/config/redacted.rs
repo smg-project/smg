@@ -125,6 +125,7 @@ const PLAIN: &[&str] = &[
     "model_path",
     "tokenizer_path",
     "chat_template",
+    "trust_remote_code",
     "model_aliases",
     "disable_tokenizer_autoload",
     "parser",

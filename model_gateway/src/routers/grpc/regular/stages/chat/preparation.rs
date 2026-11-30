@@ -167,38 +167,39 @@ pub(crate) async fn prepare_chat_like(
         ctx.state.provider = Some(provider);
 
         // Step 1: Process messages and apply chat template
-        let (processed_messages, prompt_encoding) =
-            match utils::process_chat_messages_with_placeholders(
-                &body_ref,
-                &*tokenizer,
-                media.placeholders(),
-                media_order,
-                provider,
-            ) {
-                Ok(msgs) => msgs,
-                Err(e) => {
-                    // Only a refusal typed as the request's own is the
-                    // client's to fix: one WARN with the cause, the answer
-                    // marked reported. Every other failure (a tokenizer with
-                    // no chat template, a render the template did not refuse
-                    // itself) keeps ERROR and stays unmarked; among them the
-                    // failure that is the template's own whatever the request
-                    // holds is answered in the server's class
-                    // (`PromptError::answer`).
-                    let refused = e.is_refusal();
-                    if refused {
-                        warn!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
-                    } else {
-                        error!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
-                    }
-                    let answer = e.answer();
-                    return Err(if refused {
-                        utils::reported(answer)
-                    } else {
-                        answer
-                    });
+        let (processed_messages, prompt_encoding) = match utils::render_chat_messages(
+            &body_ref,
+            &*tokenizer,
+            media.placeholders(),
+            media_order,
+            provider,
+        )
+        .await
+        {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                // Only a refusal typed as the request's own is the
+                // client's to fix: one WARN with the cause, the answer
+                // marked reported. Every other failure (a tokenizer with
+                // no chat template, a render the template did not refuse
+                // itself) keeps ERROR and stays unmarked; among them the
+                // failure that is the template's own whatever the request
+                // holds is answered in the server's class
+                // (`PromptError::answer`).
+                let refused = e.is_refusal();
+                if refused {
+                    warn!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
+                } else {
+                    error!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
                 }
-            };
+                let answer = e.answer();
+                return Err(if refused {
+                    utils::reported(answer)
+                } else {
+                    answer
+                });
+            }
+        };
 
         // Steps 2 and 3: the prompt tokenized the way its renderer said to,
         // the media anchors checked, the media processed or kept as

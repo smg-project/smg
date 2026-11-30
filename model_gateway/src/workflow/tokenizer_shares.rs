@@ -140,11 +140,15 @@ pub(super) struct TokenizerShares {
     slots: DashMap<FilesRead, Slot>,
 }
 
-/// The gateway's shares: one table a process, as a tokenizer is the same
-/// whichever registry holds it.
-pub(super) fn shares() -> &'static TokenizerShares {
-    static SHARES: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
-    &SHARES
+/// Share a tokenizer across registries with the same remote-code policy.
+pub(super) fn shares(trust_remote_code: bool) -> &'static TokenizerShares {
+    static TRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
+    static UNTRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
+    if trust_remote_code {
+        &TRUSTED
+    } else {
+        &UNTRUSTED
+    }
 }
 
 impl TokenizerShares {

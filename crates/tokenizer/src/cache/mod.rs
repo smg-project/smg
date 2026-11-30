@@ -37,6 +37,7 @@ use crate::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
+    python_chat::PythonChatRenderer,
     traits::{
         AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
         IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer,
@@ -503,6 +504,10 @@ impl Tokenizer for CachedTokenizer {
 
     fn response_template(&self) -> Option<&serde_json::Value> {
         self.inner.response_template()
+    }
+
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.inner.python_chat_renderer()
     }
 
     fn apply_chat_template(
