@@ -1,5 +1,5 @@
 //! Validation of a [`PolicySpec`]: the checks of the view, the index map,
-//! the signals and each binding with its rules, and the document's four
+//! the signals, the plugins and each binding with its rules, and the document's four
 //! functions that run them and build the engine: [`PolicySpec::validate`],
 //! [`PolicySpec::validate_with`], [`PolicySpec::validate_in`] and
 //! [`PolicySpec::built`]. The checks of one profile's stages are in
@@ -14,14 +14,15 @@ use std::{
 use self::profile::check_profile;
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
-    IndexSpec, Match, Needs, OverloadSpec, Override, PlanName, PolicySpec, RoutingKeySpec,
-    RulePlaced, SessionsSpec, ShadowSpec, SignalSpec, SpecError, ViewSpec, API_VERSION,
-    DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES,
-    MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME,
-    MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
+    IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
+    PolicySpec, ProfileSpec, RoutingKeySpec, RulePlaced, SessionsSpec, ShadowSpec, SignalSpec,
+    SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES,
+    MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS,
+    MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
     engine::{
+        decision::KEPT,
         framework::{Binding, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
@@ -32,7 +33,7 @@ use crate::{
     },
     stages::{
         cost_terms::{signal_named, CostTerm},
-        registry::StageRegistry,
+        registry::{PluginHold, StageRegistry},
     },
 };
 
@@ -415,14 +416,90 @@ impl Deferred {
     }
 }
 
+/// A plugin the document names, as its profiles' stages are built: the
+/// failure word its entry writes, and this build's one hold on the plugin.
+struct NamedHold {
+    failure: PluginFailure,
+    hold: Box<dyn PluginHold>,
+}
+
+/// The `plugins` block's checks, each refused by its path, and this build's
+/// hold on each plugin the block names. A name is one the catalog holds a
+/// loaded plugin under, and none the engine refuses requests under. A
+/// profile names a plugin at one place, and some profile names each entry.
+/// `closed` is refused for a plugin that a profile names as a scorer: a
+/// scorer scores flat under either word, so the word would close nothing.
+/// A plugin whose row lists lifecycle events is refused where the document
+/// names it under `filter` alone: a filter's stage is told no event, so the
+/// plugin would hear none of what its row lists.
+fn check_plugins<'a>(
+    plugins: &'a BTreeMap<String, NamedPlugin>,
+    profiles: &BTreeMap<String, ProfileSpec>,
+    catalog: &StageRegistry,
+) -> Result<BTreeMap<&'a str, NamedHold>, SpecError> {
+    let mut holds = BTreeMap::new();
+    for (name, entry) in plugins {
+        let refused = |field, reason| SpecError::Plugin {
+            name: name.clone(),
+            field,
+            reason,
+        };
+        let Some(hold) = catalog.plugin_hold(name) else {
+            let reason = "no plugin of that name is loaded in this process";
+            return Err(refused("", reason));
+        };
+        if KEPT.contains(&name.as_str()) {
+            let reason =
+                "a name the engine refuses requests under: load the plugin under another name";
+            return Err(refused("", reason));
+        }
+        let (mut named, mut scores, mut picks) = (false, false, false);
+        for (profile, p) in profiles {
+            let at = |list: &str, i: usize| format!("profiles.{profile}.{list}[{i}]");
+            let filters = p.filter.iter().enumerate();
+            let filters = filters.filter(|(_, stage)| stage.name() == name);
+            let scorers = p.score.iter().enumerate();
+            let scorers = scorers.filter(|(_, stage)| stage.name() == name);
+            let pick = (p.pick.name() == name).then(|| format!("profiles.{profile}.pick"));
+            let mut places = filters
+                .map(|(i, _)| at("filter", i))
+                .chain(scorers.map(|(i, _)| at("score", i)))
+                .chain(pick);
+            named |= places.next().is_some();
+            if let Some(path) = places.next() {
+                let what = "a plugin at two places of one profile";
+                return Err(SpecError::NotInBuild { path, what });
+            }
+            scores |= p.score.iter().any(|stage| stage.name() == name);
+            picks |= p.pick.name() == name;
+        }
+        if !named {
+            return Err(refused("", "no profile names this plugin"));
+        }
+        if scores && entry.failure == PluginFailure::Closed {
+            let reason = "a scorer's plugin scores flat when it fails; `closed` holds for a filter or a picker";
+            return Err(refused(".failure", reason));
+        }
+        if hold.listens() && !(scores || picks) {
+            let reason = "the plugin hears lifecycle events, and this spec names it under `filter` alone, where it is told none";
+            return Err(refused("", reason));
+        }
+        let failure = entry.failure;
+        holds.insert(name.as_str(), NamedHold { failure, hold });
+    }
+    Ok(holds)
+}
+
 /// What a document's stages are built from: the catalog that makes them,
 /// the view's reading of a report, which a factory's build context hands
-/// out, and the document's signals, resolved, which it answers from.
+/// out, the document's signals, resolved, which it answers from, and the
+/// plugins the document names.
 #[derive(Clone, Copy)]
 struct StageInputs<'a> {
     catalog: &'a StageRegistry,
     reports: LoadReportReader,
     signals: &'a [SignalColumn],
+    plugins: &'a BTreeMap<&'a str, NamedHold>,
 }
 
 /// What a binding's checks read beside the binding.
@@ -1380,6 +1457,7 @@ impl PolicySpec {
         check_view(&self.view, denied_headers)?;
         check_index(&self.index, &self.view)?;
         check_signals(&self.signals)?;
+        let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
         let mut depth = HashDepths::default();
@@ -1408,6 +1486,7 @@ impl PolicySpec {
             catalog,
             reports: LoadReportReader::new(build.max_report_age_ms()),
             signals: &signal_columns,
+            plugins: &plugins,
         };
         // The profiles that read who holds a prompt, counted where a
         // binding matches by a fact of the request.

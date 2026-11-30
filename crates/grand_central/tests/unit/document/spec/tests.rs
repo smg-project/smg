@@ -874,10 +874,10 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
     assert!(!serialized.contains("kind"), "{serialized}");
 
     let err = parse_error(
-        r#"{ "apiVersion": "smg.policy/v1", "plugins": [],
+        r#"{ "apiVersion": "smg.policy/v1", "stages": [],
           "profiles": { "p": { "pick": "random" } } }"#,
     );
-    assert!(err.contains("unknown field `plugins`"), "{err}");
+    assert!(err.contains("unknown field `stages`"), "{err}");
     let err = parse_error(
         r#"{ "apiVersion": "smg.policy/v1",
           "profiles": { "p": { "pick": "random" } },
@@ -3812,6 +3812,7 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
         across_ranks: AcrossRanks::default(),
     };
     let signals = BTreeMap::from([("held".to_owned(), held)]);
+    let plugins = BTreeMap::from([("named".to_owned(), NamedPlugin::default())]);
     let mut profiles = base.profiles.clone();
     let profile = profiles.values().next().expect("a profile").clone();
     profiles.insert("another".to_owned(), profile);
@@ -3865,6 +3866,13 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
             "plans",
             PolicySpec {
                 plans,
+                ..base.clone()
+            },
+        ),
+        (
+            "plugins",
+            PolicySpec {
+                plugins,
                 ..base.clone()
             },
         ),

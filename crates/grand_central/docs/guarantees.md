@@ -319,6 +319,9 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 - A profile keeps its stages where its name and its block are the same in both specs, and so are the spec's `signals` and its `view`.
 - One difference of the `view` keeps them too: another header list. No stage is built from that list.
 - A stage that reads a header by a place its host wrote is kept as it stands: it reads that place of the new list.
+- A profile that names a plugin keeps its stages where the plugin's entry under `plugins` is the same in both specs too. A changed entry builds anew the profiles that name its plugin, and no other.
+- A plugin hears a lease's words through one stage: its first `score` or `pick` place, with the profiles taken in name order.
+- Where an apply builds that stage anew, the new stage of the plugin's name hears on: the plugin hears a lease issued before the apply to its end. A kept profile that names the plugin elsewhere forwards none.
 
 **A profile built anew.**
 

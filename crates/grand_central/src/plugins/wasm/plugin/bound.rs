@@ -37,7 +37,7 @@ use crate::{
         framework::{self, DecisionScope, TieBand},
         view::{Candidate, Phase, PoolFacts, RequestFacts},
     },
-    plugins::shared::{BoundPlugin, Budget, Fallback, HalfOpen},
+    plugins::shared::{BoundPlugin, Budget, Fallback, HalfOpen, Loaded},
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
     Draw,
 };
@@ -211,6 +211,25 @@ impl Binder {
             opens: ThreadLocal::new(),
             observer_taken: Arc::clone(&self.observer_taken),
         })
+    }
+}
+
+/// The plugin as a stage catalog takes it: a document names it by the name
+/// its row gave it, and each engine build takes one binder of it.
+impl Loaded for Plugin {
+    type Bound = PluginBinding;
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn observes(&self) -> EventSet {
+        Plugin::observes(self)
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PluginBinding>> {
+        let binder = self.binder();
+        Box::new(move || binder.bind())
     }
 }
 

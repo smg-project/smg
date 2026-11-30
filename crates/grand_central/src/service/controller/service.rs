@@ -1063,7 +1063,7 @@ fn verdict(
             issues: vec![proto::SpecIssue {
                 field_path: rejected.field_path(),
                 message: rejected.to_string(),
-                plugin: String::new(),
+                plugin: rejected.plugin().to_owned(),
             }],
             read_only,
             ..proto::ApplyResult::default()

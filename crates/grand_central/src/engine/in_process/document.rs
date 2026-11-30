@@ -345,8 +345,9 @@ impl InForce {
     ///
     /// It is written for an earlier generation alone. Asked the document's
     /// own generation or one above it, it answers every stage the document
-    /// kept and no stage it built: a caller that may hold such a lease
-    /// tests the number first (`InForce::hearing`).
+    /// kept, and of a stage it built no more than the part that hears on:
+    /// a caller that may hold such a lease tests the number first
+    /// (`InForce::hearing`).
     ///
     /// [`Engine::stood_by`]: crate::engine::Engine::stood_by
     #[inline]
@@ -762,6 +763,10 @@ impl InProcess {
     /// No stage is built from that list. A stage that reads a header by a
     /// place its host wrote is kept as it stands, and reads that place of
     /// the new list.
+    ///
+    /// A profile that names a plugin is built from the plugin's entry
+    /// under `plugins` too: a changed entry builds anew the profiles that
+    /// name its plugin, and no other.
     ///
     /// A profile is built anew too where one of its stages, built again,
     /// says otherwise of itself than the standing one. That is other words
