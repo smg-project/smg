@@ -228,6 +228,9 @@ pub struct Live<'a> {
     /// Whether nobody reads the best rows of the decision's trace
     /// ([`Self::unread`]).
     unread: bool,
+    /// Whether the decision's caller reads its first target and no other
+    /// ([`Self::first_alone`]).
+    first_alone: bool,
     /// The list's own word, where the decision is over one list
     /// ([`Self::turning`]).
     word: Option<&'a AtomicU64>,
@@ -274,6 +277,7 @@ impl<'a> Live<'a> {
             counted_key: session_key.filter(|_| needs.session_in_flight),
             sessions: needs.active_sessions,
             unread: false,
+            first_alone: false,
             word: None,
             rest: false,
         }
@@ -336,6 +340,21 @@ impl<'a> Live<'a> {
     pub(crate) fn turning(self, word: &'a AtomicU64) -> Self {
         Self {
             word: Some(word),
+            ..self
+        }
+    }
+
+    /// These reads for a decision whose caller reads its first target and
+    /// no other, where `first_alone`: the engine's own call on its first
+    /// ask, of a request that states no rule of its route, where nobody
+    /// reads the decision's best rows ([`Self::unread`]) and the document
+    /// names no shadow. The front that runs the decision states the word
+    /// to the engine's scratch ([`Scratch::first_alone`]), which the
+    /// borrow of the thread's buffers hands it cleared.
+    #[must_use]
+    pub(crate) fn first_alone(self, first_alone: bool) -> Self {
+        Self {
+            first_alone,
             ..self
         }
     }
@@ -1836,7 +1855,9 @@ thread_local! {
 /// A live decision and the shadow profile decided behind it on this
 /// borrow share the word: the front states it once, for both. Its word on
 /// the rows written whole is taken back here too ([`Scratch::whole`]): a
-/// front states it behind its write, for the decisions of this borrow.
+/// front states it behind its write, for the decisions of this borrow. So
+/// is the word of a caller that reads a decision's first target alone
+/// ([`Live::first_alone`]), which no front states beside a shadow.
 #[inline]
 fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
     // The key's own call hands out the pointer alone: what a decision
@@ -1848,6 +1869,7 @@ fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
         return decide(&mut Buffers::default());
     };
     buffers.scratch.unread(false);
+    buffers.scratch.first_alone(false);
     buffers.scratch.no_whole();
     decide(&mut buffers)
 }

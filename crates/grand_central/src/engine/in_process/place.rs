@@ -32,8 +32,8 @@
 //! ([`PlaceRequest::admits`]). Where no target of a decision can be sent
 //! to, the engine decides again with the workers it could not send to
 //! excluded, three decisions a call ([`ASKS`]), and one more behind a
-//! first decision that named one worker of a ring alone
-//! ([`Call::alone`]). Behind the first decision
+//! first decision that named fewer than four workers, a ring's first or
+//! those a rank left in front ([`Call::alone`]). Behind the first decision
 //! none of whose targets can be sent to, the later decisions of a request
 //! that states a rule are held to the workers the rule takes
 //! ([`hold_to_rule`]): those of a single request's list, and those of each
@@ -765,10 +765,12 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// [`Self::reads_first_target_alone`], asked where a ring's walk is
-    /// then named its first target alone ([`super::keys::decide`]). A
+    /// then named its first target alone ([`super::keys::decide`]), and
+    /// where a single request's decision is then named the rows a rank
+    /// left in front, down to one ([`super::single::decide`]). A
     /// `true` is kept with the call ([`Call::alone`]): an ask that names
-    /// one worker where every other names four is none of the call's
-    /// three.
+    /// fewer than four workers where every other names four is none of
+    /// the call's three.
     pub(super) fn names_first_target_alone(&self) -> bool {
         match self.of_call {
             Some(call) if self.reads_first_target_alone() => {
@@ -2022,8 +2024,9 @@ fn hold_to_rule(
 /// workers the call could not send to. An ask is one decision of the call
 /// and the walk of its targets. The two later asks of a request that
 /// states a rule are made among the workers the rule takes
-/// ([`hold_to_rule`]). A first ask that was named one target alone is none
-/// of them: three asks follow the one worker it names ([`Call::alone`]).
+/// ([`hold_to_rule`]). A first ask that was named fewer than four targets
+/// under its request's word is none of them: three asks follow the workers
+/// it names ([`Call::alone`]).
 const ASKS: usize = 3;
 
 /// The workers of its pair a call is held to, at the places its request's
@@ -2099,12 +2102,13 @@ pub(super) struct Call {
     whole: OnceCell<Option<PromptHashes>>,
     /// The asks of the call that took no target.
     spent: usize,
-    /// Whether the call's first ask was named one target alone: written
-    /// by that ask's request, where a ring's walk is so named
-    /// ([`Made::names_first_target_alone`]). Where that ask took no target
-    /// and named one worker, it is none of the call's asks
-    /// ([`Self::again`]): the call reaches no fewer workers than three
-    /// asks of four do.
+    /// Whether the call's first ask may be named fewer targets than four:
+    /// written by that ask's request, where a ring's walk is named its
+    /// first target alone and where a rank may leave rows in front, down
+    /// to one ([`Made::names_first_target_alone`]). Where that ask took no
+    /// target and named fewer than four workers, it is none of the call's
+    /// asks ([`Self::again`]): the call reaches no fewer workers than
+    /// three asks of four do.
     alone: Cell<bool>,
     /// The places of the list whose worker the route's rule takes
     /// ([`PlaceRequest::admits`]), ascending, each once, from the first
@@ -2191,11 +2195,16 @@ impl Call {
     /// place, and a request whose first ask takes a target pays for no
     /// other.
     ///
-    /// A first ask that was named one target alone ([`Self::alone`]) is
-    /// none of those asks: [`ASKS`] asks follow the one worker it named.
-    /// Where the walk so named left its request to the whole decision,
-    /// that decision named its own targets, and the ask is one of the
-    /// call's.
+    /// A first ask that was named fewer than four targets under its
+    /// request's word ([`Self::alone`]) is none of those asks: [`ASKS`]
+    /// asks follow the workers it named, a ring's first or the one to
+    /// three a rank left in front. That is one ask more, and fifteen
+    /// workers a call at most. Where the walk so named left its request
+    /// to the whole decision, or a rank left four rows in front or none,
+    /// that decision named four, and the ask is one of the call's. A
+    /// whole decision that named fewer than four workers, every row it
+    /// had, is none of them either: the asks behind it have no other
+    /// worker to name.
     #[cold]
     pub(super) fn again<'a>(
         &mut self,
@@ -2203,7 +2212,7 @@ impl Call {
     ) -> Result<Placement<'a>, Unplaced> {
         // Behind its first ask a call has missed the targets that ask
         // named, and no other worker.
-        if self.spent == 0 && self.missed.len() > 1 {
+        if self.spent == 0 && self.missed.len() >= MAX_TARGETS {
             self.alone.set(false);
         }
         self.spent += 1;

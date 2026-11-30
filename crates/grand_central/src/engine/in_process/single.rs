@@ -497,9 +497,23 @@ pub(super) fn decide(
     // issue are the two readers of the best rows of its trace.
     let document = own.document;
     let read = document.samples || document.takes(EventKind::Issued);
+    let unread = late.is_some() && !read;
+    // On its first ask that call reads the decision's first target and no
+    // other, for a request that states no rule of its route
+    // ([`Made::names_first_target_alone`], which keeps the word with the
+    // call): it sends to that target or decides again, and an ask named
+    // fewer than four workers is none of the call's three, as a ring's
+    // walk named one is none. The document says once whether such a
+    // decision may be answered the rows a rank left in front
+    // ([`InForce::fronts_first_asks`]): one of its profiles decides by
+    // rank, nobody reads its decisions and it names no shadow. Under any
+    // other document the word costs this one test.
+    let first_alone =
+        document.fronts_first_asks && late.is_some_and(Made::names_first_target_alone);
     let live = records::Live::at(spec.engine(), &own.clock, now, loads, key)
         .turning(&members.rotation.0)
-        .unread(late.is_some() && !read);
+        .unread(unread)
+        .first_alone(first_alone);
     // A retry leaves every worker of the engines it tried: over a list
     // where an engine holds several, its facts name them all.
     let decision = if facts.tried.is_empty() || !records.has_ranks() {

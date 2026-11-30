@@ -366,7 +366,14 @@ pub trait Scorer: Lifecycle + Debug {
     /// rounds together are ordered there, where the whole pass draws among
     /// them. A draw's rows are scored among themselves
     /// ([`Self::row_wise`]) and a front's are not: a scorer whose order of
-    /// two rows turns on which rows it is asked of says no. The default is
+    /// two rows turns on which rows it is asked of says no. A front may be
+    /// one row: a caller that reads a decision's first target and no other
+    /// is answered by the rows in front, however few. Where one row stands
+    /// in front for such a caller, a scorer that answers yes is asked of no
+    /// row: it says no tie band of that decision, nor that it must be asked
+    /// whole. So a yes promises that an ask left out turns none of the
+    /// scorer's later answers: what its [`Self::score`] writes, a later ask
+    /// writes again before it reads, or it writes nothing. The default is
     /// no, and behind a rank such a stage is asked of every row.
     fn front_wise(&self) -> bool {
         false
@@ -434,8 +441,10 @@ pub trait Scorer: Lifecycle + Debug {
     /// and are at most half of the rows it was asked of, where each of those
     /// stages orders nothing or answers for a front alone
     /// ([`Self::front_wise`]), and where at most one of them that is no rank
-    /// orders the rows. A stage that cannot promise its levels says nothing,
-    /// the default.
+    /// orders the rows. For a caller that reads the decision's first target
+    /// and no other, one row at the ceiling is such a front, and the rows in
+    /// front are the decision's targets. A stage that cannot promise its
+    /// levels says nothing, the default.
     fn spread(&self) -> ScoreSpread {
         ScoreSpread::Any
     }
@@ -663,6 +672,10 @@ pub const DRAW_FROM: usize = 16;
 /// eight rows 67 instructions, and 1.04 to 1.09 of the whole pass by time.
 /// The size is the draw's ([`DRAW_FROM`]): a decision reads one floor for
 /// both.
+///
+/// The engine's own call is asked by rank under this size too on its first
+/// ask, where it reads the decision's first target and no other: one row in
+/// front is then a front, and spares the stages behind every other row.
 pub const RANK_FROM: usize = DRAW_FROM;
 
 // A decision compares the pool's size with one floor for the draw and the
@@ -816,7 +829,9 @@ pub trait Picker: Lifecycle + Debug {
     /// handed and reads no row behind them. A profile's ranks may then hand
     /// it the rows they put in front alone, with the sums every stage gave
     /// them: each row behind lies under every row in front by more than
-    /// the tie band. The default is no: a picker may read
+    /// the tie band. One row in front for a caller that reads the
+    /// decision's first target and no other is that target, and is handed
+    /// to no picker. The default is no: a picker may read
     /// every score, so its profile asks every row every stage. The engine
     /// reads it once per profile when it is built.
     fn front_wise(&self) -> bool {
@@ -1470,6 +1485,10 @@ struct Buffers {
     /// Whether nobody reads the best rows of a trace made with these
     /// buffers: the word a front states to the scratch.
     unread: bool,
+    /// Whether the caller of a decision made with these buffers reads its
+    /// first target and no other: the word a front states to the scratch
+    /// ([`Scratch::first_alone`]).
+    first_alone: bool,
     /// What a front said of the rows it wrote whole, for the decisions it
     /// asks over them with these buffers ([`Scratch::whole`]).
     whole: WholeRows,
@@ -1795,6 +1814,7 @@ impl Buffers {
         candidates: &[Candidate],
         compared: usize,
     ) -> (TieBand, usize) {
+        let least = self.least_front();
         combine_ranked(
             profile,
             order,
@@ -1804,7 +1824,22 @@ impl Buffers {
             &mut self.scores,
             &mut self.stage,
             &mut self.before_soft,
+            least,
         )
+    }
+
+    /// The fewest rows a rank puts in front of a decision made with these
+    /// buffers: as many as fill a decision's targets, and one where the
+    /// decision's caller reads its first target and no other
+    /// ([`Scratch::first_alone`]). The rows in front are that caller's
+    /// targets, however few.
+    #[inline(always)]
+    const fn least_front(&self) -> usize {
+        if self.first_alone {
+            1
+        } else {
+            MAX_TARGETS
+        }
     }
 
     /// The `few` rows a decision by rank left in front, and their sums in
@@ -1908,6 +1943,23 @@ impl Scratch {
     #[inline(always)]
     pub(crate) fn unread(&mut self, unread: bool) {
         self.single.set_unread(unread);
+    }
+
+    /// States whether the caller of a single decision made with this
+    /// scratch from here on reads the decision's first target and no
+    /// other: the engine's own call on its first ask, which sends to that
+    /// target or decides again, of a request that states no rule of its
+    /// route, where nobody reads the decision's best rows
+    /// ([`Self::unread`]) and its document names no shadow. A whole pass
+    /// then asks its stages by rank where the profile's ranks may put rows
+    /// in front, and a front holds one row or more
+    /// ([`Buffers::least_front`]). The word stands until it is stated
+    /// again, and the borrow of a thread's buffers takes it back where it
+    /// begins.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn first_alone(&mut self, first_alone: bool) {
+        self.single.first_alone = first_alone;
     }
 
     /// States what a front wrote of the rows it hands this scratch's
@@ -2190,9 +2242,18 @@ fn as_said(spread: ScoreSpread, said: ScoreFront, stage: &[f32]) -> bool {
 /// ranks' room, and anywhere else, every row is asked on from the rank
 /// that parted them, and the scores are the weighted sum's to the bit: a
 /// row's sum is taken in the stages' order either way.
+///
+/// `least` is the fewest rows a front holds ([`Buffers::least_front`]): as
+/// many as fill a decision's targets, or one for a caller that reads the
+/// decision's first target and no other. For that caller a rank that says
+/// nothing of its rows, as the affinity stages say nothing of rows a host
+/// named, has its word read off its scores ([`ScoreFront::of`]). One row
+/// in front is the decision where the ranks' own tie band lies inside
+/// their room: no stage behind its rank is asked of it, and it holds the
+/// sum the ranks gave it.
 #[expect(
     clippy::too_many_arguments,
-    reason = "combine's inputs, the build's word and the list of the rows in front"
+    reason = "combine's inputs, the build's word, the list of the rows in front and a front's least count"
 )]
 fn combine_ranked(
     profile: &Profile,
@@ -2203,6 +2264,7 @@ fn combine_ranked(
     scores: &mut Vec<f32>,
     stage: &mut Vec<f32>,
     tied: &mut Vec<u32>,
+    least: usize,
 ) -> (TieBand, usize) {
     let rows = kept.len();
     scores.clear();
@@ -2252,6 +2314,11 @@ fn combine_ranked(
             stage_band = weighted.scorer.score(facts, candidates, kept, stage);
             said = ScoreFront::Unsaid;
         }
+        if said == ScoreFront::Unsaid && least < MAX_TARGETS {
+            // The word of a rank that says none of these rows, read off
+            // its scores: one row at its ceiling answers such a caller.
+            said = ScoreFront::of(weighted.scorer.spread(), stage);
+        }
         debug_assert!(
             as_said(weighted.scorer.spread(), said, stage),
             "{} said {said:?} of scores that read otherwise",
@@ -2273,7 +2340,7 @@ fn combine_ranked(
         ScoreFront::Alike => scores.fill(held),
         ScoreFront::At(n)
             if order.fronts(i - 1)
-                && n as usize >= MAX_TARGETS
+                && n as usize >= least
                 && n as usize * 2 <= rows
                 && i < stages.len() =>
         {
@@ -2297,6 +2364,12 @@ fn combine_ranked(
             }
             // A scorer that counted wrong puts nobody in front.
             if next == n {
+                if n == 1 && band <= order.room {
+                    // One row in front, which only a caller that reads the
+                    // first target alone is handed: the decision. Nothing
+                    // a stage says of one row orders it, so none is asked.
+                    return (TieBand(band), 1);
+                }
                 let decided = combine_few(
                     profile, order, facts, candidates, kept, scores, stage, tied, n, i, norm, band,
                 );
@@ -2484,11 +2557,10 @@ fn fewer(stage: &[f32], tied: &mut [u32], sums: &mut [f32], few: usize, front: u
 
 /// The single plan's whole pass for a profile whose leading stages are
 /// ranks ([`Order`]): the filter half as [`run_single`] runs it, then the
-/// scoring half with the stages asked by rank ([`combine_ranked`]). Where
-/// rows stand in front they fill the targets, and the picker compares them
-/// alone. A keyed request under a sessions rule never comes here: it is the
-/// rule's, in [`Engine::decide`]. Nor does an encode item, whose pass is its
-/// own ([`run_encode`]), nor a request the profile's picker draws for.
+/// scoring half with the stages asked by rank ([`rank_survivors`]). A keyed
+/// request under a sessions rule never comes here: it is the rule's, in
+/// [`Engine::decide`]. Nor does an encode item, whose pass is its own
+/// ([`run_encode`]), nor a request the profile's picker draws for.
 ///
 /// Out of line, so a decision of a profile without ranks keeps the engine's
 /// decision path as it was.
@@ -2502,14 +2574,39 @@ fn run_ranked(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
-    // The profile and its ranks are read here, by the index, as a draw
-    // reads its profile and its fold.
-    let at = usize::from(index);
-    let (profile, order) = (&engine.profiles[at], engine.orders[at]);
+    // The profile is read here, by the index, as a draw reads its profile
+    // and its fold.
+    let profile = &engine.profiles[usize::from(index)];
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
         return single_emptied(index, facts, pool, candidates, emptied_by, buf);
     }
+    rank_survivors(engine, index, facts, pool, candidates, buf)
+}
+
+/// The scoring half of a decision by rank, over the survivors its filter
+/// half left in `buf.kept`: the stages asked by rank ([`combine_ranked`]),
+/// the picker, then the trace. Where rows stand in front they are the
+/// targets, and the picker compares them alone: four or more of them, or
+/// one or more for a caller that reads the decision's first target and no
+/// other ([`Buffers::least_front`]). One row in front is that caller's one
+/// target, and is handed to no picker. The whole pass asks it for that
+/// caller under the ranks' floor too ([`run_whole_first`]).
+///
+/// Out of line: the whole pass of any other decision holds nothing of
+/// this.
+#[inline(never)]
+fn rank_survivors(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+) -> Decision {
+    // The profile and its ranks are read here, by the index.
+    let at = usize::from(index);
+    let (profile, order) = (&engine.profiles[at], engine.orders[at]);
     let narrowed = profile.picker.narrow(facts, candidates, &mut buf.kept);
     let compared = narrowed.compared.min(buf.kept.len());
     let alternates = narrowed.alternates.min(buf.kept.len() - compared);
@@ -2525,9 +2622,13 @@ fn run_ranked(
             band,
             &mut targets,
         );
+    } else if few == 1 {
+        // One row in front is the decision: no picker orders one row.
+        let row = buf.before_soft[0];
+        targets.push(target_of(&candidates[row as usize]));
     } else {
-        // The rows in front fill the targets: the picker compares them
-        // alone, by the sums every stage gave them.
+        // The rows in front are the targets: the picker compares them
+        // alone, by the sums the stages asked of them gave.
         let (asked, sums) = buf.front(few);
         profile
             .picker
@@ -3528,6 +3629,12 @@ fn run_single(
 /// their set: where the overload veto empties the pool, the all-vetoed
 /// rule's pass with that veto lifted asks it ([`vetoed::emptied`]).
 ///
+/// A caller that reads the decision's first target and no other
+/// ([`Scratch::first_alone`]) has a door of its own ([`run_whole_first`]),
+/// and the pass's callers ask the scratch's word between the two
+/// ([`run_whole_for_caller`]): this door holds nothing of that caller. Both
+/// doors run one body ([`whole_pass`]).
+///
 /// Out of line: the decision's entry holds nothing of the pass. By count,
 /// inlined there the pass read 27 instructions fewer over 8 rows, and a
 /// decision of any other kind 7 to 9 more.
@@ -3537,9 +3644,105 @@ fn run_whole(
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    whole_pass(engine, index, facts, pool, set, cx, buf, false)
+}
+
+/// The whole pass by the door its caller's word names: [`run_whole_first`]
+/// for a caller that reads the decision's first target and no other
+/// ([`Scratch::first_alone`]), and [`run_whole`] for any other. The word is
+/// asked first: no front states it for a decision anybody reads further,
+/// which pays that one test.
+///
+/// In line where the decision's entry asks the pass: by count, with the
+/// word asked inside the plain door a whole decision of any other caller
+/// read 12 instructions more over 8 rows, and 3 with it asked here. A
+/// draw that widens to the pass asks through a call
+/// ([`run_whole_behind_draw`]).
+#[inline(always)]
+fn run_whole_for_caller(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    if buf.first_alone {
+        return run_whole_first(engine, index, facts, pool, set, cx, buf);
+    }
+    run_whole(engine, index, facts, pool, set, cx, buf)
+}
+
+/// [`run_whole_for_caller`] as a call, for a draw that widens to the whole
+/// pass ([`run_drawn`]): the draw's own answer runs none of it. By count,
+/// with the word asked in line there a decision its draw answers read 4
+/// instructions more.
+#[inline(never)]
+fn run_whole_behind_draw(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    run_whole_for_caller(engine, index, facts, pool, set, cx, buf)
+}
+
+/// The whole pass of a caller that reads the decision's first target and
+/// no other ([`Scratch::first_alone`]). It is answered by rank at any pool
+/// size, where the profile's ranks may put rows in front and every row
+/// holds a report ([`reports_stand`]), as the ranked pass asks from its
+/// floor up ([`RANK_FROM`]): the scoring half asks the stages by rank
+/// behind either filter half ([`rank_survivors`]), and one row in front is
+/// its answer. Under any other profile, and over a pool with a row that
+/// holds no report, its pass is the plain one.
+///
+/// Out of line: by count, with these conditions asked inside the plain
+/// door, a whole decision of any other caller read 21 instructions more
+/// over 8 rows.
+#[inline(never)]
+fn run_whole_first(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    let at = usize::from(index);
+    let by_rank = engine.marks[at].ranked()
+        && engine.orders[at].fronts != 0
+        && reports_stand(engine, facts, pool, set.candidates);
+    whole_pass(engine, index, facts, pool, set, cx, buf, by_rank)
+}
+
+/// The body of the whole pass, for its two doors ([`run_whole`],
+/// [`run_whole_first`]). `by_rank` says that the scoring half asks the
+/// stages by rank ([`rank_survivors`], [`run_ranked`]). Inlined into each
+/// door: the plain one states `false`, and holds nothing of a decision by
+/// rank.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the whole pass's inputs and the word of its scoring half"
+)]
+fn whole_pass(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
     mut set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
+    by_rank: bool,
 ) -> Decision {
     let at = usize::from(index);
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
@@ -3570,8 +3773,14 @@ fn run_whole(
             if let Some(whole) = turned {
                 return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);
             }
+            if by_rank {
+                return rank_survivors(engine, index, facts, pool, candidates, buf);
+            }
             return score_survivors(profile, index, facts, pool, candidates, buf, None);
         }
+    }
+    if by_rank {
+        return run_ranked(engine, index, facts, pool, set, cx, buf);
     }
     run_single(profile, index, facts, pool, set, cx, buf)
 }
@@ -3864,7 +4073,7 @@ fn run_drawn(
             });
         }
     }
-    let mut decision = run_whole(engine, index, after, pool, set, cx, buf);
+    let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
     match &mut decision {
         Decision::Pick(pick) => pick.trace.seed = facts.seed,
         Decision::Shed(shed) => shed.trace.seed = facts.seed,
@@ -4207,7 +4416,7 @@ fn run_drawn_written(
         encode: false,
         vetoed,
     };
-    let mut decision = run_whole(engine, index, after, pool, set, cx, buf);
+    let mut decision = run_whole_behind_draw(engine, index, after, pool, set, cx, buf);
     match &mut decision {
         Decision::Pick(pick) => pick.trace.seed = facts.seed,
         Decision::Shed(shed) => shed.trace.seed = facts.seed,
@@ -7257,6 +7466,19 @@ impl Engine {
         self.seat_flags
     }
 
+    /// Whether a profile of this generation decides by rank and may put
+    /// rows in front ([`Order`]). A host whose call reads a decision's
+    /// first target alone asks it once, where it takes the document, and
+    /// states that caller's word ([`Scratch::first_alone`]) under such a
+    /// generation alone: under any other no decision reads the word.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn fronts_by_rank(&self) -> bool {
+        self.marks
+            .iter()
+            .zip(&self.orders)
+            .any(|(marks, order)| marks.ranked() && order.fronts != 0)
+    }
+
     /// The words the document takes of a pick its session table has no
     /// word for ([`SessionVerdict::None`]: [`Self::dispatched_table`]
     /// passes it by): a stage's, and a count of sends at a dispatch.
@@ -8682,12 +8904,7 @@ impl Engine {
                 // after the ranks were read: a pool not said to hold none is
                 // asked whole at once. A configured age limit can make a
                 // reported row use that same path.
-                if marks.ranked()
-                    && pool.reported
-                    && self.max_report_age_ms.is_none_or(|max_age| {
-                        all_reports_current(candidates, facts.now_micros, max_age)
-                    })
-                {
+                if marks.ranked() && reports_stand(self, facts, pool, candidates) {
                     return run_ranked(self, index, facts, pool, set, cx, buf);
                 }
             }
@@ -8700,7 +8917,7 @@ impl Engine {
                 return run_drawn(self, index, facts, pool, set, cx, buf);
             }
         }
-        run_whole(self, index, facts, pool, set, cx, buf)
+        run_whole_for_caller(self, index, facts, pool, set, cx, buf)
     }
 
     /// Make the binding's decision with its shadow profile on the same
@@ -8836,16 +9053,11 @@ impl Engine {
             {
                 return Some(run_drawn(self, index, facts, pool, set, cx, buf));
             }
-            if marks.ranked()
-                && pool.reported
-                && self.max_report_age_ms.is_none_or(|max_age| {
-                    all_reports_current(candidates, facts.now_micros, max_age)
-                })
-            {
+            if marks.ranked() && reports_stand(self, facts, pool, candidates) {
                 return Some(run_ranked(self, index, facts, pool, set, cx, buf));
             }
         }
-        Some(run_whole(self, index, facts, pool, set, cx, buf))
+        Some(run_whole_for_caller(self, index, facts, pool, set, cx, buf))
     }
 
     /// `facts` with no ring lent and no place stated, a pair's decode
@@ -9792,6 +10004,27 @@ impl Engine {
         }
         decision
     }
+}
+
+/// Whether a profile's ranks may be asked ahead of its load stage over
+/// `pool`: the host says that every row holds a report
+/// ([`PoolFacts::reported`]), and a current one where the engine holds an
+/// age limit. The load stage costs a row without one from its reporting
+/// peers: of such a row in front it would say that it must be asked whole,
+/// after the ranks were read. One test for the ranked pass from its floor
+/// up ([`run_ranked`]) and for the whole pass of a caller that reads the
+/// first target alone ([`run_whole_first`]).
+#[inline(always)]
+fn reports_stand(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+) -> bool {
+    pool.reported
+        && engine
+            .max_report_age_ms
+            .is_none_or(|max_age| all_reports_current(candidates, facts.now_micros, max_age))
 }
 
 #[inline(never)]

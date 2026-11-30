@@ -164,6 +164,11 @@ pub fn decide(
     let decide = |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
+            // A caller that reads the first target alone reads no best row
+            // of the trace either: the word is asked under that one.
+            if live.first_alone {
+                buffers.scratch.first_alone(true);
+            }
         }
         let Buffers {
             rows,
@@ -242,7 +247,10 @@ pub fn decide(
 /// decision under the canary's profile ([`Engine::decide_by_canary`]). No
 /// draw is asked ahead of the records: the draws [`decide`] asks are the
 /// binding's own profile's. The decision's instant is written into
-/// `facts`, as [`decide`] writes it.
+/// `facts`, as [`decide`] writes it. The word of a caller that reads the
+/// decision's first target alone ([`Live::first_alone`]) is not carried
+/// to the scratch here: a canary's decision is answered up to four
+/// targets.
 ///
 /// A standing veto stated beside the records stays beside them: a canary
 /// profile shows its rows to no plugin, and the crate's own stages read
