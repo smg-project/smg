@@ -33,7 +33,7 @@ use crate::{
     },
     stages::{
         cost_terms::{signal_named, CostTerm},
-        registry::{PluginHold, StageRegistry},
+        registry::{PluginHold, StageKind, StageRegistry},
     },
 };
 
@@ -431,7 +431,9 @@ struct NamedHold {
 /// scorer scores flat under either word, so the word would close nothing.
 /// A plugin whose row lists lifecycle events is refused where the document
 /// names it under `filter` alone: a filter's stage is told no event, so the
-/// plugin would hear none of what its row lists.
+/// plugin would hear none of what its row lists. A plugin is refused at a
+/// place of a kind it said it does not serve when it was loaded: every
+/// decision there would take the failure word.
 fn check_plugins<'a>(
     plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &BTreeMap<String, ProfileSpec>,
@@ -453,7 +455,7 @@ fn check_plugins<'a>(
                 "a name the engine refuses requests under: load the plugin under another name";
             return Err(refused("", reason));
         }
-        let (mut named, mut scores, mut picks) = (false, false, false);
+        let (mut named, mut keeps, mut scores, mut picks) = (false, false, false, false);
         for (profile, p) in profiles {
             let at = |list: &str, i: usize| format!("profiles.{profile}.{list}[{i}]");
             let filters = p.filter.iter().enumerate();
@@ -470,6 +472,7 @@ fn check_plugins<'a>(
                 let what = "a plugin at two places of one profile";
                 return Err(SpecError::NotInBuild { path, what });
             }
+            keeps |= p.filter.iter().any(|stage| stage.name() == name);
             scores |= p.score.iter().any(|stage| stage.name() == name);
             picks |= p.pick.name() == name;
         }
@@ -483,6 +486,30 @@ fn check_plugins<'a>(
         if hold.listens() && !(scores || picks) {
             let reason = "the plugin hears lifecycle events, and this spec names it under `filter` alone, where it is told none";
             return Err(refused("", reason));
+        }
+        // The plugin's own word at its load. A place of a kind it does not
+        // serve would take the failure word at every decision.
+        let places = [
+            (
+                keeps,
+                StageKind::Filter,
+                "the plugin said when it was loaded that it serves no filter, and this spec names it under `filter`",
+            ),
+            (
+                scores,
+                StageKind::Scorer,
+                "the plugin said when it was loaded that it serves no scorer, and this spec names it under `score`",
+            ),
+            (
+                picks,
+                StageKind::Picker,
+                "the plugin said when it was loaded that it serves no picker, and this spec names it under `pick`",
+            ),
+        ];
+        for (named_there, kind, reason) in places {
+            if named_there && !hold.serves(kind) {
+                return Err(refused("", reason));
+            }
         }
         let failure = entry.failure;
         holds.insert(name.as_str(), NamedHold { failure, hold });

@@ -88,6 +88,9 @@ pub(crate) trait PluginHold {
     /// Whether the plugin's row lists a lifecycle event. A scorer's stage
     /// or a picker's is told the events, and a filter's is told none.
     fn listens(&self) -> bool;
+    /// Whether the plugin said, when it was loaded, that it serves a stage
+    /// of `kind`.
+    fn serves(&self, kind: StageKind) -> bool;
     fn filter(&self, failure: PluginFailure) -> Box<dyn Filter>;
     fn scorer(&self) -> Box<dyn Scorer>;
     fn picker(&self, failure: PluginFailure) -> Box<dyn Picker>;
@@ -729,14 +732,22 @@ impl StageRegistry {
     /// a document that names such a plugin under `filter` alone.
     ///
     /// Validation refuses a document that names a plugin under a name the
-    /// engine refuses requests under.
+    /// engine refuses requests under. It also refuses one that names a
+    /// plugin at a place of a kind the plugin said it does not serve when
+    /// it was loaded.
     #[cfg(any(feature = "wasm", feature = "controller"))]
     pub fn plugin<P: Loaded>(&mut self, plugin: &Arc<P>) -> Result<&mut Self, StageRegistryError> {
         let name = plugin.name();
         self.free(name)?;
         let plugin = Arc::clone(plugin);
         let hold = move || -> Box<dyn PluginHold> {
-            Box::new(BuildHold(plugin.hold(), !plugin.observes().is_empty()))
+            let asked = Arc::clone(&plugin);
+            let serves = Box::new(move |kind| asked.serves(kind));
+            Box::new(BuildHold(
+                plugin.hold(),
+                !plugin.observes().is_empty(),
+                serves,
+            ))
         };
         self.plugins.push((name, Box::new(hold)));
         Ok(self.added())
