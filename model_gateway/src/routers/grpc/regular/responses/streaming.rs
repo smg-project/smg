@@ -50,8 +50,8 @@ use super::{
     common::{
         build_next_request, convert_mcp_tools_to_chat_tools, dispatch_arguments,
         extract_all_tool_calls_from_chat, has_unfinished_mcp_call, partition_tool_calls,
-        prepare_tool_choice, record_mcp_call, ExtractedToolCall, McpToolCallLimit,
-        ResponsesCallContext, ToolLoopState,
+        prepare_tool_choice, record_mcp_call, thought_key_beside_calls, ExtractedToolCall,
+        McpToolCallLimit, ResponsesCallContext, ToolLoopState,
     },
     conversions,
 };
@@ -1162,6 +1162,12 @@ async fn execute_tool_loop_streaming_internal(
         {
             break Turns::Done;
         }
+
+        // The turn's thought rides ahead of the first call recorded below,
+        // where the model's table names a key for it (as the plain loop).
+        state.keep_turn_thought(&accumulated_response, || {
+            thought_key_beside_calls(&ctx.components, &params, &current_request.model)
+        });
 
         // Check for tool calls (extract all of them for parallel execution)
         let tool_calls = extract_all_tool_calls_from_chat(&accumulated_response);

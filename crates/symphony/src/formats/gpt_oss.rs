@@ -89,6 +89,8 @@ pub fn gpt_oss() -> Format {
         .close_ends_every_message()
         .keeps_exits_out_of_json()
         .reads_undeclared_calls()
+        .reads_thought_beside_calls_under("thinking")
+        .joins_every_tool_description()
 }
 
 /// How a forced call is written: the commentary message to the tool, its header the recipient

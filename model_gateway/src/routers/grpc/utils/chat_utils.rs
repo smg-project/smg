@@ -1032,11 +1032,12 @@ fn without_media_text(message: &ChatMessage) -> Option<ChatMessage> {
     Some(light)
 }
 
-fn process_content_format_with_order(
+fn process_content_format_keyed(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
+    thought_key: &dyn Fn() -> Option<&'static str>,
 ) -> Result<Vec<Value>, PromptError> {
     // The transform below writes a media part without its text under the
     // OpenAI format, and under the string format wherever the template has
@@ -1109,11 +1110,64 @@ fn process_content_format_with_order(
                         )?;
                     }
                 }
+
+                // A table may name the key under which its model's template
+                // reads the thought of a turn with calls
+                // (`Format::thought_key_beside_calls`): the thought is handed
+                // there where the turn hands no content, since such a template
+                // refuses a content beside that key. The message's own fields
+                // are read first: only a turn that holds calls and a thought
+                // looks its content up and asks for the key.
+                let thought_beside_calls = matches!(
+                    message,
+                    ChatMessage::Assistant { tool_calls: Some(calls), reasoning, .. }
+                        if !calls.is_empty()
+                            && reasoning.text.as_deref().is_some_and(|text| !text.is_empty())
+                );
+                let key = (thought_beside_calls && hands_no_content(obj.get("content")))
+                    .then(thought_key)
+                    .flatten();
+                if let Some((key, thought)) =
+                    key.and_then(|key| Some((key, obj.remove("reasoning_content")?)))
+                {
+                    obj.insert(key.to_string(), thought);
+                }
             }
 
             Ok(message_json)
         })
         .collect()
+}
+
+/// [`process_content_format_keyed`] for a caller that names no key for the
+/// thought of a turn with calls.
+#[cfg(test)]
+fn process_content_format_with_order(
+    messages: &[ChatMessage],
+    content_format: ChatTemplateContentFormat,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+) -> Result<Vec<Value>, PromptError> {
+    process_content_format_keyed(
+        messages,
+        content_format,
+        placeholder_tokens,
+        media_order,
+        &|| None,
+    )
+}
+
+/// Whether the value a turn hands the template as its content is none by a
+/// template's own truth test: the empty text or the empty list, which a turn
+/// without content is handed. A text of blanks and a list of parts are a
+/// content there.
+fn hands_no_content(content: Option<&Value>) -> bool {
+    match content {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty(),
+        Some(Value::Array(parts)) => parts.is_empty(),
+        Some(_) => false,
+    }
 }
 
 /// Transform a single content field based on content format.
@@ -1489,20 +1543,50 @@ pub(crate) fn process_chat_messages_with_placeholders(
         placeholder_tokens,
         media_order,
         provider,
+        &|| None,
+        &|| false,
     )
     .map(|(processed, encoding, _)| (processed, encoding))
+}
+
+/// `tools` with the empty text as the description of each that holds none.
+fn with_empty_descriptions(tools: &[Tool]) -> Vec<Tool> {
+    tools
+        .iter()
+        .cloned()
+        .map(|mut tool| {
+            if tool.function.description.is_none() {
+                tool.function.description = Some(String::new());
+            }
+            tool
+        })
+        .collect()
 }
 
 /// [`process_chat_messages_with_placeholders`] with what the prepared set of
 /// the request's tools keeps for its forced calls (`prepared_tools`), where
 /// the table keeps the set: the chat preparation hands it to the constraint
 /// of a forced call over that very list, which then walks no tools.
+/// `thought_key` answers the key under which the template of the table that
+/// reads the model takes the thought of a turn with calls
+/// (`Format::thought_key_beside_calls`); it is asked only for a turn that
+/// holds calls, a thought and no content. A caller that holds no worker's
+/// cards (the bindings, through the two public functions) names no key, and
+/// its prompt keeps the thought under the key every template is handed.
+/// `needs_tool_descriptions` answers whether that template joins the
+/// description of every declared tool to a text
+/// (`Format::needs_tool_descriptions`); it is asked only for a request that
+/// declares a tool with no description, which is then handed with the empty
+/// text. A caller that holds no worker's cards says no, and its tools reach
+/// the template as declared.
 pub(crate) fn process_chat_messages_with_kept_calls(
     request: &ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     provider: ProviderProfile,
+    thought_key: &dyn Fn() -> Option<&'static str>,
+    needs_tool_descriptions: &dyn Fn() -> bool,
 ) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     let (rendered, forced_calls) = {
         // Get content format and transform messages accordingly: the format
@@ -1510,11 +1594,12 @@ pub(crate) fn process_chat_messages_with_kept_calls(
         // may pick by whether the request declares tools.
         let content_format =
             tokenizer.chat_template_content_format_for_request(request.tools.is_some());
-        let mut transformed_messages = process_content_format_with_order(
+        let mut transformed_messages = process_content_format_keyed(
             &request.messages,
             content_format,
             placeholder_tokens,
             media_order,
+            thought_key,
         )?;
 
         // Process tool call arguments in assistant messages. Renderers that
@@ -1528,9 +1613,19 @@ pub(crate) fn process_chat_messages_with_kept_calls(
 
         // The tools as the template reads them, prepared once per distinct
         // tool set and shared by every request that carries the same tools.
-        let (prepared_tools, forced_calls) = request
+        // A template that joins the description of every declared tool to a
+        // text renders no tool that holds none: where the table that reads
+        // the model says so, such a tool is handed with the empty text. The
+        // table is asked only where a declared tool holds no description.
+        let described = request
             .tools
             .as_deref()
+            .filter(|tools| tools.iter().any(|tool| tool.function.description.is_none()))
+            .filter(|_| needs_tool_descriptions())
+            .map(with_empty_descriptions);
+        let (prepared_tools, forced_calls) = described
+            .as_deref()
+            .or(request.tools.as_deref())
             .map(prepare_tools_with_calls)
             .transpose()?
             .unzip();

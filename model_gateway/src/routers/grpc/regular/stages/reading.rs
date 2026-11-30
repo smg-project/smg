@@ -28,7 +28,7 @@ use crate::{
         error,
         grpc::{
             common::stages::helpers::TagForStart,
-            context::RequestContext,
+            context::{RequestContext, SharedComponents},
             regular::symphony::{
                 self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
                 ToolConstraint,
@@ -310,6 +310,18 @@ fn forced_call_schema(
 /// walks the workers itself. `take` reads what its caller needs of the
 /// answers.
 fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels) -> T) -> T {
+    together_among(&ctx.components, &ctx.input.model_id, model, take)
+}
+
+/// [`together`] by what a request context holds of it: the shared components
+/// and the model id the request is routed under. The Responses tool loop,
+/// which holds no context of the turn it reads, asks through this.
+fn together_among<T>(
+    components: &SharedComponents,
+    model_id: &str,
+    model: &str,
+    take: impl FnOnce(&ModelLabels) -> T,
+) -> T {
     let read = |workers: &[Arc<dyn Worker>]| {
         let Names {
             tool,
@@ -324,16 +336,71 @@ fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels
             vocabulary: symphony::vocabulary_of(workers),
         }
     };
-    let snapshot = ctx
-        .components
-        .worker_registry
-        .model_routing_snapshot(&ctx.input.model_id);
+    let snapshot = components.worker_registry.model_routing_snapshot(model_id);
     match snapshot.as_deref() {
         Some(snapshot) => match snapshot.labels(model, read) {
             Some(kept) => take(kept),
             None => take(&read(snapshot)),
         },
         None => take(&read(&[])),
+    }
+}
+
+/// What reads `model`, by the rule that reads the request ([`prepare`]): the
+/// `parser` the flag and the request's header choose (the legacy choice for a
+/// request that chose none), the names the model's workers hold together,
+/// [`symphony::reading`]. `None` where the rule refuses the names.
+fn reading_of(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> Option<Reading> {
+    let parser = parser.unwrap_or(ParserChoice::Legacy);
+    let labels = together_among(components, model_id, model, ModelLabels::clone);
+    let names = components.parser_resolver.names_of(Names {
+        table: labels.table,
+        tool: labels.tool_parser,
+        reasoning: labels.reasoning_parser,
+    });
+    symphony::reading(parser, &names, model, &components.templates).ok()
+}
+
+/// The key under which the chat template of the table that reads `model`
+/// takes the thought of an assistant turn with calls
+/// (`Format::thought_key_beside_calls`), by the rule that reads the request
+/// ([`reading_of`]). `None` where the legacy parsers read the model and where
+/// its table names no key. Asked only for a turn that holds a thought beside
+/// calls: the chat preparation asks before it renders such a turn, the
+/// Responses tool loop before it carries a turn's thought into its next
+/// request.
+pub(crate) fn thought_key_beside_calls(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> Option<&'static str> {
+    match reading_of(components, parser, model_id, model)? {
+        Reading::Table(format, _) => format.thought_key_beside_calls(),
+        Reading::Legacy | Reading::Fallback(_) => None,
+    }
+}
+
+/// Whether the chat template of the table that reads `model` joins the
+/// description of every declared tool to a text
+/// (`Format::needs_tool_descriptions`), by the rule that reads the request
+/// ([`reading_of`]). `false` where the legacy parsers read the model. Asked
+/// only for a request that declares a tool with no description: the chat
+/// preparation asks before it prepares the tools for the template.
+pub(crate) fn needs_tool_descriptions(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> bool {
+    match reading_of(components, parser, model_id, model) {
+        Some(Reading::Table(format, _)) => format.needs_tool_descriptions(),
+        Some(Reading::Legacy | Reading::Fallback(_)) | None => false,
     }
 }
 

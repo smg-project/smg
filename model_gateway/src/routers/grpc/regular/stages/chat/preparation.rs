@@ -174,6 +174,27 @@ pub(crate) async fn prepare_chat_like(
                 media.placeholders(),
                 media_order,
                 provider,
+                // Asked only for a turn that holds a thought beside calls:
+                // the table that reads the model is decided for it as
+                // `reading::prepare` decides it below.
+                &|| {
+                    reading::thought_key_beside_calls(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                // Asked only for a request that declares a tool with no
+                // description: the same table, by the same rule.
+                &|| {
+                    reading::needs_tool_descriptions(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
             ) {
                 Ok(msgs) => msgs,
                 Err(e) => {

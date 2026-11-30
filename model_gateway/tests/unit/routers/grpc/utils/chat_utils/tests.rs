@@ -3467,3 +3467,82 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
     }
     assert_eq!(&messages[2..], untouched.as_slice());
 }
+
+/// The thought of an assistant turn with calls is handed to the template under
+/// the key the model's table names for it, and only where the turn hands no
+/// content: the empty text a turn without content is handed, or an empty
+/// text of its own. A content the template's own test takes for one (a text
+/// of blanks alone, a text) keeps the thought under the key every template
+/// is handed, since such a template refuses a content beside its key. The
+/// message's own fields are read first: a turn without calls, a turn without
+/// a thought and a turn with a content never ask for the key.
+#[test]
+fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_content() {
+    let turn = |content: Value, thought: Option<&str>, calls: bool| {
+        let mut message = json!({"role": "assistant"});
+        if !content.is_null() {
+            message["content"] = content;
+        }
+        if let Some(thought) = thought {
+            message["reasoning_content"] = json!(thought);
+        }
+        if calls {
+            message["tool_calls"] = json!([{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"a\"}"}
+            }]);
+        }
+        serde_json::from_value::<ChatMessage>(message).expect("an assistant message")
+    };
+    let asked = std::cell::Cell::new(0_usize);
+    let handed = |message: ChatMessage, named: Option<&'static str>| {
+        let key = || {
+            asked.set(asked.get() + 1);
+            named
+        };
+        process_content_format_keyed(
+            &[message],
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+            &key,
+        )
+        .expect("the message as a template value")
+        .remove(0)
+    };
+    let thought = "I will look it up.";
+
+    // No content, and an empty text: the thought moves under the key.
+    for content in [Value::Null, json!("")] {
+        let value = handed(turn(content, Some(thought), true), Some("thinking"));
+        assert_eq!(value["thinking"], thought);
+        assert!(value.get("reasoning_content").is_none(), "{value}");
+        assert_eq!(value["content"], "");
+    }
+    assert_eq!(asked.get(), 2);
+
+    // A content by the template's own test: the thought stays where it was,
+    // and the content is read before the key is asked.
+    for content in [json!("  "), json!("Let me check.")] {
+        let value = handed(turn(content, Some(thought), true), Some("thinking"));
+        assert_eq!(value["reasoning_content"], thought);
+        assert!(value.get("thinking").is_none(), "{value}");
+    }
+    assert_eq!(asked.get(), 2);
+
+    // A table that names no key: the message every other model is handed.
+    let value = handed(turn(Value::Null, Some(thought), true), None);
+    assert_eq!(value["reasoning_content"], thought);
+    assert!(value.get("thinking").is_none(), "{value}");
+    assert_eq!(asked.get(), 3);
+
+    // A turn without calls and a turn without a thought ask for no key.
+    let value = handed(
+        turn(json!("Paris."), Some("Easy."), false),
+        Some("thinking"),
+    );
+    assert_eq!(value["reasoning_content"], "Easy.");
+    let value = handed(turn(Value::Null, None, true), Some("thinking"));
+    assert!(value.get("thinking").is_none(), "{value}");
+    assert_eq!(asked.get(), 3);
+}

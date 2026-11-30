@@ -431,6 +431,12 @@ pub struct Format {
     /// Whether the table reads a call where the request declares no tool
     /// ([`Self::reads_calls_without_tools`]).
     reads_undeclared_calls: bool,
+    /// The key under which the model's chat template reads the thought of an assistant turn
+    /// that holds calls ([`Self::thought_key_beside_calls`]).
+    thought_key_beside_calls: Option<&'static str>,
+    /// Whether the model's chat template joins the description of every declared tool to a
+    /// text ([`Self::needs_tool_descriptions`]).
+    needs_tool_descriptions: bool,
     /// Whether the JSON of a call's arguments, as the layout writes it, holds none of the
     /// terminals that leave the call ([`Self::keeps_exits_out_of_json`]).
     keeps_exits_out_of_json: bool,
@@ -559,6 +565,8 @@ impl Format {
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
+            thought_key_beside_calls: None,
+            needs_tool_descriptions: false,
             keeps_exits_out_of_json: false,
             marker_tokens: Vec::new(),
             layout: None,
@@ -913,6 +921,23 @@ impl Format {
     #[must_use]
     pub(crate) fn reads_undeclared_calls(mut self) -> Self {
         self.reads_undeclared_calls = true;
+        self
+    }
+
+    /// The model's chat template reads the thought of an assistant turn that holds calls under
+    /// `key`, and under no key a caller writes for every template
+    /// ([`Self::thought_key_beside_calls`]).
+    #[must_use]
+    pub(crate) fn reads_thought_beside_calls_under(mut self, key: &'static str) -> Self {
+        self.thought_key_beside_calls = Some(key);
+        self
+    }
+
+    /// The model's chat template joins the description of every declared tool to a text, and
+    /// renders no tool that holds none ([`Self::needs_tool_descriptions`]).
+    #[must_use]
+    pub(crate) fn joins_every_tool_description(mut self) -> Self {
+        self.needs_tool_descriptions = true;
         self
     }
 
@@ -1944,6 +1969,26 @@ impl Format {
         self.reads_undeclared_calls
     }
 
+    /// The key under which the model's chat template reads the thought of an assistant turn
+    /// that holds calls, where the template reads it under a key of its own. A caller that
+    /// renders a conversation for the template writes the thought of such a turn under this
+    /// key where the turn holds no content, or the prompt loses the thought the model called
+    /// on. `None` for a table whose template takes the key the caller writes for every model.
+    /// The variants answer as their table: the key is a fact of the prompt, whatever a request
+    /// asks of the response's channels.
+    pub fn thought_key_beside_calls(&self) -> Option<&'static str> {
+        self.thought_key_beside_calls
+    }
+
+    /// Whether the model's chat template joins the description of every declared tool to a
+    /// text, so that it renders no tool declared without one. A caller that renders a
+    /// conversation for the template hands such a tool with an empty description, which the
+    /// template writes as an empty comment. `false` for a table whose template takes a tool
+    /// as it is declared. The variants answer as their table: the fact is one of the prompt.
+    pub fn needs_tool_descriptions(&self) -> bool {
+        self.needs_tool_descriptions
+    }
+
     /// The format's name.
     pub fn name(&self) -> &str {
         &self.name
@@ -2831,6 +2876,67 @@ mod tests {
         let own = crate::formats::gpt_oss();
         assert!(own.reads_calls_without_tools());
         assert!(!own.without_calls().reads_calls_without_tools());
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_names_a_key_for_a_thought_beside_calls() {
+        // Its model's chat template reads the thought of an assistant turn with calls under a
+        // key of its own, so the table names it, and a caller that renders such a turn writes
+        // the thought there. No other table of the registry names a key, and the variants
+        // answer as the table: the key is a fact of the prompt, whatever a request asks of
+        // the channels.
+        let own = crate::formats::gpt_oss();
+        assert_eq!(own.thought_key_beside_calls(), Some("thinking"));
+        assert_eq!(
+            own.clone().without_calls().thought_key_beside_calls(),
+            Some("thinking")
+        );
+        assert_eq!(
+            own.clone().without_reasoning().thought_key_beside_calls(),
+            Some("thinking")
+        );
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert_eq!(
+                table.format().thought_key_beside_calls(),
+                None,
+                "{} names a key for a thought beside calls",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "the registry lists no other table");
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_needs_a_description_of_every_tool() {
+        // Its model's chat template joins the description of every declared tool to a text
+        // and renders no tool that holds none, so the table says so, and a caller hands such
+        // a tool with an empty description. No other table of the registry says it, and the
+        // variants answer as the table.
+        let own = crate::formats::gpt_oss();
+        assert!(own.needs_tool_descriptions());
+        assert!(own.clone().without_calls().needs_tool_descriptions());
+        assert!(own.clone().without_reasoning().needs_tool_descriptions());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().needs_tool_descriptions(),
+                "{} needs a description of every tool",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "the registry lists no other table that takes a tool as declared"
+        );
     }
 
     #[test]

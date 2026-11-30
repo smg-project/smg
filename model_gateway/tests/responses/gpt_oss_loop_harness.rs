@@ -4,20 +4,24 @@
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
     time::Duration,
 };
 
-use axum::{body::to_bytes, http::StatusCode};
+use axum::{
+    body::to_bytes,
+    http::{HeaderMap, HeaderValue, StatusCode},
+};
 use futures::stream;
 use llm_tokenizer::{traits::Tokenizer, TokenizerRegistry};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::{json, Value};
 use smg::{
+    app_context::AppContext,
     config::{RouterConfig, RoutingMode},
     middleware::TenantRequestMeta,
-    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory},
+    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
     tenant::TenantKey,
 };
 use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
@@ -177,10 +181,14 @@ pub(super) struct Served {
     pub(super) events: Vec<Value>,
     /// The stored object.
     pub(super) stored: Value,
+    /// The input the store holds beside it.
+    pub(super) stored_input: Value,
     /// The generations the worker answered.
     pub(super) generations: usize,
     /// The tool calls the tool server received.
     pub(super) tool_calls: usize,
+    /// Every prompt the chat template rendered, in order.
+    pub(super) prompts: Vec<String>,
 }
 
 /// One Responses request, plain or streamed, through a router whose one
@@ -191,73 +199,72 @@ pub(super) async fn serve(turns: &[Turn], stream: bool) -> Served {
     serve_with_input(turns, stream, json!("Hello")).await
 }
 
+pub(super) async fn serve_with_input(turns: &[Turn], stream: bool, input: Value) -> Served {
+    serve_request(turns, stream, input, &Setup::default()).await
+}
+
+/// What a request through the loop sets beside its turns and its input.
+#[derive(Clone, Copy)]
+pub(super) struct Setup<'a> {
+    /// The model the worker serves and the request names.
+    pub(super) model: &'a str,
+    /// The chat template the tokenizer renders prompts with; the scripted tokenizer's own
+    /// where `None`.
+    pub(super) template: Option<&'a str>,
+    /// The tools the request declares beside the tool server.
+    pub(super) tools: &'a [Value],
+    /// The parser the request's `X-SMG-Parser` header names; no header where `None`.
+    pub(super) parser: Option<&'a str>,
+}
+
+impl Default for Setup<'_> {
+    fn default() -> Self {
+        Self {
+            model: MODEL,
+            template: None,
+            tools: &[],
+            parser: None,
+        }
+    }
+}
+
+/// [`serve_with_input`] under `setup`.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "test helper: failures should panic"
 )]
-pub(super) async fn serve_with_input(turns: &[Turn], stream: bool, input: Value) -> Served {
+pub(super) async fn serve_request(
+    turns: &[Turn],
+    stream: bool,
+    input: Value,
+    setup: &Setup<'_>,
+) -> Served {
     let mut mcp = common::mock_mcp_server::MockMCPServer::start()
         .await
         .unwrap();
-    let generations = Arc::new(AtomicUsize::new(0));
-    let port = serve_engine(
-        ScriptedTurns {
-            turns: turns.to_vec(),
-            generations: Arc::clone(&generations),
-        }
-        .into_server(),
-    )
-    .await;
-    let worker = Arc::new(
-        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .runtime_type(RuntimeType::TokenSpeed)
-            .model(ModelCard::new(MODEL))
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build(),
-    );
-    let mut config = RouterConfig::builder()
-        .mode(RoutingMode::Regular {
-            worker_urls: vec![],
-        })
-        .grpc_connection()
-        .random_policy()
-        .host("127.0.0.1")
-        .port(0)
-        .max_payload_size(1024 * 1024)
-        .build_unchecked();
-    config.health_check.disable_health_check = true;
-    let tokenizers = Arc::new(TokenizerRegistry::new());
-    let tokenizer: Arc<dyn Tokenizer> =
-        Arc::new(ScriptedTokenizer::from_chunks(vocabulary()).with_eos_tokens(&STOPS));
-    tokenizers
-        .load(
-            "tokenizer-id",
-            MODEL,
-            "test",
-            || async move { Ok(tokenizer) },
-        )
-        .await
-        .unwrap();
-    let context = common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
-    context.worker_registry.register(worker).unwrap();
-    let router = RouterFactory::create_router(&context).await.unwrap();
+    let Bed {
+        router,
+        context,
+        generations,
+        prompts,
+    } = bed(turns, setup).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let mut tools = vec![json!({
+        "type": "mcp", "server_label": "test-tools", "server_url": mcp.url(),
+        "require_approval": "never",
+    })];
+    tools.extend(setup.tools.iter().cloned());
     let request = json!({
-        "model": MODEL, "input": input, "stream": stream, "store": true,
-        "tools": [{
-            "type": "mcp", "server_label": "test-tools", "server_url": mcp.url(),
-            "require_approval": "never",
-        }],
+        "model": setup.model, "input": input, "stream": stream, "store": true,
+        "tools": tools,
     });
     let request = serde_json::from_value(request).unwrap();
+    let headers = headers_of(setup);
     let (status, bytes) = timeout(Duration::from_secs(30), async {
-        let response = router.route_responses(None, &tenant, request, MODEL).await;
+        let response = router
+            .route_responses(headers.as_ref(), &tenant, request, setup.model)
+            .await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         (status, bytes)
@@ -303,11 +310,144 @@ pub(super) async fn serve_with_input(turns: &[Turn], stream: bool, input: Value)
         .await
         .unwrap()
         .unwrap();
+    let prompts = prompts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     Served {
         response,
         events,
         stored: stored.raw_response,
+        stored_input: stored.input,
         generations: generations.load(Ordering::SeqCst),
         tool_calls: mcp.call_count(),
+        prompts,
+    }
+}
+
+/// A router with one worker that answers scripted turns in order, and what a case reads of
+/// it.
+struct Bed {
+    router: Box<dyn RouterTrait>,
+    context: Arc<AppContext>,
+    /// The generations the worker answered.
+    generations: Arc<AtomicUsize>,
+    /// Every prompt the chat template rendered, in order.
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+/// The bed of `setup` whose worker answers `turns`.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
+    let generations = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let port = serve_engine(
+        ScriptedTurns {
+            turns: turns.to_vec(),
+            generations: Arc::clone(&generations),
+        }
+        .into_server(),
+    )
+    .await;
+    let worker = Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(setup.model))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let mut config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .grpc_connection()
+        .random_policy()
+        .host("127.0.0.1")
+        .port(0)
+        .max_payload_size(1024 * 1024)
+        .build_unchecked();
+    config.health_check.disable_health_check = true;
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let scripted = ScriptedTokenizer::from_chunks(vocabulary())
+        .with_eos_tokens(&STOPS)
+        .recording_prompts(Arc::clone(&prompts));
+    let scripted = match setup.template {
+        Some(template) => scripted.with_chat_template(template).unwrap(),
+        None => scripted,
+    };
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(scripted);
+    tokenizers
+        .load("tokenizer-id", setup.model, "test", || async move {
+            Ok(tokenizer)
+        })
+        .await
+        .unwrap();
+    let context = common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
+    context.worker_registry.register(worker).unwrap();
+    let router = RouterFactory::create_router(&context).await.unwrap();
+    Bed {
+        router,
+        context,
+        generations,
+        prompts,
+    }
+}
+
+/// The headers of a request under `setup`: its parser choice, where it names one.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+fn headers_of(setup: &Setup<'_>) -> Option<HeaderMap> {
+    setup.parser.map(|parser| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-parser", HeaderValue::from_str(parser).unwrap());
+        headers
+    })
+}
+
+/// What one chat request left behind.
+pub(super) struct Chat {
+    /// The status of the answer.
+    pub(super) status: StatusCode,
+    /// The body of the answer.
+    pub(super) body: Value,
+    /// The generations the worker answered.
+    pub(super) generations: usize,
+    /// Every prompt the chat template rendered, in order.
+    pub(super) prompts: Vec<String>,
+}
+
+/// One plain chat request, `body`, through the router [`serve_request`] builds under `setup`.
+/// The answer is returned whatever its status.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+pub(super) async fn serve_chat(turns: &[Turn], body: Value, setup: &Setup<'_>) -> Chat {
+    let bed = bed(turns, setup).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let headers = headers_of(setup);
+    let request = Arc::new(serde_json::from_value(body).unwrap());
+    let (status, bytes) = timeout(Duration::from_secs(30), async {
+        let response = bed
+            .router
+            .route_chat(headers.as_ref(), &tenant, request, setup.model)
+            .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, bytes)
+    })
+    .await
+    .unwrap();
+    let prompts = bed
+        .prompts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    Chat {
+        status,
+        body: serde_json::from_slice(&bytes).unwrap(),
+        generations: bed.generations.load(Ordering::SeqCst),
+        prompts,
     }
 }
