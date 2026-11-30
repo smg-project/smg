@@ -200,3 +200,46 @@ fn a_request_is_named_its_holders_under_the_binding_whose_profile_reads_them() {
     miss(overlap);
     assert_eq!(place(&long), (profile, holder, all));
 }
+
+/// A limit of record. A request that states a route's rule, of a model
+/// whose first binding asks a fact of the request, is not held ahead of
+/// its first decision. The picker's word of its turns is read by the
+/// model alone, and no one profile is such a model's. So its rule is
+/// asked of its decision's targets in their order, under the binding
+/// whose picker takes turns too, and the fault the hold cures stands for
+/// it. This case holds the fault as it stands: over three workers with
+/// the first refused, 600 such requests go 0, 400 and 200, where a
+/// document that states no request field sends them 300 and 300. The
+/// worker behind the refused one takes that worker's turns too. The rule
+/// is asked of the workers the decisions name and of no other: once for a
+/// turn of a worker it takes, and twice for a turn of the refused one.
+///
+/// The cure finds the request's own binding ahead of the hold, by facts
+/// of the request made once. The piece that brings it turns this case.
+#[test]
+fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_not_held_ahead() {
+    let engine = by_size();
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let asked = Cell::new(0_u32);
+    let admits = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        worker_id(worker) != refused
+    };
+    // A request with no prompt is the second binding's, whose picker
+    // takes turns.
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let mut shares = [0; 3];
+    for _ in 0..600 {
+        let placement = engine.place(&request).expect("a placement");
+        assert_eq!(placement.profile, "short");
+        let placed = |worker| Arc::ptr_eq(worker, &placement.worker);
+        shares[list.iter().position(placed).expect("a worker of the list")] += 1;
+    }
+    assert_eq!(shares, [0, 400, 200]);
+    assert_eq!(asked.get(), 800, "the list is never asked");
+}

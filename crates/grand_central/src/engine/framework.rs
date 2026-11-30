@@ -895,6 +895,21 @@ pub trait Picker: Lifecycle + Debug {
     /// every pool size over a pool that lends its own word
     /// ([`PoolFacts::word`]), and a session a sessions rule leaves to the
     /// profile ([`Assignment::Delegate`]) takes the pool's turn.
+    ///
+    /// The engine reads it of every profile's picker once more at its
+    /// build, bound or not. The call that places a request in a host's
+    /// own process holds a single request by that reading. So a picker
+    /// must answer the same for its life: one that answers another behind
+    /// the build is not heard there.
+    ///
+    /// Under such a picker that call asks a single request's rule of
+    /// every worker of its list ahead of the first decision, unless the
+    /// request names its worker. Where the rule refuses a worker and
+    /// takes another, the request's turn goes among the workers the rule
+    /// takes, and the request takes no turn of the whole pool. A model
+    /// whose first binding asks a fact of the request is the exception:
+    /// the call holds none of its requests, and each decision asks the
+    /// rule of its pick alone.
     fn takes_turns(&self) -> bool {
         false
     }
@@ -4960,6 +4975,18 @@ pub struct Engine {
     /// Whether any profile's is ([`Self::turns_a_set`]).
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
+    /// Per profile, whether its picker takes turns
+    /// ([`Picker::takes_turns`]), as the build read it of that picker. A
+    /// request is answered from this table, and its picker is not asked
+    /// again ([`Self::turns_for`]). A profile kept from the engine before
+    /// is one whose word there was the same ([`Self::read_as`]).
+    #[cfg(feature = "in-process")]
+    takes_turns: Box<[bool]>,
+    /// Whether any profile's picker does. Under a document where none does, a
+    /// request that states a route's rule has no profile looked up for
+    /// this question ([`Self::turns_for`]).
+    #[cfg(feature = "in-process")]
+    some_take_turns: bool,
     /// Per profile, which of its leading stages are ranks ([`Order`]). A
     /// decision reads it where the profile's mark says so, and no other
     /// decision does.
@@ -6409,6 +6436,13 @@ impl Engine {
         // they are ([`Self::made_by_a_catalog`]): a picker handed in here
         // may be a host's, whatever name it answers.
         let set_turns: Box<[bool]> = profiles.iter().map(|_| false).collect();
+        #[cfg(feature = "in-process")]
+        let takes_turns: Box<[bool]> = profiles
+            .iter()
+            .map(|profile| profile.picker.takes_turns())
+            .collect();
+        #[cfg(feature = "in-process")]
+        let some_take_turns = takes_turns.contains(&true);
         // A sessions rule that places a new key by a count scores the rows
         // itself, beside every profile ([`Self::place`]). The `manual`
         // picker leaves its placement to the rule, and reads what the
@@ -6673,6 +6707,10 @@ impl Engine {
             set_turns,
             #[cfg(feature = "in-process")]
             turns_a_set: false,
+            #[cfg(feature = "in-process")]
+            takes_turns,
+            #[cfg(feature = "in-process")]
+            some_take_turns,
             orders,
             #[cfg(feature = "in-process")]
             written_from,
@@ -6942,7 +6980,10 @@ impl Engine {
     /// of sends. The lists of the stages that keep reports and that take
     /// each word are such tables ([`Self::listed`]): a stage kept is told
     /// as the build that made it listed it, and not as its twin of the
-    /// later build answered. Three tables are not compared. The profile's
+    /// later build answered. Whether a profile's picker takes turns is
+    /// such a table: a standing picker whose word of its turns is another
+    /// than its twin's of the later build is not kept, so the table says
+    /// the picker in force. Three tables are not compared. The profile's
     /// needs are its stages' own, which its caller compares stage by
     /// stage, less a sample the marks rule. Whether its draw may be asked
     /// first is read of the marks and the picker's name. Whether a whole
@@ -6959,6 +7000,7 @@ impl Engine {
             lists.all(|(here, there)| here.eq(there))
         };
         self.marks[at] == standing.marks[stood]
+            && self.takes_turns[at] == standing.takes_turns[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
             && self.row_tests[at] == standing.row_tests[stood]
@@ -8009,6 +8051,27 @@ impl Engine {
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn names_by_request(&self, model: &str, phase: Phase) -> bool {
         self.resolve(model, phase).is_none() && self.asked_holders(model, phase).is_some()
+    }
+
+    /// Whether the picker of the profile a decision of `phase` for `model`
+    /// resolves to takes turns ([`Picker::takes_turns`]): the picker's own
+    /// word, as the build read it. No picker is asked here, so no picker's
+    /// fault reaches a request by this question. `false` where no binding
+    /// matches. `false` too for a model whose first binding asks a fact of
+    /// the request ([`Self::binding`]): its requests resolve to more than
+    /// one profile, and no fact of a request is made here to find its own.
+    /// The call that places a request asks it of a single request
+    /// that states a route's rule, once, ahead of that request's first
+    /// decision. Under a document none of whose pickers takes turns the
+    /// answer is one read of the build's mark, and this question looks no
+    /// binding up.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn turns_for(&self, model: &str, phase: Phase) -> bool {
+        self.some_take_turns
+            && self
+                .resolve(model, phase)
+                .is_some_and(|(_, index, _)| self.takes_turns[usize::from(index)])
     }
 
     /// The test the standing pass of the decision's profile asks of a row

@@ -801,6 +801,67 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
     );
 }
 
+/// A profile is built new where its picker says another word of its
+/// turns than the standing one said ([`Picker::takes_turns`]). The engine
+/// answers a request from the word its build read of the picker, so a
+/// picker kept from the engine before is one that said the same: the
+/// table says the picker in force. The same word again is kept.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_picker_says_another_word_of_its_turns_is_built_new() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    /// A picker that says of its turns what its factory read at its
+    /// build, and draws nothing first: no mark of its profile holds the
+    /// word.
+    #[derive(Debug)]
+    struct Turns(bool);
+    impl Lifecycle for Turns {}
+    impl Picker for Turns {
+        fn name(&self) -> &'static str {
+            "turns"
+        }
+
+        fn takes_turns(&self) -> bool {
+            self.0
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            _: &[f32],
+            _: TieBand,
+            _: &mut Targets,
+        ) {
+        }
+    }
+
+    let says = Arc::new(AtomicBool::new(true));
+    let read = Arc::clone(&says);
+    let mut own = StageRegistry::builtin();
+    let added = own.picker("turns", move || Box::new(Turns(read.load(Relaxed))));
+    added.expect("a free name");
+    let document = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"turns"}}}"#);
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]).expect("a valid document");
+    let same = |next: &AppliedSpec, standing: &AppliedSpec| {
+        let (new, old) = (next.engine(), standing.engine());
+        Arc::ptr_eq(&new.profiles()[0], &old.profiles()[0])
+    };
+    let standing = validated();
+    let mut again = validated();
+    again.keep_from(&standing);
+    assert!(same(&again, &standing), "the same word: kept");
+    says.store(false, Relaxed);
+    let mut next = validated();
+    next.keep_from(&standing);
+    assert!(!same(&next, &standing), "another word of its turns: anew");
+    let mut third = validated();
+    third.keep_from(&next);
+    assert!(same(&third, &next), "the same word again: kept");
+}
+
 /// A spec that keeps one count of sends and builds a second, under
 /// settings no standing count has, counts a send behind it once in
 /// each. The count kept is the standing object: it takes nothing over.
