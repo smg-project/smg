@@ -34,7 +34,7 @@ use crate::{
             InProcess,
         },
         prompt_hashes::HashSeeds,
-        view::{Identity, Phase},
+        view::{Header, Identity, Phase},
     },
     stages::registry::StageRegistry,
     store::GatewayId,
@@ -263,6 +263,32 @@ fn a_canary_binding_takes_the_whole_decision_for_every_request() {
     assert!(matches!(answered(&plain, &asks), Decided::Alone(_)));
 }
 
+/// One request sent to its first target and served there: the profile it
+/// was decided under and the place it went to.
+fn served(engine: &InProcess, members: &PublishedList, request: Request<'_>) -> (Option<u16>, u32) {
+    let asks = Asks::of(request, Some(members));
+    let now = Instant::now();
+    let mut guard =
+        DecisionGuard::decide_under(engine, GatewayId::LOCAL, &asks, now).expect("a decision");
+    let under = guard.decision().trace().made_under();
+    let target = guard.take(0).expect("the first target");
+    guard.dispatched(now);
+    guard.completed(
+        &Outcome {
+            side: Side::Single,
+            served: target.id,
+            status: 200,
+            class: TransportClass::Ok,
+            ttft_micros: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            duration_micros: 0,
+        },
+        now,
+    );
+    (under, target.position)
+}
+
 /// A canary's decision is a live one: its lease is issued, for the worker
 /// its profile picked, and the binding's sessions rule stands for it. A
 /// key the canary placed goes back to its worker while the pin stands,
@@ -280,31 +306,8 @@ fn a_canarys_decision_is_issued_and_its_key_is_pinned() {
         let mut keys = keys.filter(|key| drawn(Identity::plain(key).hash, 50) == canary);
         keys.next().expect("a key on that side")
     };
-    // One request under `key`, sent to its first target and served there:
-    // the profile it was decided under and the place it went to.
-    let sent = |key: &str, seed: u64| {
-        let asks = Asks::of(stated(seed, Some(key)), Some(&members));
-        let now = Instant::now();
-        let mut guard =
-            DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now).expect("a decision");
-        let under = guard.decision().trace().made_under();
-        let target = guard.take(0).expect("the first target");
-        guard.dispatched(now);
-        guard.completed(
-            &Outcome {
-                side: Side::Single,
-                served: target.id,
-                status: 200,
-                class: TransportClass::Ok,
-                ttft_micros: 0,
-                tokens_in: 0,
-                tokens_out: 0,
-                duration_micros: 0,
-            },
-            now,
-        );
-        (under, target.position)
-    };
+    // One request under `key`, sent and served.
+    let sent = |key: &str, seed: u64| served(&engine, &members, stated(seed, Some(key)));
     let (canary, live) = (key_on(true), key_on(false));
     assert_eq!(sent(&canary, 1), (Some(NEXT), IDLE));
     let (under, pinned) = sent(&live, 1);
@@ -663,4 +666,172 @@ fn the_spec_in_force_says_what_a_canarys_request_reads() {
     document.bindings[0].canary = None;
     let (answers, live, _) = said(&document);
     assert_eq!(answers, [live; 3], "the binding's own profile alone");
+}
+
+/// [`document`] with its canary written by `form` in the place of a share:
+/// its `tenants` or its `header`, as a document writes the field. The view
+/// lists the header `x-canary` behind the session's, at [`HEADER_AT`].
+fn document_by(form: &str, rest: &str) -> PolicySpec {
+    let mut document = document(1, rest);
+    document.view.headers.push("x-canary".to_owned());
+    let canary = format!(r#"{{ "profile": "next", {form} }}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    document
+}
+
+/// `document` validated in a host that states each request's tenant.
+fn stating_tenants(document: &PolicySpec) -> AppliedSpec {
+    let catalog = StageRegistry::builtin().stating_tenants();
+    AppliedSpec::validate_in(document, &catalog, &[]).expect("the document validates")
+}
+
+/// The place of the header `x-canary` in the view of [`document_by`].
+const HEADER_AT: u8 = 1;
+
+/// A canary by a header that names no value: the header's presence.
+const PRESENT: &str = r#""header": { "name": "x-canary" }"#;
+
+/// A canary by tenants decides the requests of the tenants it lists, and
+/// nothing is drawn: at every seed, with a session key and with none. A
+/// request of another tenant is the binding's own profile's, and so is one
+/// that states no tenant. A host may state a tenant by its fingerprint
+/// alone.
+#[test]
+fn a_canary_by_tenants_decides_the_requests_of_its_tenants() {
+    let document = document_by(r#""tenants": ["gold", "pilot"]"#, "");
+    let engine = InProcess::new(stating_tenants(&document));
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let under = |tenant: Identity<'_>, seed: u64, key: Option<&str>| {
+        let mut request = stated(seed, key);
+        request.facts.tenant = tenant;
+        whole(&engine, &members, request).trace().made_under()
+    };
+    let gold = Identity::hashed(Identity::plain("gold").hash);
+    for seed in 0..50 {
+        let session = format!("session-{seed}");
+        for key in [None, Some(session.as_str())] {
+            let of = |id| under(Identity::plain(id), seed, key);
+            assert_eq!(of("gold"), Some(NEXT), "seed {seed}");
+            assert_eq!(of("pilot"), Some(NEXT), "seed {seed}");
+            assert_eq!(of("silver"), Some(LIVE), "seed {seed}");
+            assert_eq!(under(gold, seed, key), Some(NEXT), "seed {seed}");
+            assert_eq!(under(Identity::NONE, seed, key), Some(LIVE), "seed {seed}");
+        }
+    }
+}
+
+/// A canary by a header decides the requests that carry it with one of the
+/// values it names, read as a binding's `match.header` reads it: the first
+/// header at the view's place. A canary that names no value takes every
+/// request that carries the header, also with an empty value.
+#[test]
+fn a_canary_by_a_header_decides_the_requests_that_carry_it() {
+    let valued = r#""header": { "name": "x-canary", "values": ["on", "1"] }"#;
+    let valued = InProcess::new(stating_tenants(&document_by(valued, "")));
+    let present = InProcess::new(stating_tenants(&document_by(PRESENT, "")));
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let under = |engine: &InProcess, headers: &[Header<'static>]| {
+        let mut request = stated(7, None);
+        request.facts.headers = headers;
+        whole(engine, &members, request).trace().made_under()
+    };
+    let at = |name: u8, value: &'static str| Header { name, value };
+    // The headers a request carries, then the profile it is decided under
+    // by the values and by the presence.
+    let cases = [
+        (vec![at(HEADER_AT, "on")], NEXT, NEXT),
+        (vec![at(HEADER_AT, "1")], NEXT, NEXT),
+        (vec![at(HEADER_AT, "off")], LIVE, NEXT),
+        (vec![at(HEADER_AT, "")], LIVE, NEXT),
+        // The session's header stands at another place of the view.
+        (vec![at(0, "on")], LIVE, LIVE),
+        // A header sent twice is read at its first value.
+        (vec![at(HEADER_AT, "off"), at(HEADER_AT, "on")], LIVE, NEXT),
+        (Vec::new(), LIVE, LIVE),
+    ];
+    for (headers, by_value, by_presence) in &cases {
+        assert_eq!(under(&valued, headers), Some(*by_value), "{headers:?}");
+        assert_eq!(under(&present, headers), Some(*by_presence), "{headers:?}");
+    }
+}
+
+/// A session whose requests differ in the canary's header falls on both
+/// sides, and under a sessions rule its pin keeps the worker. A key the
+/// canary placed goes back to its worker, also once that worker is the
+/// busiest, whichever profile decides the request: with the header and
+/// without it. A fresh key that carries the header reads the load.
+#[test]
+fn a_pinned_key_keeps_its_worker_on_either_side_of_the_header() {
+    let rule = r#", "sessions": { "sticky_header": "x-session-id" }"#;
+    let engine = InProcess::new(stating_tenants(&document_by(PRESENT, rule)));
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let carried = [Header {
+        name: HEADER_AT,
+        value: "on",
+    }];
+    let sent = |key: &str, seed: u64, carries: bool| {
+        let mut request = stated(seed, Some(key));
+        request.facts.headers = if carries { &carried } else { &[] };
+        served(&engine, &members, request)
+    };
+    assert_eq!(sent("session", 1, true), (Some(NEXT), IDLE));
+    (0..50).for_each(|_| list[IDLE as usize].increment_load());
+    for seed in 2..8 {
+        assert_eq!(sent("session", seed, false), (Some(LIVE), IDLE), "{seed}");
+        assert_eq!(sent("session", seed, true), (Some(NEXT), IDLE), "{seed}");
+    }
+    let (under, place) = sent("later", 9, true);
+    assert_eq!(under, Some(NEXT));
+    assert_ne!(place, IDLE, "the canary's profile reads the load");
+}
+
+/// A canary by a header reads the request's headers: the engine tells a
+/// host so for the binding's place, for its phase and in its rows. A
+/// canary by tenants reads none: a request states its tenant whatever the
+/// spec reads.
+#[test]
+fn a_canary_by_a_header_reads_the_requests_headers() {
+    let said = |form: &str| {
+        let spec = stating_tenants(&document_by(form, ""));
+        let engine = spec.engine();
+        let rows = engine.needs_rows();
+        let row = rows.iter().find(|row| row.1 == Phase::Single);
+        [
+            engine.needs_for(MODEL, Phase::Single).headers,
+            engine.needs_for_phase(Phase::Single).headers,
+            row.is_some_and(|row| row.2.headers),
+        ]
+    };
+    assert_eq!(said(PRESENT), [true; 3]);
+    assert_eq!(said(r#""tenants": ["gold"]"#), [false; 3]);
+}
+
+/// Beside a shadow, a canary by tenants leaves the shadow the requests of
+/// every other tenant: a request of a tenant listed asks none, at every
+/// seed.
+#[test]
+fn a_shadow_beside_a_canary_by_tenants_sees_the_other_tenants() {
+    let mut document = document_by(r#""tenants": ["gold"]"#, r#", "shadow": "twin""#);
+    let twin = document.profiles["next"].clone();
+    document.profiles.insert("twin".into(), twin);
+    let engine = InProcess::new(stating_tenants(&document));
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let counted = || engine.shadow_kinds(0).iter().sum::<u64>();
+    let under = |tenant: &str, seed: u64| {
+        let mut request = stated(seed, None);
+        request.facts.tenant = Identity::plain(tenant);
+        whole(&engine, &members, request).trace().made_under()
+    };
+    for seed in 0..40 {
+        let before = counted();
+        assert_eq!(under("gold", seed), Some(NEXT), "seed {seed}");
+        assert_eq!(counted(), before, "seed {seed}: a kind moved");
+        assert_eq!(under("silver", seed), Some(LIVE), "seed {seed}");
+        assert_eq!(counted(), before + 1, "seed {seed}: no kind moved");
+    }
 }

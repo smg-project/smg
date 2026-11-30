@@ -84,7 +84,7 @@ mod vetoed;
 #[cfg(feature = "in-process")]
 pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
-pub(crate) use canary::Canary;
+pub(crate) use canary::{Canary, CanaryBy};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
@@ -7474,7 +7474,7 @@ impl Engine {
                     .or(self.shadow_needs(&entry.binding, phase))
                     .or(session_needs(&entry.binding, phase));
                 let reads = (
-                    self.with_canary_needs(entry.canary, needs),
+                    self.with_canary_needs(entry.canary.as_ref(), needs),
                     self.marks[usize::from(index)],
                 );
                 if entry.override_allowed {
@@ -7838,7 +7838,7 @@ impl Engine {
                     if entry.override_allowed {
                         needs = needs.or(every);
                     }
-                    needs = self.with_canary_needs(entry.canary, needs);
+                    needs = self.with_canary_needs(entry.canary.as_ref(), needs);
                 }
                 // The decode side of every pair this binding's prefill
                 // lookup starts, and the encode side of an `epd` pair, each

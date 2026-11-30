@@ -676,7 +676,7 @@ A pair's side has rules of its own:
 
 ### A canary profile
 
-A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests.
+A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests. A canary names a `profile` and exactly one of `percent`, `tenants` and `header`.
 
 - A canary's decision serves its request. A shadow's decision is only counted.
 - `percent` is a share in a hundred, from 1 to 100. It is a share of the binding's routing keys, and of its requests that carry none.
@@ -693,6 +693,17 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 - So the shadow's counts add up to the requests the canary did not decide: under a canary of 5 in a hundred the shadow sees the other 95.
 - Beside a shadow a canary's `percent` stays under 100. A canary of every request would leave the shadow none, so the validator refuses it at `canary.percent`.
 
+**By tenants, by a header.** These two forms draw nothing. A request is the canary's by what it states, the same at every decision:
+
+- `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
+- A request that states no tenant is decided by the binding's own profile.
+- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway and the standalone service state none yet, and each refuses the field by its path.
+- `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
+- The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
+- A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.
+- A session whose requests differ in the header falls on both sides. Under a `sessions` rule a pinned key keeps its worker, whichever profile decides. So the header moves a session's request only where no pin holds.
+- Beside a `shadow`, the shadow sees the requests of the other tenants, or the requests without the header. That is not a random share.
+
 **What a canary profile reads.** It decides over what the binding's own profile is handed:
 
 - It reads the cached-block rows named for the binding's profile, or none. So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
@@ -703,7 +714,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 
 | Path | What is refused |
 |---|---|
-| `canary.tenants`, `canary.header` | A canary by tenants or by a header. |
+| `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary under `pd-pair` or `epd`, in a spec that matches on a fact of the request, or through the stock controller. |
 | `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage. |
 
@@ -782,7 +793,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `match.tenant` | Any value, under a host that states no tenant. | A tenant id. |
 | `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
 | `match.labels` | A list that is not empty. | Each label once. |
-| `canary.tenants`, `canary.header` | Any value. | A canary names a `profile`, and exactly one of `percent` (1 to 100), `tenants` or `header`. |
+| `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name, and under `pd-pair` and `epd` in any host. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | `admission.enabled` | `true`. | |
 | `sessions.issue_session_id` | `true`. | |

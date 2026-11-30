@@ -1875,7 +1875,7 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\na `percent` of a binding of one profile, and refuses every other\ncanary by its path.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\nthe canary of a binding of one profile in a host's own process, and\nrefuses every other canary by its path.",
       "type": "object",
       "properties": {
         "profile": {
@@ -1893,15 +1893,16 @@
           "maximum": 100
         },
         "tenants": {
-          "description": "The tenants whose requests the canary decides.",
+          "description": "The tenants whose requests the canary decides, each by its id. A\nhost that states no request's tenant refuses the field.",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "uniqueItems": true
         },
         "header": {
-          "description": "A request header that selects the canary.",
+          "description": "A request header that selects the canary: a header of the view's\nlist, carried with one of the values, or carried at all where no\nvalue is named.",
           "anyOf": [
             {
               "$ref": "#/$defs/HeaderMatch"

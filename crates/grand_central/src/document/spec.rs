@@ -1260,8 +1260,8 @@ pub struct KeySourceSpec {
 /// A second profile deciding a share of the binding's requests, the
 /// deciding profile named in the decision's trace. Exactly one of
 /// `percent`, `tenants` and `header` chooses the share. This build decides
-/// a `percent` of a binding of one profile, and refuses every other
-/// canary by its path.
+/// the canary of a binding of one profile in a host's own process, and
+/// refuses every other canary by its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1274,11 +1274,14 @@ pub struct CanarySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 100))]
     pub percent: Option<u8>,
-    /// The tenants whose requests the canary decides.
+    /// The tenants whose requests the canary decides, each by its id. A
+    /// host that states no request's tenant refuses the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("uniqueItems" = true))]
+    #[schemars(inner(length(min = 1)), extend("uniqueItems" = true))]
     pub tenants: Vec<String>,
-    /// A request header that selects the canary.
+    /// A request header that selects the canary: a header of the view's
+    /// list, carried with one of the values, or carried at all where no
+    /// value is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<HeaderMatch>,
 }

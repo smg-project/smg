@@ -23,7 +23,7 @@ use super::{
 use crate::{
     engine::{
         decision::KEPT,
-        framework::{Binding, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
+        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -553,12 +553,17 @@ fn check_header_match(
 ) -> Result<u8, SpecError> {
     check_header_name(&header.name, at.field("name"), cx.denied)?;
     check_unique(&header.values, &at.field("values"))?;
-    let mut listed = cx.view.headers.iter().zip(0..=u8::MAX);
-    let place = listed.find_map(|(name, place)| (*name == header.name).then_some(place));
-    place.ok_or_else(|| SpecError::HeaderNotAllowed {
+    header_place(cx.view, &header.name).ok_or_else(|| SpecError::HeaderNotAllowed {
         path: at.field("name"),
         name: header.name.clone(),
     })
+}
+
+/// The place of the header `name` in the view's list, where the view
+/// lists it.
+fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
+    let mut listed = view.headers.iter().zip(0..=u8::MAX);
+    listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
 
 /// Checks a binding's `match`. The answer is what the binding asks of a
@@ -917,10 +922,28 @@ fn check_canary(canary: &CanarySpec, cx: &BindingContext<'_>, at: &At) -> Result
         return Err(at.bad("percent", percent, "between 1 and 100"));
     }
     check_unique(&canary.tenants, &at.field("tenants"))?;
+    if canary.tenants.iter().any(String::is_empty) {
+        return Err(at.bad("tenants", "\"\"", "a tenant id"));
+    }
     if let Some(header) = &canary.header {
         check_header_match(header, cx, &at.sub("header"))?;
     }
     Ok(())
+}
+
+/// The requests the checked canary `canary` decides, as the engine asks
+/// them ([`check_canary`]): it writes one form, and a header of the view's
+/// list.
+fn canary_by(canary: &CanarySpec, view: &ViewSpec) -> Option<CanaryBy> {
+    if let Some(percent) = canary.percent {
+        return Some(CanaryBy::Share(percent));
+    }
+    let Some(header) = &canary.header else {
+        let tenants = canary.tenants.iter().map(|id| Tenant::of(id));
+        return Some(CanaryBy::Tenants(tenants.collect()));
+    };
+    let place = header_place(view, &header.name)?;
+    Some(CanaryBy::Header(HeaderAsked::of(place, &header.values)))
 }
 
 /// Why a canary of a hundred in a hundred is refused beside a shadow.
@@ -928,21 +951,20 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
     "under 100 beside a shadow: the canary would decide every request and the shadow none";
 
 /// What this build lacks for the canary of the binding `b`, by the path
-/// that asks it: `None` for a share of the requests of a binding of one
-/// profile, in a host that makes the lifecycle's calls. The engine takes
-/// that canary where its profile decides over what the binding's own is
-/// handed ([`Engine::decides_a_share`]).
+/// that asks it: `None` for the canary of a binding of one profile, in a
+/// host that makes the lifecycle's calls. A canary by tenants is taken
+/// under a host that states each request's tenant
+/// ([`StageRegistry::stating_tenants`]), as a binding's `match.tenant` is.
+/// The engine takes that canary where its profile decides over what the
+/// binding's own is handed ([`Engine::decides_a_share`]).
 fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
     cx: &BindingContext<'_>,
     at: &At,
 ) -> Option<(String, &'static str)> {
-    if !canary.tenants.is_empty() {
+    if !canary.tenants.is_empty() && !cx.stated.tenants {
         return Some((at.field("tenants"), "a canary by tenants"));
-    }
-    if canary.header.is_some() {
-        return Some((at.field("header"), "a canary by a header"));
     }
     let lacks = if b.plan.unwrap_or_default() != PlanName::Single {
         "a canary under a pair plan"
@@ -1644,18 +1666,19 @@ impl PolicySpec {
         if matches_requests {
             engine.match_requests(asked);
         }
-        // A canary this build takes is a share of a binding of one
-        // profile: the deferred check above passed every other. The engine
-        // takes it where its profile decides over what the binding's own
-        // is handed, and says what it lacks where it does not.
+        // A canary this build takes is one of a binding of one profile:
+        // the deferred check above passed every other. The engine takes
+        // it where its profile decides over what the binding's own is
+        // handed, and says what it lacks where it does not.
         for (at, binding) in self.bindings.iter().enumerate() {
             let canary = binding.canary.as_ref();
-            let share = canary.and_then(|canary| {
-                Some((*positions.get(canary.profile.as_str())?, canary.percent?))
+            let taken = canary.and_then(|canary| {
+                let profile = *positions.get(canary.profile.as_str())?;
+                Some((profile, canary_by(canary, &self.view)?))
             });
-            if let Some((profile, percent)) = share {
+            if let Some((profile, by)) = taken {
                 engine
-                    .decides_a_share(at, profile, percent)
+                    .decides_a_share(at, profile, by)
                     .map_err(|what| SpecError::NotInBuild {
                         path: format!("bindings[{at}].canary.profile"),
                         what,
