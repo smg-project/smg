@@ -22,8 +22,9 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{completed, dispatched, released, told},
-    a_completed, a_dispatched, a_released, counted, issued, issued_on, keyed, open, worker, A, KEY,
+    super::{dispatched, released, told},
+    a_completed, a_dispatched, a_released, completed, counted, issued, issued_on, keyed, open,
+    worker, A, KEY,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
