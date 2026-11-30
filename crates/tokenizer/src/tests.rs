@@ -876,6 +876,114 @@ fn byte_fallback_invalid_run_keeps_the_decode_window_bounded() {
     assert!(max_window <= 16, "held window grew to {max_window} tokens");
 }
 
+/// One stream through the client stop decoder with special tokens skipped:
+/// its whole text, the steps that gave text, the recoveries it counted and
+/// the longest window it held.
+fn client_stream_skipping_specials(
+    tokenizer: &Arc<dyn crate::TokenizerTrait>,
+    ids: &[u32],
+) -> (String, usize, u32, usize) {
+    use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), true);
+    let (mut text, mut steps_with_text, mut max_window) = (String::new(), 0, 0);
+    for &id in ids {
+        if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+            text.push_str(&delta);
+            steps_with_text += 1;
+        }
+        max_window = max_window.max(decoder.sequence_window_len());
+    }
+    if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+        text.push_str(&delta);
+    }
+    (
+        text,
+        steps_with_text,
+        decoder.prefix_mismatches(),
+        max_window,
+    )
+}
+
+#[test]
+fn skipped_special_among_bytes_does_not_hide_a_lost_run() {
+    // A word, then stray bytes with a skipped special token among them: one
+    // behind the first byte, or one behind every eighth. The token renders
+    // nothing and does not split the run, so the run is lost at its fourth
+    // pending byte as it is without the token: the bytes stream their
+    // replacement characters and the window stays a handful of ids. With
+    // the token among the pending ids the run was never told lost before:
+    // every byte rendered the window so far and the text was withheld to
+    // the end of the stream.
+    use crate::huggingface::rendered_ids;
+    const RUN: usize = 4_096;
+    let tokenizer = byte_fallback_full_tokenizer(vec![]);
+    let (word, stray, special) = (1, 0x80 + 2, 258);
+    let mut one = vec![word, stray, special];
+    one.resize(3 + RUN, stray);
+    let mut many = vec![word];
+    for index in 0..RUN {
+        many.push(stray);
+        if index % 8 == 7 {
+            many.push(special);
+        }
+    }
+    for (name, ids) in [("one special", one), ("a special every eighth", many)] {
+        let before = rendered_ids();
+        let (text, steps_with_text, mismatches, max_window) =
+            client_stream_skipping_specials(&tokenizer, &ids);
+        let rendered = rendered_ids() - before;
+        assert_eq!(text, tokenizer.decode(&ids, true).unwrap(), "{name}");
+        assert_eq!(mismatches, 0, "{name}");
+        assert!(
+            max_window <= 16,
+            "{name}: held window grew to {max_window} tokens"
+        );
+        assert!(
+            rendered <= 8 * ids.len() as u64,
+            "{name}: the renders read {rendered} ids for {} tokens",
+            ids.len()
+        );
+        // The word, the fourth pending byte, then every byte behind it.
+        if name == "one special" {
+            assert_eq!(steps_with_text, 2 + (RUN - 3), "{name}");
+        }
+    }
+}
+
+#[test]
+fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
+    // Streams drawn from a word, a special token and bytes (the two of é, a
+    // stray continuation, an invalid byte, a lead byte of three): with
+    // special tokens skipped, the client stream gives the whole text and
+    // counts the recoveries of the same stream without its special tokens.
+    let tokenizer = byte_fallback_full_tokenizer(vec![]);
+    let drawn_ids = [1u32, 258, 258, 258, 197, 171, 130, 257, 232];
+    let mut state = 0x9E37_79B9u32;
+    let mut draw = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let mut compared = 0;
+    for round in 0..3_000usize {
+        let mut ids: Vec<u32> = (0..1 + round % 48)
+            .map(|_| drawn_ids[(draw() >> 8) as usize % drawn_ids.len()])
+            .collect();
+        // The word ends every stream, so no byte is left held for its end.
+        ids.push(1);
+        let plain: Vec<u32> = ids.iter().copied().filter(|&id| id != 258).collect();
+        let (text, _, mismatches, _) = client_stream_skipping_specials(&tokenizer, &ids);
+        let (plain_text, _, plain_mismatches, _) =
+            client_stream_skipping_specials(&tokenizer, &plain);
+        assert_eq!(text, plain_text, "ids={ids:?}");
+        assert_eq!(mismatches, plain_mismatches, "ids={ids:?}");
+        compared += ids.len();
+    }
+    assert!(compared > 50_000, "{compared} tokens compared");
+}
+
 #[test]
 fn raw_decode_step_recovers_but_does_not_count() {
     // <0xC3> <0xA9> <0xF2> " suffix" through the raw steps (what the gateway
