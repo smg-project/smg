@@ -1251,7 +1251,8 @@ impl Format {
             ));
         }
         let reasoning = self.state_emitting(Emits::Reasoning)?;
-        let thought = self.region(reasoning, |state| self.is_call_state(state))?;
+        let written = self.written_close(reasoning);
+        let thought = self.region(reasoning, |state| self.is_call_state(state), written)?;
         if thought.home != 0 {
             return None;
         }
@@ -1378,7 +1379,8 @@ impl Format {
             }
             closes
         };
-        if let Some(thought) = self.region(reasoning, |state| self.is_call_state(state)) {
+        let written = self.written_close(reasoning);
+        if let Some(thought) = self.region(reasoning, |state| self.is_call_state(state), written) {
             let home = thought.home;
             let closes = closes_to(&|target| target == home);
             return Some((thought.open, closes));
@@ -1390,7 +1392,7 @@ impl Format {
         if closes.is_empty() {
             return None;
         }
-        if let Some(named) = self.written_close(reasoning) {
+        if let Some(named) = written {
             if let Some(at) = closes.iter().position(|close| *close == named) {
                 closes.swap(0, at);
             }
@@ -1544,8 +1546,9 @@ impl Format {
     /// back where it opened (ChatML's), into the text after it (MiniMax M3's), or no thought.
     fn thought_message(&self) -> Option<Grammar> {
         let reasoning = self.state_emitting(Emits::Reasoning)?;
+        let written = self.written_close(reasoning);
         if self
-            .region(reasoning, |state| self.is_call_state(state))
+            .region(reasoning, |state| self.is_call_state(state), written)
             .is_some()
         {
             return None;
@@ -1616,7 +1619,7 @@ impl Format {
     fn call_markers(&self) -> Option<CallMarkers<'_>> {
         let arguments = self.state_emitting(Emits::Arguments)?;
         let is_arguments = |state: usize| self.emits(state) == Emits::Arguments;
-        let call = self.region(arguments, |_| false)?;
+        let call = self.region(arguments, |_| false, None)?;
         let block = self
             .transitions()
             .find(|&(source, _, target)| {
@@ -1625,7 +1628,7 @@ impl Format {
             .map(|(source, _, _)| source);
         let block = match block {
             Some(state) => {
-                let Region { open, close, .. } = self.region(state, is_arguments)?;
+                let Region { open, close, .. } = self.region(state, is_arguments, None)?;
                 Some(Block { state, open, close })
             }
             None => None,
@@ -1765,7 +1768,14 @@ impl Format {
     /// template renders, and otherwise the first such row. The turn's own state, where the opener
     /// leaves the engine, is no region: the rows back into it close the regions it holds. A kind
     /// said again inside a body ([`Self::is_kind_switch`]) neither enters nor closes one.
-    fn region(&self, state: usize, within: impl Fn(usize) -> bool + Copy) -> Option<Region<'_>> {
+    /// `written` is the close the layout names ([`Self::written_close`]); a region of the calls
+    /// hands none, as a layout names the close of a thought or an answer alone.
+    fn region(
+        &self,
+        state: usize,
+        within: impl Fn(usize) -> bool + Copy,
+        written: Option<&str>,
+    ) -> Option<Region<'_>> {
         if state == 0 {
             return None;
         }
@@ -1780,7 +1790,6 @@ impl Format {
                     && !self.is_kind_switch(source, on, target)
             })
         };
-        let written = self.written_close(state);
         let (_, close, home) = written
             .and_then(|text| closes().find(|&(_, on, _)| self.terminal_text(on) == text))
             .or_else(|| closes().next())?;
@@ -1798,6 +1807,10 @@ impl Format {
     /// the terminal its chat template renders there.
     fn written_close(&self, state: usize) -> Option<&str> {
         let layout = self.layout()?;
+        // A layout that says the text between two calls alone names no close: no state is sought.
+        if layout.thought.is_none() && layout.answer.is_none() {
+            return None;
+        }
         let message = if Some(state) == self.state_emitting(Emits::Reasoning) {
             layout.thought.as_ref()
         } else if Some(state) == self.answer_state() {
@@ -1854,8 +1867,9 @@ impl Format {
     /// ([`Self::is_kind_switch`]), which leads into a body, not between the messages; the turn's
     /// own state is no region and has no close.
     fn close_of(&self, state: usize) -> Option<(&str, usize)> {
+        let written = self.written_close(state);
         if let Some(Region { close, home, .. }) =
-            self.region(state, |state| self.is_call_state(state))
+            self.region(state, |state| self.is_call_state(state), written)
         {
             return Some((close, home));
         }
@@ -2069,16 +2083,18 @@ mod tests {
                 "end": "</tool_call>",
             })
         };
+        // The table says its template writes nothing between two calls: required calls stand back
+        // to back.
         assert_eq!(
             grammar.payload(),
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<tool_call>"],
+                "type": "tags_with_separator",
                 "tags": [
                     per_tool("get_weather", &schema),
                     per_tool("lookup", &schema),
                     per_tool("ping", &value!({})),
                 ],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -2120,7 +2136,7 @@ mod tests {
             elements[1],
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        assert_eq!(elements[2]["type"], "triggered_tags");
+        assert_eq!(elements[2]["type"], "tags_with_separator");
     }
 
     #[test]
@@ -2130,10 +2146,10 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(
-            payload["format"]["triggers"],
-            value!(["<iquest_tool_call>"])
-        );
+        // Nothing stands between two calls of the template, the table says: required calls stand
+        // back to back.
+        assert_eq!(payload["format"]["type"], "tags_with_separator");
+        assert_eq!(payload["format"]["separator"], "");
         assert_eq!(
             payload["format"]["tags"][0]["begin"],
             "<iquest_tool_call>get_weather"
@@ -2736,15 +2752,10 @@ mod tests {
         for format in [formats::qwen3(CallSyntax::Json), formats::qwen2_5()] {
             let grammar = format.grammar(&tools, true, false).expect("a grammar");
             let payload = grammar.payload();
-            // Qwen3 says the newline between calls: its calls repeat, the newline allowed after each.
-            let tags = if format.layout().is_some() {
-                assert_eq!(payload["format"]["type"], "plus");
-                &payload["format"]["content"]["elements"][0]["elements"]
-            } else {
-                assert_eq!(payload["format"]["type"], "triggered_tags");
-                assert_eq!(payload["format"]["triggers"], value!(["<tool_call>"]));
-                &payload["format"]["tags"]
-            };
+            // Both tables say the newline between calls: their calls repeat, the newline allowed
+            // after each.
+            assert_eq!(payload["format"]["type"], "plus");
+            let tags = &payload["format"]["content"]["elements"][0]["elements"];
             let tags = tags.as_array().expect("tags");
             assert_eq!(tags.len(), 3, "a nameless tool has no tag");
             assert_eq!(
@@ -3128,16 +3139,18 @@ mod tests {
                 "end": "",
             })
         };
+        // The table says its template writes nothing between two calls: required calls stand back
+        // to back.
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["[TOOL_CALLS]"],
+                "type": "tags_with_separator",
                 "tags": [
                     per_tool("get_weather", &schema),
                     per_tool("lookup", &schema),
                     per_tool("ping", &value!({})),
                 ],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -3257,6 +3270,12 @@ mod tests {
         payload
     }
 
+    /// `payload` with the call owed, or not, on the node at `pointer`.
+    fn owed_at(mut payload: Value, pointer: &str, owed: bool) -> Value {
+        payload.pointer_mut(pointer).expect("the node")["at_least_one"] = Value::Bool(owed);
+        payload
+    }
+
     #[test]
     fn one_call_is_the_qwen3_tag_stopping_after_the_first() {
         // A named function, or `parallel_tool_calls: false`: one tag per named tool, as for any
@@ -3294,36 +3313,46 @@ mod tests {
 
     #[test]
     fn one_call_stops_glm_and_gemma4_after_the_first_and_changes_nothing_else() {
-        // Each call is a tag of its own and a stop token ends the turn: the tags for any number
-        // of calls, pinned above and in `gemma`, stopping after the first, with the call optional
-        // or required and with the thought open or not (the prefix is the same).
+        // Each call is a tag of its own and a stop token ends the turn: the tags of a free choice,
+        // stopping after the first, with the call optional or owed and with the thought open or
+        // not (the prefix is the same). Several required calls, pinned above and in `gemma`, are
+        // not those tags: these tables say what their templates write between two calls, so
+        // those stand back to back.
         let tools = weather_tools();
         for format in [formats::glm(), formats::gemma4(), formats::iquest()] {
             for at_least_one in [true, false] {
                 let many = format
-                    .grammar(&tools, at_least_one, false)
+                    .grammar(&tools, false, false)
                     .expect("a grammar")
                     .payload();
                 assert_eq!(
                     one_call(&format, &tools, at_least_one, false),
-                    stopping_at(many, "/format"),
+                    stopping_at(owed_at(many, "/format", at_least_one), "/format"),
                     "{}",
                     format.name()
                 );
                 let open = format
-                    .grammar(&tools, at_least_one, true)
+                    .grammar(&tools, false, true)
                     .expect("a grammar")
                     .payload();
+                let calls = "/format/elements/1";
+                let stopping = stopping_at(owed_at(open, calls, at_least_one), calls);
                 // Before a call the request owes, the thought's close stands between the prefix
-                // and the tags, once or not at all.
-                let tags = if at_least_one {
-                    "/format/elements/2"
+                // and the tags, once or not at all: the prefix and the close of several owed
+                // calls, then those tags.
+                let expected = if at_least_one {
+                    let mut owed = format
+                        .grammar(&tools, true, true)
+                        .expect("a grammar")
+                        .payload();
+                    owed["format"]["elements"][2] = stopping["format"]["elements"][1].clone();
+                    owed
                 } else {
-                    "/format/elements/1"
+                    stopping
                 };
                 assert_eq!(
                     one_call(&format, &tools, at_least_one, true),
-                    stopping_at(open, tags),
+                    expected,
                     "{}",
                     format.name()
                 );
@@ -3362,14 +3391,16 @@ mod tests {
             one["format"]["elements"][2]["value"],
             "</minimax:tool_call>"
         );
-        // dots3's block around each call: a tag per tool, stopping after the first.
+        // dots3's block around each call: a tag per tool, stopping after the first. Several
+        // required calls repeat with the template's newline after each, so the tags to stop are a
+        // free choice's, the call owed.
         let dots3 = formats::dots3()
-            .grammar(&tools, true, false)
+            .grammar(&tools, false, false)
             .expect("a grammar")
             .payload();
         assert_eq!(
             one_call(&formats::dots3(), &tools, true, false),
-            stopping_at(dots3, "/format")
+            stopping_at(owed_at(dots3, "/format", true), "/format")
         );
     }
 
@@ -4445,8 +4476,13 @@ mod tests {
         );
         assert_eq!(unknown["format"]["elements"][2], newline);
         assert_eq!(unknown["format"]["elements"][3], *calls);
-        // The tag for any number of calls the same way, and the `auto` tag (no call owed).
-        for (at_least_one, one_call) in [(true, false), (false, false), (false, true)] {
+        // The tag for any number of calls the same way, and the `auto` tag (no call owed). Several
+        // required calls repeat with the newline the table says between two, and no other text.
+        for (at_least_one, one_call, calls) in [
+            (true, false, "plus"),
+            (false, false, "triggered_tags"),
+            (false, true, "triggered_tags"),
+        ] {
             let tag = format
                 .grammar_for(
                     &tools,
@@ -4461,7 +4497,7 @@ mod tests {
                 .expect("a tag")
                 .payload();
             assert_eq!(tag["format"]["elements"][0], newline, "{tag}");
-            assert_eq!(tag["format"]["elements"][1]["type"], "triggered_tags");
+            assert_eq!(tag["format"]["elements"][1]["type"], calls);
         }
         // The answer: the schema alone after the gate, the engine's own constraint.
         for start in [
@@ -4625,7 +4661,7 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(glm["format"]["type"], "triggered_tags");
+        assert_eq!(glm["format"]["type"], "tags_with_separator");
     }
 
     /// The four places an engine may start a grammar at.
@@ -5053,8 +5089,9 @@ mod tests {
         // stop token: the region's close is the answer's own, and no path steps on the token.
         let format = framed();
         let content = format.answer_state().expect("an answer state");
+        let written = format.written_close(content);
         let region = format
-            .region(content, |state| format.is_call_state(state))
+            .region(content, |state| format.is_call_state(state), written)
             .expect("the answer's region");
         assert_eq!((region.open, region.close), ("<a>", "</a>"));
         assert_eq!(format.close_of(content), Some(("</a>", 0)));
@@ -5331,10 +5368,12 @@ mod tests {
         let tools = weather_tools();
         let plain = formats::gemma4();
         let bounded = formats::gemma4().marker_tokens(["<|\"|>", "<|tool_call>", "<tool_call|>"]);
-        for (at_least_one, reasoning_open, one_call) in [
-            (true, false, false),
-            (true, true, false),
-            (false, false, true),
+        // Several required calls stand back to back (the table says its template writes nothing
+        // between two calls), so only the tag of a free choice has a trigger.
+        for (at_least_one, reasoning_open, one_call, triggers) in [
+            (true, false, false, Value::Null),
+            (true, true, false, Value::Null),
+            (false, false, true, value!(["<|tool_call>"])),
         ] {
             let options = Options {
                 at_least_one,
@@ -5362,7 +5401,7 @@ mod tests {
             } else {
                 &payload["format"]
             };
-            assert_eq!(tags["triggers"], value!(["<|tool_call>"]));
+            assert_eq!(tags["triggers"], triggers);
             assert_eq!(tags["tags"][0]["begin"], "<|tool_call>call:get_weather{");
         }
         // The answer holds no marker, and is the same.
