@@ -20,8 +20,8 @@ use crate::{
     },
     service::{controller::wire::Checked, proto},
     store::{
-        snapshot::StandingVeto, GatewayId, HealthSink, MemoryStore, Reachability, Registrant,
-        VetoWrite, WorkerFacts,
+        snapshot::StandingVeto, GatewayId, MemoryStore, Reachability, Registrant, VetoWrite,
+        WorkerFacts,
     },
     worker_host::{
         reach::{ListReach, Reach},

@@ -725,7 +725,7 @@ fn a_lane_made_again_gives_the_rows_state_the_indexs_new_view() {
     let old = view(&f, 2);
     // The row stops asking for its events, and asks again: each fact
     // is stated to the tables as a holder states it.
-    let facts = f.store.get(f.row).expect("the row").facts;
+    let facts = f.store.row(f.row).expect("the row").facts;
     let quiet = WorkerFacts {
         signals: Signals::default(),
         ..facts.clone()

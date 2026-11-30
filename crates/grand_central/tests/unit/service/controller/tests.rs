@@ -164,7 +164,7 @@ async fn the_bind_takes_its_handles_of_one_journal() {
     let head = controller.readiness.log_head();
     assert_ne!(head, drawn, "the write moved the readiness's log");
     assert_eq!(controller.shared.follower().place(), head);
-    crate::store::LeasesStore::set_term(&*store, 1);
+    crate::store::MemoryStore::set_term(&store, 1);
     assert_eq!(controller.shared.store_term(), 1);
 }
 
@@ -287,7 +287,7 @@ async fn a_served_controller_keeps_no_sent_prefixes_of_a_model_whose_workers_lef
             "one model's record, of the workers its picks named: {sent:?}"
         );
         for id in singles.into_iter().chain(sides.map(|(_, id)| id)) {
-            let revision = store.get(id).expect("the row").revision;
+            let revision = store.row(id).expect("the row").revision;
             workers.remove(&store, id, revision).expect("a removal");
         }
         while !records().is_empty() {
@@ -335,7 +335,7 @@ async fn a_served_controller_lays_a_worker_written_through_its_holder() {
             workers.object(row).is_some(),
             "the object stands at the write"
         );
-        let revision = store.get(row).expect("the row").revision;
+        let revision = store.row(row).expect("the row").revision;
         workers.remove(&store, row, revision).expect("a removal");
         assert!(workers.is_empty(), "the object left with its row");
         // The store's own entry: a row, and no object.
@@ -389,10 +389,10 @@ async fn a_served_controller_probes_its_rows_while_it_leads() {
         let written = workers.upsert(&store, stated, Registrant::Control);
         let row = written.expect("the store took the registration").id();
         assert_eq!(
-            store.get(row).map(|row| row.status),
+            store.row(row).map(|row| row.status),
             Some(WorkerStatus::Pending)
         );
-        while store.get(row).map(|row| row.status) != Some(WorkerStatus::Ready) {
+        while store.row(row).map(|row| row.status) != Some(WorkerStatus::Ready) {
             assert!(begun.elapsed() < wait, "no probe readied the row");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

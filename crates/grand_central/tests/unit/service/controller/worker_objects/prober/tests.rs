@@ -137,7 +137,7 @@ impl Replica {
     }
 
     fn status(&self, row: WorkerId) -> Option<WorkerStatus> {
-        self.store.get(row).map(|row| row.status)
+        self.store.row(row).map(|row| row.status)
     }
 
     /// The object of `row` with its id in the registry.
@@ -322,11 +322,11 @@ async fn an_outcome_behind_its_terms_end_is_not_written() {
         }),
         "under its term the adapter writes"
     );
-    let stood = replica.store.get(row).expect("the row");
+    let stood = replica.store.row(row).expect("the row");
     let stands = |replica: &Replica| {
         replica
             .store
-            .get(row)
+            .row(row)
             .is_some_and(|row| (row.status, row.revision) == (stood.status, stood.revision))
     };
 

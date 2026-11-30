@@ -40,8 +40,8 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
-        memory::seam, DecodeSide, GatewayId, Hand, LeaseRecord, LeaseState, LeasesStore,
-        MemoryStore, PickRecord, Registrant, WorkerFacts,
+        memory::seam, DecodeSide, GatewayId, Hand, LeaseRecord, LeaseState, MemoryStore,
+        PickRecord, Registrant, WorkerFacts,
     },
     tracking::{
         lease::{
@@ -127,7 +127,7 @@ pub(crate) fn a_released(lease: u64) -> proto::Released {
 }
 
 fn state(store: &MemoryStore, gateway: GatewayId, lease: u64) -> Option<LeaseState> {
-    LeasesStore::get(store, gateway, LeaseId(lease)).map(|record| record.state)
+    MemoryStore::get(store, gateway, LeaseId(lease)).map(|record| record.state)
 }
 
 /// What the engine told a stage of leases: the call, the lease's id and
@@ -341,7 +341,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         dispatch_deadline: now + Duration::from_secs(5),
         state: LeaseState::ISSUED,
     };
-    LeasesStore::issue_pair(&store, pair(1), side).expect("the key is free");
+    MemoryStore::issue_pair(&store, pair(1), side).expect("the key is free");
     let frame = |side: proto::Side, index: u32| proto::Dispatched {
         side: side.into(),
         target_index: index,
@@ -372,9 +372,9 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
     // A release with no side ends what stands: the decode alone.
     released(&store, &open(&store, A), &a_released(1)).expect("the frame reads");
     assert_eq!(heard.lock()[3..], [("released decode", 1, WorkerId(0))]);
-    assert_eq!(LeasesStore::get(&store, A, LeaseId(1)), None);
+    assert_eq!(MemoryStore::get(&store, A, LeaseId(1)), None);
     // A pair given up whole is told once a side.
-    LeasesStore::issue_pair(&store, pair(2), side).expect("the key is free");
+    MemoryStore::issue_pair(&store, pair(2), side).expect("the key is free");
     released(&store, &open(&store, A), &a_released(2)).expect("the frame reads");
     let whole = ["released prefill", "released decode"].map(|call| (call, 2, WorkerId(0)));
     assert_eq!(heard.lock()[4..], whole);
@@ -420,7 +420,7 @@ fn issued_pair(
         tokens: 0,
         target_index: 0,
     };
-    LeasesStore::issue_pair(store, record, side).expect("the key is free");
+    MemoryStore::issue_pair(store, record, side).expect("the key is free");
 }
 
 /// A pair's words reach the stages of the generation that issued its
@@ -547,7 +547,7 @@ fn a_dispatch_on_another_target_of_the_pick_is_told_on_that_target() {
     // The key's pin follows the dispatch, and so does the lease.
     let pins = store.with_snapshot(|world| world.spec().engine().sessions().pins(session));
     assert_eq!(pins, Some([WorkerId(9), WorkerId(0)]));
-    let filed = LeasesStore::get(&store, A, LeaseId(1)).expect("on file");
+    let filed = MemoryStore::get(&store, A, LeaseId(1)).expect("on file");
     assert_eq!((filed.target, filed.lease.target_index), (WorkerId(9), 1));
     assert_eq!(filed.target_at(1), Some((WorkerId(9), 2)));
 }
@@ -1432,7 +1432,7 @@ fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     let count = counting(&store, 1);
     issued_on(&store, 1, 1, left, t0);
     issued_on(&store, 2, 1, stays, t0);
-    let row = store.get(left).expect("the row");
+    let row = store.row(left).expect("the row");
     let removed = objects.remove(&store, left, row.revision);
     assert!(removed.is_some(), "the row leaves");
     let hand = Hand::new(A);
@@ -1473,7 +1473,7 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
     }
     let standing = counting_under(&store, 2, Some(60_000));
     assert!(!Arc::ptr_eq(&first, &standing), "a count built new");
-    let row = store.get(left).expect("the row");
+    let row = store.row(left).expect("the row");
     let removed = objects.remove(&store, left, row.revision);
     assert!(removed.is_some(), "the row leaves");
     let hand = Hand::new(A);

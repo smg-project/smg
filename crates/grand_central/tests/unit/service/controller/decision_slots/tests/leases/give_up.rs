@@ -602,7 +602,7 @@ async fn a_slow_decisions_lease_says_what_is_left_of_its_span_and_none_left_is_n
     word.send(()).expect("the stage waits for the case");
     let answer = bed.answer().await;
     assert_eq!(lease_of(&answer).dispatch_ttl_ms, 1);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     let filed = store.get(GATEWAY, LeaseId(id(1)));
     let filed = filed.expect("the lease is on file");
     assert_eq!(filed.dispatch_deadline, bed.script.taken + DISPATCH_TTL);
@@ -642,7 +642,7 @@ async fn the_engine_that_decided_is_told_of_a_lease_and_of_its_end_at_the_dispat
     for request in 1..=2 {
         bed.ask(frame(request, 1)).await;
     }
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert!(store.dispatched(
         GATEWAY,
         LeaseId(id(2)),
@@ -658,7 +658,7 @@ async fn the_engine_that_decided_is_told_of_a_lease_and_of_its_end_at_the_dispat
     bed.answer().await;
     let abandoned = (id(1), Some(ReleaseReason::Abandoned));
     assert_eq!(told.lock()[2..], [(id(3), None), abandoned]);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.get(GATEWAY, LeaseId(id(1))), None);
     assert_eq!(store.live(GATEWAY), 2);
 }

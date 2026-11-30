@@ -37,8 +37,8 @@ use crate::{
     service::proto,
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
-        DecodeSide, GatewayId, LeaseRecord, LeaseState, LeasesStore, MemoryStore, PickRecord,
-        Sides, StoreSnapshot,
+        DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord, Sides,
+        StoreSnapshot,
     },
     tracking::lease::{
         Dispatch, EventSet, Lease, LeaseId, LeaseKind, Outcome, ReleaseReason, Said, Side,
@@ -204,7 +204,7 @@ impl Bed {
             dispatch_deadline: self.now + DISPATCH_TTL,
             state: LeaseState::ISSUED,
         };
-        LeasesStore::issue(&self.store, record).expect("the key is free");
+        MemoryStore::issue(&self.store, record).expect("the key is free");
     }
 
     /// The worker the session of every lease here is pinned on first, in
@@ -216,7 +216,7 @@ impl Bed {
 
     /// Both parts of the lease `id` as the file holds them.
     fn sides(&self, id: u64) -> Sides {
-        LeasesStore::sides(&self.store, GATEWAY, LeaseId(id)).expect("a lease on file")
+        MemoryStore::sides(&self.store, GATEWAY, LeaseId(id)).expect("a lease on file")
     }
 }
 

@@ -13,7 +13,7 @@ use smg_worker::{
 use super::*;
 use crate::{
     engine::view::Role,
-    store::{identity, Journal, LeadWord, Position, WorkerStatus, WorkersStore},
+    store::{identity, Journal, LeadWord, Position, WorkerStatus},
     worker_host::{Credentials, Members},
 };
 
@@ -167,7 +167,7 @@ pub(crate) fn a_removal_unwinds(
     assert!(!objects.leaving(), "the removal is counted out");
     let told = events.try_recv();
     if behind {
-        assert_eq!(store.get(row.id), None, "the store took the row");
+        assert_eq!(store.row(row.id), None, "the store took the row");
         assert!(registry.get(&under).is_none(), "no object in the registry");
         assert_eq!(objects.object(row.id), None, "and none in the holder");
         let Ok(WorkerEvent::Removed { worker_id, worker }) = told else {
@@ -176,7 +176,7 @@ pub(crate) fn a_removal_unwinds(
         assert_eq!(worker_id, under, "the leave of the row's object");
         assert!(Arc::ptr_eq(&worker, &object), "the object that left");
     } else {
-        assert_eq!(store.get(row.id).as_ref(), Some(&row), "the row stands");
+        assert_eq!(store.row(row.id).as_ref(), Some(&row), "the row stands");
         assert_eq!(objects.object(row.id).as_ref(), Some(&under), "its entry");
         assert!(matches!(told, Err(TryRecvError::Empty)), "no event told");
     }
@@ -380,7 +380,7 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     }
     // A patch at the row's revision.
     let id = identity(A, 1);
-    let revision = held.get(id).expect("the row").revision;
+    let revision = held.row(id).expect("the row").revision;
     let patch = WorkerPatch {
         priority: Some(7),
         ..WorkerPatch::default()
@@ -389,7 +389,7 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     assert_eq!(by_holder, alone.patch(id, patch, revision));
     same();
     // A status: the holder's connect signal, and the road's ready.
-    let revision = held.get(id).expect("the row").revision;
+    let revision = held.row(id).expect("the row").revision;
     objects.connect_row(held, id, revision);
     let by_road = alone.set_status(id, WorkerStatus::Ready, revision);
     assert!(by_road.is_some(), "the status moved");
@@ -399,7 +399,7 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     assert_eq!(by_holder, Some(alone.upsert_by(facts(2, "iron"), maker)));
     same();
     let next = identity(A, 2);
-    let revision = held.get(next).expect("the next life's row").revision;
+    let revision = held.row(next).expect("the next life's row").revision;
     assert_eq!(
         objects.remove(held, next, revision),
         alone.remove(next, revision)
@@ -1022,7 +1022,7 @@ fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry_and_no_kept_row() {
     assert!(fault.is::<PublishUnwound>(), "the publish's own fault");
     assert!(!objects.turn.is_locked(), "the turn is let go");
     assert!(!objects.leaving(), "the second run returned: counted out");
-    assert_eq!(store.get(a.id), None, "the store took the row");
+    assert_eq!(store.row(a.id), None, "the store took the row");
     assert_eq!(objects.object(a.id), None, "no entry of the holder");
     assert_eq!(objects.len(), 1, "the second row's entry stands");
     assert_eq!(credentials.of(A, a.id), None, "the keeper forgot the row");
@@ -1059,7 +1059,7 @@ fn a_fault_of_the_second_steps_run_stops_there_and_the_journals_goes_on() {
     assert!(!PUBLISH_UNWINDS.get(), "the publish unwound on the way out");
     assert_eq!(DROPS_UNWOUND.get(), 1, "and its payload's drop unwound");
     assert!(!objects.turn.is_locked(), "the turn is let go");
-    assert_eq!(store.get(a.id), None, "the store took the row");
+    assert_eq!(store.row(a.id), None, "the store took the row");
     assert!(objects.object(a.id).is_some(), "the entry stands");
     // The object's end did not return: a decision goes on holding back
     // a worker that is no member.

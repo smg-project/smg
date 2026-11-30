@@ -50,7 +50,7 @@ use smg_grand_central::{
             worker_event::Event,
         },
     },
-    store::{WorkerRow, WorkerStatus, WorkersStore},
+    store::{WorkerRow, WorkerStatus},
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request};

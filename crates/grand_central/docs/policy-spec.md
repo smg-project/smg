@@ -369,7 +369,7 @@ A binding with no block says the defaults.
 - Decisions made at the same moment for one key each read the count before the others' leases are on file. So a burst of them can pass the cap.
 - A request placed with its key counts whatever rule placed it. A pair counts on each side's worker, from that side's issue.
 - So a cap that a change sets counts the requests that stood before it.
-- A lease a host files directly counts for its key under any rule: through `LeasesStore::issue`, `issue_pair` or `restore`.
+- A lease a host files directly counts for its key under any rule: through `MemoryStore::issue`, `issue_pair` or `restore`.
 
 **When a worker leaves.** These rules hold where a store tells the session table of its workers, as a standalone controller's does.
 

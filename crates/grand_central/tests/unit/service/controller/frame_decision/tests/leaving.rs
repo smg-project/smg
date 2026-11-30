@@ -23,7 +23,7 @@ use crate::{
         decision::{Decision, ShedReason},
         view::{Role, WireModes, WorkerId},
     },
-    store::{HealthSink, LeasesStore, MembershipChange, MemoryStore, Registrant, WorkerFacts},
+    store::{MembershipChange, MemoryStore, Registrant, WorkerFacts},
     tracking::lease::{Dispatch, Side},
     worker_host::{
         tests::{on_let_go, JournaledReplica},
@@ -148,7 +148,7 @@ fn a_decision_inside_a_removal_takes_a_member_inside_its_registration_window() {
     };
     let written = objects.upsert(store, facts, Registrant::Control);
     let late = written.expect("the store takes the write").id();
-    let row = store.get(late).expect("the row");
+    let row = store.row(late).expect("the row");
     objects.connect_row(store, late, row.revision);
     let older = store.snapshot();
     assert_eq!(older.booked_of(late), None, "no world lists it yet");
@@ -182,7 +182,7 @@ fn a_pairs_decision_inside_a_removal_names_the_leaving_decode_on_no_target() {
     let prefill = side_member(store, objects, "p0", Role::Prefill, None);
     let stays = side_member(store, objects, "d0", Role::Decode, None);
     let leaves = side_member(store, objects, "d1", Role::Decode, None);
-    LeasesStore::set_term(store, 1);
+    MemoryStore::set_term(store, 1);
     let now = Instant::now();
     // A frame that asks its decode later.
     let later = |n| {
@@ -255,7 +255,7 @@ fn a_decode_calls_decision_inside_a_removal_names_the_leaving_decode_on_no_targe
     let prefill = side_member(store, objects, "p0", Role::Prefill, None);
     let stays = side_member(store, objects, "d0", Role::Decode, None);
     let leaves = side_member(store, objects, "d1", Role::Decode, None);
-    LeasesStore::set_term(store, 1);
+    MemoryStore::set_term(store, 1);
     let now = Instant::now();
     let mut frame = at_prefill(1, WireModes::NONE, None);
     frame.decode_later = true;
@@ -265,7 +265,7 @@ fn a_decode_calls_decision_inside_a_removal_names_the_leaving_decode_on_no_targe
         target_index: 0,
         since_decision_micros: 0,
     };
-    assert!(LeasesStore::dispatched(store, GATEWAY, lease.id, sent, now));
+    assert!(MemoryStore::dispatched(store, GATEWAY, lease.id, sent, now));
     let chosen = pairs_of(&first)[0].1;
     // The pairs each of eight calls behind the held prefill names.
     let asked = move |store: &MemoryStore, objects: &Objects<Members>| {

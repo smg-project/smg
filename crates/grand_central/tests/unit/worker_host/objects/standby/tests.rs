@@ -19,7 +19,7 @@ use super::{
     *,
 };
 use crate::{
-    store::{Signals, WorkerFacts, WorkerStatus, WorkersStore},
+    store::{Signals, WorkerFacts, WorkerStatus},
     worker_host::{KvTables, Members},
 };
 
@@ -457,7 +457,7 @@ fn a_removal_the_store_does_not_take_reads_no_row_of_the_store() {
     let epoch = standby.store.epoch() + 1;
     let patch = MembershipChange::Relabelled { id: row.id };
     standby.store.follow(at(epoch), epoch, patch, Some(around));
-    let table = standby.store.get(row.id).expect("the row stands");
+    let table = standby.store.row(row.id).expect("the row stands");
     assert_eq!(table.facts, facts(1, "iron"), "the table's row moved");
     let kept = object_kept(&standby);
     let removal = MembershipChange::Removed { id: row.id };

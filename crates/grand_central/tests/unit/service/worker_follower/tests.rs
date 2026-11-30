@@ -246,7 +246,7 @@ async fn a_stopped_controller_leaves_its_last_rows_and_fleet_state() {
     let (follower, calls) = following(settings(controller.address), &store);
     until("the first snapshot", || follower.has_first_snapshot()).await;
     assert!(calls.settled.load(Relaxed) > 0);
-    assert!(store.get(WorkerId(row.id)).is_some());
+    assert!(store.row(WorkerId(row.id)).is_some());
 
     controller.stop().await;
     time::sleep(Duration::from_millis(300)).await;
@@ -694,7 +694,7 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
     let (keeper, calls) = keeping(settings(controller.address), &store);
     let link = keeper.link().clone();
     until("the first snapshot", || keeper.has_first_snapshot()).await;
-    assert!(store.get(WorkerId(first.id)).is_some());
+    assert!(store.row(WorkerId(first.id)).is_some());
     assert!(link.stands());
 
     // A second hello under the gateway's name would end the link's session.
@@ -702,7 +702,7 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
         .await
         .unwrap();
     until("the second worker's row", || {
-        store.get(WorkerId(second.id)).is_some()
+        store.row(WorkerId(second.id)).is_some()
     })
     .await;
     assert!(link.stands(), "the session ended: {:?}", link.ended());

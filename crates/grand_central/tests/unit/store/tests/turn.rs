@@ -93,7 +93,7 @@ fn under_bed(
     let store = Arc::new(MemoryStore::new());
     store.tell_through(under);
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let ids = (0..leases).map(|_| LeaseId(1 << 32 | issued_at(&store, a, now).0));
     let ids = ids.collect();
     let first = store.snapshot();
@@ -303,7 +303,7 @@ fn the_sweep_applies_at_a_watched_file_whose_thread_waits() {
     store.hand(&hand, ids[0], dispatch);
     assert_eq!(told_ids(), []);
     // Past both leases' dispatch deadline.
-    let ended = LeasesStore::expire(&*store, now + Duration::from_secs(6));
+    let ended = MemoryStore::expire(&store, now + Duration::from_secs(6));
     let ended: Vec<_> = ended.iter().map(|found| found.record.lease.id).collect();
     assert_eq!(ended, [ids[1]]);
     let abandoned = Said::Released(None, ReleaseReason::Abandoned);
@@ -326,7 +326,7 @@ fn the_sweep_applies_a_release_left_before_an_unwind() {
     let dispatch = Said::Dispatched(Dispatch::default(), now);
     store.hand(&hand, ids[0], dispatch);
     assert_eq!(told_ids(), [(1, dispatch)]);
-    assert!(LeasesStore::expire(&*store, now + Duration::from_secs(6)).is_empty());
+    assert!(MemoryStore::expire(&store, now + Duration::from_secs(6)).is_empty());
     assert_eq!(store.queued(), 0, "the dispatched lease's place is popped");
 
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -338,7 +338,7 @@ fn the_sweep_applies_a_release_left_before_an_unwind() {
     }));
     assert!(unwound.is_err());
 
-    assert!(LeasesStore::expire(&*store, now + Duration::from_secs(6)).is_empty());
+    assert!(MemoryStore::expire(&store, now + Duration::from_secs(6)).is_empty());
     assert_eq!(
         (told_ids(), in_flight(&store)),
         (vec![(1, GONE)], vec![(a, 0)])
@@ -387,7 +387,7 @@ fn a_place_applies_what_waits_at_the_other_files_whose_threads_wait() {
     let now = Instant::now();
     let store = Arc::new(MemoryStore::new().with_decision_slots(2));
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let (said, heard_of) = mpsc::sync_channel(1);
     let (go, word) = mpsc::sync_channel::<()>(1);
     std::thread::scope(|scope| {
@@ -458,7 +458,7 @@ fn a_places_apply_takes_no_turn_at_a_file_that_shows_no_watch() {
     let store = Arc::new(MemoryStore::new().with_decision_slots(2));
     store.tell_through(under);
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     // A lease on the second file, issued as its decider.
     let lease = {
         let _acting = DecisionSlot::new(1).enter();
@@ -529,7 +529,7 @@ fn a_places_apply_reads_behind_a_watchs_frames_beside_a_job_that_begins() {
     let now = Instant::now();
     let store = Arc::new(MemoryStore::new().with_decision_slots(2));
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let (word, lease, left) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
     std::thread::scope(|scope| {
         let (store, word, lease, left) = (&store, &word, &lease, &left);
@@ -631,7 +631,7 @@ fn a_places_apply_at_the_other_files_measured() {
     for (files, watched) in [(1_u8, false), (2, false), (8, false), (2, true), (8, true)] {
         let store = Arc::new(MemoryStore::new().with_decision_slots(usize::from(files)));
         let a = ready(&store, "http://a:1");
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         // A watch at each other file: a lease on it and its place's look.
         let others = if watched { 1..files } else { 0..0 };
         let _watches: Vec<AtWork> = others
@@ -716,7 +716,7 @@ fn the_leases_an_issue_ends_are_told_under_one_world() {
 fn the_leases_a_sweep_ends_in_a_file_are_told_under_one_world() {
     let now = Instant::now();
     let (store, _, ids, first) = under_bed(3, now);
-    let ended = LeasesStore::expire(&*store, now + Duration::from_secs(6));
+    let ended = MemoryStore::expire(&store, now + Duration::from_secs(6));
     assert_eq!(ended.len(), ids.len());
     assert!(
         !Arc::ptr_eq(&store.snapshot(), &first),
@@ -761,7 +761,7 @@ fn an_issues_frames_and_its_ends_are_told_under_a_load_each() {
 fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
     let store = Arc::new(MemoryStore::new());
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let (t0, world) = (Instant::now(), store.snapshot());
     let (began, working) = mpsc::sync_channel(1);
     let (look, asked) = mpsc::sync_channel::<()>(1);
@@ -821,7 +821,7 @@ fn a_dispatch_handed_in_time_saves_its_lease_from_the_deadlines_end() {
     // a deadline: the dispatched lease stands, the other is abandoned.
     let late = t0 + Duration::from_secs(6);
     assert_eq!(issued_at(&store, a, late).1, [2]);
-    let state = |id| LeasesStore::get(&*store, GatewayId(1), id).map(|record| record.state);
+    let state = |id| MemoryStore::get(&store, GatewayId(1), id).map(|record| record.state);
     assert_eq!(state(ids[0]), Some(LeaseState::Dispatched { at: in_time }));
     assert_eq!(state(ids[1]), None);
 }
@@ -878,11 +878,11 @@ fn a_tell_that_takes_a_door_of_the_leases_is_refused_in_a_debug_build() {
         _: Said,
         _: Option<DecisionSlot>,
     ) {
-        let _live = LeasesStore::live(store, GatewayId(1));
+        let _live = MemoryStore::live(store, GatewayId(1));
     }
     let store = MemoryStore::new();
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&store, 1);
+    MemoryStore::set_term(&store, 1);
     store.tell_through(takes_a_door);
     let record = booking(GatewayId(1), 0, a, Instant::now());
     let issued = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
@@ -915,7 +915,7 @@ fn a_frame_handed_as_a_thread_leaves_its_work_is_applied_by_one_of_the_two() {
     }
     let store = Arc::new(MemoryStore::new());
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     store.tell_through(counted);
     let (gateway, now, world) = (GatewayId(1), Instant::now(), store.snapshot());
     let marks = [const { AtomicUsize::new(0) }; 4];
@@ -1003,7 +1003,7 @@ fn a_thread_that_leaves_its_work_waits_for_a_held_turn() {
     }
     let store = Arc::new(MemoryStore::new());
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     store.tell_through(counted);
     let (gateway, now) = (GatewayId(1), Instant::now());
     let first = store
@@ -1074,7 +1074,7 @@ fn the_store_is_printed_from_under_its_leases_turn() {
     }
     let store = MemoryStore::new();
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&store, 1);
+    MemoryStore::set_term(&store, 1);
     store.tell_through(prints);
     let record = booking(GatewayId(1), 0, a, Instant::now());
     let issued = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
@@ -1092,7 +1092,7 @@ fn frames_handed_from_other_threads_are_all_applied_whoever_is_at_work() {
     const ROUNDS: usize = 2_000;
     let store = Arc::new(MemoryStore::new());
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let (gateway, t0) = (GatewayId(1), Instant::now());
     std::thread::scope(|scope| {
         let mut streams = Vec::new();
@@ -1124,7 +1124,7 @@ fn frames_handed_from_other_threads_are_all_applied_whoever_is_at_work() {
         }
     });
     // Every stream applied its ring before it left: no lease stands.
-    assert_eq!(LeasesStore::live(&*store, gateway), 0);
+    assert_eq!(MemoryStore::live(&store, gateway), 0);
     assert_eq!(in_flight(&store), [(a, 0)]);
 }
 
@@ -1141,7 +1141,7 @@ fn a_leases_events_are_told_under_its_files_decider() {
     };
     let store = MemoryStore::new().with_decision_slots(4);
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&store, 1);
+    MemoryStore::set_term(&store, 1);
     store.tell_through(heard);
     // One lease issued by a thread that acts as the fourth decider, one by
     // a thread that names none: the first file's.
@@ -1160,7 +1160,7 @@ fn a_leases_events_are_told_under_its_files_decider() {
     );
     let plain = MemoryStore::new();
     let a = ready(&plain, "http://a:1");
-    LeasesStore::set_term(&plain, 1);
+    MemoryStore::set_term(&plain, 1);
     plain.tell_through(heard);
     let named = {
         let _acting = DecisionSlot::new(3).enter();

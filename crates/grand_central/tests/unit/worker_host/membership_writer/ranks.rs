@@ -130,7 +130,7 @@ fn narrower(store: &MemoryStore, door: &dyn Rows) -> Result<(Vec<WorkerRow>, u64
     // Four writes and no more: each moves the epoch by one.
     assert_eq!(store.epoch(), epoch + 4, "four changes after this epoch");
     for row in &old[..2] {
-        let resized = store.get(row.id).ok_or("the resized rank")?;
+        let resized = store.row(row.id).ok_or("the resized rank")?;
         assert_eq!(resized.facts.dp_size, 2);
         assert_eq!(resized.facts.incarnation, row.facts.incarnation);
     }

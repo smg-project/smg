@@ -153,7 +153,7 @@ async fn held(bed: &mut Bed) -> (u64, [WorkerId; 2], u64) {
 
 /// Files one issued lease of [`GATEWAY`] on `target`, under `id`.
 fn file(store: &MemoryStore, id: u64, target: WorkerId, now: Instant) {
-    let leases: &dyn LeasesStore = store;
+    let leases: &MemoryStore = store;
     let filed = leases.issue(crate::store::LeaseRecord {
         lease: Lease {
             id: LeaseId(1 << 63 | id),
@@ -275,7 +275,7 @@ async fn a_decode_calls_pick_inside_its_workers_registration_window_books_its_co
         ..WorkerFacts::default()
     };
     let late = rewritten(&bed, facts);
-    let row = bed.store.get(late).expect("the row");
+    let row = bed.store.row(late).expect("the row");
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);
@@ -818,7 +818,7 @@ async fn a_decode_frame_runs_no_search_by_its_ids_fingerprint() {
     let waits = LeaseId(lease_of(&single).id);
     let answer = bed.ask(again(call(9, id))).await;
     assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);
-    let leases: &dyn LeasesStore = bed.store.as_ref();
+    let leases: &MemoryStore = bed.store.as_ref();
     assert!(leases.get(GATEWAY, waits).is_some(), "the single's lease");
     assert_eq!(asked_again(&bed), [1, 0]);
 }
@@ -1046,12 +1046,12 @@ async fn a_decode_call_behind_a_reload_to_no_pair_plan_is_no_single() {
     let store = Arc::clone(&bed.store);
     let reloaded = store.apply(preset("random", 2));
     reloaded.expect("a later generation");
-    let live = LeasesStore::live(&*store, GATEWAY);
+    let live = MemoryStore::live(&store, GATEWAY);
     let answer = bed.ask(call(1, id)).await;
     assert!(matches!(outcome(&answer), Outcome::Shed(_)), "{answer:?}");
     assert!(sides_of(&answer).is_empty());
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
-    assert_eq!(LeasesStore::live(&*store, GATEWAY), live);
+    assert_eq!(MemoryStore::live(&store, GATEWAY), live);
     assert_eq!(booked(&bed, [prefill, chosen, other]), [2, 1, 0]);
 }
 

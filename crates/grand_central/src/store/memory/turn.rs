@@ -68,7 +68,7 @@
 //! the turn applies: the hand itself, as at a file no decider was
 //! started for, and the gateways' sweep, which ends the file's leases
 //! past their dispatch deadline
-//! ([`LeasesStore::expire`](crate::store::LeasesStore::expire)). The
+//! ([`MemoryStore::expire`]). The
 //! sweep applies at a watched file too while its decider waits, and so
 //! do a stream's end ([`MemoryStore::hand_back`]) and a hand that finds
 //! the ring full. So a frame of a lease on file waits one period at

@@ -66,9 +66,8 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
-        pairing::PairingDescriptor, AtWork, DecodeIssue, DecodeMark, GatewayId, Hand, HealthSink,
-        LeaseRecord, LeaseState, LeasesStore, LookOutcome, MemoryStore, PickRecord, Reachability,
-        WorkerFacts, WorkerStatus,
+        pairing::PairingDescriptor, AtWork, DecodeIssue, DecodeMark, GatewayId, Hand, LeaseRecord,
+        LeaseState, LookOutcome, MemoryStore, PickRecord, Reachability, WorkerFacts, WorkerStatus,
     },
     tracking::lease::{
         Dispatch, EventKind, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Side, DISPATCH_TTL,
@@ -170,7 +169,7 @@ fn file(store: &MemoryStore, id: u64, target: WorkerId, now: Instant) {
 
 /// [`file`] for a lease of `session`, which counts for its key.
 fn file_of(store: &MemoryStore, id: u64, target: WorkerId, session: Session, now: Instant) {
-    let leases: &dyn LeasesStore = store;
+    let leases: &MemoryStore = store;
     let filed = leases.issue(LeaseRecord {
         lease: Lease {
             id: LeaseId(1 << 63 | id),
@@ -210,7 +209,7 @@ fn booked(
     let members: Vec<WorkerId> = (0..held.len())
         .map(|i| member(&store, &objects, i))
         .collect();
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let targets = members.iter().zip(held);
     let targets = targets.flat_map(|(&member, &held)| (0..held).map(move |_| member));

@@ -23,7 +23,7 @@ async fn a_request_asked_again_ends_the_lease_its_first_ask_was_issued() {
         *told.lock(),
         [(id(1), None), (id(2), None), abandoned, (id(3), None)]
     );
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.get(GATEWAY, LeaseId(id(1))), None);
     assert_eq!(store.live(GATEWAY), 2, "another request's and the repeat's");
     assert_eq!(asked_again(&bed), [0, 1]);
@@ -53,7 +53,7 @@ async fn a_request_asked_again_ends_no_lease_that_was_dispatched() {
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
     let id = |count: u64| 1 << 32 | count;
     bed.ask(frame(1, 1)).await;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     let first = LeaseId(id(1));
     assert!(store.dispatched(GATEWAY, first, Dispatch::default(), bed.script.taken));
     // The gateway holds the first answer and asks again all the same,

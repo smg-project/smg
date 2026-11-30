@@ -18,7 +18,7 @@ use crate::{
         },
         elector::{ElectError, ElectionSettings, Elector},
     },
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerRow, WorkersStore},
+    store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
 };
 
 impl Discovery {

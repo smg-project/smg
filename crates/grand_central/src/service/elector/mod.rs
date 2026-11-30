@@ -114,7 +114,7 @@
 //!
 //! The election thread's loop is short: [`Elector::tick`] every renew period,
 //! the returned [`TickOutcome`] logged, the term handed to the store
-//! (`LeasesStore::set_term`) on `Acquired`, [`Elector::release`] on a planned
+//! (`MemoryStore::set_term`) on `Acquired`, [`Elector::release`] on a planned
 //! stop, [`Elector::step_down`] on a word to leave. A backend call blocks
 //! that thread alone; the shard threads read the fence's snapshot, never the
 //! backend. The identity is `controller-id@host:port`, dialable without a

@@ -16,7 +16,7 @@ use crate::{
 fn read(replica: &Replica, id: WorkerId) -> Option<WorkerRow> {
     let (store, objects) = (&replica.store, &replica.objects);
     let by_id = objects.read_row(id);
-    assert_eq!(by_id, store.get(id), "by id against the table");
+    assert_eq!(by_id, store.row(id), "by id against the table");
     let by_key = objects.read_row_under(A);
     assert_eq!(by_key, store.by_key(A), "by key against the table");
     by_id
@@ -138,7 +138,7 @@ fn a_record_carries_the_status_its_object_states() {
         [by_id, by_key, by_engine].map(|row| row.map(|row| row.status))
     };
     assert_eq!(read(), [Some(WorkerStatus::Ready); 3]);
-    let told = store.get(id).map(|row| row.status);
+    let told = store.row(id).map(|row| row.status);
     assert_eq!(told, Some(WorkerStatus::Ready), "the table is told");
     // A status written into the table around the object.
     store
@@ -172,7 +172,7 @@ fn a_first_copy_states_the_rows_the_table_holds() {
         }
         for id in [first, second, identity(B, 1)] {
             let stands = cut.rows.iter().find(|row| row.id == id);
-            assert_eq!(store.get(id).as_ref(), stands, "{what}: {id:?}");
+            assert_eq!(store.row(id).as_ref(), stands, "{what}: {id:?}");
         }
         cut.rows.len()
     };

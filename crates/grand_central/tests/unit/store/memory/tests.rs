@@ -188,7 +188,7 @@ impl MemoryStore {
 impl MemoryStore {
     /// The cases' road: the row under `id`, copied whole. It leaves with
     /// the table.
-    pub(crate) fn get(&self, id: WorkerId) -> Option<WorkerRow> {
+    pub(crate) fn row(&self, id: WorkerId) -> Option<WorkerRow> {
         self.workers.lock().rows.get(&id).map(|row| row.row.clone())
     }
 
@@ -234,10 +234,10 @@ fn the_lease_sweep_takes_only_a_file_with_a_due_lease() {
     let now = Instant::now();
 
     clear_takes();
-    assert!(LeasesStore::expire(&store, now).is_empty());
+    assert!(MemoryStore::expire(&store, now).is_empty());
     assert_eq!(takes(), 0, "empty files need no turn");
 
-    LeasesStore::set_term(&store, 1);
+    MemoryStore::set_term(&store, 1);
     let record = LeaseRecord {
         lease: Lease::default(),
         gateway: GatewayId(1),
@@ -256,7 +256,7 @@ fn the_lease_sweep_takes_only_a_file_with_a_due_lease() {
         .issue_decided(record, None, |_| {})
         .expect("the lease is filed");
     clear_takes();
-    let ended = LeasesStore::expire(&store, record.dispatch_deadline);
+    let ended = MemoryStore::expire(&store, record.dispatch_deadline);
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].record.lease.id, issued.id);
     assert_eq!(takes(), 1, "only the due lease's file is taken");
@@ -290,7 +290,7 @@ fn a_file_is_asked_once_and_then_at_the_deadline_the_sweep_read() {
     let takes = || store.files.iter().map(turn::File::takes).sum::<usize>();
     let now = Instant::now();
     let after = |millis: u64| now + Duration::from_millis(millis);
-    LeasesStore::set_term(&store, 1);
+    MemoryStore::set_term(&store, 1);
     let _acting = DecisionSlot::new(173).enter();
     let file = |request: u64, millis: u64| {
         let filed = store.issue_decided(waiting(now, request, after(millis)), None, |_| {});
@@ -298,26 +298,26 @@ fn a_file_is_asked_once_and_then_at_the_deadline_the_sweep_read() {
     };
     file(1, 1_000);
     clear_takes();
-    assert!(LeasesStore::expire(&store, now).is_empty());
+    assert!(MemoryStore::expire(&store, now).is_empty());
     assert_eq!(takes(), 1, "a new first place asks the sweep once");
-    assert!(LeasesStore::expire(&store, after(500)).is_empty());
+    assert!(MemoryStore::expire(&store, after(500)).is_empty());
     assert_eq!(takes(), 1, "the sweep waits for the deadline it read");
     file(2, 1_500);
     clear_takes();
-    assert!(LeasesStore::expire(&store, after(500)).is_empty());
+    assert!(MemoryStore::expire(&store, after(500)).is_empty());
     assert_eq!(takes(), 0, "a place behind the first asks no sweep");
     // A lease filed with an earlier deadline of its own is a new
     // first place: the sweep is asked ahead of the instant it read.
     let earlier = file(3, 600);
     clear_takes();
-    let ended = LeasesStore::expire(&store, after(700));
+    let ended = MemoryStore::expire(&store, after(700));
     assert_eq!((ended.len(), takes()), (1, 1));
     assert_eq!(ended[0].record.lease.id, earlier.id);
-    let ended = LeasesStore::expire(&store, after(1_000));
+    let ended = MemoryStore::expire(&store, after(1_000));
     assert_eq!((ended.len(), takes()), (1, 2));
-    let ended = LeasesStore::expire(&store, after(1_500));
+    let ended = MemoryStore::expire(&store, after(1_500));
     assert_eq!((ended.len(), takes()), (1, 3));
-    assert!(LeasesStore::expire(&store, after(2_000)).is_empty());
+    assert!(MemoryStore::expire(&store, after(2_000)).is_empty());
     assert_eq!(takes(), 3, "the emptied file needs no turn");
 }
 
@@ -331,7 +331,7 @@ fn a_file_its_host_has_not_settled_is_asked_once_before_its_deadline() {
     let takes = || store.files.iter().map(turn::File::takes).sum::<usize>();
     let now = Instant::now();
     let after = |millis: u64| now + Duration::from_millis(millis);
-    LeasesStore::set_term(&store, 1);
+    MemoryStore::set_term(&store, 1);
     let filed = store.issue_decided(waiting(now, 1, after(1_000)), None, |_| {});
     filed.expect("the lease is filed");
     clear_takes();
@@ -354,19 +354,19 @@ fn the_sweep_takes_no_turn_of_a_file_whose_decider_works() {
     let store = Arc::new(MemoryStore::new());
     let now = Instant::now();
     let due = now + Duration::from_secs(1);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let filed = store.issue_decided(waiting(now, 1, due), None, |_| {});
     filed.expect("the lease is filed");
     let place = store.at_work();
     store.files[0].clear_takes();
     let swept = std::thread::scope(|scope| {
-        let sweep = scope.spawn(|| LeasesStore::expire(&*store, due).len());
+        let sweep = scope.spawn(|| MemoryStore::expire(&store, due).len());
         sweep.join().expect("the sweep returns")
     });
     assert_eq!(swept, 0, "the file is its decider's while it works");
     assert_eq!(store.files[0].takes(), 0, "no turn of a thread at work");
     drop(place);
-    assert_eq!(LeasesStore::expire(&*store, due).len(), 1);
+    assert_eq!(MemoryStore::expire(&store, due).len(), 1);
 }
 
 /// A decider's read of the term takes the turn of its own file and of no
@@ -375,7 +375,7 @@ fn the_sweep_takes_no_turn_of_a_file_whose_decider_works() {
 #[test]
 fn a_deciders_read_of_the_term_takes_the_turn_of_its_own_file_alone() {
     let store = MemoryStore::new().with_decision_slots(2);
-    LeasesStore::set_term(&store, 3);
+    MemoryStore::set_term(&store, 3);
     for at in 0..2 {
         store.files[at].clear_takes();
     }
@@ -408,7 +408,7 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
     let store = Arc::new(MemoryStore::new());
     let now = Instant::now();
     let due = now + Duration::from_secs(1);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let filed = store.issue_decided(waiting(now, 1, due), None, |_| {});
     filed.expect("the lease is filed");
     let file = &store.files[0];
@@ -420,7 +420,7 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
         // decider's wait ends, and the case with it.
         let (leave, store) = (leave, &store);
         // The sweep reads nobody at work and waits for the turn.
-        let sweep = scope.spawn(move || LeasesStore::expire(&**store, due).len());
+        let sweep = scope.spawn(move || MemoryStore::expire(store, due).len());
         taken(file, 1);
         // The decider writes its mark, then waits for the turn too.
         let decider = scope.spawn(move || {
@@ -436,7 +436,7 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
         swept
     });
     assert_eq!(swept, 0, "the file is its decider's from its mark");
-    assert_eq!(LeasesStore::expire(&*store, due).len(), 1);
+    assert_eq!(MemoryStore::expire(&store, due).len(), 1);
 }
 
 /// Indexes that hold no index and name one block size: what a case

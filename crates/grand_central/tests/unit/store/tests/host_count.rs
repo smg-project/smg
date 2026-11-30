@@ -22,7 +22,7 @@ use crate::{
         decision::{Target, Targets},
         view::WorkerId,
     },
-    store::{GatewayId, LeasesStore, MemoryStore, PickRecord, WorkerFacts, WorkersStore},
+    store::{GatewayId, MemoryStore, PickRecord, WorkerFacts},
     tracking::{
         lease::{LeaseId, ReleaseReason, Side},
         HostCount,
@@ -103,7 +103,7 @@ fn handed(store: &MemoryStore, id: WorkerId) -> Arc<Kept> {
 
 /// Takes the row `id` out of the store.
 fn remove(store: &MemoryStore, id: WorkerId) {
-    let revision = store.get(id).expect("the row").revision;
+    let revision = store.row(id).expect("the row").revision;
     store.remove(id, revision).expect("removed");
 }
 
@@ -124,7 +124,7 @@ fn fleet() -> (MemoryStore, [WorkerId; 3], impl Fn() -> [i64; 3]) {
 #[test]
 fn every_door_of_the_leases_steps_a_hosts_count() {
     let (store, [a, b, c], held) = fleet();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
 
@@ -174,7 +174,7 @@ fn every_door_of_the_leases_steps_a_hosts_count() {
 fn a_lease_filed_ahead_of_its_workers_count_is_on_the_first_count_handed() {
     let store = MemoryStore::new();
     let worker = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for id in 1..=2 {
@@ -196,7 +196,7 @@ fn a_count_over_the_number_of_the_one_before_it_leaves_the_number_as_it_stood() 
     let store = MemoryStore::new();
     let worker = ready(&store, "http://a:1");
     let kept = handed(&store, worker);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, worker, now)), Ok(()));
@@ -217,7 +217,7 @@ fn a_count_of_its_own_number_takes_the_leases_of_the_one_before_it() {
     let store = MemoryStore::new();
     let worker = ready(&store, "http://a:1");
     let first = handed(&store, worker);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for id in 1..=2 {
@@ -239,7 +239,7 @@ fn a_row_that_leaves_takes_its_leases_off_its_count() {
     let store = MemoryStore::new();
     let [idle, busy] = ["http://a:1", "http://b:1"].map(|key| ready(&store, key));
     let (kept_idle, kept_busy) = (handed(&store, idle), handed(&store, busy));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for id in 1..=2 {
@@ -266,7 +266,7 @@ fn a_workers_new_life_takes_a_count_of_its_own() {
     let store = MemoryStore::new();
     let old = ready(&store, "http://a:1");
     let kept_old = handed(&store, old);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for id in 1..=2 {
@@ -294,7 +294,7 @@ fn a_snapshot_takes_the_leases_off_the_count_of_a_row_it_moves() {
     let store = MemoryStore::new();
     let [left, stays] = ["http://a:1", "http://b:1"].map(|key| ready(&store, key));
     let (kept_left, kept_stays) = (handed(&store, left), handed(&store, stays));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for (id, target) in [(1, left), (2, stays)] {
@@ -326,7 +326,7 @@ fn a_followed_leaving_takes_the_leases_off_the_count() {
     follower.publish_now();
     let kept_removed = handed(&follower, removed);
     let kept_replaced = handed(&follower, replaced);
-    let leases: &dyn LeasesStore = &follower;
+    let leases: &MemoryStore = &follower;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for (id, target) in [(1, removed), (2, replaced)] {
@@ -334,7 +334,7 @@ fn a_followed_leaving_takes_the_leases_off_the_count() {
     }
     assert_eq!((kept_removed.held(), kept_replaced.held()), (1, 1));
 
-    let revision = leader.get(removed).expect("the row").revision;
+    let revision = leader.row(removed).expect("the row").revision;
     let change = leader.remove(removed, revision).expect("removed");
     followed(&leader, &follower, change);
     assert_eq!((kept_removed.held(), kept_removed.dropped()), (0, 1));
@@ -381,7 +381,7 @@ fn every_door_of_the_leases_steps_a_sessions_count_with_its_lease() {
     let counts = workers.map(|id| handed(&store, id));
     let [a, b, c] = workers;
     let keyed = || counts.each_ref().map(|kept| kept.of(KEY));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
 
@@ -444,7 +444,7 @@ fn a_pairs_side_steps_its_sessions_count_at_its_own_dispatch_and_end() {
     let counts = workers.map(|id| handed(&store, id));
     let [p, _] = workers;
     let keyed = || counts.each_ref().map(|kept| kept.of(KEY));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
 
@@ -473,7 +473,7 @@ fn a_decode_issue_taken_back_gives_up_its_sessions_count() {
     let counts = workers.map(|id| handed(&store, id));
     let [p, d, e] = workers;
     let keyed = || counts.each_ref().map(|kept| kept.of(KEY));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
 
@@ -499,7 +499,7 @@ fn a_decode_issue_taken_back_gives_up_its_sessions_count() {
 fn a_session_filed_ahead_of_its_workers_count_is_on_the_first_count_handed() {
     let store = MemoryStore::new();
     let worker = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for (id, session) in [(1, KEY), (2, KEY), (3, KEY), (4, OTHER)] {
@@ -526,7 +526,7 @@ fn a_count_of_its_own_number_takes_the_sessions_of_the_one_before_it() {
     let store = MemoryStore::new();
     let worker = ready(&store, "http://a:1");
     let first = handed(&store, worker);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for (id, session) in [(1, KEY), (2, KEY), (3, OTHER)] {
@@ -549,7 +549,7 @@ fn a_row_that_leaves_takes_its_sessions_off_its_count() {
     let store = MemoryStore::new();
     let worker = ready(&store, "http://a:1");
     let kept = handed(&store, worker);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for id in 1..=2 {
@@ -576,7 +576,7 @@ fn a_lease_steps_its_sessions_count_by_its_issue() {
     let store = MemoryStore::new();
     let worker = ready(&store, "http://a:1");
     let kept = handed(&store, worker);
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let slot = store.snapshot().booked_of(worker);
@@ -609,7 +609,7 @@ fn the_doors_of_a_chosen_decode_side_step_its_sessions_count() {
     let counts = workers.map(|id| handed(&store, id));
     let [a, b, c] = workers;
     let keyed = || counts.each_ref().map(|kept| kept.of(KEY));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let chosen = |id| {
@@ -661,7 +661,7 @@ fn a_decided_pair_counts_each_sides_key_and_an_unkeyed_single_counts_none() {
     let counts = workers.map(|id| handed(&store, id));
     let [p, d, e] = workers;
     let read = || counts.each_ref().map(|kept| (kept.of(KEY), kept.held()));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let world = store.snapshot();
@@ -770,7 +770,7 @@ fn a_count_handed_among_filings_holds_the_leases_that_stand() {
     for _ in 0..8 {
         let store = MemoryStore::new();
         let worker = ready(&store, "http://a:1");
-        LeasesStore::set_term(&store, 1);
+        MemoryStore::set_term(&store, 1);
         let kept = Arc::new(Kept::default());
         among_filings(&store, worker, || hand(&store, worker, &kept));
         let stand = u32::try_from(u64::from(WRITERS) * LEASES / 2).expect("a small count");
@@ -795,7 +795,7 @@ fn a_count_that_leaves_among_filings_holds_no_lease() {
         let store = MemoryStore::new();
         let worker = ready(&store, "http://a:1");
         let kept = handed(&store, worker);
-        LeasesStore::set_term(&store, 1);
+        MemoryStore::set_term(&store, 1);
         among_filings(&store, worker, || remove(&store, worker));
         assert_eq!(kept.held(), 0, "every lease it took is given up");
         assert_eq!(kept.dropped(), 1);

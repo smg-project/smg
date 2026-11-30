@@ -144,7 +144,7 @@ struct PoolVeto {
 /// veto's own end: while it does, a decision of the gateway reads the worker
 /// as behind an open breaker, a veto no rule lifts, and from then to the
 /// veto's end as doubted
-/// ([`HealthSink::gateway_veto_noted`](crate::store::HealthSink::gateway_veto_noted)).
+/// ([`MemoryStore::gateway_veto_noted`](crate::store::MemoryStore::gateway_veto_noted)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VetoEnds {
     until: Instant,

@@ -232,7 +232,7 @@ fn a_pairs_pick_is_filed_a_lease_a_side_and_a_later_decode_stands_chosen() {
         .expect("above the unbound start");
     let p = side_member(&store, &objects, "p0", Role::Prefill, None);
     let d = side_member(&store, &objects, "d0", Role::Decode, None);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     // The `n`th frame of one conversation, at `phase`: its key goes plain,
     // so each phase's reader makes the session of its own phase.
@@ -268,7 +268,7 @@ fn a_pairs_pick_is_filed_a_lease_a_side_and_a_later_decode_stands_chosen() {
         counts
     };
     let side_on_file = |lease: &Lease| {
-        let sides = LeasesStore::sides(&*store, GATEWAY, lease.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, lease.id).expect("on file");
         (sides.record.decode, sides.decode.map(|side| side.state))
     };
 
@@ -297,7 +297,7 @@ fn a_pairs_pick_is_filed_a_lease_a_side_and_a_later_decode_stands_chosen() {
     assert_eq!(decode, None, "the answer carries the prefill's lease alone");
     let chosen = (Some(DecodeMark), Some(LeaseState::Chosen));
     assert_eq!(side_on_file(&prefill), chosen);
-    assert_eq!(LeasesStore::live(&*store, GATEWAY), 2);
+    assert_eq!(MemoryStore::live(&store, GATEWAY), 2);
 
     // A third reads the prefill booked twice and the decode once.
     leased(3, false);
@@ -325,7 +325,7 @@ fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
             .expect("above the unbound start");
         let p = side_member(&store, &objects, "p0", Role::Prefill, None);
         let d = side_member(&store, &objects, "d0", Role::Decode, None);
-        LeasesStore::set_term(&*store, 2);
+        MemoryStore::set_term(&store, 2);
         let now = Instant::now();
         // The refusal the pair's pick meets under `term`, with its decode
         // issued beside the prefill or sent `later`.
@@ -350,15 +350,15 @@ fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
         // the standing world nor the store's table names a slot of its
         // count.
         let gone = if prefill_gone { p } else { d };
-        let row = store.get(gone).expect("the row");
+        let row = store.row(gone).expect("the row");
         store.remove(gone, row.revision).expect("removed");
         assert_eq!(by_term(), [behind, ahead], "no member's");
         assert_eq!(refused(2, false), Some(LeaseRefused::NoMember));
-        assert_eq!(LeasesStore::live(&*store, GATEWAY), 0, "nothing on file");
+        assert_eq!(MemoryStore::live(&store, GATEWAY), 0, "nothing on file");
         let later = prefill_gone.then_some(LeaseRefused::NoMember);
         assert_eq!(refused(2, true), later, "a decode sent later");
         let filed = usize::from(!prefill_gone);
-        assert_eq!(LeasesStore::live(&*store, GATEWAY), filed);
+        assert_eq!(MemoryStore::live(&store, GATEWAY), filed);
     }
 }
 
@@ -377,7 +377,7 @@ fn a_pair_under_a_world_that_lists_its_sides_is_filed_behind_a_rows_leave() {
             .expect("above the unbound start");
         let p = side_member(&store, &objects, "p0", Role::Prefill, None);
         let d = side_member(&store, &objects, "d0", Role::Decode, None);
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let now = Instant::now();
         let frame = at_prefill(1, WireModes::NONE, None);
         let request = Checked::new(frame).expect("a frame the record holds");
@@ -391,7 +391,7 @@ fn a_pair_under_a_world_that_lists_its_sides_is_filed_behind_a_rows_leave() {
             // The row leaves around the holder while the decision holds
             // its world.
             let gone = if prefill_gone { p } else { d };
-            let row = store.get(gone).expect("the row");
+            let row = store.row(gone).expect("the row");
             store.remove(gone, row.revision).expect("removed");
             assert_eq!(store.filed_slot(gone), None, "the store names it");
             let slots = [p, d].map(|id| world.booked_of(id).expect("the decision's world"));
@@ -421,12 +421,12 @@ fn a_pairs_lease_keeps_each_targets_prefill_and_decode_for_a_dispatch_by_index()
     for name in ["d0", "d1", "d2"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let frame = at_prefill(1, WireModes::NONE, None);
     let (decision, prefill, _) = leased_pair(&store, &objects, frame, Instant::now());
     let targets = &decision.pick().expect("a pick").targets;
     assert!(targets.len() > 1, "a target behind the first: {decision:?}");
-    let on_file = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+    let on_file = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
     for (index, target) in (0u8..).zip(targets.iter()) {
         let pair = target.pair.expect("a decode a target");
         let sides = [Side::Prefill, Side::Decode].map(|side| on_file.target_of(side, index));
@@ -464,7 +464,7 @@ fn a_pair_either_of_whose_sides_may_refuse_by_reports_applies_what_waits_at_the_
             .expect("above the unbound start");
         let p = side_member(&store, &objects, "p0", Role::Prefill, None);
         side_member(&store, &objects, "d0", Role::Decode, None);
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let mut watch = a_frame_under_the_second_files_watch(&store, p);
         // The first file's decision, its place lent.
         let _acting = DecisionSlot::new(0).enter();
