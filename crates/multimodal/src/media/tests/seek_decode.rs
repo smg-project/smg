@@ -9,6 +9,7 @@ fn cfg() -> VideoFetchConfig {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     }
 }
 
