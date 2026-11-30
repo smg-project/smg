@@ -4482,16 +4482,20 @@ end each other's session in turn, each with `ABORTED`, "a newer session of this 
 this one's place". That is one host name and one port on two machines, or on two processes of
 one host that overlap. No option names a gateway.
 
+The list is the controller's. Under the option the gateway's admin routes refuse a worker
+write: `POST`, `PUT`, `PATCH` and `DELETE` on `/workers` answer 409 `WORKER_CONTROLLER_OWNED`.
+Its `/readiness` is not ready before the follower has taken the controller's first list whole.
+From then readiness is the registry's answer, also while the controller is away.
 A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does. The task on
 the registry's events submits the load, from the row's labels or the gateway's own tokenizer
 path. The gateway opens no cache-event stream to such a worker: a registration's steps open one,
 and the list does not. Under `cache_aware` the engine then reads only the prefixes this gateway
 sent it.
 
-Of the list itself four things are not built. The dial is plain. Under TLS the contract holds
+Of the list itself two things are not built. The dial is plain. Under TLS the contract holds
 the name to the certificate's subject, and the change that brings TLS settles the name there.
 A followed worker is dialed with the worker crate's own client and breaker settings, not the
-gateway's. The admin routes still take a worker write. Readiness waits for no first list.
+gateway's.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:

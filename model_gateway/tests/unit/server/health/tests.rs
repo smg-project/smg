@@ -1319,3 +1319,144 @@ async fn maintainer_exits_when_registry_dropped() {
         "maintainer must exit once the registries are dropped, got {exited:?}"
     );
 }
+
+/// A gateway under a controller (`--grand-central-address`): readiness waits
+/// for the follower's first snapshot of the controller's worker list.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod under_a_controller {
+    use std::net::SocketAddr;
+
+    use smg_grand_central::{
+        service::{
+            controller::{Controller, Scope, State},
+            worker_follower::WorkerFollowerSettings,
+        },
+        store::MemoryStore,
+        worker_host::Objects,
+    };
+    use smg_worker::test_support::RefusedAddress;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::app_context::worker_follower_tests::controller_config;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A follower of the controller at `address` that writes `registry`, as
+    /// the gateway's start makes one.
+    fn follower_of(address: SocketAddr, registry: &Arc<WorkerRegistry>) -> Arc<ListFollower> {
+        let settings =
+            WorkerFollowerSettings::of(address.to_string(), None, "test-gateway".to_owned());
+        Arc::new(ListFollower::start(
+            settings,
+            Arc::new(MemoryStore::new()),
+            Arc::new(Objects::new(Arc::clone(registry))),
+            || {},
+        ))
+    }
+
+    /// The `/readiness` answer of `state`: its status and its body.
+    async fn answer(state: &ProbeState) -> (StatusCode, serde_json::Value) {
+        let response = state.readiness_response();
+        (response.status(), json_of(response).await)
+    }
+
+    /// A snapshot's workers are laid into the registry one after another.
+    /// So before its follower has taken the first list whole, a gateway
+    /// under a controller is not ready over a registry that reads ready to
+    /// a gateway under no controller, and its answer names the option. The
+    /// drain's answer still comes first.
+    #[tokio::test]
+    async fn a_gateway_under_a_controller_is_not_ready_before_the_first_worker_list() {
+        // Nothing listens at the address: each dial is refused.
+        let unserved = RefusedAddress::reserve();
+        let registry = Arc::new(WorkerRegistry::new());
+        let follower = follower_of(unserved.addr(), &registry);
+        let inflight_tracker = InFlightRequestTracker::new();
+        let state = ProbeState::following(inflight_tracker.clone(), Some(&follower));
+        let under_none = probe_state();
+
+        registry
+            .register(http_worker("http://w1:8080", WorkerStatus::Ready))
+            .unwrap();
+        for state in [&state, &under_none] {
+            recompute(state, &registry, &regular_config());
+        }
+        assert_eq!(answer(&under_none).await.0, StatusCode::OK);
+        let response = state.readiness_response();
+        assert!(response.extensions().get::<ProbeResponse>().is_some());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_of(response).await,
+            json!({
+                "status": "not ready",
+                "reason": "no worker list from the controller yet (--grand-central-address)"
+            })
+        );
+
+        inflight_tracker.begin_drain();
+        let (status, body) = answer(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "draining");
+    }
+
+    /// The follower takes the first list of a controller that lists no
+    /// worker. From then readiness is the registry's standing answer: not
+    /// ready for want of a healthy worker, and ready once the registry
+    /// holds one. It stays that answer when the controller is gone. A
+    /// follower that is gone went with its context, and the gateway is not
+    /// ready.
+    #[tokio::test]
+    async fn the_first_worker_list_hands_readiness_to_the_registry() {
+        let mut controller = Controller::bind(controller_config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("a listener of the configuration");
+        let address = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("the gateway's listener");
+        let mut leads = controller.readiness();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serve = controller.serve(async {
+            let _ = stopped.await;
+        });
+        let registry = Arc::new(WorkerRegistry::new());
+        let followed = async {
+            assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+            let follower = follower_of(address, &registry);
+            let state = ProbeState::following(InFlightRequestTracker::new(), Some(&follower));
+            recompute(&state, &registry, &regular_config());
+            assert_eq!(
+                answer(&state).await.1["reason"],
+                NO_LIST_FROM_THE_CONTROLLER
+            );
+            tokio::time::timeout(WAIT, async {
+                while answer(&state).await.1["reason"] == NO_LIST_FROM_THE_CONTROLLER {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the first worker list arrives");
+            let (status, body) = answer(&state).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["reason"], "insufficient healthy workers");
+
+            registry
+                .register(http_worker("http://w1:8080", WorkerStatus::Ready))
+                .unwrap();
+            recompute(&state, &registry, &regular_config());
+            assert_eq!(answer(&state).await.0, StatusCode::OK);
+            stop.send(()).expect("the controller serves");
+            (state, follower)
+        };
+        let (served, (state, follower)) = tokio::join!(serve, followed);
+        served.expect("the controller stops");
+        assert_eq!(answer(&state).await.0, StatusCode::OK);
+
+        drop(follower);
+        let (status, body) = answer(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], NO_LIST_FROM_THE_CONTROLLER);
+    }
+}

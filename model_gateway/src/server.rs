@@ -39,8 +39,8 @@ use openai_protocol::{
     tokenize::{AddTokenizerRequest, DetokenizeRequest, TokenizeRequest},
     validated::{ValidatedJson, ValidatedPath, ValidatedQuery, ValueBody},
     worker::{
-        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerListFormat, WorkerSpec,
-        WorkerUpdateRequest,
+        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerErrorResponse,
+        WorkerListFormat, WorkerSpec, WorkerUpdateRequest,
     },
 };
 use serde::Deserialize;
@@ -197,7 +197,9 @@ async fn liveness() -> Response {
 /// [`crate::server::health::spawn_readiness_maintainer`]) and the drain flag — no registry
 /// scan per probe. The decision logic lives in
 /// [`crate::server::health::ProbeState::recompute`] and is unchanged from the previous
-/// inline implementation, plus the drain gate (not-ready while draining).
+/// inline implementation, plus the drain gate (not-ready while draining). A
+/// gateway under a controller is not ready either before its follower has
+/// taken the controller's first worker list.
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     state.probe_state.readiness_response()
 }
@@ -1012,6 +1014,37 @@ async fn replace_worker(
     }
 }
 
+/// What a worker write is told on a gateway under a controller
+/// (`--grand-central-address`).
+pub(crate) const WORKER_WRITE_UNDER_A_CONTROLLER: &str =
+    "This gateway is under a Grand Central controller (--grand-central-address): \
+     the controller owns the worker list. Add, change and remove workers at the controller.";
+
+/// The code of that refusal. It stands beside the worker service's
+/// `WORKER_DISCOVERY_OWNED`, the refusal of a write to a worker its
+/// discovery source owns.
+pub(crate) const WORKER_CONTROLLER_OWNED: &str = "WORKER_CONTROLLER_OWNED";
+
+/// The layer of the worker routes on a gateway under a controller. The
+/// controller owns the worker list, and the follower alone writes it into
+/// the registry. So a write (`POST`, `PUT`, `PATCH`, `DELETE`) is refused
+/// 409 in the routes' own error body, behind the routes' authentication and
+/// ahead of the request's body. Any other method passes to its standing
+/// answer.
+async fn refuse_worker_writes(request: Request, next: axum::middleware::Next) -> Response {
+    if !matches!(
+        *request.method(),
+        http::Method::POST | http::Method::PUT | http::Method::PATCH | http::Method::DELETE
+    ) {
+        return next.run(request).await;
+    }
+    let refusal = WorkerErrorResponse {
+        error: WORKER_WRITE_UNDER_A_CONTROLLER.to_owned(),
+        code: WORKER_CONTROLLER_OWNED.to_owned(),
+    };
+    (StatusCode::CONFLICT, Json(refusal)).into_response()
+}
+
 // ============================================================================
 // Tokenize / Detokenize Handlers
 // ============================================================================
@@ -1589,6 +1622,14 @@ pub fn build_apps(
                 .patch(update_worker)
                 .delete(delete_worker),
         );
+    // A gateway under a controller refuses a worker write: the controller
+    // owns the list. The layer exists under a controller's address alone, so
+    // any other gateway serves the routes above as they are.
+    let worker_routes = if app_state.context.follows_controller() {
+        worker_routes.route_layer(axum::middleware::from_fn(refuse_worker_writes))
+    } else {
+        worker_routes
+    };
 
     // Fallback (no control-plane auth) normally uses `admin_auth_config`.
     // If only tenant keys are configured (no shared `--api-key`), there's no
@@ -1849,7 +1890,12 @@ async fn start_observability(
     app_context: &Arc<AppContext>,
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
-    let probe_state = ProbeState::new(app_context.inflight_tracker.clone());
+    // Under a controller the state holds the follower of its worker list:
+    // readiness waits for the first snapshot.
+    let probe_state = ProbeState::following(
+        app_context.inflight_tracker.clone(),
+        app_context.worker_follower.as_ref(),
+    );
     let _readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
         app_context.worker_registry.clone(),
