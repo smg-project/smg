@@ -36,11 +36,11 @@
 //!
 //! A decision reads none of the tables behind those entries. The store
 //! derives a [`StoreSnapshot`] from them (each gateway's standing vetoes
-//! and each member's slot, with no row of a worker's facts or status) and
-//! publishes it by pointer swap: `snapshot` holds the read side. Every
-//! world is published under the generation the store holds, which
-//! [`MemoryStore::apply`] alone replaces: a decision reads the world and its
-//! engine in one load.
+//! and, in a controller's build, the members' ids, with no row of a
+//! worker's facts or status) and publishes it by pointer swap: `snapshot`
+//! holds the read side. Every world is published under the generation the
+//! store holds, which [`MemoryStore::apply`] alone replaces: a decision
+//! reads the world and its engine in one load.
 
 pub(crate) mod applied;
 pub(crate) mod encoding;

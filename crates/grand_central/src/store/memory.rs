@@ -59,8 +59,7 @@ pub use turn::{AtWork, Hand, LookOutcome};
 #[non_exhaustive]
 pub struct StoreStats {
     /// The lifecycle calls of a lease that panicked and were held
-    /// ([`MemoryStore::lifecycle_faults`]): a count of its own, read
-    /// beside the first.
+    /// ([`MemoryStore::lifecycle_faults`]).
     pub lifecycle_faults: u64,
     /// The panics the store's engine held under its own catches, over
     /// every document the store applied: counts of their own too.
@@ -3930,7 +3929,7 @@ impl MemoryStore {
     /// cleared on what it lists.
     pub fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize {
         // Each lease the pages list books the count its host keeps of its
-        // worker, asked under the file's turn: no build is asked for.
+        // worker, asked under the file's turn.
         let counts = self.counts();
         // Each file's turn in the files' order, one at a time: the
         // gateway's leases there go, and the records its ids name are

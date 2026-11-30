@@ -759,7 +759,8 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
                 ..WorkerFacts::default()
             };
             // The row is stated ahead of the count: the count holds the
-            // store's write and the build it owes.
+            // store's write, and in a controller's build the world it
+            // publishes.
             let row = row_of(facts);
             let epoch = MemoryStore::epoch(&store) + 1;
             let registered = MembershipChange::Registered { id: row.id };

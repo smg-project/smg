@@ -224,10 +224,7 @@ fn publisher(key: &str, models: &[&str]) -> WorkerFacts {
 }
 
 fn admitted(store: &Kept, key: &str) -> WorkerId {
-    let id = store.upsert(publisher(key, &[MODEL])).id();
-    // The build this registration owes, asked: the cases read the row at
-    // once.
-    id
+    store.upsert(publisher(key, &[MODEL])).id()
 }
 
 /// The facts of the row of `engine` at `rank` of `ranks`.

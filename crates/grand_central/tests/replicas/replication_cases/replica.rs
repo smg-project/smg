@@ -513,12 +513,10 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
     leader.stop().await;
 }
 
-/// A row its leader wrote reaches the published world of a standby that
-/// still follows. The standby's applier leaves the followed row's build
-/// owed, and no write of the standby's own comes behind it: its own serve
-/// pays the publication, as a leader's serve pays its own. The row is on
-/// file with its build owed from the applier's one hold of the table, so a
-/// read that finds the row and no build owed found the build paid.
+/// A row its leader wrote reaches a standby that still follows, with no
+/// write of the standby's own behind it. The standby's holder reads the
+/// row under its key, and the holder's cut over the store holds it under
+/// that key: the store and the holder both hold the followed row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(target_os = "linux"),

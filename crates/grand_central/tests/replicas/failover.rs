@@ -449,9 +449,9 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
         // leader's apply: both stand behind a frame younger than this.
         let registered = Instant::now();
 
-        // A registration is in force for a decision within one publication
-        // window of its answer. The keys are placed once a round of them
-        // names every engine: each answer behind it is over the whole fleet.
+        // A registration is in force for a decision at its answer. The keys
+        // are placed once a round of them names every engine: each answer
+        // behind it is over the whole fleet.
         let mut asked = 0;
         let whole = Instant::now();
         loop {

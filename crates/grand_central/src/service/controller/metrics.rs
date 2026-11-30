@@ -1,14 +1,16 @@
 //! The controller's process series: its state, its start time, the load
-//! monitor's counts, the decide call's and the store's two counts (design 14
-//! names the rest, which arrive with the scopes, the replication and the
-//! election), and the engine's family of the panics it held, as a
-//! gateway names it. They live on a recorder of the controller's own, not the
-//! process global, so a gateway that embeds the controller keeps its
-//! recorder and two controllers in one test process keep theirs; the admin
-//! listener renders it in the Prometheus text form. The monitor's counts
-//! are read from the worker crate at each render, the decide call's from
-//! their atomics and the store's from the store, so none carries a recorder
-//! handle and a decision writes no series.
+//! monitor's counts, the decide call's, the store's and the holder's count
+//! of the members outside a list (design 14 names the rest, which arrive
+//! with the scopes, the replication and the election), and the engine's
+//! family of the panics it held, as a gateway names it. They live on a
+//! recorder of the controller's own, not the process global, so a gateway
+//! that embeds the controller keeps its recorder and two controllers in
+//! one test process keep theirs; the admin listener renders it in the
+//! Prometheus text form. The monitor's counts are read from the worker
+//! crate at each render, the decide call's from their atomics, the store's
+//! from the store and the members outside a list from the holder of the
+//! worker objects, so none carries a recorder handle and a decision writes
+//! no series.
 
 use std::{
     sync::{
