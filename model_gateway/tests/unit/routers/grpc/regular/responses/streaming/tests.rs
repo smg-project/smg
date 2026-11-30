@@ -1379,3 +1379,46 @@ fn a_frame_of_valid_bytes_is_borrowed_and_an_invalid_one_is_replaced() {
     assert!(matches!(frame, Cow::Owned(_)));
     assert_eq!(frame.as_ref(), "data: \u{FFFD}\n\n");
 }
+
+/// Only a stored stream its client left runs the departure, so the
+/// departure's future lies in a block of its own, outside the stream's.
+#[test]
+fn a_streams_future_does_not_hold_its_departure() {
+    let (tx, _rx) = mpsc::channel(1);
+    let request = Arc::new(ResponsesRequest::default());
+    let responses = Arc::new(smg_data_connector::MemoryResponseStorage::new());
+    let conversations = Arc::new(smg_data_connector::MemoryConversationStorage::new());
+    let items = Arc::new(smg_data_connector::MemoryConversationItemStorage::new());
+    let departure = record_departure(
+        ResponseStreamEventEmitter::new("resp_1".to_string(), request.model.clone(), 0),
+        None,
+        &request,
+        responses.clone(),
+        conversations.clone(),
+        items.clone(),
+        None,
+        None,
+        &tx,
+    );
+    let stream = process_and_transform_sse_stream(
+        Body::empty(),
+        request.clone(),
+        None,
+        None,
+        responses,
+        conversations,
+        items,
+        None,
+        None,
+        tx.clone(),
+    );
+    // Awaited in place, the departure's future would lie in the stream's
+    // future beside the emitter the stream keeps across its reads, so the
+    // stream's future would be at least as large as the two together.
+    let held = size_of_val(&stream);
+    let in_place = size_of_val(&departure) + size_of::<ResponseStreamEventEmitter>();
+    assert!(
+        held < in_place,
+        "a stream's future is {held} B: it holds its departure in place (at least {in_place} B)"
+    );
+}
