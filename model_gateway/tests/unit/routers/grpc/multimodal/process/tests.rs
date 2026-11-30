@@ -453,6 +453,9 @@ fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
             (Some(16), Some(64), 16),
             (None, Some(1), 1),
             (None, Some(60_000), own_budget.min(60_000)),
+            // A start's budget of 0 keeps every frame, and a count lowers it.
+            (Some(0), None, 0),
+            (Some(0), Some(8), 8),
         ] {
             assert_eq!(
                 placement(start, request),
