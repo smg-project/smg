@@ -598,11 +598,19 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
         );
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
         let format = &format["format"];
-        assert_eq!(format["type"], "triggered_tags");
-        assert_eq!(
-            format["triggers"],
-            json!(["<｜tool▁calls▁begin｜>", "</think>"])
-        );
+        // One call owed: the block behind its triggers. Several: the table says what stands
+        // between two calls, so the tag takes the blocks alone and has no trigger.
+        if one_call {
+            assert_eq!(format["type"], "triggered_tags");
+            assert_eq!(
+                format["triggers"],
+                json!(["<｜tool▁calls▁begin｜>", "</think>"])
+            );
+        } else {
+            assert_eq!(format["type"], "tags_with_separator");
+            assert_eq!(format["separator"], "");
+            assert_eq!(format["triggers"], Value::Null);
+        }
         assert_eq!(format["at_least_one"], true);
         assert_eq!(
             format["stop_after_first"],
