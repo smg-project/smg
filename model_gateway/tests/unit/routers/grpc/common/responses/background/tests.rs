@@ -1522,9 +1522,8 @@ where
 
 #[test]
 fn a_streams_task_holds_its_work_once() {
-    // The work lies in a block of its own and the task holds a pointer to
-    // it, whatever the work's size. Handed on by value through the
-    // lifecycle, the task held room for the work at every step.
+    // The task's future holds a pointer to its work, which lies in a block
+    // of its own, so the future has one size whatever the size of the work.
     let (small, large) = (work_holding::<1024>(), work_holding::<8192>());
     assert!(size_of_val(&large) >= 8192);
     assert_eq!(
