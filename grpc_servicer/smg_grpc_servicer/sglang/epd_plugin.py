@@ -71,6 +71,8 @@ def register():
             completion_queue = "process_disagg_prefill_transfer_queue"
             if not hasattr(Scheduler, completion_queue):
                 completion_queue = "process_disagg_prefill_inflight_queue"
+                if not hasattr(Scheduler, completion_queue):
+                    raise ValueError("managed EPD missing Scheduler prefill completion queue")
             hooks.extend(
                 [
                     (

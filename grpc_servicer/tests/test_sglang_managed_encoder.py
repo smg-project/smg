@@ -340,14 +340,15 @@ def test_launcher_complete_and_window_validation():
 
 
 @pytest.mark.parametrize(
-    "queue", ["process_disagg_prefill_transfer_queue", "process_disagg_prefill_inflight_queue"]
+    "queue",
+    ["process_disagg_prefill_transfer_queue", "process_disagg_prefill_inflight_queue", None],
 )
 def test_plugin_register_hooks_by_role(monkeypatch, queue):
     """Attach the release hook to the completion queue exposed by this scheduler."""
     monkeypatch.setitem(
         sys.modules,
         "sglang.srt.managers.scheduler",
-        SimpleNamespace(Scheduler=SimpleNamespace(**{queue: lambda: []})),
+        SimpleNamespace(Scheduler=SimpleNamespace(**({queue: lambda: []} if queue else {}))),
     )
     registered = []
     monkeypatch.setitem(
@@ -360,6 +361,11 @@ def test_plugin_register_hooks_by_role(monkeypatch, queue):
     )
     monkeypatch.setattr(epd_plugin, "_registered_role", None)
     monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+    if queue is None:
+        with pytest.raises(ValueError, match="missing Scheduler prefill completion queue"):
+            epd_plugin.register()
+        assert not registered
+        return
     epd_plugin.register()
     targets = {t for t, _, _ in registered}
     assert [
