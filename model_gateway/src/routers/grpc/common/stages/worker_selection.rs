@@ -3072,38 +3072,43 @@ impl WorkerSelectionStage {
             },
         };
         // One ask of the engine for the pair and the items' encoders, with
-        // `rule` in the request's filter's place.
-        let ask = |rule: CandidateFilter<'_>| -> Result<PlacedEpdSelection, Box<PairFailure>> {
-            let mut encoders = Vec::new();
-            let asked = PlacementInputs {
-                candidate_filter: Some(rule),
-                ..inputs
-            };
-            let pair = placement::pair_and_encoders_by_engine(
-                engine,
-                &self.worker_registry,
-                &self.policy_registry,
-                model_id,
-                &pairs,
-                demand.wire,
-                prefill_capacity,
-                asked,
-                || stated.stated,
-                Some(encode),
-                |placement| encoders.extend_from_slice(placement.encoders.workers()),
-            )?;
-            let counted_under = self.policy_registry.side_policy_name(Side::Encode);
-            let assigned = |(item_index, worker)| {
-                Metrics::record_worker_selection(
-                    metrics_labels::WORKER_ENCODE,
-                    metrics_labels::CONNECTION_GRPC,
+        // `rule` in the request's filter's place. It is laid into the arm at
+        // its first call, so a request the engine places pays for no call of
+        // it. The one lent to the classic lines stays a call.
+        let ask = {
+            #[inline(always)]
+            |rule: CandidateFilter<'_>| -> Result<PlacedEpdSelection, Box<PairFailure>> {
+                let mut encoders = Vec::new();
+                let asked = PlacementInputs {
+                    candidate_filter: Some(rule),
+                    ..inputs
+                };
+                let pair = placement::pair_and_encoders_by_engine(
+                    engine,
+                    &self.worker_registry,
+                    &self.policy_registry,
                     model_id,
-                    counted_under,
-                );
-                EncodeWorkerAssignment { item_index, worker }
-            };
-            let assignments = encoders.into_iter().enumerate().map(assigned).collect();
-            Ok((assignments, pair.prefill, pair.decode, pair.runtime))
+                    &pairs,
+                    demand.wire,
+                    prefill_capacity,
+                    asked,
+                    || stated.stated,
+                    Some(encode),
+                    |placement| encoders.extend_from_slice(placement.encoders.workers()),
+                )?;
+                let counted_under = self.policy_registry.side_policy_name(Side::Encode);
+                let assigned = |(item_index, worker)| {
+                    Metrics::record_worker_selection(
+                        metrics_labels::WORKER_ENCODE,
+                        metrics_labels::CONNECTION_GRPC,
+                        model_id,
+                        counted_under,
+                    );
+                    EncodeWorkerAssignment { item_index, worker }
+                };
+                let assignments = encoders.into_iter().enumerate().map(assigned).collect();
+                Ok((assignments, pair.prefill, pair.decode, pair.runtime))
+            }
         };
         match ask(&ruled) {
             Ok(placed) => Ok(placed),
