@@ -71,13 +71,14 @@ use crate::{
 ///   model, and the block size and the cache boundaries in the view.
 /// - The manual policy's settings land in the binding's session rule. The
 ///   rule places a single request, or the two sides of a pair, with an
-///   encode side ahead of them or with none. Both sides of the pair are
-///   manual or neither is, and a manual encode side is refused by its
-///   setting's name: no rule places an item.
+///   encode side ahead of them or with none. Where one side of the pair is
+///   manual, the rule names that side and covers it alone. A manual encode
+///   side is refused by its setting's name: no rule places an item.
 /// - A keyed policy's key sources land on the binding. The two rings name
 ///   them under `routing_key`. The manual policy names them in its session
 ///   rule while they are headers alone, and under `routing_key` once the
-///   override adds the request's own id.
+///   override adds the request's own id, or the pair's other side is the
+///   hash ring's.
 /// - The sticky override lands as a session rule on the binding of every
 ///   policy but `manual` and `consistent_hashing`, which place by the key
 ///   themselves (`override_places` says why of each):
@@ -223,8 +224,9 @@ impl Default for RoutingSettings {
     ///
     /// The warm-up numbers are the ones the controller's stages run at when
     /// a document names none, so settings at them write none into a
-    /// document. The overload thresholds are the crate's two defaults, and
-    /// no document carries one at any value.
+    /// document. The overload thresholds are the worker crate's two
+    /// defaults, 8 queued requests and a usage of 0.8, and no document
+    /// carries one at any value.
     fn default() -> Self {
         Self {
             mode: ModeSettings::Regular,
@@ -243,9 +245,9 @@ impl Default for RoutingSettings {
             routing_key_override: RoutingKeyOverrideSettings::default(),
             worker_overload_protection: true,
             worker_overload_waiting_requests: Some(OVERLOAD_WAITING_REQUESTS as usize),
-            // A configuration writes this usage as 0.8 in 64 bits. The
-            // controller's number is 32 bits wide: widened, it is another
-            // value.
+            // The worker crate's `DEFAULT_TOKEN_USAGE_CEILING`, the 64-bit
+            // 0.8 a configuration writes. This module builds without that
+            // crate, so the number is written out here.
             worker_overload_token_usage: Some(0.8),
             worker_overload_shed: false,
         }

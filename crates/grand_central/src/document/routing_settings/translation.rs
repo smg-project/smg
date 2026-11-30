@@ -196,14 +196,15 @@ pub(super) fn both_families(
 /// `None` for a gateway of one router, which mounts that router under the
 /// encode mode alone, and for the encode mode, whose plan of two families
 /// is this one already. A setting with no document under three sides
-/// leaves the plan where it is written, as one manual side of the pair's
-/// two does.
+/// leaves the plan where it is written.
 ///
 /// The manual policy on both sides of the pair is planned. Its rule places
 /// the pair's two sides, each by its own session, and the encode side
 /// places an item by its own policy. A regular configuration under the
 /// manual policy is such a pair: each side takes the main policy, as the
-/// gateway's own routing gives it to a side that names none.
+/// gateway's own routing gives it to a side that names none. On one side
+/// of the two the policy is planned too: its rule names that side and
+/// covers it alone.
 ///
 /// The plan reads three of the settings and takes them as they are: the
 /// mode, the main policy, and whether the gateway is one of many routers.
@@ -448,6 +449,9 @@ pub(super) fn written_with<'a>(
             }
             write_policy(policy, config, profile, &mut shared)?;
             if side != ENCODE_SIDE {
+                if matches!(policy, PolicySettings::Manual { .. }) {
+                    shared.bound.manual_side = Some(side);
+                }
                 if let Some(sources) = key_sources(policy, config)? {
                     shared.bound.keys.push((policy.name(), sources));
                 }
@@ -656,8 +660,8 @@ fn write_policy<'a>(
             max_idle_secs,
             assignment_mode,
         } => {
-            // The manual preset places by the binding's session rule, which
-            // every side shares: its settings land there.
+            // The manual preset places by the binding's session rule: its
+            // settings land there, one set for the sides that run it.
             shared.bound.manual_sides += 1;
             share(
                 &mut shared.bound.manual,
@@ -925,6 +929,9 @@ struct Bound {
     /// The manual policy's sweep interval, idle time and assignment.
     manual: Option<(u64, u64, Assignment)>,
     manual_sides: usize,
+    /// A side of a pair the manual policy runs, by name. Its rule names
+    /// that side where the pair's other side runs another policy.
+    manual_side: Option<&'static str>,
     /// The plan has an encode side. No session rule places an item, so
     /// the manual policy's rule places the plan's other sides alone.
     encode_side: bool,
@@ -1021,10 +1028,14 @@ impl Bound {
     /// profiles. The headers the manual policy reads are the view's too,
     /// and so are the headers of a key the sticky override places.
     ///
-    /// The manual policy's rule places every side of the plan but an
-    /// encode side: a single request's side, or the two sides of a pair,
-    /// with an encode side ahead of them or with none. One manual side of
-    /// the two is refused.
+    /// The manual policy's rule places every side of the plan the policy
+    /// runs, and never an encode side: a single request's side, the two
+    /// sides of a pair, or one of the two, with an encode side ahead of
+    /// them or with none. Where the policy runs one side of a pair, the
+    /// rule names that side and covers it alone. The other side is placed
+    /// by its own profile, as the gateway's own routing places each side
+    /// by its own policy. Beside a side the sticky override places, one
+    /// manual side is refused: a binding holds one rule.
     fn write(
         self,
         config: &RoutingSettings,
@@ -1086,30 +1097,45 @@ impl Bound {
             binding.routing_key = key;
             return Ok(());
         };
-        if self.manual_sides + usize::from(self.encode_side) != sides {
-            return Err(unsupported(
-                "policy",
-                "manual",
-                "the settings write the manual policy's session rule over both sides of a pair, so both sides are manual or neither is",
-            ));
-        }
+        // The rule covers every side the manual policy runs. One of a
+        // pair's two is named in it, and the other side reads its key,
+        // where it reads one, by its own profile.
+        let pair = sides - usize::from(self.encode_side);
+        let named = match self.manual_side {
+            Some(side) if self.manual_sides < pair => {
+                if !self.overridden.is_empty() {
+                    return Err(unsupported(
+                        "routing_key_override.enabled",
+                        true,
+                        "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                    ));
+                }
+                Some(vec![side.to_owned()])
+            }
+            _ => None,
+        };
         let key = one_list(self.keys)?.ok_or(RoutingSettingsError::NoPart {
             policy: "manual",
             part: "key sources",
         })?;
+        // The rule reads the session's sources alone, and the view lists
+        // them alone. Beside a side under the hash ring the binding's list
+        // holds that side's client sources and its target source too
+        // ([`one_list`]). The rule reads none of them.
         let headers: Vec<String> = key
             .sources
             .iter()
+            .filter(|source| !source.client && !source.target)
             .filter_map(|source| source.header.clone())
             .collect();
         // The rule's own two fields say a list of headers, each at the
-        // default length. The request's id and the stripped suffixes take
-        // the binding's block, and the rule then names no header.
+        // default length. The request's id, the stripped suffixes and the
+        // hash ring's own sources take the binding's block, and the rule
+        // then names no header.
         let by_rule = !key.strip_lineage
-            && key
-                .sources
-                .iter()
-                .all(|source| !source.rid && source.max_bytes.is_none());
+            && key.sources.iter().all(|source| {
+                !source.rid && source.max_bytes.is_none() && !source.client && !source.target
+            });
         if !by_rule {
             within_a_block(&key, config)?;
         }
@@ -1148,6 +1174,7 @@ impl Bound {
             ttl_s,
             sweep_s,
             assignment: assignment_mode,
+            sides: named,
             ..preset.ok_or(RoutingSettingsError::NoPart {
                 policy: "manual",
                 part: "session rule",
@@ -1459,7 +1486,7 @@ const OVERRIDE_INFLIGHT_CAP: u16 = 2;
 /// which keeps the key's handling to itself. The binding's rule then names
 /// the other side and covers it alone (`sessions.sides`, written where the
 /// binding is). A pair with that policy on both sides gets no rule, and
-/// one with one `manual` side is refused.
+/// one with a `manual` side beside a side the override places is refused.
 fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettingsError> {
     let sticky = &config.routing_key_override;
     let (ttl_s, sweep_s) = pin_times(
