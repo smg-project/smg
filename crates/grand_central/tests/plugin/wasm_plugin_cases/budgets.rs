@@ -11,7 +11,8 @@ use smg_grand_central::{
 };
 use smg_grand_central::{
     engine::{
-        Constraints, Decision, PairPools, PoolFacts, Profile, Scratch, WeightedScorer, WorkerId,
+        Constraints, Decision, Engine, PairPools, PoolFacts, Profile, Scratch, WeightedScorer,
+        WorkerId,
     },
     plugins::{
         shared::OpenDecisions,
@@ -23,7 +24,7 @@ use smg_grand_central::{
 use crate::{
     bound_clock, decide, decide_until_open, excused, facts, four, held_counts_are_made_again, load,
     load_slow, loaded, made_again, no_hold, off_cpu_since, pair_engine, plugin_engine,
-    plugin_profile, pool, runtime, said, single_engine, spec,
+    plugin_profile, pool, runtime, said, shadowed_engine, single_engine, spec,
     support::wasm_guest::{self as guest, mode},
     the_close_rebuilt, the_neighbour_stays, timed, tried, FRAME_MICROS, SLOW_CALIBRATION,
     SLOW_FRAME_MICROS, TRIES,
@@ -1138,6 +1139,106 @@ fn an_init_the_remainder_clamps_is_the_decisions_budget_spent_and_the_close_rebu
         (n.budget_spent, n.answered, n.breaker_opens),
         (5, 0, 0),
         "the clamp drew the whole remainder: the neighbour's open finds it spent: {n:?}"
+    );
+    true
+}
+
+/// Case (e) under a shadow. A shadow profile's plugin is asked only of a
+/// request that has one frame left for each of its plugin stages, beside
+/// the millisecond every shadow leaves, and its scope opens under what is
+/// left less that millisecond. A cold slot's `init` is one more call under
+/// that budget: the remainder clamps it, so no ask of a shadow's outlasts
+/// what the shadow was handed. Here the shadow profile holds one plugin
+/// stage, its picker. The plugin's frame is two hundred microseconds and
+/// its `init` costs far more. Under a budget a microsecond short of the
+/// floor and that frame the engine declines the shadow under
+/// `shadow-frames` and the plugin is not asked: no count of it moves and
+/// its slot stays cold. Under the floor and the frame the shadow is asked,
+/// and the clamped `init` is the decision's budget spent, never a failure.
+/// The same plugin in three stages of a shadow profile is declined a
+/// microsecond under three frames beside the floor: one frame a stage.
+#[test]
+fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed() {
+    tried(a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a_try(
+    made: u32,
+) -> bool {
+    const CASE: &str = "a shadow's cold slot";
+    // The floor of every shadow, and the plugin's own frame.
+    const FLOOR: u32 = 1_000;
+    const FRAME: u32 = 200;
+    // The host's warnings are kept from here on: a rebuild that fails says why.
+    said();
+    let runtime = runtime();
+    let mut heavy = spec(
+        "shadowed-heavy-init",
+        guest::record_guest(),
+        mode::BURN_IN_INIT,
+    );
+    heavy.budget_micros = FRAME;
+    let heavy = loaded(&runtime, heavy);
+    let live = || Profile::of("live".into(), Box::new(Best));
+    // One plugin stage, the picker: the engine holds one frame a stage.
+    let picker = Box::new(WasmPicker::new(heavy.bind(), None));
+    let engine = &shadowed_engine(live(), Profile::of("shadow".into(), picker));
+    let staged = &shadowed_engine(live(), plugin_profile(&heavy, None, None, None));
+    let shadow_under = |engine: &Engine, budget_micros: u32, seed: u64| {
+        let mut request = facts(seed);
+        request.budget_micros = budget_micros;
+        let (rows, cx) = (pool(4), Constraints::default());
+        let mut scratch = Scratch::new();
+        let live = engine.decide_keeping(&request, &four(), &rows, &cx, &mut scratch);
+        assert!(
+            matches!(live, Decision::Pick(_)),
+            "the live profile decides"
+        );
+        let shadow = engine.shadow(&request, &four(), &rows, &cx, &mut scratch);
+        shadow.expect("the binding names a shadow")
+    };
+    let counts = |plugin: &Plugin| {
+        let s = plugin.stats();
+        (s.budget_spent, s.lazy_instantiations, s.answered)
+    };
+
+    heavy.forget_instance();
+    let before = counts(&heavy);
+    // One stage a microsecond short of its frame, and three stages a
+    // microsecond short of three.
+    for (engine, short) in [(engine, FLOOR + FRAME - 1), (staged, FLOOR + 3 * FRAME - 1)] {
+        let declined = shadow_under(engine, short, 1);
+        assert!(
+            matches!(&declined, Decision::Shed(shed) if shed.emptied_by == "shadow-frames"),
+            "{CASE}: a budget short of the frames is declined: {declined:?}"
+        );
+        assert_eq!(counts(&heavy), before, "the plugin is not asked");
+        assert!(!heavy.is_warm(), "no open, no rebuild");
+    }
+
+    for seed in 1..=5 {
+        heavy.forget_instance();
+        let (wall, cpu) = (std::time::Instant::now(), bound_clock());
+        let decision = shadow_under(engine, FLOOR + FRAME, seed);
+        let held = off_cpu_since(wall, cpu);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "the fallbacks decide"
+        );
+        if !the_close_rebuilt(CASE, &heavy, held, made) {
+            return false;
+        }
+    }
+    let s = heavy.stats();
+    assert_eq!(
+        (s.budget_spent, s.breaker_opens, s.fuel_exhausted, s.traps),
+        (5, 0, 0, 0),
+        "a clamped init is the decision's budget spent, never a failure: {s:?}"
+    );
+    assert_eq!(
+        s.lazy_instantiations, 5,
+        "one rebuild per decision, at its close: {s:?}"
     );
     true
 }

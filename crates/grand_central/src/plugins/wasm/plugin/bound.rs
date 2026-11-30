@@ -890,6 +890,12 @@ impl DecisionScope for PluginBinding {
     fn close(&self) {
         PluginBinding::close(self);
     }
+
+    /// The plugin's own frame, or the default one where its row states
+    /// none: what one stage call of a decision runs to at the longest.
+    fn frame_micros(&self) -> u32 {
+        self.plugin.frame.frame_micros(u32::MAX)
+    }
 }
 
 fn bit(mask: &[u64], position: u32) -> bool {

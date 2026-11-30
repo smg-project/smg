@@ -378,8 +378,11 @@ fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
     );
 }
 
+/// A shadow profile may hold a stage that opens a plugin's scope, at any
+/// of its three places, under a binding of one profile. A side of a pair
+/// may not: the document is refused by the side's path.
 #[test]
-fn shadow_refuses_each_stage_that_opens_a_plugin_scope_by_name() {
+fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_and_a_pairs_side_refuses_it() {
     #[derive(Debug)]
     struct Scoped;
 
@@ -445,30 +448,36 @@ fn shadow_refuses_each_stage_that_opens_a_plugin_scope_by_name() {
         .and_then(|catalog| catalog.scorer("scoped-scorer", || Box::new(Scoped)))
         .and_then(|catalog| catalog.picker("scoped-picker", || Box::new(Scoped)))
         .expect("the stage names are available");
-    for (profile, name) in [
-        (
-            r#"{"filter":["scoped-filter"],"pick":"best"}"#,
-            "scoped-filter",
-        ),
-        (
-            r#"{"score":["scoped-scorer"],"pick":"best"}"#,
-            "scoped-scorer",
-        ),
-        (r#"{"pick":"scoped-picker"}"#, "scoped-picker"),
+    let pair = r#"{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"shadow":"#;
+    for profile in [
+        r#"{"filter":["scoped-filter"],"pick":"best"}"#,
+        r#"{"score":["scoped-scorer"],"pick":"best"}"#,
+        r#"{"pick":"scoped-picker"}"#,
     ] {
-        let mut spec = spec_with_binding(r#"{"profile":"p","shadow":"q"}"#);
-        spec.profiles.insert(
-            "q".into(),
-            serde_json::from_str(profile).expect("a profile"),
-        );
-        assert_eq!(
+        let with = |binding: &str| {
+            let mut spec = spec_with_binding(binding);
+            let scoped = serde_json::from_str(profile).expect("a profile");
+            spec.profiles.insert("q".into(), scoped);
             spec.validate_in(&catalog, &[])
-                .expect_err("the stage needs a scope"),
-            SpecError::NotInBuild {
-                path: "bindings[0].shadow".into(),
-                what: name,
-            }
-        );
+        };
+        // Under a binding of one profile the engine opens the scope for
+        // the shadow's run.
+        let single = with(r#"{"profile":"p","shadow":"q"}"#);
+        let single = single.expect("a single's shadow may hold such a stage");
+        let binding = single.binding("m", Phase::Single);
+        assert_eq!(binding.expect("the binding").shadow, Some(1));
+        // A side of a pair is refused by its own path, in words that name
+        // what is refused: no stage of the build is missing.
+        for side in ["prefill", "decode"] {
+            let refused = with(&format!(r#"{pair}{{"{side}":"q"}}}}"#));
+            assert_eq!(
+                refused.expect_err("a side's shadow opens no scope"),
+                SpecError::NotInBuild {
+                    path: format!("bindings[0].shadow.{side}"),
+                    what: "a pair's shadow profile that holds a plugin stage",
+                }
+            );
+        }
     }
 }
 

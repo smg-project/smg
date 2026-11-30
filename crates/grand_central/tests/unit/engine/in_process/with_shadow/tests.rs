@@ -18,7 +18,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -42,14 +42,14 @@ use crate::{
         decision_engine::{Decided, Decides, DecisionEngine, Request},
         demands::Demands,
         explain::shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, SHADOW_FLOOR},
-        framework::{Picker, ShadowRows, TieBand},
+        framework::{DecisionScope, Filter, Picker, ShadowRows, TieBand},
         in_process::{lists::PublishedList, InProcess},
         prompt_hashes::HashSeeds,
         records::worker_id,
         sticky_sessions::SessionVerdict,
         view::{
-            AffinityHolder, AffinityRows, Candidate, Identity, Phase, RequestFacts, TreeMatch,
-            WorkerId,
+            AffinityHolder, AffinityRows, Candidate, Constraints, Identity, Phase, PoolFacts,
+            RequestFacts, TreeMatch, WorkerId,
         },
     },
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
@@ -1549,4 +1549,228 @@ fn a_binding_behind_the_sixteenth_that_alone_names_a_shadow_is_told() {
         let _ = placed(&engine, &list, request(seed));
     }
     assert_eq!(told(&engine), last_row([0, 2, 0, 0]));
+}
+
+/// What each open of a case's scope was handed: the request's budget, and
+/// the places whose own stalled bit was set.
+type Opens = Arc<Mutex<Vec<(u32, Vec<u32>)>>>;
+
+/// The frame the scopes of these cases state: twenty milliseconds.
+const FRAME: u32 = 20_000;
+
+/// A filter of a host's own build that opens a scope over the rows, as a
+/// plugin's stage does, and states [`FRAME`]. It keeps every row. Under
+/// the name `framed` it keeps what each open was handed. Under the name
+/// `waits` its open takes a frame and a half on the clock and keeps
+/// nothing: a live decision's wait for a plugin of its own.
+#[derive(Debug)]
+struct Framed {
+    waits: bool,
+    opens: Opens,
+}
+
+impl DecisionScope for Framed {
+    fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
+        if self.waits {
+            thread::sleep(Duration::from_micros(u64::from(FRAME) * 3 / 2));
+            return;
+        }
+        let stalled = rows.iter().filter(|row| row.health.stalled);
+        let stalled = stalled.map(|row| row.position).collect();
+        self.opens.lock().push((facts.budget_micros, stalled));
+    }
+
+    fn close(&self) {}
+
+    fn frame_micros(&self) -> u32 {
+        FRAME
+    }
+}
+
+impl Filter for Framed {
+    fn name(&self) -> &'static str {
+        if self.waits {
+            "waits"
+        } else {
+            "framed"
+        }
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// Adds the stages `framed` and `waits` ([`Framed`]) to `stages`, and
+/// answers what the scopes of `framed` are handed.
+fn framed_into(stages: &mut StageRegistry) -> Opens {
+    let opens = Opens::default();
+    for (name, waits) in [("framed", false), ("waits", true)] {
+        let kept = Arc::clone(&opens);
+        let added = stages.filter(name, move || {
+            Box::new(Framed {
+                waits,
+                opens: Arc::clone(&kept),
+            })
+        });
+        added.expect("a free name");
+    }
+    opens
+}
+
+/// The crate's own stages with `framed` and `waits` ([`framed_into`]).
+fn framed_stages() -> (StageRegistry, Opens) {
+    let mut stages = StageRegistry::builtin();
+    let opens = framed_into(&mut stages);
+    (stages, opens)
+}
+
+/// `preset`'s document with a shadow profile of the preset's own stages
+/// and the stage `framed`. Under `waits` the binding's own profile holds
+/// the stage `waits`.
+fn framed_document(preset: &str, waits: bool) -> PolicySpec {
+    let mut twin = profile_of(preset);
+    twin.filter.push("framed".into());
+    let mut document = with_shadow_profile(preset, twin);
+    if waits {
+        let own = document.profiles.get_mut(preset);
+        let own = own.expect("the preset's profile");
+        own.filter.push("waits".into());
+    }
+    document
+}
+
+/// What the scopes of a case were handed since the last read.
+fn handed(opens: &Opens) -> Vec<(u32, Vec<u32>)> {
+    std::mem::take(&mut *opens.lock())
+}
+
+/// A shadow profile may hold a stage that shows its rows to a plugin. The
+/// engine opens the stage's scope once for each request of the binding,
+/// behind the live decision, and the answer is the one the document gives
+/// with no shadow. The list's word of such a shadow is its own. With no
+/// budget stated the scope is handed the widest one, less what the live
+/// decision took and the floor.
+#[test]
+fn a_shadow_that_shows_its_rows_is_asked_once_for_each_request() {
+    let list = pool(3);
+    let (stages, opens) = framed_stages();
+    let engine = engine_of(framed_document("least_load", false), &stages);
+    let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
+    assert_eq!(word, Some((0, ShadowRows::SameShown)));
+    let preset = PolicySpec::preset("least_load").expect("a built-in preset");
+    let unshadowed = engine_of(preset, &stages);
+    for seed in 0..16 {
+        let answer = placed(&engine, &list, request(seed));
+        let alone = placed(&unshadowed, &list, request(seed));
+        assert_eq!(answer, alone, "seed {seed}");
+    }
+    let handed = handed(&opens);
+    assert_eq!(handed.len(), 16, "one open a request");
+    let widest = |(budget, _): &(u32, Vec<u32>)| *budget > u32::MAX / 2;
+    assert!(handed.iter().all(widest), "{handed:?}");
+    let said = kinds(&engine);
+    assert_eq!((said.iter().sum::<u64>(), said[3]), (16, 0), "{said:?}");
+}
+
+/// A request waits for a shadow's plugin as it waits for a live one's, and
+/// a shadow's answer is only counted. So a shadow profile that shows its
+/// rows is asked only of a request that has the plugin's frame left beside
+/// the floor: a budget a microsecond short of the two skips it, counted as
+/// skipped, however fast the live decision. What is left is read behind
+/// the live decision. So a budget that held the frame at the receipt does
+/// not hold it behind a live decision that waited a frame and a half for a
+/// plugin of its own, and that shadow is skipped too. Under a wide budget
+/// each is asked, and handed what is left less the floor.
+#[test]
+fn a_request_without_the_frame_left_skips_a_shadow_that_shows_its_rows() {
+    let list = pool(3);
+    let (stages, opens) = framed_stages();
+    let floor = u32::try_from(SHADOW_FLOOR.as_micros()).expect("a floor in microseconds");
+    let budgeted = |micros: u32| {
+        let mut stated = request(7);
+        stated.facts.budget_micros = micros;
+        stated
+    };
+    let wide = 60_000_000;
+    let engine = engine_of(framed_document("least_load", false), &stages);
+    let short = placed(&engine, &list, budgeted(floor + FRAME - 1));
+    assert!(handed(&opens).is_empty(), "the frame is not left");
+    assert_eq!(kinds(&engine), [0, 0, 0, 1]);
+    let asked = placed(&engine, &list, budgeted(wide));
+    assert_eq!(first(&asked), first(&short), "the live answer");
+    let under = handed(&opens);
+    assert_eq!(under.len(), 1);
+    assert!((FRAME..=wide - floor).contains(&under[0].0), "{under:?}");
+    assert_eq!(kinds(&engine)[3], 1, "no second skip");
+
+    let waiting = engine_of(framed_document("least_load", true), &stages);
+    let held = floor + 2 * FRAME;
+    let _ = placed(&waiting, &list, budgeted(held));
+    assert!(
+        handed(&opens).is_empty(),
+        "the live decision spent the frame"
+    );
+    assert_eq!(kinds(&waiting), [0, 0, 0, 1]);
+    let _ = placed(&waiting, &list, budgeted(wide));
+    assert_eq!(handed(&opens).len(), 1);
+    assert_eq!(kinds(&waiting)[3], 1, "no second skip");
+}
+
+/// A standing veto its host states beside the rows is written into them
+/// for a binding whose shadow profile shows its rows: the shadow is asked
+/// under the veto, its stage reads the bits in the rows, and the live
+/// answer is the one the document gives with no shadow, on a worker the
+/// veto leaves.
+#[test]
+fn a_shadow_that_shows_its_rows_is_shown_a_veto_written_into_the_rows() {
+    let list = pool(4);
+    let (stages, opens) = framed_stages();
+    let engine = engine_of(framed_document("least_load", false), &stages);
+    let preset = PolicySpec::preset("least_load").expect("a built-in preset");
+    let unshadowed = engine_of(preset, &stages);
+    let vetoed = |seed: u64| {
+        let mut stated = request(seed);
+        stated.constraints.stalled = &[1, 3];
+        stated.constraints.held = &[3];
+        stated
+    };
+    for seed in 0..8 {
+        let answer = first(&placed(&engine, &list, vetoed(seed)));
+        assert!([0, 2].contains(&answer), "seed {seed}: {answer}");
+        let alone = first(&placed(&unshadowed, &list, vetoed(seed)));
+        assert_eq!(answer, alone, "seed {seed}");
+    }
+    let handed = handed(&opens);
+    assert_eq!(handed.len(), 8, "asked under the veto");
+    let shown = |(_, stalled): &(u32, Vec<u32>)| stalled == &[1, 3];
+    assert!(handed.iter().all(shown), "{handed:?}");
+    assert_eq!(kinds(&engine)[3], 0, "none skipped");
+}
+
+/// A shadow profile that shows its rows and sheds, as one whose plugin
+/// fails closed does, has decided: its outcome is counted as another one,
+/// and the live answer stands as the document gives it with no shadow.
+#[test]
+fn a_shadow_that_shows_its_rows_and_sheds_is_counted_beside_the_live_answer() {
+    let list = pool(3);
+    let framed = |document: &mut PolicySpec| {
+        let twin = document.profiles.get_mut("twin");
+        let twin = twin.expect("the shadow profile");
+        twin.filter.push("framed".into());
+    };
+    let (live, shadow) = (Rule::Place(0), Some(Rule::Nobody));
+    let (document, mut stages, seen) = bed_document("random", live, shadow, framed);
+    let opens = framed_into(&mut stages);
+    let engine = engine_of(document, &stages);
+    let (unshadowed, _) = bed_of("random", Rule::Place(0), None, |_| {});
+    let answer = placed(&engine, &list, request(7));
+    assert_eq!(answer, placed(&unshadowed, &list, request(7)));
+    assert_eq!(handed(&opens).len(), 1, "the shadow was asked");
+    assert_eq!(seen.shadows(), 1);
+    assert_eq!(kinds(&engine), [0, 0, 1, 0], "another outcome, counted");
 }

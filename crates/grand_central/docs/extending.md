@@ -43,7 +43,7 @@ The engine sheds and declines requests under names of its own, which no stock st
 | `encoders` | `encode-vision` | `ec-compatible` | `encode-media` |
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
-| `profile-override` | | | |
+| `profile-override` | `shadow-frames` | | |
 
 ### What a host says on its catalog
 
