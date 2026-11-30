@@ -140,6 +140,7 @@ async def test_generate_refuses_unsupported_thinking_budget_before_submit(
     )
     servicer = SimpleNamespace(
         engine=engine,
+        _structured_outputs_backend="auto",
         _supports_thinking_token_budget=False,
         _notify_kv_transfer_rejected=AsyncMock(),
         _loads=Mock(),
