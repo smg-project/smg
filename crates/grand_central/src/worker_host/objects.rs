@@ -6,7 +6,8 @@
 //! written on the object, and the holder tells the store ([`mod@status`],
 //! which says the lock order once). A host can
 //! also ask it to build each object with the
-//! thresholds its own load monitor judges overload by. A door reads the row
+//! thresholds its own load monitor judges overload by, and each card with
+//! the host's own names for its model. A door reads the row
 //! that stands off it ([`mod@read`]).
 
 #[cfg(feature = "in-process")]
@@ -309,6 +310,10 @@ pub struct Objects<G> {
     found_clients: Option<Arc<WorkerHttpClientCache>>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
+    /// The host's own names for models, an alias to its model, where the
+    /// host handed them ([`Self::with_model_aliases`]). A card built from
+    /// a row carries the ones that name its model.
+    model_aliases: HashMap<String, String>,
     /// The overload thresholds an object built from an engine's row states
     /// for each signal its row names none for, where the host asked for
     /// objects with thresholds ([`Self::with_overload_thresholds`]). An
@@ -392,6 +397,24 @@ impl<G> Objects<G> {
         self.overload_defaults = Some(defaults);
         self
     }
+
+    /// Build each object's cards with the host's own names for their
+    /// models. `aliases` maps an alias to its model, and a card carries
+    /// each alias that names its model, as a registration on this host
+    /// adds one. The registry then answers a lookup under the alias with
+    /// the model's workers. An alias of a model no row names reaches no
+    /// card.
+    ///
+    /// For a host that follows a controller's worker list and names models
+    /// itself. The names are that host's configuration: no row states one.
+    /// The map is handed once and stands for the holder's life.
+    ///
+    /// Without it a card built from a row carries no alias.
+    #[must_use]
+    pub fn with_model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
+        self.model_aliases = aliases;
+        self
+    }
 }
 
 impl<G: Generation> Objects<G> {
@@ -405,6 +428,7 @@ impl<G: Generation> Objects<G> {
             found: None,
             found_clients: None,
             host_local_unchecked: false,
+            model_aliases: HashMap::new(),
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
             turn: Mutex::new(()),
@@ -890,9 +914,9 @@ impl<G: Generation> Objects<G> {
         // host asked for it: nothing here can dial its worker.
         let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
         let mut worker = if reached {
-            builder(row)
+            builder(row, &self.model_aliases)
         } else {
-            unchecked(row)
+            unchecked(row, &self.model_aliases)
         };
         // The thresholds the host's own monitor judges the object by: the
         // row's own, each over the host's default for its signal. An

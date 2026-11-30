@@ -112,6 +112,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 A host built with `worker-host` can keep a worker object for each membership row.
 
 - Make the holder with `Objects::new(registry)`.
+- A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
 - A row registered by a decided change around the holder (`MemoryStore::follow`) stands apart from the holder. The holder's registration of its key is refused until a snapshot is laid whole.
 - A standby and a `Watcher` also lay such a row at the next event that tells it and that the store takes.
