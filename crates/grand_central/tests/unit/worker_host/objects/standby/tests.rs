@@ -939,9 +939,9 @@ fn a_cut_laid_whole_dates_each_rows_status_anew() {
         follow(&standby, &leader);
         let row = standby.one_row(A).id;
         let since = || {
-            let read = standby.objects.read_object(row, |_, since| since);
-            read.flatten()
-                .expect("the status the object stands in is dated")
+            let read = standby.objects.read_object(row, |_, dated| dated);
+            let dated = read.flatten();
+            dated.expect("the status the object stands in is dated").1
         };
         let followed = since();
         leader.upsert(facts(1, "iron"));

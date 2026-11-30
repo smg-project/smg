@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, LazyLock,
@@ -13,14 +14,15 @@ use smg_worker::{
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::state::LoadSnapshot,
-    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus as ObjectStatus},
 };
 use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, gateway_name, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery,
-    WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
+    asked, gateway_name, health_row, in_turn, lease_row, served, taken, Held, Readers, Rows,
+    SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES,
+    SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
@@ -1206,6 +1208,80 @@ fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
     assert_eq!(bits, 0);
     let most = 1_000 + within(tells, dated);
     assert!((1_000..=most).contains(&stood), "{stood} of {most}");
+}
+
+/// A health row never tells one status's bits with the time another
+/// stood. The holder reads the status the time is of, and the row's bits
+/// are read behind it, as a decision reads them. A move of the object
+/// between the two reads leaves the row its bits and no time: a probe's
+/// verdict either way, and a drain.
+#[test]
+fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let revision = registry.get(&id).expect("it stands").revision();
+    // One probe of one moves the worker: the status it left, then the one
+    // it took, with no word to the holder yet.
+    let probe = |passed: bool| {
+        let launched = registry.get(&id).expect("it stands").status();
+        let verdict = HealthSink::probe_outcome(registry, &id, passed, revision, launched);
+        let ProbeAnswer::Moved { old, new } = verdict else {
+            panic!("one probe of one moves the worker: {verdict:?}");
+        };
+        (old, new)
+    };
+    // The tell behind a verdict dates the status the object stands in.
+    let tell = |moved: (ObjectStatus, ObjectStatus)| {
+        let told = objects.tell_status(&store, &id, revision, moved, &|| true);
+        assert!(told.stands().is_some(), "the store took the status");
+    };
+    // The bits and the time of the row a take a minute on tells, where
+    // `moves` moves the object between the holder's read of its status and
+    // the read of the bits.
+    let torn = |moves: &dyn Fn()| {
+        let read = objects.read_object(row, |object, dated| {
+            moves();
+            let minute = Duration::from_secs(60);
+            let stood = dated.map(|(status, since)| (status, since.elapsed() + minute));
+            let told = health_row(row, object, 0, stood);
+            (told.health, told.since_ms)
+        });
+        read.expect("the row's object")
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+    let draining = proto::HealthFlag::Draining as u32;
+    let moved = Cell::new(None);
+
+    // Ready at the holder's read, and not ready at the read of the bits.
+    let fails = || moved.set(Some(probe(false)));
+    assert_eq!(torn(&fails), (0, 0), "a ready worker's minute");
+    tell(moved.take().expect("the verdict's move"));
+    // Not ready at the holder's read, and ready at the read of the bits.
+    let passes = || moved.set(Some(probe(true)));
+    assert_eq!(torn(&passes), (healthy, 0), "a minute out of rotation");
+    tell(moved.take().expect("the verdict's move"));
+    // Not ready at the holder's read, and drained at the read of the bits:
+    // the two statuses differ in the draining bit alone.
+    tell(probe(false));
+    let drains = || {
+        let drained = |_: &Arc<dyn Worker>| ((), Some(ObjectStatus::Draining));
+        let written = registry.apply_if_revision(&id, revision, drained);
+        assert!(written.is_some(), "the object drains");
+    };
+    assert_eq!(torn(&drains), (draining, 0), "a minute before the drain");
 }
 
 /// A health row's `probe_failures` is the count the worker's next health

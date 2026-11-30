@@ -409,7 +409,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The health and the loads slices tell of the workers the worker rows name, under the same limit.
 - One page's bytes bound a worker's row, its health and its sample together, so every slice asked ends at the same worker.
 - A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it.
-- Its `probe_failures` counts the worker's failed probes in a row toward its next health verdict. A passed probe sets the count to 0, and so does a verdict the count brought. A replica that never probed the worker reads 0.
+- Its `probe_failures` counts the worker's failed probes in a row. A passed probe sets the count to 0, and so does a health verdict. A replica that never probed the worker reads 0.
+- The verdict on a ready worker and on a not ready one stands on that count. A pending worker's verdict counts all of its probes, not this run. A failed worker's count grows until a probe passes.
 - Its `since_ms` is how long the worker's status has stood at this replica, at least. It reads 0 while the status moves, and the field's largest value for a longer time.
 - That time is the status's age alone: a stall, an open breaker and an overload verdict carry none. A new leader counts from its own lay of the old leader's word, so its time trails that write. A replica restored from a snapshot counts from the restore.
 - A load sample is the worker's last report, its ranks summed, aged at the call. A worker with no report has no sample.

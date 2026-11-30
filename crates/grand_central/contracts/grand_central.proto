@@ -1312,10 +1312,12 @@ message HealthRow {
   // HealthFlag bits, the plugin view's layout, as a decision reads the
   // worker at the snapshot.
   uint32 health = 2;
-  // The worker's failed probes in a row at this replica, counted toward
-  // its next health verdict. A passed probe sets the count to 0, and so
-  // does a verdict the count brought: a ready worker reads under its
-  // failure threshold. A replica that never probed the worker reads 0.
+  // The worker's failed probes in a row at this replica. A passed probe
+  // sets the count to 0, and so does a health verdict: a ready worker
+  // reads under its failure threshold. The verdict on a ready worker and
+  // on a not ready one stands on this count. A pending worker's verdict
+  // counts all of its probes, not this run. A failed worker's count grows
+  // until a probe passes. A replica that never probed the worker reads 0.
   uint32 probe_failures = 3;
   // Gateways with a standing veto on the worker.
   uint32 vetoing_gateways = 4;

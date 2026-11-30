@@ -338,8 +338,8 @@ fn a_keys_next_life_starts_in_the_status_its_object_stood_in() {
 /// controller's snapshot is handed it. None where the object stands in
 /// another status than the one the holder dated last.
 fn since(leader: &Leader) -> Option<Instant> {
-    let read = leader.objects.read_object(leader.row, |_, since| since);
-    read.expect("the row's object")
+    let read = leader.objects.read_object(leader.row, |_, dated| dated);
+    read.expect("the row's object").map(|(_, since)| since)
 }
 
 /// The status [`Leader`]'s object stands in is dated, no earlier than
@@ -375,10 +375,11 @@ fn an_object_laid_over_another_writers_is_dated_behind_the_registrys_write() {
     let store = MemoryStore::default();
     let change = objects.upsert(&store, stated(1, "gold", 1, 1), Registrant::Control);
     let row = change.expect("registered").id();
-    let read = objects.read_object(row, |object, since| (object.status(), since));
-    let (status, since) = read.expect("the row's object");
+    let read = objects.read_object(row, |object, dated| (object.status(), dated));
+    let (status, dated) = read.expect("the row's object");
     assert_eq!(status, ObjectStatus::Ready, "handed on by the registry");
-    assert!(since.is_some_and(|at| lays <= at), "{since:?}");
+    let (of, since) = dated.expect("the status the object stands in is dated");
+    assert!(of == status && lays <= since, "{of:?} since {since:?}");
 }
 
 /// A probe's verdict moves the object in the registry's own state

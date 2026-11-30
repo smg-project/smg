@@ -167,7 +167,9 @@ use std::{
 
 use prost::encoding::message;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{
+    identity::basic::Worker, load::state::LoadSnapshot, worker::WorkerStatus as ObjectStatus,
+};
 use tonic::Status;
 
 use super::{
@@ -181,7 +183,7 @@ use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},
     engine::{
         records,
-        view::{SignalSource, WorkerId},
+        view::{Health, SignalSource, WorkerId},
     },
     load::load_row,
     plugins::grpc::view,
@@ -676,10 +678,11 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
     let (page, truncated) = snapshot::worker_rows_page_with(&asked.rows, read, now, |row| {
         let worker = asked.workers.then(|| wire::snapshot_row(&row, now));
         let parts = (asked.health || asked.loads).then(|| {
-            held.objects.read_object(row.id, |object, since| {
+            held.objects.read_object(row.id, |object, dated| {
                 let health = vetoing.as_ref().map(|vetoing| {
                     let vetoing = vetoing.get(&row.id).copied().unwrap_or(0);
-                    let stood = since.map(|since| now.saturating_duration_since(since));
+                    let stood =
+                        dated.map(|(status, since)| (status, now.saturating_duration_since(since)));
                     health_row(row.id, object, vetoing, stood)
                 });
                 let load = asked
@@ -716,20 +719,29 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
 /// (`vetoing`).
 ///
 /// `probe_failures` is the object's own count of failed probes in a row,
-/// the one its health loop judges the next verdict by: no second count is
-/// kept here. A failed probe steps it. A passed probe sets it to zero,
-/// and so do a connect signal and a verdict the count brought. So a ready
-/// worker reads under its failure threshold, and a worker that is not
-/// ready counts toward the verdict that fails it. A replica that never
-/// probed the worker reads zero.
+/// the one its health loop keeps: no second count is kept here. A failed
+/// probe steps it. A passed probe sets it to zero, and so do a connect
+/// signal and a verdict. A replica that never probed the worker reads
+/// zero.
+///
+/// The loop judges a ready worker and a not ready one by this count, so a
+/// ready worker reads under its failure threshold. It judges a pending
+/// worker by the count of all its probes, not by this run. A failed
+/// worker's count grows until a probe passes.
 ///
 /// `since_ms` is how long the worker's status has stood at this replica,
-/// at least: `stood`, the time since the holder dated that status
-/// ([`Objects::read_object`]). It is the status's age alone. A stall, an
-/// open breaker and an overload verdict move no status, and the bits tell
-/// them with no time. The holder dates a status behind its move, so the
-/// time is never longer than the status stood. A row whose status is
-/// being moved reads zero.
+/// at least. `stood` is the status the holder read off the object, and
+/// the time since it dated that status ([`Objects::read_object`]). It is
+/// the status's age alone. A stall, an open breaker and an overload
+/// verdict move no status, and the bits tell them with no time. The
+/// holder dates a status behind its move, so the time is never longer
+/// than the status stood.
+///
+/// The bits are read behind the holder's read of the status, and the
+/// object can move between the two. The row tells the time only where its
+/// bits are the ones that status states ([`states`]): never one status's
+/// bits with the time another stood. A row whose status is being moved
+/// reads zero.
 ///
 /// A replica counts from its own write, or from its own lay of the
 /// leader's word. So a new leader's time trails the old leader's write by
@@ -739,9 +751,10 @@ fn health_row(
     id: WorkerId,
     object: &dyn Worker,
     vetoing: u32,
-    stood: Option<Duration>,
+    stood: Option<(ObjectStatus, Duration)>,
 ) -> proto::HealthRow {
     let (health, _) = records::object_stated(object);
+    let stood = stood.and_then(|(status, stood)| states(status, health).then_some(stood));
     let failed = object
         .runtime_state()
         .map_or(0, |state| state.consecutive_failures());
@@ -753,6 +766,14 @@ fn health_row(
         since_ms: stood.map_or(0, wire::millis),
         ..proto::HealthRow::default()
     }
+}
+
+/// Whether `health` is what an object in `status` states of itself: ready
+/// in the ready status alone, and being drained in the draining one alone.
+/// The other bits move with no status.
+fn states(status: ObjectStatus, health: Health) -> bool {
+    health.healthy == (status == ObjectStatus::Ready)
+        && health.draining == (status == ObjectStatus::Draining)
 }
 
 /// The sample of the loads slice for the worker `id`. It is the report of

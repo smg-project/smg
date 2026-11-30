@@ -40,9 +40,9 @@
 use std::time::Instant;
 
 use parking_lot::MutexGuard;
-#[cfg(any(test, feature = "controller"))]
-use smg_worker::identity::basic::Worker;
 use smg_worker::registry::Generation;
+#[cfg(any(test, feature = "controller"))]
+use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
 
 use super::{Laid, Objects};
 use crate::{
@@ -221,24 +221,29 @@ impl<G: Generation> Objects<G> {
     /// and in no turn: no row is built, and `read` must not ask the
     /// holder.
     ///
-    /// `read` is handed the instant the object's status has stood from at
-    /// this replica, where the holder dated that status
-    /// ([`Self::date_status`]). It is handed none where the object stands
-    /// in another status than the one last dated. A move is under way
-    /// then, or a writer that tells the holder nothing made it. The status
-    /// is read first, then its word, so the instant is that status's or
-    /// none.
+    /// `read` is handed the status the object stands in at this read, with
+    /// the instant that status has stood from at this replica, where the
+    /// holder dated it ([`Self::date_status`]). It is handed none where
+    /// the object stands in another status than the one last dated. A
+    /// move is under way then, or a writer that tells the holder nothing
+    /// made it. The status is read first, then its word, so the instant is
+    /// that status's or none.
+    ///
+    /// The object can move behind this read, with no word to the holder
+    /// yet. So `read` tells the instant only beside what that status
+    /// states of the object, never beside what it reads of another.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn read_object<T>(
         &self,
         row: WorkerId,
-        read: impl FnOnce(&dyn Worker, Option<Instant>) -> T,
+        read: impl FnOnce(&dyn Worker, Option<(ObjectStatus, Instant)>) -> T,
     ) -> Option<T> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
         let object = laid.object.as_ref();
-        let since = laid.since.of(object.status());
-        Some(read(object, since))
+        let status = object.status();
+        let dated = laid.since.of(status).map(|since| (status, since));
+        Some(read(object, dated))
     }
 
     /// The holder's turn for a first copy, with the statuses the journal
