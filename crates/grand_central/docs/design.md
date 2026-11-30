@@ -4020,7 +4020,9 @@ breaker and its stalled bit on the worker object, and the count of requests in f
 the store steps for each lease on file. A record made of a worker object states one protocol and
 no zone.
 The asking gateway's reach, its wires and its standing vetoes are stated to the engine as places of
-the list. Where the gateway dials a worker of that list, and its frame hints a subset of 0 or states
+the list. A deciding thread keeps, in a bounded table of its own, which of a gateway's vetoes are on
+a list's workers, so a frame reads no veto on a worker of another list.
+Where the gateway dials a worker of that list, and its frame hints a subset of 0 or states
 wires that no worker the gateway dials shares, the controller sheds the frame itself, with no
 endpoint under `subset-hint` or `wires`, and the engine is asked for no decision.
 The store keeps one engine object for its life and puts each document it applies in force
