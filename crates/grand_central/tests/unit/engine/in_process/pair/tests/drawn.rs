@@ -171,10 +171,10 @@ fn a_read_of_the_gates_asks_every_place_once_and_says_whether_none_is_refused() 
 #[test]
 fn every_row_pairs_and_is_admitted_under_one_class_a_side_alone() {
     let all = every(8, 8);
-    assert!(one_pair(&all, (8, 8)));
+    assert!(all.one_pair_over(8, 8));
     // A list longer than its classes holds a row of no class.
-    assert!(!one_pair(&all, (9, 8)));
-    assert!(!one_pair(&all, (8, 9)));
+    assert!(!all.one_pair_over(9, 8));
+    assert!(!all.one_pair_over(8, 9));
     // One prefill with no capacity, one decode with no room: the
     // admission says so by itself, whatever the classes.
     let mut read = GatesRead::default();
@@ -183,7 +183,7 @@ fn every_row_pairs_and_is_admitted_under_one_class_a_side_alone() {
     assert!(!read.read(&Gates(|_| true, |at| at != 5), (8, 8)));
     // The second prefill pairs with the first decode alone: two classes.
     let narrowed = PartnerClasses::number(2, [&[0, 1][..], &[0][..]]);
-    assert!(!one_pair(&narrowed, (2, 2)));
+    assert!(!narrowed.one_pair_over(2, 2));
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     // of two partner classes a side are told no at the word, and so are
     // lists longer than their classes. No draw is tried over either.
     let apart = two_classes();
-    assert!(!one_pair(&apart, (8, 8)));
+    assert!(!apart.one_pair_over(8, 8));
     let word = second_word_of(engine, [8, 8], (&facts(), &plain), &apart);
     assert_eq!(word, [false, false], "two partner classes a side");
     let word = second_word_of(engine, [9, 8], (&facts(), &plain), &all);

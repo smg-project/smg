@@ -692,10 +692,10 @@ impl<'a> PairLists<'a> {
             // question that would refuse it. A retry
             // names the workers it tried on any list, with ranks or
             // without, and is decided whole. The admission is asked
-            // behind the engine's own question and the lists' and ahead of
-            // the classes, every place once: a pair no draw is asked of
-            // pays none of it, and a pair with a refused row leaves for the
-            // whole pass before a class is read, and that pass stamps its
+            // behind the word, which read the classes' own, and behind the
+            // engine's own question and the lists', every place once: a
+            // pair no draw is asked of pays none of it, and a pair with a
+            // refused row leaves for the whole pass, and that pass stamps its
             // rows from the answers and asks no place again. The refusal
             // is written on the prefill list's records, and the list's
             // pairs behind it are told no at the word. A side then
@@ -737,7 +737,6 @@ impl<'a> PairLists<'a> {
                     asked = true;
                     gates.read(admission, sizes)
                 };
-                let pairs = || one_pair(classes, sizes);
                 // A row a draw writes is admitted: the draw is taken only
                 // where the admission refused no place. A stamp reads the
                 // classes the call borrows, a value: behind the lists'
@@ -763,7 +762,7 @@ impl<'a> PairLists<'a> {
                             (decode_workers, &decode_live, &decode_stamp),
                         ),
                     ],
-                    (&mut admits, &pairs),
+                    &mut admits,
                     [&mut *prefills, &mut *decodes],
                     &mut buffers.scratch,
                 );
@@ -1097,18 +1096,6 @@ pub(super) fn shed_over() -> Option<ShedOver> {
         // the buffers: its own decision was made on buffers of its own.
         Err(_) => SAID_APART.get(),
     })
-}
-
-/// Whether every prefill of a list of
-/// `prefills` rows pairs with every decode of a list of `decodes` rows:
-/// one class a side, the two pair, and neither is the other's first
-/// partner. The classes say so themselves, by the word written where they
-/// were built ([`PartnerClasses::one_pair_over`]): no class is read here.
-/// Where the host's admission refuses none of them either
-/// ([`GatesRead::read`]), each side's whole pass keeps every row its draw
-/// may ask about.
-fn one_pair(classes: &PartnerClasses, (prefills, decodes): (usize, usize)) -> bool {
-    classes.one_pair_over(prefills, decodes)
 }
 
 /// Writes on the two lists' records what a pair's decision reads beside a

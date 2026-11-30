@@ -85,10 +85,12 @@ impl PoolRecords {
     /// host's two answers, which take their own time, so both lists are
     /// asked again behind them ([`Self::stands`]): where a worker of
     /// either published a veto meanwhile, the answer is `None`. The
-    /// caller answers two questions of the two lists:
-    /// whether its host's admission refuses no row (`admits`, asked once at
-    /// most: it may read its host) and whether every row of a side pairs with
-    /// every row of the other (`pairs`). A side's stamp is called behind the
+    /// caller answers one question of the two lists: whether its host's
+    /// admission refuses no row (`admits`, asked once at most: it may read
+    /// its host). That every row of a side pairs with every row of the
+    /// other is the word's, asked ahead of this road
+    /// ([`Self::pair_drawn_now`]): the classes are not asked here again.
+    /// A side's stamp is called behind the
     /// yes of `admits` alone. `None` leaves the decision to the whole pass,
     /// which writes every record itself. A no of `admits` is written on
     /// the prefill list's records: the list's pairs are told no ahead of
@@ -103,15 +105,15 @@ impl PoolRecords {
         facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
         lists: [(&Self, DrawnWorkers<'_>); 2],
-        questions: (&mut dyn FnMut() -> bool, &dyn Fn() -> bool),
+        admits: &mut dyn FnMut() -> bool,
         rows: [&mut Vec<Candidate>; 2],
         scratch: &mut Scratch,
     ) -> Option<Decision> {
         let [(_, (_, prefill_live, _)), _] = &lists;
         if prefill_live.rest {
-            Self::pair_drawn_in::<true>(engine, facts, cx, lists, questions, rows, scratch)
+            Self::pair_drawn_in::<true>(engine, facts, cx, lists, admits, rows, scratch)
         } else {
-            Self::pair_drawn_in::<false>(engine, facts, cx, lists, questions, rows, scratch)
+            Self::pair_drawn_in::<false>(engine, facts, cx, lists, admits, rows, scratch)
         }
     }
 
@@ -127,7 +129,7 @@ impl PoolRecords {
         facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
         [prefills, decodes]: [(&Self, DrawnWorkers<'_>); 2],
-        (admits, pairs): (&mut dyn FnMut() -> bool, &dyn Fn() -> bool),
+        admits: &mut dyn FnMut() -> bool,
         rows: [&mut Vec<Candidate>; 2],
         scratch: &mut Scratch,
     ) -> Option<Decision> {
@@ -156,8 +158,9 @@ impl PoolRecords {
             return None;
         }
         // The host's admission is asked behind the engine's own question and
-        // the lists', so that a pair no draw is asked of pays none of it, and
-        // ahead of the classes: a pair with a refused row leaves here. Its
+        // the lists', so that a pair no draw is asked of pays none of it: a
+        // pair with a refused row leaves here. The classes were asked ahead
+        // of this road, by the word, and are not asked again. The
         // refusal is written on the prefill list, the one write of that
         // word: for one window behind this request's instant the list's
         // pairs are told no ahead of this road, and are the whole pass's.
@@ -166,10 +169,6 @@ impl PoolRecords {
                 .now_micros
                 .saturating_add(NO_DRAW_BEHIND_A_REFUSAL_MICROS);
             prefills.no_draw_before.store(until, Ordering::Relaxed);
-            return None;
-        }
-        // The classes are asked last, by the word written at their build.
-        if !pairs() {
             return None;
         }
         // A pair at rest writes the rows its draws name ready, behind its
