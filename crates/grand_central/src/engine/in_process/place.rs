@@ -20,6 +20,11 @@
 //!   a request a place answers ([`RequestMaker::plain`]): such a request is
 //!   not made at all.
 //!
+//! A plain request of a place whose whole decision reads of a request its
+//! seed and the instant alone is not made either. That decision runs over
+//! the request's bare facts ([`Made::bare`]), under a seed drawn as a
+//! making draws it.
+//!
 //! One thing of the request the engine does not make: the prompt's entry in
 //! a tree or a placement map its caller lends. The caller names it
 //! ([`Prompt::entry`]), by its own rule for a cache partition, and a
@@ -101,6 +106,7 @@ pub use self::asked::{Asked, DecodeAsked};
 use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
+    single::Ahead,
     InProcess, LendsLists, Loaded, WorkerLists,
 };
 use crate::{
@@ -873,6 +879,44 @@ impl<'r, 'a> Made<'r, 'a> {
             return None;
         }
         plain_of(self.request, self.missed, None).map(|plain| (plain, places))
+    }
+
+    /// The bare facts of the plain request `plain` was read of, under
+    /// `seed`: what a making states ([`RequestMaker::make`]) of the facts
+    /// a whole decision reads where no stage of its profile reads a
+    /// request beside its seed and the instant, and its binding asks
+    /// nothing beside the profile
+    /// ([`AloneAsks::Bare`](crate::engine::framework::AloneAsks::Bare)).
+    /// These are the model and the phase, which name the binding, the seed,
+    /// the budget, and what a lease states of a request: the size `plain`
+    /// states and the two lengths of its text. The id is the request's own,
+    /// which a kept decision is found by.
+    ///
+    /// Every other fact stands at its default, as a making under such a
+    /// place's binding states the keys: it names no source, so the request
+    /// has no routing value and no client's value. No header is read, no
+    /// block is hashed and the lender of a ring is asked nothing. A plain
+    /// request states no constraint, so none is stated here.
+    ///
+    /// The seed is its caller's to draw, by the function a making draws it
+    /// with ([`fresh_seed`]).
+    pub(super) fn bare(&self, plain: Plain, seed: u64) -> Request<'a> {
+        let request = self.request;
+        let facts = RequestFacts {
+            model: request.model,
+            phase: plain.phase,
+            budget_micros: self.budget_micros,
+            seed,
+            prompt_tokens: plain.prompt_tokens,
+            prompt_chars: self.prompt_chars(),
+            prompt_bytes: self.prompt_bytes(),
+            ..RequestFacts::default()
+        };
+        Request {
+            id: request.request_id.map_or(&[], str::as_bytes),
+            facts,
+            constraints: Constraints::default(),
+        }
     }
 
     /// Whether the request's call reads the first target of this ask's
@@ -2624,7 +2668,7 @@ fn place_ahead<'a>(
             |_, _| true,
         ))
     });
-    let Some(pick) = pick.map_err(Unplaced::Refused)? else {
+    let Ahead::Place(pick) = pick.map_err(Unplaced::Refused)? else {
         return behind_pick(engine, request, list, began);
     };
     let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;

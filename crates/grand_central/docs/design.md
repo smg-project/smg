@@ -1437,7 +1437,8 @@ pub(crate) struct PoolMembers {
     records: OnceLock<PoolRecords>,  // the unchanging half of each worker's record (5.3)
     signal: OnceLock<(Box<str>, Phase, bool)>, // whether a decision over this list reads a named signal
     wires: OnceLock<WireModes>,      // which protocols (HTTP, gRPC, ZMQ) the list's workers speak
-    alone: OnceLock<(Box<str>, Option<AloneProfile>)>, // the profile one pick can decide (5.6)
+    alone: OnceLock<(Box<str>, Option<AloneProfile>)>, // the profile one pick can decide, or
+                                     // whose decision reads no built request (5.6)
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,  // the shadow of this list's model, where the
                                      // document names one
     affinity: PoolAffinity,          // this list's lookup table for cache affinity
@@ -1916,6 +1917,29 @@ scorer and under another picker.
 
 3. **The request is built**: `maker.make(&spec)`. It is built under the document in force, so the
    routing key is derived by the same generation that decides.
+
+   The one call for a request (`InProcess::place`) builds none where steps 4 to 10 read no fact
+   the building would gather. That is a plain single request at a place where all of this holds:
+   - every scorer and the picker of its profile say they read of a request its seed and the
+     decision's instant alone (`Scorer::reads_request`, `Picker::reads_request`). A stage that
+     does not say is taken to read the request, so a host's own stage and a plugin's are;
+   - the profile draws first for every request, leaves no placement to a sessions rule's
+     assignment, holds no scope of a decision, declares no need beyond load reports and has no
+     filter beyond the health tests;
+   - its binding plans single requests, asks no fact of the request in its `match`, states no
+     sessions rule, and names no shadow, no canary and no source of a routing key;
+   - no single decision of the document reads cache affinity (step 6).
+
+   Of the built-in stages the `power-of-two` picker and the `least-load` scorer say it, so the
+   `power_of_two` preset is decided so. The steps then run over the request's *bare facts*: the
+   model, the phase, a seed drawn as a built request's is, the budget, the prompt's size in
+   tokens, the length of its text in characters and in bytes, and the request's id. At one seed
+   the decision names the same workers, issues the same lease and tells each stage the same as
+   the decision over the built request. No routing key is derived, no block is hashed, no ring
+   is asked, and the decision reads no header. A document that keeps a sample keeps one as on
+   the whole pass. The list's value keeps the place's answer beside the profile one pick decides
+   (5.2). A host's own maker states its request's seed where it builds the request, so its
+   request is built.
 4. **The binding.** The first binding in document order whose model pattern and phase match gives
    the plan and the profile. No match is a refusal, `PolicyDeclined`, naming `binding`.
 5. **Short answers for a routing key.** A request with a routing key may be answered from the
@@ -5607,6 +5631,7 @@ the one before.
 | 13 | A request with no routing key under a sessions rule whose assignment is `random`, at a place the rule's assignment places, is decided by one pick | cases that hold the request unmade and its pick the short path's, failing before; the bench's cell; a keyed request's pick and the sticky lines unmoved |
 | 14 | A pair is decided with the host's load reports, as a single request is | a case that fails before; the bench's pair cell |
 | 15 | A request with no routing key and no client's value, at a place whose one scorer is the hash ring keyed by a key's own text, is decided by one pick | cases that hold the request unmade and its pick the short path's, failing before; the bench's cell; a keyed request's pick unmoved |
+| 16 | A plain single request at a place whose stages read of a request its seed and the decision's instant alone is decided with no request built | cases that hold each built-in stage that says so to its word, and the decision with its lease to the built request's at one seed; the bench's cell |
 
 One more change ran beside them: the types both engines share moved out of the old engine's file
 and the store's lease file into the kept engine's modules, with no behaviour change (section 5.7).
