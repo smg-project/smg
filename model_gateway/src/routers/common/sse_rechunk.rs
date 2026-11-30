@@ -116,7 +116,9 @@ pub enum FlushTiming {
     /// call's arguments beyond the kept one), whatever arrives meanwhile: a
     /// cut does not move them, and text held after a flush emptied the stage
     /// starts them anew. A frontend that paces a stream by time, not by
-    /// silence, cuts it this way.
+    /// silence, cuts it this way. It needs a minimum tail of at least one
+    /// character: with none, the stage would always count as holding text,
+    /// and the relay's timer would fire again at a deadline already past.
     Deadline {
         /// Held text of at least the minimum tail leaves this long after it
         /// began to wait; a tool call's arguments, this long after they
@@ -277,6 +279,10 @@ impl<O: DeltaObserver> SseRechunker<O> {
             debug_assert!(
                 tiny_after >= after,
                 "a tiny remainder waits at least as long as other held text"
+            );
+            debug_assert!(
+                policy.min_tail_chars > 0,
+                "a deadline holds back a tail of at least one character"
             );
         }
         observer.open();
