@@ -402,18 +402,27 @@ where
 
 /// Tokenize `text` through the offload policy of [`offload`]: a prompt below
 /// the threshold ([`offloads`]) encodes in place, from the caller's own text;
-/// one at or above it is copied once, for the blocking task, which outlives
-/// the borrow.
+/// one at or above it is lent to the blocking task, which outlives a borrow:
+/// the text moves into the task and comes back with its encoding, so the task
+/// reads the caller's own bytes and the prompt is not copied. A failed encode
+/// hands the text back as well; a pool that fails itself (a task that
+/// panicked) leaves `text` empty.
 pub(crate) async fn encode_blocking(
     tokenizer: Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     add_special_tokens: bool,
 ) -> anyhow::Result<Encoding> {
     if !offloads(text.len()) {
         return tokenizer.encode(text, add_special_tokens);
     }
-    let text = text.to_string();
-    pool(move || tokenizer.encode(&text, add_special_tokens)).await
+    let lent = std::mem::take(text);
+    let (encoding, lent) = pool(move || {
+        let encoding = tokenizer.encode(&lent, add_special_tokens);
+        Ok((encoding, lent))
+    })
+    .await?;
+    *text = lent;
+    encoding
 }
 
 /// What one call has encoded or decoded on the runtime thread since it last
@@ -592,11 +601,11 @@ where
 }
 
 /// Tokenize a rendered chat prompt the way its renderer said to: a deferred
-/// encode runs as the job the renderer prepared, anything else encodes `text`.
-/// Both take the same offload policy as [`encode_blocking`].
+/// encode runs as the job the renderer prepared, anything else encodes `text`,
+/// lent as [`encode_blocking`] takes it. Both take the same offload policy.
 pub(crate) async fn encode_prompt_blocking(
     tokenizer: Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     encoding: PromptEncoding,
 ) -> anyhow::Result<Encoding> {
     match encoding {
