@@ -160,6 +160,7 @@ impl ServerInfo {
 const SGLANG_GRPC_KEYS: &[&str] = &[
     prepared_input::CAPABILITY_LABEL,
     prepared_input::PAIRING_KEY_LABEL,
+    smg_worker::labels::SUPPORTS_THINKING_TOKEN_BUDGET_LABEL,
     "multimodal_encoder_dtype",
     media_contract::LABEL,
     "mm_processor",
