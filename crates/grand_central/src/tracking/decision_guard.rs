@@ -66,11 +66,12 @@
 //! (`InProcess::place_asked`): the controller issues the prefill alone, and
 //! the decode is booked at its send. Over a session of protocol 1 the frame
 //! states none, and the controller issues both sides at the first ask.
-//! A decode is asked again over a link by the placing call alone, in two
-//! halves (`Placement::decode_asked`, then `decode_placed`).
-//! [`DecisionGuard::decide_decode`] is the engine's own call, and answers a
-//! handle over a link that the side was not chosen: a handle its host asked
-//! by itself asks no decode again.
+//! A decode is asked again over a link by a call that waits: the placing
+//! call's two halves (`Placement::decode_asked`, then `decode_placed`), and
+//! the handle's own for a host that asked it by itself
+//! (`DecisionGuard::asked_decode`). [`DecisionGuard::decide_decode`] is the
+//! engine's own call, and answers a handle over a link that the side was
+//! not chosen.
 
 #[cfg(feature = "in-process")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -144,8 +145,9 @@ enum Arm<D> {
 struct Linked<D> {
     link: Link,
     /// The engine of the host that placed the request by the link's answer
-    /// ([`DecisionGuard::hosted_by`]): it makes the request of a decode
-    /// call.
+    /// ([`DecisionGuard::hosted_by`]): it makes the request of the placing
+    /// call's decode call. None for a handle its host asked by itself,
+    /// which states its own request ([`DecisionGuard::asked_decode`]).
     host: Option<D>,
     /// A decode call took the decode side out of its chosen state
     /// ([`DecisionGuard::decode_call`]): the call is out, its answer was
@@ -408,8 +410,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// are owed nothing (a lease that is gone). A handle over a link is
     /// refused by those names too. Past them it is refused as not chosen,
     /// whatever its decode stands as. A decode is asked again over a link
-    /// by the placing call (`Placement::decode_asked`), and by no call of
-    /// a handle its host asked by itself (`DecisionGuard::asked`).
+    /// by a call that waits: the placing call's (`Placement::decode_asked`),
+    /// and the own call of a handle its host asked by itself
+    /// (`DecisionGuard::asked_decode`).
     pub fn decide_decode<'r>(
         &mut self,
         request: &Request<'r>,
@@ -516,7 +519,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let answer = match (&self.arm, self.held()) {
             (Arm::Engine { door, gateway }, Some(held)) => call(door, *gateway, &held)?,
             // The engine's own call is no link's: a handle over a link is
-            // refused here by name, whatever its decode stands as.
+            // refused here by name, past the names its own turn refuses
+            // it by.
             #[cfg(feature = "client")]
             (Arm::Link(_), _) => return refused(DecodeRefused::NotChosen),
             (_, None) => return refused(DecodeRefused::NoLease),
@@ -613,9 +617,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A handle over a link answers the same of a decode its controller
     /// issued the prefill alone for, behind the placing call's frame or the
     /// handle's own ask (`DecisionGuard::asked`): nothing is booked for that
-    /// decode until its send. The placing call's decode call may pick it
-    /// again over the link, and `false` is answered between that call's
-    /// two halves. A handle its host asked by itself asks no decode again.
+    /// decode until its send. A decode call may pick it again over the
+    /// link: the placing call's, or the handle's own
+    /// (`DecisionGuard::asked_decode`). `false` is answered between such a
+    /// call's frame and its answer.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         // A side a decode call over a link took out is nobody's to ask.
@@ -1006,8 +1011,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// declined under `decode-later` where its decode is held to images or
     /// a part of its demand is left to its encoders ([`Self::asked_encode`]),
     /// as the door in process declines it: its host asks it again with no
-    /// such word. A handle asks no decode again over its link:
-    /// [`Self::decide_decode`] is the engine's own call.
+    /// such word. A handle asks its decode again over its link by
+    /// [`Self::asked_decode`]: [`Self::decide_decode`] is the engine's own
+    /// call.
     ///
     /// # Errors
     ///
@@ -1180,6 +1186,71 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::answered(link, (asked, left_out), now, budget, beside).await
     }
 
+    /// Asks the controller for the decode side of the pair's lease, over
+    /// the link the handle was asked over: the decode call of a handle its
+    /// host asked by itself ([`Self::asked`]), where a handle of the door
+    /// in process has [`Self::decide_decode`]. The call is in turn while
+    /// the prefill is dispatched and held and the decode stands chosen
+    /// ([`Self::decode_chosen`]). `request` states the request again, and
+    /// the link waits up to `budget` for the answer.
+    ///
+    /// The frame is the one [`Self::asked`] writes of `request`, under the
+    /// lease the call names (`DecideRequest.decode_of`) and with no word of
+    /// a later decode. The controller reads it at the decode phase, behind
+    /// the pair's held prefill, and a pick issues the side. The frame
+    /// states no item and names no worker. A decode stands chosen over a
+    /// session of protocol 2 or later alone, which is the session that
+    /// takes the lease's word.
+    ///
+    /// - `Some(target)`: the call picked, and the handle is on the first of
+    ///   the pick's targets that names the prefill it holds. The handle's
+    ///   decision ([`Self::decision`]) is the call's, and
+    ///   [`Self::take_decode`] takes another of its targets. The lease's
+    ///   `due` ([`Self::lease`]) is the call's deadline, and the decode's
+    ///   dispatch still says its span since the first decision.
+    /// - `None`, and the decode stands chosen again: no issue stands. The
+    ///   frame did not leave, or the controller refused the call, shed it
+    ///   or queued it. The first answer's decode is sent, and its send
+    ///   books it. The host may ask again first.
+    /// - `None`, and the decode stands chosen no more: the side is given
+    ///   up. The answer was lost, the pick was held past its dispatch
+    ///   deadline at the clock's read behind the wait, or none of its
+    ///   targets names the held prefill. What the call issued is released
+    ///   by name. The first answer's decode is sent with no word said of
+    ///   it, and no call asks the side again.
+    ///
+    /// Between the frame and its answer the side stands chosen for nobody.
+    /// A call dropped at its wait leaves the side given up, as a lost
+    /// answer does: a pick may stand that the host never read, and the
+    /// prefill's last word takes the side with it.
+    ///
+    /// # Errors
+    ///
+    /// The name a call out of turn is refused by, with nothing sent: the
+    /// names of [`Self::decide_decode`]. A handle of the door in process
+    /// has no call over a link ([`DecodeRefused::NotChosen`]). A call
+    /// behind one that gave the side up is refused as one past a lease's
+    /// count ([`DecodeRefused::DecodeStands`]).
+    pub async fn asked_decode(
+        &mut self,
+        request: &Request<'_>,
+        now: Instant,
+        budget: Duration,
+    ) -> Result<Option<Target>, DecodeRefused> {
+        let (link, lease) = self.decode_out()?;
+        let answer = match Self::sendable(&link, request) {
+            Ok(()) => {
+                let (mut asked, left_out) = wire::request(request, None);
+                asked.decode_of = Some(lease.0);
+                DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
+            }
+            // A frame that is not written did not leave.
+            Err(_) => DecodeAnswer::Kept(None),
+        };
+        let taken = self.decode_answered(answer, Instant::now(), |_| true)?;
+        Ok(taken.then_some(self.target))
+    }
+
     /// What a handle refuses of a request before anything is sent: a
     /// budget of 0, and a hard demand its controller would not hold
     /// ([`Self::demands_sendable`]).
@@ -1305,10 +1376,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// # Errors
     ///
     /// The name a call out of turn is refused by. A handle of the host's
-    /// own engine has no call over a link ([`DecodeRefused::NotChosen`]).
-    /// A second call while one is out, or behind one that gave the side
-    /// up, is refused as one past a lease's count
-    /// ([`DecodeRefused::DecodeStands`]).
+    /// own engine has no call over a link ([`DecodeRefused::NotChosen`]),
+    /// and a handle that holds no host's engine has none here: its host
+    /// asked it by itself, and its call is [`Self::asked_decode`]. A second
+    /// call while one is out, or behind one that gave the side up, is
+    /// refused as one past a lease's count ([`DecodeRefused::DecodeStands`]).
     pub(crate) fn decode_call(&mut self) -> Result<(D, Link, LeaseId), DecodeRefused>
     where
         D: Clone,
@@ -1316,18 +1388,30 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let Arm::Link(linked) = &self.arm else {
             return Err(DecodeRefused::NotChosen);
         };
-        let (Some(host), link) = (linked.host.clone(), linked.link.clone()) else {
+        let Some(host) = linked.host.clone() else {
+            return Err(DecodeRefused::NotChosen);
+        };
+        let (link, lease) = self.decode_out()?;
+        Ok((host, link, lease))
+    }
+
+    /// [`Self::decode_call`] by what it needs no host's engine for: the
+    /// call's turn is read, the side leaves its chosen state, and the
+    /// answer is the link the call goes over and the lease it names.
+    fn decode_out(&mut self) -> Result<(Link, LeaseId), DecodeRefused> {
+        let Arm::Link(linked) = &self.arm else {
             return Err(DecodeRefused::NotChosen);
         };
         if linked.out {
             return Err(DecodeRefused::DecodeStands);
         }
+        let link = linked.link.clone();
         self.decode_turn()?;
         let Owed::Later { lease, .. } = self.decode else {
             return Err(DecodeRefused::NotChosen);
         };
         self.set_out(true);
-        Ok((host, link, lease))
+        Ok((link, lease))
     }
 
     /// The second half of a decode call over the handle's link: `answer`

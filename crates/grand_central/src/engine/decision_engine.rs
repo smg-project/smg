@@ -932,8 +932,8 @@ pub enum DecodeRefused {
     /// No lease of the gateway under that id.
     NoLease,
     /// The lease was filed without a chosen decode side. The engine's own
-    /// call on a handle held over a link is refused by this name too,
-    /// whatever its decode stands as.
+    /// call on a handle held over a link is refused by this name too, past
+    /// the names a file of leases would refuse it by.
     NotChosen,
     /// The prefill side is waiting for dispatch or has ended.
     PrefillNotHeld,
