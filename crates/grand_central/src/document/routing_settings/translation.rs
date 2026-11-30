@@ -342,6 +342,9 @@ fn label_side<'a>(
     let written = write_policy(policy, config, profile, shared);
     let own = std::mem::replace(&mut shared.index, of_settings);
     written?;
+    if matches!(policy, PolicySettings::Manual { .. }) {
+        shared.bound.manual_sides.push("single");
+    }
     if let Some(sources) = key_sources(policy, config)? {
         shared.bound.keys.push((name, sources));
     }
@@ -450,7 +453,7 @@ pub(super) fn written_with<'a>(
             write_policy(policy, config, profile, &mut shared)?;
             if side != ENCODE_SIDE {
                 if matches!(policy, PolicySettings::Manual { .. }) {
-                    shared.bound.manual_side = Some(side);
+                    shared.bound.manual_sides.push(side);
                 }
                 if let Some(sources) = key_sources(policy, config)? {
                     shared.bound.keys.push((policy.name(), sources));
@@ -662,8 +665,8 @@ fn write_policy<'a>(
             assignment_mode,
         } => {
             // The manual preset places by the binding's session rule: its
-            // settings land there, one set for the sides that run it.
-            shared.bound.manual_sides += 1;
+            // settings land there, one set for the sides that run it. The
+            // caller lists the side by its name.
             share(
                 &mut shared.bound.manual,
                 (*eviction_interval_secs, *max_idle_secs, *assignment_mode),
@@ -926,10 +929,9 @@ struct Shared<'a> {
 struct Bound {
     /// The manual policy's sweep interval, idle time and assignment.
     manual: Option<(u64, u64, Assignment)>,
-    manual_sides: usize,
-    /// A side of a pair the manual policy runs, by name. Its rule names
-    /// that side where the pair's other side runs another policy.
-    manual_side: Option<&'static str>,
+    /// The sides the manual policy runs, by name. Its rule names the one
+    /// side of a pair that runs it where the other runs another policy.
+    manual_sides: Vec<&'static str>,
     /// The plan has an encode side. No session rule places an item, so
     /// the manual policy's rule and the sticky override's each place the
     /// plan's other sides alone.
@@ -1099,18 +1101,18 @@ impl Bound {
         // pair's two is named in it, and the other side reads its key,
         // where it reads one, by its own profile.
         let pair = sides - usize::from(self.encode_side);
-        let named = match self.manual_side {
-            Some(side) if self.manual_sides < pair => {
-                if !self.overridden.is_empty() {
-                    return Err(unsupported(
-                        "routing_key_override.enabled",
-                        true,
-                        "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
-                    ));
-                }
-                Some(vec![side.to_owned()])
+        let named = if self.manual_sides.len() < pair {
+            if !self.overridden.is_empty() {
+                return Err(unsupported(
+                    "routing_key_override.enabled",
+                    true,
+                    "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                ));
             }
-            _ => None,
+            let named = self.manual_sides.iter().map(|&side| side.to_owned());
+            Some(named.collect())
+        } else {
+            None
         };
         let key = one_list(self.keys)?.ok_or(RoutingSettingsError::NoPart {
             policy: "manual",
@@ -1151,8 +1153,8 @@ impl Bound {
         // one the settings are written into. It keeps the preset's word of
         // a request the rule places, the profile's own: the gateway's
         // `manual` policy places a keyed request itself
-        // (`model_gateway/src/policies/registry.rs:701`), and no stage
-        // counts under its picker.
+        // (`model_gateway/src/policies/registry.rs`, `sticky_for`), and
+        // no stage counts under its picker.
         let preset = match binding.sessions.take() {
             Some(rule) => Some(rule),
             None => PolicySpec::preset("manual")?
