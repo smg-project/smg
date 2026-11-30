@@ -262,10 +262,6 @@ impl<G: Generation> Objects<G> {
         if !told {
             return None;
         }
-        // The old life left with this write: the keeper forgets its row.
-        if let MembershipChange::Replaced { old, .. } = change {
-            self.forget_one(self.keeper_clock(), old);
-        }
         // The object's status leads. One laid in another's place took the
         // standing object's there, and the table is told it. A new object
         // is built in the status its row starts in.
@@ -284,9 +280,9 @@ impl<G: Generation> Objects<G> {
     /// touched: the same object stands under the same id in the registry,
     /// with its running state and its status, and the lane its row holds
     /// in the host's KV tables keeps what it holds. Behind the store's
-    /// yes the removal's second step runs: the object's end, then the
-    /// keeper's forgetting of the row. Where a step unwinds and the store
-    /// holds the row no more, the second step runs on the way out
+    /// yes the removal's second step runs: the object's end. Where a
+    /// step unwinds and the store holds the row no more, the second
+    /// step runs on the way out
     /// ([`leave_whole`]). The store is handed `row`, and tells
     /// the log from it, in the status the table holds. `term` is the term
     /// the removal is made under, where its caller names one: a removal
@@ -300,10 +296,7 @@ impl<G: Generation> Objects<G> {
         let (id, seen) = (row.id, Some(row.revision));
         let change = MembershipChange::Removed { id };
         let told = || store.follow_objects(change, None, seen, Some(&mut *row), term);
-        let behind = || {
-            self.end(id);
-            self.forget_one(self.keeper_clock(), id);
-        };
+        let behind = || self.end(id);
         leave_whole(store, &self.leaving, id, told, behind).then_some(change)
     }
 }

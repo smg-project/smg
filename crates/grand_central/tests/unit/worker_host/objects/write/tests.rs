@@ -14,7 +14,7 @@ use super::*;
 use crate::{
     engine::view::Role,
     store::{identity, Journal, LeadWord, Position, WorkerStatus},
-    worker_host::{Credentials, Members},
+    worker_host::Members,
 };
 
 pub(crate) const A: &str = "http://a:8000";
@@ -972,47 +972,39 @@ impl Generation for Faulty {
     }
 }
 
-/// A holder over a registry of [`Faulty`] generations, and its keeper.
-/// The rows under [`A`] and [`B`] are written to `store` through it, each
-/// registered with its own address as its credential.
-fn faulty(store: &MemoryStore) -> (Objects<Faulty>, Arc<Credentials>) {
-    let credentials = Arc::new(Credentials::new());
+/// A holder over a registry of [`Faulty`] generations. The rows under
+/// [`A`] and [`B`] are written to `store` through it.
+fn faulty(store: &MemoryStore) -> Objects<Faulty> {
     let registry = Arc::new(WorkerRegistry::<Faulty>::new());
-    let objects = Objects::new(registry).with_credentials(Arc::clone(&credentials));
+    let objects = Objects::new(registry);
     for key in [A, B] {
         let facts = WorkerFacts {
             key: key.to_owned(),
             engine: key.to_owned(),
             ..facts(1, "gold")
         };
-        let kept = credentials.keep(&facts, Some(key.to_owned()));
-        let change = objects.upsert(store, facts.clone(), Registrant::Control);
-        let row = change.expect("registered").id();
-        if kept.expect("no registration in flight").accepted(row) {
-            objects.lay_again(store, &facts);
-        }
+        let change = objects.upsert(store, facts, Registrant::Control);
+        change.expect("registered");
     }
-    (objects, credentials)
+    objects
 }
 
 /// A host's removal call whose object's end unwinds, at the registry's
 /// publish behind the store's yes: the store holds the row no more. On
-/// the way out the holder's entry leaves and the keeper forgets the row.
-/// The second row keeps its entry and its credential, and the fault that
-/// reaches the caller is the publish's. The registry's own removal is
-/// not made whole: its map holds the worker no more, its list of the
-/// model holds it still, and it told no leave.
+/// the way out the holder's entry leaves. The second row keeps its
+/// entry, and the fault that reaches the caller is the publish's. The
+/// registry's own removal is not made whole: its map holds the worker no
+/// more, its list of the model holds it still, and it told no leave.
 #[test]
-fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry_and_no_kept_row() {
+fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use tokio::sync::broadcast::error::TryRecvError;
 
     let store = MemoryStore::new();
-    let (objects, credentials) = faulty(&store);
+    let objects = faulty(&store);
     let registry = objects.registry();
-    let (a, b) = (store.by_key(A), store.by_key(B));
-    let (a, b) = (a.expect("a row"), b.expect("a row"));
+    let a = store.by_key(A).expect("a row");
     let under = objects.object(a.id).expect("its object");
     let left = registry.get(&under).expect("it stands");
     let mut events = registry.subscribe_events();
@@ -1025,9 +1017,6 @@ fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry_and_no_kept_row() {
     assert_eq!(store.row(a.id), None, "the store took the row");
     assert_eq!(objects.object(a.id), None, "no entry of the holder");
     assert_eq!(objects.len(), 1, "the second row's entry stands");
-    assert_eq!(credentials.of(A, a.id), None, "the keeper forgot the row");
-    assert_eq!(credentials.of(B, b.id).as_deref(), Some(B), "and no other");
-    assert_eq!(credentials.len(), 1, "one address holds a credential");
     assert!(registry.get(&under).is_none(), "out of the registry's map");
     let listed = registry.get_by_model("m");
     let listed = listed.iter().any(|worker| Arc::ptr_eq(worker, &left));
@@ -1041,14 +1030,13 @@ fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry_and_no_kept_row() {
 /// second step's run on the way out, and that fault's payload unwinds at
 /// its drop. The two on the way out stop there: the fault that reaches
 /// the caller is the journal's. The store holds the row no more, and what
-/// the run had not done stays undone: the holder's entry and the keeper's
-/// row stand.
+/// the run had not done stays undone: the holder's entry stands.
 #[test]
 fn a_fault_of_the_second_steps_run_stops_there_and_the_journals_goes_on() {
     use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
 
     let store = MemoryStore::journaled(Arc::new(Told::default()) as _);
-    let (objects, credentials) = faulty(&store);
+    let objects = faulty(&store);
     let a = store.by_key(A).expect("a row");
     on_let_go(|| panic_any(1_u8));
     PUBLISH_UNWINDS.set(true);
@@ -1064,7 +1052,6 @@ fn a_fault_of_the_second_steps_run_stops_there_and_the_journals_goes_on() {
     // The object's end did not return: a decision goes on holding back
     // a worker that is no member.
     assert!(objects.leaving(), "the removal stays counted");
-    assert_eq!(credentials.of(A, a.id).as_deref(), Some(A), "and its row");
 }
 
 /// The holder counts a write that takes a row out, from ahead of the

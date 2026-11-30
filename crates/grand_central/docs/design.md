@@ -4089,9 +4089,8 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    a read of its table **[built]**: a write call decides over the object that stands, a call's read
    and a first copy read the objects, and a standby's applier lays its leader's event. A
    turn of the keeper's own reads no log of the store's changes **[built]**: a refused write
-   reads no record, a cut laid whole lays the cut's own records, then reads the status the
-   table holds for each, and the call that lays a kept credential again reads the objects. No
-   host follows the store **[built]**.
+   reads no record, and a cut laid whole lays the cut's own records, then reads the status the
+   table holds for each. No host follows the store **[built]**.
 
    The second copy of the facts is deleted **[built]**. The code that keeps the objects holds a
    cut's record against the record read back off its object and its remainder. Models set on

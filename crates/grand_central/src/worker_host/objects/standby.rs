@@ -212,8 +212,7 @@ impl<G: Generation> Objects<G> {
     /// stands at its object's revision, and hands the store each row's
     /// count. Each row is held
     /// against the object that stands for it ([`Self::reconcile`]), and
-    /// the registry takes new objects in the rows' order. The keeper
-    /// forgets the rows that left behind the store's write.
+    /// the registry takes new objects in the rows' order.
     fn laid_whole(
         &self,
         store: &MemoryStore,
@@ -229,10 +228,8 @@ impl<G: Generation> Objects<G> {
             self.leaving.fetch_sub(1, Release);
             return false;
         }
-        let read = self.keeper_clock();
         self.reconcile(store, &rows);
         self.leaving.fetch_sub(1, Release);
-        self.forget_left(read);
         // A cut's statuses are told ones, as a status event's is.
         for row in rows {
             self.copy_status(store, row.id);

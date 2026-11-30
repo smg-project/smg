@@ -516,50 +516,7 @@ For example, the watch may start again while a request is running. Its lease sta
 
 ## Worker credentials
 
-A host built with `worker-host` can hand its worker objects a keeper with `Objects::with_credentials`. The keeper has one entry per address an object dials, and each entry is bound to the rows that host's registrations wrote.
+A worker object built from a membership row carries no credential, and no row, log or watch holds one.
 
-For example, two rank rows may name `http://worker:8000` as their engine. The keeper then holds their credential once at `http://worker:8000`, bound to both rows.
-
-### Around a registration
-
-- The host calls `keep` before it writes a registration. It gives the facts it writes, and `None` where the registration has no credential.
-- `keep` returns a token.
-- The host calls the token's `accepted` with the row the door answered, whether or not the write moved the row. For a registration of several ranks it calls `accepted_rows` with each row the write left standing.
-- It calls the token's `put_back` where the write was refused.
-- It answers at the door's answer, with no await between the two. A token dropped with no answer is put back.
-- Where either answer returns `true`, the host calls `Objects::lay_again` with the same facts. The holder then builds again each object at the address that holds another credential than its row takes now.
-
-One registration is in flight at an address. A `keep` at an address whose last `keep` has no answer yet takes nothing and returns `RegistrationInFlight`. The host waits, or tells its caller to ask again.
-
-### Which object takes a credential
-
-- A worker object takes its address's credential only where a registration of this host bound its row.
-- A worker that another replica registered is built here with no key.
-- So is a worker that takes an address after its last worker left: it is another row.
-- While a registration is in flight, an object built at its address takes what it stated, and the answer settles it.
-
-Registering the same worker again as an upsert, with a new key, moves no row that is not draining: the door answers `MembershipWriteOutcome::Unmoved` for equal facts. The host calls `accepted` all the same. It returns `true`, and `lay_again` builds the worker's objects with the new key.
-
-### What the keeper forgets
-
-The holder forgets by itself.
-
-- A snapshot laid whole drops the rows it finds gone from the keeper, whoever wrote the removal. An entry goes with its last row.
-- A snapshot laid whole lays its own rows, then reads the status the table holds for each.
-- A write the store refuses leaves the keeper as it was.
-- A write call of the holder that the store takes drops from the keeper the row it takes out. A removal a standby applies from its watch leaves the keeper's row for a snapshot or `lay_again`.
-- `lay_again` drops each bound row that has no object.
-
-The keeper lives in the host's process and starts empty at restart. The keeper's credentials go into no membership row and no watch. The stock controller builds its worker objects without a keeper. It hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
-
-### The registration line
-
-A host that keeps credentials builds its registration line with `worker_host::registration_into_store_keeping_credentials`.
-
-- The line keeps in the keeper of the holder it is handed (`Objects::with_credentials`) and takes the store its door writes.
-- The door must write through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`. So a row's object stands when the door answers, and the line follows no store.
-- It returns `worker_host::NoCredentials` for a holder built with no keeper.
-- The write keeps what each worker states ahead of its row. It answers the keeper with the door's answer, and has the address laid again where the keeper says so.
-- The write runs in the holder's turn. A replacement by id is refused as moved where another object stands under its URL by then.
-- That is because a registration of another credential alone can lay another object and move no row.
-- `registration_into_store` keeps nothing.
+- The one exception is the stock controller's own. It hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
+- A host built with `worker-host` has no door that gives its worker objects a key. Its registration line, `worker_host::registration_into_store`, keeps none.

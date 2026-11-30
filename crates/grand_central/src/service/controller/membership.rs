@@ -150,9 +150,9 @@ use crate::{
         WorkerRow, WorkerStatus,
     },
     worker_host::{
-        asks_events_under, awaits_connect, dial_address, drain, lay, lay_one, lay_ready, refresh,
-        stated, stating, take, Members, MembershipWriteOutcome, MembershipWriteRefused,
-        MembershipWriter, Objects, Over, Precondition, Ready, Remover, RowRevision, Stated, Turn,
+        asks_events_under, awaits_connect, dial_address, drain, lay, lay_one, lay_ready, stated,
+        stating, take, Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
+        Objects, Over, Precondition, Ready, Remover, RowRevision, Stated, Turn,
     },
 };
 
@@ -773,9 +773,6 @@ fn refused(refusal: &MembershipWriteRefused) -> Status {
         MembershipWriteRefused::OutOfScope => {
             Status::permission_denied(MembershipWriteRefused::OUT_OF_SCOPE)
         }
-        MembershipWriteRefused::NotLabelsAlone => {
-            Status::permission_denied(MembershipWriteRefused::NOT_LABELS_ALONE)
-        }
     }
 }
 
@@ -821,10 +818,6 @@ impl Turn for CallTurn<'_> {
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
         self.door.lay_row(facts, maker, self.term)
-    }
-
-    fn patch(&self, id: WorkerId, patch: WorkerPatch, revision: u64) -> Option<MembershipChange> {
-        self.door.patch_row(id, patch, revision, self.term)
     }
 
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
@@ -1112,10 +1105,6 @@ impl Turn for ReplicaTurn<'_> {
         self.host.door.lay_row(facts, maker, self.term)
     }
 
-    fn patch(&self, id: WorkerId, patch: WorkerPatch, revision: u64) -> Option<MembershipChange> {
-        self.host.door.patch_row(id, patch, revision, self.term)
-    }
-
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
         self.host.door.take_row(id, revision, self.term)
     }
@@ -1203,27 +1192,6 @@ impl MembershipWriter for ReplicaMembershipWriter {
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.removal("worker removal", by, |term| {
             take(&ReplicaTurn { host: self, term }, by, url, seen)
-        })
-    }
-
-    // The controller builds each object from its row: the refresh writes
-    // the row alone. Its log carries no descriptor, so the room test
-    // refuses a refresh that states one.
-    fn refreshed(
-        &self,
-        seen: RowRevision,
-        built: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        const CALL: &str = "worker label refresh";
-        self.call(CALL, None, |term| {
-            refresh(
-                &ReplicaTurn { host: self, term },
-                seen,
-                built.as_ref(),
-                stated,
-            )
-            .inspect(|wrote| self.audit(CALL, *wrote, None))
         })
     }
 }

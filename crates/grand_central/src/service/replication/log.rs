@@ -466,9 +466,9 @@ impl Log {
     /// log again for its words. Four callers read it, each in its own
     /// turn: the election's reader, the replication's check, the door's check
     /// of its term and the door's word for a status it writes. The check
-    /// runs ahead of a life's mint, of each row a registration writes or
-    /// removes and of a refresh's write, and once more behind a write the
-    /// store did not take. The word is asked under an object's lock and under
+    /// runs ahead of a life's mint and of each row a registration writes
+    /// or removes, and once more behind a write the store did not take.
+    /// The word is asked under an object's lock and under
     /// the store's membership lock: this read takes the log's lock alone,
     /// and no holder of the log's lock takes one of those two. A write
     /// that names its term meets the same test once more, in the take of

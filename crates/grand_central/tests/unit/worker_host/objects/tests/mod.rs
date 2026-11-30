@@ -22,7 +22,7 @@ use crate::{
         GatewayId, MembershipChange, MemoryStore, Overload, Registrant, WorkerFacts, WorkerPatch,
         WorkerStatus,
     },
-    worker_host::{kv_tables, object, HealthAdapter, KeptCredential, Members, SoleLead},
+    worker_host::{kv_tables, object, HealthAdapter, Members, SoleLead},
 };
 
 mod credentials;
@@ -88,12 +88,11 @@ fn told(events: &mut Receiver<WorkerEvent>) -> Vec<(&'static str, ObjectId)> {
     told
 }
 
-/// One replica with its store, holder and keeper. Its registry tells
-/// what happened to the objects.
+/// One replica with its store and holder. Its registry tells what
+/// happened to the objects.
 struct Replica {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
-    credentials: Arc<Credentials>,
     events: Receiver<WorkerEvent>,
 }
 
@@ -101,12 +100,9 @@ impl Replica {
     fn new() -> Self {
         let registry = Arc::new(WorkerRegistry::new());
         let events = registry.subscribe_events();
-        let credentials = Arc::new(Credentials::new());
-        let objects = Objects::new(registry).with_credentials(Arc::clone(&credentials));
         Self {
             store: Arc::new(MemoryStore::new()),
-            objects: Arc::new(objects),
-            credentials,
+            objects: Arc::new(Objects::new(registry)),
             events,
         }
     }
@@ -126,40 +122,12 @@ impl Replica {
         self.objects.registry().get_by_url(url).expect("an object")
     }
 
-    /// A registration taken: its keep, its write through the holder, the
-    /// token accepted with the row the write answered, and the address
-    /// laid again where the acceptance says so. Return the row.
-    fn register(&self, facts: WorkerFacts, credential: Option<&str>) -> WorkerId {
-        let token = self.kept(&facts, credential);
-        let row = self.write(facts.clone());
-        if token.accepted(row) {
-            self.lay_again(&facts);
-        }
-        row
-    }
-
     /// A registration's write as a door over the holder makes it,
     /// decided over the object that stands.
     fn write(&self, facts: WorkerFacts) -> WorkerId {
         let store = self.store.as_ref();
         let change = self.objects.upsert(store, facts, Registrant::Control);
         change.expect("the store takes the write").id()
-    }
-
-    /// A registration's keep, its answer left to the case.
-    fn kept(&self, facts: &WorkerFacts, credential: Option<&str>) -> KeptCredential {
-        self.credentials
-            .keep(facts, credential.map(str::to_owned))
-            .expect("no registration in flight at the address")
-    }
-
-    /// The holder lays again the objects at the address `facts` dial.
-    fn lay_again(&self, facts: &WorkerFacts) -> usize {
-        self.objects.lay_again(self.store.as_ref(), facts)
-    }
-
-    fn holds_credential(&self, url: &str, credential: Option<&str>) -> bool {
-        self.at(url).api_key().map(String::as_str) == credential
     }
 
     fn id(&self, url: &str) -> ObjectId {
@@ -288,7 +256,7 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
             },
             ..facts(key, 1)
         };
-        let id = replica.register(stated, None);
+        let id = replica.write(stated);
         let row = replica.store.row(id).expect("the registered row");
         replica
             .objects
