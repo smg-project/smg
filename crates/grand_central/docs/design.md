@@ -3614,10 +3614,13 @@ request ──> route (HTTP or gRPC, any family)
   told by nobody. A decode that ends clean with no message is told the worker's 200, as a
   single request's stream is.
 
-  A route tells every answer of its workers or none. One route tells no outcome yet
-  **[planned]**: the transcription route. A stage hears a request sent there, like an end
-  nobody reported, as a cancelled completion. It carries the time since its dispatch and no
-  other measure. So a plugin stage that learns from outcomes reads those requests as cancelled.
+  A route tells every answer of its workers or none, and each route that places a request
+  tells them. The multipart transcription route tells each attempt where its breaker takes
+  its sample, with the same status: a send that failed, a head it left to another worker, an
+  answer read whole, and a streamed answer at its relay's end. A form that could not be built
+  reached no worker and tells nothing. An end nobody reported reaches a stage as a cancelled
+  completion: a client that left a good stream, on this route as on the typed one. It carries
+  the time since its dispatch and no other measure.
 
 - **Membership.** The gateway's value for a model's workers gets one cell for each list, which
   the engine fills.
@@ -4325,8 +4328,8 @@ gateway                                           controller (leader)
   flight: its dispatch names no worker (decision 6). Its completion names the worker that served
   it. Nothing counts it toward that worker's health yet **[planned]**. In process these tell the
   gateway's own engine the outcome: the regular HTTP router's typed and pass-through routes, the
-  HTTP pair route, and a single request and a pair on the gRPC wire. The transcription route
-  does not yet (section 9.2).
+  HTTP pair route, the multipart transcription route, and a single request and a pair on the
+  gRPC wire (section 9.2).
 - When no answer comes in time (no credit on the stream, a change of leader, the controller
   gone), the gateway decides by itself with the same engine, under the document the controller
   pushed, over the worker list it follows (decision 6). That list stops changing while the
