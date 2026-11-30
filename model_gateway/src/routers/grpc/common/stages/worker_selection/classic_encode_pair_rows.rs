@@ -36,6 +36,16 @@
 //! times, each time from a fresh fleet and fresh policies, and the recorder
 //! stops if two recordings differ.
 //!
+//! Some rows run under the sticky routing-key override. Such a row states
+//! the sticky map's `assignment`, and a request of it states the routing key
+//! its header carries (`key`). A request may also state the requests the
+//! router holds on each prefill and on each decode from that request on
+//! (`loads`), so a row moves the loads between two requests of a key. The
+//! sticky map places each side of the pair under the request's key
+//! (`PolicyRegistry::select_worker_for_model`) and no encoder: the selection
+//! asks the encode policy itself, and hands it each item's own key
+//! (`assign_encode_workers`).
+//!
 //! This file is an ignored test of the gateway crate, kept beside the code
 //! it runs. It records from the checkout it is built in and writes the sheet
 //! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
@@ -56,6 +66,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use axum::http::HeaderMap;
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde::{Serialize, Serializer};
 use smg_grand_central::policies::consistent_hashing::LentRing;
@@ -63,7 +74,7 @@ use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check}
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
+    config::types::{ManualAssignmentMode, PolicyConfig, RoutingKeyOverrideConfig},
     policies::PolicyFactory,
     routers::{common::snapshot::WorkerRegistryExt, grpc::backend_client::BasicWorkerBuilder},
 };
@@ -323,6 +334,14 @@ struct Request {
     /// Each item is encoded on its own. Without it a pushing runtime takes
     /// the request's items as one.
     fanout: bool,
+    /// The routing key the request's header carries, in a row under the
+    /// sticky routing-key override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'static str>,
+    /// The requests the router holds on each prefill and on each decode,
+    /// from this request on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loads: Option<[Vec<u32>; 2]>,
 }
 
 fn in_hex<S: Serializer>(items: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
@@ -338,10 +357,25 @@ fn items(keys: &[u8]) -> Request {
         images: true,
         decode_images: false,
         fanout: true,
+        key: None,
+        loads: None,
     }
 }
 
 impl Request {
+    /// The same request with the routing key `key` in its header.
+    fn keyed(mut self, key: &'static str) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// The same request, asked once the router holds `prefills` requests
+    /// on the prefills and `decodes` on the decodes.
+    fn behind_loads(mut self, prefills: &[u32], decodes: &[u32]) -> Self {
+        self.loads = Some([prefills.to_vec(), decodes.to_vec()]);
+        self
+    }
+
     fn references(mut self) -> Self {
         self.references = true;
         self
@@ -565,6 +599,13 @@ struct Bed {
 
 impl Bed {
     fn new(encode_policy: &str, fleet: &Fleet) -> Self {
+        Self::under(encode_policy, fleet, None)
+    }
+
+    /// The bed of a row: with an `assignment`, its registry holds the
+    /// sticky routing-key override on, a fresh map under that assignment
+    /// mode.
+    fn under(encode_policy: &str, fleet: &Fleet, assignment: Option<&str>) -> Self {
         let registry = Arc::new(WorkerRegistry::new());
         let pool = |role: WorkerType, workers: &[Reg]| -> Vec<Arc<dyn Worker>> {
             workers
@@ -602,7 +643,24 @@ impl Bed {
             inner: PolicyFactory::create_from_config(&config_of(encode_policy)),
             calls: Mutex::new(Vec::new()),
         });
-        let policies = PolicyRegistry::new(config_of("random"));
+        let policies = match assignment {
+            None => PolicyRegistry::new(config_of("random")),
+            // No eviction task: a row runs far inside any idle time.
+            Some(mode) => PolicyRegistry::with_override(
+                config_of("random"),
+                RoutingKeyOverrideConfig {
+                    enabled: true,
+                    eviction_interval_secs: 0,
+                    max_idle_secs: 0,
+                    assignment_mode: match mode {
+                        "delegate" => ManualAssignmentMode::Delegate,
+                        "min_load" => ManualAssignmentMode::MinLoad,
+                        other => panic!("no row records the assignment mode {other}"),
+                    },
+                    ..RoutingKeyOverrideConfig::default()
+                },
+            ),
+        };
         policies.set_prefill_policy(PolicyFactory::create_from_config(&config_of(BY_COUNT)));
         policies.set_decode_policy(PolicyFactory::create_from_config(&config_of(BY_COUNT)));
         policies.set_encode_policy(Arc::clone(&watched) as Arc<dyn LoadBalancingPolicy>);
@@ -703,9 +761,28 @@ impl Bed {
     /// decode set.
     fn answer(&self, request: &Request) -> Answer {
         self.watched.calls.lock().expect("the calls").clear();
+        if let Some([prefills, decodes]) = &request.loads {
+            for (pool, loads) in [(&self.prefills, prefills), (&self.decodes, decodes)] {
+                for (worker, &want) in pool.iter().zip(loads) {
+                    while worker.load() < want as usize {
+                        worker.increment_load();
+                    }
+                    while worker.load() > want as usize {
+                        worker.decrement_load();
+                    }
+                }
+            }
+        }
+        let mut headers = HeaderMap::new();
+        if let Some(key) = request.key {
+            headers.insert("x-smg-routing-key", key.parse().expect("the key's text"));
+        }
         let picked = self.stage.select_encode_prefill_decode_workers(
             MODEL,
-            PlacementInputs::default(),
+            PlacementInputs {
+                headers: request.key.map(|_| &headers),
+                ..PlacementInputs::default()
+            },
             &request.items,
             EpdDemands {
                 wire: None,
@@ -784,6 +861,10 @@ struct Row {
     decode_policy: &'static str,
     /// The policy an item's encoder is picked by.
     encode_policy: &'static str,
+    /// The sticky map's assignment mode, in a row under the sticky
+    /// routing-key override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assignment: Option<&'static str>,
     encoders: Vec<Encoder>,
     prefills: Vec<Prefill>,
     decodes: Vec<Decode>,
@@ -804,8 +885,20 @@ fn row(
     fleet: &Fleet,
     requests: Vec<Request>,
 ) -> Row {
+    row_under(name, encode_policy, None, fleet, requests)
+}
+
+/// A row, under the sticky routing-key override where it names the map's
+/// `assignment`.
+fn row_under(
+    name: &'static str,
+    encode_policy: &'static str,
+    assignment: Option<&'static str>,
+    fleet: &Fleet,
+    requests: Vec<Request>,
+) -> Row {
     let record = || {
-        let bed = Bed::new(encode_policy, fleet);
+        let bed = Bed::under(encode_policy, fleet, assignment);
         let facts = bed.facts();
         let outcome: Vec<Answer> = requests.iter().map(|request| bed.answer(request)).collect();
         (facts, outcome)
@@ -824,6 +917,7 @@ fn row(
         prefill_policy: BY_COUNT,
         decode_policy: BY_COUNT,
         encode_policy,
+        assignment,
         encoders,
         prefills,
         decodes,
@@ -1441,6 +1535,72 @@ fn rows() -> Vec<Row> {
         BY_COUNT,
         &by_count,
         vec![items(&[1]), items(&[2])],
+    ));
+
+    // Under the sticky routing-key override. Two prefills, two decodes and
+    // two encoders of the pushing runtime on one connector. The pair is
+    // the sticky map's under a request's key, and each policy's own under
+    // none. A key's first request is placed by each side's policy
+    // (`delegate`), which takes the worker that holds fewer requests. The
+    // loads then turn, and the key's next request keeps its pair where a
+    // request with another key or with none follows the loads. A request
+    // of the key with no item keeps the pair too. An item goes to the
+    // encoder that holds fewer requests, whatever key its request carries.
+    let pinned = fleet(
+        &[push_encoder(C1), push_encoder(C1).holding(2)],
+        &[push_prefill(C1), push_prefill(C1).holding(1)],
+        &[push_decode().holding(1), push_decode()],
+    );
+    rows.push(row_under(
+        "sticky-a-key-keeps-its-pair-past-the-loads-with-items-and-without",
+        BY_COUNT,
+        Some("delegate"),
+        &pinned,
+        vec![
+            items(&[1]).keyed("k1"),
+            items(&[2]).keyed("k1").behind_loads(&[3, 1], &[1, 3]),
+            items(&[3]).keyed("k2"),
+            items(&[4]),
+            items(&[]).keyed("k1"),
+            items(&[5]).keyed("k2").behind_loads(&[1, 3], &[3, 1]),
+            items(&[6]).keyed("k1"),
+            items(&[7]),
+        ],
+    ));
+    // The same under the map's own assignment by load: a new key takes
+    // each side's worker that holds fewer requests, and keeps it.
+    rows.push(row_under(
+        "sticky-min-load-a-new-key-takes-each-sides-least-load-and-keeps-it",
+        BY_COUNT,
+        Some("min_load"),
+        &pinned,
+        vec![
+            items(&[1]).keyed("k1"),
+            items(&[2]).keyed("k1").behind_loads(&[3, 1], &[1, 3]),
+            items(&[3]).keyed("k2"),
+            items(&[4]).keyed("k1"),
+        ],
+    ));
+    // An item goes by its content whatever key its request carries: on
+    // the ring a key of an item keeps its encoder under two routing keys
+    // and under none, and the routing key is no item's key.
+    let ringed = fleet(
+        &[push_encoder(C1), push_encoder(C1), push_encoder(C1)],
+        &[push_prefill(C1), push_prefill(C1).holding(1)],
+        &[push_decode().holding(1), push_decode()],
+    );
+    let of_items = keys_of_different_owners(&ringed, 3);
+    rows.push(row_under(
+        "sticky-an-item-goes-by-its-content-whatever-key-its-request-carries",
+        RING,
+        Some("delegate"),
+        &ringed,
+        vec![
+            items(&of_items).keyed("k1"),
+            items(&of_items).keyed("k2"),
+            items(&of_items[..2]),
+            items(&[of_items[2], of_items[0]]).keyed("k1"),
+        ],
     ));
     rows
 }
