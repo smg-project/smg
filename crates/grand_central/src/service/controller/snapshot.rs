@@ -73,12 +73,15 @@
 //! row: a status tell and the store's other writes of that lock wait for
 //! that alone. No decision takes either. Whatever waits does so on the
 //! thread that brought it.
+//!
 //! The health and the loads slices take two more, each alone and neither
 //! under another. The store's health lock is held for one pass over the
 //! standing vetoes: a session's veto frame waits there, and no decision
 //! takes that lock. The holder's entries are read under their lock, shared,
-//! for one object at a time: a row's writer waits for one object's read,
-//! and the readers of the entries, a list's columns among them, share it.
+//! for one object at a time and once a row, whichever of the two slices is
+//! asked. A row's writer waits for one object's read, and the readers of
+//! the entries, a list's columns among them, share it.
+//!
 //! **The leases slice alone takes a lock a decision takes**: the turn of
 //! each file of leases, one file at a time, for one pass over a bounded
 //! part of it. That file's deciding thread waits for the pass at its next
@@ -87,6 +90,7 @@
 //! part at each call: the call does not see the rest, and its answer says
 //! `truncated`. The call is an operator's: no timer, no watch and no
 //! health read asks the slice.
+//!
 //! **One snapshot is taken at a time, off the runtime's workers**
 //! ([`in_turn`]): one operator's copy is made at a time, and the take itself
 //! holds no thread a stream of the listener runs on. A watch's open and a
@@ -102,7 +106,7 @@ use std::{
 
 use prost::encoding::message;
 use rustc_hash::FxHashSet;
-use smg_worker::load::state::LoadSnapshot;
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 use tonic::Status;
 
 use super::{gateways::Gateways, generations::Generations, watch_workers::Readers, wire};
@@ -115,7 +119,7 @@ use crate::{
     load::load_row,
     plugins::grpc::view,
     service::proto::{self, snapshot_request::Slice},
-    store::{memory::SideOnFile, MemoryStore, WorkerRow},
+    store::{memory::SideOnFile, MemoryStore},
     worker_host::{Members, Objects},
 };
 
@@ -469,19 +473,31 @@ type Told = (
 
 /// The rows of the slices `asked` for, a worker at a time: its worker row,
 /// its health row and its load sample, each where its slice is asked. A
-/// controller page keeps one bound on their encoded bytes together: a
+/// controller page keeps one bound on their encoded bytes together. A
 /// worker's parts are measured as one row, so every slice ends at the same
 /// worker and the answer fits a frame. The vetoes are counted where the
 /// health is asked, and never else.
+///
+/// A worker's object is read once for its health row and its sample, and
+/// only where one of the two is asked. A row then takes the entries' lock
+/// once, and both parts are of one object. A row whose object left has
+/// neither.
 fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Told {
     let vetoing = asked.health.then(|| held.store.vetoing(now));
     let (page, truncated) = snapshot::worker_rows_page_with(&asked.rows, read, now, |row| {
         let worker = asked.workers.then(|| wire::snapshot_row(&row, now));
-        let health = vetoing.as_ref().and_then(|vetoing| {
-            let vetoing = vetoing.get(&row.id).copied().unwrap_or(0);
-            health_row(&row, held.objects, vetoing)
+        let parts = (asked.health || asked.loads).then(|| {
+            held.objects.read_object(row.id, |object| {
+                let health = vetoing.as_ref().map(|vetoing| {
+                    health_row(row.id, object, vetoing.get(&row.id).copied().unwrap_or(0))
+                });
+                let load = asked
+                    .loads
+                    .then(|| load_sample(row.id, object, held.loads, now));
+                (health, load.flatten())
+            })
         });
-        let load = asked.loads.then(|| load_sample(&row, held, now)).flatten();
+        let (health, load) = parts.flatten().unwrap_or_default();
         // Each part under its slice's field of the answer.
         let framed = worker
             .as_ref()
@@ -503,39 +519,36 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
     told
 }
 
-/// A worker row's row of the health slice: what a decision reads of its
-/// worker object now ([`records::object_stated`]) in the contract's bits,
-/// and how many gateways hold a veto on the worker (`vetoing`). `None`
-/// where no object stands for the row. `probe_failures` and `since_ms` are
-/// not told: both read zero.
-fn health_row(
-    row: &WorkerRow,
-    objects: &Objects<Members>,
-    vetoing: u32,
-) -> Option<proto::HealthRow> {
-    let (health, _) = objects.read_object(row.id, records::object_stated)?;
-    Some(proto::HealthRow {
-        worker_id: row.id.0,
+/// The row of the health slice for the worker `id`. It holds what a
+/// decision reads of its `object` now ([`records::object_stated`]) in the
+/// contract's bits, and how many gateways hold a veto on the worker
+/// (`vetoing`). `probe_failures` and `since_ms` are not told: both read
+/// zero.
+fn health_row(id: WorkerId, object: &dyn Worker, vetoing: u32) -> proto::HealthRow {
+    let (health, _) = records::object_stated(object);
+    proto::HealthRow {
+        worker_id: id.0,
         health: view::health_bits(health),
         vetoing_gateways: vetoing,
         ..proto::HealthRow::default()
-    })
+    }
 }
 
-/// A worker row's sample of the loads slice: its worker's report as a
-/// decision's record states it ([`load_row`], under the role the object's
-/// registration states): the report's ranks summed, aged at `now`. `None`
-/// where the load monitor holds no report of the worker, and where no
-/// object stands for the row.
-fn load_sample(row: &WorkerRow, held: &Held<'_>, now: Instant) -> Option<proto::LoadSample> {
-    let read = held.objects.read_object(row.id, |worker| {
-        let (report, sampled_at) = held.loads.report_or_kept(worker.url())?;
-        let role = records::stated_role(&worker.metadata().spec);
-        Some(load_row(report, role, now, sampled_at, SignalSource::Poll))
-    });
-    let load = read.flatten()?;
+/// The sample of the loads slice for the worker `id`. It is the report of
+/// its `object` as a decision's record states it ([`load_row`], under the
+/// role the object's registration states): the report's ranks summed, aged
+/// at `now`. `None` where the load monitor holds no report of the worker.
+fn load_sample(
+    id: WorkerId,
+    object: &dyn Worker,
+    loads: &LoadSnapshot,
+    now: Instant,
+) -> Option<proto::LoadSample> {
+    let (report, sampled_at) = loads.report_or_kept(object.url())?;
+    let role = records::stated_role(&object.metadata().spec);
+    let load = load_row(report, role, now, sampled_at, SignalSource::Poll);
     Some(proto::LoadSample {
-        worker_id: row.id.0,
+        worker_id: id.0,
         // One sample a worker, under no rank: the report's ranks summed.
         dp_rank: 0,
         load: Some(view::load(&load)),

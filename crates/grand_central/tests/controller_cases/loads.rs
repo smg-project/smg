@@ -495,9 +495,13 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
 /// A served controller tells a worker's load report and its health in the
 /// operators' snapshot, over the wire. One worker's page reads 5 queued
 /// requests, and the start vetoes a worker at 4. The health slice reads
-/// the worker ready from the first answer, under its worker row's id. Once
-/// the monitor has judged the report, the health reads overloaded too and
-/// the loads slice holds the worker's sample with the report's queue.
+/// the worker ready from the first answer, under its worker row's id.
+///
+/// Once the monitor has judged the report and published it, the health
+/// reads overloaded too and the loads slice holds the worker's sample with
+/// the report's queue. The monitor sets its verdict ahead of the
+/// publication. An answer between the two reads overloaded with no sample,
+/// and the case asks again inside the same patience.
 #[tokio::test]
 async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
     const PATIENCE: Duration = Duration::from_secs(30);
@@ -557,17 +561,22 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
             };
             assert_eq!(health.worker_id, row.id, "{answer:?}");
             if health.health == healthy | overloaded {
-                let [sample] = answer.loads.as_slice() else {
-                    panic!("the judged report is told: {answer:?}");
-                };
-                let load = sample.load.as_ref().expect("the report's row");
-                assert_eq!((sample.worker_id, load.queued), (row.id, 5), "{answer:?}");
-                break;
+                // The monitor sets the verdict ahead of publishing the
+                // report, and a take reads the reports ahead of the
+                // health: an answer across that instant holds no sample
+                // yet, and the next one is asked.
+                if let [sample] = answer.loads.as_slice() {
+                    let load = sample.load.as_ref().expect("the report's row");
+                    assert_eq!((sample.worker_id, load.queued), (row.id, 5), "{answer:?}");
+                    break;
+                }
+                assert!(answer.loads.is_empty(), "{answer:?}");
+            } else {
+                assert_eq!(health.health, healthy, "{answer:?}");
             }
-            assert_eq!(health.health, healthy, "{answer:?}");
             assert!(
                 started.elapsed() < PATIENCE,
-                "the monitor judges the worker's report inside the patience: {answer:?}"
+                "the monitor judges the worker's report and tells it inside the patience: {answer:?}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

@@ -120,7 +120,8 @@ This page says what a decision books and what the service refuses. It also cover
 ### Watches and snapshots
 
 - `WatchWorkers` can require a fresh snapshot when history no longer matches. It ends a stalled watch when polling resumes after 30 seconds.
-- `GetSnapshot` can cap the worker rows returned. A cap of 0 lifts the count alone: the rows' bytes stay bound, but for a first row, which passes at any size. It takes one snapshot at a time.
+- `GetSnapshot` can cap the worker rows returned, and the health and the loads slices tell of the same workers under the same cap. It takes one snapshot at a time.
+- Its cap of 0 lifts the count alone. The bytes of a worker's row, its health row and its sample stay bound together, but for a first worker, which passes at any size.
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them. It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases and the spec. An empty list asks for every slice, and is refused the same way.
