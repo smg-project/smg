@@ -238,9 +238,9 @@ fn a_shadows_needs_are_held_to_what_a_host_feeds() {
 
 /// What the short path of an engine in a gateway's own process is answered
 /// of the model's single place under `document`: the place's profile, and
-/// whether its one pick is a request's with no key alone.
+/// what that path asks a request's maker ahead of the place's one pick.
 #[cfg(feature = "in-process")]
-fn short_path(document: &PolicySpec) -> Option<(AloneProfile, bool)> {
+fn short_path(document: &PolicySpec) -> Option<(AloneProfile, AloneAsks)> {
     engine_of(document).alone_for(MODEL, Phase::Single)
 }
 
@@ -283,11 +283,13 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
         .not_alone()
         .map(|place| (place.phase, place.in_the_way));
     assert_eq!(named, Some((Phase::Single, in_the_way)));
-    assert_eq!(short_path(&document), Some((AloneProfile(1), true)));
+    let asked = Some((AloneProfile(1), AloneAsks::SessionKey));
+    assert_eq!(short_path(&document), asked);
 
     for every in ["round_robin", "random", "passthrough", "bucket"] {
         let alone = short_path(&preset(every));
-        assert_eq!(alone, Some((AloneProfile(0), false)), "{every}");
+        let nothing = Some((AloneProfile(0), AloneAsks::Nothing));
+        assert_eq!(alone, nothing, "{every}");
     }
 }
 
@@ -325,6 +327,109 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
             InTheWay::Sessions,
         ),
         ("random's rule", ruled("random"), InTheWay::Sessions),
+    ];
+    for (what, document, in_the_way) in &places {
+        assert_eq!(short_path(document), None, "{what}");
+        let engine = engine_of(document);
+        let place = engine.place_for(MODEL, Phase::Single);
+        let named = match place {
+            Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+            _ => None,
+        };
+        assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
+    }
+}
+
+/// The profile of the `consistent_hashing` preset in `document`.
+#[cfg(feature = "in-process")]
+fn ring_of(document: &mut PolicySpec) -> &mut ProfileSpec {
+    let profile = document.profiles.get_mut("consistent_hashing");
+    profile.expect("the preset's profile")
+}
+
+/// A profile whose one scorer is the hash ring keyed by a key's own text,
+/// under the picker that takes the best score, is one pick's for a request
+/// that states no key the ring places by: the ring ranks no row for it.
+/// The short path of an engine in a gateway's own process is answered so,
+/// with the word that it asks for both of a request's keys. A caller that
+/// asks for picks of a picker alone cannot say whether a request states a
+/// key: both of its answers name the scorer, as they did.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_plain_ring_alone_leaves_a_request_with_no_key_to_one_pick() {
+    let document = preset("consistent_hashing");
+    let engine = engine_of(&document);
+    let in_the_way = InTheWay::Scorer("consistent-hash");
+    let place = engine.place_for(MODEL, Phase::Single);
+    assert_eq!(
+        place,
+        Place::NotAlone {
+            profile: "consistent_hashing",
+            in_the_way
+        }
+    );
+    let named = engine
+        .not_alone()
+        .map(|place| (place.phase, place.in_the_way));
+    assert_eq!(named, Some((Phase::Single, in_the_way)));
+    let asked = Some((AloneProfile(0), AloneAsks::RingKey));
+    assert_eq!(short_path(&document), asked);
+}
+
+/// One pick decides a request with no key under that one shape of profile
+/// alone, at a place that asks nothing beside it. A sessions rule places
+/// such a request by its assignment, and a shadow runs beside a whole
+/// decision. A profile that leaves a health test out is no one pick's. The
+/// prefix form keys a request by its prompt, a bounded load passes an
+/// owner over by every row's count, a second scorer orders the rows, and
+/// another picker than the one that takes the best score does not follow
+/// the ring. The short path is answered no place under any of these, and
+/// a caller is named what stands in the way of each as before.
+#[cfg(feature = "in-process")]
+#[test]
+fn no_other_place_of_a_ring_is_one_picks() {
+    use crate::document::spec::{BoundedLoadParams, ConsistentHashParams, ScoreStage};
+
+    let scorer = InTheWay::Scorer("consistent-hash");
+    let mut unfiltered = preset("consistent_hashing");
+    ring_of(&mut unfiltered).filter.remove(1);
+    let mut bounded = preset("consistent_hashing");
+    let rule = ConsistentHashParams {
+        bounded_load: Some(BoundedLoadParams::default()),
+        ..ConsistentHashParams::default()
+    };
+    ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
+    let mut second = preset("consistent_hashing");
+    ring_of(&mut second).score.push("least-load".into());
+    // A rule beside a `routing_key` block takes its key from the block's
+    // sources and names no header of its own.
+    let mut ruled = preset("consistent_hashing");
+    let rule = preset("manual").bindings.into_iter().next();
+    let mut rule = rule.and_then(|binding| binding.sessions);
+    if let Some(rule) = rule.as_mut() {
+        rule.sticky_header = String::new();
+        rule.headers = Vec::new();
+    }
+    assert!(rule.is_some(), "the preset's rule");
+    ruled.bindings[0].sessions = rule;
+    let mut drawn = preset("consistent_hashing");
+    ring_of(&mut drawn).pick = "random".into();
+    let places = [
+        ("a sessions rule", ruled, scorer),
+        (
+            "a shadow",
+            shadowed_by("consistent_hashing", "random"),
+            scorer,
+        ),
+        (
+            "a health test left out",
+            unfiltered,
+            InTheWay::NoFilter("not-overloaded"),
+        ),
+        ("the prefix form", preset("prefix_hash"), scorer),
+        ("a bounded load", bounded, scorer),
+        ("a second scorer", second, scorer),
+        ("another picker", drawn, scorer),
     ];
     for (what, document, in_the_way) in &places {
         assert_eq!(short_path(document), None, "{what}");

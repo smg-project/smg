@@ -1654,6 +1654,15 @@ The pick is the `random` picker's draws (the table below): they come from the ca
 sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
 assignment such a request takes the full path.
 
+A profile whose one scorer is the hash ring keyed by a key's own text, under the picker `best`,
+is decided by one pick as well, for a request that states no key the ring places by: no routing
+key and no client's value. The ring ranks no row for such a request, and on the full path `best`
+draws it a worker by the decision's seed. The profile holds no filter beyond the health tests, and
+its binding states no sessions rule and names no shadow. The pick is the same draws (the table's
+last row). A request that states either value takes the full path, where the ring places it. So
+does every request under the prefix form of the ring, under a bounded-load rule, beside a second
+scorer and under another picker.
+
 1. The engine asks `maker.plain()`. The request takes the short path where all of this holds:
    - the request is plain and a single one;
    - the host handed one list;
@@ -1662,7 +1671,8 @@ assignment such a request takes the full path.
    - the list's model is bound to a profile that one pick decides, or to a profile that one pick
      decides for a request with no key, and the maker says the request states none. The engine
      asks the maker there alone, with the document; a maker that does not say reads as one whose
-     request may state a key.
+     request may state a key. At a ring's place it asks two words: whether the request states a
+     routing key and, behind a request that states none, whether it states a client's value.
 
    The picker, or at such a place the rule's assignment, then names a worker by its own rule, and
    the engine answers with its position.
@@ -1673,7 +1683,7 @@ assignment such a request takes the full path.
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
    | `best` | With no scorer that orders the workers, every worker ties. It draws among them as `random` does, by the same rule. |
-   | the `manual` picker, under a rule of assignment `random` | For a request with no key, the `random` picker's draws: a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. The list is not read behind the draws. |
+   | the `manual` picker under a rule of assignment `random`, and `best` behind the hash ring keyed by a key's own text | For a request with no key, the `random` picker's draws: a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. The list is not read behind the draws. |
 
    Where no worker of the list is eligible, the request takes the full path. A turn that round
    robin took of the list's counter is handed back first. Where the full path then draws the
@@ -2186,7 +2196,7 @@ the decode side adds `has-room`.
 | `round_robin` | none | `round-robin` | one counter for each worker list, which the one pick and a first attempt's whole decision both turn, at every list size; in a fixed table, one rotation for each set of surviving workers, which a refused turn, a retry and a request held to places turn, and one for each pool whose draw is handed no list counter |
 | `power_of_two` | `least-load` | `power-of-two` | a count of sends (section 6) |
 | `least_load` | `least-load` | `best` | the same |
-| `consistent_hashing` | `consistent-hash` | `best` | nothing where the host lends its ring and states the request's place; else one hash ring, of the workers its decisions have read |
+| `consistent_hashing` | `consistent-hash` | `best` | nothing where the host lends its ring and states the request's place; else one hash ring, of the workers its decisions have read; a request with no routing key and no client's value draws from the decision's seed, and its one pick from the calling thread's own draw sequence, eight draws at most |
 | `prefix_hash` | `consistent-hash` by the routing key, else by the prompt's first 256 tokens, with a bounded-load rule; `least-requests` | `best` | the same ring |
 | `manual` | none | `manual`, with a sessions rule | routing key to pinned worker, with an expiry; a request with no key draws from the decision's seed, and its one pick from the calling thread's own draw sequence, eight draws at most |
 | `cache_aware` | `warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load` | `best` over a sample of 16 | the record of sent prefixes; the warm-up counters; the dispatch count of `least-load` |
@@ -5150,6 +5160,7 @@ the one before.
 | 12 | A sampling pick converts a list's load reports once | the bench's cell before and after |
 | 13 | A request with no routing key under a sessions rule whose assignment is `random`, at a place the rule's assignment places, is decided by one pick | cases that hold the request unmade and its pick the short path's, failing before; the bench's cell; a keyed request's pick and the sticky lines unmoved |
 | 14 | A pair is decided with the host's load reports, as a single request is | a case that fails before; the bench's pair cell |
+| 15 | A request with no routing key and no client's value, at a place whose one scorer is the hash ring keyed by a key's own text, is decided by one pick | cases that hold the request unmade and its pick the short path's, failing before; the bench's cell; a keyed request's pick unmoved |
 
 One more change ran beside them: the types both engines share moved out of the old engine's file
 and the store's lease file into the kept engine's modules, with no behaviour change (section 5.7).

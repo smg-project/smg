@@ -49,6 +49,7 @@ mod affinity;
 mod demand;
 mod lifecycle;
 mod no_key;
+mod no_ring_key;
 mod retry;
 mod selection;
 

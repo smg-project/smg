@@ -572,6 +572,14 @@ pub(super) struct Made<'r, 'a> {
     /// none where no source of the binding holds one. Read where
     /// [`Self::said_under`] names the making's document.
     said: Cell<Option<(DerivedKey<'a>, &'a str)>>,
+    /// The request's client's value as the maker's second word found it
+    /// ([`RequestMaker::states_client_key`],
+    /// [`KeySources::client`](crate::document::KeySources::client)), which
+    /// is asked behind a first word that found no routing value, under the
+    /// same document: the inner none where no client source of the binding
+    /// holds one. None where that word was not asked, and behind the
+    /// making that took it.
+    said_client: Cell<Option<Option<&'a str>>>,
     /// Where the request's key stands on the ring its caller lends, taken
     /// at the request's first making and borrowed by each one after it:
     /// none where the request carries no key or is lent no ring.
@@ -698,6 +706,7 @@ impl<'r, 'a> Made<'r, 'a> {
             key: Cell::new(None),
             said_under: Cell::new(None),
             said: Cell::new(None),
+            said_client: Cell::new(None),
             place: OnceCell::new(),
             heads: OnceCell::new(),
             decode_heads: OnceCell::new(),
@@ -827,8 +836,11 @@ impl<'r, 'a> Made<'r, 'a> {
     /// states a key ([`RequestMaker::states_session_key`]), the routing
     /// value is the one that word derived under the same document: it is
     /// derived once a decision, and a value the word found asks the
-    /// binding's sources no second time. A making under a document of
-    /// another generation derives it by that document's own sources.
+    /// binding's sources no second time. Where it asked for the client's
+    /// value behind that word ([`RequestMaker::states_client_key`]), the
+    /// client's value is the one the second word found: no source is read
+    /// a second time. A making under a document of another generation
+    /// derives both by that document's own sources.
     fn keys(
         &self,
         spec: &AppliedSpec,
@@ -842,8 +854,15 @@ impl<'r, 'a> Made<'r, 'a> {
             Some(generation) if generation == spec.generation() => Some(self.said.get()),
             _ => None,
         };
-        if let Some(Some((key, text))) = said {
-            return DerivedKeys::keyed(key, place(text, Some(key.source)));
+        // The second word stands behind a first that found no value, under
+        // the first's document: under any other it is dropped unread.
+        let said_client = self.said_client.take();
+        match (said, said_client) {
+            (Some(Some((key, text))), _) => {
+                return DerivedKeys::keyed(key, place(text, Some(key.source)));
+            }
+            (Some(None), Some(client)) => return DerivedKeys::of_client(client, place),
+            _ => {}
         }
         let sources = spec.key_sources_for(request.model, request.phase());
         let unkeyed = || self.of_call.is_some_and(|call| call.unkeyed);
@@ -1404,6 +1423,30 @@ impl RequestMaker for Made<'_, '_> {
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         session.is_some()
+    }
+
+    // By the client sources its binding names in the decision's document,
+    // read as the making reads them ([`Self::keys`]): a request its call
+    // makes with no key states none, and neither does one whose binding
+    // names no source. The engine asks behind a first word that found no
+    // routing value, under the same document, and what is found here is
+    // kept for that making.
+    //
+    // Out of line: the short path asks it at a ring's place alone, and its
+    // body stays out of every other pick's code.
+    #[inline(never)]
+    fn states_client_key(&self, spec: &AppliedSpec) -> bool {
+        let request = self.request;
+        if self.of_call.is_some_and(|call| call.unkeyed) {
+            return false;
+        }
+        let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
+            return false;
+        };
+        let headers = request.headers;
+        let client = sources.client(&move |name: &str| headers.header(name));
+        self.said_client.set(Some(client));
+        client.is_some()
     }
 
     // The id the request made states, read where its caller stated it: no
