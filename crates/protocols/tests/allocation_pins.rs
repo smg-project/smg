@@ -22,6 +22,7 @@ use std::{
 
 use openai_protocol::{
     common::strict_schema_missing_additional_properties,
+    rerank::RerankWorkerResponse,
     responses::{generate_id, without_outputs_of_missing_calls, ResponseInputOutputItem},
 };
 use serde_json::{json, Value};
@@ -79,6 +80,21 @@ fn generating_an_id_allocates_once() {
         "the digits after the underscore are lowercase hex: {id}"
     );
     assert_eq!(calls, 1, "one allocation per id");
+}
+
+/// An engine's rerank answer is read with its keys compared in place: the
+/// read allocates for the results, the document texts, the id and the
+/// usage, and makes no owned copy of a key.
+#[test]
+fn reading_a_rerank_answer_copies_no_key() {
+    let answer = r#"{"id":"rerank-1","results":[{"index":0,"relevance_score":0.9,"document":{"text":"alpha"}},{"index":1,"relevance_score":0.1,"document":{"text":"beta"}}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#;
+    let (response, calls) =
+        allocations_during(|| serde_json::from_str::<RerankWorkerResponse>(answer));
+    let response = response.expect("the answer reads");
+    eprintln!("allocation calls per rerank answer of two documents: {calls}");
+    assert_eq!(response.results.len(), 2);
+    assert_eq!(response.results[1].document.as_deref(), Some("beta"));
+    assert_eq!(calls, 9, "no allocation for a key: 14 with owned keys");
 }
 
 /// A strict schema that pins every object node is the common request: the
