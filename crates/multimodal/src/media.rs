@@ -5761,13 +5761,21 @@ pub(crate) fn encoded_image_size(
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
-    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(MediaConnectorError::Io)?
-        .into_decoder()?;
+        .map_err(MediaConnectorError::Io)?;
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
-    let orientation = decoder
-        .orientation()
+    // The decoder has parsed a JPEG's header by now; its own orientation call
+    // would parse every table of it a second time.
+    let walked = if jpeg {
+        parsed_jpeg_orientation(bytes)
+    } else {
+        None
+    };
+    let orientation = walked
+        .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let (width, height) = if orientation_swaps_axes(orientation) {
         (height, width)
@@ -5784,8 +5792,67 @@ pub(crate) fn encoded_image_size(
 /// unreadable metadata means no transform.
 fn jpeg_orientation(bytes: &[u8]) -> image::metadata::Orientation {
     JpegDecoder::new(std::io::Cursor::new(bytes))
-        .and_then(|mut decoder| decoder.orientation())
+        .ok()
+        .and_then(|mut decoder| {
+            parsed_jpeg_orientation(bytes).or_else(|| decoder.orientation().ok())
+        })
         .unwrap_or(image::metadata::Orientation::NoTransforms)
+}
+
+/// The orientation tag of a JPEG whose header the `image` crate's decoder has
+/// parsed, read without that decoder's second parse of the header: its own
+/// orientation call parses every table again to reach the EXIF payload.
+///
+/// The walk follows the rule of that parse, so it reads the payload the parse
+/// keeps. Markers are found by a byte scan that passes stray bytes and runs of
+/// fill (`FF`) and zero bytes, a marker standing only where such a run ends in
+/// `FF`. Every segment before the scan header carries a length that is stepped
+/// over, a restart marker and a second SOI among them. The payload is that of
+/// the last `APP1` segment whose body begins with `Exif\0\0` and goes on
+/// behind it; nothing behind the first scan header is read.
+///
+/// `None` where the walk does not reach a scan header: the caller asks the
+/// decoder then. Call it only behind a header parse that succeeded, since the
+/// parse refuses segments this walk steps over.
+fn parsed_jpeg_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+    use image::metadata::Orientation;
+    let mut exif = None;
+    let mut last = 0;
+    // The two bytes of the SOI are behind.
+    let mut at = 2;
+    loop {
+        let mut byte = *bytes.get(at)?;
+        at += 1;
+        if last == 0xFF {
+            // The last byte of a run of fill and zero bytes decides whether
+            // the byte behind the run is a marker.
+            while byte == 0xFF || byte == 0x00 {
+                last = byte;
+                byte = *bytes.get(at)?;
+                at += 1;
+            }
+        }
+        if last == 0xFF {
+            if byte == 0xDA {
+                return Some(
+                    exif.and_then(Orientation::from_exif_chunk)
+                        .unwrap_or(Orientation::NoTransforms),
+                );
+            }
+            // The length counts its own two bytes.
+            let length = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+            let body = bytes.get(at + 2..at + length)?;
+            if byte == 0xE1 {
+                if let Some(payload) = body.strip_prefix(b"Exif\0\0") {
+                    if !payload.is_empty() {
+                        exif = Some(payload);
+                    }
+                }
+            }
+            at += length;
+        }
+        last = byte;
+    }
 }
 
 /// The orientation tag of a WebP file, from its metadata chunk, as the
