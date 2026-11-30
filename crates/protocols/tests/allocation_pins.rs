@@ -1,6 +1,7 @@
-//! What the Responses id generator and the strict schema walk allocate, pinned
-//! at today's counts, so the next change that formats an id or a path piece by
-//! piece fails a test rather than moving a number inside a benchmark's noise.
+//! What the Responses id generator, the strict schema walk and the cleanup of
+//! a replayed history allocate, pinned at today's counts, so the next change
+//! that formats an id or a path piece by piece, or copies the call ids of a
+//! history, fails a test rather than moving a number inside a benchmark's noise.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -16,12 +17,14 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::HashSet,
 };
 
 use openai_protocol::{
-    common::strict_schema_missing_additional_properties, responses::generate_id,
+    common::strict_schema_missing_additional_properties,
+    responses::{generate_id, without_outputs_of_missing_calls, ResponseInputOutputItem},
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 thread_local! {
     /// Allocation and reallocation calls this thread made.
@@ -103,5 +106,79 @@ fn walking_a_pinned_strict_schema_allocates_nothing() {
     assert_eq!(
         calls, 0,
         "a schema that holds the rule is walked without an allocation"
+    );
+}
+
+/// The call id of the `index`th call of [`history`].
+fn call_id(index: usize) -> String {
+    format!("call_{index:024}")
+}
+
+/// A user message and `calls` function calls behind it, each followed by its
+/// output where `answered`: the JSON a stored history is read from.
+fn history(calls: usize, answered: bool) -> Value {
+    let mut items = vec![json!({"type": "message", "id": "msg_1", "role": "user",
+        "content": [{"type": "input_text", "text": "hi"}]})];
+    for index in 0..calls {
+        let call = json!({"type": "function_call", "call_id": call_id(index), "name": "calc",
+            "arguments": "{}", "status": "completed"});
+        items.push(call);
+        if answered {
+            let output = json!({"type": "function_call_output", "call_id": call_id(index),
+                "output": "1"});
+            items.push(output);
+        }
+    }
+    Value::Array(items)
+}
+
+/// A history that holds no tool output has nothing the cleanup could remove:
+/// it comes back as it came, without an allocation.
+#[test]
+fn cleaning_a_history_with_no_tool_output_allocates_nothing() {
+    let items: Vec<ResponseInputOutputItem> =
+        serde_json::from_value(history(64, false)).expect("the items deserialize");
+    let before = serde_json::to_value(&items).expect("the items serialize");
+    let (kept, calls) = allocations_during(|| without_outputs_of_missing_calls(items));
+    eprintln!("allocation calls per cleanup of 64 calls with no output: {calls}");
+    assert_eq!(
+        serde_json::to_value(&kept).expect("the items serialize"),
+        before
+    );
+    assert_eq!(
+        calls, 0,
+        "a history with no tool output is handed back as it came"
+    );
+}
+
+/// A history whose outputs all have their calls keeps every item: the cleanup
+/// allocates the set of the borrowed call ids and one mask, and copies no id.
+#[test]
+fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
+    let items: Vec<ResponseInputOutputItem> =
+        serde_json::from_value(history(64, true)).expect("the items deserialize");
+    let before = serde_json::to_value(&items).expect("the items serialize");
+    // What a set of 64 borrowed ids allocates as it grows, read here so that
+    // the pin does not rest on the growth rule of the hash table.
+    let ids: Vec<String> = (0..64).map(call_id).collect();
+    let (set, set_calls) = allocations_during(|| {
+        ids.iter()
+            .filter(|id| !id.is_empty())
+            .map(String::as_str)
+            .collect::<HashSet<&str>>()
+    });
+    assert_eq!(set.len(), 64);
+    let (kept, calls) = allocations_during(|| without_outputs_of_missing_calls(items));
+    eprintln!(
+        "allocation calls per cleanup of 64 answered calls: {calls} (the set of borrowed ids alone: {set_calls})"
+    );
+    assert_eq!(
+        serde_json::to_value(&kept).expect("the items serialize"),
+        before
+    );
+    assert_eq!(
+        calls,
+        set_calls + 1,
+        "the set of the borrowed ids and one mask: no id is copied"
     );
 }

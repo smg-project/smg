@@ -5530,17 +5530,27 @@ pub fn normalize_input_item(item: ResponseInputOutputItem) -> ResponseInputOutpu
 /// an output of a call the model never made is no history an engine-side
 /// builder renders (one refuses it, a chat template sees a tool result nothing
 /// asked for). Every other item keeps its place.
+///
+/// The test borrows the call ids, and a history with nothing to remove comes
+/// back as the vector it came in: no id is copied.
 pub fn without_outputs_of_missing_calls(
     items: Vec<ResponseInputOutputItem>,
 ) -> Vec<ResponseInputOutputItem> {
-    let calls: HashSet<String> = items
+    if !items.iter().any(|item| tool_output_call_id(item).is_some()) {
+        return items;
+    }
+    let calls: HashSet<&str> = items.iter().filter_map(tool_call_id).collect();
+    let stays: Vec<bool> = items
         .iter()
-        .filter_map(tool_call_id)
-        .map(str::to_string)
+        .map(|item| tool_output_call_id(item).is_none_or(|call_id| calls.contains(call_id)))
         .collect();
+    if !stays.contains(&false) {
+        return items;
+    }
     items
         .into_iter()
-        .filter(|item| tool_output_call_id(item).is_none_or(|call_id| calls.contains(call_id)))
+        .zip(stays)
+        .filter_map(|(item, stays)| stays.then_some(item))
         .collect()
 }
 
