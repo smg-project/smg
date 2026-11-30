@@ -706,6 +706,34 @@ async fn relayed_turn(
     tokio::join!(relay, read)
 }
 
+/// An upstream may open a second call before it closes the first. Each
+/// call is handed over at its own closing event: the first call's closing
+/// event does not hand over the second, whose arguments have not ended.
+#[tokio::test]
+async fn two_interleaved_calls_are_handed_over_each_at_its_own_closing_event() {
+    let turn = [
+        CREATED,
+        IN_PROGRESS,
+        CALL_ADDED,
+        SECOND_CALL_ADDED,
+        CALL_DONE,
+        CALL_ITEM_DONE,
+        SECOND_CALL_DONE,
+        SECOND_CALL_ITEM_DONE,
+        COMPLETED,
+    ];
+    let frames: Vec<reqwest::Result<Bytes>> = turn
+        .iter()
+        .map(|block| Ok(Bytes::from(format!("{block}\n\n"))))
+        .collect();
+    let mut upstream = futures_util::stream::iter(frames);
+    let (handed_over, _wire) = relayed_turn(&mut upstream).await;
+    assert_eq!(
+        handed_over,
+        [vec!["call_1".to_string()], vec!["call_2".to_string()]]
+    );
+}
+
 /// One upstream turn that asks for two tools is handed over call by
 /// call: the first relay ends at the first call with that call alone
 /// pending; the next, on the same stream, drops the upstream's own
@@ -942,6 +970,9 @@ enum Cut {
     /// A message opens, part of its text is streamed, a later call is
     /// streamed whole and the connection breaks.
     MessageThenWholeCall,
+    /// The second call's item opens and, while its arguments still stream,
+    /// a later call is streamed whole; then the connection breaks.
+    OpenCallThenWholeCall,
     /// A message is streamed whole, a later call is streamed whole and the
     /// turn ends with its terminal event: the turn is cut nowhere.
     Nowhere,
@@ -1006,6 +1037,16 @@ async fn a_limited_turn_cut_behind_its_first_call(
             ][..],
         ]
         .concat(),
+        Cut::OpenCallThenWholeCall => [
+            &first_call[..],
+            &[
+                SECOND_CALL_ADDED,
+                LATER_CALL_ADDED,
+                LATER_CALL_DONE,
+                LATER_CALL_ITEM_DONE,
+            ][..],
+        ]
+        .concat(),
         Cut::Nowhere => [
             &first_call[..],
             &[
@@ -1047,7 +1088,8 @@ async fn a_limited_turn_cut_behind_its_first_call(
                     Cut::Break
                     | Cut::Message
                     | Cut::MessageThenOpenCall
-                    | Cut::MessageThenWholeCall => head
+                    | Cut::MessageThenWholeCall
+                    | Cut::OpenCallThenWholeCall => head
                         .chain(stream::once(async {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             Err(io::Error::other("the upstream broke"))
@@ -1428,6 +1470,47 @@ async fn a_message_completed_before_the_tool_call_limit_keeps_its_index() {
         "the call that ran, the message and the call over the limit: {text}"
     );
     assert_eq!(closed[1], "msg_2", "{text}");
+    assert_eq!(kept, closed, "{text}");
+}
+
+/// A call whose arguments still stream when the request's tool-call
+/// allowance is spent is closed as not executed with the call over the
+/// allowance: no item the stream announced stays open, and both stand in
+/// the final response behind the call that ran.
+#[tokio::test]
+async fn a_call_still_streaming_at_the_tool_call_limit_is_closed_and_kept() {
+    use crate::test_support::http_client;
+
+    let (requests, text) = a_limited_turn_cut_behind_its_first_call(
+        Cut::OpenCallThenWholeCall,
+        Some(1),
+        http_client(),
+    )
+    .await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "the loop stops at the allowance and asks nothing again: {text}"
+    );
+    assert_eq!(
+        text.matches("event: response.output_item.added").count(),
+        text.matches("event: response.output_item.done").count(),
+        "no item the stream announced stays open: {text}"
+    );
+    assert_eq!(
+        text.split("\n\n")
+            .filter(|frame| frame.starts_with("event: response.output_item.done\n"))
+            .filter(|frame| frame.contains(NOT_EXECUTED_AT_TOOL_CALL_LIMIT))
+            .count(),
+        2,
+        "the call over the allowance and the call still streaming: {text}"
+    );
+    let (closed, kept) = closed_by_index_and_kept(&text);
+    assert_eq!(
+        closed.len(),
+        3,
+        "the call that ran and the two that did not: {text}"
+    );
     assert_eq!(kept, closed, "{text}");
 }
 

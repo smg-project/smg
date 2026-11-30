@@ -161,10 +161,28 @@ impl ToolLoopState {
 
     /// Says that the items recorded since the last one placed are those of
     /// the streamed call the client read at `output_index`: the call's own
-    /// item and the items its output carried.
+    /// item and the items its output carried. They take the place of that
+    /// index, behind the last kept item of no higher index: an upstream may
+    /// close its calls in another order than it opened them, and the
+    /// response lists them in the order the stream numbered them. The
+    /// usual turn closes its calls in that order: the last kept item is
+    /// found at once and nothing moves.
     fn streamed_call_recorded(&mut self, output_index: usize) {
+        let placed = self
+            .streamed_item_indices
+            .len()
+            .min(self.mcp_call_items.len());
+        let recorded = self.mcp_call_items.len() - placed;
         self.streamed_item_indices
             .resize(self.mcp_call_items.len(), output_index);
+        let at = self.streamed_item_indices[..placed]
+            .iter()
+            .rposition(|&index| index <= output_index)
+            .map_or(0, |last| last + 1);
+        if at < placed {
+            self.streamed_item_indices[at..].rotate_right(recorded);
+            self.mcp_call_items[at..].rotate_right(recorded);
+        }
     }
 
     /// Keeps an item of a streamed turn that the last turn's own output
