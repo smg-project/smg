@@ -1317,6 +1317,7 @@ async fn a_container_size_the_decoder_disagrees_with_is_re_read_from_the_probe()
         config,
         Some(metadata),
         Some(&selection),
+        None,
     )
     .await
     .expect("the retry on the probe's size succeeds");
@@ -1343,6 +1344,10 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     let selection =
         FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
     let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+    let budget = VideoByteBudget {
+        reserve: Arc::new(|_| Ok(())),
+        usage: Mutex::default(),
+    };
     probe_switch::UNAVAILABLE.with(|off| off.set(true));
     let decoded = decode_video_with_ffmpeg_runners(
         &path,
@@ -1350,9 +1355,14 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
         config,
         Some(metadata),
         Some(&selection),
+        Some(&budget),
     )
     .await;
     probe_switch::UNAVAILABLE.with(|off| off.set(false));
+    assert_eq!(
+        budget.usage.lock().unwrap().peak,
+        ffmpeg_png_stdout_limit() + video_max_decoded_bytes() + 1,
+    );
     let DecodedVideoFrames::Images { frames, .. } = decoded.expect("the headed PNG runner") else {
         panic!("a size mismatch without a probe ends in the headed PNG runner");
     };
@@ -1935,7 +1945,7 @@ async fn unsized_clip_decodes(probed_frames: usize, expected: usize) {
             container_frames: Some(probed_frames),
         }));
     });
-    let decoded = decode_video_with_ffmpeg(&path, input_bytes, up_to_cfg(expected)).await;
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, up_to_cfg(expected), None).await;
     probe_switch::ANSWER.with(|answer| answer.set(None));
     let DecodedVideoFrames::Images {
         frames, sampling, ..
@@ -1979,7 +1989,7 @@ async fn ffmpeg_path_decodes_exactly_the_sampled_source_frames() {
     assert_eq!(metadata.source_fps, Some(30.0));
 
     let input_bytes = fs::read(&path).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg())
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg(), None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2070,7 +2080,7 @@ async fn ffmpeg_path_converts_frames_like_the_engine_loader() {
     assert_eq!(selection.frame_indices, vec![0, 9, 19, 29]);
 
     let input_bytes = fs::read(&path).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg())
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg(), None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2134,7 +2144,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
         (None, None)
     );
     let input_bytes = fs::read(&live).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&live, input_bytes, cfg)
+    let decoded = decode_video_with_ffmpeg(&live, input_bytes, cfg, None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2172,7 +2182,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
     assert_eq!(metadata.source_fps, Some(30.0));
     assert_eq!(metadata.container_frames, Some(60));
     let input_bytes = fs::read(&fragmented).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&fragmented, input_bytes, cfg)
+    let decoded = decode_video_with_ffmpeg(&fragmented, input_bytes, cfg, None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2203,7 +2213,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
         .expect("duration at the nominal rate");
     assert!(claimed > 41, "{claimed}");
     let input_bytes = fs::read(&variable).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&variable, input_bytes, cfg)
+    let decoded = decode_video_with_ffmpeg(&variable, input_bytes, cfg, None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2239,7 +2249,18 @@ fn opencv_path_reports_the_source_fps_and_one_index_per_frame() {
     }
     writer.release().expect("release writer");
 
-    let decoded = decode_video_with_opencv_file(&path, cfg()).expect("opencv decode");
+    let planned = 5 * 64 * 48 * 3;
+    let budget = VideoByteBudget {
+        reserve: Arc::new(move |bytes| {
+            (bytes <= planned)
+                .then_some(())
+                .ok_or_else(|| "OpenCV plan exceeds the request budget".to_string())
+        }),
+        usage: Mutex::default(),
+    };
+    let decoded =
+        decode_video_with_opencv_file(&path, cfg(), Some(&budget)).expect("opencv decode");
+    assert_eq!(budget.usage.lock().unwrap().peak, planned);
     let DecodedVideoFrames::Rgb {
         video, sampling, ..
     } = decoded

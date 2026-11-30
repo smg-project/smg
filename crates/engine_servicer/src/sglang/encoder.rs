@@ -623,6 +623,18 @@ impl EncoderMemory {
         Ok(())
     }
 
+    /// Replace the preprocessing charge after it has finished and before native IPC.
+    pub fn reserve_handoff(&self, bytes: usize) -> Result<(), Status> {
+        let reserved = self.reserved.fetch_min(bytes, Ordering::Relaxed);
+        if bytes > reserved {
+            return self.reserve(bytes - reserved);
+        }
+        self.budget
+            .used
+            .fetch_sub(reserved - bytes, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Quarantine the reservation when native release cannot be confirmed.
     fn forget(&self) {
         self.reserved.store(0, Ordering::Relaxed);

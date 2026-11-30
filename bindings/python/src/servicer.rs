@@ -2176,19 +2176,21 @@ impl PyManagedEncoderServer {
                     let pipeline = pipeline.clone();
                     Box::pin(async move {
                         let items = encoder_items_to_worker_items(modality, encoder_items)?;
-                        let compact = pipeline
+                        let preproc_memory = memory.clone();
+                        let (compact, live_bytes) = pipeline
                             .process_sglang_encoder_compact(
                                 items,
                                 max_artifact_bytes,
                                 tp_size,
                                 move |bytes| {
-                                    memory
+                                    preproc_memory
                                         .reserve(bytes)
                                         .map_err(|status| status.message().to_owned())
                                 },
                             )
                             .await
                             .map_err(worker_media_error_to_status)?;
+                        memory.reserve_handoff(live_bytes)?;
                         let (shm_name, shm_nbytes, shm_guard) = match compact.shm_guard {
                             Some(guard) => {
                                 let (name, path, nbytes) = guard.into_parts();

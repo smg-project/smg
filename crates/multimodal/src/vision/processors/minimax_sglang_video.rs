@@ -6,7 +6,7 @@ use crate::{
     minimax_resize::sglang_dimensions,
     types::RgbFrameRef,
     vision::{
-        processor::{VideoClipOptions, VisionPreProcessor},
+        processor::{reserve_video_buffer, VideoBuffer, VideoClipOptions, VisionPreProcessor},
         transforms::{resize_bicubic_pil_rgb, TransformError},
     },
 };
@@ -58,6 +58,16 @@ impl MiniMaxM3VisionProcessor {
         } else {
             (stage_h, stage_w)
         };
+        let output_frames = out_w.saturating_mul(out_h).saturating_mul(frames.len());
+        // Only the current frame's first resize can overlap the materialized output frames.
+        let intermediate = if (stage_w, stage_h) == (out_w, out_h) {
+            0
+        } else {
+            stage_w.saturating_mul(stage_h)
+        };
+        reserve_video_buffer(VideoBuffer::ScratchBytes(
+            output_frames.saturating_add(intermediate).saturating_mul(3),
+        ))?;
         let mut resized = Vec::with_capacity(frames.len());
         for frame in frames {
             let mut pixels =

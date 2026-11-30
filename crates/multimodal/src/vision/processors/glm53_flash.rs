@@ -12,7 +12,10 @@ use crate::{
     types::{Modality, RgbFrameRef},
     vision::{
         preprocessor_config::PreProcessorConfig,
-        processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
+        processor::{
+            reserve_video_buffer, PreprocessedEncoderInputs, VideoBuffer, VideoClipOptions,
+            VisionPreProcessor,
+        },
         rgb_runs::RgbSplitter,
         transforms::{
             pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes,
@@ -386,6 +389,7 @@ fn encode<F: RgbSource>(
     params: Params,
     pixels: &Pixels,
     values: &mut Vec<u8>,
+    is_video: bool,
 ) -> Result<Patches, TransformError> {
     let first = frames.first().ok_or(TransformError::EmptyBatch)?;
     let source_size = first.dimensions();
@@ -409,6 +413,16 @@ fn encode<F: RgbSource>(
         "GLM features",
     )?;
     let expected = product(&[count, features], "GLM patch output size")?;
+    if is_video {
+        reserve_video_buffer(VideoBuffer::OutputElements(expected))?;
+        if do_resize && (content_w, content_h) != (source_size.0 as usize, source_size.1 as usize) {
+            let resized_bytes = product(
+                &[frames.len().min(params.temporal), content_h, content_w, 3],
+                "GLM resized temporal group bytes",
+            )?;
+            reserve_video_buffer(VideoBuffer::ScratchBytes(resized_bytes))?;
+        }
+    }
     let refused =
         |error| TransformError::ReserveRefused(format!("cannot reserve GLM patch output: {error}"));
     if values.capacity() == 0 {
@@ -496,7 +510,7 @@ fn preprocess_video_frames<F: RgbSource>(
         .ok_or(TransformError::EmptyBatch)?
         .dimensions();
     let mut values = Vec::new();
-    let patches = encode(frames, frames.len(), params, pixels, &mut values)?;
+    let patches = encode(frames, frames.len(), params, pixels, &mut values, true)?;
     let fps = clip.sample_fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
@@ -702,6 +716,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
                 params,
                 &self.pixels,
                 &mut values,
+                false,
             )?;
             grids.extend([
                 patches.grid.0 as i64,
@@ -1174,7 +1189,7 @@ mod tests {
                     })
                     .collect();
                 let mut values = vec![0xAA];
-                encode(&clip, count, params, &pixels, &mut values).unwrap();
+                encode(&clip, count, params, &pixels, &mut values, true).unwrap();
 
                 let (patch, merged) = (params.patch, params.merge * params.patch);
                 let mut expected = vec![0xAA];

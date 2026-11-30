@@ -969,6 +969,71 @@ async fn rejects_an_http_body_that_exhausts_the_request_budget() {
     assert_eq!(charged.load(Ordering::Relaxed), 3);
 }
 
+#[tokio::test]
+async fn short_video_reserves_from_its_plan() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    if !video_tools_available() {
+        return;
+    }
+    let bytes = Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/videos/testsrc_128x96_8fps_1s.mp4"
+    ));
+    let source = super::VideoSource::InlineBytes;
+    let config = VideoFetchConfig {
+        min_frames: 2,
+        max_frames: 2,
+        ..VideoFetchConfig::default()
+    };
+    let connector = connector_with_local_root(None);
+    let mut charges = Vec::new();
+    for (cap, dimensions) in [
+        (None, (128, 96)),
+        (Some(140), (128, 96)),
+        (Some(56), (56, 42)),
+    ] {
+        let charged = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&charged);
+        let connector = connector.with_byte_reservation(move |additional| {
+            counter
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    let total = used + additional;
+                    (total <= 256 * 1024).then_some(total)
+                })
+                .map(|_| ())
+                .map_err(|_| "request budget exhausted".to_string())
+        });
+        let clip = connector
+            .decode_video(
+                bytes.clone(),
+                VideoFetchConfig {
+                    max_long_side_pixel: cap,
+                    ..config
+                },
+                source.clone(),
+            )
+            .await
+            .expect("the short clip fits within 256 KiB");
+        let video = clip.rgb_video().expect("packed RGB from the decoder");
+        assert_eq!(video.frames.len(), 2);
+        assert_eq!((video.frames[0].width, video.frames[0].height), dimensions);
+        charges.push(charged.load(Ordering::Relaxed));
+    }
+    assert!(charges[0] >= 2 * 128 * 96 * 3, "{charges:?}");
+    assert_eq!(charges[0], charges[1], "{charges:?}");
+    assert!(charges[2] > charges[0], "{charges:?}");
+
+    let refused = connector.with_byte_reservation(|_| Err("request budget exhausted".into()));
+    assert!(matches!(
+        refused.decode_video(bytes, config, source).await,
+        Err(MediaConnectorError::InputBudgetExhausted(message))
+            if message == "request budget exhausted"
+    ));
+}
+
 #[test]
 fn sampled_frame_indices_preserve_min_frames_for_short_clips() {
     let cfg = VideoFetchConfig {

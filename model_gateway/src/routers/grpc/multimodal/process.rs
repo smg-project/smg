@@ -7,8 +7,12 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
-use futures::{future::try_join_all, StreamExt, TryStreamExt};
+use futures::{
+    future::{join_all, try_join_all},
+    StreamExt, TryStreamExt,
+};
 use llm_multimodal::{
+    vision::processor::{with_video_memory_reservation, VideoMemoryReservation},
     AsyncMultiModalTracker, AudioClip, EncoderDtype, EncoderFieldLayouts, FrameSampling,
     ImageFrame, MediaConnector, MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec,
     PlaceholderRange, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
@@ -51,6 +55,11 @@ struct PreparedMultimodalPart {
 pub(super) trait PreprocessAdmission: Send {
     /// Apply the request's byte reservation to the selected connector.
     fn connector(&self, connector: &MediaConnector) -> Arc<MediaConnector>;
+
+    /// Reserve model-planned video buffers on the clip's preprocessing thread.
+    fn video_memory(&self) -> Option<VideoMemoryReservation> {
+        None
+    }
 
     /// Admit the prepared shapes before any processor materializes pixels.
     fn admit(
@@ -361,14 +370,29 @@ pub(super) async fn process_multimodal_plan_with_admission(
     // Step 2: Preprocess media.
     let preprocess_started = Instant::now();
     let managed = admission.is_some();
-    if let Some(admission) = admission {
+    let video_memory = if let Some(admission) = admission {
         admission.admit(
             &media_batches,
             &ctx.vision_processors,
             spec.resizes_source_images(),
         )?;
-    }
-    let prepared_parts = prepare_parts(media_batches, &ctx, &metadata, tokenizer, managed).await?;
+        if present_modalities.contains(&Modality::Video) {
+            admission.video_memory()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let prepared_parts = prepare_parts(
+        media_batches,
+        &ctx,
+        &metadata,
+        tokenizer,
+        managed,
+        video_memory.as_ref(),
+    )
+    .await?;
     timings.preprocess_ms = elapsed_ms(preprocess_started);
 
     // Step 3: Compute prompt replacements and expand tokens.
@@ -554,13 +578,20 @@ async fn prepare_parts(
     metadata: &ModelMetadata<'_>,
     tokenizer: &dyn TokenizerTrait,
     managed: bool,
+    video_memory: Option<&VideoMemoryReservation>,
 ) -> Result<Vec<PreparedMultimodalPart>> {
-    let preprocessed_parts = try_join_all(
-        media_batches
-            .iter()
-            .map(|media| preprocess_modality(media, ctx, managed)),
-    )
-    .await?;
+    let tasks = media_batches
+        .iter()
+        .map(|media| preprocess_modality(media, ctx, managed, video_memory));
+    let preprocessed_parts = if managed && media_batches.len() > 1 {
+        // A sibling's blocking work can still hold the managed request's lease.
+        join_all(tasks)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        try_join_all(tasks).await?
+    };
 
     media_batches
         .into_iter()
@@ -747,6 +778,7 @@ async fn preprocess_modality(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
     managed: bool,
+    video_memory: Option<&VideoMemoryReservation>,
 ) -> Result<PreprocessedEncoderInputs> {
     if let MediaBatch::Images(images) = media {
         if let Ok(processor) = ctx.vision_processors.image() {
@@ -767,7 +799,7 @@ async fn preprocess_modality(
     if let Some(preprocessed) = cached_images(media, ctx, managed).await? {
         return Ok(preprocessed);
     }
-    preprocess_batch(media, ctx).await
+    preprocess_batch(media, ctx, video_memory).await
 }
 
 /// Batch misses for processors that support slicing the result into cache
@@ -834,23 +866,7 @@ async fn cached_images(
         .collect::<Vec<_>>();
     // Keep unique results aligned with their recorded positions.
     let parts = if managed {
-        let mut queued = tasks.into_iter();
-        let mut running = futures::stream::FuturesOrdered::from_iter(queued.by_ref().take(4));
-        let mut completed = Vec::new();
-        while let Some(result) = running.next().await {
-            match result {
-                Ok(part) => completed.push(part),
-                Err(error) => {
-                    // Started blocking work can still own the request's reserved buffers.
-                    while running.next().await.is_some() {}
-                    return Err(error);
-                }
-            }
-            if let Some(task) = queued.next() {
-                running.push_back(task);
-            }
-        }
-        completed
+        collect_started_images(tasks).await?
     } else {
         futures::stream::iter(tasks)
             .buffered(4)
@@ -958,6 +974,7 @@ async fn on_pool_recording<T: Send + 'static>(
 async fn preprocess_batch(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
+    video_memory: Option<&VideoMemoryReservation>,
 ) -> Result<PreprocessedEncoderInputs> {
     let vision_processors = ctx.vision_processors.clone();
     let media_for_preprocess = media.clone(); // cheap Arc refcount bumps
@@ -971,6 +988,7 @@ async fn preprocess_batch(
         None
     };
     let image_wire_dtype = ctx.image_wire_dtype;
+    let video_memory = video_memory.cloned();
 
     on_pool(ctx.model_id, move || match media_for_preprocess {
         MediaBatch::Images(images) => {
@@ -986,7 +1004,11 @@ async fn preprocess_batch(
             // does. `collect` keeps request order, which the concat relies on.
             let parts = videos
                 .par_iter()
-                .map(|video| preprocess_clip(processor.as_ref(), video))
+                .map(|video| {
+                    with_video_memory_reservation(video_memory.clone(), || {
+                        preprocess_clip(processor.as_ref(), video)
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
             PreprocessedEncoderInputs::concat(parts, &video_layouts)
                 .map_err(|e| anyhow::anyhow!("Video batch assembly failed: {e}"))
@@ -1014,7 +1036,7 @@ fn preprocess_clip(
     if !video.frames().is_empty() {
         return processor
             .preprocess_video(video.frames(), &clip)
-            .map_err(|e| anyhow::anyhow!("Video preprocessing failed: {e}"));
+            .map_err(video_preprocessing_error);
     }
 
     if let Some(rgb_video) = video.rgb_video() {
@@ -1022,8 +1044,11 @@ fn preprocess_clip(
             Ok(frame_refs) => match processor.preprocess_video_rgb(&frame_refs, &clip) {
                 Ok(preprocessed) => return Ok(preprocessed),
                 // The frame path would ask for the same output again.
-                Err(error @ TransformError::ReserveRefused(_)) => {
-                    return Err(anyhow::anyhow!("Video preprocessing failed: {error}"));
+                Err(
+                    error @ (TransformError::ReserveRefused(_)
+                    | TransformError::CpuBudgetExhausted(_)),
+                ) => {
+                    return Err(video_preprocessing_error(error));
                 }
                 Err(error) => {
                     warn!(
@@ -1046,7 +1071,15 @@ fn preprocess_clip(
         .map_err(|e| anyhow::anyhow!("Video frame materialization failed: {e}"))?;
     processor
         .preprocess_video(&frames, &clip)
-        .map_err(|e| anyhow::anyhow!("Video preprocessing failed: {e}"))
+        .map_err(video_preprocessing_error)
+}
+
+fn video_preprocessing_error(error: TransformError) -> anyhow::Error {
+    if matches!(error, TransformError::CpuBudgetExhausted(_)) {
+        error.into()
+    } else {
+        anyhow::anyhow!("Video preprocessing failed: {error}")
+    }
 }
 
 /// What the processor reads about one clip besides its frames: its sampled
@@ -1086,6 +1119,40 @@ fn media_item_infos(media: &MediaBatch) -> Vec<MediaItemInfo> {
             vec![MediaItemInfo::default(); media.len()]
         }
     }
+}
+
+/// A managed request keeps its budget until already-started blocking work has drained.
+async fn collect_started_images<T>(
+    tasks: Vec<impl std::future::Future<Output = Result<T>>>,
+) -> Result<Vec<T>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut parts = Vec::with_capacity(tasks.len());
+    let failed = AtomicBool::new(false);
+    let mut tasks = tasks.into_iter().map(|task| {
+        let failed = &failed;
+        async move {
+            if failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some(task.await)
+        }
+    });
+    let mut running: futures::stream::FuturesOrdered<_> = tasks.by_ref().take(4).collect();
+    while let Some(Some(result)) = running.next().await {
+        match result {
+            Ok(part) => parts.push(part),
+            Err(error) => {
+                failed.store(true, Ordering::Relaxed);
+                while running.next().await.is_some() {}
+                return Err(error);
+            }
+        }
+        if let Some(task) = tasks.next() {
+            running.push_back(task);
+        }
+    }
+    Ok(parts)
 }
 
 /// Pixel-cache lookup and preprocessing for one image.

@@ -256,6 +256,16 @@ async fn cpu_memory_is_shared_and_returns_on_native_release() {
         tonic::Code::ResourceExhausted
     );
     other.reserve(40).unwrap();
+    other.reserve_handoff(10).unwrap();
+    assert_eq!(
+        other.reserve_handoff(41).unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    other.reserve_handoff(40).unwrap();
+    other.reserve_handoff(10).unwrap();
+    let concurrent = h.runtime.cpu_memory();
+    concurrent.reserve(30).unwrap();
+    drop(concurrent);
     drop(other);
     h.send_reply(json!({"sequence": execute["sequence"], "result": {"released": true}}))
         .await;
@@ -325,9 +335,22 @@ async fn cancel_receipt_timeout_quarantines_and_recovers_on_late_release() {
     assert_eq!(h.runtime.loads(), (0, 0));
 }
 
+/// An unsafe receipt quarantines both the native slot and the CPU bytes it may still own.
 #[tokio::test]
 async fn unconfirmed_release_receipt_marks_fatal_and_retains_slot() {
-    let mut h = EncoderHarness::start(true, Duration::from_millis(80), None).await;
+    let config = EncoderConfig {
+        max_cpu_work_bytes: Some(100),
+        ..test_config()
+    };
+    let processor: EncoderProcessor = Arc::new(|_, _, memory| {
+        Box::pin(async move {
+            memory.reserve(60)?;
+            Ok(EncoderArtifact::legacy(Bytes::from_static(b"pixels"), 4))
+        })
+    });
+    let mut h =
+        EncoderHarness::start_with_config(config, true, Duration::from_millis(80), Some(processor))
+            .await;
     h.mark_ready().await;
 
     let handle = tokio::spawn({
@@ -356,6 +379,12 @@ async fn unconfirmed_release_receipt_marks_fatal_and_retains_slot() {
     assert!(!h.runtime.ready());
     assert!(h.runtime.fatal_error().is_some());
     assert_eq!(h.runtime.loads().0, 1);
+    let remaining = h.runtime.cpu_memory();
+    assert_eq!(
+        remaining.reserve(41).unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    remaining.reserve(40).unwrap();
 }
 
 #[tokio::test]

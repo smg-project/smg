@@ -1111,6 +1111,77 @@ async def test_cache_copies_only_embeddings_that_fit(monkeypatch):
     assert not encoder._smg_item_cache.contains(keys[1])
 
 
+@pytest.mark.asyncio
+async def test_mixed_cache_hit_keeps_its_cpu_charge_after_eviction(monkeypatch):
+    """A hit remains charged while assembly still uses it after a miss evicts it."""
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    hit = torch.ones((1, 4))
+    miss = torch.full((1, 4), 2.0)
+    cache = epd_encoder.PerItemEmbeddingCache(hit.nbytes)
+    cache.put(b"hit", hit)
+
+    class Lease:
+        """A weakly observed stand-in for the Rust host reservation."""
+
+    reservations = []
+
+    def reserve_cpu(nbytes):
+        lease = Lease()
+        reservations.append((nbytes, weakref.ref(lease)))
+        return lease
+
+    encoder = SimpleNamespace(
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _smg_reserve_cpu_bytes=reserve_cpu,
+        _build_model_mm_items=lambda *_: [],
+    )
+    ctx = SimpleNamespace(
+        preprocess_result=SimpleNamespace(_smg_item_keys=[b"hit", b"miss"], token_counts=[1, 1]),
+        modality=SimpleNamespace(name="IMAGE"),
+        is_health_check=False,
+        num_items=2,
+        mm_feature=None,
+        get_feature_fn=lambda _: miss,
+    )
+    original_cat = torch.cat
+
+    def concatenate(tensors, *args, **kwargs):
+        assert cache.get(b"hit") is None
+        assert reservations[0][1]() is not None
+        return original_cat(tensors, *args, **kwargs)
+
+    async def fallback(*args, **kwargs):
+        pytest.fail("the managed item-cache path should handle the request")
+
+    monkeypatch.setattr(torch, "cat", concatenate)
+    output = await epd_encoder.cached_compute_direct_embedding(
+        fallback, encoder, ctx, keep_on_gpu=True
+    )
+    assert torch.equal(output, original_cat((hit, miss)))
+    assert [nbytes for nbytes, _ in reservations] == [hit.nbytes, miss.nbytes]
+    assert all(lease() is None for _, lease in reservations)
+
+
+@pytest.mark.asyncio
+async def test_follower_discards_consumed_input_without_masking_native_results():
+    """Batch and direct follower calls drop media from the IPC dict they consumed."""
+
+    async def consume(request, *_):
+        return request
+
+    encoder = SimpleNamespace(batch_encode=consume, encode_request=consume)
+    epd_encoder._release_follower_inputs(encoder)
+    batch = [{"req_id": "image", "mm_items": [object()]}]
+    single = {"req_id": "video", "mm_items": [object()]}
+    assert await encoder.batch_encode(batch) == [{"req_id": "image"}]
+    assert await encoder.encode_request(single) == {"req_id": "video"}
+    request = SimpleNamespace(mm_items=[object()])
+    assert await encoder.encode_request(request) is request
+
+
 def test_plugin_registers_item_cache_hook_on_encoder(monkeypatch):
     registered = []
     monkeypatch.setitem(

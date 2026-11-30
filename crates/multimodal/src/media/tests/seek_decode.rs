@@ -139,7 +139,11 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
         assert_eq!(distinct.len(), 8, "eight distinct source frames");
 
         // The route takes the plan and reports the sampling.
-        match decode_video_with_ffmpeg(&path, input_bytes, cfg)
+        let budget = VideoByteBudget {
+            reserve: Arc::new(|_| Ok(())),
+            usage: Mutex::default(),
+        };
+        match decode_video_with_ffmpeg(&path, input_bytes, cfg, Some(&budget))
             .await
             .expect("decode")
         {
@@ -153,6 +157,9 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
                 panic!("the headed PNG runner is not the route for this clip")
             }
         }
+
+        // The combined RGB buffer overlaps the per-segment stdout buffers.
+        assert!(budget.usage.lock().unwrap().peak >= 2 * seeked.data.len());
 
         // A seek that lands past its picks leaves them missing: an error
         // the sequential decode answers, never another frame.
@@ -500,6 +507,7 @@ async fn a_frame_list_past_the_decoders_bound_refuses_the_decode_instead_of_resa
         interval,
         Some(metadata),
         Some(&listed),
+        None,
     )
     .await;
     let Err(error) = result else {

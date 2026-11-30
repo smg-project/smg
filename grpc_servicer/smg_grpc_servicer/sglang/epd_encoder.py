@@ -625,6 +625,12 @@ def _encoder_item_cache_budget_bytes(encoder):
     return budget
 
 
+def _distinct_host_tensor_bytes(tensors):
+    """Count each live CPU tensor once when a request can retain it past eviction."""
+    unique = {id(t): t for t in tensors if t is not None and t.device.type == "cpu"}
+    return sum(t.nbytes for t in unique.values())
+
+
 def native_host_cache_bytes(encoder):
     """Report per-rank native CPU cache capacities to the launcher."""
     prefix = 0
@@ -882,12 +888,24 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
     target_device = miss_embedding.device
     evictions = 0
     reserve_cpu = getattr(encoder, "_smg_reserve_cpu_bytes", None)
+    cache_for_insert = cache
+    if reserve_cpu is not None and cache is not None and hit_count:
+        # ID hits pinned by NativeEntry already have an owner reservation.
+        pinned_ids = {id(t) for t in pinned_embs or ()}
+        hit_bytes = _distinct_host_tensor_bytes(t for t in cached_items if id(t) not in pinned_ids)
+        if hit_bytes:
+            try:
+                # Keep the charge through assembly even after a later put evicts the hit.
+                _cache_hits_memory = reserve_cpu(hit_bytes)
+            except MemoryError:
+                # Serve from the resident cache and avoid evicting its currently used entries.
+                cache_for_insert = None
     for slice_tensor, item_idx in zip(
         torch.split(miss_embedding, [token_counts[i] for i in miss_indices], dim=0),
         miss_indices,
     ):
         cached_items[item_idx] = slice_tensor
-        if cache is not None and 0 < slice_tensor.nbytes <= cache.max_bytes:
+        if cache_for_insert is not None and 0 < slice_tensor.nbytes <= cache_for_insert.max_bytes:
             try:
                 # The new host copy can coexist with a full resident cache until put evicts.
                 copy_memory = reserve_cpu(slice_tensor.nbytes) if reserve_cpu is not None else None
@@ -896,7 +914,7 @@ async def cached_compute_direct_embedding(original, encoder, ctx, *, keep_on_gpu
             host_copy = slice_tensor.detach().to(
                 device="cpu", copy=True, memory_format=torch.contiguous_format
             )
-            evictions += cache.put(keys[item_idx], host_copy)
+            evictions += cache_for_insert.put(keys[item_idx], host_copy)
             del host_copy, copy_memory
 
     _record_item_cache_metrics(ctx, cache, hit_count, hit_tokens, total_tokens, evictions=evictions)
@@ -997,13 +1015,15 @@ def _release_follower_inputs(encoder):
             return await batch_encode(requests, *args, **kwargs)
         finally:
             for request in requests:
-                request.pop("mm_items", None)
+                if isinstance(request, dict):
+                    request.pop("mm_items", None)
 
     async def finish_one(request, *args, **kwargs):
         try:
             return await encode_request(request, *args, **kwargs)
         finally:
-            request.pop("mm_items", None)
+            if isinstance(request, dict):
+                request.pop("mm_items", None)
 
     encoder.batch_encode = finish_batch
     encoder.encode_request = finish_one
@@ -1401,7 +1421,7 @@ class NativeEncoder:
             return None
         pinned = artifact.get("pinned_embeddings", ()) if isinstance(artifact, dict) else ()
         # A pinned host cache hit can outlive eviction of its entry.
-        host_bytes = sum(tensor.nbytes for tensor in {id(t): t for t in pinned}.values())
+        host_bytes = _distinct_host_tensor_bytes(pinned)
         if encoder.transfer_backend != "mooncake":
             size = tokens * encoder._embedding_dims[modality] * encoder._element_size
             # One fused tensor per TP rank plus an independently held rank-zero slice.

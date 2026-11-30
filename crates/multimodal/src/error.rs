@@ -28,6 +28,10 @@ pub enum TransformError {
     #[error("Shape error: {0}")]
     ReserveRefused(String),
 
+    /// A managed caller could not admit this allocation in its CPU budget.
+    #[error("{0}")]
+    CpuBudgetExhausted(String),
+
     /// The bytes the audio would decode to are over the cap `knob` sets: a
     /// size refusal, which the decoder reports as
     /// [`MediaConnectorError::DecodedTooLarge`].
