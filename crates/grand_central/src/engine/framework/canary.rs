@@ -17,6 +17,11 @@
 //! keeps its seed and the position of the profile it was made under, so a
 //! decision replays.
 //!
+//! **By tenants, by a header.** A canary may name its requests in the
+//! place of a share ([`CanaryBy`]): the tenants whose requests it decides,
+//! or a header a request carries. Nothing is drawn then. A request is the
+//! canary's by what it states, the same at every decision of it.
+//!
 //! **Beside a shadow.** A binding may name both. Its shadow is asked beside
 //! the requests the binding's own profile decides, and a request the
 //! canary decides asks none: a shadow's kinds are an answer against one
@@ -29,7 +34,9 @@
 
 #[cfg(feature = "in-process")]
 use super::Scratch;
-use super::{placed_by, slot, Engine, HeadPlaces, Plan, ShadowRows, CANARIES, PHASES};
+use super::{
+    placed_by, slot, Engine, HeadPlaces, HeaderAsked, Plan, ShadowRows, Tenant, CANARIES, PHASES,
+};
 #[cfg(feature = "in-process")]
 use crate::engine::{
     decision::Decision,
@@ -41,14 +48,25 @@ use crate::{
     Draw,
 };
 
-/// A binding's canary as the engine holds it: the profile, its share, and
-/// what the build derived for its decisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The requests a canary decides, by the one form its document writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CanaryBy {
+    /// A share of the binding's requests, in a hundred (`percent`).
+    Share(u8),
+    /// The requests of the tenants listed (`tenants`).
+    Tenants(Box<[Tenant]>),
+    /// The requests that carry a header (`header`).
+    Header(HeaderAsked),
+}
+
+/// A binding's canary as the engine holds it: the profile, the requests it
+/// decides, and what the build derived for its decisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Canary {
     /// The canary profile's position.
     pub(super) profile: u16,
-    /// The share of the binding's requests it decides, in a hundred.
-    percent: u8,
+    /// The requests of the binding it decides.
+    by: CanaryBy,
     /// The assignment that places a request the canary decides
     /// ([`placed_by`]): the binding's rule as the canary's picker reads it.
     pub(super) placing: Assignment,
@@ -60,35 +78,48 @@ pub(crate) struct Canary {
 
 impl Canary {
     /// The canary profile's place among the engine's profiles.
-    pub(super) fn at(self) -> usize {
+    pub(super) fn at(&self) -> usize {
         usize::from(self.profile)
     }
 
-    /// Whether the canary decides the request of `facts`: the first value
-    /// of the canary's stream, in a hundred, stands under the share. The
-    /// stream is the canary's own, opened by a name no stage answers by
-    /// ([`Draw::for_stage`]): under the session key's fingerprint where
-    /// the request carries a key, and under the request's seed where it
-    /// carries none. The share is so one of the binding's keys, and of its
-    /// requests that carry none.
+    /// Whether the canary decides the request of `facts`.
+    ///
+    /// By a share: the first value of the canary's stream, in a hundred,
+    /// stands under the share. The stream is the canary's own, opened by a
+    /// name no stage answers by ([`Draw::for_stage`]): under the session
+    /// key's fingerprint where the request carries a key, and under the
+    /// request's seed where it carries none. The share is so one of the
+    /// binding's keys, and of its requests that carry none.
+    ///
+    /// By tenants: the request states one of the tenants listed. A request
+    /// that states no tenant is the binding's own profile's. By a header:
+    /// the request carries the header, with one of the values where the
+    /// canary names any, as a binding's `match.header` reads it.
     #[cfg_attr(
         not(feature = "in-process"),
         expect(dead_code, reason = "the engine over worker lists draws")
     )]
-    pub(crate) fn takes(self, facts: &RequestFacts<'_>) -> bool {
-        let key = facts.session_key.hash;
-        let opened = if key == 0 { facts.seed } else { key };
-        Draw::for_stage(opened, "canary").next_u64() % 100 < u64::from(self.percent)
+    #[inline]
+    pub(crate) fn takes(&self, facts: &RequestFacts<'_>) -> bool {
+        match &self.by {
+            CanaryBy::Share(percent) => {
+                let key = facts.session_key.hash;
+                let opened = if key == 0 { facts.seed } else { key };
+                Draw::for_stage(opened, "canary").next_u64() % 100 < u64::from(*percent)
+            }
+            CanaryBy::Tenants(tenants) => tenants.iter().any(|tenant| tenant.is(facts.tenant)),
+            CanaryBy::Header(header) => header.carried_by(facts),
+        }
     }
 }
 
 impl Engine {
     /// Makes the profile at `profile` the canary of the binding at `at`,
-    /// both in the spec's order: it decides `percent` in a hundred of the
-    /// binding's requests ([`Canary::takes`]). The validator calls it for
-    /// a binding of one profile whose document names a canary by a share,
-    /// behind the marks it sets ([`Self::places_by_key`]). A host that
-    /// builds its bindings itself has no door to a canary yet.
+    /// both in the spec's order: it decides the requests of the binding
+    /// that `share` names ([`Canary::takes`]). The validator calls it for a
+    /// binding of one profile whose document names a canary, behind the
+    /// marks it sets ([`Self::places_by_key`]). A host that builds its
+    /// bindings itself has no door to a canary yet.
     ///
     /// The canary profile decides over what a decision of the binding's
     /// own profile is handed, so it is taken where that is what it would
@@ -103,7 +134,8 @@ impl Engine {
     /// hash ring only by the place the binding's own profile states on
     /// it, as a shadow reads a lent ring ([`Self::unlent`]): a binding
     /// whose own profile reads no ring states no place. The needs of its
-    /// stages join the needs of the binding's place ([`Self::needs_for`]).
+    /// stages join the needs of the binding's place ([`Self::needs_for`]),
+    /// and so does a request's headers where the canary asks one.
     ///
     /// # Errors
     ///
@@ -114,7 +146,7 @@ impl Engine {
         &mut self,
         at: usize,
         profile: u16,
-        percent: u8,
+        share: CanaryBy,
     ) -> Result<(), &'static str> {
         let entry = self.bindings.get(at);
         debug_assert!(
@@ -158,7 +190,8 @@ impl Engine {
             .map_or(Assignment::Delegate, |rule| rule.assignment);
         let placing = placed_by(declared, marks(second).by_assignment());
         let covered = PHASES.map(|phase| binding.covers(phase));
-        let needs = self.profile_needs.get(second).copied().unwrap_or_default();
+        let mut needs = self.profile_needs.get(second).copied().unwrap_or_default();
+        needs.headers |= matches!(share, CanaryBy::Header(_));
         for (phase, _) in PHASES
             .into_iter()
             .zip(covered)
@@ -170,7 +203,7 @@ impl Engine {
         if let Some(entry) = self.bindings.get_mut(at) {
             entry.canary = Some(Canary {
                 profile,
-                percent,
+                by: share,
                 placing,
                 unnamed,
             });
@@ -183,17 +216,23 @@ impl Engine {
     /// where the binding names none. A host reads it where it reads the
     /// binding's shadow word ([`Self::shadow_at`]), by the one lookup of
     /// the binding.
-    pub(crate) fn canary_at(&self, at: u32) -> Option<Canary> {
-        self.bindings.get(at as usize)?.canary
+    pub(crate) fn canary_at(&self, at: u32) -> Option<&Canary> {
+        self.bindings.get(at as usize)?.canary.as_ref()
     }
 
     /// `needs` with the needs of the profile of `canary`, a binding's: a
-    /// decision of the binding's place may be that profile's. One test
-    /// under a binding that names none.
+    /// decision of the binding's place may be that profile's. A canary by
+    /// a header reads the request's headers too. One test under a binding
+    /// that names none.
     #[inline]
-    pub(super) fn with_canary_needs(&self, canary: Option<Canary>, needs: Needs) -> Needs {
-        let own = canary.and_then(|canary| self.profile_needs.get(canary.at()));
-        own.map_or(needs, |own| needs.or(*own))
+    pub(super) fn with_canary_needs(&self, canary: Option<&Canary>, needs: Needs) -> Needs {
+        let Some(canary) = canary else {
+            return needs;
+        };
+        let own = self.profile_needs.get(canary.at());
+        let mut needs = own.map_or(needs, |own| needs.or(*own));
+        needs.headers |= matches!(canary.by, CanaryBy::Header(_));
+        needs
     }
 
     /// [`Self::decide`] for a request its binding's canary decides

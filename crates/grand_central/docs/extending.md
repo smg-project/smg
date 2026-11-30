@@ -52,7 +52,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
-| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway and the standalone service say none yet. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).

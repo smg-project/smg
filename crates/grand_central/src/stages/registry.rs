@@ -498,9 +498,9 @@ impl StageRegistry {
     /// makes the facts itself).
     ///
     /// The validator takes a binding that states `match.tenant` over this
-    /// catalog. Over any other it refuses the field as not in this build:
-    /// under a host that states no tenant such a binding would take no
-    /// request.
+    /// catalog, and a binding's canary by `tenants`. Over any other it
+    /// refuses each field as not in this build: under a host that states
+    /// no tenant such a binding, or such a canary, would take no request.
     ///
     /// [`RequestFacts::tenant`]: crate::engine::RequestFacts::tenant
     #[must_use]

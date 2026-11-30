@@ -310,12 +310,13 @@ type AloneWord = (AloneProfile, AloneAsks);
 
 /// The document's word of the second profile a binding names.
 #[derive(Clone, Copy, Debug)]
-enum Second {
+enum Second<'a> {
     /// The binding names no canary: its shadow's word, where it names one.
     Shadow(Option<ShadowWord>),
-    /// The binding's canary, and its shadow's word where it names one
-    /// beside it: the shadow of the requests the canary's draw leaves.
-    Canary(Canary, Option<ShadowWord>),
+    /// The binding's canary as the document's engine holds it, and its
+    /// shadow's word where it names one beside it: the shadow of the
+    /// requests the canary leaves.
+    Canary(&'a Canary, Option<ShadowWord>),
 }
 
 /// One pool of one model as the engine keeps it: the gateway's shared list
@@ -469,7 +470,7 @@ impl PoolMembers {
     /// by the request stands in a shadow's place
     /// ([`Engine::list_word_at`]): each request of it then asks its own
     /// word where a shadowed one is decided ([`with_shadow::decide`]).
-    fn second(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> Second {
+    fn second<'a>(&self, spec: &'a AppliedSpec, model: &str, phase: Phase) -> Second<'a> {
         let find = || {
             let engine = spec.engine();
             let at = engine.binding_position(model, phase);

@@ -2530,19 +2530,33 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         })
     );
 
-    // A share of a binding of one profile is decided. Every other canary
-    // is refused by its own path.
+    // The canary of a binding of one profile is decided: by a share, by a
+    // header of the view, and by tenants under a host that states each
+    // request's tenant. Every other canary is refused by its own path.
     let canary = r#""canary":{"profile":"q","percent":5}"#;
     let taken = spec_with_binding(&format!(r#"{{"profile":"p",{canary}}}"#));
     assert_eq!(taken.validate().err(), None);
+    let tenants =
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme"]}}"#);
     assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","tenants":["acme"]}}"#
-        )),
+        not_in_build(&tenants),
         (
             "bindings[0].canary.tenants".to_string(),
             "a canary by tenants"
         )
+    );
+    let stating = StageRegistry::builtin().stating_tenants();
+    assert_eq!(tenants.validate_in(&stating, &[]).err(), None);
+    // A tenant is named by an id, as a binding's `match.tenant` names it.
+    assert_eq!(
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme",""]}}"#)
+            .validate_in(&stating, &[])
+            .err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.tenants".into(),
+            value: "\"\"".into(),
+            reason: "a tenant id",
+        })
     );
     let pair =
         format!(r#"{{"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},{canary}}}"#);
@@ -2624,14 +2638,19 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         )),
         "bindings[0].canary.percent"
     );
+    // A canary by a header names a header of the view's list.
+    let header = |name: &str| {
+        spec_with_binding(&format!(
+            r#"{{"profile":"p","canary":{{"profile":"q","header":{{"name":"{name}","values":["beta"]}}}}}}"#
+        ))
+    };
+    assert_eq!(header("x-session-id").validate().err(), None);
     assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
-        )),
-        (
-            "bindings[0].canary.header".to_string(),
-            "a canary by a header"
-        )
+        header("x-unlisted").validate().err(),
+        Some(SpecError::HeaderNotAllowed {
+            path: "bindings[0].canary.header.name".into(),
+            name: "x-unlisted".into(),
+        })
     );
 
     // A binding's `override` has a case of its own
