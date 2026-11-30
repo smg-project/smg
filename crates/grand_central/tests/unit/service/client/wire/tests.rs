@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use super::{decided, encode_request, frame, placed, request};
+use super::{decided_asking, encode_request, frame, placed, request, Asks, Unread};
 use crate::{
     engine::{
         decision,
@@ -8,7 +8,7 @@ use crate::{
             Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
             Trace,
         },
-        decision_engine::Request,
+        decision_engine::{DecideOutcome, Request},
         demands::{Demands, References},
         framework::{EncodeItems, EncodePlaced},
         view,
@@ -794,6 +794,41 @@ fn a_pair_requires_a_prefill_and_decode_under_one_id_and_span() {
         let error = decided(&bad, now).expect_err("an unreadable pair");
         assert_eq!(error.path, path);
     }
+}
+
+/// [`decided_asking`] for a frame that asked both sides of a pair at once.
+fn decided(told: &proto::Decision, now: Instant) -> Result<DecideOutcome, Unread> {
+    decided_asking(told, now, Asks::Whole).map(|(decided, _)| decided)
+}
+
+/// A pair's pick under the prefill's lease alone is read for a frame that
+/// stated the later decode, and its decode then stands chosen. For a frame
+/// that asked both sides it cannot be read. A controller that answers a
+/// later decode's frame both sides is read as it answers a whole pair.
+#[test]
+fn a_pick_under_the_prefills_lease_alone_is_read_behind_a_later_decode() {
+    let now = Instant::now();
+    let whole = told(
+        pick(2, true, Survivors::counted(2)),
+        Some(Leased {
+            lease: Lease {
+                id: LeaseId(17),
+                side: Side::Prefill,
+                ..Lease::default()
+            },
+            beside: Beside::Decode(view::Session::NONE),
+            left: Duration::from_secs(1),
+            due: now + Duration::from_secs(1),
+        }),
+    );
+    let mut alone = whole.clone();
+    alone.leases.pop();
+    let (read, later) = decided_asking(&alone, now, Asks::Later).expect("a pick");
+    assert!(later && read.pair());
+    let unread = decided_asking(&alone, now, Asks::Whole).expect_err("one lease of a pair");
+    assert_eq!(unread.path, "leases");
+    let (read, later) = decided_asking(&whole, now, Asks::Later).expect("a pick");
+    assert!(!later && read.pair(), "both sides were issued");
 }
 
 #[test]
