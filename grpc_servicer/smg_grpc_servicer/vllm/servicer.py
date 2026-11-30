@@ -1431,8 +1431,11 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                     # request itself and answers the caller; where it returns,
                     # the engine would admit a tag that fails at compile, so
                     # the request is refused here, as the Rust servicer
-                    # refuses it by its table. No rule of the engine is kept
-                    # here, and an error of any kind reads as its refusal.
+                    # refuses it by its table. One rule of the engine is kept
+                    # here, as in that table: these two backends compile no
+                    # structural tag. The release decides only whether its
+                    # own validation refuses one already, and an error of
+                    # any kind reads as its refusal.
                     validates = _TAGLESS_BACKEND_VALIDATES.get(structured_outputs_backend)
                     if validates is not None:
                         try:
