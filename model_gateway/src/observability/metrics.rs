@@ -2725,9 +2725,12 @@ impl Metrics {
         cached_tokens: Option<u64>,
         cache_write_tokens: Option<u64>,
     ) {
+        let model_label = std::cell::OnceCell::new();
         let build_counter = |token_type: &'static str| {
             let tenant = intern_string(tenant_id);
-            let model = intern_model_label(model_id);
+            let model = model_label
+                .get_or_init(|| intern_model_label(model_id))
+                .clone();
             counter!(
                 "smg_tenant_tokens_total",
                 "tenant" => tenant,
