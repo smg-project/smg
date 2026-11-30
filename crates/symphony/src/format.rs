@@ -1178,7 +1178,9 @@ impl Format {
     /// engine reads the quote state in a call of one JSON value this variant hands on, over the
     /// bytes the table's own assembler names as the value: a spelling quoted inside its
     /// arguments is the arguments' text and the call is handed on whole, and a quote in its
-    /// header, between calls or behind the value moves nothing, as in the table.
+    /// header, between calls or behind the value moves nothing, as in the table. Made of a
+    /// [`Self::without_calls`] variant, which keeps no word of the calls' syntax, it flags no
+    /// state: a marker quoted inside a call's arguments moves it as it moves that variant.
     #[must_use]
     pub fn without_calls_as_written(self) -> Self {
         let reasons = |state: usize| self.emits(state) == Emits::Reasoning;
