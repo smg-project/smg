@@ -41,11 +41,22 @@ fn drawn_in(
     }
 }
 
-/// The engine's second word of a pair's draws over lists of `rows`
+/// The engine's second word of a pair's draws over lists of `rows`, for
+/// a request that states `facts` under `cx`
 /// ([`Engine::pairs_drawn_over`]): in a decision that reads its records
 /// whole, then in one whose records rest.
+fn second_word_of(
+    engine: &Engine,
+    rows: [usize; 2],
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> [bool; 2] {
+    [false, true].map(|rests| engine.pairs_drawn_over(rests, rows, facts, cx))
+}
+
+/// [`second_word_of`] a request that states nothing beside its lists.
 fn second_word(engine: &Engine, rows: [usize; 2]) -> [bool; 2] {
-    [false, true].map(|rests| engine.pairs_drawn_over(rests, rows))
+    second_word_of(engine, rows, &facts(), &Constraints::default())
 }
 
 /// A host of `prefills` and `decodes` whose two sides pick of two.
@@ -164,6 +175,34 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     assert_eq!(second_word(engine, [8, 8]), [true, false]);
     assert_eq!(second_word(engine, [7, 8]), [false, false]);
     assert_eq!(second_word(engine, [8, 7]), [false, false]);
+    // The request's own words, the question's first line: a session key,
+    // a column of its own, named rows and a number beside no places are
+    // each told no at the second word, in either kind of decision. The
+    // question says the same no by itself.
+    let column = [crate::engine::AffinityFacts::default()];
+    let carried = RequestFacts {
+        affinity: &column,
+        ..facts()
+    };
+    let named = RequestFacts {
+        named: Some(crate::engine::AffinityRows::default()),
+        ..facts()
+    };
+    let numbered = Constraints {
+        target_worker: Some(1),
+        ..Constraints::default()
+    };
+    for (what, stated, cx) in [
+        ("a session key", keyed(), &plain),
+        ("a column of its own", carried, &plain),
+        ("named rows", named, &plain),
+        ("a number beside no places", facts(), &numbered),
+    ] {
+        let word = second_word_of(engine, [8, 8], &stated, cx);
+        assert_eq!(word, [false, false], "{what}");
+        let drawn = drawn_in(engine, &stated, &unsaid, [8, 8], false, cx);
+        assert!(!drawn, "{what}: the question's own no");
+    }
     let asked = |facts: &RequestFacts<'_>, rows, rests| {
         drawn_in(engine, facts, &unsaid, rows, rests, &plain)
     };
@@ -591,6 +630,69 @@ fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_p
             assert_eq!(written, 5, "{preset}: decided by its draws");
             let decision = host.decide(&turning, seed, None);
             assert_eq!(host.picked(&decision), (7, 7), "{preset}, seed {seed}");
+        }
+    }
+}
+
+/// A pair at rest whose host's admission refuses a place, under a picker
+/// whose draw is its pass's. The draw is asked, and its question of every
+/// place says no ahead of any record: the whole pass behind it writes
+/// every row of both lists once, at rest, and stamps each from the answer
+/// read for its place. No place is asked again, the refused place is no
+/// part of the pair, and the decision is the one a request decided whole
+/// from its start names.
+#[test]
+fn a_pair_at_rest_with_a_refused_place_is_decided_whole_and_asks_each_place_once() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let every_prefill: Vec<u32> = (0..8).collect();
+    for preset in ["random", "passthrough"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        // One prefill has no capacity; then the last decode has no room.
+        for (refused, full) in [(Some(3), None), (None, Some(7))] {
+            let gates = || Counted {
+                refused,
+                full,
+                ..Counted::default()
+            };
+            for seed in 0..64 {
+                let case = format!("{preset}, seed {seed}, {refused:?} and {full:?}");
+                // A first decision leaves each list's answer: the two
+                // stand, and the next decision's records rest.
+                assert!(host.decide(&OPEN, seed, None).pick().is_some());
+                let asked = gates();
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let decision = host.decide_vetoed(
+                    &asked,
+                    (seed, None),
+                    Constraints::default(),
+                    [None, None],
+                    UNMASKED,
+                );
+                let written = RECORDS_WRITTEN.with(Cell::get);
+                assert_eq!(asked.asked(), (8, 8), "{case}: a place is asked once");
+                assert_eq!(written, 16, "{case}: every row written once");
+                assert!(decision.pick().is_some(), "{case}: {decision:?}");
+                let (prefill, decode) = host.picked(&decision);
+                assert_ne!(Some(prefill), refused, "{case}: {decision:?}");
+                assert_ne!(Some(decode), full, "{case}: {decision:?}");
+                // The request decided whole from its start names the
+                // same pair.
+                let again = gates();
+                let whole = host.decide_vetoed(
+                    &again,
+                    (seed, None),
+                    Constraints::default(),
+                    [Some(&every_prefill), None],
+                    UNMASKED,
+                );
+                assert_eq!(
+                    again.asked(),
+                    (8, 8),
+                    "{case}: the whole pass asks each place"
+                );
+                assert_eq!(format!("{decision:?}"), format!("{whole:?}"), "{case}");
+            }
         }
     }
 }

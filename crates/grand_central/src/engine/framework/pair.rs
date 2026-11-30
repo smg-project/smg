@@ -22,8 +22,9 @@
 //! decision in which each side is asked by its draw.
 //! `Engine::pairs_drawn` says whether some binding's pair may be asked
 //! so, `Engine::pairs_drawn_over` whether one may in a decision of its
-//! kind over lists of their sizes, and `Engine::pair_drawn_for` whether
-//! the request's own may.
+//! kind over lists of their sizes for a request that states nothing a
+//! draw does not read, and `Engine::pair_drawn_for` whether the
+//! request's own may.
 //!
 //! This module is a child of the framework's because these functions read
 //! private fields of the engine and call private functions of that module
@@ -65,6 +66,20 @@ use crate::{
         pickers::target_of,
     },
 };
+
+/// Whether a request states what a pair asked by its draws does not read:
+/// a column of its own or named rows ([`carries_a_column`]), a number
+/// beside no places ([`counts_no_place`]), or a session key. One
+/// predicate with two callers, each on the request's facts and the
+/// decision's constraints: the first line of the engine's question of a
+/// pair's draws ([`Engine::pair_drawn_for`]), and the word a pair's
+/// decision asks ahead of the road to that question
+/// ([`Engine::pairs_drawn_over`]).
+#[cfg(feature = "in-process")]
+#[inline]
+fn states_more_than_its_lists(facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
+    carries_a_column(facts) || counts_no_place(cx) || !facts.session_key.is_none()
+}
 
 impl Engine {
     /// The `pd-pair` plan, and the pair half of `epd`: the prefill profile
@@ -866,27 +881,40 @@ impl Engine {
     }
 
     /// Whether some binding's pair may be asked by its draws in this kind
-    /// of decision over lists of `rows`: what a pair's decision asks
-    /// second, behind [`Self::pairs_drawn`]. `rests` says that the
-    /// decision's records rest: a pair whose draws are their passes' is
-    /// asked there alone, and a pick of two's where they are read whole.
-    /// Each list holds a pair's one floor of rows ([`WRITTEN_PAIR_FROM`]).
+    /// of decision over lists of `rows`, for this request: what a pair's
+    /// decision asks second, behind [`Self::pairs_drawn`]. `rests` says
+    /// that the decision's records rest: a pair whose draws are their
+    /// passes' is asked there alone, and a pick of two's where they are
+    /// read whole. Each list holds a pair's one floor of rows
+    /// ([`WRITTEN_PAIR_FROM`]). The request states nothing a draw does
+    /// not read ([`states_more_than_its_lists`]): no session key, no
+    /// column of its own or named rows, no number beside no places.
     ///
     /// The question behind this word ([`Self::pair_drawn_for`]) answers
-    /// the same no by itself, but behind the request's tests, the pool's
-    /// facts and its binding's lookup. So a pair of a kind no binding
-    /// draws in pays none of that: under a document whose pairs draw at
-    /// rest alone, one with a worker that is not available. Nor does a
-    /// pair under the floor.
+    /// the same no by itself, its first line by the same predicate. It
+    /// stands at the end of the road a decision lays for a draw: the
+    /// records' entry, the pool's facts and its binding's lookup. So a
+    /// pair of a kind no binding draws in pays none of that: under a
+    /// document whose pairs draw at rest alone, one with a worker that is
+    /// not available. Nor does a pair under the floor, nor a request with
+    /// a session key: a host's keyed requests, each of which the question
+    /// refuses.
     ///
     /// Out of line: no value of it lives in the pair's own function,
     /// which keeps a list's stamp loop in registers.
     #[cfg(feature = "in-process")]
     #[inline(never)]
-    pub(crate) fn pairs_drawn_over(&self, rests: bool, rows: [usize; 2]) -> bool {
+    pub(crate) fn pairs_drawn_over(
+        &self,
+        rests: bool,
+        rows: [usize; 2],
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> bool {
         self.pairs_drawn_in[usize::from(rests)]
             && rows[0] >= WRITTEN_PAIR_FROM
             && rows[1] >= WRITTEN_PAIR_FROM
+            && !states_more_than_its_lists(facts, cx)
     }
 
     /// Whether each side of a pair may be
@@ -911,7 +939,7 @@ impl Engine {
         rows: [usize; 2],
         cx: &Constraints<'_>,
     ) -> Option<PairDrawn<PASS>> {
-        if carries_a_column(facts) || counts_no_place(cx) || !facts.session_key.is_none() {
+        if states_more_than_its_lists(facts, cx) {
             return None;
         }
         let entry = self.pair_entry(facts.model)?;

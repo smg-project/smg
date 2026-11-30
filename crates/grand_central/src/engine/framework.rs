@@ -4059,8 +4059,8 @@ pub(crate) struct PairDrawn<const PASS: bool> {
 /// ([`DRAWS_TWO`]) is asked to draw before the pool's records are written
 /// ([`Engine::drawn_for`]), in a document whose every profile draws first
 /// under such a picker and keeps a row by the engine's one folded test of
-/// it (`RowTests`). Beside a profile of any other kind a pair's draw keeps
-/// [`DRAW_FROM`]: the least floor would have that profile's request
+/// it (`RowTests`). Beside a profile of any other kind a single request's
+/// draw keeps [`DRAW_FROM`]: the least floor would have that profile's request
 /// resolved twice over a small pool, and a filter the engine does not fold
 /// may refuse a row by a fact no word of the list says. A pool whose host
 /// lists its engines is not meant under `power-of-two`, which decides a
