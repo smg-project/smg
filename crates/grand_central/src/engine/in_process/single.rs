@@ -253,6 +253,59 @@ pub(super) fn alone_by(
     })
 }
 
+/// The short path of a call's request that was held, ahead of its first
+/// ask, to the workers its route's rule takes, and is plain but for their
+/// places ([`Made::held`]): the place in `members` of the worker picked
+/// among those at `places`, and the profile whose pick it is. `None` where
+/// the request takes the whole pass ([`decide`]), held to the places: one
+/// pick does not decide every request of the place of `model`, a worker of
+/// the list is not dialed on a wire the request states, or no worker at
+/// the places is eligible.
+///
+/// The pick is the crate's own rotation's alone: a request is held for it
+/// under that picker and under no other ([`Made::held`]). A host's own
+/// picker that takes turns keeps the whole decision, where its own `pick`
+/// turns: its pick among a set
+/// ([`Picker::pick_among`](crate::engine::Picker::pick_among)) may be the
+/// trait's default, which takes the first.
+///
+/// The pick is the pass a plain request's refused turn takes, over those
+/// places alone ([`Loaded::pick_held`]): the workers there that are
+/// eligible take turns by the rotation of their own set, and no turn of
+/// the list is taken. A whole decision held to the same places keeps the
+/// same workers and turns among them too. The place picked is answered as
+/// a plain request's is ([`alone`]).
+///
+/// At a place where a request's key decides ([`AloneAsks::SessionKey`],
+/// [`AloneAsks::RingKey`]) the whole pass decides: the hold is a picker's
+/// that takes turns, and such a place's one pick is a draw.
+///
+/// Out of line: a request that states no rule runs none of it.
+#[inline(never)]
+pub(super) fn alone_among(
+    own: Loaded<'_, '_>,
+    model: &str,
+    plain: Plain,
+    members: &PoolMembers,
+    places: &[u32],
+) -> Option<AlonePick> {
+    debug_assert_eq!(plain.phase, Phase::Single, "a single request's");
+    // The whole pass declines such a list by name.
+    if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
+        return None;
+    }
+    let spec = &own.document.spec;
+    let (profile, AloneAsks::Nothing) = members.alone(spec, model)? else {
+        return None;
+    };
+    let position = own.pick_held(profile, members, places, |state| state.eligible())?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: spec.generation(),
+    })
+}
+
 /// Whether the worker at the place `pick` names reads ready now
 /// ([`super::place::ready`]): the second read of it, behind the one that
 /// found it eligible, as a noted pick's target has at its walk. Under a

@@ -964,6 +964,35 @@ impl Loaded<'_, '_> {
         })
     }
 
+    /// One pick under `profile` among the workers of `members` at
+    /// `places`, ahead of a whole decision held to those places: the short
+    /// path of a call whose request was held to the workers its route's
+    /// rule takes ahead of its first ask ([`single::alone_among`]). The
+    /// places stand ascending, and one past the list's end names no
+    /// worker.
+    ///
+    /// It is the pass a plain request's refused turn takes, over those
+    /// places alone ([`among`]): each worker there is read once, and the
+    /// workers that pass `admits` take turns by the rotation of their own
+    /// set, in strict order. No turn of the list is taken, so none is
+    /// handed back where nobody passes: the whole decision behind it draws
+    /// no turn of a list whose places are stated.
+    #[inline]
+    pub(super) fn pick_held(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        places: &[u32],
+        admits: impl Fn(RoutingState) -> bool,
+    ) -> Option<usize> {
+        let picker = self.picker_of(profile)?;
+        let workers = &members.workers;
+        let listed = places
+            .iter()
+            .filter_map(|&at| Some((workers.get(at as usize)?, at)));
+        among_listed(picker, listed, admits)
+    }
+
     /// The draws of the assignment `random` over `members`, ahead of a
     /// whole decision: the short path of a request with no key, at a place
     /// whose sessions rule's assignment decides it and at a place whose
@@ -1143,8 +1172,10 @@ impl Loaded<'_, '_> {
     /// `late` is the request as the engine's own call made it, where that
     /// call asks ([`place::decide`]): the lookup that names a request's
     /// holders asks it for the block hashes its making left to the road
-    /// that reads them ([`Made::hashed_whole`]). A host's own maker hashes
-    /// its request itself and hands none.
+    /// that reads them ([`Made::hashed_whole`]), and the pass asks it
+    /// whether its call held it, ahead of its first ask, to the workers
+    /// its route's rule takes ([`Made::held`]). A host's own maker hashes
+    /// its request itself, holds no request so, and hands none.
     ///
     /// `plain` says what the request states where it is plain and its
     /// place is still to be asked ([`Self::placed_or`]). It is asked under
@@ -1453,8 +1484,11 @@ impl Loaded<'_, '_> {
     ///
     /// `plain` is asked once, ahead of the request's making: what the
     /// request states where it is plain ([`Plain`]). `None` asks no pick
-    /// for the request's place: the request is not plain, or its caller
-    /// asked that pick itself ahead of this pass and it kept nobody.
+    /// over the request's list: the request is not plain, or its caller
+    /// asked that pick itself ahead of this pass and it kept nobody. A
+    /// request its call held to the workers its route's rule takes is not
+    /// plain: `late` says so, and its one pick is among those workers
+    /// ([`Made::held`]).
     fn placed_or(
         self,
         maker: &impl LendsLists,
@@ -1469,45 +1503,58 @@ impl Loaded<'_, '_> {
         let mut picked = None;
         // The cell the pick asked, with the value it gave.
         let mut asked = None;
-        match (plain(), maker.workers()) {
+        // The place one pick decides, with the list's value it was picked
+        // over and what its request states.
+        let found = match (plain(), maker.workers()) {
             (Some(plain), WorkerLists::Single(lent)) if plain.phase == Phase::Single => {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);
                 asked = Some((lent.cell, members));
-                if let Some(pick) = single::alone(self, maker, plain, members) {
-                    // No stage takes a word of the request and the
-                    // document keeps no sample: the place is the whole
-                    // answer.
-                    let document = self.document;
-                    if !document.leases_or_samples {
-                        return Ok(Some(pick));
-                    }
-                    // A document that keeps a sample and takes no word: the
-                    // place is the whole answer all the same, counted
-                    // toward the thread's next sample behind the pick.
-                    if !document.hears_leases() {
-                        sample::place(self, maker, pick, members, clock);
-                        return Ok(Some(pick));
-                    }
-                    // The session table alone takes a word, and it has none
-                    // for the pick, made under a binding that states no
-                    // rule or for a request that states no key of its
-                    // rule: the place is the whole answer where its worker
-                    // reads ready a second time, as a noted pick's target
-                    // is read at its walk. A worker that turned not ready
-                    // behind the pick is noted.
-                    if !document.hears_leases_of(SessionVerdict::None)
-                        && single::still_ready(pick, members)
-                    {
-                        if document.samples {
-                            sample::place(self, maker, pick, members, clock);
-                        }
-                        return Ok(Some(pick));
-                    }
-                    picked = Some((pick, members, plain));
-                }
+                single::alone(self, maker, plain, members).map(|pick| (pick, members, plain))
             }
-            _ => {}
+            // A call's request that was held ahead of its first ask to the
+            // workers its route's rule takes, and is plain but for their
+            // places ([`Made::held`]): its pick is among those workers. A
+            // host's own maker hands no such request.
+            (None, WorkerLists::Single(lent)) => match late.and_then(Made::held) {
+                Some((plain, places)) if plain.phase == Phase::Single => {
+                    let members = self.members_of(lent);
+                    asked = Some((lent.cell, members));
+                    let pick = single::alone_among(self, maker.model(), plain, members, places);
+                    pick.map(|pick| (pick, members, plain))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((pick, members, plain)) = found {
+            // No stage takes a word of the request and the document keeps
+            // no sample: the place is the whole answer.
+            let document = self.document;
+            if !document.leases_or_samples {
+                return Ok(Some(pick));
+            }
+            // A document that keeps a sample and takes no word: the place
+            // is the whole answer all the same, counted toward the thread's
+            // next sample behind the pick.
+            if !document.hears_leases() {
+                sample::place(self, maker, pick, members, clock);
+                return Ok(Some(pick));
+            }
+            // The session table alone takes a word, and it has none for the
+            // pick, made under a binding that states no rule or for a
+            // request that states no key of its rule: the place is the
+            // whole answer where its worker reads ready a second time, as a
+            // noted pick's target is read at its walk. A worker that turned
+            // not ready behind the pick is noted.
+            if !document.hears_leases_of(SessionVerdict::None) && single::still_ready(pick, members)
+            {
+                if document.samples {
+                    sample::place(self, maker, pick, members, clock);
+                }
+                return Ok(Some(pick));
+            }
+            picked = Some((pick, members, plain));
         }
         let now = clock();
         if let Some((pick, members, plain)) = picked {
@@ -1793,10 +1840,24 @@ fn among(
     workers: &[Arc<dyn Worker>],
     admits: impl Fn(RoutingState) -> bool,
 ) -> Option<usize> {
+    among_listed(picker, workers.iter().zip(0u32..), admits)
+}
+
+/// [`among`] over the workers `listed` hands, each with its place in its
+/// list, in the list's order: every worker of a list, or the workers at
+/// the places a call is held to ([`Loaded::pick_held`]). The set is named
+/// by the workers that pass and by nothing of how they were listed: one
+/// set of workers turns one rotation, whichever of the two listed it.
+#[inline(always)]
+fn among_listed<'w>(
+    picker: &dyn Picker,
+    listed: impl Iterator<Item = (&'w Arc<dyn Worker>, u32)>,
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
     let pass = |passed: &mut Vec<u32>| {
         passed.clear();
         let mut set = FxHasher::default();
-        for (worker, at) in workers.iter().zip(0u32..) {
+        for (worker, at) in listed {
             if admits(worker.routing_state()) {
                 passed.push(at);
                 set.write_usize(Arc::as_ptr(worker).addr());
