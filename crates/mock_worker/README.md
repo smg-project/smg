@@ -205,6 +205,16 @@ when `HealthCheck` answers healthy (`POST /admin/serving/{port}` flips both),
 any other name is unknown; the gateway detects a worker's runtime by the
 scheduler service that answers its health check, so a worker serves one.
 
+A request's adapter selector (`lora_id`) on the SGLang wire is held to the
+adapters the worker's server args state, by the two entries the engine reads
+from its own: where they hold a boolean `enable_lora` (the admin API's info
+patch, `/admin/info/{port}`, states one), `false` refuses every selector and
+`true` passes the `lora_name` or the `lora_id` of an entry of `lora_paths`
+and refuses every other, `INVALID_ARGUMENT` with the engine's text behind the
+mock's `mock-worker: ` prefix, ahead of the request's media batches. A worker
+that states no `enable_lora` serves every selector, where an engine with no
+adapters refuses them all; no answer differs by its adapter.
+
 **ZMQ** (`--zmq-handshake <ipc://…> --zmq-count N [--zmq-start-index I]`):
 mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
