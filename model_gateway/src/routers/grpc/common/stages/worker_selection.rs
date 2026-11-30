@@ -4041,12 +4041,14 @@ impl SelectionBench {
 }
 
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/thinking_budget.rs"]
+mod thinking_budget;
+
+#[cfg(test)]
 mod tests {
     mod hints;
     mod lora;
     mod rank;
-    #[path = "../../../../../../../tests/unit/routers/grpc/common/stages/worker_selection/thinking_budget.rs"]
-    mod thinking_budget;
 
     use std::{
         collections::HashMap,
@@ -5536,7 +5538,7 @@ mod tests {
     }
 
     /// The retained plan of a retry: one tokenized request carrying `ids`.
-    fn retained_plan(ids: &[u32]) -> ExecutionPlan {
+    pub(super) fn retained_plan(ids: &[u32]) -> ExecutionPlan {
         ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Vllm(
             Box::new(vllm::GenerateRequest {
                 request_id: "retained".to_string(),
@@ -13143,7 +13145,10 @@ mod tests {
 
     /// A generate request's context, tokenized, accepted by the gateway at
     /// `accepted` (or carrying no stamp at all).
-    fn prepared_ctx(registry: Arc<WorkerRegistry>, accepted: Option<Instant>) -> RequestContext {
+    pub(super) fn prepared_ctx(
+        registry: Arc<WorkerRegistry>,
+        accepted: Option<Instant>,
+    ) -> RequestContext {
         let body = serde_json::json!({"model": "test-model", "text": "Hello"});
         prepared_ctx_of(registry, accepted, body)
     }
@@ -13376,7 +13381,7 @@ mod tests {
     const NO_VISION_ENCODER: &[(&str, &str)] =
         &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "false")];
     const VISION_ENCODER: &[(&str, &str)] = &[(smg_worker::labels::SUPPORTS_VISION_LABEL, "true")];
-    const UNLABELED: &[(&str, &str)] = &[];
+    pub(super) const UNLABELED: &[(&str, &str)] = &[];
 
     /// A gRPC worker of `worker_type`, with `labels`.
     fn labeled_worker(
