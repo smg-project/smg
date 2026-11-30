@@ -1970,6 +1970,57 @@ async fn a_chat_stream_whose_client_left_before_its_last_frame_settles_the_engin
     assert_eq!(backend.closes(), 0);
 }
 
+/// The other side of the engine's end: of two choices only the first has
+/// its `Complete` when the client leaves. The failed read returns as it
+/// did and nothing is settled or closed: the engine still generates the
+/// second choice, and the stream is not marked completed.
+#[tokio::test]
+async fn a_chat_stream_whose_client_left_before_every_choice_ended_settles_nothing() {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "eof-test", "messages": [], "n": 2, "stream": true,
+        "stream_options": {"include_usage": true},
+    }))
+    .expect("chat request");
+    let (release, gate) = oneshot::channel();
+    let mut opening = choice_frames(0, &["hi"], SETTLED);
+    // The first choice's `Complete` and a delta of the second come together,
+    // behind the gate; the second choice's `Complete` never comes.
+    let mut rest = opening.split_off(1);
+    rest.extend(choice_frames(1, &["yo"], SETTLED).into_iter().take(1));
+    let (stream, server) = gated_stream(opening, gate, rest, "0").await;
+    let (tx, mut rx) = sse_channel();
+    let (handle, backend) = RecordingBackend::reservation();
+    let processor = processor(false);
+    let streamed = processor.process_streaming_chunks(
+        stream,
+        dispatch(),
+        tokenizer(),
+        (None, None, false, false, false),
+        ChatResponseSpec::from(&request),
+        &tx,
+        Some(handle),
+    );
+    let client = async {
+        let first = rx.recv().await.expect("the first chunk reaches the client");
+        assert!(first.is_ok(), "{first:?}");
+        drop(rx);
+        release.send(()).expect("the gate is waited on");
+    };
+    // Bounded, as the cases above.
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(streamed, client)
+    })
+    .await
+    .expect("the stream and its client end");
+    server.abort();
+    assert!(
+        result.is_err(),
+        "the send fails on the closed sender: {result:?}"
+    );
+    assert!(backend.settlements().is_empty());
+    assert_eq!(backend.closes(), 0);
+}
+
 /// The same two paths over the stream as production reads it, watched for
 /// the client's leaving (`until_client_gone`): the client's drop ends the
 /// read before the engine's `Complete`, so the path sends nothing more and
