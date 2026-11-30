@@ -244,10 +244,9 @@ impl InklingImageProcessor {
         let table: [[[E; N]; 256]; 3] =
             std::array::from_fn(|c| std::array::from_fn(|byte| level(byte as f32, c)));
         let (pixels, _) = raw.as_chunks::<3>();
-        // One row of a patch, as cells: the row's pixels on the image, then
-        // padding. It is filled in place and appended whole, so the output
-        // grows once a row, not once a pixel.
-        let mut row = vec![pad_norm; self.patch_size];
+        // One row of padding cells: the tail of a patch's row behind the
+        // image's pixels, and every row of a patch below the image.
+        let pad_row = vec![pad_norm; self.patch_size];
 
         for patch_idx in 0..height.div_ceil(self.patch_size) * npw {
             let patch_y = patch_idx / npw;
@@ -259,23 +258,30 @@ impl InklingImageProcessor {
             // The patch's columns that lie on the image: a run of its pixels
             // at the head of the row; the cells behind the run are padding.
             let columns = x_base.min(width)..(x_base + self.patch_size).min(width);
-            row[columns.len()..].fill(pad_norm);
             for iy in y_base..y_base + self.patch_size {
-                if iy < height {
-                    let on_image = &pixels[iy * width..][columns.clone()];
-                    for (cell, pixel) in row.iter_mut().zip(on_image) {
-                        *cell = [
-                            table[0][usize::from(pixel[0])],
-                            table[1][usize::from(pixel[1])],
-                            table[2][usize::from(pixel[2])],
-                        ];
-                    }
-                } else if iy == height {
-                    // The first row below the image: it and every row of
-                    // the patch below it are padding.
-                    row.fill(pad_norm);
-                }
-                output.extend_from_slice(row.as_flattened().as_flattened());
+                // A row below the image holds no pixel: it is padding whole.
+                let on_image: &[[u8; 3]] = if iy < height {
+                    &pixels[iy * width..][columns.clone()]
+                } else {
+                    &[]
+                };
+                // The row goes into its place in the output with no buffer
+                // between: the cells of its pixels by an iterator of exact
+                // length, each byte stored once, then its padding.
+                output.extend(
+                    on_image
+                        .iter()
+                        .flat_map(|pixel| {
+                            [
+                                table[0][usize::from(pixel[0])],
+                                table[1][usize::from(pixel[1])],
+                                table[2][usize::from(pixel[2])],
+                            ]
+                        })
+                        .flatten(),
+                );
+                let pad_cells = self.patch_size - on_image.len();
+                output.extend_from_slice(pad_row[..pad_cells].as_flattened().as_flattened());
             }
 
             let single_temporal_patch_len = N * self.patch_size * self.patch_size * 3;

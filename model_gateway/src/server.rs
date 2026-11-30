@@ -4041,8 +4041,9 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::HeaderName::from_static("tracestate"),
             ])
             // The request id under both of its names, the echoed trace
-            // context, the document routes' ETag and revision, and the code
-            // of a gateway error, readable by browser clients.
+            // context, the document routes' ETag and revision, the code of
+            // a gateway error and the back-off of a shed answer, readable by
+            // browser clients.
             .expose_headers([
                 http::header::HeaderName::from_static("x-request-id"),
                 http::header::HeaderName::from_static("request-id"),
@@ -4051,6 +4052,7 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::ETAG,
                 rate_limit_document::REVISION_HEADER,
                 http::header::HeaderName::from_static("x-smg-error-code"),
+                http::header::RETRY_AFTER,
             ])
     };
 
@@ -5902,6 +5904,46 @@ mod tests {
                 .split(',')
                 .any(|value| value.trim().eq_ignore_ascii_case(code_header)),
             "{code_header} is not exposed: {exposed}"
+        );
+    }
+
+    /// A browser client under a named origin can read how long to back off
+    /// from a shed answer: the answer carries `Retry-After`, and the listed
+    /// policy exposes that header.
+    #[tokio::test]
+    async fn configured_cors_exposes_retry_after() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        use crate::middleware::scheduler::SchedulerError;
+
+        let app = Router::new()
+            .route("/v1/messages", post(|| async { SchedulerError::QueueFull }))
+            .layer(
+                create_cors_layer(vec!["https://client.example".into()])
+                    .expect("a configured origin list attaches the layer"),
+            );
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("origin", "https://client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        assert!(
+            exposed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case("retry-after")),
+            "Retry-After is not exposed: {exposed}"
         );
     }
 
