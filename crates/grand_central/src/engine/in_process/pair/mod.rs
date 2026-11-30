@@ -792,6 +792,14 @@ impl<'a> PairLists<'a> {
                     decode_live = live.counted_under(decode_key);
                 }
             }
+            // No call of the host stands between the word's read
+            // ([`Live::rested_where`]) and this write of the rows: at rest
+            // that stretch is the engine's own code, which no host's call
+            // lengthens. A call that must stand there reads the word again
+            // behind it, as the draw's admission does above and as an
+            // encode request's does for its encoders
+            // ([`Live::stands_still`]).
+            //
             // The decode asked again reads one prefill, the held one.
             let (prefills, prefill_facts) = match held {
                 Some(held) => held_prefill(prefill_records, workers, &live, held, prefills),
