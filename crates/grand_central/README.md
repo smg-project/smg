@@ -191,5 +191,6 @@ A host can add stages of its own in three ways:
 - A `canary` on a pair or in the standalone service. A `canary` by `tenants` in an SMG gateway too: the gateway states no request's tenant yet.
 - A `canary` in a spec that matches on a prompt size, a header, a tenant or a priority.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
+- A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

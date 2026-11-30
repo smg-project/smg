@@ -109,7 +109,7 @@ Some fields have rules of their own:
 
 - **`headers`.** The order matters: the wire names a header by its position in this list. Seven names are denied: `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key` and `x-goog-api-key`. An embedded host's validation can deny more.
 - **`block_size`.** It applies when a token request gives no block size. Omitted, the prefix stages fall back to 16. A text request states its own window, in bytes. Where the engine hashes the text itself, that window is four bytes for each token of the block size.
-- **`boundaries`.** A `hash` index entry requires at least one. Where a `consistent-hash` scorer sets `prefix_tokens`, that depth and every boundary must hold one whole block at least and `max_block_hashes` whole blocks at most.
+- **`boundaries`.** A `hash` index entry requires at least one. Where a `consistent-hash` scorer sets `prefix_tokens`, that depth and every boundary must hold one whole block at least and `max_block_hashes` whole blocks at most. A host that lends its ring may hold neither: see [extending](extending.md#what-a-host-says-on-its-catalog).
 - **`labels`.** A label is `key` or `key=value`, with no empty side.
 - **`engines`.** A family is a runtime, named as the worker crate names it. The standalone controller reads a registered runtime that way. An entry in another spelling names no worker. Unless the list holds that crate's name too, the runtime's workers read position 0, and `smg_grand_central_members_outside_list` counts them.
 

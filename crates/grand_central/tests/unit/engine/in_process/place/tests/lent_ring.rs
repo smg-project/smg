@@ -840,6 +840,26 @@ fn an_epd_models_prefill_is_answered_for_its_decode_profile_on_a_lent_ring() {
 /// past it, and a text.
 #[test]
 fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
+    places_hold_beside(&StageRegistry::builtin(), &[8, 32, 64]);
+}
+
+/// A host that lends its ring says so in its catalog, and its settings
+/// bind a prefix ring beside every block size: blocks of 48 and 100, which
+/// a depth of 256 tokens ends on no whole block of, and blocks of 512,
+/// which it holds none of. Over that catalog each of those gateways
+/// places its requests on the lent ring as beside blocks of 16, decision
+/// for decision, single requests and pairs.
+#[test]
+fn a_host_that_lends_its_ring_places_alike_beside_any_block_size() {
+    let lending = StageRegistry::builtin().lending_rings();
+    places_hold_beside(&lending, &[8, 32, 64, 48, 100, 512]);
+}
+
+/// The places of the two cases above. A pair gateway of one router, whose
+/// settings are asked over `stages` and whose document is validated over
+/// it, sends each prompt to one worker beside blocks of each of `sizes`
+/// and beside blocks of 16.
+fn places_hold_beside(stages: &StageRegistry, sizes: &[usize]) {
     use crate::document::{ModeSettings, PolicySettings, RoutingSettings};
 
     let sized = |blocks: usize| {
@@ -867,10 +887,11 @@ fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
             },
             ..RoutingSettings::default()
         };
-        let document = settings.policy_document();
+        let document = settings.policy_document_in(stages);
         let document = document.expect("the settings' document");
         assert_eq!(document.bindings.len(), 2, "blocks of {blocks}");
-        hosted(engine_of(&document))
+        let applied = AppliedSpec::validate_in(&document, stages, &[]);
+        hosted(InProcess::new(applied.expect("the document validates")))
     };
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
@@ -931,7 +952,7 @@ fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
         own_singles.iter().any(|&worker| worker != first),
         "{own_singles:?}"
     );
-    for blocks in [8, 32, 64] {
+    for &blocks in sizes {
         assert_eq!(singles(blocks), own_singles, "blocks of {blocks}");
         assert_eq!(pairs(blocks), own_pairs, "blocks of {blocks}");
     }

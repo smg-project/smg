@@ -347,20 +347,22 @@ The document plans the mode's own sides alone, with no single request, in other 
 them:
 
 - The main policy states a setting that no document says.
-- In a gateway of one router, or in the encode mode of many routers, a policy of one of the two
-  families (the mode's own sides, the single requests) names a block size and a policy of the
-  other places by a prefix ring whose key that size would end at another token. The ring's
-  depth, or a cache boundary of the view, then does not end on a whole block of the size (blocks
-  of 48 or 100 under a depth of 256 tokens), holds no such block (blocks of 512), or holds more
-  of them than a request carries. Beside a size that each of those depths ends on (8, 32 or 64
-  under 256 tokens) the ring counts its key in that size, and the document binds both families.
+- Asked by a host that lends no ring (below), the settings of one router and of the encode mode
+  of many routers: a policy of one of the two families (the mode's own sides, the single
+  requests) names a block size and a policy of the other places by a prefix ring whose key that
+  size would end at another token. The ring's depth, or a cache boundary of the view, then does
+  not end on a whole block of the size (blocks of 48 or 100 under a depth of 256 tokens), holds
+  no such block (blocks of 512), or holds more of them than a request carries. Beside a size
+  that each of those depths ends on (8, 32 or 64 under 256 tokens) the ring counts its key in
+  that size, and the document binds both families. A gateway lends its ring, and leaves no
+  family out for a ring's sake.
 - In the encode mode of many routers, the controller's check refuses the document of both
-  families, whatever it refuses. Two such main policies: one that places by a prefix ring the
-  view carries no block for (its depth, or any cache boundary of the view, holds no whole block
-  of the view's size or more blocks than a request carries), and one that sets what the build
-  does not run. The mode's own document is checked where it is applied, and its refusal still
-  ends a start: sides that state no policy run the main one, except an encode side, which is
-  placed by consistent hashing.
+  families, whatever it refuses. One such main policy sets what the build does not run. Under a
+  host that lends no ring another places by a prefix ring the view carries no block for: its
+  depth, or any cache boundary of the view, holds no whole block of the view's size or more
+  blocks than a request carries. The mode's own document is checked where it is applied, and its
+  refusal still ends a start: sides that state no policy run the main one, except an encode
+  side, which is placed by consistent hashing.
 
 A request of the family left out is then refused: the token count in a gateway of one router,
 each single request in a gateway of many routers.
@@ -387,6 +389,32 @@ where each of those depths holds no more blocks of it than a request carries
 the check refuses it as it did. A size a policy names is never turned: beside `cache_aware` a
 ring under one block stands as it stood, and the size's own flag at the ring's depth
 (`--block-size 8`) binds both.
+
+A host that lends its ring to every request a ring places says so in its stage catalog
+(`StageRegistry::lending_rings`). A lent ring keys a prompt by its head, cut in tokens, and reads
+no block. So over that catalog the check holds a prefix ring to no block, in its depth or in a
+cache boundary, where the lent ring places the ring's profile. It places a profile whose scorers
+read a ring at one depth and which no binding names as a shadow. Any other profile keys by its own
+blocks, and the check holds its rings to them as it does over any catalog. The settings write one
+ring a profile at most and name no shadow. So they write a prefix ring beside any block size, and
+both families are bound. A gateway says the word at the one place that makes its catalog. Every
+document it checks is checked over that catalog: its start's, a worker label's and the launcher's
+print. It lends the ring on every road to the engine: a single request, a pair, three sides, a
+later attempt and a decode asked again. A library host that says no word is answered as it was,
+and so is a controller, which keeps its own ring.
+
+The print is therefore a gateway's own document. A controller's check refuses a ring of it whose
+depth holds no whole block of the size: 256 tokens under `--block-size 512`. It keys short a ring
+whose depth ends on no whole block: under `--block-size 100` the key ends at token 200. A depth
+of whole blocks of the size suits both hosts.
+
+The word has a price where it is not kept. A request that comes with no ring is placed on the
+stage's own ring, which counts in blocks. Under a depth that holds no whole block it has no key,
+and the profile's next stage places it. The engine lends a shadow the ring by its live profile's
+word alone: beside a live profile that reads the ring by another place, a shadow is placed on its
+own ring. So the check holds a shadow's ring to whole blocks, by the shadow's name alone. It
+compares no two profiles: a shadow at its live profile's own depth is held too, though the engine
+would lend it the ring.
 
 A user may supply a document instead. Both launchers refuse beside it, by name, each routing flag
 that the document replaces. The command line refuses such a flag where it was typed, even at its
@@ -2390,7 +2418,9 @@ routing places each side by its own.
 
 The settings still refuse three pairs:
 
-- `manual` on one side with the override on the other, which needs two rules on one binding;
+- `manual` on one side with the override on the other, which needs two rules on one binding. The
+  refusal names three ways out: `manual` on both sides, `consistent_hashing` in its place, or the
+  override off;
 - `manual` on both sides under settings that differ as written: the two sides name two values, and
   the document holds one for every side;
 - `manual` or `consistent_hashing` on one side with `prefix_hash` on the other, where the
@@ -3876,7 +3906,7 @@ The bar for that change:
 |---|---|
 | `--grand-central on\|off` | who decides, for the whole process; default `off` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
-| `--print-policy-spec` | print the document the routing flags mean, and exit |
+| `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
 
 They came back with the change (decision 9). No released version has them.
 
@@ -5008,6 +5038,10 @@ Option (a) in full:
   classic and the lender both call.
 - **A controller.** A controller has no classic ring to be lent: until (b) it keeps its own ring
   and places a routing key on another worker than a gateway would.
+- **The word.** A host that lends its ring to every request a ring places says so in its stage
+  catalog (`StageRegistry::lending_rings`). Its check and its settings then hold a prefix ring
+  to no block size where the lent ring places the ring's profile (section 3.3). A gateway says
+  the word. A controller does not.
 
 **Recommendation: (a) now, (b) with the controller's switch.** Not (c). Work on (a) is on main in
 the crate and in the gateway: the gateway lends the ring it keeps, for a key's own text and for a

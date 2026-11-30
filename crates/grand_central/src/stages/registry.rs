@@ -433,6 +433,9 @@ pub struct StageRegistry {
     /// Whether the host states each request's priority band
     /// ([`Self::stating_priorities`]).
     states_priorities: bool,
+    /// Whether the host lends its hash ring to every request a ring
+    /// places ([`Self::lending_rings`]).
+    lends_rings: bool,
     /// Whether the host makes the lifecycle's calls by the decision in its
     /// own hand. The standalone controller does not: it tells a lease's
     /// words off a file of leases, at its gateways' word. Such a file
@@ -498,6 +501,7 @@ impl StageRegistry {
             plugins: Vec::new(),
             states_tenants: false,
             states_priorities: false,
+            lends_rings: false,
             lifecycle: true,
             names_profiles: false,
             judge: None,
@@ -549,6 +553,50 @@ impl StageRegistry {
     /// Whether the host states each request's priority band.
     pub(crate) fn states_priorities(&self) -> bool {
         self.states_priorities
+    }
+
+    /// The catalog of a host that lends its hash ring to every request a
+    /// ring places. The host owes one thing for the word: a request whose
+    /// profile places by a ring carries the host's ring and its place on
+    /// it (`PlaceRequest::ring`, or [`RequestFacts::ring`] with its places
+    /// where the host makes the facts itself). The prefix form of the ring
+    /// then keys a prompt by its heads, cut in tokens, and reads no block.
+    ///
+    /// Over this catalog the validator holds no prefix depth to the view's
+    /// blocks in a profile the lent ring places: each scorer of the
+    /// profile that reads a ring is of the prefix form at one depth, and
+    /// no binding names the profile as a shadow. There it takes a depth
+    /// or a boundary that holds no whole block of the view's size, and one
+    /// past the blocks a request carries. Any other profile keys by its
+    /// own blocks: one whose rings are cut at two depths is stated no
+    /// place, and a shadow is lent none beside a live profile of another
+    /// depth. The validator holds such a profile's depths to the blocks,
+    /// as it holds every profile's over any other catalog: a ring that
+    /// counts in blocks has no key at such a depth. It holds a shadow by
+    /// its name alone and compares no two profiles: a shadow at its live
+    /// profile's own depth is held too, though the engine would lend it
+    /// the ring. The routing settings read the same word
+    /// ([`RoutingSettings::policy_document_in`]): under it a prefix ring
+    /// stands beside any block size another policy names.
+    ///
+    /// The price of a word not kept: a request that comes with no ring is
+    /// placed on the stage's own, which counts in blocks. Under a depth
+    /// that holds no whole block it has no key, and the profile's next
+    /// stage places it. A controller keeps its own ring, and its catalog
+    /// does not say the word.
+    ///
+    /// [`RequestFacts::ring`]: crate::engine::RequestFacts::ring
+    /// [`RoutingSettings::policy_document_in`]: crate::document::RoutingSettings::policy_document_in
+    #[must_use]
+    pub fn lending_rings(mut self) -> Self {
+        self.lends_rings = true;
+        self
+    }
+
+    /// Whether the host lends its hash ring to every request a ring
+    /// places.
+    pub(crate) fn lends_rings(&self) -> bool {
+        self.lends_rings
     }
 
     /// The catalog of a host that judges a document itself, ahead of the
@@ -927,9 +975,9 @@ fn find<'a, T: ?Sized, B, F>(
 
 /// The names by kind, the plugins' names, what the host says of itself, and
 /// the table's number. The host says whether it states a request's tenant
-/// and its priority band, whether it makes the lifecycle's calls and
-/// whether it hands the engine a profile's name. A factory has nothing to
-/// print.
+/// and its priority band, whether it lends its ring, whether it makes the
+/// lifecycle's calls and whether it hands the engine a profile's name. A
+/// factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -939,6 +987,7 @@ impl fmt::Debug for StageRegistry {
             .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
+            .field("lends_rings", &self.lends_rings)
             .field("lifecycle", &self.lifecycle)
             .field("names_profiles", &self.names_profiles)
             .field("judged", &self.judge.is_some())

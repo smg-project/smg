@@ -35,7 +35,7 @@ pub(super) fn sized(blocks: usize, boundaries: &[usize]) -> PolicySettings {
 /// which names the size, or it is the two sides' beside that main policy:
 /// in a pair of one router over HTTP, whose token count is the single
 /// request, and in the encode mode of many routers over each wire.
-fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
+pub(super) fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
     let ring = || ring(256, &[]);
     let sized = || sized(blocks, &[]);
     let encode_mode = |sides: PolicySettings| ModeSettings::EncodePrefillDecode {
@@ -82,7 +82,7 @@ fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
 fn two_families_refused(settings: &RoutingSettings) -> String {
     let planned = both_families(settings).expect("a plan of the settings");
     let both = planned.expect("a plan of two families");
-    let refusal = written(settings, both).expect_err("no document of both");
+    let refusal = written(settings, both, LENDS_NO_RING).expect_err("no document of both");
     refusal.to_string()
 }
 
