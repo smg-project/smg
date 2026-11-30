@@ -236,6 +236,23 @@ class ShardTableTests(unittest.TestCase):
         # Only that file: the rest of the gateway changes no test of the shard.
         self.assertFalse(filter_matches(filters["rust-kv"], "model_gateway/src/lib.rs"))
 
+    def test_the_kv_filter_covers_the_gate_files_the_grand_central_crates_page_test_reads(self):
+        # Grand Central's page test holds its benchmarks page's table of
+        # gates to the gate files, read from this folder by path: a change
+        # there can change its result, so it runs the kv shard.
+        folder = ".github/bench-gates"
+        case = REPO / "crates" / "grand_central" / "tests" / "readme_cases" / "benchmarks.rs"
+        self.assertIn(f'"../../{folder}"', case.read_text())
+        filters = path_filters()
+        gates = sorted((REPO / folder).glob("*.toml"))
+        self.assertTrue(gates, folder)
+        for gate in gates:
+            path = f"{folder}/{gate.name}"
+            self.assertTrue(filter_matches(filters["rust-kv"], path), path)
+        # Only that folder: a benchmark workflow's change runs no test of the shard.
+        workflow = ".github/workflows/benchmark-policy-store.yml"
+        self.assertFalse(filter_matches(filters["rust-kv"], workflow))
+
     def test_the_gateway_filter_covers_the_sources_its_integration_tests_read(self):
         # The metrics catalogue test walks these roots for recorder and family
         # names, and the dashboard test reads the chart: a change there can
