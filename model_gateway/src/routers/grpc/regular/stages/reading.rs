@@ -33,7 +33,7 @@ use crate::{
                 self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
                 ToolConstraint,
             },
-            utils::{self, Names},
+            utils::{self, ForcedCalls, Names},
         },
     },
 };
@@ -108,10 +108,19 @@ pub(crate) struct Prepared {
 /// forced call's JSON (`regular::symphony::assign_for`). Where no table reads
 /// at all the legacy parsers answer for themselves: a reasoning parser that
 /// needs its control tokens, for a request that separates the reasoning.
+/// `kept` is what the prepared set of `tools` keeps for its forced calls,
+/// where the template's preparation handed it for that very list
+/// (`utils::prepared_tools`): the table's tag of a forced call is read there
+/// and kept there, and a list no template rendered has none.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the ask, the tools and their kept set, the prompt, and what the answer is read with"
+)]
 pub(crate) fn prepare(
     ctx: &RequestContext,
     asks: Asks<'_>,
     tools: &[Tool],
+    kept: Option<&ForcedCalls>,
     processed_text: &str,
     switch: bool,
     tokenizer: &Arc<dyn Tokenizer>,
@@ -160,6 +169,7 @@ pub(crate) fn prepare(
             read,
             asks,
             tools,
+            kept,
             reasoning,
             thought_closed,
             labels.grammar_start,
@@ -637,6 +647,7 @@ mod tests {
             &read,
             asks,
             &[],
+            None,
             true,
             false,
             symphony::grammar_start_of(&[]),
@@ -771,6 +782,7 @@ mod tests {
             &read,
             asks,
             &narrowed,
+            None,
             true,
             false,
             symphony::grammar_start_of(&[]),
@@ -1145,6 +1157,7 @@ mod tests {
                 &ctx,
                 Asks::Chat(&chat),
                 &tools,
+                None,
                 PROMPT,
                 true,
                 &tokenizer,
@@ -1201,6 +1214,7 @@ mod tests {
                     &ctx,
                     Asks::Chat(&chat),
                     &tools,
+                    None,
                     PROMPT,
                     true,
                     &tokenizer,
@@ -1304,6 +1318,7 @@ mod tests {
                 &ctx,
                 Asks::Chat(&chat),
                 &tools,
+                None,
                 PROMPT,
                 true,
                 &tokenizer,
@@ -1392,6 +1407,7 @@ mod tests {
                 &ctx,
                 Asks::Chat(&chat),
                 &tools,
+                None,
                 THINKING,
                 false,
                 &tokenizer,
@@ -1443,6 +1459,7 @@ mod tests {
                     ctx,
                     Asks::Chat(&chat),
                     &tools,
+                    None,
                     prompt,
                     switch,
                     &tokenizer,
@@ -1523,6 +1540,7 @@ mod tests {
                     &ctx,
                     Asks::Chat(&chat),
                     &tools,
+                    None,
                     CLOSED,
                     switch,
                     &tokenizer,
@@ -1622,9 +1640,10 @@ mod tests {
                 };
                 ctx.state.parser = Some(ParserChoice::Symphony);
                 ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
-                let prepared = prepare(&ctx, *asks, tools, CLOSED, switch, &tokenizer, "test")
-                    .map_err(|response| response.status())
-                    .expect("nothing refused");
+                let prepared =
+                    prepare(&ctx, *asks, tools, None, CLOSED, switch, &tokenizer, "test")
+                        .map_err(|response| response.status())
+                        .expect("nothing refused");
                 ctx.state.parser_names = Some(prepared.names);
                 ctx.state.prompt_thought = Some(prepared.prompt_thought);
                 let decision = reasoning_decision(&ctx, SERVED, CLOSED, |_| switch);
@@ -1760,6 +1779,7 @@ mod tests {
                 &ctx,
                 Asks::Chat(&chat),
                 &tools,
+                None,
                 THINKING,
                 false,
                 &tokenizer,
@@ -1853,6 +1873,7 @@ mod tests {
                 &ctx,
                 Asks::Chat(&chat),
                 &[],
+                None,
                 THINKING,
                 false,
                 &tokenizer,
@@ -1899,5 +1920,187 @@ mod tests {
             .remove_by_url("grpc://engine-2:50051");
         assert_eq!(table(), None, "the mark leaves with the worker");
         assert_eq!(kept(), None);
+    }
+
+    /// A forced call's constraint kept with its tools' prepared set (`utils::prepared_tools`)
+    /// is read only by a request the model's workers start the same way: once a worker joins
+    /// and the workers no longer name one start together, the next request of the same tools
+    /// builds its own and keeps it beside the first, and every request reads what a gateway
+    /// that keeps nothing gives it.
+    #[test]
+    fn a_kept_forced_call_is_not_read_once_the_models_workers_start_the_grammar_elsewhere() {
+        use ::symphony::grammar::GrammarStart;
+
+        use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+        let _serial = PREPARED_TOOLS_SERIAL
+            .lock()
+            .expect("the table's tests run one at a time");
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+                "separate_reasoning": true,
+                "tool_choice": "required",
+                "tools": [
+                    {"type": "function", "function": {"name": "kept_start_lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}},
+                    {"type": "function", "function": {"name": "kept_start_fetch",
+                        "parameters": {"type": "object", "properties": {}}}},
+                ],
+            }))
+            .expect("chat request"),
+        );
+        let tools = chat.tools.clone().unwrap_or_default();
+        // What a request over `components`' workers is given.
+        let asked = |components: &Arc<SharedComponents>| {
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                MODEL.into(),
+                Arc::clone(components),
+            );
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            let prepared = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &tools,
+                forced_calls(&tools).as_deref(),
+                PROMPT,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            format!("{:?} {}", prepared.constraint, prepared.json_schema)
+        };
+        let join = |components: &Arc<SharedComponents>| {
+            let joining = BasicWorkerBuilder::new("grpc://engine-2:50051")
+                .model(ModelCard::new(MODEL))
+                .worker_type(WorkerType::Regular)
+                .label(WorkerGrammarStart::LABEL, "after_reasoning");
+            components
+                .worker_registry
+                .register(Arc::new(joining.build()));
+        };
+
+        // A gateway that keeps nothing: no template prepared the set, every request builds.
+        assert!(forced_calls(&tools).is_none());
+        let unkept = pool_of(
+            ModelCard::new(MODEL),
+            &[(WorkerGrammarStart::LABEL, "first_token")],
+        );
+        let alone = asked(&unkept);
+        join(&unkept);
+        let joined = asked(&unkept);
+        assert!(
+            forced_calls(&tools).is_none(),
+            "a constraint alone keeps no set"
+        );
+        assert_ne!(alone, joined, "the start moves the constraint");
+
+        // The same requests behind the template's preparation, each twice.
+        prepare_tools(&tools).expect("prepared");
+        let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+        let starts =
+            || -> Vec<GrammarStart> { calls.kept().into_iter().map(|(start, _)| start).collect() };
+        let components = pool_of(
+            ModelCard::new(MODEL),
+            &[(WorkerGrammarStart::LABEL, "first_token")],
+        );
+        assert_eq!(asked(&components), alone, "the request that builds");
+        assert_eq!(starts(), [GrammarStart::FirstToken]);
+        assert_eq!(asked(&components), alone, "the request that reads");
+        assert_eq!(starts(), [GrammarStart::FirstToken]);
+        join(&components);
+        assert_eq!(
+            asked(&components),
+            joined,
+            "the first request behind the join builds its own"
+        );
+        assert_eq!(starts(), [GrammarStart::FirstToken, GrammarStart::Either]);
+        assert_eq!(asked(&components), joined, "the next reads it");
+        assert_eq!(starts(), [GrammarStart::FirstToken, GrammarStart::Either]);
+        let kept = calls.kept();
+        assert_ne!(
+            kept.first().map(|(_, text)| text),
+            kept.last().map(|(_, text)| text),
+            "each start keeps its own text"
+        );
+    }
+
+    /// A forced call the table has no tag for keeps nothing. On a card that names a reasoning
+    /// table alone, on workers that start the grammar at the first token under an open thought,
+    /// the older registry's JSON schema holds the call, and it is decided anew for every
+    /// request: the tools' prepared set stands and stays empty, and each request reads what a
+    /// gateway that keeps nothing gives it.
+    #[test]
+    fn a_forced_call_the_table_has_no_tag_for_keeps_nothing() {
+        use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+        let _serial = PREPARED_TOOLS_SERIAL
+            .lock()
+            .expect("the table's tests run one at a time");
+        let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED, "messages": [{"role": "user", "content": "hi"}],
+                "separate_reasoning": true,
+                "tool_choice": "required",
+                "tools": [
+                    {"type": "function", "function": {"name": "unkept_schema_lookup",
+                        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}},
+                    {"type": "function", "function": {"name": "unkept_schema_fetch",
+                        "parameters": {"type": "object", "properties": {}}}},
+                ],
+            }))
+            .expect("chat request"),
+        );
+        let tools = chat.tools.clone().unwrap_or_default();
+        // The schema a request over `components`' workers is given.
+        let asked = |components: &Arc<SharedComponents>| {
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(components),
+            );
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            let prepared = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &tools,
+                forced_calls(&tools).as_deref(),
+                THINKING,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            assert!(
+                prepared.json_schema,
+                "the older registry's schema, not a tag: {:?}",
+                prepared.constraint
+            );
+            format!("{:?}", prepared.constraint)
+        };
+
+        // A gateway that keeps nothing: no template prepared the set.
+        assert!(forced_calls(&tools).is_none());
+        let unkept = asked(&pool("inkling", Some("first_token")));
+
+        // Behind the template's preparation the set stands, and the schema leaves it empty.
+        prepare_tools(&tools).expect("prepared");
+        let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+        let components = pool("inkling", Some("first_token"));
+        for request in ["the first request", "the next"] {
+            assert_eq!(asked(&components), unkept, "{request}");
+            assert!(
+                calls.kept().is_empty(),
+                "{request}: no tag of the table to keep"
+            );
+        }
     }
 }

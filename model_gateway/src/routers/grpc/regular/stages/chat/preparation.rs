@@ -3,7 +3,7 @@
 use axum::response::Response;
 use openai_protocol::{
     chat::ChatCompletionRequest,
-    common::{ToolChoice, ToolChoiceValue},
+    common::{Tool, ToolChoice, ToolChoiceValue},
     profile::ProviderProfile,
 };
 use tracing::{error, warn};
@@ -167,8 +167,8 @@ pub(crate) async fn prepare_chat_like(
         ctx.state.provider = Some(provider);
 
         // Step 1: Process messages and apply chat template
-        let (processed_messages, prompt_encoding) =
-            match utils::process_chat_messages_with_placeholders(
+        let (processed_messages, prompt_encoding, forced_calls) =
+            match utils::process_chat_messages_with_kept_calls(
                 &body_ref,
                 &*tokenizer,
                 media.placeholders(),
@@ -243,6 +243,11 @@ pub(crate) async fn prepare_chat_like(
             ctx,
             symphony::Asks::Chat(request),
             &constraint_tools,
+            kept_for_callable(
+                forced_calls.as_deref(),
+                body_ref.tools.as_deref(),
+                &constraint_tools,
+            ),
             &processed_messages.text,
             utils::chat_reasoning_starts_in_rendered_prefill_for(
                 request,
@@ -317,6 +322,20 @@ fn skips_special_tokens(
     } else {
         request.skip_special_tokens
     }
+}
+
+/// What the prepared set of the tools the template rendered keeps for its
+/// forced calls (`kept`, `utils::prepared_tools`), for a constraint over
+/// `callable`: handed where the constraint reads the very list the template
+/// rendered (the same slice of the request, by address and length), and
+/// nothing where the choice narrows the tools or a message declares more: the
+/// tag is then of another list and is built for its request alone.
+fn kept_for_callable<'a>(
+    kept: Option<&'a utils::ForcedCalls>,
+    rendered: Option<&[Tool]>,
+    callable: &[Tool],
+) -> Option<&'a utils::ForcedCalls> {
+    kept.filter(|_| rendered.is_some_and(|rendered| std::ptr::eq(rendered, callable)))
 }
 
 #[cfg(test)]
