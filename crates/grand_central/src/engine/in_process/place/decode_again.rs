@@ -115,9 +115,11 @@ impl InProcess {
     /// `named`. The call reads the document in force once, and decides
     /// under the document that one holds for the name, as a first call
     /// does ([`Self::place_overriding`]): the named profile decides the
-    /// decode again, whatever document placed the pair. Under a binding
-    /// that no longer says `override: allowed`, or whose own two sides
-    /// hold that profile now, the document in force decides.
+    /// decode again, whatever document placed the pair. The pair's two
+    /// lists are read under the document in force first, as that call
+    /// reads them ([`Self::in_force_first`]). Under a binding that no
+    /// longer says `override: allowed`, or whose own two sides hold that
+    /// profile now, the document in force decides.
     ///
     /// A binding that says the word and cannot take the name declines the
     /// call under [`PROFILE_OVERRIDE`]: the request takes the profile it
@@ -134,7 +136,20 @@ impl InProcess {
         let engine = document.spec.engine();
         let binding = engine.binding_position(request.model, request.phase());
         match binding.map(|binding| document.kept(binding, named)) {
-            Some(Ok(Some(kept))) => self.decode_decided(kept, maker, held, now),
+            Some(Ok(Some(kept))) => {
+                // The caller may hand this call lists no call has read:
+                // the document in force reads each first, as at a first
+                // call.
+                let sides = match maker.workers() {
+                    WorkerLists::Pair(lists)
+                    | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
+                        Some([lists.prefill, lists.decode])
+                    }
+                    WorkerLists::None | WorkerLists::Single(_) => None,
+                };
+                self.in_force_first(&document, sides.into_iter().flatten())?;
+                self.decode_decided(kept, maker, held, now)
+            }
             Some(Ok(None)) | None => self.decode_decided(&document, maker, held, now),
             Some(Err(_)) => {
                 let own = self.under(&document);

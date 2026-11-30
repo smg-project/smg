@@ -8003,12 +8003,23 @@ impl Engine {
     /// its shadow's, and the profile's marks. Nothing where the model has
     /// no pair binding, and for the encode side of a `pd-pair` binding,
     /// which names none. One lookup of the binding answers both.
+    ///
+    /// Under a pair binding that says `override: allowed` the decode side
+    /// holds every profile's needs and marks: a pair that names its
+    /// profile is decided by it on that side, whatever binding covers the
+    /// decode phase first. The encode side stays the binding's own.
     fn pair_side(&self, model: &str, side: Phase) -> (Needs, Marks) {
-        let held = self.pair_binding(model).and_then(|binding| {
+        let held = self.pair_entry(model).and_then(|entry| {
+            let binding = &entry.binding;
             let index = usize::from(profile_index(binding, side)?);
             let needs = self.profile_needs.get(index).copied().unwrap_or_default();
             let marks = self.marks.get(index).copied().unwrap_or_default();
-            Some((needs.or(self.shadow_needs(binding, side)), marks))
+            let reads = (needs.or(self.shadow_needs(binding, side)), marks);
+            if entry.override_allowed && side == Phase::Decode {
+                Some(self.with_every_profile(reads))
+            } else {
+                Some(reads)
+            }
         });
         held.unwrap_or_default()
     }
@@ -8017,6 +8028,7 @@ impl Engine {
     /// to, where that binding's plan pairs (`pd-pair` or `epd`). Both sides
     /// of a pair decision run under it ([`Self::decide_pair`]), whatever
     /// binding covers the decode phase first.
+    #[cfg(any(test, feature = "in-process"))]
     fn pair_binding(&self, model: &str) -> Option<&Binding> {
         self.pair_entry(model).map(|entry| &entry.binding)
     }

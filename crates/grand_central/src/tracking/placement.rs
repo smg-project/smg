@@ -337,12 +337,14 @@ pub struct Placement<'a> {
     /// So too for a place of which nothing is owed, and for a single request
     /// that goes to a later target of its pick.
     pub overlap: Overlap,
-    /// The profile a pair's request named, where a named profile decided
-    /// it ([`InProcess::place_overriding`]): the name's number in this
-    /// process. A decode decided again is decided by the profile of that
-    /// name, under the spec in force at its own call
-    /// ([`Self::decode_again`]). `None` for every other placement. Two
-    /// bytes beside the six of `overlap`: a placement is no larger for it.
+    /// The profile the request named, where a named profile decided it
+    /// ([`InProcess::place_overriding`]): the name's number in this
+    /// process. A pair's decode decided again is decided by the profile of
+    /// that name, under the spec in force at its own call
+    /// ([`Self::decode_again`]). A single request's placement keeps the
+    /// number too, and nothing reads it there. `None` for every other
+    /// placement. Two bytes beside the six of `overlap`: a placement is no
+    /// larger for it.
     pub(crate) named: Option<NonZeroU16>,
     /// The pick's lease, where the pick has one: an encode request's
     /// always, a pair's and a single request's where the document takes a

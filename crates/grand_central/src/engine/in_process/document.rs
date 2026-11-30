@@ -358,7 +358,11 @@ impl InForce {
     /// # Errors
     ///
     /// [`NoSuchProfile`] where the binding lets a request name a profile
-    /// and `find` finds none.
+    /// and `find` finds none. So too where the binding says the word and
+    /// no profile stands for it. A pair's binding whose two sides differ
+    /// has no own profile to stand there, and every other one may be a
+    /// profile it could not take, or one whose document was let go
+    /// ([`AppliedSpec::take_named`]).
     fn nameable(
         &self,
         binding: u32,
@@ -368,7 +372,10 @@ impl InForce {
         let upto = self.named.partition_point(|named| named.binding <= binding);
         let allowed = &self.named[from..upto];
         if allowed.is_empty() {
-            return Ok(None);
+            // No profile stands for the binding: the binding's own word
+            // says whether a name is ignored there or declined.
+            let says = self.spec.engine().lets_name(binding);
+            return if says { Err(NoSuchProfile) } else { Ok(None) };
         }
         let at = find(allowed).ok_or(NoSuchProfile)?;
         Ok(Some(&allowed[at]))

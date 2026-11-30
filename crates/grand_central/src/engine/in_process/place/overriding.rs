@@ -32,7 +32,12 @@
 
 use super::{declined, placed_under, PlaceRequest, Unplaced};
 use crate::{
-    engine::{decision::PROFILE_OVERRIDE, InProcess, WorkerLists},
+    engine::{
+        decision::PROFILE_OVERRIDE,
+        decision_engine::DecisionRefused,
+        in_process::{document::InForce, lists::LentList},
+        InProcess, WorkerLists,
+    },
     tracking::Placement,
 };
 
@@ -85,9 +90,10 @@ impl InProcess {
     /// A list has a value under each document that reads it. This call
     /// reads each list under the document in force first, so that
     /// document's value stays the first in the list's cell, where
-    /// [`Self::place`] finds it at one compare. The named profile's
-    /// document makes its own value once, at its first request over the
-    /// list, as a document put in force does.
+    /// [`Self::place`] finds it at one compare. A pair's decode decided
+    /// again does the same over the two lists its caller hands that call.
+    /// The named profile's document makes its own value once, at its
+    /// first request over the list, as a document put in force does.
     ///
     /// # Errors
     ///
@@ -142,16 +148,9 @@ impl InProcess {
                 if pair.is_some() && number.is_none() {
                     return Err(declined(PROFILE_OVERRIDE));
                 }
-                // The fill of a list's cell stands under the engine's
-                // catch, as a decision's does.
-                let in_force = self.under(&document);
                 let sides = pair.map(|pair| [pair.prefill, pair.decode]);
-                let read = self.caught(|| {
-                    for list in one.into_iter().chain(sides.into_iter().flatten()) {
-                        in_force.members_of(list);
-                    }
-                    Ok(())
-                });
+                let lists = one.into_iter().chain(sides.into_iter().flatten());
+                let read = self.in_force_first(&document, lists);
                 read.map_err(Unplaced::Refused)?;
                 (named, number)
             }
@@ -161,5 +160,27 @@ impl InProcess {
         let mut placement = placed_under(self.under(decides), request)?;
         placement.named = kept;
         Ok(placement)
+    }
+
+    /// Reads each of `lists` under `document`, the one in force, ahead of
+    /// a decision under a document it holds for a name. So the value a
+    /// list's cell took first stays the document in force's, where
+    /// [`Self::place`] finds it at one compare, whichever call of a named
+    /// request is the first to ask a list: its first, or a pair's decode
+    /// decided again over lists no call has read. The fill of a list's
+    /// cell stands under the engine's catch, as a decision's does.
+    #[inline]
+    pub(super) fn in_force_first<'a>(
+        &self,
+        document: &InForce,
+        lists: impl IntoIterator<Item = LentList<'a>>,
+    ) -> Result<(), DecisionRefused> {
+        let in_force = self.under(document);
+        self.caught(|| {
+            for list in lists {
+                in_force.members_of(list);
+            }
+            Ok(())
+        })
     }
 }
