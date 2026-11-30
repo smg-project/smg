@@ -847,8 +847,10 @@ pub trait Picker: Lifecycle + Debug {
     /// keeps, and hands the stages the drawn rows' mean in flight, so a
     /// named row does not move the mean it is judged against. The engine
     /// asks such a picker to draw for a request that names rows in the
-    /// column's place, and for no other. The default is no: what the picker
-    /// drew is all it compares.
+    /// column's place, and for no other. Under a scorer that weighs every
+    /// holder ([`Scorer::weighs_every_holder`]) it asks only where neither
+    /// list of those rows is longer than the profile's sample. The default
+    /// is no: what the picker drew is all it compares.
     fn joined_by_named(&self) -> bool {
         false
     }
