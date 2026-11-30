@@ -269,6 +269,13 @@ impl Scorer for LeastRequests {
         false
     }
 
+    /// The rows a picker drew are costed among themselves: each row's
+    /// count is read off that row alone, and the scores are normalized
+    /// over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,

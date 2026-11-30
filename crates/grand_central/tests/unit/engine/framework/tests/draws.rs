@@ -253,13 +253,14 @@ fn a_profile_with_a_stage_that_is_not_row_wise_never_draws() {
             true
         }
     }
-    // `least-requests` does not say it may be handed drawn rows.
+    // A scorer that does not say it may be handed drawn rows, as a
+    // plugin's does not.
     let engine = Engine::new(
         vec![Profile {
             name: "two".into(),
             filters: vec![Box::new(Healthy)],
             scorers: vec![WeightedScorer {
-                scorer: Box::new(LeastRequests),
+                scorer: Box::new(Handed(Arc::default())),
                 weight: 1.0,
             }],
             picker: Box::new(PowerOfTwo),
@@ -292,6 +293,317 @@ fn a_profile_with_a_stage_that_is_not_row_wise_never_draws() {
     let trace = *drawn(&engine, &request(1), &pool).trace();
     assert!(!trace.drew_first());
     assert_eq!(trace.survivors.get(), Some(DRAW_FROM as u32));
+}
+
+/// A pick of two over `least-requests`, as a document of an operator's own
+/// writes it, over the healthy rows.
+fn two_by_requests() -> Engine {
+    let profile = Profile {
+        name: "two".into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(LeastRequests),
+            weight: 1.0,
+        }],
+        picker: Box::new(PowerOfTwo),
+    };
+    Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
+}
+
+/// `least-requests` says it may be handed the rows a picker drew: a row's
+/// count is that row's own, and the counts are normalized over the rows
+/// handed. Under a pick of two the whole pass hands its scorers the two
+/// rows its picker's narrowing draws, so with every row kept the draw
+/// hands out the pass's two rows, at each size a draw is asked from, and
+/// the row with fewer requests leads on both roads. Two rows that tie are
+/// ordered by a value of the seed's stream on each road, a later one
+/// under the draw: either may lead. The draw writes no count of
+/// survivors. Behind refused rows it hands out two rows the filters keep.
+#[test]
+fn a_pick_of_two_over_least_requests_draws_the_whole_passs_two_rows() {
+    let engine = two_by_requests();
+    assert!(draws_first(&engine.profiles[0]));
+    let mut tied = 0u32;
+    for rows in [DRAW_FROM as u32, 64, 512] {
+        // Two rows a count: half of the drawn pairs that are neighbours
+        // tie.
+        let counted = |refused: fn(u32) -> bool| -> Vec<Candidate> {
+            pool_of(rows, refused)
+                .into_iter()
+                .map(|row| Candidate {
+                    in_flight: row.position / 2,
+                    ..row
+                })
+                .collect()
+        };
+        let pool = counted(|_| false);
+        let thinned = counted(|i| i % 17 == 5);
+        for seed in 0..64u64 {
+            let facts = request(seed ^ u64::from(rows) << 32);
+            let at = format!("{rows} rows, seed {seed}");
+            let got = drawn(&engine, &facts, &pool);
+            let want = whole_pass(&engine, &facts, &pool);
+            assert!(got.trace().drew_first(), "{at}: the decision drew");
+            assert_eq!(got.trace().survivors.get(), None, "{at}: no count");
+            assert_eq!(want.trace().survivors.get(), Some(rows), "{at}");
+            let (got, mut want) = (positions(&got), positions(&want));
+            assert_eq!(got.len(), 2, "{at}: the pick and its alternate");
+            if got[0] / 2 == got[1] / 2 {
+                tied += 1;
+                want.sort_unstable_by_key(|row| *row != got[0]);
+            } else {
+                assert!(got[0] / 2 < got[1] / 2, "{at}: the fewer in flight leads");
+            }
+            assert_eq!(got, want, "{at}: the pass's two rows");
+            let got = positions(&drawn(&engine, &facts, &thinned));
+            assert_eq!(got.len(), 2, "{at}: two rows behind refused ones");
+            assert!(got.iter().all(|row| row % 17 != 5), "{at}: {got:?}");
+        }
+    }
+    assert!(tied > 0, "no two drawn rows tied");
+}
+
+/// Behind refused rows a pick of two over `least-requests` keeps its law on
+/// both roads, over 16 rows: the draw draws again past a refused row, the
+/// whole pass draws among the rows it keeps, and each leads with every kept
+/// row alike. Every count is equal here, so the two rows drawn tie.
+#[test]
+fn a_pick_of_two_over_least_requests_is_uniform_behind_refused_rows_on_both_roads() {
+    type Road = fn(&Engine, &RequestFacts<'_>, &[Candidate]) -> Decision;
+    const DECISIONS: u32 = 26_000;
+    let engine = two_by_requests();
+    let pool: Vec<Candidate> = pool_of(16, |i| [3, 7, 11].contains(&i))
+        .into_iter()
+        .map(|c| Candidate { in_flight: 0, ..c })
+        .collect();
+    let roads: [(&str, bool, Road); 2] = [
+        ("the draw", true, drawn),
+        ("the whole pass", false, whole_pass),
+    ];
+    for (road, draws, decide) in roads {
+        let mut first = [0u32; 16];
+        for seed in 0..u64::from(DECISIONS) {
+            let decision = decide(&engine, &request(seed), &pool);
+            assert_eq!(decision.trace().drew_first(), draws, "{road}");
+            first[positions(&decision)[0] as usize] += 1;
+        }
+        // 2,000 a row expected, a standard deviation of 43: five of them.
+        for row in 0..16usize {
+            if [3, 7, 11].contains(&row) {
+                assert_eq!(first[row], 0, "{road}: a refused row handed out");
+            } else {
+                assert!(
+                    first[row].abs_diff(DECISIONS / 13) < 220,
+                    "{road}: {first:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Under 16 rows such a pick is asked by its draw where a host writes its
+/// rows as the draw asks about them, from the first size a pick of two is.
+/// A draw that asks about no refused row writes its two rows alone. One
+/// that lands on a refused row ends there, and the whole pass answers: its
+/// own pick of the seed.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_small_pools_pick_of_two_over_least_requests_ends_its_draw_at_a_refused_row() {
+    let engine = two_by_requests();
+    let (shared, cx) = (PoolFacts::default(), Constraints::default());
+    let (mut stood, mut gave_up) = (0u32, 0u32);
+    for rows in WRITTEN_PAIR_FROM..DRAW_FROM {
+        // One row in five is not ready, and no two rows hold one count.
+        let pool: Vec<Candidate> = pool_of(rows as u32, |i| i % 5 == 2)
+            .into_iter()
+            .map(|row| Candidate {
+                in_flight: row.position,
+                ..row
+            })
+            .collect();
+        for seed in 0..64u64 {
+            let facts = request(seed ^ (rows as u64) << 32);
+            let at = format!("{rows} rows, seed {seed}");
+            // Under the draw's size a decision over rows handed written
+            // is the whole pass's.
+            let want = drawn(&engine, &facts, &pool);
+            let draw = engine.drawn_for(&facts, &shared, pool.len());
+            let mut written = 0u32;
+            let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                written += 1;
+                *row = *fixed;
+            };
+            let mut buffer = vec![Candidate::default(); pool.len()];
+            let got = engine.decide_drawn(
+                draw.expect("a draw of two"),
+                &facts,
+                &shared,
+                &pool,
+                &mut buffer,
+                &mut write,
+                &cx,
+                &mut Scratch::new(),
+            );
+            let got_rows = positions(&got);
+            assert!(
+                got_rows.iter().all(|row| row % 5 != 2),
+                "{at}: {got_rows:?}"
+            );
+            if got.trace().survivors.get().is_none() {
+                assert_eq!(written, 2, "{at}: two records of {rows}");
+                stood += 1;
+            } else {
+                assert_eq!(got_rows, positions(&want), "{at}: the pass's own pick");
+                gave_up += 1;
+            }
+        }
+    }
+    assert!(stood > 0 && gave_up > 0, "{stood} stood, {gave_up} gave up");
+}
+
+/// A picker that reads no score draws beside `least-requests` as it draws
+/// with no scorer. Over a pool whose every row is kept, `passthrough` and
+/// `random` hand out the whole pass's rows for a seed, row for row: the
+/// draw reads the values of the seed's stream that the pass reads, in the
+/// pass's order. `round-robin` takes turns on both roads: over as many
+/// turns as the pool holds rows, each row leads once.
+#[test]
+fn a_picker_that_reads_no_score_draws_beside_least_requests_as_the_pass_picks() {
+    let beside = |picker: Box<dyn Picker>| {
+        let profile = Profile {
+            name: "beside".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 1.0,
+            }],
+            picker,
+        };
+        assert!(draws_first(&profile));
+        Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
+    };
+    for rows in [DRAW_FROM as u32, 64] {
+        let pool = pool_of(rows, |_| false);
+        let seeded = [
+            ("passthrough", beside(Box::new(Passthrough))),
+            ("random", beside(Box::new(Random))),
+        ];
+        for (name, engine) in seeded {
+            for seed in 0..64u64 {
+                let facts = request(seed ^ u64::from(rows) << 32);
+                let at = format!("{name}, {rows} rows, seed {seed}");
+                let got = drawn(&engine, &facts, &pool);
+                assert!(got.trace().drew_first(), "{at}: the decision drew");
+                let want = whole_pass(&engine, &facts, &pool);
+                assert_eq!(positions(&got), positions(&want), "{at}: row for row");
+            }
+        }
+        // Each road turns a rotation of its own engine's.
+        type Road = fn(&Engine, &RequestFacts<'_>, &[Candidate]) -> Decision;
+        let roads: [(&str, Road); 2] = [("the draw", drawn), ("the whole pass", whole_pass)];
+        for (road, decide) in roads {
+            let engine = beside(Box::<RoundRobin>::default());
+            let mut led = vec![0u32; rows as usize];
+            for turn in 0..u64::from(rows) {
+                let decision = decide(&engine, &request(turn), &pool);
+                led[positions(&decision)[0] as usize] += 1;
+            }
+            assert!(led.iter().all(|&turns| turns == 1), "{road}: {led:?}");
+        }
+    }
+}
+
+/// The word of `least-requests` moves no preset's road: each preset's
+/// profile draws first or does not, as listed, whatever that scorer says.
+/// `prefix_hash` names it under `best` with no sample, which draws nothing,
+/// and no other preset names it.
+#[test]
+fn every_preset_draws_first_or_not_as_listed() {
+    const DRAWS: [(&str, bool); 11] = [
+        ("round_robin", true),
+        ("random", true),
+        ("passthrough", true),
+        ("power_of_two", true),
+        ("power_of_two/requests", true),
+        ("least_load", false),
+        ("bucket", false),
+        ("cache_aware", true),
+        ("prefix_hash", false),
+        ("consistent_hashing", false),
+        ("manual", false),
+    ];
+    let said: Vec<(&str, bool)> = DRAWS
+        .into_iter()
+        .map(|(name, _)| {
+            let engine = preset(name);
+            (
+                name,
+                engine.profiles.iter().all(|profile| draws_first(profile)),
+            )
+        })
+        .collect();
+    assert_eq!(said, DRAWS);
+}
+
+/// Beside rows a host named, `best` with a sample draws under
+/// `least-requests` as it draws under the other stages that read a row
+/// alone: the rows drawn and named are costed among themselves, and the
+/// fewest in flight of them leads. Over a pool of more than twice the
+/// sample that is another worker than the whole pass names, which reads
+/// every row: the sample's own trade. A request no row is named for is
+/// decided over the pool whole.
+#[test]
+fn a_sampled_best_draws_under_the_least_requests_stage() {
+    let engine = Engine::new(
+        vec![Profile {
+            name: "sampled".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 1.0,
+            }],
+            picker: Box::new(pickers::SampledBest::new(4)),
+        }],
+        vec![Binding {
+            model: "m".into(),
+            profile: 0,
+            ..single_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    // Fewer requests the further a row's place: no two rows hold the same
+    // count, and the last row holds the fewest of the pool.
+    let pool: Vec<Candidate> = pool_of(64, |_| false)
+        .into_iter()
+        .map(|row| Candidate {
+            in_flight: 64 - row.position,
+            ..row
+        })
+        .collect();
+    let holders = [holding(20, 8)];
+    let mut led = 0;
+    for seed in 0..64u64 {
+        let facts = naming(seed, &holders);
+        let got = drawn(&engine, &facts, &pool);
+        assert!(got.trace().drew_first(), "seed {seed}: the decision drew");
+        let handed = positions(&got);
+        assert_eq!(
+            handed.first(),
+            handed.iter().max(),
+            "seed {seed}: the furthest of the rows handed leads"
+        );
+        led += u32::from(handed.first() == Some(&63));
+        let whole = whole_pass(&engine, &facts, &pool);
+        assert_eq!(positions(&whole).first(), Some(&63), "seed {seed}");
+    }
+    assert!(
+        led < 32,
+        "the pool's least row led {led} of 64 decisions over a sample of four"
+    );
+    let whole = drawn(&engine, &request(1), &pool);
+    assert!(!whole.trace().drew_first(), "no row named: the pool whole");
+    assert_eq!(positions(&whole).first(), Some(&63));
 }
 
 #[test]
@@ -421,7 +733,7 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
 
     let scored = || Profile {
         scorers: vec![WeightedScorer {
-            scorer: Box::new(LeastRequests),
+            scorer: Box::new(Handed(Arc::default())),
             weight: 1.0,
         }],
         ..round_robin_profile()
