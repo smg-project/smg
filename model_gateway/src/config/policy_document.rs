@@ -1568,7 +1568,7 @@ mod tests {
                 1,
             ),
             ("a main ring of 256 tokens", ring(256, vec![]), 2),
-            ("an overlap decay", cached("overlap_decay"), 1),
+            ("an overlap decay", cached("overlap_decay"), 2),
             (
                 "a selection temperature",
                 cached("selection_temperature"),

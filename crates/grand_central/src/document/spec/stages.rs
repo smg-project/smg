@@ -147,8 +147,10 @@ pub struct PrefixAffinityParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub threshold: Option<f32>,
-    /// The decay of the overlap by the candidate's waiting backlog; at or
-    /// above zero (default 0, off).
+    /// The decay of a holder's match by its waiting backlog; at or above
+    /// zero (default 0, off). The match is divided by `1 + decay * x`:
+    /// `x` is the holder's waiting uncached tokens above the least among
+    /// the holders that report, in blocks, over the request's blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0))]
     pub decay: Option<f32>,

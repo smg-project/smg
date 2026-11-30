@@ -299,7 +299,7 @@ const OTHERS: &[(&str, Verdict)] = &[
 /// corpus test.
 const NOT_IN_BUILD: &[(&str, &str)] = &[(
     "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity decay",
+    "the prefix-affinity accounting",
 )];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
@@ -556,7 +556,7 @@ const ROUTING_FLAGS: &[Row] = &[
     kept("worker-overload-waiting-requests", &[], &["32"], THRESHOLDS),
     kept("worker-overload-token-usage", &[], &["0.9"], THRESHOLDS),
     lands("worker-overload-shed", &[], &[]),
-    deferred("overlap-decay", &["0.5"], "the prefix-affinity decay"),
+    lands("overlap-decay", &[], &["0.5"]),
     lands("selection-temperature", &[], &["0.05"]),
     kept(
         "selection-policy",
@@ -825,19 +825,24 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
 
     // A document this build's controller does not run yet: it prints, with
     // the controller's word for the part.
-    let decayed = printed(&["smg", "--overlap-decay", "0.5", "--print-policy-spec"]);
+    let accounted = printed(&[
+        "smg",
+        "--selection-accounting-ttl-ms",
+        "200",
+        "--print-policy-spec",
+    ]);
     assert_ne!(
-        read_back(&decayed),
+        read_back(&accounted),
         PolicySpec::preset("cache_aware").expect("a preset")
     );
     assert!(
-        decayed
+        accounted
             .refusal()
             .is_some_and(|sentence| is_one_sentence_headed(
                 sentence,
                 "profiles.cache_aware.score[1].prefix-affinity: "
             )),
-        "{decayed:?}"
+        "{accounted:?}"
     );
 }
 

@@ -340,9 +340,6 @@ fn scorer_of(
         ScoreStage::LeastRequests(_) => built_scorer(LeastRequests),
         ScoreStage::FewestSessions(_) => built_scorer(FewestSessions),
         ScoreStage::SessionAffinity(_) => built_scorer(SessionAffinity),
-        ScoreStage::PrefixAffinity(p) if p.decay.is_some_and(|decay| decay > 0.0) => {
-            Resolved::NotInBuild("the prefix-affinity decay")
-        }
         ScoreStage::PrefixAffinity(p) if p.accounting_ttl_ms.is_some_and(|ttl| ttl > 0) => {
             Resolved::NotInBuild("the prefix-affinity accounting")
         }
@@ -363,10 +360,12 @@ fn scorer_of(
                 prefix_margin_tokens: own.prefix_margin_tokens,
                 ..gates
             };
-            // A temperature above zero builds the stage that draws among
-            // the holders. Without one the stage is the one it was: its
-            // passes hold nothing of the draw.
-            Resolved::Built(if p.temperature.is_some_and(|t| t > 0.0) {
+            // A decay or a temperature above zero builds the stage's
+            // second type: it ranks its holders by their decayed matches
+            // and draws among them. Without either the stage is the one
+            // it was: its passes hold nothing of them.
+            let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
+            Resolved::Built(if above(p.decay) || above(p.temperature) {
                 with_load_report_age_limit(PrefixAffinity::tempered(p, gates), max_age)
             } else {
                 with_load_report_age_limit(PrefixAffinity::new(p, gates), max_age)

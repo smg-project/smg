@@ -1304,7 +1304,7 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
 /// is refused: no weight left out can bring it back.
 #[test]
 fn a_deferred_profile_is_refused_for_an_infinite_part_of_its_weights_alone() {
-    let deferred = r#"{"prefix-affinity":{"decay":0.9}}"#;
+    let deferred = r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#;
     let small = format!(r#"{{"least-load":{{"weight":1e-40}}}},{deferred}"#);
     let (path, what) = not_in_build(&spec_with_score(&small));
     assert_eq!(path, "profiles.p.score[1].prefix-affinity");
@@ -1827,12 +1827,13 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         r#"{"kv-pressure":{"spread":0.3,"ceiling":0.9}}"#,
         r#"{"warmup-slice":{"secs":0,"miss_share":0.5}}"#,
         r#"{"prefix-affinity":{"threshold":0.5,"source":"merged","spill":{"abs":8,"rel":2.0}}}"#,
+        r#"{"prefix-affinity":{"decay":0.9}}"#,
+        r#"{"prefix-affinity":{"decay":0.9,"temperature":0.05}}"#,
         r#"{"bucket":{"abs_threshold":32,"rel_threshold":1.0001,"adjust_interval_s":5}}"#,
     ] {
         assert!(spec_with_score(score).validate().is_ok(), "{score}");
     }
     let with_params = [
-        (r#"{"prefix-affinity":{"decay":0.9}}"#, "prefix-affinity"),
         (
             r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
             "prefix-affinity",
@@ -2009,6 +2010,13 @@ fn a_prefix_affinity_temperature_is_bounded_as_its_decay_is() {
         let written = entry("temperature", value);
         assert!(written.validate().is_ok(), "{value}");
         assert!(written.validate_in(&some, &[]).is_ok(), "{value}");
+        // The decay builds within the same bound, in both builds.
+        let decayed = entry("decay", value);
+        assert!(decayed.validate().is_ok(), "a decay of {value}");
+        assert!(
+            decayed.validate_in(&some, &[]).is_ok(),
+            "a decay of {value}"
+        );
     }
 }
 
@@ -3171,7 +3179,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
         not_in_build(&spec),
         (
             "profiles.cache_aware.score[0].prefix-affinity".to_string(),
-            "the prefix-affinity decay"
+            "the prefix-affinity accounting"
         )
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
