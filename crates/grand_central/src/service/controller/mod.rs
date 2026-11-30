@@ -578,6 +578,7 @@ impl Controller {
                     Arc::new(door),
                     elector.fence(),
                     config.worker_overload,
+                    (&store, shared.generations.entries()),
                 )
                 .map(Box::new)
             })
