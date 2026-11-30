@@ -237,12 +237,14 @@ pub(crate) struct Shared {
     /// Who holds a `WatchRegime` stream open, and the shortest interval a
     /// stream is given.
     pub(crate) regimes: Seats,
-    /// How far behind its leader this replica is while it follows one: the
-    /// standby writes it, through the one writer the bind made with it, and
-    /// this state reads it. It holds the bound a standby reads synced under
-    /// ([`synced_within`](super::standby::synced_within)): the bind makes it
-    /// once, where the configuration is known.
-    lag: Arc<Lag>,
+    /// Whether this replica follows its leader in sync: who leads, and how
+    /// far behind its leader this replica is while it follows one. The
+    /// standby writes that lag, through the one writer the bind made with
+    /// it, and this state reads it. The lag holds the bound a standby reads
+    /// synced under ([`synced_within`](super::standby::synced_within)): the
+    /// bind makes it once, where the configuration is known. A watch of the
+    /// rows holds this reader too ([`Self::watch`]).
+    follows: Arc<Follows>,
     /// The election's door, from the election's start on
     /// ([`Self::elect`]): where a `StepDown` says the planned hand-over.
     election: OnceLock<ElectionNotifier>,
@@ -334,6 +336,12 @@ impl Shared {
             Arc::clone(&objects),
             place.is_shared().then(|| elector.fence()),
         ));
+        // The open of a watch and each step of a standby's open watch ask
+        // one reader whether this replica follows its leader in sync.
+        let follows = Arc::new(Follows {
+            lead: lead.clone(),
+            lag,
+        });
         Ok(Self {
             lead,
             controller_id,
@@ -354,7 +362,7 @@ impl Shared {
                 objects,
             )
             .telling(Arc::clone(&generations)),
-            lag,
+            follows,
             store,
             gateways,
             hello_deadline: session::HELLO_DEADLINE,
@@ -461,14 +469,7 @@ impl Shared {
     /// by this read, and leaves it out of its answer for a replica that
     /// leads.
     pub(crate) fn sync(&self, now: Instant) -> Option<(Duration, Lapse)> {
-        self.lag.read(now)
-    }
-
-    /// Whether this replica is synced with the leader it follows at `now`,
-    /// by that read of its lag ([`Self::sync`]): what a standby serves a
-    /// watch of the rows under, and its `Leader` answer says `synced` by.
-    pub(crate) fn synced(&self, now: Instant) -> bool {
-        self.sync(now).is_some_and(|(_, lapse)| lapse.synced())
+        self.follows.lag.read(now)
     }
 
     /// The term this replica leads under at `now`, once its store leads it
@@ -535,7 +536,9 @@ impl Shared {
     /// from `start` and for `models`: the term this replica leads, or none
     /// on a standby that is synced with its leader's log. The stream reads
     /// this state's store, worker objects, feed and fence, and takes its
-    /// place among the feed's readers ([`watch_workers::open`]).
+    /// place among the feed's readers ([`watch_workers::open`]). A watch
+    /// under no term asks at each step what its open asked: whether this
+    /// replica still follows its leader in sync ([`Follows::at`]).
     ///
     /// # Errors
     ///
@@ -558,6 +561,7 @@ impl Shared {
             fence: self.lead.fence(),
             role,
             term,
+            follows: Arc::clone(&self.follows),
         };
         watch_workers::open(source, &self.readers, by, start, models.to_vec())
     }
@@ -854,6 +858,34 @@ fn not_led(refused: NotLed, code: Code, message: &'static str) -> Status {
     }
 }
 
+/// What a watch of the rows asks of a replica that does not lead: whether
+/// it follows its leader in sync. The open of a watch asks it
+/// ([`Service::followed`]), and each step of a standby's open watch asks
+/// it again ([`watch_workers::Source`]): one test and one refusal.
+#[derive(Debug)]
+pub(crate) struct Follows {
+    /// Who leads: the refusal names the leader this replica knows.
+    lead: Leadership,
+    /// How far behind its leader this replica is while it follows one.
+    lag: Arc<Lag>,
+}
+
+impl Follows {
+    /// `Ok` where this replica is synced with the leader it follows at
+    /// `now`: its lag holds a frame, and its sync has not lapsed
+    /// ([`Lag::read`]). Else it is the refusal of a watch by a replica that
+    /// does not lead and is not synced. That is `UNAVAILABLE`, the words of
+    /// [`NOT_SYNCED`], and the leader this replica knows at `now`, or none.
+    /// Its caller read the fence closed first.
+    pub(crate) fn at(&self, now: Instant) -> Result<(), Status> {
+        if self.lag.read(now).is_some_and(|(_, lapse)| lapse.synced()) {
+            return Ok(());
+        }
+        let holder = self.lead.leader(now).address;
+        Err(not_leader(Code::Unavailable, NOT_SYNCED, holder))
+    }
+}
+
 /// One listener's instance of the service.
 pub(crate) struct Service {
     /// The scopes this listener mounts.
@@ -957,14 +989,15 @@ impl Service {
     }
 
     /// What a watch of the rows opens under at `now`: the term this replica
-    /// leads, once its store leads it, or none on a standby that is synced
-    /// with its leader's log ([`Shared::synced`]). A standby that is not
+    /// leads, once its store leads it. On a standby that is synced with its
+    /// leader's log it is none ([`Follows::at`]). A standby that is not
     /// synced refuses the open under the code it refuses the operators'
     /// snapshot under ([`Service::watched`]), and names the leader it knows.
+    /// An open watch under no term ends by the same refusal.
     fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
         match self.shared.led(now) {
             Ok(term) => Ok(Some(term)),
-            Err(NotLed::Elsewhere { .. }) if self.shared.synced(now) => Ok(None),
+            Err(NotLed::Elsewhere { .. }) => self.shared.follows.at(now).map(|()| None),
             Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
         }
     }

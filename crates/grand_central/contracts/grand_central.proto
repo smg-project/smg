@@ -141,8 +141,11 @@ service GrandCentral {
   // Gateway scope, server stream: a snapshot then the tail, resumable by seq
   // and term. The stream ends ABORTED when its replica stops leading, and
   // with no error when its watcher takes nothing for 30 s: the watcher
-  // resumes after the last event it took. A principal holds at most 4
-  // watches open at a replica: one more is refused RESOURCE_EXHAUSTED.
+  // resumes after the last event it took. A standby's stream ends
+  // UNAVAILABLE, with the leader that standby knows, when the standby is
+  // no longer synced with its leader's log: the watcher resumes the same
+  // way. A principal holds at most 4 watches open at a replica: one more
+  // is refused RESOURCE_EXHAUSTED.
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WorkerEvent);
   // Control scope, unary. An answer says the row as written, and the write
   // is in force for decisions at its answer: a registration, its refresh, a
@@ -682,7 +685,8 @@ message WatchWorkersRequest {
   // answers one SnapshotRequired and ends the stream, never a silent skip or
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
-  // as it applies. Each run of a controller starts its log at a place drawn
+  // as it applies, and ends it UNAVAILABLE where it is no longer synced.
+  // Each run of a controller starts its log at a place drawn
   // below 2^48. A later run can take a term again, at each start where the
   // lease is not shared and where a shared lease's record was lost, and the
   // draw keeps a position of another run outside the positions this run

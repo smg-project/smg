@@ -20,13 +20,18 @@
 //! The traffic runs until the standby reads synced and has applied, on two
 //! readings a poll apart, a frame younger than the fleet's last
 //! registration: frames are applied in the log's order, so the fleet's rows
-//! stand behind them. A gateway's watch at the standby then reads those
-//! rows, stands through the kill and the take, and is told the promoted
-//! standby's own registration. The standby listens at a second loopback
-//! address, which a Linux host answers with no alias made: the binary is
-//! Linux's. The pair's replication port is one of the pairs' own numbers
-//! ([`pair::ports`]): the leader's own bind takes it, where nothing holds
-//! it on the standby's address ([`pair::free`]).
+//! stand behind them.
+//!
+//! A gateway's watch at the standby then reads those rows. The standby ends
+//! it once its sync with the killed leader has lapsed, and the gateway
+//! opens it again from its place. The promoted standby tells that watch its
+//! own registration.
+//!
+//! The standby listens at a second loopback address, which a Linux host
+//! answers with no alias made: the binary is Linux's. The pair's replication
+//! port is one of the pairs' own numbers ([`pair::ports`]): the leader's
+//! own bind takes it, where nothing holds it on the standby's address
+//! ([`pair::free`]).
 #![cfg(target_os = "linux")]
 #![expect(
     clippy::expect_used,
@@ -71,7 +76,7 @@ use smg_grand_central::service::{
         Identity, Released, RequestFacts,
     },
 };
-use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request};
+use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request, Status, Streaming};
 
 /// The one model the fleet serves.
 const MODEL: &str = "fleet-model";
@@ -106,6 +111,10 @@ const FOLLOWING: &str = "following the leader's log";
 /// What a leader logs when a renewal of its lease lands past its renew
 /// deadline: nobody led from that deadline until the renewal landed.
 const FENCED: &str = "a renewal landed on a fence that had closed; nobody leads from the renew deadline until a renewal under the deadline lands";
+
+/// The words a standby that is not synced refuses a watch with, and ends
+/// its open watches with.
+const CUT_OFF: &str = "this replica does not lead and is not synced with a leader's log";
 
 /// A standby's two series: whether it is synced with its leader, and the
 /// age in seconds of the last frame it applied.
@@ -313,6 +322,15 @@ async fn applied_since(standby: &Replica, since: Instant) -> Result<bool, String
     let age = Duration::try_from_secs_f64(series(standby, LAG).await?)
         .map_err(|error| format!("the lag is no age: {error}"))?;
     Ok(synced && age < since.elapsed())
+}
+
+/// A watch's next word inside the room: an event, or the status that ends
+/// its stream.
+async fn told(watch: &mut Streaming<proto::WorkerEvent>) -> Result<proto::WorkerEvent, Status> {
+    tokio::time::timeout(ROOM, watch.message())
+        .await
+        .expect("an event inside the room")
+        .map(|event| event.expect("an event, not the stream's end"))
 }
 
 /// The load polls the engine at `engine` has answered.
@@ -529,22 +547,28 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             .connect()
             .await
             .expect("the standby's gateway listener accepts");
-        let mut watch = Request::new(proto::WatchWorkersRequest::default());
-        watch
-            .metadata_mut()
-            .insert("x-smg-principal", AsciiMetadataValue::from_static(GATEWAY));
-        let mut followed = GrandCentralClient::new(channel)
-            .watch_workers(watch)
+        let mut watcher = GrandCentralClient::new(channel);
+        // A watch from the start, or from the place of the last event its
+        // watcher took.
+        let watch_after = |(resume_seq, resume_term): (u64, u64)| {
+            let mut watch = Request::new(proto::WatchWorkersRequest {
+                resume_seq,
+                resume_term,
+                ..Default::default()
+            });
+            watch
+                .metadata_mut()
+                .insert("x-smg-principal", AsciiMetadataValue::from_static(GATEWAY));
+            watch
+        };
+        let mut followed = watcher
+            .watch_workers(watch_after((0, 0)))
             .await
             .expect("a synced standby serves the watch")
             .into_inner();
-        let mut told = async || {
-            tokio::time::timeout(ROOM, followed.message())
-                .await
-                .expect("an event inside the room")
-                .map(|event| event.expect("an event, not the stream's end"))
-        };
-        let page = told().await.expect("the watch at the standby stands");
+        let page = told(&mut followed)
+            .await
+            .expect("the watch at the standby stands");
         let Some(Event::Snapshot(rows)) = &page.event else {
             panic!("a snapshot first: {page:?}");
         };
@@ -644,26 +668,47 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             "a promoted standby's own load monitor polls every engine"
         );
 
-        // The watch opened at the standby stood through the kill and the
-        // take: it tells the promoted standby's own registration, under
-        // the term that replica leads.
+        // The watch opened at the standby ended once that standby's sync
+        // with its killed leader had lapsed: a standby cut off from its
+        // leader ends its watches as it refuses a new one. A watch whose
+        // next step found the take's fence leading first stood through. A
+        // watcher whose watch ended opens it again from its place, and the
+        // promoted standby serves it. By either road the watcher is told
+        // the promoted standby's own registration, under the term that
+        // replica leads.
         //
         // A promoted standby whose renewal lands past its renew deadline
         // leads nobody until one lands in time, as [`placed`] says of a
         // leader, and it ends its watches there: a watcher opens its
-        // watch again. The replica's log names that renewal, and the
-        // watch ends nowhere else.
+        // watch again. The replica's log names that renewal, and a watch
+        // under a term ends nowhere else.
         let (engine, stop) = mock_engine(1).await.expect("a mock engine");
         served.push(stop);
         let late = through_the_door(&mut door, engine)
             .await
             .expect("the promoted standby's door takes a worker");
+        let (mut place, mut opened_again) = ((page.seq, page.term), false);
         loop {
-            match told().await {
+            match told(&mut followed).await {
                 Ok(event) => {
+                    place = (event.seq, event.term);
                     if matches!(&event.event, Some(Event::Registered(row)) if row.id == late) {
                         assert_eq!(event.term, gateway.term_floor());
                         break;
+                    }
+                }
+                Err(ended) if ended.code() == Code::Unavailable && !opened_again => {
+                    assert_eq!(ended.message(), CUT_OFF);
+                    opened_again = true;
+                    match watcher.watch_workers(watch_after(place)).await {
+                        Ok(opened) => followed = opened.into_inner(),
+                        Err(refused) => {
+                            assert!(
+                                standby.logs(|replica| replica.logged(FENCED)).await,
+                                "a promoted standby refuses a watch where it fenced itself: {refused}"
+                            );
+                            break;
+                        }
                     }
                 }
                 Err(ended) => {

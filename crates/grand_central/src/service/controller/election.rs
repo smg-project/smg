@@ -321,7 +321,7 @@ pub(crate) enum NotLed {
 /// fence, the log and the channel of the election's sights, and holds its
 /// own receiver of that channel and its own copies of the id, the address
 /// and the identity, which no method writes after the build.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Leadership {
     /// This controller's id.
     controller_id: String,
