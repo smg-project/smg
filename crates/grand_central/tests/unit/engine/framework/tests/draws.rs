@@ -2173,7 +2173,8 @@ fn the_cap_of_the_rows_named_is_said_in_one_order() {
 /// the whole pool there, as a scorer that is not row-wise is. `random`
 /// reads no score: with the word unsaid its draw hands the scorer the four
 /// rows it hands out. The word turns no cap under it: such a profile takes
-/// no sample.
+/// no sample. A request that names no holder is read the same way: the
+/// profile does not draw, so its pick for a seed stands as it was.
 #[test]
 fn a_scorer_that_weighs_every_holder_draws_under_no_picker_the_rows_named_do_not_join() {
     let pool = pool_of(64, |_| false);
@@ -2183,11 +2184,14 @@ fn a_scorer_that_weighs_every_holder_draws_under_no_picker_the_rows_named_do_not
         let (engine, handed) = weighing(every, Box::new(Healthy), Box::new(Random));
         assert_eq!(engine.sample_for("m", Phase::Single), 0);
         assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
-        for seed in 0..40 {
-            let got = drawn(&engine, &naming(seed, &holders), &pool);
-            assert_eq!(got.trace().drew_first(), !every, "seed {seed}");
-            let rows = handed.lock().expect("the probe's rows").len();
-            assert_eq!(rows, if every { 64 } else { 4 }, "seed {seed}");
+        for named in [&holders[..], &[]] {
+            for seed in 0..40 {
+                let got = drawn(&engine, &naming(seed, named), &pool);
+                let said = format!("{} named, seed {seed}", named.len());
+                assert_eq!(got.trace().drew_first(), !every, "{said}");
+                let rows = handed.lock().expect("the probe's rows").len();
+                assert_eq!(rows, if every { 64 } else { 4 }, "{said}");
+            }
         }
     }
 }
