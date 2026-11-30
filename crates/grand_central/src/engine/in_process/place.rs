@@ -31,7 +31,9 @@
 //! can be sent to: ready ([`ready`]), and admitted by its route's own rule
 //! ([`PlaceRequest::admits`]). Where no target of a decision can be sent
 //! to, the engine decides again with the workers it could not send to
-//! excluded, three decisions a call ([`ASKS`]). Behind the first decision
+//! excluded, three decisions a call ([`ASKS`]), and one more behind a
+//! first decision that named one worker of a ring alone
+//! ([`Call::alone`]). Behind the first decision
 //! none of whose targets can be sent to, the later decisions of a request
 //! that states a rule are held to the workers the rule takes
 //! ([`hold_to_rule`]): those of a single request's list, and those of each
@@ -749,6 +751,32 @@ impl<'r, 'a> Made<'r, 'a> {
     /// of a making, and for a request a place answers, which is not made.
     pub(super) fn key(&self) -> Option<&'a str> {
         self.key.get()
+    }
+
+    /// Whether the request's call reads the first target of this ask's
+    /// decision and no other: the call's first ask, of a request that
+    /// states no rule of its route. The call sends to that target or gives
+    /// the decision up ([`walk`]), and its next ask is another decision.
+    /// An ask behind a miss is told the workers the call missed, and a
+    /// rule may refuse the first target of every decision: both read the
+    /// targets behind the first.
+    pub(super) fn reads_first_target_alone(&self) -> bool {
+        self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent == 0)
+    }
+
+    /// [`Self::reads_first_target_alone`], asked where a ring's walk is
+    /// then named its first target alone ([`super::keys::decide`]). A
+    /// `true` is kept with the call ([`Call::alone`]): an ask that names
+    /// one worker where every other names four is none of the call's
+    /// three.
+    pub(super) fn names_first_target_alone(&self) -> bool {
+        match self.of_call {
+            Some(call) if self.reads_first_target_alone() => {
+                call.alone.set(true);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Whether the request's making leaves the prompt's block hashes to the
@@ -1987,7 +2015,8 @@ fn hold_to_rule(
 /// workers the call could not send to. An ask is one decision of the call
 /// and the walk of its targets. The two later asks of a request that
 /// states a rule are made among the workers the rule takes
-/// ([`hold_to_rule`]).
+/// ([`hold_to_rule`]). A first ask that was named one target alone is none
+/// of them: three asks follow the one worker it names ([`Call::alone`]).
 const ASKS: usize = 3;
 
 /// The workers of its pair a call is held to, at the places its request's
@@ -2063,6 +2092,13 @@ pub(super) struct Call {
     whole: OnceCell<Option<PromptHashes>>,
     /// The asks of the call that took no target.
     spent: usize,
+    /// Whether the call's first ask was named one target alone: written
+    /// by that ask's request, where a ring's walk is so named
+    /// ([`Made::names_first_target_alone`]). Where that ask took no target
+    /// and named one worker, it is none of the call's asks
+    /// ([`Self::again`]): the call reaches no fewer workers than three
+    /// asks of four do.
+    alone: Cell<bool>,
     /// The places of the list whose worker the route's rule takes
     /// ([`PlaceRequest::admits`]), ascending, each once, from the first
     /// decision none of whose targets could be sent to
@@ -2147,13 +2183,24 @@ impl Call {
     /// its last: [`ASKS`] asks a call. The next ask answers in this one's
     /// place, and a request whose first ask takes a target pays for no
     /// other.
+    ///
+    /// A first ask that was named one target alone ([`Self::alone`]) is
+    /// none of those asks: [`ASKS`] asks follow the one worker it named.
+    /// Where the walk so named left its request to the whole decision,
+    /// that decision named its own targets, and the ask is one of the
+    /// call's.
     #[cold]
     pub(super) fn again<'a>(
         &mut self,
         ask: impl FnOnce(&mut Self) -> Result<Placement<'a>, Unplaced>,
     ) -> Result<Placement<'a>, Unplaced> {
+        // Behind its first ask a call has missed the targets that ask
+        // named, and no other worker.
+        if self.spent == 0 && self.missed.len() > 1 {
+            self.alone.set(false);
+        }
         self.spent += 1;
-        if self.spent < ASKS {
+        if self.spent < ASKS + usize::from(self.alone.get()) {
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)
@@ -2308,7 +2355,9 @@ impl InProcess {
     /// Where no target of a decision can be sent to, the engine decides
     /// again with their workers excluded ([`Constraints::excluded`], which
     /// a profile's `not-tried` filter honours while another worker
-    /// remains), three decisions a call. The first is given the request's
+    /// remains), three decisions a call. A first decision that names one
+    /// worker alone, the first a routing key reaches on its ring, is none
+    /// of the three: three follow it. The first is given the request's
     /// whole budget ([`PlaceRequest::budget_micros`]), and each later one
     /// what the call has left of it: a request none of whose budget is
     /// left when a decision is due is shed ([`ShedReason::Deadline`],

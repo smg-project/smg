@@ -510,7 +510,11 @@ fn by_facts<const RETRY: bool>(
     // Read ahead of the keyed entry: a leave told behind a pin's choice is
     // seen where the pin is handed on.
     let leaves = own.affinity.leaves();
-    match keys::decide(engine, records, workers, live, facts, cx) {
+    // A call that reads the first target of this decision and no other is
+    // named that target alone: nobody reads the best rows of its trace, and
+    // the call sends to its first target or gives the decision up. The
+    // keyed entry asks that of `late` where a ring's walk is reached.
+    match keys::decide(engine, records, workers, live, facts, cx, late) {
         // A pin its rule keeps from the profile: no holder is named for it
         // and nothing is kept of where its prompt went.
         Some(keyed) if !lease_events::stages_hear(&keyed, Side::Single) => keyed,

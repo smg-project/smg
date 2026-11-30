@@ -9,6 +9,7 @@ mod pair;
 mod prompt_entry;
 mod request;
 mod request_match;
+mod ring_owner;
 mod target;
 
 use std::{

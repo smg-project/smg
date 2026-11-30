@@ -327,6 +327,12 @@ impl<'a> Live<'a> {
         Self { unread, ..self }
     }
 
+    /// Whether nobody reads the best rows of the decision's trace
+    /// ([`Self::unread`]).
+    pub(crate) const fn is_unread(&self) -> bool {
+        self.unread
+    }
+
     /// These reads with the request's key counted under `session_key`: for
     /// the decodes' records of a pair. Each side of a pair keeps a session
     /// of its own, so where the session's number names the count the
