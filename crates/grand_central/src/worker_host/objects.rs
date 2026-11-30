@@ -736,7 +736,7 @@ impl<G: Generation> Objects<G> {
     /// before the answer returns, so nothing is asked of the object under
     /// it.
     #[cfg_attr(
-        not(any(test, feature = "controller")),
+        not(feature = "controller"),
         expect(dead_code, reason = "a controller's word to its engine asks it")
     )]
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
