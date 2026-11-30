@@ -27,16 +27,24 @@
 //! canary decides asks none: a shadow's kinds are an answer against one
 //! live profile. A host's own road holds that rule where it draws.
 //!
+//! **Beside a request match.** Under a document that matches by a fact of
+//! the request, several bindings take a model's requests, and a host knows
+//! no binding ahead of a request. The canary is then read off the binding
+//! the engine's own lookup finds: where a request's draw is asked
+//! ([`Engine::drawn_by_request`]) and where it is decided
+//! ([`Engine::decide_by_request`]). A canary decides for its own binding
+//! alone.
+//!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
 //! profile is handed ([`Engine::decides_a_share`]). The validator refuses
 //! every other, by the canary's path.
 
-#[cfg(feature = "in-process")]
-use super::Scratch;
 use super::{
     placed_by, slot, Engine, HeadPlaces, HeaderAsked, Plan, ShadowRows, Tenant, CANARIES, PHASES,
 };
+#[cfg(feature = "in-process")]
+use super::{Drawn, Scratch};
 #[cfg(feature = "in-process")]
 use crate::engine::{
     decision::Decision,
@@ -47,6 +55,19 @@ use crate::{
     engine::view::RequestFacts,
     Draw,
 };
+
+/// What a decision's entry reads of its binding's canary, as the form of
+/// the entries' body ([`Engine::decide_as`]): nothing here, and the
+/// binding's own profile decides.
+pub(super) const OWN: u8 = 0;
+/// The canary's profile decides: the entry's caller found that the canary
+/// takes the request ([`Engine::decide_by_canary`]).
+pub(super) const TAKEN: u8 = 1;
+/// The canary is asked of the request where the decision finds its
+/// binding, and decides the request it takes
+/// ([`Engine::decide_by_request`]).
+#[cfg(feature = "in-process")]
+pub(super) const ASKED: u8 = 2;
 
 /// The requests a canary decides, by the one form its document writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,10 +116,6 @@ impl Canary {
     /// that states no tenant is the binding's own profile's. By a header:
     /// the request carries the header, with one of the values where the
     /// canary names any, as a binding's `match.header` reads it.
-    #[cfg_attr(
-        not(feature = "in-process"),
-        expect(dead_code, reason = "the engine over worker lists draws")
-    )]
     #[inline]
     pub(crate) fn takes(&self, facts: &RequestFacts<'_>) -> bool {
         match &self.by {
@@ -257,6 +274,44 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, true>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, TAKEN>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// [`Self::drawn_for`] for a request whose binding's canary is asked
+    /// by the request ([`Self::decide_by_request`]). The draw it names is
+    /// the binding's own profile's, so a request the canary of its binding
+    /// takes is no draw: its host writes every record and asks
+    /// [`Self::decide_by_request`]. The canary is read off the binding
+    /// this lookup finds, and asked last.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn drawn_by_request(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<Drawn> {
+        self.drawn_as::<true>(facts, pool, rows)
+    }
+
+    /// [`Self::decide`] for a request whose host knows no binding of it
+    /// ahead: under a document that matches by a fact of the request, a
+    /// model's requests are taken by several bindings, and one of them
+    /// names a canary ([`Self::SECOND_BY_REQUEST`]). The decision finds the
+    /// request's binding, as [`Self::decide`] does, and asks that
+    /// binding's canary there ([`Canary::takes`]): a request the canary
+    /// takes is decided as [`Self::decide_by_canary`] decides it, and
+    /// every other as [`Self::decide`] does, a request of a binding that
+    /// names no canary among them. The canary is read off the binding the
+    /// decision's own lookup finds: no walk beside it names the binding.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decide_by_request(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        self.decide_as::<false, ASKED>(facts, pool, candidates, cx, scratch)
     }
 }

@@ -332,7 +332,8 @@ pub(super) fn noted(
 /// ([`super::with_shadow`]). A third runs the binding's canary profile in
 /// the live profile's place ([`super::by_canary`]). A fourth is the first
 /// for a request whose model's requests are named their holders by the
-/// request ([`ByRequest`]).
+/// request ([`ByRequest`]). A fifth asks the canary of the request's
+/// binding where the engine finds that binding ([`SecondByRequest`]).
 pub(super) trait WholeDecision {
     /// Whether a keyed request is answered by the rows its key names
     /// where they answer, ahead of this decision ([`keys::decide`]). Those
@@ -342,9 +343,10 @@ pub(super) trait WholeDecision {
     const KEYED: bool = true;
 
     /// Whether the request is named who holds its prompt, where a binding
-    /// of its phase reads them. Every form says so of its type but one,
-    /// which says its request's own word ([`ByRequest`]): a form that
-    /// names every request holds no test of this.
+    /// of its phase reads them. Every form says so of its type but two,
+    /// which say their request's own word ([`ByRequest`],
+    /// [`SecondByRequest`]): a form that names every request holds no test
+    /// of this.
     #[inline(always)]
     fn names_holders(&self) -> bool {
         true
@@ -416,6 +418,41 @@ impl WholeDecision for ByRequest {
         cx: &Constraints<'_>,
     ) -> Decision {
         records::decide(engine, records, workers, live, facts, cx)
+    }
+}
+
+/// The whole decision of a request whose model's requests ask their
+/// binding's canary by the request ([`Engine::SECOND_BY_REQUEST`]): under a
+/// document a binding of which matches by a fact of the request, one of
+/// the model's bindings names a canary. The engine reads the canary off
+/// the binding its own lookup finds, and that canary takes the request or
+/// leaves it ([`records::decide_by_request`]). No key's rows answer ahead:
+/// they would say the binding's own profile's word of a request its canary
+/// may take. The value is [`ByRequest`]'s: whether the binding's own
+/// profile reads who holds a prompt. It names the request its holders
+/// whichever profile decides, as under the canary of a binding that asks
+/// nothing.
+pub(super) struct SecondByRequest(pub(super) bool);
+
+impl WholeDecision for SecondByRequest {
+    const KEYED: bool = false;
+
+    #[inline(always)]
+    fn names_holders(&self) -> bool {
+        self.0
+    }
+
+    #[inline(always)]
+    fn decide(
+        &mut self,
+        engine: &Engine,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Decision {
+        records::decide_by_request(engine, records, workers, live, facts, cx)
     }
 }
 

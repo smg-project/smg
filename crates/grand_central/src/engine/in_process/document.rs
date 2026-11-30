@@ -158,6 +158,9 @@ pub(in crate::engine) struct InForce {
     /// its binding's canary decides is answered up to four all the same:
     /// the word is not carried to that decision
     /// ([`records::decide_by_canary`](crate::engine::records::decide_by_canary)).
+    /// Where the canary is asked by the request, the decision takes the
+    /// word back as the canary takes the request
+    /// ([`records::decide_by_request`](crate::engine::records::decide_by_request)).
     pub(super) fronts_first_asks: bool,
     /// Whether the document keeps a sample of its decisions: its
     /// `explain.sample` is not zero
