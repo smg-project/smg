@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
@@ -117,7 +118,8 @@ pub struct JobQueue<H: JobHost> {
     /// under the same key.
     next_waiter_id: AtomicU64,
     /// The jobs kept per key while another job holds it (`submit_or_defer`).
-    /// That job's completion runs them in turn (`run_kept`).
+    /// That job's completion runs them in turn (`run_kept`), and so does its
+    /// claim when it goes before a slot is held (`start_kept_turn`).
     kept: Arc<DashMap<String, Kept<H::Job>>>,
     /// Cancel marks by id. A job reads and clears only the mark it owns.
     cancelled_before_start: Arc<DashSet<WorkerId>>,
@@ -264,18 +266,26 @@ mod slots {
 /// A claimed submission's hold on its own status entry while it waits for a
 /// slot: dropped with its caller before the slot is held (a cancelled request
 /// on a full queue) or ended by a refused submission, it takes the claim back
-/// out, so no pending entry outlives the submission it was made for.
+/// out, so no pending entry outlives the submission it was made for. A job
+/// kept behind the claim was told it will run, and no job ends under the key
+/// when the caller leaves: the kept jobs' turn starts from there
+/// ([`JobQueue::start_kept_turn`]). A refused submission starts none.
 struct Claim<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
     url: &'a str,
     job_type: &'static str,
     held: bool,
+    refused: bool,
 }
 
 impl<H: JobHost> Drop for Claim<'_, H> {
     fn drop(&mut self) {
-        if !self.held {
-            JobQueue::<H>::record_own_status(&self.queue.status_map, self.url, self.job_type, None);
+        if self.held {
+            return;
+        }
+        JobQueue::<H>::record_own_status(&self.queue.status_map, self.url, self.job_type, None);
+        if !self.refused {
+            self.queue.start_kept_turn(self.job_type, self.url);
         }
     }
 }
@@ -284,11 +294,10 @@ impl<H: JobHost> Drop for Claim<'_, H> {
 /// That caller's wait for a slot can be cancelled with it (a request dropped
 /// on a full queue), and the job may have been kept for another caller, who
 /// was told it will run: dropped during the wait, the job goes back to the
-/// front of the kept jobs and a task takes up their turn
-/// ([`JobQueue::run_kept`]), since the job that held the key may have ended
-/// with none left to run them. A job that holds the key by then runs them at
-/// its end. Dropped where no runtime is entered, the job stays kept for the
-/// next job's end under the key.
+/// front of the kept jobs. The guard is dropped before the submission, so the
+/// job is back when the submission's claim goes and starts the kept jobs'
+/// turn ([`Claim`]): the job that held the key may have ended with none left
+/// to run them. A job that holds the key by then runs them at its end.
 struct Taken<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
     url: &'a str,
@@ -297,30 +306,10 @@ struct Taken<'a, H: JobHost> {
 
 impl<H: JobHost> Drop for Taken<'_, H> {
     fn drop(&mut self) {
-        let Some(job) = self.job.take() else {
-            return;
-        };
-        let queue = self.queue;
-        let job_type = job.job_type();
-        let url = self.url.to_string();
-        queue.kept.entry(url.clone()).or_default().place(job, false);
-        let Ok(runtime) = Handle::try_current() else {
-            debug!(
-                "No runtime is entered: the {} job put back for worker={} waits for the next job under its key",
-                job_type,
-                H::Job::shown_key(job_type, &url)
-            );
-            return;
-        };
-        let host = queue.host.clone();
-        let status_map = queue.status_map.clone();
-        let kept = queue.kept.clone();
-        let marks = queue.cancelled_before_start.clone();
-        runtime.spawn(async move {
-            if let Some(host) = host.upgrade() {
-                JobQueue::<H>::run_kept(&url, &host, &status_map, &kept, &marks).await;
-            }
-        });
+        if let Some(job) = self.job.take() {
+            let url = self.url.to_string();
+            self.queue.kept.entry(url).or_default().place(job, false);
+        }
     }
 }
 
@@ -492,13 +481,14 @@ impl<H: JobHost> JobQueue<H> {
     }
 
     /// Keeps a job that finds its key held. The holder's completion runs the
-    /// kept jobs in order. If the holder ended before the job was kept, this
-    /// call tries to submit the next kept job. Returns `Ok(true)` when it
-    /// submits from the same group it kept. Non-removals share a group and
-    /// removals are grouped by asker for this answer. A kept job this call
-    /// took goes back to the front of the kept jobs when the caller leaves
-    /// before the job holds a slot, and the kept jobs run from there: at
-    /// once where no job holds the key, else when that job ends.
+    /// kept jobs in order, and a holder whose caller leaves before its slot
+    /// starts their turn then. If the holder ended before the job was kept,
+    /// this call tries to submit the next kept job. Returns `Ok(true)` when
+    /// it submits from the same group it kept. Non-removals share a group
+    /// and removals are grouped by asker for this answer. A kept job this
+    /// call took goes back to the front of the kept jobs when the caller
+    /// leaves before the job holds a slot, and the kept jobs run from there:
+    /// at once where no job holds the key, else when that job ends.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         if Self::claim_unless_in_flight(&self.status_map, &worker_url, job.job_type()) {
@@ -518,17 +508,48 @@ impl<H: JobHost> JobQueue<H> {
         } else {
             removal_asker.is_none()
         };
-        // Declared before the submission: when the caller leaves, the
-        // submission's claim goes first, so the turn this guard starts can
-        // claim the key.
+        // Declared before the guard, so dropped after it: when the caller
+        // leaves, the job is put back first, and the submission's claim goes
+        // then and starts the kept jobs' turn.
+        let submission = pin!(self.submit_inner(next.clone(), true, None));
         let mut taken = Taken {
             queue: self,
             url: &worker_url,
-            job: Some(next.clone()),
+            job: Some(next),
         };
-        let submitted = self.submit_inner(next, true, None).await;
+        let submitted = submission.await;
         taken.job = None;
         submitted.map(|()| own)
+    }
+
+    /// Starts the turn of the jobs kept under `url` ([`Self::run_kept`]) as a
+    /// task, for a caller that leaves with no job of its own to end and run
+    /// them. Where no runtime is entered they stay kept for the next job's
+    /// end under the key.
+    fn start_kept_turn(&self, job_type: &'static str, url: &str) {
+        if !self.kept.contains_key(url) {
+            return;
+        }
+        let Ok(runtime) = Handle::try_current() else {
+            debug!(
+                "No runtime is entered: the jobs kept behind the {} job for worker={} wait for the next job under their key",
+                job_type,
+                H::Job::shown_key(job_type, url)
+            );
+            return;
+        };
+        let url = url.to_string();
+        let host = self.host.clone();
+        let status_map = self.status_map.clone();
+        let kept = self.kept.clone();
+        let marks = self.cancelled_before_start.clone();
+        // Like the task of a job, whose end runs the kept jobs the same way,
+        // this one is not waited for at shutdown.
+        runtime.spawn(async move {
+            if let Some(host) = host.upgrade() {
+                Self::run_kept(&url, &host, &status_map, &kept, &marks).await;
+            }
+        });
     }
 
     /// Keeps `job` for `url` under the rules of [`Kept`].
@@ -659,8 +680,12 @@ impl<H: JobHost> JobQueue<H> {
             url: &worker_url,
             job_type,
             held: false,
+            refused: false,
         });
         let Some(host) = self.host() else {
+            if let Some(claim) = claim.as_mut() {
+                claim.refused = true;
+            }
             return Err(format!("Job queue shutting down: {} dropped", H::NAME));
         };
 
@@ -670,6 +695,9 @@ impl<H: JobHost> JobQueue<H> {
         // is synchronous and cannot fail.
         let Ok(permit) = self.tx.reserve().await else {
             // The channel refuses a slot only once its receiver is gone.
+            if let Some(claim) = claim.as_mut() {
+                claim.refused = true;
+            }
             return Err("Job queue closed: its dispatcher stopped".to_string());
         };
 
