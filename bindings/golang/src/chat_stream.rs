@@ -7,8 +7,11 @@
 use std::{future::Future, os::raw::c_char, sync::Arc, time::Duration};
 
 use llm_tokenizer::traits::Tokenizer;
-use openai_protocol::chat::ChatCompletionRequest;
-use smg::routers::grpc::utils::{chat_reasoning_starts_in_rendered_prefill, process_chat_messages};
+use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
+use smg::routers::grpc::utils::{
+    chat_budget_has_disabled_thinking, chat_reasoning_starts_in_rendered_prefill,
+    process_chat_messages,
+};
 use smg_grpc_client::{
     engine_labels::ServerInfo,
     sglang_proto::GetServerInfoResponse,
@@ -118,16 +121,6 @@ pub(crate) fn prepare_chat(
             format!("Failed to parse request JSON: {e}"),
         )
     })?;
-    if request
-        .resolved_thinking_token_budget()
-        .map_err(|err| (SglErrorCode::InvalidArgument, err.to_string()))?
-        .is_some()
-    {
-        return Err((
-            SglErrorCode::InvalidArgument,
-            "This SGLang connection cannot enforce a finite thinking_token_budget".to_string(),
-        ));
-    }
     let processed = process_chat_messages(&request, tokenizer, None).map_err(|e| {
         (
             SglErrorCode::TokenizationError,
@@ -219,6 +212,17 @@ pub(crate) unsafe fn start_chat_stream(
         request_id.clone(),
         &text,
     );
+    let thinking_disabled = !require_reasoning
+        && generation_prompt
+        && !continued_final_message
+        && chat_budget_has_disabled_thinking(
+            &request,
+            ProviderProfile::for_model(&request.model),
+            tokenizer.as_ref(),
+            &text,
+            || symphony::formats::for_model_shared(&request.model),
+            |without_header| process_chat_messages(without_header, tokenizer.as_ref(), None).ok(),
+        );
     let proto_request = match client.build_generate_request_from_chat(
         request_id,
         &request,
@@ -230,6 +234,7 @@ pub(crate) unsafe fn start_chat_stream(
             // No table answers the body's format here: the engine reads it as sent.
             format_set_aside: FormatSetAside::default(),
             require_reasoning,
+            thinking_disabled,
         },
     ) {
         Ok(req) => req,

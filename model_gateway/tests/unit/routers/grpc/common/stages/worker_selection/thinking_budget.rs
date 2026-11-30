@@ -247,10 +247,9 @@ fn a_moved_grpc_decode_must_enforce_the_built_thinking_budget() {
         let first = decode(true);
         let legacy = decode(false);
         let wire = grpc_wire(runtime);
-        assert_eq!(
-            takes_the_built_request(&first, &first, "m", wire, true, false),
-            runtime == RuntimeType::Vllm
-        );
+        assert!(takes_the_built_request(
+            &first, &first, "m", wire, true, false
+        ));
         assert!(!takes_the_built_request(
             &first, &legacy, "m", wire, true, false
         ));

@@ -10,17 +10,6 @@ fn tokenizer() -> Arc<dyn Tokenizer> {
 }
 
 #[test]
-fn a_direct_chat_refuses_an_unenforceable_or_invalid_budget() {
-    for budget in [0, -2] {
-        let body = json!({"model":"m","messages":[], "thinking_token_budget":budget});
-        assert!(matches!(
-            prepare_chat(&body.to_string(), tokenizer().as_ref()),
-            Err((SglErrorCode::InvalidArgument, _))
-        ));
-    }
-}
-
-#[test]
 fn the_fingerprint_is_the_reported_version_or_the_gateways_default() {
     assert_eq!(fingerprint_of(Some("v7")), "v7");
     assert_eq!(fingerprint_of(Some(" v7 ")), "v7");
@@ -62,14 +51,26 @@ fn a_request_that_does_not_parse_is_a_parsing_error() {
 }
 
 #[test]
-fn finite_wire_budgets_require_the_selected_workers_confirmation() {
+fn finite_json_budgets_require_the_selected_workers_confirmation() {
+    let cap = |value: i64| {
+        let raw = json!({"model":"m","messages":[],"custom_params":{"thinking_budget":value}});
+        serde_json::from_str::<ChatCompletionRequest>(&raw.to_string())
+            .unwrap()
+            .resolved_thinking_token_budget()
+    };
+    assert!(cap(-2).is_err());
+    assert!(cap(i64::from(u32::MAX) + 1).is_err());
     let unavailable = || std::future::ready(Err::<_, ()>(()));
-    assert!(verify_thinking_budget(None, unavailable).is_ok());
+    assert!(verify_thinking_budget(cap(-1).unwrap(), unavailable).is_ok());
     assert_eq!(
-        verify_thinking_budget(Some(0), unavailable).unwrap_err().0,
+        verify_thinking_budget(cap(0).unwrap(), unavailable)
+            .unwrap_err()
+            .0,
         SglErrorCode::UnknownError
     );
-    for budget in [Some(0), Some(u32::MAX)] {
+    for value in [0, u32::MAX] {
+        let budget = cap(i64::from(value)).unwrap();
+        assert_eq!(budget, Some(value));
         for flag in [None, Some(false), Some(true)] {
             let mut info = GetServerInfoResponse::default();
             if let Some(value) = flag {
