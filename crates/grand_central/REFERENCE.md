@@ -108,7 +108,7 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A plugin that a stock program loads. The document's `plugins` block names a plugin that a host loaded in code, a WebAssembly component or a gRPC service. Neither the gateway nor the stock controller takes a list of plugins yet.
 - Two of the nine slices of the snapshot call, `GetSnapshot`. The stock controller serves the worker rows, their health, their load reports, the leases in flight, the spec's status, the cache index's summary and the gateways. It refuses a request for any other slice by the slice's name, and a request that names no slice asks for all nine. It also refuses a request for identifiers in clear. A health row's `probe_failures` and `since_ms` read zero, and so does a gateway row's `leases`: the stock controller tells none of the three.
 - The audit mode of the apply call.
-- `StepDown` to a named successor. The election hands the lease to no named replica, and the call answers a name as not served.
+- A promise that the successor `StepDown` names takes the lease. The call serves a name as a preference: the named standby steps for the lease first. A standby that read no name can take ahead of it, and so can one whose own step fell first. The call's answer does not say who took: `Leader` does.
 - Flags for the timing of a discovery registration.
 - TLS on a gRPC worker's channel. The channel is clear text, so the client identity and the private CAs of a controller's start reach its HTTP workers alone.
 - A gateway that asks a standalone controller for its decisions.

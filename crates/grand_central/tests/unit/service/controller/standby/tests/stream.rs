@@ -3,6 +3,10 @@
 //! snapshot may be asked, and its streams with a scripted leader.
 
 use super::*;
+use crate::service::controller::{
+    election::tests::Said,
+    service::{names_successor, not_leader},
+};
 
 #[test]
 fn the_lag_is_the_age_of_the_last_applied_frame() {
@@ -1744,4 +1748,39 @@ async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_o
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
+/// A leader that left for a named successor says the name at the end of a
+/// stream that stood. The standby tells its election whether the name is
+/// its own. An end with no detail says nothing, as the end a leader of an
+/// earlier build sends, and neither does a detail that names nobody.
+#[tokio::test]
+async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (door, said) = Said::door();
+    standby.shared.told_through(door);
+    standing.send_replace(bed.holds("leader-1", 7));
+    let leader = standby.shared.leader_elsewhere();
+    let words = "this replica no longer leads term 7";
+    let left = Status::aborted(words);
+    for (end, says) in [
+        (names_successor(&left, "standby-0".to_owned()), vec![true]),
+        (names_successor(&left, "standby-1".to_owned()), vec![false]),
+        (left.clone(), Vec::new()),
+        (not_leader(Code::Aborted, words, String::new()), Vec::new()),
+    ] {
+        let applied = AtomicBool::new(false);
+        let script = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            opened.says(proto::ReplicationBatch::default()).await;
+            opened.refuses(end).await;
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
+        assert_eq!(ended.next, Next::Lease);
+        let why = format!("Aborted: {words}");
+        assert_eq!(ended.why.as_deref(), Some(why.as_str()));
+        assert_eq!(said.names(), says);
+    }
 }

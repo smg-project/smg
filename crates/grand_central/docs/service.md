@@ -320,7 +320,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
-| Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
+| Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
 | Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
 
@@ -413,10 +413,15 @@ A gateway you host can call the standalone service. Use the generated client or 
 **`StepDown`.**
 
 - The leader releases its lease and takes none for one lease duration. A replica alone over its lease takes it again at its next step.
-- `wait_ms` waits for one standby to hold the log's head, as the call read that head at its start. The wait is 30,000 ms at most: a higher value is `INVALID_ARGUMENT`. The lease is released when the wait ends, met or not.
+- `wait_ms` waits for one standby to hold the log's head, as the call read that head at its start. The wait is 30,000 ms at most: a higher value is `INVALID_ARGUMENT`. With no successor named, the lease is released when the wait ends, met or not.
 - The wait says that one standby held that head. It does not cover the writes of its own time, and it does not say that this standby takes the lease. A standby that acknowledged the head and left meets nothing.
 - The call answers `Ack` once the replica leads that term no more. A caller whose deadline runs out first reads `Leader`: the word to the election stays said.
-- A named `successor` is `UNIMPLEMENTED`. A replica that does not lead answers `FAILED_PRECONDITION` and names the leader. A replica that stops inside the call answers `ABORTED`.
+- A `successor` names a standby by its controller id, and the wait is then for that standby alone. An unmet wait is `FAILED_PRECONDITION`, by the name and by what the wait found: no stream, or not at the head. The leader then leads on.
+- A met wait names the successor: each standby's stream ends with the name, behind the release's write. The named standby steps for the lease at once. A standby that reads another's name steps one renew period later: 1 s, or 2 s under the long settings.
+- The name is a preference: the election hands the lease to nobody. A standby of an earlier build can take first. So can one whose stream did not stand, and one whose own step falls between the release and its read of the name. `Leader` says who took.
+- The leader's own id as the `successor` is `INVALID_ARGUMENT`. So is a name that no standby can state: one outside letters, digits, `.`, `_` and `-`, or over 253 bytes. The refusal does not say such a name back.
+- Under one term the first name stands: a later call that names a successor adds none. A call with no name can reach the election first. The leader then leaves with no name, and both calls are acknowledged.
+- A replica that does not lead answers `FAILED_PRECONDITION` and names the leader. A replica that stops inside the call answers `ABORTED`.
 
 **`WatchRegime`.**
 
