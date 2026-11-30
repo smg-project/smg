@@ -143,6 +143,9 @@ enum Behaviour {
     Queued,
     /// The call holds its headers for the delay, then fails.
     HoldHeadersThenFail(Duration),
+    /// The call holds its headers for the delay, then answers: its stream
+    /// returned and the tokens written at once.
+    HoldHeadersThenAnswer(Duration),
 }
 
 /// A gate that lets one call through every turn: calls queue in arrival order,
@@ -212,6 +215,10 @@ impl VllmAnswers for Engine {
             Behaviour::HoldHeadersThenFail(delay) => {
                 tokio::time::sleep(delay).await;
                 return Err(Status::internal("the engine gave up on the request"));
+            }
+            Behaviour::HoldHeadersThenAnswer(delay) => {
+                tokio::time::sleep(delay).await;
+                produce_after(tx, Duration::ZERO, OUTPUT_TOKENS);
             }
         }
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
@@ -1733,18 +1740,16 @@ fn a_silent_prefill_behind_a_late_timer_is_given_up_on_a_round_later() {
 /// charged.
 #[test]
 fn a_decode_side_whose_timer_was_polled_late_is_not_given_up_on() {
-    on_one_runtime_worker(async {
+    let decode = Engine::new(Behaviour::Answer(Duration::from_millis(500)));
+    let decode_calls = decode.clone();
+    on_one_runtime_worker(async move {
         let prefill_port = start_mock_engine(Engine::new(Behaviour::Answer(Duration::ZERO))).await;
-        let decode_port =
-            start_mock_engine(Engine::new(Behaviour::Answer(Duration::from_millis(500)))).await;
+        let decode_port = start_mock_engine(decode).await;
         let (router, workers) =
             pair_charged_at_one_failure(prefill_port, decode_port, RuntimeType::Vllm).await;
         let (status, body, _) = one_streaming_chat(router.as_ref()).await;
         assert_eq!(status, http::StatusCode::OK, "a healthy pair: {body}");
-        drop(hold_the_runtime_worker(
-            Duration::from_millis(150),
-            BOUND + HELD_PAST,
-        ));
+        hold_the_runtime_worker_at_call(decode_calls, 2, BOUND + HELD_PAST);
         let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
         assert_eq!(
             status,
@@ -1762,5 +1767,173 @@ fn a_decode_side_whose_timer_was_polled_late_is_not_given_up_on() {
                 "nothing is charged for the router's own stall"
             );
         }
+    });
+}
+
+/// Holds the runtime's one worker for `hold` with no await, once `engine`
+/// has counted `calls` generate calls: the hold begins while that call is
+/// pending at the engine.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper; the holder task ends with its hold"
+)]
+fn hold_the_runtime_worker_at_call(engine: Engine, calls: usize, hold: Duration) {
+    tokio::spawn(async move {
+        while engine.calls() < calls {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::thread::sleep(hold);
+    });
+}
+
+/// The same rule on a sequential decode side's dispatch: the runtime's one
+/// worker is held past the side's bound while the call is pending at the
+/// decode worker; the round its timer ends late is void, the side waits on
+/// for the lateness, and the worker's answer within it is taken. Neither
+/// worker is charged.
+#[test]
+fn a_decode_dispatch_whose_timer_was_polled_late_is_not_given_up_on() {
+    let held = BOUND + HELD_PAST;
+    let decode = Engine::new(Behaviour::HoldHeadersThenAnswer(
+        held + Duration::from_millis(500),
+    ));
+    let decode_calls = decode.clone();
+    on_one_runtime_worker(async move {
+        let prefill_port = start_mock_engine(Engine::new(Behaviour::Answer(Duration::ZERO))).await;
+        let decode_port = start_mock_engine(decode).await;
+        let (router, workers) =
+            pair_charged_at_one_failure(prefill_port, decode_port, RuntimeType::Vllm).await;
+        hold_the_runtime_worker_at_call(decode_calls, 1, held);
+        let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "answered behind the stall: {body}"
+        );
+        assert!(
+            elapsed >= held,
+            "the hold outlasted the side's bound: {elapsed:?}"
+        );
+        for worker in &workers {
+            assert_eq!(
+                worker.circuit_breaker_state(),
+                CircuitState::Closed,
+                "nothing is charged for the router's own stall"
+            );
+        }
+    });
+}
+
+/// The same rule on a prefill side's first response: the runtime's one
+/// worker is held past the side's bound while the stream its call returned
+/// has yielded nothing; the round its timer ends late is void, the side
+/// waits on for the lateness, and the worker's first item within it is
+/// taken. Neither worker is charged.
+#[test]
+fn a_prefill_first_response_whose_timer_was_polled_late_is_not_given_up_on() {
+    let held = BOUND + HELD_PAST;
+    let prefill = Engine::new(Behaviour::Answer(held + Duration::from_millis(500)));
+    let prefill_calls = prefill.clone();
+    on_one_runtime_worker(async move {
+        let prefill_port = start_mock_engine(prefill).await;
+        let decode_port = start_mock_engine(Engine::new(Behaviour::Answer(Duration::ZERO))).await;
+        let (router, workers) =
+            pair_charged_at_one_failure(prefill_port, decode_port, RuntimeType::Vllm).await;
+        hold_the_runtime_worker_at_call(prefill_calls, 1, held);
+        let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "answered behind the stall: {body}"
+        );
+        assert!(
+            elapsed >= held,
+            "the hold outlasted the side's bound: {elapsed:?}"
+        );
+        for worker in &workers {
+            assert_eq!(
+                worker.circuit_breaker_state(),
+                CircuitState::Closed,
+                "nothing is charged for the router's own stall"
+            );
+        }
+    });
+}
+
+/// How many holds keep the router's timers late in the case below: about
+/// twice what the verdict of a silent side takes there, so that the verdict
+/// falls while they go on.
+const LATE_HOLDS: usize = 12;
+
+/// Keeps the timers of the runtime's one worker late, once `engine` has
+/// counted `calls` generate calls: [`LATE_HOLDS`] holds of `hold` with no
+/// await, one turn of the runtime between two of them, so that a timer
+/// that ends within a hold is polled at the turn behind it. The flag it
+/// returns is set when the last hold has ended; `stop` ends the holds at
+/// the next turn.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper; the holder task ends with its holds"
+)]
+fn keep_the_runtime_worker_late(
+    engine: Engine,
+    calls: usize,
+    hold: Duration,
+    stop: Arc<AtomicBool>,
+) -> Arc<AtomicBool> {
+    let ended = Arc::new(AtomicBool::new(false));
+    let last_hold_ended = Arc::clone(&ended);
+    tokio::spawn(async move {
+        while engine.calls() < calls {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for _ in 0..LATE_HOLDS {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(hold);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        last_hold_ended.store(true, Ordering::SeqCst);
+    });
+    ended
+}
+
+/// A worker that never answers is given up on even while the router's
+/// timers stay late: the void rounds of one wait add up to one bound at
+/// most, and the late poll behind them is judged. The runtime's one worker
+/// is held again and again from a silent prefill's dispatch on, so that
+/// every round of the side ends at a late poll: the side is given up on
+/// and its worker charged while the holds still go on.
+#[test]
+fn a_silent_prefill_is_given_up_on_while_the_timers_stay_late() {
+    let prefill = Engine::new(Behaviour::HoldHeaders);
+    let prefill_calls = prefill.clone();
+    on_one_runtime_worker(async move {
+        let prefill_port = start_mock_engine(prefill).await;
+        let decode_port = start_mock_engine(Engine::new(Behaviour::Answer(Duration::ZERO))).await;
+        let (router, workers) =
+            pair_charged_at_one_failure(prefill_port, decode_port, RuntimeType::Vllm).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = keep_the_runtime_worker_late(prefill_calls, 1, HELD_PAST, Arc::clone(&stop));
+        let (status, body, elapsed) = one_streaming_chat(router.as_ref()).await;
+        let still_late = !ended.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(status, http::StatusCode::GATEWAY_TIMEOUT, "{body}");
+        assert!(body.contains("prefill_worker_silent"), "{body}");
+        assert!(
+            still_late,
+            "given up on while the router's timers were still late: {elapsed:?}"
+        );
+        assert_eq!(
+            workers[0].circuit_breaker_state(),
+            CircuitState::Open,
+            "the silent prefill is charged"
+        );
+        assert_eq!(
+            workers[1].circuit_breaker_state(),
+            CircuitState::Closed,
+            "its decode partner is not"
+        );
     });
 }

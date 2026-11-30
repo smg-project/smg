@@ -272,11 +272,13 @@ async fn dispatch_decode_within(
         return dispatch.await;
     };
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut dispatch).await {
             return result;
         }
-        let Some(later) = void_round(deadline, bound.bound) else {
+        let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id)
+        else {
             break;
         };
         deadline = later;
@@ -301,8 +303,9 @@ async fn dispatch_decode_within(
 /// Wait for a sequential decode side's first item within what is left of its
 /// bound, and say what it was. The item stays on the stream for its reader;
 /// past the bound, the silence verdict (the caller drops the side, whose
-/// abort is deferred past the handoff). Without a bound nothing is pulled
-/// ahead and the side counts as answered, as its dispatch did.
+/// abort is deferred past the handoff). A round whose timer was polled late
+/// is void (see [`void_round`]). Without a bound nothing is pulled ahead
+/// and the side counts as answered, as its dispatch did.
 async fn first_decode_response_within(
     stream: &mut ProtoStream,
     bound: Option<DecodeBound>,
@@ -315,11 +318,12 @@ async fn first_decode_response_within(
         return Ok(FirstItem::Response);
     };
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         if let Ok(first) = stream.first_response_within(deadline).await {
             return Ok(first);
         }
-        let Some(later) = void_round(deadline, bound.bound) else {
+        let Some(later) = void_round(deadline, bound.bound, &mut voided, worker, request_id) else {
             break;
         };
         deadline = later;
