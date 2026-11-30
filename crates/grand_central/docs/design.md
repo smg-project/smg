@@ -2773,6 +2773,14 @@ targets best first: health and circuit breaker are read again, and the route's r
 the picked worker. If none holds, it decides again over what is left. The host sees a worker or a
 reason.
 
+The crate reads a request's headers by the names the document writes: its key sources, the header
+a request names its worker by, and its view's list. Each name is parsed once, where the document
+is applied, and the request's reader is asked by the parsed name (`HeaderRead::header_by`). An
+HTTP server's map of headers answers by it and parses no name at a request. A reader that provides
+`header` alone is asked by the name's text, as the document writes it. A header is read once a
+request: where the view lists the header a routing key came from, the key's own text states that
+header to a stage. Where a lineage suffix left the key, the header is read for the view.
+
 Built so far, for a single request, a pair over its two lists and an encode request over its three: the key, the hashes, the decision, and its targets tried
 best first by health, circuit breaker and the route's rule. Where none holds, a lease the pick was issued is given up at once and the decision is made again, told to leave out the workers that could not be sent to, three decisions a call at most, and one more behind a first decision that named fewer than four workers, its ring's first or those a rank left in front; then the request has no worker
 (`NoWorkers`). A single request's first decision may name fewer than four targets, down to one

@@ -800,8 +800,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 
     /// Says a dispatch and keeps the worker it named for a cancelled end.
     /// It stands in line in its two callers: a host says a dispatch once
-    /// a request.
-    #[inline]
+    /// a request. The mark takes the compiler's size bound off. Under a
+    /// hint the body left the line where a caller grew, and every request
+    /// with a lease paid a call and a copy of the owed word each way.
+    #[inline(always)]
     fn dispatch(&self, owed: Owed, worker: WorkerId, now: Instant) -> Owed {
         let Owed::Dispatch {
             lease,
