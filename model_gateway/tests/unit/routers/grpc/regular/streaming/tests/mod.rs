@@ -1,5 +1,6 @@
 mod completion_failure;
 mod delta_slicing;
+mod departure;
 pub(crate) mod eof;
 mod failure;
 mod frame_buffer;
