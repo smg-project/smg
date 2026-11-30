@@ -566,6 +566,121 @@ async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_
     ));
 }
 
+/// A push can start a sample (`explain.sample`), and end one. Under a
+/// controller the gateway writes its own id on a request while the spec in
+/// force keeps a sample, whatever its start's spec kept
+/// (`pushed_request_id_layer` in `server.rs`). So a decision kept behind
+/// such a push is found by the id the response shows, on the application
+/// the gateway serves. Behind a push that ends the sample, the read of that
+/// id answers that none is kept.
+///
+/// Each spec is put in force by hand, on a gateway whose controller is away
+/// and whose one worker is laid by hand.
+#[tokio::test]
+async fn a_decision_kept_behind_a_push_is_found_by_the_id_the_response_shows() {
+    use std::collections::BTreeMap;
+
+    use axum::{body::Body, http::Request};
+    use openai_protocol::{model_card::ModelCard, worker::WorkerType};
+    use smg_worker::test_support::no_health_check;
+    use tower::ServiceExt;
+
+    use crate::{
+        config::types::PolicyConfig,
+        middleware::AuthConfig,
+        routers::{grpc::backend_client::BasicWorkerBuilder, RouterTrait},
+        server::{build_app, health::ProbeState, AppState},
+    };
+
+    // A controller's address nobody serves: the keeper dials, and waits.
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        policy: PolicyConfig::RoundRobin,
+        ..RouterConfig::default()
+    };
+    let context = AppContext::from_config(config.clone(), 60, None, None)
+        .await
+        .expect("the gateway starts");
+    let context = Arc::new(context);
+    let (policies, workers) = (&context.policy_registry, &context.worker_registry);
+    let engine = policies.engine().expect("the gateway's own engine");
+    assert!(
+        !policies.keeps_sample(),
+        "the start's spec keeps no decision"
+    );
+
+    let (url, sent) = counting_worker().await;
+    let worker = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check())
+        .build();
+    workers.register(Arc::new(worker)).expect("a worker");
+
+    // The application the gateway serves, built once, under the start's
+    // spec.
+    let router: Arc<dyn RouterTrait> =
+        Arc::new(Router::new(&context).await.expect("the HTTP router"));
+    let state = Arc::new(AppState {
+        router,
+        probe_state: ProbeState::new(context.inflight_tracker.clone()),
+        context: Arc::clone(&context),
+        admission_queue: None,
+        gateway: None,
+        mesh_handler: None,
+        mesh_adapters: None,
+        secret_sources: Default::default(),
+        secrets: None,
+    });
+    let (serving, admin) = (AuthConfig::new(None), AuthConfig::new(None));
+    let (ids, size) = (vec!["x-request-id".to_owned()], config.max_payload_size);
+    let app =
+        build_app(state, serving, admin, None, size, ids, Vec::new()).expect("the application");
+
+    // A push of the settings' own spec, keeping every `sample`th decision.
+    let stages = StageRegistry::builtin();
+    let start = in_force(&context).0;
+    let push = |number: u64, sample: u32| {
+        let (mut document, _) = config
+            .hosted_policy_with_labels(&BTreeMap::new(), number, &stages)
+            .expect("the settings' own spec");
+        document.explain.sample = sample;
+        let spec = config
+            .hosted_policy(&document, &stages)
+            .expect("the spec with its sample");
+        let put = policies.put_pushed(engine, workers, document, spec);
+        assert!(put.is_ok(), "the engine's next number");
+        assert_eq!(policies.keeps_sample(), sample != 0);
+    };
+    // The read of the decision kept under `id`: its status.
+    let read = |id: &str| {
+        let request = Request::get(format!("/policy/explain/{id}"))
+            .body(Body::empty())
+            .expect("a request");
+        let app = app.clone();
+        async move { app.oneshot(request).await.expect("an answer").status() }
+    };
+
+    push(start + 1, 1);
+    let body = serde_json::json!({ "text": "hello", "model": MODEL }).to_string();
+    let request = Request::post("/generate")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .expect("a request");
+    let response = app.clone().oneshot(request).await.expect("an answer");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    let id = response.headers()["x-request-id"]
+        .to_str()
+        .expect("a visible id")
+        .to_owned();
+    assert_eq!(read(&id).await, StatusCode::OK, "kept under the id {id}");
+
+    push(start + 2, 0);
+    assert_eq!(read(&id).await, StatusCode::NOT_FOUND, "no sample is kept");
+}
+
 /// A gateway under a controller comes to run the spec its controller runs.
 /// The controller pushes its file's spec behind the session's welcome, and
 /// the file's next spec while the session stands. The gateway's reader puts

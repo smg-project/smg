@@ -4530,16 +4530,21 @@ a followed worker with no overload threshold, so it judges none overloaded, and 
 word, and one whose block is on while the gateway has no threshold. A push holds neither
 refusal: such a document goes in force.
 
-A pushed document is not made from the gateway's own settings, and four more things follow.
-A start refuses a shadow profile on a single request's binding whose match leaves the `single`
-phase out. A push holds no such refusal, and that shadow never runs. The trees the gateway
-lends its engine were made with one block size: a push that states another (`view.block_size`)
-leaves their page as it was, and the gateway says so in one warning at each such push. A push
-can write a model's `index` entry anew: the trees of a size and a cadence that the document
-names no more are let go behind the apply, with their timers, and a model that goes back to
-numbers it had starts from an empty tree. And a push can start a sample (`explain.sample`): a
-gateway under a controller restates each request's id on the request from its start, so a
-decision kept behind such a push stands under the id the response shows.
+A pushed document is not made from the gateway's own settings, and two more things of it do
+not move the gateway yet. The trees the gateway lends its engine were made with one block
+size. A push that states another (`view.block_size`) leaves their page as it was, and the
+gateway says so in one warning at each such push. And a start refuses a shadow profile on a
+single request's binding whose match leaves the `single` phase out. A push holds no such
+refusal: that shadow is loaded and never runs.
+
+Two things a label's document cannot do are met behind a push's apply. A push can write a
+model's `index` entry anew. The trees of a size and a cadence that the document names no more
+are let go, with their timers, and a model that goes back to numbers it had starts from an
+empty tree. And a push can start a sample (`explain.sample`), and end one. A gateway under a
+controller restates a request's id on the request while the document in force keeps a sample,
+so a decision kept behind such a push stands under the id the response shows. While the
+document keeps none, a client's own value under that header stays as it came. A request that
+crossed the gateway's edge ahead of a push is decided with what stood under the header then.
 
 The gateway states one name to its controller, made once at the start: its host's name, a dash
 and its listen port, as `gateway-7c9f4-30000`. With no `HOSTNAME`, under port 0, or where the
@@ -4831,7 +4836,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for two of its words, and decides each request by itself; it asks for no decision and reports no request (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for two of its words, its block size and a shadow outside the `single` phase, and decides each request by itself; it asks for no decision and reports no request (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
@@ -4970,8 +4975,8 @@ too.
 The costs of (b):
 
 - The document comes by the controller's push. The controller sends it on the session, and the
-  gateway puts each push in force on its own engine. Two words of it are not read from a push
-  yet (section 11).
+  gateway puts each push in force on its own engine. Two words of it, its block size and a
+  shadow outside the `single` phase do not move the gateway yet (section 11).
 - Gateways and controller must be built with the same stages.
 - The gateway decides without load reports and cache events, over a worker list that no longer
   changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.

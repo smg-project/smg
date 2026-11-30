@@ -314,6 +314,13 @@ pub struct PolicyRegistry {
     /// never reads it: its two side policies answer for themselves.
     pair_text_needs: Arc<AtomicU8>,
 
+    /// Whether the spec in force under Grand Central keeps a sample of its
+    /// decisions (`explain.sample`): stored where the engine is set and
+    /// behind each later spec ([`Self::read_spec_again`]). Under a
+    /// controller the write of a request's own id reads it at each request
+    /// ([`Self::sample_word`]). A classic registry never stores it.
+    keeps_sample: Arc<AtomicBool>,
+
     /// Default policy instance (cached, immutable after creation)
     default_policy: Arc<dyn LoadBalancingPolicy>,
 
@@ -582,6 +589,7 @@ impl PolicyRegistry {
             text_needs_refresh: Arc::new(Mutex::new(())),
             completion_heard: Arc::new(AtomicBool::new(completion_heard)),
             pair_text_needs: Arc::default(),
+            keeps_sample: Arc::default(),
             default_policy,
             default_policy_config,
             prefill_policy: Arc::new(OnceLock::new()),
@@ -960,8 +968,9 @@ impl PolicyRegistry {
     /// text questions ([`TextNeeds::of_spec`]): the stored answer is
     /// written here, and a request reads it as before. What a pair's two
     /// decisions read is stored here too, of the engine that is taken
-    /// ([`TextNeeds::of_pairs`]). Both are stored again behind each spec a
-    /// worker's `policy` label puts in force ([`Self::read_spec_again`]).
+    /// ([`TextNeeds::of_pairs`]). Both are stored again behind each later
+    /// spec, with whether the spec keeps a sample
+    /// ([`Self::read_spec_again`]).
     pub(crate) fn set_engine(&self, engine: &'static InProcess) {
         if self.engine.set(engine).is_err() {
             warn!("Grand Central is already set: the second one is not taken");
@@ -971,15 +980,34 @@ impl PolicyRegistry {
         }
     }
 
-    /// Stores again the two answers the registry keeps of the spec in force
-    /// on `engine`, behind the start and behind each later spec: what a
-    /// pair's two decisions read, and the text questions' answer. Nothing
-    /// else of the spec is kept here: every other read asks the engine at
-    /// its call.
+    /// Stores again the three answers the registry keeps of the spec in
+    /// force on `engine`, behind the start and behind each later spec: what
+    /// a pair's two decisions read, whether the spec keeps a sample of its
+    /// decisions, and the text questions' answer. Nothing else of the spec
+    /// is kept here: every other read asks the engine at its call.
     fn read_spec_again(&self, engine: &InProcess) {
-        let pairs = TextNeeds::of_pairs(engine.spec().engine());
+        let spec = engine.spec();
+        let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
+        let samples = spec.engine().explain_sample() != 0;
+        self.keeps_sample.store(samples, Ordering::Release);
         self.refresh_text_needs();
+    }
+
+    /// The word the registry stores whether the spec in force keeps a
+    /// sample in ([`Self::read_spec_again`]), by one counted reference: for
+    /// a reader that asks at each request, and loads the word there with no
+    /// count of the spec or of this registry taken and given back. It reads
+    /// `false` under the classic policies.
+    pub(crate) fn sample_word(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.keeps_sample)
+    }
+
+    /// Whether the spec in force keeps a sample of its decisions, as the
+    /// registry stored it: for a case that reads which answer stands.
+    #[cfg(test)]
+    pub(crate) fn keeps_sample(&self) -> bool {
+        self.keeps_sample.load(Ordering::Acquire)
     }
 
     /// Puts in force a spec this gateway's controller pushed: `spec`, the
