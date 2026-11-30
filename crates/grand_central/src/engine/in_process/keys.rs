@@ -57,9 +57,10 @@ impl PoolRows for ListRows<'_> {
 ///
 /// `late` is the request its call made, where a call made one. A ring's
 /// walk names the decision's first target alone where that call reads no
-/// other ([`Made::reads_first_target_alone`]) and nobody reads the best
-/// rows of the trace ([`Engine::decide_keyed_among`]). The walk asks where
-/// it is reached: no other request pays for the word.
+/// other ([`Made::names_first_target_alone`], which keeps the word with
+/// the call) and nobody reads the best rows of the trace
+/// ([`Engine::decide_keyed_among`]). The walk asks where it is reached: no
+/// other request pays for the word.
 ///
 /// Marked for inlining across the crate line: the single decision that
 /// calls it is compiled for its host's maker, in the host's crate. Without
@@ -82,7 +83,7 @@ pub(super) fn decide(
         workers,
         live,
     };
-    let first_alone = move || live.is_unread() && late.is_some_and(Made::reads_first_target_alone);
+    let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
     engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
 }
 

@@ -227,3 +227,106 @@ fn a_first_worker_the_call_cannot_send_to_costs_one_decision_more() {
         assert_eq!((four, whole), (4, 4), "{key}: one decision under a rule");
     }
 }
+
+/// The rank on its ring, from the key, of the worker a keyed request is
+/// placed on where the ring's first `down` workers from the key are not
+/// ready, and `None` where the call ends with no worker for the request.
+/// Under a document with no health filter each decision names such
+/// workers, and the call cannot send to them. `ruled` is a request that
+/// states a rule of its route, one that takes every worker.
+fn rank_placed(engine: &'static InProcess, key: &str, down: usize, ruled: bool) -> Option<usize> {
+    let (list, ring) = ringed();
+    let members = PublishedList::new(Arc::clone(&list));
+    let headers = [(MANUAL_SESSION_HEADER, key)];
+    let every = |_: &dyn Worker| true;
+    let request = PlaceRequest {
+        headers: &headers,
+        ring: Some(&ring),
+        admits: if ruled { Some(&every) } else { None },
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let around = reached_by(&ring, key, 16);
+    for &place in &around[..down] {
+        list[place as usize].set_status(WorkerStatus::NotReady);
+    }
+    match engine.place(&request) {
+        Ok(placed) => {
+            let found = |&place: &u32| Arc::ptr_eq(&placed.worker, &list[place as usize]);
+            Some(around.iter().position(found).expect("a worker of the list"))
+        }
+        Err(unplaced) => {
+            assert!(
+                matches!(unplaced, Unplaced::NoWorkers),
+                "{key} behind {down}: no worker for the request"
+            );
+            None
+        }
+    }
+}
+
+/// A first ask that is named one worker alone spends none of the call's
+/// three asks. Behind nine workers the call cannot send to, a keyed
+/// request is placed on the tenth, where three asks of four place it:
+/// the one worker of the first ask, and four of each ask behind it. A
+/// request is placed on the first worker the call can send to, wherever
+/// that worker stands among the first ten.
+#[test]
+fn a_keyed_request_behind_nine_workers_it_cannot_send_to_is_placed_on_the_tenth() {
+    let engine = unfiltered();
+    for key in KEYS {
+        for down in 0..=9 {
+            let placed = rank_placed(engine, key, down, false);
+            assert_eq!(placed, Some(down), "{key} behind {down}");
+        }
+    }
+}
+
+/// The reach of a keyed request's call: the one worker its first ask
+/// names and three asks of four behind it, thirteen workers. Behind twelve
+/// the call cannot send to the request is placed on the thirteenth, and
+/// behind thirteen it is not placed: the fourteenth is not reached. A
+/// request that states a rule of its route is named four by each of its
+/// three asks, as before: it is placed on the twelfth and not on the
+/// thirteenth.
+#[test]
+fn a_keyed_requests_call_reaches_thirteen_workers_and_no_more() {
+    let engine = unfiltered();
+    for key in KEYS {
+        for down in 10..=12 {
+            let placed = rank_placed(engine, key, down, false);
+            assert_eq!(placed, Some(down), "{key} behind {down}");
+        }
+        for down in 13..=15 {
+            let placed = rank_placed(engine, key, down, false);
+            assert_eq!(placed, None, "{key} behind {down}");
+        }
+        assert_eq!(rank_placed(engine, key, 11, true), Some(11), "{key}");
+        assert_eq!(rank_placed(engine, key, 12, true), None, "{key}");
+    }
+}
+
+/// The asks of a call none of whose decisions takes a target: three, and
+/// one more behind a first ask that was named one target alone and named
+/// one worker. Where the walk so named left its request to the whole
+/// decision, that decision named four, and the ask is one of the three.
+#[test]
+fn a_first_ask_named_one_target_alone_is_none_of_the_calls_three() {
+    fn miss<'a>(call: &mut Call, asks: &Cell<usize>) -> Result<Placement<'a>, Unplaced> {
+        asks.set(asks.get() + 1);
+        call.again(|call| miss(call, asks))
+    }
+    // The asks of a call whose first ask missed `missed` workers.
+    let asks = |alone: bool, missed: u64| {
+        let mut call = Call::default();
+        call.alone.set(alone);
+        call.missed.extend((1..=missed).map(WorkerId));
+        let asks = Cell::new(0);
+        let ended = miss(&mut call, &asks);
+        assert!(matches!(ended, Err(Unplaced::NoWorkers)), "no worker");
+        asks.get()
+    };
+    assert_eq!(asks(false, 4), 3, "three asks of four");
+    assert_eq!(asks(false, 1), 3, "a whole decision that named one");
+    assert_eq!(asks(true, 1), 4, "one worker, and three asks behind it");
+    assert_eq!(asks(true, 4), 3, "the whole decision answered the walk");
+}

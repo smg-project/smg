@@ -310,8 +310,8 @@ impl Engine {
         let mut keep = |place: u32| {
             // The one target its caller reads is named: a row behind it is
             // the walk's to count, and is read for the veto's word alone.
-            let named = first_alone && !targets.is_empty();
-            if named && (!kept || stands) {
+            let behind = first_alone && !targets.is_empty();
+            if behind && (!kept || stands) {
                 return true;
             }
             let Some(row) = rows.read(place) else {
@@ -321,7 +321,7 @@ impl Engine {
                 return false;
             }
             stands |= NotOverloaded.keep(facts, &row, cx);
-            if named {
+            if behind {
                 return true;
             }
             if let Some(step) = steps.get_mut(targets.len()) {
@@ -334,9 +334,11 @@ impl Engine {
         let place_of = |id| rows.place_of(id);
         let handed = stage.own_by_place(facts, rows.len(), &place_of, &mut keep);
         // The rows handed out are the rows kept; behind a first row handed
-        // out alone the walk counted rows it did not read.
+        // out alone the walk counted rows it did not read. A walk that
+        // counts a row and kept none names no target: the whole decision
+        // answers, under either word.
         let named = targets.len();
-        if handed == 0 || (handed != named && !first_alone) || (kept && !stands) {
+        if handed == 0 || named == 0 || (handed != named && !first_alone) || (kept && !stands) {
             return None;
         }
         Some(Decision::Pick(Pick {

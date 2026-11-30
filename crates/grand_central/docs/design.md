@@ -1715,8 +1715,10 @@ assignment such a request takes the full path.
    lends. Only the records of the workers the key names are read. On the first ask of the
    engine's own call the ring's answer is its first worker alone, for a request that states no
    rule of its route under a document where nobody reads a decision's best rows: that call sends
-   to the first target or decides again. One record is read. Every other caller is answered up
-   to four workers.
+   to the first target or decides again. One record is read. Where the call cannot send to that
+   worker, the ask is none of the call's three decisions: three follow it, so the call reaches
+   no fewer workers than three answers of four do. Every other caller is answered up to four
+   workers.
 6. **Cache affinity.** A profile that reads which worker holds the prompt's beginning has those
    workers named before the pass, unless it is named no row, as one that shows its rows to a
    plugin is: such a profile is handed a column that says of each worker what it holds. After the
@@ -2564,7 +2566,7 @@ the picked worker. If none holds, it decides again over what is left. The host s
 reason.
 
 Built so far, for a single request, a pair over its two lists and an encode request over its three: the key, the hashes, the decision, and its targets tried
-best first by health, circuit breaker and the route's rule. Where none holds, a lease the pick was issued is given up at once and the decision is made again, told to leave out the workers that could not be sent to, three decisions a call at most; then the request has no worker
+best first by health, circuit breaker and the route's rule. Where none holds, a lease the pick was issued is given up at once and the decision is made again, told to leave out the workers that could not be sent to, three decisions a call at most, and one more behind a first decision that named its ring's first worker alone; then the request has no worker
 (`NoWorkers`).
 
 A pair's target holds where both its workers can be sent to.

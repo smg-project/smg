@@ -811,6 +811,73 @@ fn a_walk_under_a_scorer_that_states_its_picks_holding_reads_its_one_row() {
     }
 }
 
+/// A scorer that places a keyed request by itself and counts a row its
+/// caller did not keep: it says one row handed out, whatever `keep`
+/// answered of the list's first.
+#[derive(Debug)]
+struct Miscounts;
+
+impl Lifecycle for Miscounts {}
+
+impl Scorer for Miscounts {
+    fn name(&self) -> &'static str {
+        "miscounts"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+
+    fn owns(&self) -> bool {
+        true
+    }
+
+    fn own_by_place(
+        &self,
+        _: &RequestFacts<'_>,
+        _: usize,
+        _: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        keep(0);
+        1
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            ring: true,
+            ..Needs::default()
+        }
+    }
+}
+
+/// A walk that counts a row and kept none hands out no pick of no target:
+/// the request is left to the whole decision, for a caller that reads the
+/// first target alone as for one that reads four.
+#[test]
+fn a_walk_that_counts_a_row_it_did_not_keep_is_left_to_the_whole_decision() {
+    let mut rows = pool(16, 61, 0, 0);
+    let ring = ringed(&mut rows, 61);
+    rows[0].health.healthy = false;
+    let listed = Listed::of(&rows);
+    let cx = Constraints::default();
+    let profile = profile_of("miscounts", Box::new(Miscounts));
+    let engine = Engine::new(vec![profile], vec![single(None)], 1, Needs::default());
+    let request = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(9),
+        ring: Some(&ring),
+        ring_positions: &[0],
+        ..RequestFacts::default()
+    };
+    for first_alone in [false, true] {
+        let walked = engine.decide_keyed_among(&request, &listed, &cx, true, || first_alone);
+        assert!(walked.is_none(), "first alone: {first_alone}");
+        assert_eq!(listed.read(), 1, "first alone: {first_alone}");
+    }
+}
+
 /// A session key under a sessions rule is the rule's on a ring too. With no
 /// pin that stands nothing is decided here, though the request's caller
 /// lent a ring and says where the key stands on it, and no row is read: the
