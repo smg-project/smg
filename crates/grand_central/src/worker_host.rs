@@ -25,7 +25,7 @@
 //! | `role` | `worker_type`, one to one |
 //! | `wire_modes` | `connection_mode`: gRPC where the set holds it, else HTTP, else the host-local wire; an empty set is HTTP |
 //! | `engine_kind` | `runtime_type`, as the worker crate parses the name; unspecified where it knows none |
-//! | `models` | `models`, one card an id, completed from `labels` as a registration completes one, with at most 4,096 class labels over a row's cards; no id is the wildcard |
+//! | `models` | `models`, one card an id, completed from `labels` as a registration completes one: a `num_labels` count makes at most 4,096 class labels over a row's cards, and a card carries the host's aliases for its model where the host handed them ([`Objects::with_model_aliases`]); no id is the wildcard |
 //! | `dp_rank`, `dp_size` | `dp_size` where the width is above one, and `dp_rank` with it unless the row is the engine whole: under its engine's own address at rank 0; else neither |
 //! | `labels` | `labels`, less a `kv_connector` label that names a KV connector and a `kv_engine_id` label that names a KV transfer engine id: each is the object's field of the name, as a registration takes it, and [`facts()`] writes the label back. An empty one stays a label. [`facts()`] lays the spec's `pairing_protocol` and its `constrained_decoding` under the labels of those names too, each over a label of the name |
 //! | `kv_block_size` | `kv_block_size` |

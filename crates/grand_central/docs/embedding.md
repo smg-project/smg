@@ -112,6 +112,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 A host built with `worker-host` can keep a worker object for each membership row.
 
 - Make the holder with `Objects::new(registry)`.
+- A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
 - A host that files leases over the holder gives the store the holder's reader of counts once: `store.counted_by(move |row| objects.count_of(row))`. The call answers whether the store kept the reader: the first one stays.
 - A lease then counts on its worker's object from its booking to its end. With no reader, a lease books no count.
