@@ -144,13 +144,10 @@ service GrandCentral {
   // resumes after the last event it took. A principal holds at most 4
   // watches open at a replica: one more is refused RESOURCE_EXHAUSTED.
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WorkerEvent);
-  // Control scope, unary. An answer says the row as written. A registration,
-  // its refresh and a patch owe a build of the pools: it starts within one
-  // publication window (20 ms) of their answer, and they are in force for
-  // decisions when it ends. A deregistration and a new incarnation's
-  // replacing of the old are in force at their answer: no decision made
-  // after it names the worker that left. So is a refresh that takes its
-  // worker off a model, for the pools it leaves.
+  // Control scope, unary. An answer says the row as written, and the write
+  // is in force for decisions at its answer: a registration, its refresh, a
+  // patch, a deregistration and a new incarnation's replacing of the old.
+  // No decision made after a leave's answer names the worker that left.
   rpc RegisterWorker(RegisterWorkerRequest) returns (WorkerEvent);
   rpc PatchWorker(PatchWorkerRequest) returns (WorkerEvent);
   rpc DeregisterWorker(DeregisterWorkerRequest) returns (WorkerEvent);

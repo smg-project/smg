@@ -648,7 +648,6 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
         let epoch = MemoryStore::epoch(&store) + 1;
         let registered = MembershipChange::Registered { id };
         store.follow(Position::default(), epoch, registered, Some(row));
-        store.publish_now();
         let ready = MembershipChange::StatusChanged {
             id,
             from: WorkerStatus::Pending,
@@ -760,13 +759,13 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
                 ..WorkerFacts::default()
             };
             // The row is stated ahead of the count: the count holds the
-            // store's write and the build it owes.
+            // store's write, and in a controller's build the world it
+            // publishes.
             let row = row_of(facts);
             let epoch = MemoryStore::epoch(&store) + 1;
             let registered = MembershipChange::Registered { id: row.id };
             let counted = allocations_during(|| {
                 store.follow(Position::default(), epoch, registered, Some(row));
-                store.publish_now();
             });
             let landed = MemoryStore::epoch(&store);
             assert_eq!(landed, epoch, "the registration landed");
@@ -815,19 +814,19 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
     let write = |kind: usize, turn: usize| match kind {
         // A veto of the asking gateway.
         0 => store.gateway_veto(gateway, ids[10 + turn], until),
-        // A membership write, and the build it owes.
+        // A join: a controller's build lists the member at the write.
         1 => {
             let row = row_of(member(format!("http://new{turn}:8000"), 1));
             follow(MembershipChange::Registered { id: row.id }, Some(row));
-            store.publish_now();
         }
         // A generation applied.
         2 => store
             .apply(generation(turn as u64 + 1))
             .expect("above the standing one"),
-        // A leave: it pays its build at its answer.
+        // A leave: a controller's build takes the member out at the write.
         3 => follow(MembershipChange::Removed { id: ids[40 + turn] }, None),
-        // A new incarnation: the write pays its build at its answer.
+        // A new incarnation: a controller's build takes the old id out and
+        // lists the new in one world.
         _ => {
             let row = row_of(member(format!("http://w{}:8000", 20 + turn), 2));
             let replaced = MembershipChange::Replaced {
@@ -837,14 +836,20 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
             follow(replaced, Some(row));
         }
     };
+    // A veto and an apply publish in every build. A membership write
+    // publishes where the build keeps the members' ids, a controller's: no
+    // veto stands on a worker that leaves here, and none is past its end.
+    let publishes = |kind: usize| matches!(kind, 0 | 2) || cfg!(feature = "controller");
     for kind in 0..5 {
         for turn in 0..3 {
-            // The decision holds its world across the write: it is the last
-            // reader of the world the write replaces.
+            // The decision holds its world across the write: where the
+            // write publishes, it is the last reader of the world the write
+            // replaces.
             let freed = store.deciding(|world| {
                 write(kind, turn);
                 let standing = store.snapshot();
-                assert!(!std::ptr::eq(world, &*standing), "write {kind} published");
+                let published = !std::ptr::eq(world, &*standing);
+                assert_eq!(published, publishes(kind), "write {kind}");
                 drop(standing);
                 frees()
             });

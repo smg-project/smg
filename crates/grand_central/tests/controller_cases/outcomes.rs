@@ -157,7 +157,6 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
         };
         ready(&holder, &store, stated).expect("a ready worker");
     }
-    store.publish_now();
 
     let mut readiness = controller.readiness();
     let addr = controller

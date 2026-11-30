@@ -52,6 +52,8 @@ use super::{
     remainder::RowRemainder,
     steps::DISCOVERY,
 };
+#[cfg(feature = "controller")]
+use crate::document::spec::ViewLists;
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -1209,6 +1211,50 @@ impl Objects<Members> {
     )]
     pub(crate) fn reach<'a>(&self, generation: &'a Members, role: Role) -> &'a ListReach {
         generation.reach(role, |members| self.fixed_facts(members))
+    }
+
+    /// How many of the holder's rows name an engine family, and how many
+    /// a zone, that `lists` do not hold: `engines`, then `zones`. A family
+    /// is a row's runtime name as the holder reads it ([`runtime`]), so
+    /// the spellings it knows of one runtime are one family. Lists that
+    /// name no family and no zone leave no row outside them, and no row is
+    /// read under them.
+    ///
+    /// Counted where it is read, at a scrape, with no turn taken and no
+    /// lock of the store. The read lock of the holder's own table is held
+    /// for one hold of each row ([`Self::every_remainder`]), and the names
+    /// are read behind it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn outside(&self, lists: &ViewLists) -> [u32; 2] {
+        let mut outside = [0_u32; 2];
+        if !lists.names_a_family_or_zone() {
+            return outside;
+        }
+        let names_a_family = lists.names_a_family();
+        for row in self.every_remainder() {
+            let family = if names_a_family {
+                runtime(&row.engine_kind)
+            } else {
+                ""
+            };
+            let (engine, zone) = lists.outside(family, row.zone.as_deref());
+            for (count, out) in outside.iter_mut().zip([engine, zone]) {
+                *count += u32::from(out);
+            }
+        }
+        outside
+    }
+
+    /// A hold of every row's remainder, taken under the read lock of the
+    /// holder's table: one count a row, and no name is read there. A
+    /// writer of a row waits for these holds. So does a decision's read
+    /// of the table that comes behind that writer: the lock lets no
+    /// reader pass a writer that waits.
+    #[cfg(feature = "controller")]
+    pub(crate) fn every_remainder(&self) -> Vec<Arc<RowRemainder>> {
+        let held = self.held.read();
+        let rows = held.objects.values();
+        rows.map(|(_, laid)| Arc::clone(&laid.remainder)).collect()
     }
 
     /// How many members were left out of the lists so far: a worker

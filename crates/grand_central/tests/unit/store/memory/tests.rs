@@ -27,25 +27,6 @@ impl MemoryStore {
         self.health.lock().vetoes.len()
     }
 
-    /// How many members' reads under the standing generation's lists the
-    /// store keeps: one a member under lists that name an engine family or
-    /// a zone, and none under any other.
-    #[cfg(feature = "operator")]
-    pub(crate) fn listed_members(&self) -> usize {
-        self.loads.lock().writer.listed()
-    }
-
-    /// How many members the table of the ones no world lists holds.
-    pub(in crate::store) fn filed_members(&self) -> usize {
-        self.joined.lock().len()
-    }
-
-    /// Whether `id` joined since the last membership build: no world
-    /// lists it yet.
-    pub(crate) fn unlisted(&self, id: WorkerId) -> bool {
-        self.joined.lock().contains(&id)
-    }
-
     /// What the store's reader of counts answers for `id` now: the handle
     /// a side that books `id` here would keep. No entry tells it.
     pub(in crate::store) fn asked_count(&self, id: WorkerId) -> Option<Arc<dyn HostCount>> {
