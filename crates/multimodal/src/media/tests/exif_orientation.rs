@@ -213,13 +213,21 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
             Rotate90,
         ),
         (
-            "an APP2 ICC prefix with no room for a chunk is stepped over",
-            header(&[&segment(0xE2, b"ICC_PROFILE\0\x01\x01"), sideways]),
+            "an APP2 ICC tag with a sequence byte and no count is stepped over",
+            header(&[&segment(0xE2, b"ICC_PROFILE\0\x01"), sideways]),
             Rotate90,
         ),
         (
-            "an APP2 MPF prefix of five bytes is stepped over",
+            "an APP2 MPF prefix and one byte is stepped over",
             header(&[&segment(0xE2, b"MPF\0x"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP2 gain-map prefix and its four version bytes is stepped over",
+            header(&[
+                &segment(0xE2, b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0"),
+                sideways,
+            ]),
             Rotate90,
         ),
         (
