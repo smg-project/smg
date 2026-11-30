@@ -362,7 +362,7 @@ pub(crate) async fn count_input_tokens(
     placeholders: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
 ) -> Result<u32, CountError> {
-    let (processed, encoding, _) = process_messages_prompt(
+    let (mut processed, encoding, _) = process_messages_prompt(
         prompt,
         &*tokenizer,
         (!tools.is_empty()).then_some(tools),
@@ -370,7 +370,7 @@ pub(crate) async fn count_input_tokens(
         media_order,
     )
     .map_err(CountError::Render)?;
-    let encoded = chat_utils::encode_prompt_blocking(tokenizer, &processed.text, encoding)
+    let encoded = chat_utils::encode_prompt_blocking(tokenizer, &mut processed.text, encoding)
         .await
         .map_err(CountError::Encode)?;
     u32::try_from(encoded.token_ids().len()).map_err(|_| {
