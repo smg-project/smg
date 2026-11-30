@@ -511,14 +511,16 @@ let placement = asked.place(&request)?;
 - The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.
 - Its `profile` reads `controller`, and its `id` is the host's own id of the worker.
 - A controller's shed is the request's answer, as the engine's own shed is.
+- A host that waits between the two halves reads `asked.refused()` first: `true` for the controller's shed or its queue. The host then places at once, and that answer is given ahead of the wait.
 
 **What the host decides itself.**
 
 - The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
 - `Asked::unavailable` says why no answer came, and is read ahead of `place`. It answers the link's own `DecisionUnavailable`, a record that may grow.
-- Its causes: a late answer, an ended session or none, the controller's refusal under its code, a request the link did not send.
+- Its causes: a late answer, an ended session or none, a request the link did not send, an answer it could not read. One more is a controller that left the request to its host: `Busy`, under its code.
 - It answers `None` for an answer that is held, and for a request the call does not ask.
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
+- It also decides where the answer's lease is past its dispatch deadline at the second half. The lease is released first, as abandoned. The deadline counts the answer's span from the instant the ask left.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
 - A request with items beside facts or classes of another length than their list is not asked. The host's engine declines it. Where they turn so across the wait, the answer is given up, whatever it says.

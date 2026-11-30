@@ -730,7 +730,9 @@ A controller knows no admission window of a gateway. So it reads a pair's admiss
 (`OpenAdmission`), as the rows its store builds state it. The gateway that asks is to gate
 capacity when it commits **[planned]**: no gateway calls a controller yet (section 11). The crate's
 call for a pair reads that admission where it places the answer: of the target's two places
-(`Asked::place`).
+(`Asked::place`). A host that queues a pair at an admission of its own reads the controller's
+refusal first (`Asked::refused`) and places it at once: a pair its controller refused takes no
+place in that queue.
 
 All of it stands in a build with the `worker-host` and `in-process` features, as a controller's
 is. A controller's decision of a pair, at its prefill and at its decode call, reads it (section
@@ -4497,7 +4499,9 @@ The crate holds the gateway's call for a single request (`InProcess::place_asked
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
 the gateway states its request once for each half. One call asks the controller once. The route's
 own rule is asked of the answer's targets and crosses in no frame yet: where none of them can be
-sent to, the answer's lease is released and the gateway's own engine decides. A pair is asked at
+sent to, the answer's lease is released and the gateway's own engine decides. An answer held past
+its lease's dispatch deadline is not placed either: the lease is released as abandoned, and the
+gateway's own engine decides. A pair is asked at
 its prefill. Where the gateway's document picks the decode behind the prefill and the request asks
 its decode again, the pair's frame states the later decode over a session of protocol 2 or later:
 the controller issues the prefill alone and books the decode at its send. Any other pair is asked
