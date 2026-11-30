@@ -63,7 +63,7 @@ use std::sync::{atomic::Ordering::Release, Arc};
 
 use smg_worker::registry::Generation;
 
-use super::{leave_whole, status::served, Objects};
+use super::{leave_whole, status::served, Objects, Since};
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -229,9 +229,10 @@ impl<G: Generation> Objects<G> {
         }
         self.reconcile(&rows);
         self.leaving.fetch_sub(1, Release);
-        // A cut's statuses are told ones, as a status event's is.
+        // A cut's statuses are told ones, as a status event's is. A cut
+        // tells no move its rows missed: each status stands from this lay.
         for row in rows {
-            self.copy_status(store, row.id);
+            self.copy_status_dated(store, row.id, Since::anew);
         }
         true
     }

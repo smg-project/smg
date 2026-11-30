@@ -36,8 +36,11 @@
 //! and a watcher also lay it at the next event that tells the row and that
 //! the store takes.
 
+#[cfg(any(test, feature = "controller"))]
+use std::time::Instant;
+
 use parking_lot::MutexGuard;
-#[cfg(feature = "controller")]
+#[cfg(any(test, feature = "controller"))]
 use smg_worker::identity::basic::Worker;
 use smg_worker::registry::Generation;
 
@@ -217,15 +220,25 @@ impl<G: Generation> Objects<G> {
     /// `None` where no object stands for the row. Under the entries' lock
     /// and in no turn: no row is built, and `read` must not ask the
     /// holder.
-    #[cfg(feature = "controller")]
+    ///
+    /// `read` is handed the instant the object's status has stood from at
+    /// this replica, where the holder dated that status
+    /// ([`Self::date_status`]). It is handed none where the object stands
+    /// in another status than the one last dated. A move is under way
+    /// then, or a writer that tells the holder nothing made it. The status
+    /// is read first, then its word, so the instant is that status's or
+    /// none.
+    #[cfg(any(test, feature = "controller"))]
     pub(crate) fn read_object<T>(
         &self,
         row: WorkerId,
-        read: impl FnOnce(&dyn Worker) -> T,
+        read: impl FnOnce(&dyn Worker, Option<Instant>) -> T,
     ) -> Option<T> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
-        Some(read(laid.object.as_ref()))
+        let object = laid.object.as_ref();
+        let since = laid.since.of(object.status());
+        Some(read(object, since))
     }
 
     /// The holder's turn for a first copy, with the statuses the journal

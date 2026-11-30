@@ -9,6 +9,7 @@ use std::{
 
 use prost::{encoding::message, Message as _};
 use smg_worker::{
+    health::port::{HealthSink, ProbeAnswer},
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::state::LoadSnapshot,
@@ -43,8 +44,8 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{
-        memory::SideOnFile, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore,
-        PickRecord, Registrant, Signals, StoreCheckpoint, WorkerFacts, WorkerRow,
+        memory::SideOnFile, DecodeSide, GatewayId, HealthPolicy, LeaseRecord, LeaseState,
+        MemoryStore, PickRecord, Registrant, Signals, StoreCheckpoint, WorkerFacts, WorkerRow,
     },
     tracking::lease::{Dispatch, Lease, LeaseId, ReleaseReason, Side},
     worker_host::{tests::stored_chain, KvTables, Members, Objects},
@@ -1059,10 +1060,15 @@ fn named(answer: &proto::Snapshot) -> [Vec<u64>; 3] {
 }
 
 /// The health slice tells what a decision reads of each worker object at
-/// the take, in the contract's bits, and the gateways whose veto stands on
-/// the worker at the take: a veto past its instant is not counted. The
-/// rows come in the worker rows' order. `probe_failures`, `reporting_ok`
-/// and `since_ms` read zero. The slices that are not asked stay empty.
+/// the take, in the contract's bits. It tells the gateways whose veto
+/// stands on the worker at the take: a veto past its instant is not
+/// counted. The rows come in the worker rows' order. The slices that are
+/// not asked stay empty.
+///
+/// No probe of these workers failed, so `probe_failures` reads zero.
+/// `reporting_ok` reads zero: it is not told. Each status was dated ahead
+/// of the take, so each `since_ms` reads the two seconds the take stands
+/// behind `now`, and no less.
 #[test]
 fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
     let store = Arc::new(MemoryStore::new());
@@ -1111,12 +1117,162 @@ fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
         ]
     );
     for row in &answer.health {
-        assert_eq!(
-            (row.probe_failures, row.reporting_ok, row.since_ms),
-            (0, 0, 0)
-        );
+        assert_eq!((row.probe_failures, row.reporting_ok), (0, 0));
+        assert!((2_000..62_000).contains(&row.since_ms), "{row:?}");
     }
     assert!(answer.workers.is_empty() && answer.loads.is_empty() && !answer.truncated);
+}
+
+/// A health row's `since_ms` is how long the worker's status has stood at
+/// this replica, at least: the time since the holder dated that status,
+/// behind its move. A longer time than the field holds reads its largest
+/// value. A status that moved and is not dated yet reads zero, never the
+/// time of the status it left. The tell behind the move starts the time
+/// anew.
+#[test]
+fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    let connects = Instant::now();
+    objects.connect_row(&store, row, 1);
+    let connected = Instant::now();
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let loads = no_report();
+    let asked = SnapshotQuery {
+        workers: false,
+        health: true,
+        ..ROWS
+    };
+    // The row's bits and its time, at a take at `now`.
+    let told = |now: Instant| {
+        let answer = taken(
+            &asked,
+            3,
+            "controller-0",
+            || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+            &held(&objects, &store, &loads),
+            &generations,
+            now,
+        )
+        .expect("the health");
+        let [health] = answer.health.as_slice() else {
+            panic!("one health row: {:?}", answer.health);
+        };
+        (health.health, health.since_ms)
+    };
+    // What the write between two instants adds to a time read behind the
+    // second, at most.
+    let within = |from: Instant, to: Instant| {
+        let took = to.saturating_duration_since(from).as_millis();
+        u32::try_from(took).expect("a brief write") + 1
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+
+    // Dated behind the connect signal's move: no later than `connected`.
+    let (bits, stood) = told(connected + Duration::from_secs(5));
+    assert_eq!(bits, healthy);
+    let most = 5_000 + within(connects, connected);
+    assert!((5_000..=most).contains(&stood), "{stood} of {most}");
+    let (_, stood) = told(connected + Duration::from_secs(60 * 24 * 3_600));
+    assert_eq!(stood, u32::MAX, "sixty days");
+
+    // A probe's verdict moves the object, and nothing is dated yet.
+    let revision = object.revision();
+    let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
+    let ProbeAnswer::Moved { old, new } = verdict else {
+        panic!("one failed probe of one moves a ready worker: {verdict:?}");
+    };
+    assert_eq!(told(Instant::now() + Duration::from_secs(5)), (0, 0));
+
+    // The tell behind it dates the status the object stands in.
+    let tells = Instant::now();
+    let told_store = objects.tell_status(&store, &id, revision, (old, new), &|| true);
+    assert!(told_store.stands().is_some(), "the store took the status");
+    let dated = Instant::now();
+    let (bits, stood) = told(dated + Duration::from_secs(1));
+    assert_eq!(bits, 0);
+    let most = 1_000 + within(tells, dated);
+    assert!((1_000..=most).contains(&stood), "{stood} of {most}");
+}
+
+/// A health row's `probe_failures` is the count the worker's next health
+/// verdict stands on. It is the failed probes in a row its object counts,
+/// as the registry's state machine steps them for the health adapter. A
+/// verdict the count brought sets it to zero, and so does a passed probe.
+#[test]
+fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 3,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    // One probe, judged by the registry's own state machine as the health
+    // adapter hands it on.
+    let probe = |passed: bool| {
+        HealthSink::probe_outcome(registry, &id, passed, object.revision(), object.status())
+    };
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let loads = no_report();
+    let asked = SnapshotQuery {
+        workers: false,
+        health: true,
+        ..ROWS
+    };
+    // The row's bits and its count, at a take.
+    let told = || {
+        let answer = taken(
+            &asked,
+            3,
+            "controller-0",
+            || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+            &held(&objects, &store, &loads),
+            &generations,
+            Instant::now(),
+        )
+        .expect("the health");
+        let [health] = answer.health.as_slice() else {
+            panic!("one health row: {:?}", answer.health);
+        };
+        (health.health, health.probe_failures)
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+    assert_eq!(told(), (healthy, 0), "no probe failed yet");
+    for failed in 1..=2 {
+        assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
+        assert_eq!(told(), (healthy, failed), "under the threshold of three");
+    }
+    // The third failed probe brings the verdict, and the count starts
+    // again toward the next one.
+    assert!(matches!(probe(false), ProbeAnswer::Moved { .. }));
+    assert_eq!(told(), (0, 0), "the verdict the count brought");
+    assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
+    assert_eq!(told(), (0, 1), "toward the verdict that fails the worker");
+    assert!(matches!(probe(true), ProbeAnswer::Moved { .. }));
+    assert_eq!(told(), (healthy, 0), "a passed probe");
 }
 
 /// The loads slice tells each worker's report as a decision's record

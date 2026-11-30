@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
     sync::{mpsc, Arc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use smg_worker::{
@@ -925,6 +925,35 @@ fn a_restores_rows_have_their_objects_when_it_returns() {
     assert_eq!(standby.objects.row_of(&object), leader.store.by_key(A));
     assert_eq!(standby.object(B), None, "a row the cut drops");
     assert_eq!(standby.objects.len(), 1);
+}
+
+/// A cut laid whole tells no move its rows missed, by a restore and by a
+/// watch's snapshot. So each row's status stands from the lay: one the
+/// cut tells as its object stood in it is dated anew. A told row that
+/// leaves the status as it stood keeps its time.
+#[test]
+fn a_cut_laid_whole_dates_each_rows_status_anew() {
+    for (name, lay) in LAYS {
+        let (leader, standby) = (Replica::new(), Replica::new());
+        leader.upsert(facts(1, "gold"));
+        follow(&standby, &leader);
+        let row = standby.one_row(A).id;
+        let since = || {
+            let read = standby.objects.read_object(row, |_, since| since);
+            read.flatten()
+                .expect("the status the object stands in is dated")
+        };
+        let followed = since();
+        leader.upsert(facts(1, "iron"));
+        follow(&standby, &leader);
+        assert_eq!(since(), followed, "{name}: a row told in place");
+        // A lay that kept the time would read an instant ahead of this wait.
+        thread::sleep(Duration::from_millis(2));
+        let lays = Instant::now();
+        let cut = leader.store.checkpoint();
+        assert!(lay(&standby.objects, &standby.store, cut), "{name}");
+        assert!(lays <= since(), "{name}: dated at the lay");
+    }
 }
 
 /// A row holds one object. A cut that names a standing row's id under

@@ -407,7 +407,10 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - The health and the loads slices tell of the workers the worker rows name, under the same limit.
 - One page's bytes bound a worker's row, its health and its sample together, so every slice asked ends at the same worker.
-- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it. Its `probe_failures` and `since_ms` read zero: this build tells neither.
+- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it.
+- Its `probe_failures` counts the worker's failed probes in a row toward its next health verdict. A passed probe sets the count to 0, and so does a verdict the count brought. A replica that never probed the worker reads 0.
+- Its `since_ms` is how long the worker's status has stood at this replica, at least. It reads 0 while the status moves, and the field's largest value for a longer time.
+- That time is the status's age alone: a stall, an open breaker and an overload verdict carry none. A new leader counts from its own lay of the old leader's word, so its time trails that write. A replica restored from a snapshot counts from the restore.
 - A load sample is the worker's last report, its ranks summed, aged at the call. A worker with no report has no sample.
 - The leases slice tells each side in flight, issued or dispatched: one row for a single's lease, two rows of one id for a pair's.
 - The lease rows come the longest on file first, and a cut keeps those: `limit` rows, and 3,000 rows or 1 MiB whatever is asked. With models named, they are the sides on the workers that serve one.

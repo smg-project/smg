@@ -23,6 +23,7 @@ use std::{
         },
         Arc,
     },
+    time::Instant,
 };
 
 use parking_lot::{Mutex, RwLock};
@@ -71,12 +72,20 @@ use crate::{
 
 mod host_count;
 mod read;
+mod since;
 mod standby;
 mod status;
 mod write;
 
-/// A row and the object that stands for it: three pointers, so a copy
-/// names the same remainder, the same object and the same count.
+use self::since::Since;
+
+/// How a status write dates a row's word: [`Since::follow`] behind a write
+/// of one status, [`Since::anew`] behind a cut laid whole.
+type Dating = fn(&Since, ObjectStatus, Instant);
+
+/// A row and the object that stands for it: four pointers. A copy names
+/// the same remainder, the same object, the same count and the same word
+/// of its status's time.
 #[derive(Clone)]
 struct Laid {
     /// What of the row the object does not hold as stated, with the row's
@@ -90,6 +99,13 @@ struct Laid {
     /// the standing object's until the registry's write returned
     /// ([`Objects::put`]).
     count: Arc<dyn HostCount>,
+    /// Since when the object's status has stood at this replica: what a
+    /// controller's read of the health slice tells. The holder dates it
+    /// behind each status write of its own ([`Objects::date_status`]). An
+    /// object laid in another's place keeps the standing object's word:
+    /// the registry hands the status on, so nothing moved. No row of the
+    /// store holds it.
+    since: Arc<Since>,
 }
 
 /// What stands, by each of its keys.
@@ -912,9 +928,17 @@ impl<G: Generation> Objects<G> {
     /// Read the row's told status under the lock the health adapter
     /// writes under. The object's entry must still name that row and its
     /// current revision. The registry writes the status it is handed and
-    /// tells it.
-    #[inline(never)]
+    /// tells it. The status is dated as one a move brought
+    /// ([`Since::follow`]).
     fn copy_status(&self, store: &MemoryStore, row: WorkerId) {
+        self.copy_status_dated(store, row, Since::follow);
+    }
+
+    /// [`Self::copy_status`], with how the status is dated behind the
+    /// write: [`Since::follow`] for one told status, [`Since::anew`] for a
+    /// row of a cut laid whole.
+    #[inline(never)]
+    fn copy_status_dated(&self, store: &MemoryStore, row: WorkerId, dating: Dating) {
         let Some(id) = self.object(row) else {
             return;
         };
@@ -930,8 +954,49 @@ impl<G: Generation> Objects<G> {
             // promotion. A status that stands writes nothing.
             ((), next)
         };
-        self.registry
-            .apply_if_revision(&id, object.revision(), write);
+        let revision = object.revision();
+        // A status the copy moved stands from here: the word is dated
+        // behind the registry's write.
+        if self
+            .registry
+            .apply_if_revision(&id, revision, write)
+            .is_some()
+        {
+            self.date_status(&id, revision, dating);
+        }
+    }
+
+    /// Date the status of the object under `id`, behind a status write of
+    /// the holder: under the object's mutation lock, with the status it
+    /// holds there. The instant is read behind the move: a word is never
+    /// dated ahead of the status it names. The registry is told no status
+    /// here and tells no event.
+    ///
+    /// `dating` is [`Since::follow`] behind every write but a cut's.
+    /// Where the object's word names the status already nothing moved,
+    /// and the time that stood stands on. So a write that left the status
+    /// as it stood dates nothing, and neither does a move that was taken
+    /// back. Behind a cut laid whole it is [`Since::anew`]: the status
+    /// stands from the lay.
+    ///
+    /// Every status the holder writes or tells passes
+    /// [`Self::status_under`] or [`Self::copy_status`], and each dates the
+    /// word here. A status another writer moves is dated at the holder's
+    /// next write of that object: until then the word names another
+    /// status, and a reader is told no time.
+    fn date_status(&self, id: &ObjectId, revision: u64, dating: Dating) {
+        let since = {
+            let held = self.held.read();
+            held.rows.get(id).map(|laid| Arc::clone(&laid.since))
+        };
+        let Some(since) = since else {
+            return;
+        };
+        let date = |object: &Arc<dyn Worker>| {
+            dating(&since, object.status(), Instant::now());
+            ((), None)
+        };
+        self.registry.apply_if_revision(id, revision, date);
     }
 
     /// Drop the object held for the row `id`, where one is.
@@ -1062,10 +1127,23 @@ impl<G: Generation> Objects<G> {
         if self.object(row.id).is_some_and(|own| own != id) {
             self.end(row.id);
         }
+        // The word of the status's time: the standing object's where this
+        // one is laid in its place, and a new one from the status the
+        // object was built in where the row is laid first.
+        let since = {
+            let entries = self.held.read();
+            entries
+                .rows
+                .get(&id)
+                .map(|standing| &standing.since)
+                .cloned()
+        };
+        let since = since.unwrap_or_else(|| Arc::new(Since::new(object.status(), Instant::now())));
         let laid = Laid {
             remainder: Arc::new(RowRemainder::of(row)),
             object: Arc::clone(&object),
             count: host_count::of(&object),
+            since,
         };
         // An object another writer left under the URL: the holder holds no
         // entry for it, and the registry's write replaces it all the same.
@@ -1087,10 +1165,15 @@ impl<G: Generation> Objects<G> {
                 remainder: Arc::clone(&laid.remainder),
                 object: Arc::clone(&object),
                 count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
+                since: Arc::clone(&laid.since),
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
         self.registry.register_or_replace(Arc::clone(&object));
+        // The status the object stands in behind the registry's write: the
+        // one it was built in, or the one it took from an object it was
+        // laid in the place of. A word that names another is dated here.
+        self.date_status(&id, object.revision(), Since::follow);
         if let Some(standing) = &standing {
             self.release_verdict(&standing.object, &object);
         }
