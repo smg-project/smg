@@ -303,6 +303,12 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Whether the decision's records are written at rest
+    /// ([`Self::rested_where`]).
+    pub(crate) const fn rests(&self) -> bool {
+        self.rest
+    }
+
     /// Whether a list the decision writes behind a call of its host is
     /// written by these reads as they stand, where `word` is the
     /// process's word as [`Self::rested_where`] read it: yes where they
@@ -1714,7 +1720,9 @@ impl<'a> Singly<'a> {
     /// Writes into `row` the record of the worker `fixed` is the fixed
     /// half of: from the list's rows of the decision's snapshot where the
     /// list holds them, and by a look-up of the worker's own report where
-    /// it does not. What the worker object says is read here either way.
+    /// it does not. What the worker object says is read here either way,
+    /// or written ready by a decision whose records rest
+    /// ([`Live::object`]).
     #[inline]
     fn write(&self, fixed: &Candidate, row: &mut Candidate) {
         let at = fixed.position as usize;

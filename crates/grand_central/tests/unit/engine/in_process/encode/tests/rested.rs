@@ -38,6 +38,9 @@ fn rested(preset: &str, [prefills, decodes, encoders]: [usize; 3]) -> Host {
 fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
     let placed_on = PRESETS.map(|preset| {
         let mut host = rested(preset, [1, 1, 3]);
+        let spec = host.engine.spec();
+        let rests = spec.engine().rows_stand_under("model-a", || true);
+        assert!(rests, "{preset}: its rows rest");
         let said = (&[of(1), of(1), of(1)][..], &[1][..]);
         let keys = [Identity::plain("item-a")];
         let mut placed = EncodePlaced::new();
@@ -74,6 +77,9 @@ fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
 fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     for preset in PRESETS {
         let mut host = rested(preset, [2, 2, 2]);
+        let spec = host.engine.spec();
+        let rests = spec.engine().rows_stand_under("model-a", || true);
+        assert!(rests, "{preset}: its rows rest");
         let said = (&[of(1), of(1)][..], &[1, 1][..]);
         let keys = [Identity::plain("item-a")];
         let mut placed = EncodePlaced::new();

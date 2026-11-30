@@ -662,7 +662,7 @@ impl<'a> PairLists<'a> {
             // beside either. The decode asked again writes one prefill: it
             // takes the prefills' kept answer and asks no prefill.
             let stands = spec.engine().rows_stand_under(facts.model, || false);
-            let live = live.rested_where(stands, |word| {
+            let mut live = live.rested_where(stands, |word| {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
                     && match held {
@@ -673,7 +673,7 @@ impl<'a> PairLists<'a> {
             });
             // The decodes' records read the key's count under their own
             // name, and are written at rest where the prefills' are.
-            let decode_live = live.counted_under(decode_key);
+            let mut decode_live = live.counted_under(decode_key);
             // Each side is asked by its draw where some binding's pair
             // draws (one byte of the engine, asked first), the request
             // states nothing beside its two lists and every row of a side
@@ -717,7 +717,9 @@ impl<'a> PairLists<'a> {
                 };
                 let pairs = || one_pair(classes, sizes);
                 // A row a draw writes is admitted: the draw is taken only
-                // where the admission refused no place.
+                // where the admission refused no place. A stamp reads the
+                // classes the call borrows, a value: behind the lists'
+                // second ask the decision calls nothing of its host.
                 let prefill_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
@@ -753,6 +755,16 @@ impl<'a> PairLists<'a> {
                 }
                 if asked {
                     read = Some(&buffers.gates);
+                    // The host's admission was asked ahead of the rows
+                    // the whole pass now writes, and takes its own time.
+                    // The decision rests on where both lists stand when
+                    // asked again behind it: anywhere else every record
+                    // is read from its worker object.
+                    live = live.rested_where(live.rests(), |word| {
+                        prefill_records.stands(workers, word)
+                            && decode_records.stands(decode_workers, word)
+                    });
+                    decode_live = live.counted_under(decode_key);
                 }
             }
             // The decode asked again reads one prefill, the held one.

@@ -3969,6 +3969,66 @@ const PICKS_BY_NO_COUNT: [&str; 3] = ["passthrough", "random", "round-robin"];
 #[cfg(feature = "in-process")]
 const DRAWS_TWO: [&str; 2] = ["power-of-two", "power-of-two-count-first"];
 
+/// The crate's own pickers, by name, whose draw hands out its whole pass's
+/// targets row for row where no row is refused, and that read no count of
+/// a row ([`PICKS_BY_NO_COUNT`]). `random` draws over every row the draws
+/// its pass makes of the seed over the rows it keeps, and `passthrough`
+/// takes the first rows in the host's order. Behind a refused row such a
+/// draw hands out fewer alternates than its pass, so it is asked of a
+/// pair's side only where no row can be refused: over two lists that
+/// stand, of a request that states nothing beside them
+/// ([`Engine::pair_drawn_for`]). There its records are written at rest,
+/// the rows the draw names and no other, from [`WRITTEN_PAIR_FROM`] rows
+/// on. `round-robin` is not listed: a turn's draw is asked by its own
+/// rule. A picker of one of these names is the crate's where one of
+/// [`DRAWS_BY_ITS_TEST`] is, under that list's bound: an engine built in
+/// code is read by the same names.
+///
+/// Only under a binding whose own pair may rest ([`Entry::stands`]): each
+/// side's profile then reads no count. It holds no scorer: the pass of
+/// such a picker compares every row, and with a scorer its trace would
+/// name the best of rows a draw never scores. And only in a decision
+/// whose records do rest: over lists that stand a row the draw names is
+/// written with no veto, and no test refuses it.
+#[cfg(feature = "in-process")]
+const DRAWS_ITS_PASS: [&str; 2] = ["passthrough", "random"];
+
+/// How one side of a pair under a profile is asked by its draw
+/// ([`Engine::pair_drawn_for`]), read once when the engine is built.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+struct SideDrawn {
+    /// The smallest list over which the side is asked by its draw: the
+    /// profile's floor of a draw over records not yet written
+    /// ([`Engine::written_from`]), and [`WRITTEN_PAIR_FROM`] where the
+    /// profile's draw is its pass's. A single request's floor does not
+    /// move by it.
+    from: usize,
+    /// Whether the side's draw is its whole pass's where its profile
+    /// reads no count: a picker of [`DRAWS_ITS_PASS`] that draws for the
+    /// profile. Such a pass compares every row and scores none: every row
+    /// ties, and its trace names its list's first rows as its best
+    /// ([`Trace::top`]). A pick of two's pass compares the two rows it
+    /// drew, and its trace names those. A binding asks such a side by its
+    /// draw only where its own pair may rest ([`Entry::pair_drawn`]): that
+    /// word says of both sides' profiles that they read no count.
+    its_pass: bool,
+}
+
+#[cfg(feature = "in-process")]
+impl SideDrawn {
+    /// The side under `profile`, whose floor of a draw over records not
+    /// yet written is `from`: no floor (`usize::MAX`) says that the
+    /// profile's draw is never asked so.
+    fn of(profile: &Profile, from: usize) -> Self {
+        let its_pass = from != usize::MAX && DRAWS_ITS_PASS.contains(&profile.picker.name());
+        Self {
+            from: if its_pass { WRITTEN_PAIR_FROM } else { from },
+            its_pass,
+        }
+    }
+}
+
 /// One side of a pair asked by its draw: the
 /// fixed rows of its list, the buffer a record is written into, and the
 /// writer of one record.
@@ -3979,10 +4039,32 @@ pub(crate) type DrawnSide<'a> = (
     &'a mut dyn FnMut(&Candidate, &mut Candidate),
 );
 
-/// What [`Engine::pair_drawn_for`] answers: the pair's two profiles.
+/// How a binding's pair is asked by its draws ([`Entry::pair_drawn`]): the
+/// binding's one byte, read once a decision.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawnPair {
+    /// By no draw: the whole pass decides it.
+    No,
+    /// Each side picks of two: asked over records read whole.
+    Two,
+    /// Each side's draw is its whole pass's ([`SideDrawn::its_pass`]), and
+    /// the binding's own pair may rest ([`Entry::stands`]): asked in a
+    /// decision whose records rest.
+    ItsPass,
+}
+
+/// What [`Engine::pair_drawn_for`] answers: the pair's two profiles, for
+/// one kind of pair. `PASS` is a pair each side's draw of which is its
+/// whole pass's ([`SideDrawn::its_pass`]), asked in a decision whose
+/// records rest. The other kind picks of two, and is asked over records
+/// read whole. Both sides are of one kind: such a draw is asked under a
+/// binding whose own pair may rest, and a pick of two reads a count. The
+/// kind is the type's, so a decision of one kind runs no answer for the
+/// other ([`Engine::decide_pair_drawn`]).
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy)]
-pub(crate) struct PairDrawn {
+pub(crate) struct PairDrawn<const PASS: bool> {
     profiles: [u16; 2],
 }
 
@@ -4227,13 +4309,22 @@ fn run_drawn_written(
 /// rows that tie are ordered by it, and the first row a test refuses ends
 /// the draw. `None` where the draw names no pick: the caller decides the
 /// pair whole, by a stream nothing was drawn from.
+///
+/// One copy a kind of side, chosen where the side is entered: a pick of
+/// two's holds no test of the other kinds. `PASS` is a side whose draw is
+/// its whole pass's ([`SideDrawn::its_pass`]): its trace is the pass's
+/// own, the list's first rows. `ONE` is such a side that hands out one
+/// target, a pair's prefill: the join takes its first target and drops
+/// the rest ([`Targets::pair_under`]). Behind the first row it keeps, the
+/// draw is told yes of a row nobody writes or tests, and the rows kept
+/// are cut to that first one before any is read.
 #[cfg(feature = "in-process")]
 #[expect(
     clippy::too_many_arguments,
     reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
 )]
 #[inline(never)]
-fn run_side_drawn_written(
+fn run_side_drawn_written<const PASS: bool, const ONE: bool>(
     engine: &Engine,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -4275,9 +4366,27 @@ fn run_side_drawn_written(
     // The stream is the draw's own: the order below reads the seed of
     // `facts`, which no draw moved.
     let mut draw = Draw::new(facts.seed);
-    let drew = buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw);
+    let picker = &*profile.picker;
+    let drew = if ONE {
+        // Behind the first row the side keeps, its draw is told yes of a
+        // row nobody writes or tests. The flag is this closure's own: a
+        // side of another kind builds neither.
+        let mut held = false;
+        let mut first = |fixed: &Candidate| {
+            held || {
+                held = ask(fixed);
+                held
+            }
+        };
+        buf.draw_first(picker, facts, pool, fixed, &mut first, &mut draw)
+    } else {
+        buf.draw_first(picker, facts, pool, fixed, &mut ask, &mut draw)
+    };
     if !drew || refused {
         return None;
+    }
+    if ONE {
+        buf.kept.truncate(1);
     }
     let band = buf.combine(profile, facts, rows);
     let mut targets = Targets::new();
@@ -4287,7 +4396,16 @@ fn run_side_drawn_written(
     if targets.is_empty() {
         return None;
     }
-    let trace = trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced());
+    // The trace is the whole pass's. A pick of two's pass compares the
+    // rows it drew. A profile whose draw is its pass's scores no row and
+    // its pass reads them all: the best are the list's first, each at
+    // the score of a row no scorer scored.
+    let trace = if PASS {
+        let first = fixed.iter().take(TRACE_TOP).map(|row| (row.id, 0.0));
+        trace_ordered(index, facts, pool, first)
+    } else {
+        trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced())
+    };
     Some(Pick {
         targets,
         trace,
@@ -4989,6 +5107,13 @@ pub struct Engine {
     /// at one load, before a pair's decision asks anything of its request.
     #[cfg(feature = "in-process")]
     pairs_drawn: bool,
+    /// Per profile, the smallest list over which a pair's side under it is
+    /// asked by its draw ([`Engine::pair_drawn_for`], [`SideDrawn::from`]):
+    /// the profile's floor of a draw over records not yet written
+    /// ([`Self::written_from`]), and the pair's own where the profile's
+    /// draw is its pass's. A single request's floor does not move by it.
+    #[cfg(feature = "in-process")]
+    pair_from: Box<[usize]>,
     /// Whether no stage of any profile and no sessions rule's assignment
     /// reads a count a worker object alone holds
     /// ([`Self::rows_stand_under`]): the document stands whole.
@@ -5912,14 +6037,18 @@ struct Entry {
     /// pair's decision alone. A pair under no rule whose pickers pick
     /// tests this one byte a decision and runs its two profiles as it did.
     sides_placed: bool,
-    /// Whether each side of the binding's pair may be asked by its draw
-    /// ([`Engine::pair_drawn_for`]): the plan pairs, and each side's profile
-    /// is a pick of two that draws first, asks nothing ahead of its draw
-    /// and keeps a row by the engine's one folded test of it. Written once
-    /// when the engine is built: a pair's decision reads this one byte and
-    /// then asks of its request and its two lists alone.
+    /// How each side of the binding's pair may be asked by its draw
+    /// ([`Engine::pair_drawn_for`]): by none, unless the plan pairs and each
+    /// side's profile draws first, asks nothing ahead of its draw and keeps
+    /// a row by the engine's one folded test of it. Then each is a pick of
+    /// two, or each is a picker whose draw is its pass's
+    /// ([`SideDrawn::its_pass`]) under a binding whose own pair may rest
+    /// ([`Self::stands`]): the byte says which, and so the kind of decision
+    /// the pair is asked in. Written once when the engine is built: a
+    /// pair's decision reads this one byte and then asks of its request
+    /// and its two lists alone.
     #[cfg(feature = "in-process")]
-    pair_drawn: bool,
+    pair_drawn: DrawnPair,
     /// Whether a request of the binding may name the profile that decides
     /// it ([`Engine::allow_override`]). What the engine says a decision
     /// of the binding reads then holds every profile's needs.
@@ -5945,7 +6074,11 @@ struct Entry {
     /// of no binding.
     /// The name is a single request's: a document's check refuses the
     /// word under a pair's plan, and a request over a pair's lists or an
-    /// encode request's is decided with its name ignored.
+    /// encode request's is decided with its name ignored. The day a
+    /// pair's plan takes the name, such a request is held to the
+    /// document's whole word ([`Engine::rows_stand`]) and is asked by no
+    /// draw of its binding ([`Engine::pair_drawn_for`]): the binding's
+    /// words say nothing of a profile it does not name.
     ///
     /// Written once when the engine is built. A binding of the single
     /// plan holds the word of its one profile and its shadow, which no
@@ -6447,6 +6580,17 @@ impl Engine {
             });
             rest_under(&reads_no_count, 0..profiles.len(), placings)
         };
+        // A pair's side under a profile whose draw is its pass's is asked
+        // from the pair's own floor, by its picker's own word. A binding
+        // asks it so where its own pair may rest, below: such a draw is
+        // asked in a decision whose records rest alone, where it writes
+        // its rows at rest.
+        #[cfg(feature = "in-process")]
+        let pair_sides: Box<[SideDrawn]> = profiles
+            .iter()
+            .zip(&written_from[..])
+            .map(|(profile, &from)| SideDrawn::of(profile, from))
+            .collect();
         let named_by: Vec<NamedBy> = profiles
             .iter()
             .zip(&row_tests)
@@ -6580,28 +6724,6 @@ impl Engine {
                     }),
                     "a picker that places by the sessions rule on a side the rule's sides leave out"
                 );
-                // Each side of a pair may be asked by its draw where its
-                // profile is a pick of two that draws first, asks nothing
-                // ahead of the draw and folds its filters into one test.
-                #[cfg(feature = "in-process")]
-                let pair_drawn = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. })
-                    && [
-                        binding.profile,
-                        binding.decode_profile.unwrap_or(binding.profile),
-                    ]
-                    .into_iter()
-                    .all(|index| {
-                        let at = usize::from(index);
-                        profiles
-                            .get(at)
-                            .is_some_and(|profile| DRAWS_TWO.contains(&profile.picker.name()))
-                            && row_tests.get(at).is_some_and(Option::is_some)
-                            && marks.get(at).is_some_and(|marks| {
-                                marks.asks_nothing_first()
-                                    && marks.ahead() == Marks::DRAWS_FIRST
-                                    && !marks.by_assignment()
-                            })
-                    });
                 // The binding's own word of its rows: the profiles a
                 // decision of its pair runs, live and shadow, read no
                 // count, and its sides are placed by none. A side placed
@@ -6622,9 +6744,49 @@ impl Engine {
                         rest_under(&reads_no_count, run.map(usize::from), [placing])
                     })
                 };
+                // Each side of a pair may be asked by its draw where its
+                // profile draws first, asks nothing ahead of the draw and
+                // folds its filters into one test: under a pick of two, or
+                // under a picker whose draw is its pass's where the
+                // binding's own pair may rest. That word reads no count on
+                // either side, so no binding mixes the two kinds.
+                #[cfg(feature = "in-process")]
+                let pair_drawn = {
+                    let sides = [
+                        binding.profile,
+                        binding.decode_profile.unwrap_or(binding.profile),
+                    ];
+                    let by_its_draw = |index: u16| {
+                        let at = usize::from(index);
+                        row_tests.get(at).is_some_and(Option::is_some)
+                            && marks.get(at).is_some_and(|marks| {
+                                marks.asks_nothing_first()
+                                    && marks.ahead() == Marks::DRAWS_FIRST
+                                    && !marks.by_assignment()
+                            })
+                    };
+                    let two = |index: u16| {
+                        let profile = profiles.get(usize::from(index));
+                        profile.is_some_and(|profile| DRAWS_TWO.contains(&profile.picker.name()))
+                    };
+                    let its_pass = |index: u16| {
+                        let side = pair_sides.get(usize::from(index));
+                        side.is_some_and(|side| side.its_pass)
+                    };
+                    let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
+                    if !pairs || !sides.into_iter().all(by_its_draw) {
+                        DrawnPair::No
+                    } else if sides.into_iter().all(two) {
+                        DrawnPair::Two
+                    } else if stands[0] && sides.into_iter().all(its_pass) {
+                        DrawnPair::ItsPass
+                    } else {
+                        DrawnPair::No
+                    }
+                };
                 #[cfg(feature = "in-process")]
                 {
-                    pairs_drawn |= pair_drawn;
+                    pairs_drawn |= pair_drawn != DrawnPair::No;
                     // A pair's decision and an encode request's alone ask
                     // a binding its word: one of the single plan answers
                     // neither.
@@ -6680,6 +6842,8 @@ impl Engine {
             written_least,
             #[cfg(feature = "in-process")]
             pairs_drawn,
+            #[cfg(feature = "in-process")]
+            pair_from: pair_sides.iter().map(|side| side.from).collect(),
             // Under a document that stands whole every binding does: no
             // decision asks one. Nor under one no binding of which stands.
             #[cfg(feature = "in-process")]
