@@ -471,6 +471,7 @@ fn a_decode_side_s_dispatch_on_another_rank_of_its_worker_books_nothing() {
         state: crate::store::LeaseState::ISSUED,
         tokens: 300,
         target_index: 0,
+        untold: false,
     };
     let decode = side.lease(&prefill);
     scorer.on_decision_issued(&decode, &decision);

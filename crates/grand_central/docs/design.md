@@ -2269,18 +2269,21 @@ side. Where it names the decode its pair holds, by worker and rank, it keeps tha
 decision that put the request there stands, and the call placed nothing, whether it followed the
 claim that decision made or its own stages found the decode again. Its pick keeps the first
 decision's word of the prefill side for its guard and its host: the stages that hear the decode's
-issue are handed the pick ahead of that word. A controller's file keeps one word a lease, a
-single's, so a controller refuses a document whose rule states `untold` under `pd-pair`, by that
-field's name.
+issue are handed the pick ahead of that word. A controller's file keeps a word for each side of a
+pair: the record's own for the prefill side, and the decode side's with that side. So a controller
+tells each side of a pair by its own word, as a host that holds its decisions does. It takes a
+document whose rule states `untold` under `pd-pair`. No wire and no replication entry carries the
+word yet, and a stock controller restores no lease: the store's restore door files a record as its
+caller wrote it, with no decode side.
 
 Under the `epd` plan a rule runs on the pair's two sides the same way and places no item. An item
 is placed by its side's policy, and the encode phase takes none of the rule's needs. A host
 that decides in its own process names each side's count of the key's requests for an encode
 request as for a pair.
 
-A controller takes a rule under `epd` that tells its stages, with a cap or with none. Under a cap
-its encode request's rows name each side's count by the leases it holds. It refuses a document
-whose rule states `untold` under `epd`, by that field's name, as under `pd-pair`.
+A controller takes a rule under `epd`, with a cap or with none, whichever word it states of what it
+places: an encode request's pair is filed as a pair's is, each side under its own word. Under a cap
+its encode request's rows name each side's count by the leases it holds.
 
 An encode request's pick states each side's word as a pair's does, also where the encode pass
 numbered a side's rows anew. An item that is shed, queued or finds no encoder turns the request away

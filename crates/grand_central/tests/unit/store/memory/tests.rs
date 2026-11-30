@@ -512,6 +512,7 @@ fn the_side_an_issue_replaced_is_read_under_its_place_and_key_while_its_issue_st
         state,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     // A side on worker 8 as it stands in `state`, issued by `issues` calls.
     let laid = |issues: u8, state: LeaseState| FiledDecode {

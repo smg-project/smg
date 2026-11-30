@@ -429,8 +429,9 @@ pub struct StageRegistry {
     /// Whether the host makes the lifecycle's calls by the decision in its
     /// own hand. The standalone controller does not: it tells a lease's
     /// words off a file of leases, at its gateways' word. Such a file
-    /// keeps no word of a pair's side, so a sessions rule that keeps a
-    /// pair's side from its profile is in no build of that host.
+    /// keeps a word for each side of a pair, so a sessions rule that keeps
+    /// a request from its profile runs there. A canary needs the decision
+    /// in a host's own hand, and is in no build of that host.
     lifecycle: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
@@ -545,9 +546,9 @@ impl StageRegistry {
 
     /// The catalog of a host that tells a lease's words off a file of
     /// leases, as the standalone controller does: the validator refuses a
-    /// sessions rule that keeps a pair's side from its profile, by the
-    /// field's name. A stage that needs the lifecycle's calls is in its
-    /// build, as in any host's.
+    /// canary through it, by the field's name. A sessions rule that keeps
+    /// a request from its profile and a stage that needs the lifecycle's
+    /// calls are in its build, as in any host's.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn without_lifecycle(mut self) -> Self {
         self.lifecycle = false;

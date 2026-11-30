@@ -275,6 +275,7 @@ fn decode_side(target: WorkerId) -> DecodeSide {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     }
 }
 

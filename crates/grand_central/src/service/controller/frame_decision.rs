@@ -83,7 +83,7 @@ use super::{
 use crate::{
     document::{spec::AppliedSpec, KeySources},
     engine::{
-        decision::{shed, Decision, Pair, Pick, ShedReason, Target, TARGET_WORKER},
+        decision::{shed, Decision, DecodePlacing, Pair, Pick, ShedReason, Target, TARGET_WORKER},
         decision_engine::{DecisionRefused, DecodeRefused},
         explain::shadow::Shadowed,
         framework::{release, EncodeItems, EncodePlaced},
@@ -1173,8 +1173,8 @@ fn record_of(
         target: first.id,
         picked: PickRecord::of(&pick.targets),
         decode: None,
-        // A single's issue states the word of a pick its sessions rule
-        // keeps from the profile. A pair's record states none.
+        // An issue states the word of a pick its sessions rule keeps from
+        // the profile: a single's, and each side's of a pair.
         untold: false,
         term,
         issued_at: taken.now,
@@ -1330,6 +1330,13 @@ fn no_member(store: &MemoryStore, term: u64) -> LeaseRefused {
 /// issued, the prefill's first. `Ok` is the prefill side's lease, then the
 /// decode side's where it was issued; `None` for a shed, which files none.
 ///
+/// A side the binding's sessions rule keeps from the profile is filed under
+/// that word, as a single's pick is ([`issue`]): the prefill side's on the
+/// record ([`LeaseRecord::untold`]), the decode side's with that side
+/// ([`DecodeSide::untold`]), each read off the decision in hand
+/// ([`lease_events::stages_hear`]). No stage hears such a side's issue, and
+/// the other side of the pair is told whole.
+///
 /// A frame that states that its decode is sent later
 /// (`DecideRequest.decode_later`) files the decode side chosen: the side
 /// holds the pick's decodes and books nothing, and no stage hears of it
@@ -1379,7 +1386,13 @@ pub(crate) fn issue_pair(
     };
     let stages = world.spec().engine();
     let sized = (session, tokens);
-    let record = record_of(front, taken, term, (pick, first), Side::Prefill, sized);
+    // The stages hear of each side but one the binding's sessions rule
+    // keeps from the profile: that side is filed under the word.
+    let hears = |side| lease_events::stages_hear(decision, side);
+    let record = LeaseRecord {
+        untold: !hears(Side::Prefill),
+        ..record_of(front, taken, term, (pick, first), Side::Prefill, sized)
+    };
     let later = taken.request.decode_later();
     let side = DecodeSide {
         target: chosen.decode_id,
@@ -1393,6 +1406,7 @@ pub(crate) fn issue_pair(
         },
         tokens,
         target_index: 0,
+        untold: !hears(Side::Decode),
     };
     // Each side is tested as a single's pick is, and a side that is
     // issued on no member is refused as that one is ([`filed_side`]):
@@ -1405,7 +1419,18 @@ pub(crate) fn issue_pair(
     if !later && !world.lists(chosen.decode_id) {
         filed_side(store, chosen.decode_id, record.term)?;
     }
-    let told = |lease: &Lease| stages.on_decision_issued(lease, decision);
+    // Each side's issue is told where its own word, as filed above, says
+    // that its stages hear: the decision is asked once a side.
+    let (prefill_untold, decode_untold) = (record.untold, side.untold);
+    let told = |lease: &Lease| {
+        let untold = match lease.side {
+            Side::Decode => decode_untold,
+            Side::Single | Side::Prefill | Side::Encode => prefill_untold,
+        };
+        if !untold {
+            stages.on_decision_issued(lease, decision);
+        }
+    };
     let lease = store.issue_decided_pair(record, side, told)?;
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
 }
@@ -1422,9 +1447,12 @@ pub(crate) fn issue_pair(
 /// key and its worker. A call that claims another decode under that key
 /// takes the key with it at its dispatch.
 ///
-/// Last in `held` comes the instant the lease was issued at. A claim the
-/// call makes for its key is dated by it, as each word of the side it
-/// issues is.
+/// Then comes the instant the lease was issued at. A claim the call makes
+/// for its key is dated by it, as each word of the side it issues is.
+///
+/// Last in `held` comes the word that first decision filed of the decode
+/// side: whether its sessions rule keeps the side from the profile. The
+/// call's decision keeps that word where it names the same decode.
 ///
 /// The decode side's list alone is the asking gateway's to take, by its
 /// reach, wires and standing vetoes: the held prefill was sent already, and
@@ -1465,7 +1493,7 @@ pub(crate) fn decide_decode(
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
-    (prefill, first, claimed, issued_micros): HeldPair,
+    (prefill, first, claimed, issued_micros, untold): HeldPair,
     buffers: &mut FrameBuffers,
     loads: &Arc<LoadSnapshot>,
     own: &Part,
@@ -1496,12 +1524,19 @@ pub(crate) fn decide_decode(
     } = buffers;
     let read = lists.of(frame);
     // The target the pair holds: its prefill, and the decode its first
-    // decision chose for it.
+    // decision chose for it, under that decision's word of the side. A
+    // decode decided again keeps the word where it names that decode.
+    let decode_placing = if untold {
+        DecodePlacing::RULE_UNTOLD
+    } else {
+        DecodePlacing::STAGES
+    };
     let held = Target {
         id: prefill,
         pair: first.map(|(decode_id, decode_dp_rank)| Pair {
             decode_id,
             decode_dp_rank,
+            decode_placing,
             ..Pair::default()
         }),
         ..Target::default()
@@ -1622,9 +1657,12 @@ fn filed_decode(
 /// tells the engine, under one hold of the file: the decode side on the
 /// pick's first decode, under the request's session of the decode phase,
 /// booking that decode's count. The side keeps the call's own session
-/// verdict, in place of the one its first decision stated. The side's
-/// lease comes with its issue's count, for an answer that does not leave
-/// ([`MemoryStore::unissue_decode`]). `None` for a shed, which files none.
+/// verdict, in place of the one its first decision stated, and the call's
+/// own word of whether its stages hear of it ([`DecodeSide::untold`]): a
+/// side the rule keeps from the profile is filed and no stage is told.
+/// The side's lease comes with its issue's count, for an answer that does
+/// not leave ([`MemoryStore::unissue_decode`]). `None` for a shed, which
+/// files none.
 ///
 /// A pick that is no member of the store is issued nothing, as a single's
 /// is filed nothing ([`issue`]), behind the lease's own test
@@ -1662,6 +1700,7 @@ pub(crate) fn issue_decode(
         );
         return Ok(None);
     };
+    let hears = lease_events::stages_hear(decision, Side::Decode);
     let side = DecodeSide {
         target: chosen.decode_id,
         picked: PickRecord::of_decodes(&pick.targets),
@@ -1670,6 +1709,7 @@ pub(crate) fn issue_decode(
         state: LeaseState::ISSUED,
         tokens,
         target_index: 0,
+        untold: !hears,
     };
     // The decode is tested as a single's pick is. A decode that is no
     // member of the store is issued nothing, behind the lease's own test
@@ -1678,7 +1718,7 @@ pub(crate) fn issue_decode(
         filed_decode(store, taken, lease, chosen.decode_id)?;
     }
     let told = |lease: &Lease| {
-        let Some(engine) = issuing(world, lease) else {
+        let Some(engine) = issuing(world, lease).filter(|_| hears) else {
             return;
         };
         let heard = || issued_later(world, engine, lease, decision, taken.now);

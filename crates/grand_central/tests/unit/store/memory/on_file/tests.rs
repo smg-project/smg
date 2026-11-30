@@ -78,6 +78,7 @@ fn decode(worker: u64, state: LeaseState) -> DecodeSide {
         state,
         tokens: 0,
         target_index: 0,
+        untold: false,
     }
 }
 

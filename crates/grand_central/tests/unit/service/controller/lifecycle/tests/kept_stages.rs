@@ -237,6 +237,7 @@ impl Bed {
             state: LeaseState::ISSUED,
             tokens: 0,
             target_index: 0,
+            untold: false,
         };
         let lease = Lease {
             id: LeaseId(id),
