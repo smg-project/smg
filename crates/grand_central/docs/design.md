@@ -3975,6 +3975,12 @@ that the worker objects' registry publishes. A pair's request at its prefill is 
 too, over the registry's two lists of its model. Its answer carries a lease a side, or the
 prefill side's alone where its frame stated the later decode.
 
+A frame's model is read as the worker crate's registry reads a request's. A host states the
+wildcard `unknown` for a request that names no model, or whose body it does not read. A frame that
+states it is decided over the registry's lists of every worker: a single request's, a pair's and
+a decode call's alike. Any other name is read as written, an alias with it. A frame whose name
+nobody serves is decided over no list, and shed `NoEndpoints`.
+
 A decode call that names a lease
 goes to the thread that keeps that lease's file. One that names the
 pair's lease is decided behind the prefill that lease holds, by

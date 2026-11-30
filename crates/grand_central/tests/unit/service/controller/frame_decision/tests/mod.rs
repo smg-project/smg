@@ -12,7 +12,9 @@
 //! - `found`: a frame over workers a provider found;
 //! - `named`: a frame whose request names its worker;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
-//!   worker's models.
+//!   worker's models;
+//! - `wildcard`: a frame that states the worker crate's wildcard for its
+//!   model, and one that states a name nobody serves.
 
 use std::{
     collections::BTreeSet,
@@ -87,6 +89,7 @@ mod pair;
 mod sessions;
 mod single;
 mod vetoes;
+mod wildcard;
 
 /// A gateway that is not the cases' own.
 const OTHER: GatewayId = GatewayId(12);
