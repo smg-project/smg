@@ -128,13 +128,14 @@ pub(crate) async fn prepare_chat_like(
         // prompt holds them refuses, here, a media part in a message the
         // rendered prompt leaves out (the template takes that message as
         // text alone): as at the door above, before anything of the request
-        // is counted, fetched or sent.
+        // is counted, fetched or sent. The count of the declared tools tells
+        // an empty list, which renders no tools message, from one that does.
         let plan = match media_listing {
             utils::MediaListing::AsRendered => multimodal::media_plan_chat_as_rendered(
                 &request.messages,
                 &request.other,
                 &*tokenizer,
-                body_ref.tools.is_some(),
+                body_ref.tools.as_deref().map(<[_]>::len),
             )
             .map_err(|e| error::bad_request("unsupported_content_part", e))?,
             utils::MediaListing::RequestOrder => {

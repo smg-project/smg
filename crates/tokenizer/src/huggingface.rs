@@ -3375,13 +3375,16 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
-    fn rendered_message_order(&self, roles: &[&str], has_tools: bool) -> Option<Vec<usize>> {
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let has_tools = tools.is_some();
         let rewrites = match self.renderer {
             // The tools block `apply_jinja` hands one template as a system
             // message is one more message of the merge: the answer for a
-            // request that declares tools plays it at its place
-            // (`deepseek_v31::rendered_message_order`).
-            Renderer::Jinja if self.tools_block && has_tools => {
+            // request whose list holds a tool plays it at its place
+            // (`deepseek_v31::rendered_message_order`). An empty list gets
+            // no block (`deepseek_v31::messages_with_tools_block`), so the
+            // template it picks answers alone.
+            Renderer::Jinja if self.tools_block && tools.is_some_and(|count| count > 0) => {
                 return deepseek_v31::rendered_message_order(&self.chat_template, roles);
             }
             Renderer::Jinja => return self.chat_template.rendered_message_order(roles, has_tools),

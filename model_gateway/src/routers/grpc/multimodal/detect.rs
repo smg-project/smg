@@ -203,13 +203,13 @@ pub(crate) fn media_plan_chat_as_rendered(
     messages: &[ChatMessage],
     other: &Map<String, Value>,
     tokenizer: &dyn Tokenizer,
-    has_tools: bool,
+    tools: Option<usize>,
 ) -> Result<MediaPlan, String> {
     let parts = extract_media_parts(messages);
     let parts = if parts.is_empty() {
         parts
     } else {
-        match media_parts_as_rendered(messages, tokenizer, has_tools) {
+        match media_parts_as_rendered(messages, tokenizer, tools) {
             Some(rendered) => rendered?,
             None => parts,
         }
@@ -221,9 +221,9 @@ pub(crate) fn media_plan_chat_as_rendered(
 /// the role rewrites of the renderer and their merge move messages; `None`
 /// where they leave the request order. The tokenizer says which messages'
 /// media the prompt holds and in what order
-/// ([`Tokenizer::rendered_message_order`], for the template `has_tools`
-/// picks), so no rule of a template is kept here; that answer plays the
-/// rewrites and their merge alone, and a renderer that moves messages
+/// ([`Tokenizer::rendered_message_order`], by `tools`, how many tools the
+/// request declares), so no rule of a template is kept here; that answer
+/// plays the rewrites and their merge alone, and a renderer that moves messages
 /// another way is not played. A message that answer leaves out reaches the
 /// prompt as text alone (the merge under a parts-list template keeps the
 /// text parts of the messages it merges), so a media part in one is answered
@@ -233,10 +233,10 @@ pub(crate) fn media_plan_chat_as_rendered(
 fn media_parts_as_rendered(
     messages: &[ChatMessage],
     tokenizer: &dyn Tokenizer,
-    has_tools: bool,
+    tools: Option<usize>,
 ) -> Option<Result<Vec<MediaContentPart>, String>> {
     let roles: Vec<&str> = messages.iter().map(role).collect();
-    let order = tokenizer.rendered_message_order(&roles, has_tools)?;
+    let order = tokenizer.rendered_message_order(&roles, tools)?;
     let mut rendered = vec![false; messages.len()];
     for &place in &order {
         if let Some(seen) = rendered.get_mut(place) {

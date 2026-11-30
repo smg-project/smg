@@ -432,8 +432,8 @@ fn a_history_call_renders_with_its_arguments_as_the_request_sent_them() {
 /// developer message no other message would merge, and the merge keeps the
 /// text of that message alone: the prompt holds no image of it, and the
 /// order the tokenizer answers for the request leaves its place out. The
-/// same request without tools gets no block and keeps both images, in
-/// request order.
+/// same request without tools, or with a declared list that holds no tool,
+/// gets no block and keeps both images, in request order.
 #[test]
 fn a_message_the_block_merges_under_a_parts_list_is_left_out_of_the_rendered_order() {
     let (_dir, tokenizer) = load("DeepseekV3ForCausalLM", PARTS_TEMPLATE);
@@ -452,11 +452,22 @@ fn a_message_the_block_merges_under_a_parts_list_is_left_out_of_the_rendered_ord
     assert!(with_tools.contains("## Tools"), "{with_tools}");
     assert_eq!(with_tools.matches("<IMG>").count(), 1, "{with_tools}");
     assert_eq!(
-        tokenizer.rendered_message_order(&roles, true),
+        tokenizer.rendered_message_order(&roles, Some(1)),
         Some(vec![1])
     );
 
     let without_tools = render(&tokenizer, &messages, &[]);
     assert_eq!(without_tools.matches("<IMG>").count(), 2, "{without_tools}");
-    assert_eq!(tokenizer.rendered_message_order(&roles, false), None);
+    assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+
+    // `render` hands an empty list on as no tools: the declared empty list
+    // goes to the template by its own parameters.
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        tools: Some(&[]),
+        ..ChatTemplateParams::default()
+    };
+    let empty_tools = tokenizer.apply_chat_template(&messages, params).unwrap();
+    assert_eq!(empty_tools, without_tools);
+    assert_eq!(tokenizer.rendered_message_order(&roles, Some(0)), None);
 }

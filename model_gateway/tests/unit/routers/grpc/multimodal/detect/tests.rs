@@ -671,7 +671,7 @@ fn images_in_prompt_and_plan(
             name.split('<').next().unwrap().to_string()
         })
         .collect();
-    let plan = media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, false);
+    let plan = media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, None);
     let in_plan = plan.map(|plan| {
         plan.parts()
             .iter()
@@ -837,7 +837,7 @@ fn a_plan_listed_as_rendered_carries_the_requests_size_words() {
         }))
         .unwrap();
     let sized: Vec<_> =
-        media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, false)
+        media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, None)
             .unwrap()
             .into_parts(true)
             .into_iter()
@@ -883,7 +883,7 @@ fn a_clip_in_a_system_message_takes_the_requests_frame_count() {
         .unwrap();
     let as_sent = media_plan_chat(&request.messages, &request.other);
     let as_rendered =
-        media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, false).unwrap();
+        media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, None).unwrap();
     for plan in [as_sent, as_rendered] {
         assert_eq!(plan.request_video_frames(), Some(8));
         let clips: Vec<_> = plan

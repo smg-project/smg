@@ -342,3 +342,109 @@ async fn a_media_part_the_rendered_prompt_leaves_out_is_refused_on_every_road() 
     let refused = || Some((400, "unsupported_content_part".to_owned()));
     assert_eq!(answers, [(false, refused()), (true, refused())]);
 }
+
+/// A parts-list template of the one checkpoint whose tokenizer hands its
+/// template the request's tools as one more system message (the template
+/// has a `thinking` switch, off by default, and writes nothing for tools):
+/// that message merges a leading developer message, and the merge keeps the
+/// text of the developer message alone.
+const TOOLS_MESSAGE_TEMPLATE: &str = "{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
+
+/// A declared tools list that holds no tool renders no tools message, so
+/// nothing merges the leading developer message and the prompt holds its
+/// image: the stage takes the request as it takes the one without tools,
+/// and the plan it keeps lists both images in request order.
+/// The same request with a tool is refused: its tools message merges the
+/// developer message, and no prompt holds that image.
+#[tokio::test]
+async fn an_empty_tools_list_is_planned_as_the_request_without_a_tools_message() {
+    use std::sync::Arc;
+
+    use llm_multimodal::MediaContentPart;
+    use llm_tokenizer::HuggingFaceTokenizer;
+
+    use crate::routers::grpc::regular::stages::testing::components_forwarding_media_of;
+
+    let checkpoint = tempfile::tempdir().unwrap();
+    let tokenizer_path = checkpoint.path().join("tokenizer.json");
+    std::fs::write(
+        &tokenizer_path,
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("tokenizer_config.json"),
+        json!({"chat_template": TOOLS_MESSAGE_TEMPLATE}).to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    let (_dir, components) = components_forwarding_media_of("m", Arc::new(tokenizer)).await;
+
+    let mut answers = Vec::new();
+    for tools in [None, Some(json!([])), Some(json!([tool("lookup")]))] {
+        let mut body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "developer", "content": [
+                    {"type": "text", "text": "Be brief."},
+                    {"type": "image_url", "image_url": {"url": "https://a/1.png"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://a/2.png"}},
+                    {"type": "text", "text": "Describe it."}
+                ]}
+            ]
+        });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        let mut ctx = RequestContext::for_chat(
+            Arc::new(request(body)),
+            None,
+            "m".into(),
+            components.clone(),
+        );
+        let refused_with = ChatPreparationStage::new(&[])
+            .prepare(&mut ctx)
+            .await
+            .err()
+            .map(|response| {
+                response
+                    .headers()
+                    .get("x-smg-error-code")
+                    .and_then(|code| code.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+        // The plan the stage keeps for a request it takes: the images it
+        // lists, in the order it lists them.
+        let planned: Vec<String> = ctx
+            .state
+            .multimodal_refs
+            .iter()
+            .flat_map(|plan| plan.parts())
+            .map(|part| match part {
+                MediaContentPart::ImageUrl { url, .. } => url.as_str().to_owned(),
+                _ => panic!("an image part"),
+            })
+            .collect();
+        answers.push((refused_with, planned));
+    }
+    let both = || vec!["https://a/1.png".to_owned(), "https://a/2.png".to_owned()];
+    assert_eq!(
+        answers,
+        [
+            (None, both()),
+            (None, both()),
+            (Some("unsupported_content_part".to_owned()), Vec::new()),
+        ]
+    );
+}

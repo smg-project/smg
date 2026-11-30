@@ -1942,7 +1942,8 @@ impl TokenizerTrait for TiktokenTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
-    fn rendered_message_order(&self, roles: &[&str], has_tools: bool) -> Option<Vec<usize>> {
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let has_tools = tools.is_some();
         match self.renderer {
             Renderer::Jinja | Renderer::KimiK25Tools => {
                 self.chat_template.rendered_message_order(roles, has_tools)
@@ -2274,6 +2275,32 @@ mod tests {
             tokenizer.chat_template_content_format_for_request(true),
             ChatTemplateContentFormat::OpenAI
         );
+    }
+
+    /// The order of a request's media follows that template too, and a
+    /// declared tools list picks the `tool_use` template also where it
+    /// holds no tool, as the Hugging Face tokenizer answers it. The
+    /// `default` template here has a branch for the `developer` role and
+    /// the `tool_use` one has none, so only a request that declares a list
+    /// has its developer message merged to the front.
+    #[test]
+    fn a_declared_empty_tools_list_orders_the_media_by_the_tool_use_template() {
+        let dir = write_minimal_tiktoken_dir(
+            r#"{"chat_template": [
+                {"name": "default", "template": "{% for message in messages %}{% if message['role'] == 'developer' %}<dev>{% endif %}{{ message['content'] }}{% endfor %}"},
+                {"name": "tool_use", "template": "{% for message in messages %}{{ message['content'] }}{% endfor %}"}]}"#,
+            None,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+
+        let roles = ["user", "developer"];
+        assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+        for declared in [0, 1] {
+            assert_eq!(
+                tokenizer.rendered_message_order(&roles, Some(declared)),
+                Some(vec![1, 0])
+            );
+        }
     }
 
     #[test]
