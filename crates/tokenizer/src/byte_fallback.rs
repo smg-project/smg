@@ -198,6 +198,19 @@ impl PieceTable {
     pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         skip_special_tokens && matches!(self.piece(id), Piece::Special)
     }
+
+    /// Whether the text [`Self::render`] gives ends in a replacement
+    /// character whenever `id` is the last of the ids: a piece of text (or a
+    /// kept special token) whose own text ends in one. A byte token answers
+    /// no: what its run renders depends on the run.
+    pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        match self.piece(id) {
+            Piece::Text => {}
+            Piece::Special if !skip_special_tokens => {}
+            Piece::Absent | Piece::Special | Piece::Byte(_) => return false,
+        }
+        self.text_of(id).ends_with('\u{FFFD}')
+    }
 }
 
 /// The byte a `<0xHH>` token stands for, exactly as the `ByteFallback`
