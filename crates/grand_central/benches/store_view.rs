@@ -114,7 +114,6 @@ fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
     let epoch = MemoryStore::epoch(store) + 1;
     let registered = MembershipChange::Registered { id };
     store.follow(Position::default(), epoch, registered, Some(row));
-    store.publish_now();
     let ready = MembershipChange::StatusChanged {
         id,
         from: WorkerStatus::Pending,
@@ -135,7 +134,6 @@ fn landed(store: &MemoryStore, epoch: u64) {
 fn written_again(store: &MemoryStore, epoch: u64, row: WorkerRow) {
     let refreshed = MembershipChange::Relabelled { id: row.id };
     store.follow(Position::default(), epoch, refreshed, Some(row));
-    store.publish_now();
 }
 
 /// A store with one pool of `n` members, every one registered, ready and
@@ -226,7 +224,6 @@ fn join_or_leave(store: &MemoryStore, joining: &WorkerRow, turn: &mut Turn) {
         store.follow(Position::default(), turn.epoch, registered, Some(row));
     }
     turn.joined = !turn.joined;
-    store.publish_now();
 }
 
 /// The store's rare writes beside standing vetoes, in the largest pool

@@ -227,7 +227,6 @@ fn admitted(store: &Kept, key: &str) -> WorkerId {
     let id = store.upsert(publisher(key, &[MODEL])).id();
     // The build this registration owes, asked: the cases read the row at
     // once.
-    store.publish_now();
     id
 }
 
@@ -748,7 +747,6 @@ fn a_lane_made_again_under_one_row_id_reads_another_value() {
         "a row that asks for no events holds no lane"
     );
     assert_eq!(store.upsert(publisher("a", &[MODEL])).id(), a);
-    store.publish_now();
     assert_ne!(read(), old);
 }
 

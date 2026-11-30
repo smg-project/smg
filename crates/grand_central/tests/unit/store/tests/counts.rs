@@ -124,7 +124,6 @@ fn filed_ahead_of_a_first_build(file: fn(&MemoryStore, GatewayId, &[LeaseRecord;
         rows
     };
     assert_eq!(in_flight(&store), of(1), "inside the window");
-    store.publish_now();
     assert_eq!(in_flight(&store), of(1));
     for id in [1, 2] {
         assert!(leases.released(gateway, LeaseId(id), None, ReleaseReason::ClientGone));
@@ -227,7 +226,6 @@ fn a_lease_dispatched_onto_a_worker_inside_its_window_books_its_count() {
         rows
     };
     assert_eq!(in_flight(&store), of(1), "inside the window");
-    store.publish_now();
     assert_eq!(in_flight(&store), of(1));
     assert!(leases.released(gateway, LeaseId(1), None, ReleaseReason::ClientGone));
     assert_eq!(in_flight(&store), of(0));
@@ -267,7 +265,6 @@ fn a_membership_build_leaves_no_member_in_the_table() {
     let third = store.upsert(facts("http://c:1", 1)).id();
     assert!(first != second && second != third);
     assert_eq!(store.filed_members(), 2, "two joined inside the window");
-    store.publish_now();
     assert_eq!(store.filed_members(), 0, "the build listed both");
 }
 
@@ -295,7 +292,6 @@ fn a_generation_that_builds_no_membership_leaves_a_joiner_on_file() {
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, owed, now)), Ok(()));
-    store.publish_now();
     let mut rows = [(built, 0), (owed, 1)];
     rows.sort_unstable();
     assert_eq!(in_flight(&store), rows);
@@ -313,7 +309,6 @@ fn a_member_given_its_first_model_owes_its_build_and_books_a_lease() {
         ..facts("http://b:1", 1)
     };
     let owed = store.upsert(bare).id();
-    store.publish_now();
     assert_eq!(store.filed_members(), 0, "the build named it, in no pool");
     // The same incarnation with a model: the row stays under its id.
     let builds = store.membership_builds();
@@ -348,7 +343,6 @@ fn a_lease_on_a_member_in_no_pool_books_its_count() {
         ..facts("http://b:1", 1)
     };
     let owed = store.upsert(bare).id();
-    store.publish_now();
     assert_eq!(store.filed_members(), 0, "the build named it, in no pool");
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -361,7 +355,6 @@ fn a_lease_on_a_member_in_no_pool_books_its_count() {
     store
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
-    store.publish_now();
     let mut rows = [(built, 0), (owed, 1)];
     rows.sort_unstable();
     assert_eq!(in_flight(&store), rows);
@@ -382,7 +375,6 @@ fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
     leader
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
-    leader.publish_now();
     let standby = hosted(MemoryStore::new());
     assert!(standby.restore_from(leader.checkpoint()));
     assert_eq!(standby.filed_members(), 0, "the restore built its world");

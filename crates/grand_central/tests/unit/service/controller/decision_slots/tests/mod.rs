@@ -295,7 +295,6 @@ pub(crate) fn written_ready(
     let written = objects.upsert(store, facts, Registrant::Control);
     let written = written.expect("the store takes the write");
     let id = written.id();
-    store.publish_now();
     if matches!(
         written,
         MembershipChange::Registered { .. } | MembershipChange::Replaced { .. }

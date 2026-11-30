@@ -463,7 +463,6 @@ fn a_store_built_with_no_reading_holds_a_runtime_name_as_its_row_states_it() {
         });
     }
     // The members are read under the lists at the build a join owes.
-    store.publish_now();
     assert_eq!(store.outside_lists().engines, 1);
 }
 
@@ -499,7 +498,6 @@ fn a_reading_is_asked_once_a_member_read_under_lists_that_name_a_family() {
     apply_lists(&store, 1, &["east"], &[]);
     store.upsert(member("http://a:8000"));
     store.upsert(member("http://b:8000"));
-    store.publish_now();
     let outside = store.outside_lists();
     assert_eq!((outside.engines, outside.zones), (0, 2));
     assert_eq!(ASKED.load(Ordering::Relaxed), 0, "lists of zones alone");
@@ -511,7 +509,6 @@ fn a_reading_is_asked_once_a_member_read_under_lists_that_name_a_family() {
     // A build reads the member written since the last, and carries the
     // other two.
     store.upsert(member("http://c:8000"));
-    store.publish_now();
     assert_eq!(ASKED.load(Ordering::Relaxed), 3, "a build");
     assert_eq!(store.outside_lists().engines, 3);
     // An empty name is the reading's to read too, and the list is asked
@@ -521,7 +518,6 @@ fn a_reading_is_asked_once_a_member_read_under_lists_that_name_a_family() {
         engine_kind: String::new(),
         ..member("http://d:8000")
     });
-    store.publish_now();
     assert_eq!(ASKED.load(Ordering::Relaxed), 4, "an empty name");
     assert_eq!(store.outside_lists().engines, 4);
     // A generation that lists the answered family reads the four again,

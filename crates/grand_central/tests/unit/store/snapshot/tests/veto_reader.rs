@@ -234,7 +234,6 @@ fn a_veto_that_left_is_read_no_more() {
 
     let revision = store.row(leaving).expect("the row").revision;
     store.remove(leaving, revision).expect("removed");
-    store.publish_now();
     assert_eq!(read(&store, ASKER, t0), [doubt(ending), doubt(staying)]);
 
     // A window's publication at the first veto's end takes its entry out:
@@ -255,7 +254,7 @@ fn a_veto_that_left_is_read_no_more() {
 /// opened one that ends an hour on.
 #[test]
 fn a_veto_written_inside_its_workers_registration_window_stands_and_pays_no_build() {
-    let store = MemoryStore::with_publish_window(3_600 * S);
+    let store = MemoryStore::new();
     let t0 = Instant::now();
     let until = t0 + S;
     let join = |key: &str| store.upsert(facts(key, Role::Single, &[MODEL])).id();
@@ -280,7 +279,6 @@ fn a_veto_written_inside_its_workers_registration_window_stands_and_pays_no_buil
     vetoed.sort_unstable_by_key(|veto| veto.id);
     assert_eq!(read(&store, ASKER, t0), vetoed);
     // The owed build, paid by an ask, keeps each: its worker is a member.
-    store.publish_now();
     assert_eq!(state(), (1, false, 0));
     assert_eq!(read(&store, ASKER, t0), vetoed);
 }

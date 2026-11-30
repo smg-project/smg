@@ -648,7 +648,6 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
         let epoch = MemoryStore::epoch(&store) + 1;
         let registered = MembershipChange::Registered { id };
         store.follow(Position::default(), epoch, registered, Some(row));
-        store.publish_now();
         let ready = MembershipChange::StatusChanged {
             id,
             from: WorkerStatus::Pending,
@@ -766,7 +765,6 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
             let registered = MembershipChange::Registered { id: row.id };
             let counted = allocations_during(|| {
                 store.follow(Position::default(), epoch, registered, Some(row));
-                store.publish_now();
             });
             let landed = MemoryStore::epoch(&store);
             assert_eq!(landed, epoch, "the registration landed");
@@ -819,7 +817,6 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
         1 => {
             let row = row_of(member(format!("http://new{turn}:8000"), 1));
             follow(MembershipChange::Registered { id: row.id }, Some(row));
-            store.publish_now();
         }
         // A generation applied.
         2 => store

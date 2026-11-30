@@ -108,7 +108,6 @@ fn a_document_applied_through_the_door_lists_the_member_that_joins() {
         });
         // The members are read under the lists at the build the join
         // owes.
-        store.publish_now();
     };
     join("http://a:8000", "alpha");
     assert_eq!(store.outside_lists(), OutsideLists::default());
@@ -146,7 +145,6 @@ fn an_apply_of_other_lists_counts_the_standing_members_under_them() {
             ..WorkerFacts::default()
         });
     }
-    store.publish_now();
     let one = OutsideLists {
         engines: 1,
         zones: 0,
@@ -181,7 +179,6 @@ fn a_member_written_again_is_read_again_under_the_lists() {
             dp_size: 1,
             ..WorkerFacts::default()
         });
-        store.publish_now();
         store.outside_lists()
     };
     let (inside, outside) = (
@@ -221,7 +218,6 @@ fn lists_of_labels_alone_leave_no_member_outside_and_the_next_lists_count_every_
             dp_size: 1,
             ..WorkerFacts::default()
         });
-        store.publish_now();
         store.outside_lists()
     };
     let outside = |engines: u32, zones: u32| OutsideLists { engines, zones };

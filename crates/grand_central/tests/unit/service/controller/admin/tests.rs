@@ -161,7 +161,6 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
     };
 
     store.upsert(member("listed", "alpha", "east"));
-    store.publish_now();
     let (_, _, body) = get(app.clone(), "/metrics").await;
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"engines\"} 0"));
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"zones\"} 0"));
@@ -171,7 +170,6 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
     // build its registration owes.
     store.upsert(member("stray", "beta", "west"));
     store.upsert(member("far", "alpha", "north"));
-    store.publish_now();
     let (_, _, body) = get(app.clone(), "/metrics").await;
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"engines\"} 1"));
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"zones\"} 2"));

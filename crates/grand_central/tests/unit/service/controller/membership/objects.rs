@@ -213,7 +213,6 @@ fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
         assert_eq!(row.facts.engine_kind, name, "{url}");
     }
     // The members are read under the lists at the build a join owes.
-    store.publish_now();
     store.outside_lists().engines
 }
 
@@ -287,7 +286,6 @@ fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
         .apply(listing(1, &["another"]))
         .expect("above the unbound start");
     let first = register(&[], Mode::Add);
-    store.publish_now();
     assert_eq!(store.outside_lists().engines, 1);
     // The next generation lists the runtime as the worker crate names it:
     // its apply reads the standing row again.
@@ -301,6 +299,5 @@ fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
     assert_eq!(again.id, first.id);
     assert_eq!(again.facts.engine_kind, spelled);
     assert!(again.revision > first.revision);
-    store.publish_now();
     assert_eq!(store.outside_lists().engines, 0);
 }

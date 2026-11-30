@@ -348,7 +348,6 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
     row(1, Role::Prefill, any(HTTP));
     let second = row(2, Role::Single, local(ASKER, HTTP));
     let third = row(3, Role::Single, any(HTTP));
-    store.publish_now();
 
     let registry = objects.registry();
     let generation = registry.model_generation(MODEL).expect("a generation");
@@ -517,7 +516,6 @@ fn over_a_lent_list(
     };
     let listed: Vec<WorkerId> = (0..workers).map(|n| row(MODEL, n)).collect();
     let others: Vec<WorkerId> = (0..elsewhere).map(|n| row("model-b", n)).collect();
-    store.publish_now();
     let until = Some(t0 + Duration::from_secs(3_600));
     for gateway in (ASKER.0..).take(gateways).map(GatewayId) {
         for &id in listed.iter().take(own).chain(&others) {
@@ -525,7 +523,6 @@ fn over_a_lent_list(
             assert_eq!(written, VetoWrite::Written);
         }
     }
-    store.publish_now();
 
     let registry = objects.registry();
     let generation = registry.model_generation(MODEL).expect("a generation");

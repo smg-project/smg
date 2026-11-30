@@ -250,7 +250,6 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     }
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("above the unbound start");
-    store.publish_now();
     // The first model's members of each side, read off the holder's cut.
     let (first, on_file) = (model(0), objects.checkpoint(store).rows);
     for &(role, _) in sides {

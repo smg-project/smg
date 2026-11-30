@@ -884,7 +884,6 @@ fn a_kind_this_build_has_no_name_for_stands_and_clears_like_the_others() {
 fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant) -> (bool, bool) {
     // A registration is in force at its window's publication: the case
     // asks for one.
-    store.publish_now();
     let world = store.snapshot();
     let listed = store.row(worker).is_some() && !store.unlisted(worker);
     assert!(listed, "the worker is published");

@@ -1289,7 +1289,6 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
         };
         ready(&holder, &store, stated).expect("a ready worker");
     }
-    store.publish_now();
 
     let mut readiness = controller.readiness();
     let addr = controller
@@ -1455,7 +1454,6 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
         let prefills = ["http://p0:8000", "http://p1:8000"]
             .map(|key| ready(&holder, &store, worker(key, Role::Prefill)).expect("a prefill"));
         ready(&holder, &store, worker("http://d0:8000", Role::Decode)).expect("a decode");
-        store.publish_now();
 
         let mut readiness = controller.readiness();
         let addr = controller

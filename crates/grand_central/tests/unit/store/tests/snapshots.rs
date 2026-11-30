@@ -107,7 +107,6 @@ fn a_restore_tells_each_end_under_the_decider_whose_file_holds_its_lease() {
 fn a_watch_snapshot_keeps_a_members_local_tables() {
     let store = hosted(MemoryStore::new());
     let id = ready(&store, "http://a:1");
-    store.publish_now();
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, id, now);
     let leases: &MemoryStore = &store;
@@ -138,7 +137,6 @@ fn a_watch_snapshot_keeps_a_members_local_tables() {
 fn a_watch_snapshot_evicts_a_leavers_tables_and_its_lease_moves_no_other_count() {
     let store = hosted(MemoryStore::new());
     let left = store.upsert(facts("http://a:1", 1)).id();
-    store.publish_now();
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, left, now);
     let leases: &MemoryStore = &store;

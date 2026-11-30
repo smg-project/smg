@@ -1200,7 +1200,6 @@ impl Harness {
                 let id = self.member(&endpoint, shape, rank).await?;
                 // The build this registration owes, asked: a decision asked
                 // right behind it reads the row.
-                self.store.publish_now();
                 self.members.insert(id, (engine, rank));
                 ids.push(id);
             }

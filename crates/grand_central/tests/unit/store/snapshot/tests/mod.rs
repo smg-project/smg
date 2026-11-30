@@ -39,7 +39,6 @@ fn facts(key: &str, role: Role, models: &[&str]) -> WorkerFacts {
 /// write owes asked at once.
 fn admit(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
     let id = store.upsert(facts).id();
-    store.publish_now();
     id
 }
 

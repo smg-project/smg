@@ -1501,7 +1501,7 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
 /// request read the worker objects, and so does its count.
 #[test]
 fn a_dispatch_inside_a_registrations_window_is_counted() {
-    let store = Arc::new(MemoryStore::with_publish_window(Duration::from_secs(3600)));
+    let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     tells(&store, &objects);
     let t0 = Instant::now();
