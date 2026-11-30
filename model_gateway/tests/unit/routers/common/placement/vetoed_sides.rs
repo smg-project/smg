@@ -11,6 +11,7 @@ use openai_protocol::{
     model_card::ModelCard,
     worker::{HealthCheckConfig, WorkerStatus},
 };
+use parking_lot::Mutex;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{Candidate, Constraints, Filter, RequestFacts},

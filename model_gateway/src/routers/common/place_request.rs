@@ -311,9 +311,7 @@ mod tests {
             candidate_filter: Some(&filter),
             tried: &engines,
         };
-        let stated = Stated {
-            max_output_tokens: 256,
-        };
+        let stated = Stated::of_limit(Some(256));
         let request = place_request(
             MODEL,
             WorkerLists::Single(lent),
