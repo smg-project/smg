@@ -2157,15 +2157,29 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
         bad_field(&spec_with_pick(r#""best-with-temperature""#)),
         "profiles.p.pick"
     );
+    // A temperature within the bounds builds the picker: zero, a small
+    // one, and one near the greatest finite number.
+    for temperature in ["0", "0.05", "3.4e38"] {
+        let pick = format!(r#"{{"best-with-temperature":{{"temperature":{temperature}}}}}"#);
+        assert!(spec_with_pick(&pick).validate().is_ok(), "{temperature}");
+    }
+    // Beside a prefix-affinity entry a temperature above zero is refused
+    // as before: the draw among a prefix's holders, which the classic
+    // policy makes, is not in this build. At zero the picker is `best`
+    // there too.
+    let beside_affinity = |temperature: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":["least-load","prefix-affinity"],"pick":{{"best-with-temperature":{{"temperature":{temperature}}}}}}}}}}}"#
+        ))
+    };
     assert_eq!(
-        not_in_build(&spec_with_pick(
-            r#"{"best-with-temperature":{"temperature":0.05}}"#
-        )),
+        not_in_build(&beside_affinity("0.05")),
         (
             "profiles.p.pick".to_string(),
             "the best-with-temperature picker"
         )
     );
+    assert!(beside_affinity("0").validate().is_ok());
     assert_eq!(
         bad_field(&spec_with_pick(
             r#"{"best-with-temperature":{"temperature":-1}}"#
@@ -2200,6 +2214,98 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
     }
     let alone = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"manual"}}}"#);
     assert!(alone.validate().is_ok());
+}
+
+/// The tempered picker runs wherever `best` runs: under each plan and as
+/// a shadow, in the build of a host that makes some lifecycle calls only
+/// as in one that makes them all. An engine under a temperature of zero
+/// hands out the targets of the engine under `best`, seed for seed, over
+/// a pool read whole and over one large enough to be decided by rank.
+/// Above zero a seed draws the same targets each time it is asked, and
+/// the rows that hold the fewest requests do not lead under every seed.
+#[test]
+fn the_tempered_picker_runs_where_best_runs_and_at_zero_decides_as_it_does() {
+    use crate::engine::{Health, Scratch, WorkerId};
+    let tempered = r#"{"best-with-temperature":{"temperature":0.5}}"#;
+    let bound = |bindings: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"t":{{"score":["least-requests"],"pick":{tempered}}},"q":{{"pick":"random"}}}},"bindings":[{bindings}]}}"#
+        ))
+    };
+    let some = StageRegistry::builtin().without_lifecycle();
+    for catalog in [StageRegistry::builtin(), some] {
+        for binding in [
+            r#"{"profile":"t"}"#,
+            r#"{"profile":"q","shadow":"t"}"#,
+            r#"{"plan":"pd-pair","profiles":{"prefill":"t","decode":"t"}}"#,
+            r#"{"plan":"epd","profiles":{"encode":"t","prefill":"t","decode":"t"}}"#,
+        ] {
+            let built = bound(binding).validate_in(&catalog, &[]);
+            assert!(built.is_ok(), "{binding}: {:?}", built.err());
+        }
+    }
+
+    let engine = |score: &str, pick: &str| -> Engine {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":[{score}],"pick":{pick}}}}}}}"#
+        ))
+        .validate()
+        .expect("the document validates")
+    };
+    let row = |(position, in_flight): (u32, u32)| Candidate {
+        position,
+        id: WorkerId(100 + u64::from(position)),
+        in_flight,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        ..Candidate::default()
+    };
+    let targets = |engine: &Engine, rows: &[Candidate], seed: u64| -> Vec<WorkerId> {
+        let pool = PoolFacts {
+            pool_size: rows.len() as u32,
+            generation: 1,
+            ..PoolFacts::default()
+        };
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decision = engine.decide(&facts, &pool, rows, &cx, &mut Scratch::new());
+        let pick = decision.pick().expect("a pick");
+        pick.targets.as_slice().iter().map(|t| t.id).collect()
+    };
+    let zero = r#"{"best-with-temperature":{"temperature":0}}"#;
+    for rows in [8u32, 24] {
+        let rows: Vec<Candidate> = (0..rows).map(|at| row((at, (at * 7) % 5))).collect();
+        for score in [
+            r#""least-requests""#,
+            r#""least-requests","fewest-sessions""#,
+        ] {
+            let (best, cold) = (engine(score, r#""best""#), engine(score, zero));
+            let warm = engine(score, tempered);
+            let mut leaders = BTreeSet::new();
+            for seed in 0..64u64 {
+                assert_eq!(
+                    targets(&cold, &rows, seed),
+                    targets(&best, &rows, seed),
+                    "{} rows under {score}, seed {seed}",
+                    rows.len()
+                );
+                let drawn = targets(&warm, &rows, seed);
+                assert_eq!(drawn, targets(&warm, &rows, seed), "seed {seed} replays");
+                assert_eq!(drawn.len(), 4, "seed {seed}");
+                leaders.insert(rows[(drawn[0].0 - 100) as usize].in_flight);
+            }
+            assert!(
+                leaders.len() > 1,
+                "{score}: every seed led with {leaders:?}"
+            );
+        }
+    }
 }
 
 /// The start a binding is built from by hand ([`Binding::of`]) is the

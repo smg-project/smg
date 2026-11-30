@@ -588,8 +588,11 @@ pub struct BestParams {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct BestWithTemperatureParams {
-    /// The softmax temperature over the combined scores; at or above zero,
-    /// 0 picks the best.
+    /// The temperature of the draw by score. A row weighs
+    /// `exp((score - best) / (spread * temperature))`: the spread is the
+    /// best combined score less the lowest. At or above zero; 0 picks as
+    /// the `best` picker does. Above zero it is refused beside a
+    /// `prefix-affinity` scorer: that draw is not in this build.
     #[schemars(range(min = 0.0))]
     pub temperature: f32,
 }

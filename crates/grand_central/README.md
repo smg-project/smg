@@ -97,7 +97,7 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 | `power-of-two-count-first` | Of two random workers, the one with fewer requests in flight. | None. Needs a scorer. |
 | `passthrough` | The first worker in the host's order. | None |
 | `manual` | The worker that the binding's session rule assigns or pins. | None. Takes no scorer. |
-| `best-with-temperature` | Nothing yet. The name is reserved and the validator refuses it. | `temperature` |
+| `best-with-temperature` | A worker drawn by score under a temperature, with the request's seed. At 0 it picks as `best`. Not yet beside `prefix-affinity`. | `temperature` |
 <!-- pickers: end -->
 
 ## Run it
@@ -153,7 +153,7 @@ A *preset* is a complete policy spec under a name. `PolicySpec::preset("least_lo
 | `prefix_hash` | Places by the routing key, else by the prompt's prefix. |
 | `manual` | Places a routing key at random once, then keeps it there. |
 | `cache_aware` | Blends cache warm-up, prefix reuse and least load. |
-| `bucket` | Groups prefill prompts by size. The standalone service refuses it. |
+| `bucket` | Groups prefill prompts by size. |
 
 Each preset has one profile, the same three filters and a binding for every model. [Presets](docs/presets.md) shows each preset's spec.
 
@@ -186,6 +186,6 @@ A host can add stages of its own in three ways:
 - A prompt size match in a spec that also has a pair plan, a sessions rule, a routing key, a shadow, or a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
 - `canary`, `override: allowed` and `admission` on a binding.
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
-- The `best-with-temperature` picker.
+- The `best-with-temperature` picker beside the `prefix-affinity` scorer. The gateway's `--selection-temperature` writes that profile.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

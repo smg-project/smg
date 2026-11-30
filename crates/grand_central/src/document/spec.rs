@@ -147,8 +147,8 @@ pub const SCORERS: &[&str] = &[
 /// The pickers of v1; `count-first` and `power-of-two-count-first` compare
 /// the requests in flight before the score; `manual` leaves the placement
 /// to the binding's sessions rule, by its assignment; `best-with-temperature`
-/// takes its temperature and is written in the parameter form, as `best` is
-/// when it takes a sample.
+/// draws by score under its temperature and is written in the parameter
+/// form, as `best` is when it takes a sample.
 pub const PICKERS: [&str; 9] = [
     "best",
     "round-robin",

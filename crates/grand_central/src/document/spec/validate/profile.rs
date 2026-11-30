@@ -31,7 +31,7 @@ use crate::{
     stages::{
         cost_terms::signal_named,
         filters::{has_room_rule, HasRoomRule, HasRoomSignals},
-        pickers::SampledBest,
+        pickers::{BestWithTemperature, SampledBest},
         registry::{
             profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
         },
@@ -468,7 +468,9 @@ fn picker_of(
                     "a finite number at or above zero",
                 ));
             }
-            Ok(Resolved::NotInBuild("the best-with-temperature picker"))
+            Ok(Resolved::Built(Box::new(BestWithTemperature::new(
+                p.temperature,
+            ))))
         }
         PickSpec::Added { name, written } => match from.catalog.find_picker(name) {
             // Only a document built in code: the reader reads a typed
@@ -1064,7 +1066,23 @@ pub(super) fn check_profile(
             }
         }
     }
+    // The classic policy tempers the overlap alone, among the workers that
+    // hold a request's prefix, and the load settles the rest. The picker
+    // tempers the combined score over every row: beside a stage that
+    // scores the holders its draw sends a request to a worker that holds
+    // nothing of it. The draw among the holders is not in this build, so a
+    // temperature above zero is not either where the profile scores by
+    // prefix affinity: it holds a spill gate there.
+    let among_holders = spill_gate.is_some()
+        && matches!(
+            &p.pick,
+            PickSpec::Params(PickStage::BestWithTemperature(t)) if t.temperature > 0.0
+        );
     let picker = match picker_of(&p.pick, name, &at, from, settings, &mut sent)? {
+        Resolved::Built(_) if among_holders => {
+            deferred.note(at.field("pick"), "the best-with-temperature picker");
+            None
+        }
         Resolved::Built(picker) => Some(picker),
         Resolved::NotInBuild(what) => {
             deferred.note(at.field("pick"), what);
