@@ -5,8 +5,9 @@
 //! gateway's own engine comes to run the policy spec its controller pushes,
 //! and that spec turns the two words the gateway's routes read of a spec.
 //! A single request of the regular HTTP router is decided by the controller,
-//! and by the gateway's own engine where the controller is gone or hangs.
-//! And the name the gateway states to its controller.
+//! and by the gateway's own engine where the controller is gone or hangs: a
+//! request that names its model, one that names none, and one the router
+//! streams through. And the name the gateway states to its controller.
 //!
 //! The cases stand on the two targets that build the follower.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -20,8 +21,16 @@ use std::{
     time::Instant,
 };
 
-use axum::http::{header::CONTENT_TYPE, StatusCode};
-use openai_protocol::{generate::GenerateRequest, model_card::ModelCard, worker::WorkerStatus};
+use axum::{
+    body::Body,
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        Method, Request, StatusCode,
+    },
+};
+use openai_protocol::{
+    generate::GenerateRequest, model_card::ModelCard, worker::WorkerStatus, UNKNOWN_MODEL_ID,
+};
 use smg_grand_central::{
     engine::Role,
     service::{
@@ -1380,10 +1389,16 @@ fn tell_worker(holder: &Objects<Members>, store: &Arc<MemoryStore>, url: &str) {
 /// A gateway under the controller at `address`, started and following the
 /// one worker the controller was told at `url`, with its session standing.
 async fn gateway_following(address: SocketAddr, url: &str) -> Arc<AppContext> {
+    gateway_of(RouterConfig::default(), address, url).await
+}
+
+/// [`gateway_following`], with the gateway's other settings as `settings`
+/// state them.
+async fn gateway_of(settings: RouterConfig, address: SocketAddr, url: &str) -> Arc<AppContext> {
     let config = RouterConfig {
         grand_central: true,
         grand_central_address: Some(address.to_string()),
-        ..RouterConfig::default()
+        ..settings
     };
     let app = AppContext::from_config(config, 60, None, None)
         .await
@@ -1523,8 +1538,12 @@ fn hold_here(app: &AppContext, url: &str) {
 /// those turns, and no count of the case depends on an answer inside the
 /// wait. Once the controller is gone the gateway's own engine decides, and
 /// four requests reach two workers twice each.
-#[tokio::test]
-async fn the_router_sends_its_requests_where_the_controller_decides() {
+///
+/// `kind` is the request the case sends. One that names no model, and one
+/// the router streams through, state the worker crate's wildcard to the
+/// placement: the controller reads it as the gateway's own registry does,
+/// every worker it knows.
+async fn the_controllers_worker_leads(kind: Sent) {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
     let mut controller = Controller::bind(controller_config())
@@ -1563,7 +1582,12 @@ async fn the_router_sends_its_requests_where_the_controller_decides() {
 
         let (told_url, told) = counting_worker().await;
         tell_worker(&holder, &store, &told_url);
-        let app = gateway_following(address, &told_url).await;
+        // No body is kept for a retry, so a request with a length streams.
+        let settings = RouterConfig {
+            max_buffered_request_bytes: 0,
+            ..RouterConfig::default()
+        };
+        let app = gateway_of(settings, address, &told_url).await;
         until("the controller's spec in force", || {
             in_force(&app).0 == own_number + 1
         })
@@ -1582,7 +1606,7 @@ async fn the_router_sends_its_requests_where_the_controller_decides() {
         };
         let asked = async {
             while !ahead() {
-                assert_eq!(generate(&router).await, StatusCode::OK);
+                assert_eq!(kind.through(&router).await, StatusCode::OK);
             }
         };
         tokio::time::timeout(WITHIN, asked)
@@ -1595,12 +1619,72 @@ async fn the_router_sends_its_requests_where_the_controller_decides() {
         stop.send(()).expect("the controller still serves");
         until("the session's end", || !link(&app).stands()).await;
         for _ in 0..4 {
-            assert_eq!(generate(&router).await, StatusCode::OK);
+            assert_eq!(kind.through(&router).await, StatusCode::OK);
         }
         assert_eq!(sent(), (at_told + 2, at_own + 2));
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
+}
+
+/// A request a case sends through the regular HTTP router.
+#[derive(Clone, Copy)]
+enum Sent {
+    /// A typed request of [`MODEL`].
+    Named,
+    /// A typed request that names no model.
+    Unnamed,
+    /// A request the router streams through: its body is not read here, so
+    /// the route knows no model of it.
+    Streamed,
+}
+
+impl Sent {
+    /// The status of one such request through `router`. A streamed request
+    /// the router hands back for its buffered route was placed nowhere: the
+    /// case fails there.
+    async fn through(self, router: &Router) -> StatusCode {
+        match self {
+            Self::Named => generate(router).await,
+            Self::Unnamed => {
+                let request: GenerateRequest =
+                    serde_json::from_value(serde_json::json!({ "text": "hello" }))
+                        .expect("a generate request");
+                let model = UNKNOWN_MODEL_ID;
+                let route = router.route_typed_request(None, None, request, "/generate", model);
+                route.await.status()
+            }
+            Self::Streamed => {
+                let body = r#"{"text":"hello"}"#;
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri("/generate")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(CONTENT_LENGTH, body.len())
+                    .body(Body::from(body))
+                    .expect("a request");
+                let streamed = router.route_streaming_request(request, "/generate", false);
+                let status = streamed.await.map(|response| response.status());
+                status
+                    .unwrap_or_else(|_| panic!("the router handed back a request it should stream"))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_router_sends_its_requests_where_the_controller_decides() {
+    Box::pin(the_controllers_worker_leads(Sent::Named)).await;
+}
+
+#[tokio::test]
+async fn a_request_that_names_no_model_goes_where_the_controller_decides() {
+    Box::pin(the_controllers_worker_leads(Sent::Unnamed)).await;
+}
+
+#[tokio::test]
+async fn a_request_the_router_streams_through_goes_where_the_controller_decides() {
+    Box::pin(the_controllers_worker_leads(Sent::Streamed)).await;
 }
 
 /// A controller's shed is the request's answer. The controller holds a
