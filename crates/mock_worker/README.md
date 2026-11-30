@@ -788,7 +788,10 @@ what the engine says; the file replays later with no engine behind it.
   not read as a request of its wire: a replay holds nothing of such a
   call, and where its request reaches the script it finds what other
   calls of its key left, or nothing), as lines
-  `--script` reads: `input_ids`, `output_ids` (`"output_text": ""` for an
+  `--script` reads: `input_ids` (for a decode request of the SGLang wire's
+  prepared-input road that a decode worker takes, the prompt ids of its
+  layout), `output_ids`
+  (`"output_text": ""` for an
   answer of no tokens), `chunks` (the tokens of each frame in turn, as the
   engine cut a streamed answer; a frame may hold none, and where no frame
   held a token the output is the one of the completion: its cuts hold none
