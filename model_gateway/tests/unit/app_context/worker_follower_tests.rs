@@ -329,6 +329,10 @@ async fn a_served_controller_takes_the_longest_name_the_gateway_makes() {
 /// row, and the object the follower lays states it where the dispatch reads
 /// it. A side that read as naming no connector would have its decode
 /// compute the prompt again.
+///
+/// One prefill's row holds its engine's KV transfer id too, among its
+/// labels, and the object the follower lays states it: a handoff to that
+/// side is minted for the id. A side whose row holds none states none.
 #[tokio::test]
 async fn a_followed_pair_reads_the_connector_mode_a_registered_pair_reads() {
     use openai_protocol::worker::RuntimeType;
@@ -384,7 +388,15 @@ async fn a_followed_pair_reads_the_connector_mode_a_registered_pair_reads() {
                 "MooncakeConnector",
             ),
         ];
+        // The side whose row holds a KV transfer engine id, and the id.
+        let minted_for = ("http://mooncake-prefill:8000", "engine-7c9f4");
         for (url, role, connector) in told {
+            let engine_id = (url == minted_for.0).then_some(("kv_engine_id", minted_for.1));
+            let labels = [("kv_connector", connector)]
+                .into_iter()
+                .chain(engine_id)
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
             let stated = WorkerFacts {
                 key: url.to_owned(),
                 engine: url.to_owned(),
@@ -394,7 +406,7 @@ async fn a_followed_pair_reads_the_connector_mode_a_registered_pair_reads() {
                 models: vec![MODEL.to_owned()],
                 dp_size: 1,
                 bootstrap_port: Some(8998),
-                labels: [("kv_connector".to_owned(), connector.to_owned())].into(),
+                labels,
                 health: HealthPolicy {
                     probes: false,
                     ..HealthPolicy::default()
@@ -419,13 +431,20 @@ async fn a_followed_pair_reads_the_connector_mode_a_registered_pair_reads() {
                 Role::Prefill => WorkerType::Prefill,
                 _ => WorkerType::Decode,
             };
-            // What a registration of the same side states.
-            let registered = BasicWorkerBuilder::new(url)
+            // The id a handoff to the side is minted for: its row's own.
+            let stated = (url == minted_for.0).then_some(minted_for.1);
+            assert_eq!(followed.kv_engine_id().as_deref(), stated, "{url}");
+            // What a registration of the same side states: its connector,
+            // and its engine's id where the engine states one.
+            let mut registered = BasicWorkerBuilder::new(url)
                 .worker_type(kind)
                 .runtime_type(RuntimeType::Vllm)
                 .kv_connector(connector)
-                .bootstrap_port(Some(8998))
-                .build();
+                .bootstrap_port(Some(8998));
+            if let Some(id) = stated {
+                registered = registered.kv_engine_id(id);
+            }
+            let registered = registered.build();
             let mode = connector_mode_for_worker(followed.as_ref());
             assert_eq!(mode, connector_mode_for_worker(&registered), "{url}");
             assert_ne!(mode, KvConnectorMode::Passthrough, "{url}");
