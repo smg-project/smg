@@ -743,6 +743,16 @@ struct RoutingArgs {
     )]
     grand_central: String,
 
+    /// Put this gateway under a Grand Central controller: the address of
+    /// the controller's gateway listener. The controller supplies the
+    /// workers. The gateway follows its worker list, and registers,
+    /// discovers and health-checks no worker of its own and polls no load.
+    /// Its own engine places each request over that list. Needs
+    /// --grand-central on and Linux or macOS, and is refused beside worker
+    /// URLs, a discovery provider or a mesh
+    #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
+    grand_central_address: Option<String>,
+
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
     /// setting, the overload switch and shed flag, the warm-up and pairing
@@ -2354,8 +2364,9 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 8] = [
+    const BESIDE_A_DOCUMENT: [&str; 9] = [
         "grand_central",
+        "grand_central_address",
         "policy_spec",
         "print_policy_spec",
         "dp_aware",

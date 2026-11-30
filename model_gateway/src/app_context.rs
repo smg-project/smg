@@ -39,7 +39,7 @@ use tracing::{debug, info};
 
 use crate::{
     admin::worker_service::WorkerService,
-    config::{ParserChoice, RouterConfig},
+    config::{validation::ConfigValidator, ParserChoice, RouterConfig},
     middleware::{AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
@@ -84,6 +84,15 @@ impl std::fmt::Display for AppContextBuildError {
 
 impl std::error::Error for AppContextBuildError {}
 
+/// The task that follows a controller's worker list, where the gateway is
+/// under a controller. The Grand Central crate's client builds on Linux and
+/// macOS (the manifest says why). On any other target no such task exists,
+/// and the validator refuses a controller's address there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use smg_grand_central::service::worker_follower::WorkerFollower as ListFollower;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) type ListFollower = std::convert::Infallible;
+
 #[derive(Clone)]
 pub struct AppContext {
     pub client: Client,
@@ -116,6 +125,11 @@ pub struct AppContext {
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
     pub tool_parser_factory: Option<ToolParserFactory>,
     pub worker_registry: Arc<WorkerRegistry>,
+    /// The follower of a controller's worker list, where the gateway is
+    /// under a controller (`grand_central_address`). Its task writes the
+    /// controller's workers into `worker_registry`, and ends when the last
+    /// clone of this context is dropped.
+    pub(crate) worker_follower: Option<Arc<ListFollower>>,
     engine_connector: Arc<dyn EngineConnector>,
     pub prefill_admission: Option<Arc<PrefillAdmission>>,
     pub policy_registry: Arc<PolicyRegistry>,
@@ -222,6 +236,7 @@ pub struct AppContextBuilder {
     reasoning_parser_factory: Option<ReasoningParserFactory>,
     tool_parser_factory: Option<ToolParserFactory>,
     worker_registry: Option<Arc<WorkerRegistry>>,
+    worker_follower: Option<Arc<ListFollower>>,
     engine_connector: Arc<dyn EngineConnector>,
     policy_registry: Option<Arc<PolicyRegistry>>,
     gateway: Option<Arc<Gateway>>,
@@ -266,6 +281,14 @@ impl WorkflowHost for AppContext {
 impl AppContext {
     pub fn builder() -> AppContextBuilder {
         AppContextBuilder::new()
+    }
+
+    /// Whether a controller supplies this gateway's workers: the context
+    /// was built under a controller's address and holds the follower of its
+    /// worker list. The start asks it at each step such a gateway leaves to
+    /// the controller: the health loop and the load monitor's loop.
+    pub(crate) fn follows_controller(&self) -> bool {
+        self.worker_follower.is_some()
     }
 
     /// Create AppContext from config with all components initialized
@@ -354,6 +377,24 @@ fn shed_retry_after_secs(interval: Duration) -> u64 {
     interval.as_secs() + u64::from(interval.subsec_nanos() != 0)
 }
 
+/// The name this gateway states to its controller, made once at the start:
+/// `hostname`, the host's name as the environment gives it (a pod's name in
+/// a cluster), a dash and `port`, the port the gateway listens on, where a
+/// controller takes the whole for a name: one token of at most 253 bytes,
+/// the bound the controller's contract gives a stated name. Else a random
+/// one: with no host name, and under port 0, which a test or a library host
+/// binds, so that two of those state two names. A controller keeps one
+/// session under a name, so two gateways that state one name end each
+/// other's session. The port keeps two gateways of one host apart.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn gateway_name(hostname: Option<String>, port: u16) -> String {
+    hostname
+        .filter(|host| !host.is_empty() && port != 0)
+        .map(|host| format!("{host}-{port}"))
+        .filter(|name| name.len() <= 253 && smg_grand_central::store::token(name))
+        .unwrap_or_else(|| format!("smg-{}", uuid::Uuid::now_v7()))
+}
+
 impl AppContextBuilder {
     pub fn new() -> Self {
         Self::new_with_connector(None)
@@ -369,6 +410,7 @@ impl AppContextBuilder {
             reasoning_parser_factory: None,
             tool_parser_factory: None,
             worker_registry: None,
+            worker_follower: None,
             // A host's connector is wrapped once: the gateway fronts each
             // gRPC connection it makes.
             engine_connector: connector.map_or_else(BackendConnector::shared, Fronting::around),
@@ -682,6 +724,7 @@ impl AppContextBuilder {
             reasoning_parser_factory: self.reasoning_parser_factory,
             tool_parser_factory: self.tool_parser_factory,
             worker_registry,
+            worker_follower: self.worker_follower,
             engine_connector: self.engine_connector,
             prefill_admission,
             policy_registry,
@@ -755,8 +798,10 @@ impl AppContextBuilder {
         let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
-        let respec = policy
-            .is_some()
+        // A gateway under a controller is handed none: its workers and their
+        // labels are the controller's, and a label there builds no document
+        // of this gateway's own.
+        let respec = (policy.is_some() && router_config.grand_central_address.is_none())
             .then(|| Self::respec(&router_config, policy_stages));
         // The overload veto's two words are read once below, where the
         // registration settings are made and the registry's shed word is set.
@@ -796,6 +841,7 @@ impl AppContextBuilder {
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
             .with_engine(policy, respec)?
+            .with_worker_follower(&router_config)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
             )
@@ -1263,6 +1309,61 @@ impl AppContextBuilder {
         }
         policies.set_engine(engine);
         Ok(())
+    }
+
+    /// Puts the gateway under the controller its configuration names
+    /// (`grand_central_address`), behind the engine's start: the Grand
+    /// Central crate's worker follower writes the controller's worker list
+    /// into this process's own registry, through the crate's holder of
+    /// worker objects over that registry. Each object is handed this
+    /// context's connector, as a worker this gateway registers is. The
+    /// engine decides over that list as over one this gateway registered.
+    ///
+    /// The follower dials for the life of the context, and waits and dials
+    /// again while the controller is away: the start waits for no list. The
+    /// dial is plain. The address is held to the validator's refusals here
+    /// too, for a configuration that was never validated. Nothing is
+    /// started without an address.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(
+            unused_mut,
+            unused_variables,
+            reason = "no follower builds on this target, where the validator refuses an address"
+        )
+    )]
+    fn with_worker_follower(mut self, config: &RouterConfig) -> Result<Self, String> {
+        let Some(address) = &config.grand_central_address else {
+            return Ok(self);
+        };
+        ConfigValidator::validate_grand_central_address(config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use smg_grand_central::{
+                service::worker_follower::WorkerFollowerSettings, store::MemoryStore,
+                worker_host::Objects,
+            };
+
+            let registry = self
+                .worker_registry
+                .as_ref()
+                .ok_or("worker_registry must be set before the worker follower")?;
+            let objects = Objects::new(Arc::clone(registry))
+                .with_connector(Arc::clone(&self.engine_connector));
+            let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
+            info!(
+                "Grand Central: gateway {name} follows the workers of the controller at {address}"
+            );
+            let settings = WorkerFollowerSettings::of(address.clone(), None, name);
+            self.worker_follower = Some(Arc::new(ListFollower::start(
+                settings,
+                Arc::new(MemoryStore::new()),
+                Arc::new(objects),
+                || {},
+            )));
+        }
+        Ok(self)
     }
 
     /// Grand Central's start for a context a test builds by hand, field
@@ -2878,6 +2979,7 @@ pub(crate) mod testing {
             rate_limiter: Some(Arc::new(TokenBucket::new(1000, 1000))),
             rate_limit_manager: None,
             worker_registry: Arc::clone(&worker_registry),
+            worker_follower: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
             policy_registry: Arc::new(
@@ -3000,3 +3102,10 @@ pub(crate) mod testing {
         context
     }
 }
+
+// The follower's cases: their file holds itself to the two targets that
+// build the follower. Another file's case that serves a controller takes
+// the controller's shape from them.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/worker_follower_tests.rs"]
+pub(crate) mod worker_follower_tests;

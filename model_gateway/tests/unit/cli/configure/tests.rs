@@ -137,6 +137,46 @@ fn the_banner_names_the_document_where_one_decides() {
     }
 }
 
+/// `--grand-central-address` reaches the router configuration as it was
+/// typed, and a line without it puts the gateway under no controller. The
+/// binary refuses the address beside the switch off and beside a worker
+/// URL, each under the address's own field.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_controllers_address_reaches_the_router_configuration() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let config = router_config(&line(&under)).expect("the binary takes the line");
+    assert_eq!(
+        config.grand_central_address.as_deref(),
+        Some("controller:30100")
+    );
+    let config = router_config(&line(&under[..2])).expect("the binary takes the line");
+    assert_eq!(config.grand_central_address, None);
+
+    let off = router_config(&line(&under[2..])).expect_err("the switch is off");
+    assert!(
+        off.contains("grand_central_address") && off.contains("--grand-central on"),
+        "{off}"
+    );
+    let listed = [&under[..], &["--worker-urls", "http://worker:8000"]].concat();
+    let listed = router_config(&line(&listed)).expect_err("a worker URL beside the address");
+    assert!(
+        listed.contains("grand_central_address") && listed.contains("--worker-urls"),
+        "{listed}"
+    );
+}
+
 /// Holds the routing part of a command line to the document its whole
 /// configuration means. A field the document reads and the routing part
 /// does not carry fails here.
@@ -575,6 +615,12 @@ const ROUTING_FLAGS: &[Row] = &[
         &[],
         &["on"],
         "it chooses who runs the policy document and leaves the flags' meaning alone",
+    ),
+    kept(
+        "grand-central-address",
+        &["--grand-central", "on"],
+        &["controller:30100"],
+        "it names the controller that supplies the workers and moves none of the document",
     ),
     kept(
         "print-policy-spec",

@@ -766,8 +766,8 @@ These are the main writers, not all of them. The status is also written at a dra
 registration's activation, by the registry itself where a worker leaves or comes from a peer's
 record, and, on a host that follows a controller, by its worker host, which lays each status it
 is told. A controller's standby is told by its leader's log. A gateway's watcher
-(`service/watcher.rs`) is told by its watch of the controller's workers, and no gateway runs it
-on main (section 11). The liveness flag
+(`service/watcher.rs`) is told by its watch of the controller's workers: a gateway under a
+controller's address runs it (section 11). The liveness flag
 is also written on the word of the stream a worker pushes on (section 4.3), of a passed probe
 and of a request's own token stream.
 
@@ -3748,7 +3748,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | Call | For | On main |
 |---|---|---|
 | `Decide` (stream) | a gateway asks for one placement | served; no gateway calls it |
-| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. No gateway calls it |
+| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. A gateway under a controller's address says its hello on it and reports nothing |
 | `WatchWorkers` (stream) | a gateway follows the worker list | served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | served where the controller keeps a folder; under a watched file an apply answers read-only, and a controller with standbys must use a file |
@@ -3790,7 +3790,7 @@ A decode asked again names its lease
 and states no items. A frame of the encode phase that does not state `DecideRequest.encode`, and a
 decode request that names no lease under a pair plan, are answered `Busy`. By the contract the
 gateway decides such a request locally
-(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway calls a
+(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway asks a
 controller yet.
 
 The crate's own client states the items. A handle asked over a link takes an encode request at the
@@ -4311,7 +4311,7 @@ own machine for one is deleted.
 A lease keeps naming its worker by the record's id, never by a place in a list: a gateway
 reports on a lease later and across membership changes.
 
-## 11. A gateway under a controller **[planned]**
+## 11. A gateway under a controller **[partly]**
 
 One more option, `--grand-central-address HOST:PORT`, puts a gateway under a controller. Then
 the controller finds the workers and decides; the gateway sends the requests.
@@ -4384,8 +4384,33 @@ gateway                                           controller (leader)
   has no field for one.
 
 On main the controller's half is served (section 10.1): `Decide`, `Session` in part and
-`WatchWorkers`. No gateway calls it: the gateway has no option for a controller's address. A
-session is pushed the document, and the gateway applies no push yet.
+`WatchWorkers`. The gateway's half is built in part: the option and the worker list. Under the
+option a gateway follows the controller's list into its own registry, and runs no discovery, no
+health checker and no load monitor. The option needs `--grand-central on`, and is refused beside
+worker URLs, a discovery provider or a mesh.
+
+No gateway asks a controller for a decision yet, and none reports a request. The gateway's own
+engine decides each request over the followed list, under the document its own flags mean: the
+road of a gateway that gets no answer in time. A session is pushed the document, and the gateway
+applies no push yet.
+
+The gateway states one name to its controller, made once at the start: its host's name, a dash
+and its listen port, as `gateway-7c9f4-30000`. With no `HOSTNAME`, under port 0, or where the
+whole is no name a controller takes, it states a random one. Two gateways that state one name
+end each other's session in turn, each with `ABORTED`, "a newer session of this gateway took
+this one's place". That is one host name and one port on two machines, or on two processes of
+one host that overlap. No option names a gateway.
+
+A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does. The task on
+the registry's events submits the load, from the row's labels or the gateway's own tokenizer
+path. The gateway opens no cache-event stream to such a worker: a registration's steps open one,
+and the list does not. Under `cache_aware` the engine then reads only the prefixes this gateway
+sent it.
+
+Of the list itself four things are not built. The dial is plain. Under TLS the contract holds
+the name to the certificate's subject, and the change that brings TLS settles the name there.
+A followed worker is dialed with the worker crate's own client and breaker settings, not the
+gateway's. The admin routes still take a worker write. Readiness waits for no first list.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
@@ -4641,7 +4666,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[planned]** | section 11 |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list and decides each request by itself; it asks for no decision, reports no request and applies no pushed document (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | library code that no document reaches |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
@@ -4855,7 +4880,8 @@ A new option needs the maintainer's yes. The integration of section 9 brings thr
 `--grand-central on|off`, `--policy-spec FILE`, `--print-policy-spec`. A gateway under a
 controller (section 11) brings `--grand-central-address` and three TLS options.
 
-**Recommendation:** the first three with section 9's change, the others with section 11's.
+**Recommendation:** the first three with section 9's change, the others with section 11's. As
+it went: the address came first and alone, with a plain dial. The TLS options are not built.
 
 ### Decision 10: what the controller needs in the worker crate
 
