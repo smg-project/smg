@@ -7,16 +7,29 @@
 //! which this child reads as they are. Nothing of the parent is widened
 //! for it.
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use smg_worker::{identity::basic::Worker, runtime::published_word};
 
 use super::{Live, PoolRecords, Singly};
 use crate::engine::{
     decision::Decision,
-    framework::{Engine, Scratch},
+    framework::{pair_classes::PartnerClasses, Engine, Scratch},
     view::{Candidate, Constraints, RequestFacts},
 };
+
+/// How long a prefill list's pairs are decided whole behind a draw its
+/// host's admission refused ([`PoolRecords::pair_drawn_now`]): a tenth of
+/// a second of the decision clock, in microseconds. Two reasons set it.
+/// It is long enough that a host which refuses every draw pays the
+/// draw's wasted road ten times a second a list at most. It is short
+/// enough that a host which stops refusing has its pairs asked by their
+/// draws again within a tenth of a second.
+///
+/// It bounds the roads a second, and not one decision's cost: a list
+/// decided under ten times a second pays the road at each decision its
+/// host refuses.
+const NO_DRAW_BEHIND_A_REFUSAL_MICROS: u64 = 100_000;
 
 /// The workers of one side of a pair whose records are written as its
 /// draw asks about them: the workers its list was made from, how they
@@ -29,6 +42,35 @@ type DrawnWorkers<'a> = (
 );
 
 impl PoolRecords {
+    /// Whether a pair over these two lists is asked by its draws now:
+    /// the word a pair's decision asks second, behind the engine's one
+    /// byte ([`Engine::pairs_drawn`]) and ahead of the road to its draws
+    /// ([`Self::decide_pair_drawn`]). The engine's own word comes first,
+    /// of the kind of decision, the lists' sizes, the request and the
+    /// lists' classes ([`Engine::pairs_drawn_over`]). The prefill list's
+    /// stands behind it: no draw over the list was refused by its host's
+    /// admission within the last window
+    /// ([`NO_DRAW_BEHIND_A_REFUSAL_MICROS`]). It is one load and one
+    /// compare with the request's own instant, which its decision
+    /// stamped already: no clock is read. A decision told no is the whole
+    /// pass's, pick for pick, and writes nothing shared.
+    ///
+    /// Out of line: no value of it lives in the pair's own function,
+    /// which keeps a list's stamp loop in registers.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    pub(crate) fn pair_drawn_now(
+        engine: &Engine,
+        rests: bool,
+        [prefills, decodes]: [&Self; 2],
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        classes: &PartnerClasses,
+    ) -> bool {
+        engine.pairs_drawn_over(rests, [prefills.len(), decodes.len()], facts, cx, classes)
+            && facts.now_micros >= prefills.no_draw_before.load(Ordering::Relaxed)
+    }
+
     /// A pair's decision where each side's
     /// records are written as its draw asks about them ([`Singly`], the
     /// writer of a single's draw), whatever the lists hold: two a side for
@@ -48,7 +90,9 @@ impl PoolRecords {
     /// most: it may read its host) and whether every row of a side pairs with
     /// every row of the other (`pairs`). A side's stamp is called behind the
     /// yes of `admits` alone. `None` leaves the decision to the whole pass,
-    /// which writes every record itself.
+    /// which writes every record itself. A no of `admits` is written on
+    /// the prefill list's records: the list's pairs are told no ahead of
+    /// this road for one window ([`Self::pair_drawn_now`]).
     ///
     /// One copy a kind of decision ([`Self::pair_drawn_in`]), both in this
     /// function's own frame and chosen here by the one flag: the flag
@@ -113,11 +157,18 @@ impl PoolRecords {
         }
         // The host's admission is asked behind the engine's own question and
         // the lists', so that a pair no draw is asked of pays none of it, and
-        // ahead of the classes: a pair with a refused row leaves here.
+        // ahead of the classes: a pair with a refused row leaves here. Its
+        // refusal is written on the prefill list, the one write of that
+        // word: for one window behind this request's instant the list's
+        // pairs are told no ahead of this road, and are the whole pass's.
         if !admits() {
+            let until = facts
+                .now_micros
+                .saturating_add(NO_DRAW_BEHIND_A_REFUSAL_MICROS);
+            prefills.no_draw_before.store(until, Ordering::Relaxed);
             return None;
         }
-        // The classes are asked last: a yes reads every row's class.
+        // The classes are asked last, by the word written at their build.
         if !pairs() {
             return None;
         }

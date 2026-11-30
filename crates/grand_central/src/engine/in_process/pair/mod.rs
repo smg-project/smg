@@ -678,8 +678,10 @@ impl<'a> PairLists<'a> {
             // draws (one byte of the engine, asked first) in this kind of
             // decision over lists of a pair's floor and of one partner
             // class a side, for a request with no session key, column,
-            // named rows or number beside no places (the engine's second
-            // word, one call), the request
+            // named rows or number beside no places, and no draw over
+            // the prefill list was refused by its host within the last
+            // tenth of a second (the records' word, one call, which asks
+            // the engine's own first), the request
             // states nothing else beside its two lists and every row of
             // a side pairs with every row of the other and is admitted.
             // A decision that does not rest under a document whose pairs
@@ -692,13 +694,16 @@ impl<'a> PairLists<'a> {
             // the classes, every place once: a pair no draw is asked of
             // pays none of it, and a pair with a refused row leaves for the
             // whole pass before a class is read, and that pass stamps its
-            // rows from the answers and asks no place again. A side then
+            // rows from the answers and asks no place again. The refusal
+            // is written on the prefill list's records, and the list's
+            // pairs behind it are told no at the word. A side then
             // writes the records its draw asks about.
             let mut read = None;
             if spec.engine().pairs_drawn()
-                && spec.engine().pairs_drawn_over(
+                && PoolRecords::pair_drawn_now(
+                    spec.engine(),
                     live.rests(),
-                    [prefill_records.len(), decode_records.len()],
+                    [prefill_records, decode_records],
                     facts,
                     cx,
                     self.classes,

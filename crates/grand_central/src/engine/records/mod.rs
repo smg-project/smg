@@ -749,6 +749,26 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The instant on the decision clock, in microseconds, before which
+    /// no pair over this list as its prefills is asked by its draws
+    /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
+    /// stands before it.
+    ///
+    /// One writer: a pair's draw whose question of its host's admission
+    /// answers no ([`Self::decide_pair_drawn`]). It stores its request's
+    /// instant and the window's length, a sum that saturates. One reader:
+    /// the word a pair's decision asks ahead of the road to its draws,
+    /// behind that word's other tests ([`Self::pair_drawn_now`]). So a
+    /// host that refuses a place pays the draw's wasted road once a
+    /// window, and a decision that is told no, or that draws, writes
+    /// nothing here.
+    ///
+    /// The instant is the host's own, as the request carries it
+    /// ([`RequestFacts::now_micros`](crate::engine::view::RequestFacts::now_micros)).
+    /// Two limits follow, each of speed alone. Under a host that hands
+    /// one instant to every decision a window never ends. A decision
+    /// stamped long before it is decided may write a window already past.
+    no_draw_before: AtomicU64,
     /// The key of the list's rows in their order, as a rotation keys the
     /// rows a pass kept: made once, here, and said to the engine's scratch
     /// with the rows a decision wrote whole ([`Self::whole_rows`]).
@@ -875,6 +895,7 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            no_draw_before: AtomicU64::new(0),
         }
     }
 

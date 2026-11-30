@@ -1837,7 +1837,8 @@ scorer and under another picker.
    (no session key, no worker tried or excluded, no place, no held decode, no veto of its host);
    where each side holds one partner class and the host's admission refuses no place of either
    list; and where the document names no shadow and reads neither signal cells nor affinity.
-   Every other pair has every record of both lists written.
+   Every other pair has every record of both lists written. Behind a draw its host's admission
+   refused, that prefill list's pairs are decided whole for a tenth of a second of the host's clock.
    A request whose session key holds no pin is decided on a draw too, where its sessions rule
    leaves a new key to a profile whose picker takes turns and whose filters are one test of a
    worker's record. The worker the list's counter points at has its record written first, with no

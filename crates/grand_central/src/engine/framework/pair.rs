@@ -71,8 +71,10 @@ use crate::{
 };
 
 /// Whether a request states what a pair asked by its draws does not read:
-/// a column of its own or named rows ([`carries_a_column`]), a number
-/// beside no places ([`counts_no_place`]), or a session key. One
+/// a session key, a column of its own or named rows
+/// ([`carries_a_column`]), or a number beside no places
+/// ([`counts_no_place`]). The key is asked first: a host's keyed requests
+/// leave at one test. One
 /// predicate with two callers, each on the request's facts and the
 /// decision's constraints: the first line of the engine's question of a
 /// pair's draws ([`Engine::pair_drawn_for`]), and the word a pair's
@@ -81,7 +83,7 @@ use crate::{
 #[cfg(feature = "in-process")]
 #[inline]
 fn states_more_than_its_lists(facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
-    carries_a_column(facts) || counts_no_place(cx) || !facts.session_key.is_none()
+    !facts.session_key.is_none() || carries_a_column(facts) || counts_no_place(cx)
 }
 
 impl Engine {
@@ -884,18 +886,21 @@ impl Engine {
     }
 
     /// Whether some binding's pair may be asked by its draws in this kind
-    /// of decision over lists of `rows`, for this request: what a pair's
-    /// decision asks second, behind [`Self::pairs_drawn`]. `rests` says
+    /// of decision over lists of `rows`, for this request: the engine's
+    /// part of what a pair's decision asks second, behind
+    /// [`Self::pairs_drawn`]. `rests` says
     /// that the decision's records rest: a pair whose draws are their
     /// passes' is asked there alone, and a pick of two's where they are
     /// read whole. Each list holds a pair's one floor of rows
-    /// ([`WRITTEN_PAIR_FROM`]), and the two are one pair by their classes'
-    /// own word, written at their build
-    /// ([`PartnerClasses::one_pair_over`]): lists of more than one partner
-    /// class a side are told no here, and no draw is tried over them. The
-    /// request states nothing a draw does not read
-    /// ([`states_more_than_its_lists`]): no session key, no column of its
-    /// own or named rows, no number beside no places.
+    /// ([`WRITTEN_PAIR_FROM`]). The request states nothing a draw does
+    /// not read ([`states_more_than_its_lists`]): no session key, no
+    /// column of its own or named rows, no number beside no places. And
+    /// the two are one pair by their classes' own word, written at their
+    /// build ([`PartnerClasses::one_pair_over`]): lists of more than one
+    /// partner class a side are told no here, and no draw is tried over
+    /// them. The cheapest test stands first: the kind and the floors read
+    /// what the call is handed, the request is asked its session key
+    /// first, and the classes' word is read behind them.
     ///
     /// The question behind this word ([`Self::pair_drawn_for`]) answers
     /// the same no by itself, its first line by the same predicate. It
@@ -907,10 +912,14 @@ impl Engine {
     /// a session key: a host's keyed requests, each of which the question
     /// refuses.
     ///
-    /// Out of line: no value of it lives in the pair's own function,
-    /// which keeps a list's stamp loop in registers.
+    /// Asked by the records' word of the same decision
+    /// ([`PoolRecords::pair_drawn_now`](crate::engine::records::PoolRecords::pair_drawn_now)),
+    /// which asks its prefill list behind this. That word stands out of
+    /// line and this one is inlined into it: no value of either lives in
+    /// the pair's own function, which keeps a list's stamp loop in
+    /// registers.
     #[cfg(feature = "in-process")]
-    #[inline(never)]
+    #[inline]
     pub(crate) fn pairs_drawn_over(
         &self,
         rests: bool,
@@ -922,8 +931,8 @@ impl Engine {
         self.pairs_drawn_in[usize::from(rests)]
             && rows[0] >= WRITTEN_PAIR_FROM
             && rows[1] >= WRITTEN_PAIR_FROM
-            && classes.one_pair_over(rows[0], rows[1])
             && !states_more_than_its_lists(facts, cx)
+            && classes.one_pair_over(rows[0], rows[1])
     }
 
     /// Whether each side of a pair may be

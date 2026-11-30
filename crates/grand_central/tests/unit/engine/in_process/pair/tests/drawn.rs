@@ -126,6 +126,26 @@ impl PairAdmission for Counted {
     }
 }
 
+/// The window a refused draw opens on its prefill list, as a case states
+/// it: a tenth of a second of the decision clock, in microseconds.
+const WINDOW_MICROS: u64 = 100_000;
+
+/// Stamps the next decisions of `host` at `micros` behind `start`.
+fn stamped_at(host: &Host, start: Instant, micros: u64) {
+    *host.stamped.lock() = Some(start + Duration::from_micros(micros));
+}
+
+/// One decision of `host` under `admission`, drawing by `seed`, with the
+/// records it wrote: sixteen by the whole pass over 8 and 8, fewer where
+/// the pair is decided by its draws.
+fn written_by(host: &Host, admission: &dyn PairAdmission, seed: u64) -> (u32, Decision) {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    let decision = host.decide(admission, seed, None);
+    (RECORDS_WRITTEN.with(Cell::get), decision)
+}
+
 #[test]
 fn a_read_of_the_gates_asks_every_place_once_and_says_whether_none_is_refused() {
     // `Gates` states its two reads alone: the prefill at place 2 has no
@@ -188,7 +208,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     // a column of its own, named rows and a number beside no places are
     // each told no at the second word, in either kind of decision. The
     // question says the same no by itself.
-    let column = [crate::engine::AffinityFacts::default()];
+    let column = [AffinityFacts::default()];
     let carried = RequestFacts {
         affinity: &column,
         ..facts()
@@ -670,6 +690,7 @@ fn a_pair_at_rest_with_a_refused_place_is_decided_whole_and_asks_each_place_once
     let every_prefill: Vec<u32> = (0..8).collect();
     for preset in ["random", "passthrough"] {
         let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let (start, mut windows) = (Instant::now(), 0..);
         // One prefill has no capacity; then the last decode has no room.
         for (refused, full) in [(Some(3), None), (None, Some(7))] {
             let gates = || Counted {
@@ -679,6 +700,11 @@ fn a_pair_at_rest_with_a_refused_place_is_decided_whole_and_asks_each_place_once
             };
             for seed in 0..64 {
                 let case = format!("{preset}, seed {seed}, {refused:?} and {full:?}");
+                // A refused draw sends its list's pairs to the whole pass
+                // for one window. Each seed is stamped a window on, at
+                // the end of the last one: its draw is asked.
+                let window: u64 = windows.next().expect("a window");
+                stamped_at(&host, start, window * WINDOW_MICROS);
                 // A first decision leaves each list's answer: the two
                 // stand, and the next decision's records rest.
                 assert!(host.decide(&OPEN, seed, None).pick().is_some());
@@ -952,6 +978,7 @@ fn a_retry_that_names_a_tried_worker_is_decided_whole() {
 fn a_pair_with_a_refused_place_is_decided_whole_and_asks_each_place_once() {
     let host = drawing(8, 8);
     let every_prefill: Vec<u32> = (0..8).collect();
+    let (start, mut windows) = (Instant::now(), 0..);
     // The last decode has no room; then one prefill has no capacity.
     for (refused, full) in [(None, Some(7)), (Some(3), None)] {
         let gates = || Counted {
@@ -960,6 +987,10 @@ fn a_pair_with_a_refused_place_is_decided_whole_and_asks_each_place_once() {
             ..Counted::default()
         };
         for seed in 0..256 {
+            // Each seed is stamped at the end of the window the last
+            // one's refusal opened: its draw is asked.
+            let window: u64 = windows.next().expect("a window");
+            stamped_at(&host, start, window * WINDOW_MICROS);
             // The draw is asked, and its question of every place says no:
             // the whole pass stamps its rows from the answers it read.
             let asked = gates();
@@ -1113,10 +1144,149 @@ fn a_pair_decided_by_its_draws_writes_two_records_a_side() {
     };
     let mut drawn = BTreeSet::new();
     let mut whole = BTreeSet::new();
+    let start = Instant::now();
     for seed in 0..256 {
+        // The refused pair opens a window on its prefill list. Each seed
+        // is stamped at the end of the last one's: its draws are asked.
+        stamped_at(&host, start, seed * WINDOW_MICROS);
         drawn.insert(written(&Counted::default(), seed));
         whole.insert(written(&full, seed));
     }
     assert_eq!(drawn, BTreeSet::from([4]), "a drawn pair's records");
     assert_eq!(whole, BTreeSet::from([16]), "a refused pair's records");
+}
+
+/// A draw its host's admission refuses opens a window on its prefill
+/// list, a tenth of a second behind that request's instant. A decision
+/// stamped inside it is told no ahead of the road to its draws, though
+/// its host admits every place again: the whole pass writes every record
+/// and asks each place once, and its pick is the one a request decided
+/// whole from its start names, over a run of seeds and to the window's
+/// last instant. At the window's end a host that admits is drawn again.
+/// Under each kind of drawn pair: the two whose draws are their passes'
+/// and the pick of two's.
+#[test]
+fn a_refused_draw_leaves_its_list_s_pairs_to_the_whole_pass_for_one_window() {
+    let every_prefill: Vec<u32> = (0..8).collect();
+    for preset in ["random", "passthrough", "power_of_two"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let start = Instant::now();
+        stamped_at(&host, start, 0);
+        // A first decision leaves each list's answer: the two stand.
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        let (written, _) = written_by(&host, &OPEN, 0);
+        assert!(written < 16, "{preset}: {written} records by its draws");
+        // The refusal, a millisecond on: one prefill has no capacity.
+        let refusing = Counted {
+            refused: Some(3),
+            ..Counted::default()
+        };
+        stamped_at(&host, start, 1_000);
+        let (written, _) = written_by(&host, &refusing, 0);
+        assert_eq!((written, refusing.asked()), (16, (8, 8)), "{preset}");
+        // Inside the window, from the refusal's own instant on.
+        for seed in 0..64 {
+            let case = format!("{preset}, seed {seed}");
+            stamped_at(&host, start, 1_000 + seed * 1_587);
+            let admitting = Counted::default();
+            let (written, decision) = written_by(&host, &admitting, seed);
+            assert_eq!(written, 16, "{case}: every record, by the whole pass");
+            assert_eq!(admitting.asked(), (8, 8), "{case}: a place is asked once");
+            let whole = host.decide_vetoed(
+                &OPEN,
+                (seed, None),
+                Constraints::default(),
+                [Some(&every_prefill), None],
+                UNMASKED,
+            );
+            assert_eq!(format!("{decision:?}"), format!("{whole:?}"), "{case}");
+        }
+        // The window's last instant, and its end.
+        stamped_at(&host, start, 1_000 + WINDOW_MICROS - 1);
+        let (written, _) = written_by(&host, &OPEN, 0);
+        assert_eq!(written, 16, "{preset}: the window's last instant");
+        stamped_at(&host, start, 1_000 + WINDOW_MICROS);
+        let (written, _) = written_by(&host, &OPEN, 0);
+        assert!(written < 16, "{preset}: {written} records at its end");
+    }
+}
+
+/// A decision stamped at a window's end is asked by its draws again.
+/// Where its host still refuses a place, that draw opens the window anew
+/// from its own instant: a decision stamped inside the second window is
+/// the whole pass's though its host admits again, and one stamped at the
+/// second window's end is drawn.
+#[test]
+fn a_draw_refused_at_its_window_s_end_opens_the_window_anew() {
+    for preset in ["random", "passthrough", "power_of_two"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let start = Instant::now();
+        stamped_at(&host, start, 0);
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        // The last decode has no room, at each refusal.
+        let refusing = || Counted {
+            full: Some(7),
+            ..Counted::default()
+        };
+        let first = refusing();
+        let (written, _) = written_by(&host, &first, 1);
+        assert_eq!((written, first.asked()), (16, (8, 8)), "{preset}");
+        // The first window's end: the draw is asked, and refused again.
+        stamped_at(&host, start, WINDOW_MICROS);
+        let second = refusing();
+        let (written, _) = written_by(&host, &second, 2);
+        assert_eq!((written, second.asked()), (16, (8, 8)), "{preset}");
+        // The second window stands from that instant to its last one.
+        for inside in [WINDOW_MICROS + 1, 2 * WINDOW_MICROS - 1] {
+            stamped_at(&host, start, inside);
+            let (written, _) = written_by(&host, &OPEN, 3);
+            assert_eq!(written, 16, "{preset}: {inside} is inside the second");
+        }
+        stamped_at(&host, start, 2 * WINDOW_MICROS);
+        let (written, _) = written_by(&host, &OPEN, 4);
+        assert!(written < 16, "{preset}: {written} records at its end");
+    }
+}
+
+/// A refused draw's window is its own prefill list's. Another prefill
+/// list over the same decodes is asked by its draws meanwhile, and so is
+/// a list made anew of the refused list's own workers, as a registry
+/// publishes one at a membership change: its records are new, and hold
+/// no window. The refused list's own pairs stay the whole pass's.
+#[test]
+fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
+    for preset in ["random", "passthrough", "power_of_two"] {
+        let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let start = Instant::now();
+        stamped_at(&host, start, 0);
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        let refusing = Counted {
+            refused: Some(0),
+            ..Counted::default()
+        };
+        let (written, _) = written_by(&host, &refusing, 1);
+        assert_eq!((written, refusing.asked()), (16, (8, 8)), "{preset}");
+        stamped_at(&host, start, 1_000);
+        let (written, _) = written_by(&host, &OPEN, 2);
+        assert_eq!(written, 16, "{preset}: inside the list's window");
+        // Another prefill list, of other workers, over the same decodes.
+        let others = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let another = PublishedList::new(Arc::clone(&others.prefills));
+        let refused = std::mem::replace(&mut host.lists[0], another);
+        stamped_at(&host, start, 2_000);
+        assert!(host.decide(&OPEN, 3, None).pick().is_some());
+        let (written, _) = written_by(&host, &OPEN, 4);
+        assert!(written < 16, "{preset}: another list, {written} records");
+        // The refused list's workers, published as a new list.
+        host.lists[0] = PublishedList::new(Arc::clone(&host.prefills));
+        stamped_at(&host, start, 3_000);
+        assert!(host.decide(&OPEN, 5, None).pick().is_some());
+        let (written, _) = written_by(&host, &OPEN, 6);
+        assert!(written < 16, "{preset}: a list anew, {written} records");
+        // The refused list itself, still inside its window.
+        host.lists[0] = refused;
+        stamped_at(&host, start, 4_000);
+        let (written, _) = written_by(&host, &OPEN, 7);
+        assert_eq!(written, 16, "{preset}: the refused list's window stands");
+    }
 }
