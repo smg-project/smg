@@ -347,7 +347,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A request can be answered `Busy` with an unspecified reason, and its gateway then decides it. Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 - A controller that holds no spec answers every request so. It sheds nothing: a shed is a spec's own word.
 
-**A request's end.** A `Completed` frame on `Session` ends the side of the lease it names. For a lease on file, the controller also records it on the circuit breaker of the worker that served it.
+**A request's end.** A `Completed` frame on `Session` ends the side of the lease it names. The controller also records it on the served worker's circuit breaker, under a lease on file and under a gateway's own id.
 
 - The worker the frame says served must be the one the lease books on that side. A frame that names another records nothing.
 - The side must be live when the frame arrives. A second completion of a side records nothing, and neither does one behind its release.
@@ -361,7 +361,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Nothing holds the number of such ends one gateway can say. Five failed ends in a row under own ids, with no good end between them from any gateway, hold the worker back for every gateway. A frame sent twice is counted twice.
 - The two kinds of end keep no order between them. A good end under a lease can be counted behind a failed end the gateway sent later under its own id.
 - A dispatch and a release under a gateway's own id are read whole and count nothing. No frame under such an id waits behind the leases' frames.
-- The SMG gateway sends no completion of a request it decided itself yet.
+- The crate's call tells such an end ([Placing a request under a controller](#placing-a-request-under-a-controller)). The SMG gateway places no request by that call yet, so it sends none.
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 - A standby's breakers start closed when it takes the lead.
 - The breaker's own series do not show on `/metrics`: the controller installs no recorder for them.
@@ -535,6 +535,14 @@ let placement = asked.place(&request)?;
 - It answers `None` for an answer that is held, and for a request the call does not ask.
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - It also decides where the answer's lease is past its dispatch deadline at the second half. The lease is released first, as abandoned. The deadline counts the answer's span from the instant the ask left.
+- A request the host's engine decided tells the controller each side's end: a `Completed` under an id of the host's own, with no `Dispatched` ahead of it. It names the controller's row of the worker that served.
+- That tell is best effort. It goes to a session that stands and whose queue holds less than half its bound, and is dropped otherwise. It never waits, and a dropped one is counted nowhere.
+- A request tells nothing where no session stood at its ask, or none stands when it is placed. Neither does an encode side, nor a worker the host holds no row for or has since replaced, nor a side that ends with no outcome.
+- A request the call does not ask keeps no word of its link. It tells where a session stands when it is placed.
+- A controller counts a tell by the rules of [a request's end](#what-each-call-does).
+- The placement owes each end until its side ends (`Placement::owes_events`). A host that keeps the sides of a placement that owes keeps this one's, and the outcome a side's handle reports is the one told.
+- Nothing is told of a decode the host's engine takes again behind the prefill's answer. The tell read the first decode's row.
+- So under a policy spec that picks the decode there (`plans.pd-pair.decode: after-prefill`), a pair that asks its decode again tells its prefill's end alone.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
 - A request with items beside facts or classes of another length than their list is not asked. The host's engine declines it. Where they turn so across the wait, the answer is given up, whatever it says.

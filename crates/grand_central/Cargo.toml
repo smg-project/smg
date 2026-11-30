@@ -550,6 +550,12 @@ path = "benches/service/decide_stream.rs"
 required-features = ["controller"]
 
 [[bench]]
+name = "asked_placing"
+harness = false
+path = "benches/service/asked_placing.rs"
+required-features = ["client"]
+
+[[bench]]
 name = "encode_classes"
 harness = false
 path = "benches/placement/encode_classes.rs"

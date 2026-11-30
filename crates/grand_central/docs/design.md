@@ -3386,7 +3386,7 @@ impl Placement<'_> {
     pub fn ended(&mut self, side: Side, outcome: Outcome); // one side ended
     pub fn id(&self) -> WorkerId;                // the worker's id, for the next attempt's `tried`
     pub fn decode_id(&self) -> Option<WorkerId>; // a pair's decode worker's id
-    pub fn owes_events(&self) -> bool;           // a side under a lease has not ended
+    pub fn owes_events(&self) -> bool;           // an end is still owed: a lease's, or a tell's
     pub fn kept(self) -> Placement<'static>;     // without the borrowed key, to keep to the end
     // a pair's decode stands chosen: decode_again may pick it again
     pub fn decode_chosen(&self) -> bool;
@@ -4542,11 +4542,15 @@ gateway                                           controller (leader)
   of such a request is recorded on the served worker's circuit breaker, on the controller's
   worker object: failures in a row hold that worker back for every gateway. A request that
   the gateway placed by itself holds no lease on file, so it enters no count of requests in
-  flight: its dispatch names no worker (decision 6). Its completion names the worker that served
-  it, under the gateway's own id. A controller records such a completion on that worker's
+  flight. It sends no dispatch: a dispatch names no worker (decision 6), and the controller holds
+  no decision to read one against. Its completion names the worker that served it, under an id
+  of the gateway's own. The crate's call tells it where the session stands and its queue has
+  room, and drops it otherwise. The placement owes that completion until it is told. A gateway
+  that keeps the sides of a placement that owes then keeps this one's, and the outcome its
+  side reports is the one told. A controller records such a completion on that worker's
   circuit breaker too, where it holds the worker in the role the completion's side names. Nothing
-  holds the number of such ends one gateway can say. The gateway sends no completion of such a
-  request yet **[planned]**. In process these tell the
+  holds the number of such ends one gateway can say. The gateway places no request by that
+  call yet **[planned]**. In process these tell the
   gateway's own engine the outcome: the regular HTTP router's typed and pass-through routes, the
   HTTP pair route, the multipart transcription route, and a single request and a pair on the
   gRPC wire (section 9.2).
@@ -4619,7 +4623,9 @@ request with items is not asked. The gateway's own engine declines it, as with n
 answer to one whose lists turned so across the wait is given up, whatever it says. No frame of an
 encode request states the number a request names its worker by: the gateway's own engine decides
 such a request. The gateway reads why no answer came, ahead of the second half
-(`Asked::unavailable`): the link's own record of the cause. No series counts by it yet.
+(`Asked::unavailable`): the link's own record of the cause. No series counts by it yet. A request
+the gateway's own engine decides behind the call tells the controller each side's end, as above.
+That is a completion and no dispatch. It waits for nothing, and a controller records it as above.
 
 ## 12. User stages **[partly]**
 
