@@ -264,10 +264,100 @@ async fn a_claim_dropped_before_its_slot_leaves_no_pending_record() {
     drop(held);
 }
 
+/// A job kept behind a claimed submission was told it will run. When that
+/// submission's caller leaves before its slot, no job ends under the key, so
+/// the kept job starts from there.
+#[tokio::test(start_paused = true)]
+async fn a_job_kept_behind_a_claim_runs_when_the_claimant_leaves_before_its_slot() {
+    let mut script = ScriptQueue::new(false);
+    let queue = script.queue.clone();
+    let held = queue.tx.reserve().await.unwrap();
+    let mut first = Box::pin(queue.submit_or_defer(Work::Removal("first")));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
+        .await
+        .is_err());
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("second")).await,
+        Ok(false)
+    );
+    drop(first);
+    drop(held);
+    let Work::Removal(name) = next(&mut script.started).await else {
+        panic!("the kept removal starts");
+    };
+    assert_eq!(name, "second");
+}
+
+/// A refused submission starts no turn: the queue that refuses it is closed,
+/// and the job kept behind its claim stays kept.
+#[tokio::test(start_paused = true)]
+async fn a_job_kept_behind_a_refused_claim_stays_kept() {
+    let mut script = ScriptQueue::new(false);
+    let queue = script.queue.clone();
+    let held = queue.tx.reserve().await.unwrap();
+    let mut first = Box::pin(queue.submit_or_defer(Work::Removal("first")));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
+        .await
+        .is_err());
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("second")).await,
+        Ok(false)
+    );
+    // The dispatcher stops at the next job it receives, and the channel
+    // refuses the slot the first submission waits for.
+    queue.concurrency_limit.close();
+    held.send(Queued {
+        job: Work::Other("last"),
+        waiter: None,
+    });
+    assert!(first.await.is_err());
+    assert!(queue.get_status("one-key").is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), script.started.recv())
+            .await
+            .is_err()
+    );
+    assert!(queue.kept.contains_key("one-key"));
+}
+
+/// The queue calls of a worker's create and of its removal, with the worker
+/// jobs: the create waits with its claim for a slot, the removal is kept
+/// behind it and answered so, and the create's caller leaves.
+#[tokio::test(start_paused = true)]
+async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_slot() {
+    let mut script = ScriptQueue::<WorkerJob>::new(false);
+    let queue = script.queue.clone();
+    let url = "http://one:8000";
+    let held = queue.tx.reserve().await.unwrap();
+    let add = WorkerJob::Add {
+        spec: Box::new(WorkerSpec::new(url)),
+        mode: WorkerRegistrationMode::Upsert,
+        asker: WorkerJobAsker::Api,
+    };
+    assert!(queue.claim_if_idle(&add));
+    let mut create = Box::pin(queue.submit_claimed(add));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut create)
+        .await
+        .is_err());
+    let removal = WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    assert_eq!(queue.submit_or_defer(removal).await, Ok(false));
+    drop(create);
+    drop(held);
+    assert!(matches!(
+        next(&mut script.started).await,
+        WorkerJob::Remove { .. }
+    ));
+}
+
 /// A job that can run a hook while it is placed among the kept jobs:
 /// between its caller's refused claim and that caller's take of the next
 /// kept job, where only another thread could otherwise act. A job that is
 /// no removal is of another kind: its end leaves a removal's claim alone.
+/// Two removals of one name merge into one kept job.
 #[derive(Clone)]
 struct Hooked {
     name: &'static str,
@@ -301,6 +391,9 @@ impl QueueJob for Hooked {
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
         if let Some(at_merge) = &newer.at_merge {
             at_merge();
+        }
+        if held.name == newer.name {
+            return Ok(newer);
         }
         Err((held, newer))
     }
@@ -367,6 +460,32 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
     release.send(()).unwrap();
     assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
     assert_eq!(next(&mut started).await.name, "y");
+}
+
+/// The caller took the only job kept, so none is kept while it waits for a
+/// slot. Put back before the submission's claim goes, the job is the one
+/// whose turn that claim starts.
+#[tokio::test(start_paused = true)]
+async fn a_kept_job_taken_alone_runs_when_its_taker_leaves_before_its_slot() {
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release: _release,
+    } = ScriptQueue::<Hooked>::new(false);
+    let y = kept_x_and_hooked_y(&queue, &mut started).await;
+    // Named as the removal kept, the two merge into the one job its caller
+    // takes.
+    let x = Hooked { name: "x", ..y };
+    let held = queue.tx.reserve().await.unwrap();
+    let mut leaves = Box::pin(queue.submit_or_defer(x));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
+        .await
+        .is_err());
+    assert!(!queue.kept.contains_key("one-key"));
+    drop(leaves);
+    drop(held);
+    assert_eq!(next(&mut started).await.name, "x");
 }
 
 #[tokio::test(start_paused = true)]
