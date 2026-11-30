@@ -971,16 +971,25 @@ pub(crate) fn select_single(
 /// The gateway's own placer of a single request: its engine where it
 /// started one, else the classic policies. It holds the registry's engine
 /// as its maker read it ([`PolicyRegistry::engine`]), so a route that read
-/// the engine to learn who decides its request ([`decider`]) reads it once,
-/// as every other request does.
+/// the engine to learn who decides its request ([`Self::decider`]) reads it
+/// once, as every other request does.
 #[derive(Clone, Copy)]
 pub(crate) struct OwnPlacer(pub(crate) Option<&'static InProcess>);
 
 impl OwnPlacer {
     /// Who decides a single request this placer would place: the gateway's
     /// controller where the gateway runs an engine and is under a
-    /// controller it has not left, else this placer. The controller's cell
-    /// is read under an engine alone ([`decider`]).
+    /// controller it has not left, else this placer.
+    ///
+    /// A route makes the placer of the registry's engine, read once as
+    /// [`select_single`] reads it, and asks this under an engine alone. With
+    /// no engine it places by the placer at once: a classic request reads
+    /// nothing more than it did. Under an engine the controller's cell is
+    /// read, one word more.
+    ///
+    /// A route calls this in its own frame and awaits in the asked arm
+    /// alone. No function here awaits over both arms: every request would
+    /// build and poll its future, also where no controller is asked.
     #[inline(always)]
     pub(crate) fn decider(self, policies: &PolicyRegistry) -> Decider {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1075,7 +1084,8 @@ pub(crate) fn select_single_of(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
 
-/// Who decides a single request a route is about to place ([`decider`]).
+/// Who decides a single request a route is about to place
+/// ([`OwnPlacer::decider`]).
 pub(crate) enum Decider {
     /// The gateway itself: the route places the request by its own placer
     /// ([`OwnPlacer::select_single`]).
@@ -1110,22 +1120,6 @@ pub(crate) struct Asking {
 /// controller.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) struct Asking(std::convert::Infallible);
-
-/// Who decides a single request: the gateway's controller where the gateway
-/// runs an engine and is under a controller it has not left, else the
-/// gateway itself.
-///
-/// It reads the registry's engine once, as [`select_single`] does, and the
-/// controller's cell under an engine alone. So a classic placement reads
-/// nothing more than it did, and one under an engine reads one word more.
-///
-/// A route calls this in its own frame and awaits in the asked arm alone.
-/// No function here awaits over both arms: every request would build and
-/// poll its future, also where no controller is asked.
-#[inline(always)]
-pub(crate) fn decider(policies: &PolicyRegistry) -> Decider {
-    OwnPlacer(policies.engine()).decider(policies)
-}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Asking {

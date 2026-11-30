@@ -377,9 +377,9 @@ impl Router {
     /// placement's way builds nothing for the call.
     ///
     /// `own` is the gateway's own placer, as the route was handed it where
-    /// it learned that no controller decides the request
-    /// ([`placement::decider`]). A gateway under a controller asks it
-    /// instead ([`Self::ask_worker`]).
+    /// it learned that no controller decides the request: with no engine,
+    /// or by the placer's own read ([`placement::OwnPlacer::decider`]). A
+    /// gateway under a controller asks it instead ([`Self::ask_worker`]).
     #[inline(always)]
     fn select_worker_for_model(
         &self,
@@ -788,12 +788,19 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
-        let selected = match placement::decider(&self.policy_registry) {
-            placement::Decider::Here(own) => self.select_worker_for_attempt(attempt, own),
-            // A gateway under a controller asks it, and waits for its
-            // answer here and nowhere else.
-            placement::Decider::Controller(asking) => {
-                self.ask_worker_for_attempt(attempt, &asking).await
+        // Who decides is read under an engine alone: a classic gateway has
+        // no controller, and its request reads nothing for one.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_worker_for_attempt(attempt, own)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => self.select_worker_for_attempt(attempt, own),
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    self.ask_worker_for_attempt(attempt, &asking).await
+                }
             }
         };
         let placed = match self.selected_or_refusal(attempt.model_id, selected) {
@@ -2848,16 +2855,23 @@ impl Router {
         };
         // No body is parsed on this path: nothing is stated.
         let stated = placement::Stated::nothing;
-        let selected = match placement::decider(&self.policy_registry) {
-            placement::Decider::Here(own) => {
-                self.select_worker_for_model(own, model_id, inputs, stated)
-            }
-            // A gateway under a controller asks it, and waits for its
-            // answer here and nowhere else.
-            placement::Decider::Controller(asking) => {
-                let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-                let ask = self.ask_worker(&asking, model_id, &inputs, stated());
-                ask.await.place(workers, policies, model_id, inputs)
+        // Who decides is read under an engine alone, as the typed route
+        // reads it.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_worker_for_model(own, model_id, inputs, stated)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => {
+                    self.select_worker_for_model(own, model_id, inputs, stated)
+                }
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+                    let ask = self.ask_worker(&asking, model_id, &inputs, stated());
+                    ask.await.place(workers, policies, model_id, inputs)
+                }
             }
         };
         // A miss is answered on the buffered path, which asks the placement
@@ -4426,7 +4440,8 @@ mod tests {
     /// The own placer of `router`, as its routes are handed it: no
     /// controller stands behind a router of these cases.
     fn own_placer(router: &Router) -> placement::OwnPlacer {
-        match placement::decider(&router.policy_registry) {
+        let own = placement::OwnPlacer(router.policy_registry.engine());
+        match own.decider(&router.policy_registry) {
             placement::Decider::Here(own) => own,
             placement::Decider::Controller(_) => panic!("no controller is asked"),
         }

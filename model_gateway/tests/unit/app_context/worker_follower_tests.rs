@@ -1413,7 +1413,8 @@ async fn placed_by_the_controller(app: &AppContext) -> bool {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
     let stated = Stated::nothing;
-    let placed = match placement::decider(policies) {
+    let own = placement::OwnPlacer(policies.engine());
+    let placed = match own.decider(policies) {
         placement::Decider::Here(own) => {
             own.select_single(workers, policies, MODEL, pool, None, inputs, stated)
         }
