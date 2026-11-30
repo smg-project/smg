@@ -1500,7 +1500,8 @@ pub(crate) mod tests {
     /// or bytes that form no character) costs each token about its own
     /// bytes, through the decoder itself, a sequence and the stop decoder:
     /// the bytes handed to UTF-8 validation stay within four times the
-    /// bytes of the tokens, where every token had the whole run read again.
+    /// bytes of the tokens, where every token had the whole run read again,
+    /// and above zero, so each of the three is shown to count its work here.
     #[test]
     fn a_withheld_run_costs_each_token_its_own_bytes() {
         use crate::{sequence::Sequence, StopSequenceConfig, StopSequenceDecoder};
@@ -1548,8 +1549,8 @@ pub(crate) mod tests {
                 let work = validated_bytes() - before;
                 assert_eq!(out, text, "{name}, {tokens} tokens");
                 assert!(
-                    work <= bound,
-                    "{name}, {tokens} tokens: the decoder validated {work} bytes, above {bound}"
+                    work > 0 && work <= bound,
+                    "{name}, {tokens} tokens: the decoder validated {work} bytes, not within 1 to {bound}"
                 );
 
                 out.clear();
@@ -1562,8 +1563,8 @@ pub(crate) mod tests {
                 let work = validated_bytes() - before;
                 assert_eq!(out, text, "{name}, {tokens} tokens");
                 assert!(
-                    work <= bound,
-                    "{name}, {tokens} tokens: the sequence validated {work} bytes, above {bound}"
+                    work > 0 && work <= bound,
+                    "{name}, {tokens} tokens: the sequence validated {work} bytes, not within 1 to {bound}"
                 );
 
                 out.clear();
@@ -1580,8 +1581,8 @@ pub(crate) mod tests {
                 let work = validated_bytes() - before;
                 assert_eq!(out, text, "{name}, {tokens} tokens");
                 assert!(
-                    work <= bound,
-                    "{name}, {tokens} tokens: the stop decoder validated {work} bytes, above {bound}"
+                    work > 0 && work <= bound,
+                    "{name}, {tokens} tokens: the stop decoder validated {work} bytes, not within 1 to {bound}"
                 );
             }
         }
