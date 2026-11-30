@@ -152,14 +152,19 @@ fn cleaning_a_history_with_no_tool_output_allocates_nothing() {
 }
 
 /// A history whose outputs all have their calls keeps every item: the cleanup
-/// allocates the set of the borrowed call ids and one mask, and copies no id.
+/// allocates the set of the borrowed call ids and nothing else: it builds no
+/// mask and copies no id.
 #[test]
 fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
     let items: Vec<ResponseInputOutputItem> =
         serde_json::from_value(history(64, true)).expect("the items deserialize");
     let before = serde_json::to_value(&items).expect("the items serialize");
     // What a set of 64 borrowed ids allocates as it grows, read here so that
-    // the pin does not rest on the growth rule of the hash table.
+    // the pin does not rest on the growth rule of the hash table. The filter
+    // removes nothing: it keeps the lower size hint of the iterator at zero,
+    // as the `filter_map` of the cleanup does, so that this set grows step by
+    // step like the set of the cleanup. Without it the set would reserve its
+    // room in one allocation and the two counts would differ.
     let ids: Vec<String> = (0..64).map(call_id).collect();
     let (set, set_calls) = allocations_during(|| {
         ids.iter()
@@ -177,8 +182,7 @@ fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
         before
     );
     assert_eq!(
-        calls,
-        set_calls + 1,
-        "the set of the borrowed ids and one mask: no id is copied"
+        calls, set_calls,
+        "the set of the borrowed ids alone: no mask is built and no id is copied"
     );
 }

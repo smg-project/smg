@@ -5532,7 +5532,8 @@ pub fn normalize_input_item(item: ResponseInputOutputItem) -> ResponseInputOutpu
 /// asked for). Every other item keeps its place.
 ///
 /// The test borrows the call ids, and a history with nothing to remove comes
-/// back as the vector it came in: no id is copied.
+/// back as the vector it came in: no id is copied, and the mask of what stays
+/// is built only where an output goes.
 pub fn without_outputs_of_missing_calls(
     items: Vec<ResponseInputOutputItem>,
 ) -> Vec<ResponseInputOutputItem> {
@@ -5540,16 +5541,16 @@ pub fn without_outputs_of_missing_calls(
         return items;
     }
     let calls: HashSet<&str> = items.iter().filter_map(tool_call_id).collect();
-    let stays: Vec<bool> = items
-        .iter()
-        .map(|item| tool_output_call_id(item).is_none_or(|call_id| calls.contains(call_id)))
-        .collect();
-    if !stays.contains(&false) {
+    let stays = |item: &ResponseInputOutputItem| {
+        tool_output_call_id(item).is_none_or(|call_id| calls.contains(call_id))
+    };
+    if items.iter().all(&stays) {
         return items;
     }
+    let mask: Vec<bool> = items.iter().map(stays).collect();
     items
         .into_iter()
-        .zip(stays)
+        .zip(mask)
         .filter_map(|(item, stays)| stays.then_some(item))
         .collect()
 }
