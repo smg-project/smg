@@ -505,6 +505,9 @@ let placement = asked.place(&request)?;
 **What the host decides itself.**
 
 - The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
+- `Asked::unavailable` says why no answer came, and is read ahead of `place`. It answers the link's own `DecisionUnavailable`, a record that may grow.
+- Its causes: a late answer, an ended session or none, the controller's refusal under its code, a request the link did not send.
+- It answers `None` for an answer that is held, and for a request the call does not ask.
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
@@ -541,6 +544,7 @@ placement.decode_placed(asked, &request)?;
 
 - The frame did not leave, the controller refused the call, or its decision placed nobody. The decode then stands chosen again, and its send books it.
 - The frame left and no answer was read, or none of the answer's decodes holds. The side is then given up: the send says nothing, and the controller counts no request on that worker.
+- A session that ends under the call gives the side up too. Its frame may not have left: the link cannot say which.
 - A `DecodeAsked` that is dropped unplaced gives the side up the same way. Another placement refuses it by name, and it is then dropped.
 - The order is `decode_again`'s, for the two halves together. On a pair's sides, a prefill's end still waits for the decode side's send, for a side given up too. One that comes behind that send is said when it comes.
 

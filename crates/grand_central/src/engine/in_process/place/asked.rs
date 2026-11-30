@@ -35,7 +35,9 @@
 //!
 //! **What the host decides itself.** A request the controller gave no
 //! answer for, whatever the cause, and one none of whose targets holds. A
-//! controller's shed and its queue are the request's answer.
+//! controller's shed and its queue are the request's answer. A host reads
+//! the cause of a missing answer ahead of the second half
+//! ([`Asked::unavailable`]).
 
 use std::{
     fmt,
@@ -51,6 +53,7 @@ use smg_worker::{identity::basic::Worker, registry::Generation};
 
 use super::{picked, ready, sendable, target, Made, PlaceRequest, Unplaced};
 use crate::{
+    document::spec::AppliedSpec,
     engine::{
         decision::{Decision, Pick, Target},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
@@ -62,7 +65,7 @@ use crate::{
         view::{fingerprint, WorkerId},
     },
     service::{
-        client::{reads_demands, wire, Link},
+        client::{reads_demands, wire, DecisionUnavailable, Link},
         controller::MAX_REQUEST_ID,
         proto,
     },
@@ -91,14 +94,22 @@ pub struct Asked<'k, G> {
     engine: &'static InProcess,
     /// The holder of the host's worker objects, by their records' ids.
     objects: &'k Objects<G>,
-    /// The controller's decision, held. None where the controller gave no
-    /// answer, and for a request that was not asked.
-    answer: Option<Box<DecisionGuard<&'static InProcess>>>,
-    /// Where the answer puts an encode request's items, as the frame said
-    /// it beside the decision: read against the items of the request
-    /// stated again ([`encoders_hold`]).
-    beside: Option<proto::EncodePlaced>,
+    /// The controller's answer, held ([`Held`]). Else why there is none,
+    /// where the controller was asked or was to be
+    /// ([`Self::unavailable`]), and no cause for a request the call asks
+    /// no controller of. The cause stands in the answer's place: the
+    /// value is one word larger for it, and nothing is allocated.
+    answer: Result<Held, Option<DecisionUnavailable>>,
 }
+
+/// A controller's answer as [`Asked`] holds it: the decision, and where
+/// the answer puts an encode request's items, as the frame said it beside
+/// the decision. That is read against the items of the request stated
+/// again ([`encoders_hold`]).
+type Held = (
+    Box<DecisionGuard<&'static InProcess>>,
+    Option<proto::EncodePlaced>,
+);
 
 impl<G> fmt::Debug for Asked<'_, G> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -167,6 +178,14 @@ impl InProcess {
     /// behind it leaves that request to the host's engine. Neither changes
     /// how an answer is read.
     ///
+    /// Why a request has no answer is kept in the value the future
+    /// answers, as the link said it ([`Asked::unavailable`]): the ask's
+    /// own cause, or the one that kept its frame from leaving. A request
+    /// the call does not ask by its own rule states none, whatever the
+    /// link's state. So an encode request with items whose frame cannot
+    /// leave is read for one thing more, under a document that names a
+    /// target source: the number it names its worker by.
+    ///
     /// The route's own rule ([`PlaceRequest::admits`]), the request's ring
     /// and its prompt's entry in a lent tree cross in no frame. Neither
     /// does what a pair's host states beside its lists ([`PairLists`]):
@@ -186,34 +205,39 @@ impl InProcess {
         let ask = frame(self, link, objects, request, wait, None);
         let ask = ask.map(|frame| (frame, Instant::now()));
         async move {
-            let mut beside = None;
             let answer = match ask {
-                Some((frame, now)) => {
+                Ok((frame, now)) => {
                     // Where an encode request's items go is kept as told:
                     // it is read against the items stated again.
+                    let mut beside = None;
                     let held = DecisionGuard::answered(link, frame, now, wait, |told, _| {
                         beside = told.cloned();
                         Ok(())
                     });
-                    // Why there is no answer changes nothing: the host's
-                    // engine decides the request.
-                    held.await.ok().map(Box::new)
+                    // Why there is no answer changes nothing of the
+                    // placing: the host's engine decides the request. The
+                    // cause is kept as the link said it, for its holder.
+                    match held.await {
+                        Ok(held) => Ok((Box::new(held), beside)),
+                        Err(cause) => Err(Some(cause)),
+                    }
                 }
-                None => None,
+                Err(unasked) => Err(unasked),
             };
             Asked {
                 engine: self,
                 objects,
                 answer,
-                beside,
             }
         }
     }
 }
 
 /// The frame `request` is asked by over `link`, with the block hashes left
-/// out of it ([`wire::request`]), and none for a request that is not asked
-/// ([`InProcess::place_asked`]). The request is made once, under the
+/// out of it ([`wire::request`]). A request that is not asked has none
+/// ([`InProcess::place_asked`]): the error is why, where a controller was
+/// to be asked ([`Asked::unavailable`]), and no cause where the call asks
+/// no controller of such a request. The request is made once, under the
 /// document in force, with every block its document reads hashed here: a
 /// controller reads no tree its asker lends.
 fn frame<G: Generation>(
@@ -223,7 +247,7 @@ fn frame<G: Generation>(
     request: &PlaceRequest<'_>,
     wait: Duration,
     decode_of: Option<LeaseId>,
-) -> Option<(proto::DecideRequest, usize)> {
+) -> Result<(proto::DecideRequest, usize), Option<DecisionUnavailable>> {
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
         WorkerLists::Pair(pair) => [Some(pair.prefill), Some(pair.decode), None],
@@ -231,7 +255,7 @@ fn frame<G: Generation>(
             let pair = three.pair;
             [Some(pair.prefill), Some(pair.decode), Some(three.encoders)]
         }
-        WorkerLists::None => return None,
+        WorkerLists::None => return Err(None),
     };
     // Items over other lists than an encode request's three are the
     // engine's own call's to decline. A decode call is a pair's: it states
@@ -244,32 +268,47 @@ fn frame<G: Generation>(
         Some(_) => lists[1].is_none() || !reads_demands(link.welcome().protocol),
         None => request.encode.is_some() && lists[2].is_none(),
     };
+    // The call's own rule states no cause, whatever the link's state.
+    if declined {
+        return Err(None);
+    }
     // A wait past the field's range is the longest the field states.
     let budget_micros = u32::try_from(wait.as_micros()).unwrap_or(u32::MAX);
     // Ahead of the making: a request that is not asked is made once, in
-    // its own engine's call. What the handle refuses of a request is known
-    // of the wait and of the request's demands, before anything is made.
-    let link_takes = || {
+    // its own engine's call. What the link and the handle refuse of a
+    // request is known of the session, of the wait and of the request's
+    // demands, before anything is made.
+    let refused = if link.stands() {
         let demands = request.demands;
-        DecisionGuard::<&'static InProcess>::sendable_stating(link, budget_micros, demands)
+        DecisionGuard::<&'static InProcess>::sendable_stating(link, budget_micros, demands).err()
+    } else {
+        Some(DecisionUnavailable::Ended)
     };
-    if declined || !link.stands() || link_takes().is_err() {
-        return None;
+    // Whether a binding names a target source was decided when the
+    // document was applied: under one that names none, no header is read.
+    let names = |spec: &AppliedSpec| {
+        let named = spec.names_target().then(|| target::number(spec, request));
+        named.flatten()
+    };
+    // No frame of an encode request states the number: the host's engine
+    // holds the pair of one that names its worker to that worker.
+    let items = request.encode.filter(|_| decode_of.is_none());
+    if let Some(cause) = refused {
+        // The call's own rule states no cause here either, and this one is
+        // told under the document alone: a request with items is read for
+        // the number it names its worker by, and no other for anything.
+        let by_rule = items.is_some() && {
+            let document = engine.in_force();
+            names(&engine.under(&document).document.spec).is_some()
+        };
+        return Err((!by_rule).then_some(cause));
     }
     let digest: [u8; 8];
     let document = engine.in_force();
     let spec = &engine.under(&document).document.spec;
-    // Whether a binding names a target source was decided when the
-    // document was applied: under one that names none, no header is read.
-    let named = spec
-        .names_target()
-        .then(|| target::number(spec, request))
-        .flatten();
-    // No frame of an encode request states the number: the host's engine
-    // holds the pair of one that names its worker to that worker.
-    let items = request.encode.filter(|_| decode_of.is_none());
+    let named = names(spec);
     if named.is_some() && items.is_some() {
-        return None;
+        return Err(None);
     }
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
@@ -311,7 +350,7 @@ fn frame<G: Generation>(
                 stated.constraints.decode_later && reads_demands(link.welcome().protocol);
         }
     }
-    Some((asked, left_out))
+    Ok((asked, left_out))
 }
 
 /// The workers of `lists` among `tried`, each by the id of its record as
@@ -523,6 +562,42 @@ fn encoders_hold<G: Generation>(
 }
 
 impl<G: Generation> Asked<'_, G> {
+    /// Why the controller gave no answer to place the request by. `None`
+    /// where an answer is held: a pick, the controller's shed or its
+    /// queue. `None` too for a request the call asks no controller of by
+    /// its own rule ([`InProcess::place_asked`]), whatever the link's
+    /// state. It is read ahead of [`Self::place`], which takes the value
+    /// whole: the host's engine decides such a request itself, whatever
+    /// the cause, and a host that counts or logs the cause reads it here.
+    ///
+    /// The record is the link's own, and it may grow
+    /// ([`DecisionUnavailable`]). This call answers:
+    ///
+    /// - [`DecisionUnavailable::Late`]: no answer came within the wait. A
+    ///   wait below one microsecond is no time a frame states: nothing of
+    ///   such a request is sent;
+    /// - [`DecisionUnavailable::Ended`]: no session stood on the link when
+    ///   the request was stated, and nothing was sent; or the session
+    ///   ended under the ask. [`Link::ended`] tells why the last one ended;
+    /// - [`DecisionUnavailable::Busy`]: the controller left the request to
+    ///   its host, under its reason's code and with the wait it names;
+    /// - [`DecisionUnavailable::NoCredit`] and
+    ///   [`DecisionUnavailable::InFlight`]: the link sent nothing, for a
+    ///   stream with no credit or an ask in flight under the same id;
+    /// - [`DecisionUnavailable::Unsent`]: the request could not be sent, as
+    ///   one whose hard demand the session's protocol does not state, or
+    ///   its answer could not be read.
+    ///
+    /// An answer none of whose targets holds is an answer too: it states
+    /// no cause here, and [`Self::place`] gives it up.
+    ///
+    /// The cause stands in the answer's place: keeping it allocates
+    /// nothing, and an answered request holds none.
+    #[must_use]
+    pub fn unavailable(&self) -> Option<&DecisionUnavailable> {
+        self.answer.as_ref().err().and_then(Option::as_ref)
+    }
+
     /// Places the request the controller was asked about: the second half
     /// of the call [`InProcess::place_asked`] began. `request` is the
     /// request stated again, over its lists as they stand now, and
@@ -578,9 +653,8 @@ impl<G: Generation> Asked<'_, G> {
             engine,
             objects,
             answer,
-            beside,
         } = self;
-        let Some(mut held) = answer else {
+        let Ok((mut held, beside)) = answer else {
             return engine.place(request);
         };
         let no_item = |taken| (taken, Encoders::default());
@@ -699,7 +773,9 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
             Ok(call) => call,
             Err(refused) => return Self::refused(objects, Some(refused)),
         };
-        let ask = frame(engine, &link, objects, request, wait, Some(lease));
+        // Why a decode call's frame is not written is read by nobody: the
+        // first decision's decode stands.
+        let ask = frame(engine, &link, objects, request, wait, Some(lease)).ok();
         Self {
             objects,
             over: Some((link, lease)),

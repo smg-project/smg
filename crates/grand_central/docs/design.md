@@ -4442,7 +4442,9 @@ and is read of the answer's targets the same way: the places a side may take, th
 gateway's vetoes, its pair classes and its admission. An encode request is its pair's one ask and
 states its items. Each item's encoder is read against the gateway's own word of its encoders the
 same way. No frame of an encode request states the number a request names its worker by: the
-gateway's own engine decides such a request.
+gateway's own engine decides such a request. The gateway reads why no answer came, ahead of the
+second half (`Asked::unavailable`): the link's own record of the cause. No series counts by it
+yet.
 
 ## 12. User stages **[partly]**
 

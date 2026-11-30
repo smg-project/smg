@@ -1302,9 +1302,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///   Where none is admitted, the side the call issued is released by
     ///   name, which ends it in the controller's file: the side is given
     ///   up, and a send of the first decision's decode says nothing.
-    /// - No answer read for a frame that left: an issue may stand under a
-    ///   pick the host never read, and a send would name a target of it.
-    ///   The side is given up with no word.
+    /// - No answer read for a frame that left, or for one whose session
+    ///   ended under the call: an issue may stand under a pick the host
+    ///   never read, and a send would name a target of it. The side is
+    ///   given up with no word.
     ///
     /// A side given up stays out of its chosen state, as it stood between
     /// the halves: no call asks it again, and its prefill's last word
@@ -1392,7 +1393,8 @@ pub(crate) enum DecodeAnswer {
     /// No issue stands: the frame did not leave, the controller refused
     /// the call, or its decision picked nobody and is kept here.
     Kept(Option<Decision>),
-    /// The frame left and no answer was read: an issue may stand.
+    /// The frame left and no answer was read, or its session ended under
+    /// the call: an issue may stand.
     Lost,
     /// A pick, issued under the lease the call named.
     Picked(DecideOutcome),
@@ -1405,7 +1407,8 @@ impl DecodeAnswer {
     /// An answer that cannot be read as a decode call's gives back the
     /// decode side alone, as late, and never the whole lease. Where the
     /// link cannot say whether the frame left, it is read as one that
-    /// left.
+    /// left: a session that ended under the call, ahead of the frame's
+    /// queueing or behind it.
     pub(crate) async fn of(
         link: &Link,
         (asked, left_out): (proto::DecideRequest, usize),

@@ -442,7 +442,10 @@ impl PlacementSide {
     /// refused by name with no decision made, so the host states no request
     /// again and sends the decode it holds. A leased pair's is read under
     /// the pair's lock, as that call is. A pair with no lease holds no
-    /// lock, and answers `false`.
+    /// lock, and answers `false`. On a side of a placement a controller's
+    /// answer made, the call is the side's two halves (`decode_asked`, then
+    /// `decode_placed`): [`Self::decode_again`] refuses it by name where
+    /// this answers `true`.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         match &self.kept {

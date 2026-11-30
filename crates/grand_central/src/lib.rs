@@ -103,7 +103,8 @@
 //!   `engine::Asked::place`): a single request, a pair or an encode
 //!   request asked over the host's link and placed on the host's own
 //!   worker objects, and decided by the host's own engine where the
-//!   controller gives no answer. A pair's decode asked again behind its
+//!   controller gives no answer, for a cause the host reads
+//!   (`engine::Asked::unavailable`). A pair's decode asked again behind its
 //!   prefill stands in the same two halves
 //!   (`tracking::Placement::decode_asked`, then `decode_placed`).
 //! - Behind the same feature, the watcher (`watcher`): a gateway's copy of

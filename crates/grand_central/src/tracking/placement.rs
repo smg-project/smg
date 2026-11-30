@@ -618,7 +618,9 @@ impl Placement<'_> {
     ///   decodes holds: the side is given up, and what the answer issued
     ///   is released by name. The send says nothing, and the controller
     ///   counts no request on that worker. [`Self::decode_chosen`] answers
-    ///   `false` from here, and a second first half is refused.
+    ///   `false` from here, and a second first half is refused. A session
+    ///   that ends under the call gives the side up too, though its frame
+    ///   may not have left: the link cannot say which.
     ///
     /// **The order** is [`Self::decode_again`]'s, for the two halves
     /// together: both stand between the prefill's send and its end. Where
