@@ -18,7 +18,13 @@
 //!   making, or where the lookup of the request's holders reads the list
 //!   when no stage reads it itself ([`Made::hashed_whole`]), and never for
 //!   a request a place answers ([`RequestMaker::plain`]): such a request is
-//!   not made at all.
+//!   not made at all. Nor are they hashed for a pair each side of which is
+//!   decided inside a token tree its host lends ([`pair::ask`]).
+//!
+//! A plain request of a place whose whole decision reads of a request its
+//! seed and the instant alone is not made either. That decision runs over
+//! the request's bare facts ([`Made::bare`]), under a seed drawn as a
+//! making draws it.
 //!
 //! One thing of the request the engine does not make: the prompt's entry in
 //! a tree or a placement map its caller lends. The caller names it
@@ -101,6 +107,7 @@ pub use self::asked::{Asked, DecodeAsked};
 use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
+    single::Ahead,
     InProcess, LendsLists, Loaded, WorkerLists,
 };
 use crate::{
@@ -723,6 +730,13 @@ pub(super) struct Made<'r, 'a> {
     /// ([`RequestMaker::prompt_chars`]). A call says it ([`Made::asked`]).
     /// False outside one: the decode entry leases no plain pick.
     sized: bool,
+    /// Whether each side of the request's pair may be decided inside a
+    /// token tree its host lends, as the two lists' words said where the
+    /// call asked ([`pair::ask`]): a request of token ids that states its
+    /// entry is then made with no block hashed ([`Self::leaves_hashes`]).
+    /// False for every other request, and under a document whose making
+    /// leaves no list out.
+    side_trees: bool,
     /// The number a pair's request names its decode by, where the decision
     /// counts it behind the prefill it picks ([`Call::named_decode`]): the
     /// request made states it ([`Constraints::target_worker`]). `None` for
@@ -820,6 +834,7 @@ impl<'r, 'a> Made<'r, 'a> {
             encoders: RefCell::new(Answered(Vec::new())),
             decode_alone: false,
             sized: false,
+            side_trees: false,
             named_decode: None,
         }
     }
@@ -875,6 +890,44 @@ impl<'r, 'a> Made<'r, 'a> {
         plain_of(self.request, self.missed, None).map(|plain| (plain, places))
     }
 
+    /// The bare facts of the plain request `plain` was read of, under
+    /// `seed`: what a making states ([`RequestMaker::make`]) of the facts
+    /// a whole decision reads where no stage of its profile reads a
+    /// request beside its seed and the instant, and its binding asks
+    /// nothing beside the profile
+    /// ([`AloneAsks::Bare`](crate::engine::framework::AloneAsks::Bare)).
+    /// These are the model and the phase, which name the binding, the seed,
+    /// the budget, and what a lease states of a request: the size `plain`
+    /// states and the two lengths of its text. The id is the request's own,
+    /// which a kept decision is found by.
+    ///
+    /// Every other fact stands at its default, as a making under such a
+    /// place's binding states the keys: it names no source, so the request
+    /// has no routing value and no client's value. No header is read, no
+    /// block is hashed and the lender of a ring is asked nothing. A plain
+    /// request states no constraint, so none is stated here.
+    ///
+    /// The seed is its caller's to draw, by the function a making draws it
+    /// with ([`fresh_seed`]).
+    pub(super) fn bare(&self, plain: Plain, seed: u64) -> Request<'a> {
+        let request = self.request;
+        let facts = RequestFacts {
+            model: request.model,
+            phase: plain.phase,
+            budget_micros: self.budget_micros,
+            seed,
+            prompt_tokens: plain.prompt_tokens,
+            prompt_chars: self.prompt_chars(),
+            prompt_bytes: self.prompt_bytes(),
+            ..RequestFacts::default()
+        };
+        Request {
+            id: request.request_id.map_or(&[], str::as_bytes),
+            facts,
+            constraints: Constraints::default(),
+        }
+    }
+
     /// Whether the request's call reads the first target of this ask's
     /// decision and no other: the call's first ask, of a request that
     /// states no rule of its route. The call sends to that target or gives
@@ -920,10 +973,30 @@ impl<'r, 'a> Made<'r, 'a> {
     /// of a prompt of more token ids, or of more bytes of text, than a
     /// request's size counts may be what sizes it. The asks of a call
     /// answer alike: its decisions are one document's.
+    ///
+    /// A pair's request leaves the list too where each of its two lists
+    /// says that its side may be decided inside a token tree its host lends
+    /// ([`Self::walks_its_sides`]): a side that walks its tree reads none of
+    /// the list, and a side that walks none after all asks for it as that
+    /// lookup does ([`super::overlap::decide_in_trees`]). A list's word may
+    /// turn to yes between two asks of a call. The call's one value of the
+    /// prompt's blocks stands as its first making left it, and a request
+    /// whose facts hold the list asks for none.
     fn leaves_hashes(&self, spec: &AppliedSpec) -> bool {
-        self.sized_with_no_list()
+        (self.sized_with_no_list() || self.walks_its_sides())
             && self.request.prompt.entry.is_some()
             && spec.hashes_named_alone()
+    }
+
+    /// Whether the request is a pair's each side of which may walk its
+    /// tree: both lists' words said yes at its ask ([`Self::side_trees`]),
+    /// and its prompt is of token ids a request's size counts. Token ids
+    /// alone are walked: a pair's request of text reads the list in its
+    /// columns. And a prompt of more ids than a request's size counts may
+    /// be sized by its list, as a single request's.
+    fn walks_its_sides(&self) -> bool {
+        let counted = |tokens: &[u32]| u32::try_from(tokens.len()).is_ok();
+        self.side_trees && self.request.prompt.tokens.is_some_and(counted)
     }
 
     /// Whether the request's making hashes no block that no stage reads:
@@ -961,7 +1034,8 @@ impl<'r, 'a> Made<'r, 'a> {
 
     /// The prompt's block hashes as deep as `spec` reads them, for the
     /// lookup of a request whose making left them out
-    /// ([`Self::leaves_hashes`]), on a road that reads the list: hashed at
+    /// ([`Self::leaves_hashes`]), on a road that reads the list, and for a
+    /// pair's side that walks no tree: hashed at
     /// the call's first such ask, by the block size its making read. `None`
     /// for a request hashed at its making: its facts hold the list. `None`
     /// too under a document that reads no block: there is no list.
@@ -1842,11 +1916,9 @@ pub enum Unplaced {
         /// the rule took no worker of: the prefill side where the rule
         /// refuses the named prefill, whatever it would say of the
         /// decodes, and the decode side where it takes that prefill and
-        /// no decode. An encode request the pass is laid for answers
-        /// the shed under the rule's name on no side. Its first
-        /// decision's shed with no endpoint keeps its side, and so does
-        /// one made where no prefill of the lists pairs with a decode:
-        /// the rule is not asked behind either.
+        /// no decode. A first decision's shed with no endpoint made where
+        /// no prefill of the lists pairs with a decode keeps its side: the
+        /// rule is not asked behind it.
         /// `None` too under the budget, and for what the call does not
         /// place.
         side: Option<PairSide>,
@@ -1865,10 +1937,7 @@ pub enum Unplaced {
     /// refused: its caller waits for a prefill's room and places it again.
     /// A rule the request states is asked before the call answers this:
     /// at the count of a request that names its worker, and else behind
-    /// the call's first decision. An encode request the pass is laid for
-    /// that names no worker is the exception: where its first decision
-    /// says the wait, it is answered this with the rule asked of no
-    /// worker.
+    /// the call's first decision.
     /// Outside that default, a prefill at its limit with no open partner
     /// makes no request wait: a request with no other prefill is answered
     /// its shed. A document with no capacity filter never answers this.
@@ -2319,8 +2388,8 @@ enum Named {
     /// Its prefill alone: the decode is each decision's pick. The pair is
     /// held to that worker's place, and its call asks again as any pair's
     /// does. Where the route's rule then takes no worker of a list, the
-    /// call's shed names that list's side, the named prefill's first, and
-    /// none for a request the encode pass is laid for ([`pair::again`]).
+    /// call's shed names that list's side, the named prefill's first
+    /// ([`pair::again`]).
     Prefill,
     /// Both workers. Such a pair stands on one pair of places: a decision
     /// of it books the decode with its prefill under every document, and
@@ -2629,7 +2698,7 @@ fn place_ahead<'a>(
             |_, _| true,
         ))
     });
-    let Some(pick) = pick.map_err(Unplaced::Refused)? else {
+    let Ahead::Place(pick) = pick.map_err(Unplaced::Refused)? else {
         return behind_pick(engine, request, list, began);
     };
     let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
@@ -3004,15 +3073,10 @@ impl InProcess {
     /// budget. Behind the first of them, and behind a first decision that
     /// sheds the request as saturated over a list of its pair, the rule
     /// is asked of the pair's two lists, and the later decisions are
-    /// made among the workers it takes on each, as a pair's are. A
-    /// request with no item whose decode is held to no images is its
-    /// pair's alone: its first shed with no endpoint goes to the rule as
-    /// a pair's does, and so does the wait its first decision says. One
-    /// that states an item, or holds its decode to
-    /// the ones that take images, keeps such a shed and that wait, and
-    /// its pair's
-    /// decision asks no question of a shed: it is answered as it was
-    /// before the question stood. A shed made for the encoders
+    /// made among the workers it takes on each, as a pair's are. Its
+    /// first shed with no endpoint for a side of its pair goes to the
+    /// rule as a pair's does, with an item and with none, and so does
+    /// the wait its first decision says. A shed made for the encoders
     /// stands, and no rule is asked behind it: the rule narrows nothing of
     /// them. An encoder is read by its state alone:
     /// the route's rule is asked of the pair's two workers and of its two
@@ -3174,32 +3238,43 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        let own = self.under(&document);
-        match request.lists {
-            // Whether a binding names a target source was decided when the
-            // document was applied: under one that names none, a request
-            // pays this test and no read of a header.
-            WorkerLists::Pair(ref lists) if own.document.spec.names_target() => {
-                target::pair(own, request, lists, None)
-            }
-            WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut Call::default()),
-            // What a single request over a list is asked first was decided
-            // where the document was put in force: a request pays this one
-            // test of it.
-            WorkerLists::Single(list) => match own.document.single_first {
-                SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
-                SingleFirst::Place => place_ahead(own, request, list),
-                SingleFirst::Target => target::single(own, request, list),
-            },
-            WorkerLists::None => single(own, request, None, &mut Call::default()),
-            // A pair's lists and an encode request's are read where the
-            // request holds them: a copy of either here costs every request
-            // a larger frame.
-            WorkerLists::Encode(ref lists) if own.document.spec.names_target() => {
-                target::encode(own, request, lists)
-            }
-            WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
+        placed_under(self.under(&document), request)
+    }
+}
+
+/// [`InProcess::place`] under the document `own` reads: the one in force,
+/// or the one that document holds for the profile a request names
+/// ([`InProcess::place_overriding`]).
+#[inline(always)]
+fn placed_under<'a>(
+    own: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+) -> Result<Placement<'a>, Unplaced> {
+    match request.lists {
+        // Whether a binding names a target source was decided when the
+        // document was applied: under one that names none, a request
+        // pays this test and no read of a header.
+        WorkerLists::Pair(ref lists) if own.document.spec.names_target() => {
+            target::pair(own, request, lists, None)
         }
+        WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut Call::default()),
+        // What a single request over a list is asked first was decided
+        // where the document was put in force: a request pays this one
+        // test of it. A document held for a profile a request names says
+        // its own.
+        WorkerLists::Single(list) => match own.document.single_first {
+            SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
+            SingleFirst::Place => place_ahead(own, request, list),
+            SingleFirst::Target => target::single(own, request, list),
+        },
+        WorkerLists::None => single(own, request, None, &mut Call::default()),
+        // A pair's lists and an encode request's are read where the
+        // request holds them: a copy of either here costs every request
+        // a larger frame.
+        WorkerLists::Encode(ref lists) if own.document.spec.names_target() => {
+            target::encode(own, request, lists)
+        }
+        WorkerLists::Encode(ref lists) => encode::three(own, request, lists),
     }
 }
 

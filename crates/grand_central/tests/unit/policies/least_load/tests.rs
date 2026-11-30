@@ -7,7 +7,7 @@ use crate::{
     stages::{
         pickers::{target_of, Best},
         scorers::{
-            tests::{candidate, kept, report},
+            tests::{candidate, kept, report, unlike_the_default},
             SessionAffinity,
         },
     },
@@ -961,4 +961,43 @@ fn the_affinity_scorers_read_the_rows_facts() {
     assert_eq!(scores, [0.0, 1.0]);
     assert!(SessionAffinity.needs().headers);
     assert!(LeastLoad::new(0.15, 1024, 2000.0).needs().loads);
+}
+
+/// The scorer costs the rows it is handed: their reports, their counts in
+/// flight and the work it holds on each since its report. Of the request
+/// it scores for it reads the decision's instant and no other fact, and it
+/// says so ([`Scorer::reads_request`]). So two requests of one instant
+/// that differ in every other fact are scored alike through both of its
+/// entries, over rows that report, a row that holds a credit and a row
+/// that reports nothing.
+#[test]
+fn least_load_scores_by_no_fact_of_the_request_but_the_instant() {
+    const NOW: u64 = 5_000;
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    assert!(!ll.reads_request());
+    let mut pool = [candidate(0, 2), candidate(1, 0), candidate(2, 1)];
+    pool[0].load = Some(report(1, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    pool[1].load = Some(report(0, 4096));
+    pool[1].load_sampled_at_micros = 1_000;
+    send_to(&ll, &pool[0], 2_000, 8_192);
+    assert_eq!(ll.held(pool[0].id), 1);
+
+    let plain = RequestFacts {
+        seed: 7,
+        now_micros: NOW,
+        ..RequestFacts::default()
+    };
+    let unlike = unlike_the_default(7, NOW);
+    let scored = |facts: &RequestFacts<'_>| {
+        let mut scores = [0.0f32; 3];
+        let band = ll.score(facts, &pool, &kept(3), &mut scores);
+        let mut front = [0.0f32; 1];
+        let asked = ll.score_front(facts, &pool, &kept(3), &[1], &mut front);
+        (band, scores, asked, front)
+    };
+    let (band, scores, asked, front) = scored(&plain);
+    assert_eq!((band, scores, asked, front), scored(&unlike));
+    // The rows are told apart: the costs are no one level.
+    assert!(scores.iter().any(|&score| score != scores[0]), "{scores:?}");
 }

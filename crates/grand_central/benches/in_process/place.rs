@@ -12,9 +12,10 @@
 //!
 //! Every request of a plain cell states its prompt's entry in a token tree
 //! ([`Prompt::entry`]), as a host that lends one states it for each
-//! request. A cell whose document reads no tree never has it asked: its
-//! count is what the stated field costs unread. A cell whose callers hold
-//! conversations states each turn's own ([`turn`]).
+//! request, and so does a pair's. A cell whose document reads no tree
+//! never has it asked: its count is what the stated field costs unread. A
+//! cell whose callers hold conversations states each turn's own
+//! ([`turn`]).
 //!
 //! [`InProcess::place`]: smg_grand_central::engine::InProcess::place
 //! [`Prompt::entry`]: smg_grand_central::engine::Prompt::entry
@@ -37,8 +38,8 @@ use super::{conversations, handed, pair, ruled, worded, Host, Run, MODEL, RING};
 pub(super) static PROMPT: [u32; 1_024] = [0; 1_024];
 
 /// The plain prompt's entry in a token tree: its token ids, under no cache
-/// partition.
-struct Whole;
+/// partition. A pair's request by the one call states it too.
+pub(super) struct Whole;
 
 impl PromptEntry for Whole {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {

@@ -382,7 +382,7 @@ impl SglangScheduler for MockScheduler {
             hidden_states(self.server_args().as_ref())?;
         }
         check_mm_inputs(&req)?;
-        let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
+        let asked = script::recorded().then(|| asked(&req));
         // One identity keys all the spans of a batch ([`batch_identity`]).
         // Where the request states no hash it is a fold of the pixel tensor,
         // which waits until the cache reads the spans: a prefill-role
@@ -436,7 +436,7 @@ impl SglangScheduler for MockScheduler {
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(media),
-                ask,
+                asked,
             })
             .await?;
         let request_id = req.request_id;
@@ -903,6 +903,23 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
         }
         // An encode worker's `Generate` is refused before this read.
         Role::Encode => Ok(Prepared::None),
+    }
+}
+
+/// The prompt ids a recorded `Generate` request is filed under: the ones a
+/// replaying worker looks it up under. A decode request of the
+/// prepared-input road comes with its input ids cleared and its prompt in
+/// the layout its prefill side exported: where a decode worker takes the
+/// request ([`prepared`]), they are the ids of that layout. Every other
+/// request holds its own: one with no control (no worker reads a layout
+/// beside it), a prefill worker's, and one a decode worker refuses.
+pub(super) fn recorded_prompt(request: sg::GenerateRequest) -> Vec<u32> {
+    match prepared(Some(Role::Decode), &request) {
+        Ok(Prepared::Import(prompt_ids)) => prompt_ids,
+        Ok(Prepared::None | Prepared::Export(_)) | Err(_) => request
+            .tokenized
+            .map(|tokenized| tokenized.input_ids)
+            .unwrap_or_default(),
     }
 }
 

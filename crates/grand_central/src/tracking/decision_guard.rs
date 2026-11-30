@@ -545,7 +545,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// itself and answers its host a shed by name
     /// ([`Placement::decode_again`](super::Placement::decode_again)).
     ///
-    /// `sendable` is asked of the targets of the call's pick, best first,
+    /// `decide` is the door's decode call as the placement asks it: under
+    /// the document in force ([`Decides::decide_decode_under`]), or under
+    /// the one held for the profile its pair named. `sendable` is asked of
+    /// the targets of the call's pick, best first,
     /// and the first it admits is taken ([`Self::take_decode`]): the
     /// answer is then `None`. Otherwise the answer is the decision the
     /// call made, and the handle stands as it stood before the call, on
@@ -570,21 +573,20 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///
     /// As [`Self::decide_decode`].
     #[cfg(feature = "in-process")]
-    pub(crate) fn decode_placed_under<M: RequestMaker>(
+    pub(crate) fn decode_placed_under(
         &mut self,
-        maker: &M,
         now: Instant,
+        decide: impl FnOnce(
+            &D::Target,
+            GatewayId,
+            &HeldDecision<'_>,
+        ) -> Result<DecideOutcome, DecisionRefused>,
         mut sendable: impl FnMut(&Target) -> bool,
-    ) -> Result<Option<Decision>, DecisionRefused>
-    where
-        D::Target: Decides<M>,
-    {
+    ) -> Result<Option<Decision>, DecisionRefused> {
         let (decision, lease) = (self.decided.decision, self.decided.lease);
         let before = (self.decided.decode_session, self.stated, self.index);
         let (target, chosen) = (self.target, self.decode);
-        let asked = self.decode_asked(|door, gateway, held| {
-            door.decide_decode_under(gateway, maker, held, now)
-        })?;
+        let asked = self.decode_asked(decide)?;
         if asked.is_some() {
             return Ok(asked);
         }

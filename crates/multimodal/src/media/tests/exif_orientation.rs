@@ -212,6 +212,39 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
             header(&[&segment(0xFE, b"JFIF"), sideways]),
             Rotate90,
         ),
+        (
+            "an APP2 ICC tag with a sequence byte and no count is stepped over",
+            header(&[&segment(0xE2, b"ICC_PROFILE\0\x01"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP2 MPF prefix and one byte is stepped over",
+            header(&[&segment(0xE2, b"MPF\0x"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP2 gain-map prefix and its four version bytes is stepped over",
+            header(&[
+                &segment(0xE2, b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0"),
+                sideways,
+            ]),
+            Rotate90,
+        ),
+        (
+            "an APP13 IPTC prefix alone is stepped over",
+            header(&[&segment(0xED, b"Photoshop 3.0\0"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP14 body shorter than its Adobe tag is stepped over",
+            header(&[&segment(0xEE, b"Adob"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an Adobe APP14 segment is stepped over",
+            header(&[&segment(0xEE, b"Adobe\0\x64\0\0\0\0\x01"), sideways]),
+            Rotate90,
+        ),
     ];
     for tag in 1..=8 {
         let expected = Orientation::from_exif(tag).expect("a tag of one to eight");
@@ -313,5 +346,111 @@ fn a_header_cut_before_its_scan_is_left_to_the_decoder() {
     assert_eq!(
         jpeg_orientation(cut),
         image::metadata::Orientation::NoTransforms
+    );
+}
+
+/// A header's size and orientation tag, or the refusal's words.
+type HeaderRead = Result<(u32, u32, image::metadata::Orientation), String>;
+
+/// What [`encoded_image_size`] answers for `bytes`.
+fn read(bytes: &[u8]) -> HeaderRead {
+    encoded_image_size(bytes, None)
+        .map(|(size, orientation)| (size.width, size.height, orientation))
+        .map_err(|error| error.to_string())
+}
+
+/// The read of the header over all of `bytes`, the axes exchanged where the
+/// tag exchanges them: the answer before a JPEG's decoder was handed the part
+/// before the first scan.
+fn read_of_the_whole(bytes: &[u8]) -> HeaderRead {
+    let ((width, height), orientation) = header_of(bytes).map_err(|error| error.to_string())?;
+    Ok(if orientation_swaps_axes(orientation) {
+        (height, width, orientation)
+    } else {
+        (width, height, orientation)
+    })
+}
+
+/// A camera's layout: the EXIF segment states orientation 8 and holds a whole
+/// JPEG as its thumbnail behind the tag (a start marker, tables, a scan header
+/// and a tag of its own, 6), and a profile of 3,000 bytes follows.
+fn camera_jpeg() -> Vec<u8> {
+    let plain = jpeg_with_orientation(8);
+    let (exif, rest) = plain[2..].split_at(EXIF_SEGMENT);
+    let mut body = exif[4..].to_vec();
+    body.extend_from_slice(&jpeg_with_orientation(6));
+    let header = [segment(0xE1, &body), segment(0xE2, &[0x5A; 3_000])].concat();
+    with_header(&[&plain[..2], rest].concat(), &header)
+}
+
+/// A JPEG's header read answers from the part before the first scan what the
+/// read of the whole file answers, the size, the tag and the refusal's words:
+/// for every JPEG fixture, every orientation, a progressive file and a
+/// camera's long header, whole, cut short at each
+/// length through that part, and with each byte of that part damaged in turn
+/// (a fill byte, a zero, a standalone marker, a scan header). Both roads are
+/// taken: the part where it reads, the whole file where it does not. Every
+/// whole file reads from its part.
+#[test]
+fn a_jpeg_s_header_reads_from_the_part_before_the_first_scan_as_from_the_whole() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    let mut files: Vec<Vec<u8>> = (1..=8).map(jpeg_with_orientation).collect();
+    for entry in std::fs::read_dir(&fixtures).expect("fixtures") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|extension| extension == "jpg") {
+            files.push(std::fs::read(&path).expect("fixture"));
+        }
+    }
+    assert!(files.len() > 8, "the fixtures hold JPEG files");
+    // What a camera uploads: a progressive file with an EXIF segment, and a
+    // header past a kibibyte whose EXIF body holds a thumbnail.
+    let progressive = "../../e2e_test/fixtures/images/dog.jpg";
+    let progressive = Path::new(env!("CARGO_MANIFEST_DIR")).join(progressive);
+    files.push(std::fs::read(progressive).expect("the progressive file"));
+    files.push(camera_jpeg());
+    assert_eq!(
+        read(&camera_jpeg()),
+        Ok((2, 4, image::metadata::Orientation::Rotate270)),
+        "the tag before the thumbnail, not the thumbnail's own"
+    );
+
+    let (mut from_part, mut from_whole) = (0_usize, 0_usize);
+    let mut longest = 0_usize;
+    let mut check = |bytes: &[u8], what: &str| {
+        assert_eq!(read(bytes), read_of_the_whole(bytes), "{what}");
+        match header_part(bytes).map(|part| header_of(part).is_ok()) {
+            Some(true) => from_part += 1,
+            _ => from_whole += 1,
+        }
+    };
+    for (index, file) in files.iter().enumerate() {
+        check(file, &format!("file {index}, whole"));
+        let part = header_part(file).expect("a scan header");
+        assert!(header_of(part).is_ok(), "file {index}: its part reads");
+        let part = part.len();
+        longest = longest.max(part);
+        // A long header (a profile, a thumbnail) is walked in steps.
+        let step = part / 1024 + 1;
+        for length in (0..part + 2).step_by(step).chain([file.len() - 1]) {
+            let length = length.min(file.len());
+            check(&file[..length], &format!("file {index}, cut at {length}"));
+        }
+        let mut damaged = file.clone();
+        for at in (2..part).step_by(step) {
+            let kept = damaged[at];
+            for byte in [0xFF, 0x00, 0xD0, 0xDA] {
+                damaged[at] = byte;
+                check(&damaged, &format!("file {index}, {byte:#04X} at {at}"));
+            }
+            damaged[at] = kept;
+        }
+    }
+    assert!(
+        from_part > 0 && from_whole > 0,
+        "both roads: {from_part} from the part, {from_whole} from the whole"
+    );
+    assert!(
+        longest > 1024,
+        "a long header is walked in steps: {longest}"
     );
 }

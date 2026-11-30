@@ -167,7 +167,7 @@ pub(crate) async fn prepare_chat_like(
         ctx.state.provider = Some(provider);
 
         // Step 1: Process messages and apply chat template
-        let (processed_messages, prompt_encoding, forced_calls) =
+        let (mut processed_messages, prompt_encoding, forced_calls) =
             match utils::process_chat_messages_with_kept_calls(
                 &body_ref,
                 &*tokenizer,
@@ -210,7 +210,7 @@ pub(crate) async fn prepare_chat_like(
         } = prepare_rendered_prompt(
             ctx,
             &tokenizer,
-            &processed_messages.text,
+            &mut processed_messages.text,
             prompt_encoding,
             media.media,
             wire_pools,

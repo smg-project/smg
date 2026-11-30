@@ -1946,6 +1946,147 @@ fn a_prefix_depth_the_view_cannot_carry_is_refused() {
         .is_ok());
 }
 
+/// A host that lends its ring to every request a ring places says so in
+/// its catalog (`StageRegistry::lending_rings`), and the prefix depths of
+/// a profile its ring places are held to none of those edges: a lent ring
+/// keys a prompt by its heads, cut in tokens, and reads no block. Each
+/// document the stock catalog refuses for a depth or a boundary is taken
+/// over that one. The stock catalog refuses each as it did, a ring of 256
+/// tokens under blocks of 512 in its own sentence. The word moves no other
+/// check.
+#[test]
+fn a_host_that_lends_its_ring_is_held_to_no_prefix_depth() {
+    let lending = StageRegistry::builtin().lending_rings();
+    let spec = |view: &str, tokens: u32| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"score":[{{"consistent-hash":{{"prefix_tokens":{tokens}}}}}],"pick":"best"}}}}}}"#
+        ))
+    };
+    // A depth under one block and one past the blocks a request carries,
+    // a depth of 256 tokens under blocks of 512, and a boundary at each
+    // edge under a prefix key.
+    let rows = [
+        ("{}", 15),
+        ("{}", 4112),
+        (r#"{"block_size":512}"#, 256),
+        (r#"{"boundaries":[8,64]}"#, 256),
+        (r#"{"boundaries":[64,4112]}"#, 256),
+    ];
+    for (view, tokens) in rows {
+        let document = spec(view, tokens);
+        assert!(
+            matches!(document.validate(), Err(SpecError::BadField { .. })),
+            "{view} {tokens}: the stock catalog"
+        );
+        let taken = document.validate_in(&lending, &[]);
+        assert_eq!(taken.err(), None, "{view} {tokens}");
+    }
+    let refusal = spec(r#"{"block_size":512}"#, 256).validate();
+    assert_eq!(
+        refusal.err().map(|refusal| refusal.to_string()),
+        Some(
+            "profiles.p.score[0].consistent-hash.prefix_tokens = 256 is not at least one block of view.block_size"
+                .to_owned()
+        )
+    );
+    // A depth of no token is refused over either catalog.
+    assert!(spec("{}", 0).validate_in(&lending, &[]).is_err());
+}
+
+/// The lent ring places a profile whose scorers read a ring at one depth
+/// and which no binding names as a shadow. Any other profile keys by its
+/// own blocks. A profile of two depths is stated no place on the lent
+/// ring, and neither is one of a prefix ring beside the plain ring. A
+/// shadow is lent none beside a live profile of another depth, and the
+/// check asks no more of a shadow than its name. So over the catalog of a
+/// host that lends its ring the check holds each of them to the view's
+/// blocks, at the path and in the sentence of the stock check. Two rings
+/// of one depth in a profile are placed, and so are a pair's two sides of
+/// two depths, each by its own: those are held to no block.
+#[test]
+fn a_profile_the_lent_ring_does_not_place_is_held_to_the_blocks() {
+    let lending = StageRegistry::builtin().lending_rings();
+    let ring = |tokens: u32| format!(r#"{{"consistent-hash":{{"prefix_tokens":{tokens}}}}}"#);
+    let profile = |score: &[String]| format!(r#"{{"score":[{}],"pick":"best"}}"#, score.join(","));
+    let spec = |profiles: String, bindings: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"block_size":512}},"profiles":{{{profiles}}},"bindings":[{bindings}]}}"#
+        ))
+    };
+    let alone = |score: &[String]| spec(format!(r#""p":{}"#, profile(score)), "");
+    let two = |first: &str, second: &str, bindings: &str| {
+        let (first_ring, second_ring) = (profile(&[ring(256)]), profile(&[ring(128)]));
+        let profiles = format!(r#""{first}":{first_ring},"{second}":{second_ring}"#);
+        spec(profiles, bindings)
+    };
+    let plain = r#""consistent-hash""#.to_owned();
+    // Under blocks of 512 a depth of 128 or of 256 tokens holds no block.
+    let rows = [
+        (
+            "two rings of two depths in one profile",
+            alone(&[ring(128), ring(256)]),
+            Some("profiles.p.score[0].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "a prefix ring beside the plain ring",
+            alone(&[plain, ring(256)]),
+            Some("profiles.p.score[1].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "a shadow of another depth than its live profile's",
+            two("live", "trial", r#"{"profile":"live","shadow":"trial"}"#),
+            Some("profiles.trial.score[0].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "a shadow of its live profile's own depth",
+            spec(
+                format!(
+                    r#""live":{},"trial":{}"#,
+                    profile(&[ring(256)]),
+                    profile(&[ring(256)])
+                ),
+                r#"{"profile":"live","shadow":"trial"}"#,
+            ),
+            Some("profiles.trial.score[0].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "two rings of one depth in one profile",
+            alone(&[ring(256), ring(256)]),
+            None,
+        ),
+        (
+            "a pair's two sides of two depths",
+            two(
+                "decode",
+                "prefill",
+                r#"{"plan":"pd-pair","profiles":{"prefill":"prefill","decode":"decode"}}"#,
+            ),
+            None,
+        ),
+    ];
+    for (row, document, held) in rows {
+        let path = match document.validate_in(&lending, &[]) {
+            Ok(_) => None,
+            Err(SpecError::BadField { path, .. }) => Some(path),
+            Err(other) => panic!("{row}: refused as {other}"),
+        };
+        assert_eq!(path.as_deref(), held, "{row}");
+        assert!(
+            matches!(document.validate(), Err(SpecError::BadField { .. })),
+            "{row}: the stock catalog"
+        );
+    }
+    // The sentence is the stock check's own.
+    let refusal = alone(&[ring(128), ring(256)]).validate_in(&lending, &[]);
+    assert_eq!(
+        refusal.err().map(|refusal| refusal.to_string()),
+        Some(
+            "profiles.p.score[0].consistent-hash.prefix_tokens = 128 is not at least one block of view.block_size"
+                .to_owned()
+        )
+    );
+}
+
 #[test]
 fn stage_parameters_are_range_checked_before_the_build_check() {
     let cases = [
@@ -2145,20 +2286,18 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     assert!(single.validate().is_ok());
 }
 
-/// A binding that says `override: allowed` validates under the single plan
-/// in the build of a host that hands the engine the profile a request
-/// names, as its catalog says (`StageRegistry::naming_profiles`). In that
-/// build the word is refused by the field's path under each plan of a
-/// pair, where one name says no side, with that reason. A build without
-/// the engine over worker lists has no call that takes a name, and no
-/// catalog that says so.
+/// A binding that says `override: allowed` validates under every plan in
+/// the build of a host that hands the engine the profile a request names,
+/// as its catalog says (`StageRegistry::naming_profiles`): one name speaks
+/// for both sides of a pair. A build without the engine over worker lists
+/// has no call that takes a name, and no catalog that says so.
 ///
 /// A host that hands no name refuses the word under every plan, in the
 /// words it was refused in before. The stock catalog is such a host's, and
 /// so is the catalog of a host that makes some of the lifecycle's calls
 /// only. `locked`, the default, validates in each.
 #[test]
-fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
+fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
     let bound = |plan: &str, word: &str| {
         let profiles = match plan {
             "single" => r#""profile":"p""#,
@@ -2178,12 +2317,8 @@ fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
     #[cfg(feature = "in-process")]
     {
         let naming = StageRegistry::builtin().naming_profiles();
-        assert_eq!(lacks("single", &naming), None);
-        let pair = "a request that names its profile under the pd-pair plan";
-        let three = "a request that names its profile under the epd plan";
-        assert_eq!(lacks("pd-pair", &naming), Some((at(), pair)));
-        assert_eq!(lacks("epd", &naming), Some((at(), three)));
         for plan in ["single", "pd-pair", "epd"] {
+            assert_eq!(lacks(plan, &naming), None, "{plan}");
             let locked = bound(plan, "locked").validate_in(&naming, &[]);
             assert!(locked.is_ok(), "{plan}");
         }

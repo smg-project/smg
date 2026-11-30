@@ -795,10 +795,7 @@ fn asked(wire: Wire, bytes: &Bytes) -> Option<(Vec<u32>, Value)> {
         Wire::Sglang => {
             let request = sg::GenerateRequest::decode(bytes).ok()?;
             let asked = super::sglang::asked(&request);
-            (
-                request.tokenized.map(|t| t.input_ids).unwrap_or_default(),
-                asked,
-            )
+            (super::sglang::recorded_prompt(request), asked)
         }
     })
 }
@@ -1176,6 +1173,107 @@ mod tests {
             assert_eq!(answer.output_ids, [7, 8, 9]);
             assert_eq!(answer.chunk_frames().len(), empty_chunks);
             assert_eq!(answer.completion_tokens(), 3);
+        }
+    }
+
+    /// A decode request of the prepared-input road comes with its input ids
+    /// cleared and its prompt in the layout its prefill side exported: its
+    /// line holds the prompt ids of that layout, under the key a replaying
+    /// decode worker looks up, also where the request states ids of its own.
+    /// Every other request holds its own ids, as each worker that serves it
+    /// looks it up: one with no control (no worker reads a layout beside
+    /// it), a prefill worker's (a control and no layout), and one a decode
+    /// worker refuses (a layout of another request, bytes that read as none,
+    /// a layout above the byte bound of the road).
+    #[tokio::test]
+    async fn a_prepared_decode_writes_the_prompt_ids_of_its_layout() {
+        use prost::encoding::bytes as bytes_field;
+        use sg::generate_response::Response as Piece;
+        use smg_grpc_client::sglang_managed::{proto as epd, Limits, LAYOUT, VERSION};
+        let start = epd::PrefillStart {
+            version: VERSION,
+            timeout_ms: 120_000,
+            binding: Some(epd::InputBinding {
+                prefill_rid: "call-p".to_string(),
+                decode_rid: "call-d".to_string(),
+                bootstrap: Some(epd::Bootstrap {
+                    host: "127.0.0.1".to_string(),
+                    port: 8998,
+                    room: 7,
+                }),
+                layout_contract: LAYOUT.to_string(),
+                processor_contract: "processor-1".to_string(),
+                model_revision: "weights-1".to_string(),
+            }),
+            ..Default::default()
+        };
+        let control = start.encode_to_vec();
+        let layout = epd::PreparedDecodeInput {
+            version: start.version,
+            binding: start.binding,
+            unpadded_ids: vec![1, 2, 3],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let unbound = epd::PreparedDecodeInput {
+            unpadded_ids: vec![1, 2, 3],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // A field no reader knows fills the layout past the bound.
+        let mut large = layout.clone();
+        let fill = vec![0_u8; Limits::default().manifest_bytes];
+        bytes_field::encode(1000, &fill, &mut large);
+        for (control, own, layout, held) in [
+            (control.clone(), vec![], layout.clone(), vec![1, 2, 3]),
+            (control.clone(), vec![4, 5], layout.clone(), vec![1, 2, 3]),
+            (Vec::new(), vec![4, 5], layout, vec![4, 5]),
+            (control.clone(), vec![4, 5], Vec::new(), vec![4, 5]),
+            (control.clone(), vec![4, 5], unbound, vec![4, 5]),
+            (control.clone(), vec![4, 5], vec![0xff], vec![4, 5]),
+            (control, vec![4, 5], large, vec![4, 5]),
+            (Vec::new(), vec![4, 5], Vec::new(), vec![4, 5]),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let call = exchange(
+                dir.path(),
+                "/sglang.grpc.scheduler.SglangScheduler/Generate",
+            );
+            let request = sg::GenerateRequest {
+                request_id: "call-d".to_string(),
+                tokenized: Some(sg::TokenizedInput {
+                    input_ids: own,
+                    original_text: String::new(),
+                }),
+                sampling_params: Some(sg::SamplingParams::default()),
+                prepared_control: control,
+                prepared_input: layout,
+                ..Default::default()
+            };
+            call.asked(&Bytes::from(request.encode_to_vec()));
+            let complete = Piece::Complete(sg::GenerateComplete {
+                output_ids: vec![7, 8, 9],
+                ..Default::default()
+            });
+            let frame = sg::GenerateResponse {
+                response: Some(complete),
+                ..Default::default()
+            };
+            call.answered(&Bytes::from(frame.encode_to_vec()));
+            drop(call);
+
+            let record =
+                std::fs::read_to_string(dir.path().join("session.jsonl")).expect("the record file");
+            let line: Value = serde_json::from_str(record.trim_end()).expect("one line");
+            assert_eq!(line["input_ids"], json!(held), "the prompt ids of the line");
+            let key = script::Answer::parse(&line)
+                .expect("a line the script reads")
+                .key
+                .expect("a line with input ids has a key");
+            assert!(
+                key.starts_with(&script::script_key(&held)),
+                "the key a replay of the prompt {held:?} looks up, got {key}"
+            );
         }
     }
 

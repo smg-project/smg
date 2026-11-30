@@ -54,8 +54,11 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
+| `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway and the standalone service say none yet. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway says `lending_rings`, and the standalone service says none yet. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).
+
+A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow. Any other profile keys by its own blocks, and its depths are held to them. A shadow is held by its name alone, at its live profile's own depth too.
 
 ### A host's own check of a spec
 
@@ -87,6 +90,14 @@ target/release/grand-central-example --controller-id controller-0 \
 - A filter or a scorer you register opens a stream of its own where it draws: `Draw::for_stage(facts.seed, self.name())`.
 - The seed's own stream is `Draw::new(facts.seed)`. `best` reads it between tied rows.
 - A stage that draws one of two from that stream can draw the very number `best` draws between two tied rows. The two choices are then one draw, not two.
+
+### A stage that reads no request
+
+- A scorer or a picker you register is taken to read the request it is handed: `Scorer::reads_request` and `Picker::reads_request` answer yes by default.
+- A stage that reads the request's seed and the decision's instant, and no other fact of the request, can answer no. The rows it is handed are no fact of the request.
+- Where every scorer and the picker of a profile answer no, `InProcess::place` can decide a plain single request of that profile without building the request. The design's section 5.6 lists what else the place must hold.
+- The stages are then handed the request's model, phase, seed, budget and prompt sizes and the decision's instant, and every other fact at its default.
+- The engine reads the answer when it is built for a spec. A stage that answers no and reads another fact reads that default: nothing reports it.
 
 ### A host with a store of its own
 

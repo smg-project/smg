@@ -49,7 +49,7 @@
 
 #[cfg(feature = "client")]
 use std::{fmt, future::Future, time::Duration};
-use std::{sync::Arc, time::Instant};
+use std::{num::NonZeroU16, sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
 #[cfg(feature = "client")]
@@ -102,7 +102,8 @@ pub struct Encoders(Option<Box<Named>>);
 
 /// What a placement keeps behind its one pointer: what an encode request's
 /// placement names of its encoders, and the tell of a placement its
-/// controller did not place ([`Placement::tells`]).
+/// controller did not place (`Placement::tells`, under the feature
+/// `client`).
 #[derive(Debug)]
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
@@ -337,6 +338,15 @@ pub struct Placement<'a> {
     /// So too for a place of which nothing is owed, and for a single request
     /// that goes to a later target of its pick.
     pub overlap: Overlap,
+    /// The profile the request named, where a named profile decided it
+    /// ([`InProcess::place_overriding`]): the name's number in this
+    /// process. A pair's decode decided again is decided by the profile of
+    /// that name, under the spec in force at its own call
+    /// ([`Self::decode_again`]). A single request's placement keeps the
+    /// number too, and nothing reads it there. `None` for every other
+    /// placement. Two bytes beside the six of `overlap`: a placement is no
+    /// larger for it.
+    pub(crate) named: Option<NonZeroU16>,
     /// The pick's lease, where the pick has one: an encode request's
     /// always, a pair's and a single request's where the document takes a
     /// word of a lease (by a stage, a count of sends or its session
@@ -363,6 +373,7 @@ impl Placement<'_> {
             profile,
             decode_profile: None,
             overlap: Overlap::NONE,
+            named: None,
             held: Held(None),
         }
     }
@@ -441,6 +452,7 @@ impl Placement<'_> {
             profile,
             decode_profile: None,
             overlap,
+            named: None,
             held,
         })
     }
@@ -487,6 +499,7 @@ impl Placement<'_> {
             routing_key: None,
             profile: CONTROLLER,
             overlap: Overlap::NONE,
+            named: None,
             held,
         })
     }
@@ -531,6 +544,20 @@ impl Placement<'_> {
         self.encoders.0.get_or_insert_with(room).tell = Some(tell);
     }
 
+    /// The controller's row of the decode a call took again, for the
+    /// placement's tell ([`Self::tells`]): `row` reads it of the decode's
+    /// own object, as the call's holder knows it, and the decode's end is
+    /// told under it. The decode call's second half reads it
+    /// ([`Self::decode_placed`]); the placement's own call reads no row
+    /// ([`Self::decode_again`]). A placement that tells nothing pays one
+    /// test: no row is read for it.
+    #[cfg(feature = "client")]
+    pub(crate) fn tells_decode(&mut self, row: impl FnOnce() -> Option<WorkerId>) {
+        if let Some(tell) = self.encoders.tell() {
+            tell.rows[1] = row();
+        }
+    }
+
     /// One side's end for the placement's tell ([`Self::tells`]), with the
     /// `outcome` its host said or with none: an outcome is told the
     /// controller, and an end with none ends what the placement owes of
@@ -557,6 +584,7 @@ impl Placement<'_> {
             profile: self.profile,
             decode_profile: self.decode_profile,
             overlap: self.overlap,
+            named: self.named,
             held: self.held,
         }
     }
@@ -655,6 +683,15 @@ impl Placement<'_> {
     /// [`Placement::profile`] and [`Placement::decode_profile`] stay as
     /// the first call wrote them.
     ///
+    /// **A named pair.** A pair that named its profile
+    /// ([`InProcess::place_overriding`]) is decided again by the profile of
+    /// that name, as the spec in force at this call decides with both
+    /// sides of the binding written as that name. The placement keeps the
+    /// name: its caller hands it once. Behind a spec whose binding no
+    /// longer says `override: allowed` the name is ignored, as at a first
+    /// call. Behind one whose binding cannot take the name the call is
+    /// declined ([`Unplaced::Shed`], under `profile-override`).
+    ///
     /// **The order.** The call is made once the prefill's send was said
     /// ([`Placement::sent`]) and before the prefill's end is said
     /// ([`Placement::ended`]). A caller asks it, or says the send of the
@@ -673,7 +710,10 @@ impl Placement<'_> {
     ///
     /// **A tell.** A placement that tells its controller each side's end
     /// (`Asked::place`) tells nothing of the decode this call took: the
-    /// tell read the first decode's row, and the call reads no other.
+    /// tell read the first decode's row, and the call reads no other. The
+    /// decode call's second half reads the row of the decode it took
+    /// (`Placement::decode_placed`, under the feature `client`): a host
+    /// under a controller asks its decode by the two halves.
     ///
     /// # Errors
     ///
@@ -723,9 +763,10 @@ impl Placement<'_> {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
-        let decode = InProcess::decode_placed(held, request)?;
+        let decode = InProcess::decode_placed(held, request, self.named)?;
         // The tell read the first decode's row, and nothing here reads the
-        // row of the decode taken: its end is told nobody.
+        // row of the decode taken: its end is told nobody, unless the
+        // call's holder reads that row behind this (`Self::tells_decode`).
         #[cfg(feature = "client")]
         if let Some(tell) = self.encoders.tell() {
             tell.rows[1] = None;
@@ -805,6 +846,14 @@ impl Placement<'_> {
     /// together: both stand between the prefill's send and its end. Where
     /// no decode was taken, the send of the first decision's decode is
     /// said before the prefill's end, for a side given up too.
+    ///
+    /// **A tell.** For a placement the host's own engine made that tells
+    /// its controller each side's end ([`Asked::place`](crate::engine::Asked::place)),
+    /// this half reads the controller's row of the decode it took, of the
+    /// decode's own object in the holder the first half named. The
+    /// decode's end is told under that row. A decode the holder keeps no
+    /// row for, or has laid another object in the place of, is told
+    /// nothing of.
     ///
     /// # Errors
     ///

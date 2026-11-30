@@ -74,7 +74,6 @@ mod with_shadow;
 
 use std::{
     cell::RefCell,
-    hash::Hasher,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::{
@@ -86,7 +85,6 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use rustc_hash::FxHasher;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
 pub(crate) use self::document::Loaded;
@@ -116,10 +114,12 @@ use super::{
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
-    view::{FixedFacts, Phase, WireModes, WorkerId},
+    view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
     document::spec::AppliedSpec,
+    fresh_seed,
+    policies::round_robin::RoundRobin,
     stages::Lifecycle,
     store::GatewayId,
     tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
@@ -319,6 +319,21 @@ enum Second<'a> {
     Canary(&'a Canary, Option<ShadowWord>),
 }
 
+/// Whether a single request of `model` made under `spec` states nothing
+/// its whole decision reads beside its bare facts ([`Made::bare`]), at a
+/// place whose stages and binding read no other
+/// ([`AloneAsks::Bare`]). The stages' word and the binding's are the
+/// engine's. Two things more are the document's. The binding names no
+/// source of a routing value, so a request made states no key: none is
+/// counted, leased or named by its placement. And no single decision of
+/// the document reads who holds a prompt, so the lookup that names a
+/// request's holders, which reads the prompt's blocks, is asked of none
+/// ([`single::decide`]).
+fn bare_stands(spec: &AppliedSpec, model: &str) -> bool {
+    spec.key_sources_for(model, Phase::Single).is_none()
+        && !spec.engine().needs_for_phase(Phase::Single).affinity
+}
+
 /// One pool of one model as the engine keeps it: the gateway's shared list
 /// of worker objects and the pool's own word.
 ///
@@ -439,12 +454,19 @@ impl PoolMembers {
     /// shadow and no canary ([`Place::Alone`]). It is a request's with no key under a
     /// sessions rule whose assignment makes that pick, and under a hash
     /// ring keyed by a key's own text, which ranks no row for it. `None`
-    /// where the place's decision asks more than one pick. Found once a
-    /// list, for the model of its first request: a gateway's list is one
-    /// model's. Another model's request is answered by the document at its
-    /// call.
+    /// where the place's decision asks more than one pick and reads a
+    /// request made: at a place whose decision reads of a request its seed
+    /// and the instant alone the word is that no pick decides and no
+    /// request is made ([`AloneAsks::Bare`]), under a document that leaves
+    /// a request made of such a place nothing more to state
+    /// ([`bare_stands`]). Found once a list, for the model of its first
+    /// request: a gateway's list is one model's. Another model's request is
+    /// answered by the document at its call.
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
-        let find = || spec.engine().alone_for(model, Phase::Single);
+        let find = || {
+            let word = spec.engine().alone_for(model, Phase::Single)?;
+            (word.1 != AloneAsks::Bare || bare_stands(spec, model)).then_some(word)
+        };
         let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *alone
@@ -947,8 +969,7 @@ impl Loaded<'_, '_> {
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
-        let word = &members.rotation.0;
-        pick_by(picker, &members.workers, word, admits, |_| ())
+        pick_by(picker, members, admits, |_| ())
     }
 
     /// [`Self::pick_over`] ahead of a whole decision over `members`: a
@@ -965,8 +986,7 @@ impl Loaded<'_, '_> {
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let engine = self.document.spec.engine();
-        let word = &members.rotation.0;
-        pick_by(picker, &members.workers, word, admits, |pool| {
+        pick_by(picker, members, admits, |pool| {
             hand_turn_back(engine, profile, pool);
         })
     }
@@ -979,7 +999,7 @@ impl Loaded<'_, '_> {
     /// worker.
     ///
     /// It is the pass a plain request's refused turn takes, over those
-    /// places alone ([`among`]): each worker there is read once, and the
+    /// places alone ([`among_listed`]): each worker there is read once, and the
     /// workers that pass `admits` take turns by the rotation of their own
     /// set, in strict order. No turn of the list is taken, so none is
     /// handed back where nobody passes: the whole decision behind it draws
@@ -994,10 +1014,12 @@ impl Loaded<'_, '_> {
     ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let workers = &members.workers;
-        let listed = places
-            .iter()
-            .filter_map(|&at| Some((workers.get(at as usize)?, at)));
-        among_listed(picker, listed, admits)
+        let rows = rows_of(members)?;
+        let listed = places.iter().filter_map(|&at| {
+            let place = at as usize;
+            Some((workers.get(place)?, at, rows.get(place)?))
+        });
+        among_listed(picker, listed, RoundRobin::name_of, admits)
     }
 
     /// The draws of the assignment `random` over `members`, ahead of a
@@ -1118,7 +1140,14 @@ impl InProcess {
     /// shadow of a pair runs under a catch of its own here too
     /// (`pair::side_shadows`): its panic is counted the same and costs
     /// its request nothing.
-    #[inline]
+    ///
+    /// The catch is built into its caller, whatever the size of the
+    /// decision it guards. Left to the compiler's own count of that size
+    /// it stood out of line under the engine's own call
+    /// ([`place::decide`]), and that call's entry was then built into each
+    /// of its asks: about 30 instructions more on every decision the call
+    /// placed.
+    #[inline(always)]
     fn caught<R>(
         &self,
         decide: impl FnOnce() -> Result<R, DecisionRefused>,
@@ -1487,6 +1516,70 @@ impl Loaded<'_, '_> {
         )
     }
 
+    /// The whole decision of the plain single request `made` states, with
+    /// no request made: over its bare facts ([`Self::decide_bare_at`]),
+    /// under a seed drawn as a making draws one ([`fresh_seed`]) and at
+    /// the instant `clock` reads. For a place whose decision reads of a
+    /// request its seed and the instant alone ([`single::Ahead::Bare`]).
+    ///
+    /// Out of line, with the seed's draw and the clock's read in it: a
+    /// request that is made pays nothing for it.
+    #[inline(never)]
+    fn decide_bare(
+        self,
+        made: &Made<'_, '_>,
+        plain: Plain,
+        members: &PoolMembers,
+        clock: impl FnOnce() -> Instant,
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) {
+        self.decide_bare_at(made, plain, members, fresh_seed(), clock(), whole);
+    }
+
+    /// [`Self::decide_bare`] under `seed` and at `now`: the decision over
+    /// the bare facts of the request ([`Made::bare`]), written into
+    /// `whole`. It is the decision the request made is given at that seed
+    /// and instant ([`Self::decide_made`]): the same pick, the same lease,
+    /// and the same word to each stage that takes one. It states no later
+    /// decode, as a single request over one list states none, and it steps
+    /// toward a sample as every whole decision does ([`sample::whole`]).
+    ///
+    /// The place's profile keeps no signal's column and its binding names
+    /// no shadow, so the decision is the live profile's alone
+    /// ([`single::Unmade`]), over the snapshot a made request's reads.
+    #[inline]
+    fn decide_bare_at(
+        self,
+        made: &Made<'_, '_>,
+        plain: Plain,
+        members: &PoolMembers,
+        seed: u64,
+        now: Instant,
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) {
+        let mut request = made.bare(plain, seed);
+        request.facts.budget_micros = budget::shown(request.facts.budget_micros);
+        let engine = self.document.spec.engine();
+        debug_assert!(
+            !engine
+                .needs_for(request.facts.model, plain.phase)
+                .signal_cells,
+            "a profile that keeps a signal's column reads more than load reports"
+        );
+        debug_assert!(
+            engine
+                .shadow_for(request.facts.model, plain.phase)
+                .is_none(),
+            "a shadow decides behind a request made"
+        );
+        let read = self.loads_read(made);
+        let (loads, late) = (read.snapshot(), Some(made));
+        let unmade = single::Unmade;
+        let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
+        *whole = Some((single::issued(self, decision, &request, now), false));
+        sample::whole(self, made, &request, now, whole.as_ref(), None);
+    }
+
     /// The decision's pass: the place it answers, or its whole decision
     /// written into `whole` with whether the request made stated the later
     /// decode.
@@ -1498,6 +1591,10 @@ impl Loaded<'_, '_> {
     /// request its call held to the workers its route's rule takes is not
     /// plain: `late` says so, and its one pick is among those workers
     /// ([`Made::held`]).
+    ///
+    /// A plain request the engine's own call states (`late`) is not made
+    /// where its place's whole decision reads no fact of it beside its
+    /// seed and the instant ([`Self::decide_bare`]).
     fn placed_or(
         self,
         maker: &impl LendsLists,
@@ -1519,7 +1616,23 @@ impl Loaded<'_, '_> {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);
                 asked = Some((lent.cell, members));
-                single::alone(self, maker, plain, members).map(|pick| (pick, members, plain))
+                match single::alone(self, maker, plain, members) {
+                    single::Ahead::Place(pick) => Some((pick, members, plain)),
+                    // No pick decides the place, and its whole decision
+                    // reads of a request its seed and the instant alone. A
+                    // request the engine's own call states is decided over
+                    // its bare facts, under a seed drawn as its making
+                    // draws one: none is made. A host's own maker states
+                    // its request's seed at the making, so it makes it.
+                    single::Ahead::Bare => {
+                        if let Some(made) = late {
+                            self.decide_bare(made, plain, members, clock, whole);
+                            return Ok(None);
+                        }
+                        None
+                    }
+                    single::Ahead::Made => None,
+                }
             }
             // A call's request that was held ahead of its first ask to the
             // workers its route's rule takes, and is plain but for their
@@ -1621,6 +1734,7 @@ impl Loaded<'_, '_> {
                     loads,
                     now,
                     |page| maker.token_key(page),
+                    || late?.hashed_whole(spec),
                     sends_to,
                     counted,
                     &lends,
@@ -1678,9 +1792,6 @@ impl<M: LendsLists> Decides<M> for InProcess {
         self.decide_at(maker, move || now)
     }
 
-    // The guard asks only where the pair's prefill is held and its decode
-    // stands chosen. A call that hands no pair's lists is decided over no
-    // worker, and its guard keeps the decode the first pick named.
     fn decide_decode_under(
         &self,
         _: GatewayId,
@@ -1688,8 +1799,27 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        let document = self.in_force();
-        let own = self.under(&document);
+        self.decode_decided(&self.in_force(), maker, held, now)
+    }
+}
+
+impl InProcess {
+    /// The engine's decode entry ([`Decides::decide_decode_under`]) under
+    /// `document`: the one in force, or the one that document holds for
+    /// the profile a pair named (`InProcess::decode_named`).
+    ///
+    /// The guard asks only where the pair's prefill is held and its decode
+    /// stands chosen. A call that hands no pair's lists is decided over no
+    /// worker, and its guard keeps the decode the first pick named.
+    #[inline(always)]
+    fn decode_decided(
+        &self,
+        document: &InForce,
+        maker: &impl LendsLists,
+        held: &HeldDecision<'_>,
+        now: Instant,
+    ) -> Result<DecideOutcome, DecisionRefused> {
+        let own = self.under(document);
         self.caught(|| {
             let mut request = own.made(maker);
             Ok(match maker.workers() {
@@ -1711,6 +1841,8 @@ impl<M: LendsLists> Decides<M> for InProcess {
                         loads,
                         now,
                         |page| maker.token_key(page),
+                        // The decode asked again is hashed at its making.
+                        overlap::no_list,
                         sends_to,
                         counted,
                         &lends,
@@ -1808,21 +1940,22 @@ fn pick_alone_by(
     })
 }
 
-/// [`InProcess::pick`] by one test of a worker's read, compiled once a
-/// test: the picker's own pick over the pool's word, then the pass where
-/// that pick left the pool open. Where neither keeps a worker,
-/// `kept_nobody` is handed the pool as the pick was handed it.
+/// [`InProcess::pick`] over `members` by one test of a worker's read,
+/// compiled once a test: the picker's own pick over the pool's word, then
+/// the pass where that pick left the pool open ([`among_recorded`]).
+/// Where neither keeps a worker, `kept_nobody` is handed the pool as the
+/// pick was handed it.
 #[inline(always)]
 fn pick_by(
     picker: &dyn Picker,
-    workers: &[Arc<dyn Worker>],
-    word: &AtomicU64,
+    members: &PoolMembers,
     admits: impl Fn(RoutingState) -> bool + Copy,
     kept_nobody: impl FnOnce(&PoolWord<'_>),
 ) -> Option<usize> {
+    let workers: &[Arc<dyn Worker>] = &members.workers;
     let pool = PoolWord {
         rows: workers.len(),
-        word,
+        word: &members.rotation.0,
     };
     let picked = pick_alone_by(picker, &pool, workers, admits);
     if picked.is_some() {
@@ -1833,7 +1966,7 @@ fn pick_by(
     let picked = if picker.asks_every_worker() {
         None
     } else {
-        among(picker, workers, admits)
+        among_recorded(picker, members, admits)
     };
     if picked.is_none() {
         kept_nobody(&pool);
@@ -1841,51 +1974,111 @@ fn pick_by(
     picked
 }
 
+/// The rows of `members` as the list's records keep them, one a worker
+/// in the list's order, each with the id and the DP rank a whole decision
+/// reads of its worker: what a pass over the list names a set of its
+/// workers by ([`among_listed`]). `None` for a list made with no records
+/// ([`InProcess::pool_members`]), which no host lends: a pass makes none,
+/// so it keeps nobody of such a list, and the whole decision behind it
+/// makes them and picks.
+#[inline(always)]
+fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
+    let rows = members.records.get()?.fixed();
+    debug_assert_eq!(rows.len(), members.workers.len(), "one row a worker");
+    Some(rows)
+}
+
+/// The pass behind a pick that left its pool open ([`pick_by`]): over
+/// every worker of `members`, each named by its row of the list's records
+/// ([`among_listed`], [`rows_of`]). The rows are read here and nowhere
+/// ahead: a pick that finds its worker reads no record.
+///
+/// Out of line: such a pick runs none of it, and pays for none of its
+/// room.
+#[cold]
+#[inline(never)]
+fn among_recorded(
+    picker: &dyn Picker,
+    members: &PoolMembers,
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    let listed = members.workers.iter().zip(rows_of(members)?).zip(0u32..);
+    let listed = listed.map(|((worker, row), at)| (worker, at, row));
+    among_listed(picker, listed, RoundRobin::name_of, admits)
+}
+
 /// [`InProcess::pick_among`] by one test of a worker's read: the workers
-/// of `workers` that pass, listed in the thread's list, their set named by
-/// their handles' addresses in the list's order (one word hashed a worker,
-/// and nothing of a worker read for it), and the picker's pick among them.
+/// of `workers` that pass, listed in the thread's list, and the picker's
+/// pick among them. The engine keeps no record of a caller's own list, so
+/// each worker is named by its handle's address: one word a worker, and
+/// nothing of a worker read for it.
 #[inline(always)]
 fn among(
     picker: &dyn Picker,
     workers: &[Arc<dyn Worker>],
     admits: impl Fn(RoutingState) -> bool,
 ) -> Option<usize> {
-    among_listed(picker, workers.iter().zip(0u32..), admits)
+    let listed = workers.iter().zip(0u32..);
+    let listed = listed.map(|(worker, at)| (worker, at, worker));
+    let named = |worker: &Arc<dyn Worker>| Arc::as_ptr(worker).addr() as u64;
+    among_listed(picker, listed, named, admits)
 }
 
-/// [`among`] over the workers `listed` hands, each with its place in its
-/// list, in the list's order: every worker of a list, or the workers at
-/// the places a call is held to ([`Loaded::pick_held`]). The set is named
-/// by the workers that pass and by nothing of how they were listed: one
-/// set of workers turns one rotation, whichever of the two listed it.
+/// The pass over the workers `listed` hands, in their list's order, each
+/// with its place in the list and with what `named` reads its name of:
+/// every worker of a list, or the workers at the places a call is held to
+/// ([`Loaded::pick_held`]). The workers that pass `admits` are listed in
+/// the thread's list, and the picker picks among them.
+///
+/// Their set is named by the names of the workers that pass, folded in
+/// the list's order ([`RoundRobin::key_with`]), and by nothing of how
+/// they were listed. A worker of a list the engine keeps records of is
+/// named as a whole decision names its row ([`RoundRobin::name_of`]). So
+/// one set of such workers turns one rotation, whichever road reaches it:
+/// this pass behind a plain request's refused turn or over a rule's
+/// workers, or a whole decision that kept the same rows. A worker that
+/// does not pass is named by nothing: `named` is asked of the others
+/// alone.
 #[inline(always)]
-fn among_listed<'w>(
+fn among_listed<'w, N>(
     picker: &dyn Picker,
-    listed: impl Iterator<Item = (&'w Arc<dyn Worker>, u32)>,
+    listed: impl Iterator<Item = (&'w Arc<dyn Worker>, u32, N)>,
+    named: impl Fn(N) -> u64,
     admits: impl Fn(RoutingState) -> bool,
 ) -> Option<usize> {
-    let pass = |passed: &mut Vec<u32>| {
-        passed.clear();
-        let mut set = FxHasher::default();
-        for (worker, at) in listed {
-            if admits(worker.routing_state()) {
-                passed.push(at);
-                set.write_usize(Arc::as_ptr(worker).addr());
-            }
-        }
-        if passed.is_empty() {
-            return None;
-        }
-        let at = picker.pick_among(set.finish(), passed.len());
-        passed.get(at).map(|&position| position as usize)
-    };
     PASSED.with(|passed| match passed.try_borrow_mut() {
-        Ok(mut passed) => pass(&mut passed),
+        Ok(mut passed) => pass_listed(&mut passed, picker, listed, named, admits),
         // A picker asked for a pick from inside its own, on this thread:
         // that pick takes a list of its own.
-        Err(_) => pass(&mut Vec::new()),
+        Err(_) => pass_listed(&mut Vec::new(), picker, listed, named, admits),
     })
+}
+
+/// [`among_listed`] with the list its pass writes: `passed` is emptied,
+/// takes the place of each worker that passes, and is what the picker's
+/// pick is read in. Compiled into each of the two places that hand a
+/// list: a pass builds no value to call it by.
+#[inline(always)]
+fn pass_listed<'w, N>(
+    passed: &mut Vec<u32>,
+    picker: &dyn Picker,
+    listed: impl Iterator<Item = (&'w Arc<dyn Worker>, u32, N)>,
+    named: impl Fn(N) -> u64,
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    passed.clear();
+    let mut set = RoundRobin::KEY_OF_NONE;
+    for (worker, at, name) in listed {
+        if admits(worker.routing_state()) {
+            passed.push(at);
+            set = RoundRobin::key_with(set, named(name));
+        }
+    }
+    if passed.is_empty() {
+        return None;
+    }
+    let at = picker.pick_among(set, passed.len());
+    passed.get(at).map(|&position| position as usize)
 }
 
 thread_local! {

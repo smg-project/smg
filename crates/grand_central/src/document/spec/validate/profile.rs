@@ -249,7 +249,12 @@ fn depth_edge(
 /// A consistent-hash stage's prefix depths against the view. A key ends
 /// with the last whole block at or under its depth, so `prefix_tokens` and
 /// each of the view's boundaries hold at least one block and no more blocks
-/// than a request carries.
+/// than a request carries. Under a host that lends its ring a profile the
+/// lent ring places is held to neither bound: that ring keys a prompt by
+/// its heads, cut in tokens
+/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
+/// Every other profile of such a host is held to both
+/// ([`check_own_rings`]).
 fn check_prefix_depth(
     stage: &ScoreStage,
     gates: Gates,
@@ -285,6 +290,29 @@ fn check_prefix_depth(
                 value: boundary.to_string(),
                 reason,
             });
+        }
+    }
+    Ok(())
+}
+
+/// [`check_prefix_depth`] for each `consistent-hash` stage of a profile
+/// that keys by its own blocks under a host that lends its ring. The
+/// document's check asks the built engine which profiles the lent ring
+/// places
+/// ([`Engine::placed_by_a_lent_ring`](crate::engine::Engine::placed_by_a_lent_ring)),
+/// and holds every other one here to what [`check_profile`] holds a
+/// profile to over any other catalog. A depth is written with its stage's
+/// parameters, and a stage named bare sets none.
+pub(super) fn check_own_rings(
+    name: &str,
+    p: &ProfileSpec,
+    view: &ViewSpec,
+) -> Result<(), SpecError> {
+    let gates = gates_of(p, view);
+    for (i, entry) in p.score.iter().enumerate() {
+        if let ScoreSpec::Params(stage) = entry {
+            let at = At::new(format!("profiles.{name}.score[{i}]")).sub(stage.name());
+            check_prefix_depth(stage, gates, view, &at)?;
         }
     }
     Ok(())
@@ -1135,7 +1163,12 @@ pub(super) fn check_profile(
                 spill_at.bad("rel", own.rel, reason)
             });
         }
-        check_prefix_depth(&stage, gates, view, &stage_at)?;
+        // A lent ring reads no block. Under a host that lends its ring a
+        // depth is held to the view's blocks behind the engine's build, in
+        // a profile the lent ring does not place (`check_own_rings`).
+        if !from.catalog.lends_rings() {
+            check_prefix_depth(&stage, gates, view, &stage_at)?;
+        }
         let count = || profile_sent(&mut sent, settings);
         match scorer_of(&stage, gates, &view.boundaries, from, count, &stage_at)? {
             Resolved::Built(scorer) => {

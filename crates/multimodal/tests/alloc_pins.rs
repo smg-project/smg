@@ -34,7 +34,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use common::counting_alloc::{Counting, BYTES, CALLS, LARGE_CALLS};
+use common::counting_alloc::{Counting, BYTES, CALLS, LARGE, LARGE_CALLS};
 use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
@@ -48,7 +48,7 @@ use llm_multimodal::{
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
     },
-    Modality, Parallelism,
+    MediaConnector, Modality, Parallelism,
 };
 
 #[global_allocator]
@@ -754,4 +754,45 @@ fn a_pillow_resize_copies_no_rgb8_image() {
             "the resize of an RGB8 image allocates no copy of it"
         );
     }
+}
+
+/// Planning a JPEG picture (its hash, its size, its orientation tag) copies
+/// nothing of the file's size: the header is read from the part before the
+/// first scan. The `image` crate's JPEG decoder copies all it is handed before
+/// it reads the header, which was one large buffer for every file of 256 KiB
+/// or more, and the whole file's bytes for every smaller one.
+#[test]
+fn a_jpeg_s_header_read_copies_no_file() {
+    let _window = window();
+    // Every task on this thread: no pool thread allocates into a measured window.
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let file = Bytes::from(fixture("large.jpg"));
+    assert!(file.len() >= LARGE, "a large buffer: {} bytes", file.len());
+    let plan = |bytes: Bytes| {
+        MediaConnector::decode_image(
+            bytes,
+            ImageDetail::Auto,
+            None,
+            TransparencyPolicy::CompositeOverWhite,
+            ImageSource::InlineBytes,
+        )
+        .expect("a frame")
+    };
+    // Warm: the first read pays for what the process keeps.
+    drop(plan(file.clone()));
+    let (frame, count) = counted(|| plan(file.clone()));
+    assert_eq!(frame.raw_bytes().len(), file.len());
+    assert_eq!(
+        count.large, 0,
+        "the header read of a JPEG allocates no large buffer: {count:?}"
+    );
+    assert!(
+        count.bytes < file.len() / 8,
+        "the header read of a JPEG allocates a fraction of the file: {count:?} for {} bytes",
+        file.len()
+    );
 }

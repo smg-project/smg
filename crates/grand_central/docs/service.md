@@ -285,7 +285,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
 - At its shutdown the gateway leaves the service behind its drain. It ends its reader and its link and waits for both, so the service reads the session's end then.
-- Two words of a pushed spec are not read yet: `plans.pd-pair.pairing` and the overload block's `shed`. The gateway keeps its start's words: those of the spec it was started with, else `--pd-pairing-mode` and `--worker-overload-shed`. Set the two flags to the spec's words.
+- A pushed spec also rules how the gateway pairs and whether its routes shed: its `plans.pd-pair.pairing` and its bindings' `shed_when_all_vetoed`. Where the bindings differ on the shed word, the routes steer.
 - A pushed `view.block_size` does not move the page of the trees the gateway lends its engine: they keep the block size they were made with. The gateway warns where a pushed spec reads those trees by another size. Give the service's spec the gateway's block size.
 - A pushed spec's shadow profile on a single request's binding, where the match leaves the `single` phase out, is loaded and never runs. A gateway's start refuses such a spec, and a push does not.
 - A push that changes a model's `index` entry lets go of that model's trees of the old size or cadence. The model starts from an empty tree. Another model that keeps the old numbers keeps its trees.
@@ -351,6 +351,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - It accepts single decisions, a pair at its prefill, and a decode call that names the pair's lease.
 - It accepts an encode request that carries its items (`DecideRequest.encode`).
 - It accepts a prefill or a decode request that its plan pairs no side of.
+- A frame's model is read as the worker registry reads a request's. The wildcard `unknown` names every model's workers: a host states it for a request that names no model, or whose body it does not read. A frame whose name nobody serves is shed `NoEndpoints`.
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
 - A request can be answered `Busy` with an unspecified reason, and its gateway then decides it. Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
@@ -372,7 +373,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A dispatch and a release under a gateway's own id are read whole and count nothing. No frame under such an id waits behind the leases' frames.
 - The crate's call tells such an end ([Placing a request under a controller](#placing-a-request-under-a-controller)). The SMG gateway places no request by that call yet, so it sends none.
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
-- A standby's breakers start closed when it takes the lead.
+- A standby's breakers start closed when it takes the lead. A worker the old leader held back is tried again, and five failed ends in a row hold it back again.
+- A leader doubts a worker by the worker crate's liveness check, on the worker's own object, and every decision reads it. A replica runs that check while it leads, so a new leader doubts a worker again once its own check sees it.
 - The breaker's own series do not show on `/metrics`: the controller installs no recorder for them.
 
 **`WatchWorkers`.**
@@ -451,7 +453,8 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 
 - It runs until its future is dropped, and ends nowhere else. Spawn it with a clone of the link. A panic of the host's function unwinds out of it.
 - The check and the host's function run on the thread that polls it, and a check takes tens of milliseconds. Poll it on a blocking thread to keep the request threads free.
-- Race a reader on a blocking thread against your shutdown signal: a blocking task cannot be aborted, and a runtime's drop waits for it.
+- Race a reader on a blocking thread against your shutdown signal: a blocking task cannot be aborted, and a runtime's drop waits for it. Look at the signal first: the call yields once behind each push, so the race ends behind the push in hand.
+- A host under a [`LinkKeeper`](#a-keeper-of-the-link) writes neither the thread nor the race. The keeper's `read_pushes()` starts that reader, and its `stop()` ends it.
 - Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
 - A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write. The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.
 - A spec the engine runs already is answered as taken and is not applied again. The test is the spec's digest, never a number.
@@ -566,8 +569,8 @@ let placement = asked.place(&request)?;
 - A request the call does not ask keeps no word of its link. It tells where a session stands when it is placed.
 - A controller counts a tell by the rules of [a request's end](#what-each-call-does).
 - The placement owes each end until its side ends (`Placement::owes_events`). A host that keeps the sides of a placement that owes keeps this one's, and the outcome a side's handle reports is the one told.
-- Nothing is told of a decode the host's engine takes again behind the prefill's answer. The tell read the first decode's row.
-- So under a policy spec that picks the decode there (`plans.pd-pair.decode: after-prefill`), a pair that asks its decode again tells its prefill's end alone.
+- A decode the host's engine takes again by the decode call's second half is told too. `Placement::decode_placed` reads the row of the decode taken, and its end is told under it.
+- The placement's own call (`Placement::decode_again`) reads no row: nothing is told of the decode it took. A host under a controller asks its decode by the two halves.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
 - A request with items beside facts or classes of another length than their list is not asked. The host's engine declines it. Where they turn so across the wait, the answer is given up, whatever it says.
@@ -673,7 +676,9 @@ For example, the watch may start again while a request is running. Its lease sta
 - The wait starts again at 250 ms once the watch tells an event at a place. A quiet fleet tells none, so a session opened again with no change keeps the last wait.
 - A watch that fails while the session stands opens again on that session, behind the same wait. The asks the session carries go on.
 - `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
-- `stop()` ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
+- `read_pushes()` starts the reader of [a pushed policy spec](#a-pushed-policy-spec) on a blocking thread, with what `apply_pushes` takes. Call it once: a second call starts no reader, drops its function and logs one warning.
+- `stop()` ends that reader first and waits for it, for one push at most: a push that waits behind that one is not read. Then it ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
+- A keeper that is dropped without `stop()` ends both without the wait. The reader does not hold a runtime that ends.
 
 ## Worker credentials
 

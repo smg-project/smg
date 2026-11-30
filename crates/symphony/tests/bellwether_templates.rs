@@ -1624,12 +1624,10 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
 
 /// One call of `get_weather` for each registry table whose layout says what its template writes
 /// between two calls and whose tag is built from its markers (the tags of Kimi K2 and Muse Spark
-/// are written from the layout), the Qwen3 tables aside: the table's name, that text, and the
-/// call as the acceptor above reads its tag. That is the call as the tag writes it but for `glm`
-/// and `iquest`, whose tags write the arguments in the `glm_xml` style where the acceptor reads
-/// a schema's leaf as one JSON value. DeepSeek V3.1 writes the calls of a turn in one block, so
-/// its row is the block of one call: the text between two calls is written inside the block,
-/// and two blocks stand back to back.
+/// are written from the layout), the Qwen3 tables and the block tables below aside: the table's
+/// name, that text, and the call as the acceptor above reads its tag. That is the call as the
+/// tag writes it but for `glm` and `iquest`, whose tags write the arguments in the `glm_xml`
+/// style where the acceptor reads a schema's leaf as one JSON value.
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     (
         "qwen2.5",
@@ -1688,16 +1686,37 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
         "\n",
         "<longcat_tool_call>get_weather\n<longcat_arg_key>city</longcat_arg_key>\n<longcat_arg_value>Paris</longcat_arg_value>\n</longcat_tool_call>",
     ),
+];
+
+/// The same for each such table whose template writes the calls of a turn in one block: the
+/// table's name, the text between two calls, and the block's opening, one call and the block's
+/// close. The text between two calls is written inside the block, and two blocks stand back to
+/// back.
+const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
     (
         "deepseek_v3.1",
         "",
-        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+        [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+        ],
+    ),
+    (
+        "deepseek_v3",
+        "\n",
+        [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}```<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+        ],
     ),
 ];
 
 /// Each of those tables, by the acceptor above: its layout says the text of the list between two
 /// calls, and the tag of a required turn that may hold several calls takes one call, two with
-/// that text between them, and no words after a call.
+/// that text between them, and no words after a call. A block table's tag takes the two calls
+/// in one block, two blocks back to back, and no words after a block.
 #[test]
 fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
@@ -1713,16 +1732,21 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
     }))
     .expect("a tool")];
     let mut wrong = Vec::new();
-    for (name, between, call) in ONE_CALL_OF {
+    // A table with no block is a row whose call nothing opens or closes.
+    let rows = ONE_CALL_OF
+        .iter()
+        .map(|&(name, between, call)| (name, between, ["", call, ""]))
+        .chain(ONE_BLOCK_OF.iter().copied());
+    for (name, between, [open, call, close]) in rows {
         let format = symphony::formats::Table::ALL
             .iter()
-            .find(|table| table.name() == *name)
+            .find(|table| table.name() == name)
             .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
             .format();
         let says = format
             .layout()
             .and_then(|layout| layout.between_calls.as_deref());
-        if says != Some(*between) {
+        if says != Some(between) {
             wrong.push(format!(
                 "{name}: its layout says {says:?} between two calls, the list {between:?}"
             ));
@@ -1736,10 +1760,18 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
                 },
             )
             .unwrap_or_else(|| panic!("{name}: no tag"));
+        // What stands between two tags: the layout's text, which a block holds inside itself.
+        let apart = if open.is_empty() { between } else { "" };
+        let one = format!("{open}{call}{close}");
         for (text, taken, what) in [
-            (call.to_string(), true, "one call"),
-            (format!("{call}{between}{call}"), true, "two calls"),
-            (format!("{call}{between}Done."), false, "words after a call"),
+            (one.clone(), true, "one call"),
+            (
+                format!("{open}{call}{between}{call}{close}"),
+                true,
+                "two calls",
+            ),
+            (format!("{one}{apart}{one}"), true, "two tags"),
+            (format!("{one}{apart}Done."), false, "words after a call"),
         ] {
             if accepts(&required, &text) != taken {
                 let read = if taken { "refused" } else { "taken" };

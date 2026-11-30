@@ -87,6 +87,7 @@ pub(crate) mod wire;
 
 pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
+pub(crate) use pushes::PushReader;
 
 /// Frames the client may queue toward the controller.
 const SESSION_QUEUE: usize = 16;
