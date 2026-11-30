@@ -2991,6 +2991,7 @@ impl PDRouter {
                 guard: decode_guard,
                 headers: response_headers,
                 mode: ChunkMode::Hook(hook),
+                usage: None,
             },
         )
     }

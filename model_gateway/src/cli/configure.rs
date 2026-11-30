@@ -1313,6 +1313,7 @@ impl CliArgs {
             )
             .tenant_rate_limit_enabled(self.serving.tenant_rate_limit_enabled)
             .tenant_rate_limit_config(self.serving.tenant_rate_limit_config.clone())
+            .tenant_token_metrics_enabled(self.serving.tenant_token_metrics_enabled)
             .cors_allowed_origins(self.serving.cors_allowed_origins.clone())
             .retry_config(RetryConfig {
                 max_retries: self.serving.retry_max_retries,

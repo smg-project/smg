@@ -114,6 +114,7 @@ const PLAIN: &[&str] = &[
     "priority_scheduler_tenant_metric_top_n",
     "tenant_rate_limit_enabled",
     "tenant_rate_limit_config",
+    "tenant_token_metrics_enabled",
     "cors_allowed_origins",
     "retry",
     "circuit_breaker",

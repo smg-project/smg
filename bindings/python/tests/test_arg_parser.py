@@ -957,6 +957,9 @@ class TestParseRouterArgs:
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
 
+        enabled = parse_router_args(["--tenant-token-metrics-enabled"])
+        assert enabled.tenant_token_metrics_enabled is True
+
         defaults = parse_router_args([])
         assert defaults.trust_tenant_header is False
         assert defaults.tenant_header_name == "x-smg-tenant-id"
@@ -967,6 +970,7 @@ class TestParseRouterArgs:
         assert defaults.priority_scheduler_tenant_metric_top_n == 32
         assert defaults.tenant_rate_limit_enabled is False
         assert defaults.tenant_rate_limit_config is None
+        assert defaults.tenant_token_metrics_enabled is False
 
     def test_tenant_api_key_without_separator_is_rejected(self):
         """A key without the ':' separator fails to parse, and the error does
