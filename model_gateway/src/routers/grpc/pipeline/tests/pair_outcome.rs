@@ -10,7 +10,8 @@
 //! hears. The stub serves both wires: the one whose pairs go out both at
 //! once, and the one whose pairs go out one behind the other.
 
-#[path = "../../../../../tests/unit/routers/grpc/pipeline/thinking_budget.rs"]
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/pipeline/tests/pair_outcome/thinking_budget.rs"]
 mod thinking_budget;
 
 use openai_protocol::worker::WorkerStatus;
