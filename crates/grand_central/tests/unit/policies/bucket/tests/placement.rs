@@ -1,6 +1,6 @@
 //! Where a prefill request goes: to its size's owner, or to the least
 //! booked survivor where the most booked stands too far ahead of it.
-//! The preset and a host that makes no lifecycle call stand here too.
+//! The preset and a host whose leases are on file stand here too.
 
 use super::*;
 
@@ -109,11 +109,20 @@ fn an_owner_that_is_no_survivor_hands_its_size_down_then_up() {
     );
 }
 
+/// The stage orders a prefill's rows and says so of no other phase
+/// ([`Scorer::orders_at`]). At each phase it says no for, both halves of that
+/// word hold. Every row is given one value. And the stage is left as it
+/// stood: a fresh one lists nobody and starts no cadence, and one that
+/// lists workers, holds bookings and owes a cut keeps its ranges, its
+/// bookings and the cut's instant.
 #[test]
 fn only_a_prefill_decision_is_placed() {
     let scorer = scorer(NEVER, 1.5, 5);
     let pool = pool(4);
-    for phase in [Phase::Single, Phase::Decode, Phase::Encode] {
+    assert!(scorer.orders_at(Phase::Prefill));
+    let others = [Phase::Single, Phase::Decode, Phase::Encode];
+    for phase in others {
+        assert!(!scorer.orders_at(phase), "{phase:?}");
         let facts = RequestFacts {
             phase,
             ..prefill("m", 1_500, SECOND)
@@ -136,6 +145,30 @@ fn only_a_prefill_decision_is_placed() {
         scorer.partitions.load().is_empty(),
         "a decision with no survivor"
     );
+
+    // Three workers listed at ten seconds and booked at eleven: the cut
+    // falls due at fifteen. A request of another phase a minute in makes
+    // no cut and moves no booking. The same request as a prefill does.
+    let (scorer, pool) = three_classes();
+    let state = |scorer: &Bucket| {
+        let next_cut = of(scorer, "m").lock().next_cut_micros;
+        (ranges(scorer), loads(scorer), next_cut)
+    };
+    let standing = state(&scorer);
+    for phase in others {
+        let facts = RequestFacts {
+            phase,
+            ..prefill("m", 1_500, 60 * SECOND)
+        };
+        assert_eq!(
+            led_by(&scorer, &facts, &pool, &all(&pool)),
+            None,
+            "{phase:?}"
+        );
+        assert_eq!(state(&scorer), standing, "{phase:?}");
+    }
+    led(&scorer, &pool, 1_500, 60 * SECOND);
+    assert_ne!(state(&scorer), standing, "a prefill makes the cut");
 }
 
 #[test]
@@ -331,30 +364,24 @@ fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     assert_eq!(placed, [2, 0, 1]);
 }
 
+/// The stage and its preset are built by a host that holds its decisions
+/// and by one whose leases are on file, the standalone controller: each
+/// makes the calls the stage needs.
 #[test]
-fn a_host_that_makes_no_lifecycle_call_refuses_the_stage_and_the_preset() {
-    let served = StageRegistry::builtin();
-    let unserved = StageRegistry::builtin().without_lifecycle();
+fn every_host_builds_the_stage_and_the_preset() {
+    let held = StageRegistry::builtin();
+    let on_file = StageRegistry::builtin().without_lifecycle();
     let named: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["bucket"],"pick":"best"}}}"#,
     )
     .expect("a well-formed document");
     let preset = PolicySpec::preset("bucket").expect("the preset's form");
-    for (spec, path) in [
-        (&named, "profiles.p.score[0].bucket"),
-        (&preset, "profiles.bucket.score[0].bucket"),
-    ] {
-        let engine = spec
-            .validate_in(&served, &[])
-            .expect("the host makes the calls");
-        assert!(engine.needs_lifecycle(), "{path}");
-        assert_eq!(
-            spec.validate_in(&unserved, &[]).err(),
-            Some(SpecError::NotInBuild {
-                path: path.to_string(),
-                what: "the lifecycle this stage needs",
-            }),
-            "{path}"
-        );
+    for spec in [&named, &preset] {
+        for catalog in [&held, &on_file] {
+            let engine = spec
+                .validate_in(catalog, &[])
+                .expect("every host makes the calls");
+            assert!(engine.needs_lifecycle());
+        }
     }
 }

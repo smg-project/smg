@@ -1,20 +1,20 @@
-//! The accounting of leases: the count a row reads of the leases that book
-//! its worker, the slot that holds a member's count across memberships and
-//! builds, the doors that move a count or give it back, and the decode
-//! sides on file beside the records that carry a pair's mark.
+//! The accounting of leases: the count a host keeps of the leases that
+//! book a worker, across memberships and builds, the doors that move a
+//! count or give it back, and the decode sides on file beside the records
+//! that carry a pair's mark.
 
 use super::*;
 
 #[test]
 fn a_rows_count_reads_the_leases_on_file_that_book_its_worker() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let (a, b) = (ready(&store, "http://a:1"), ready(&store, "http://b:1"));
     let (first, second) = (a.min(b), a.max(b));
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
     assert_eq!(in_flight(&store), [(first, 0), (second, 0)]);
     for (id, target) in [(1, a), (2, a), (3, b)] {
-        LeasesStore::issue(&store, booking(gateway, id, target, now)).expect("filed");
+        MemoryStore::issue(&store, booking(gateway, id, target, now)).expect("filed");
     }
     let of = |a_holds, b_holds| {
         let mut rows = [(a, a_holds), (b, b_holds)];
@@ -23,7 +23,7 @@ fn a_rows_count_reads_the_leases_on_file_that_book_its_worker() {
     };
     assert_eq!(in_flight(&store), of(2, 1));
     // A dispatch moves no count: the lease stands on file.
-    assert!(LeasesStore::dispatched(
+    assert!(MemoryStore::dispatched(
         &store,
         gateway,
         LeaseId(1),
@@ -39,65 +39,25 @@ fn a_rows_count_reads_the_leases_on_file_that_book_its_worker() {
     assert!(in_flight(&store).contains(&(c, 0)));
     // A lease of a worker that left ends on its own count, and no other
     // member's moves.
-    let revision = store.get(b).expect("the row").revision;
+    let revision = store.row(b).expect("the row").revision;
     assert!(store.remove(b, revision).is_some());
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     assert!(leases.released(gateway, LeaseId(3), None, ReleaseReason::WorkerRemoved));
     let mut left = [(a, 2), (c, 0)];
     left.sort_unstable();
     assert_eq!(in_flight(&store), left);
 }
 
-/// The counts are one table in pieces that never move: every slot names a
-/// cell of its own in whichever piece holds it, a run of slots is read in
-/// its order across the pieces, and the slot that names no cell reads zero
-/// and books nothing.
+/// A member's count is its own whichever member leaves or joins beside it:
+/// a worker that joins reads zero, and the leaver's leases end on the
+/// count they booked.
 #[test]
-fn a_count_is_found_by_its_slot_in_whichever_piece_holds_it() {
-    let counts = InFlightCounts::default();
-    // The first piece holds 1,024 cells and the second 2,048: one slot
-    // more stands in the third.
-    let slots: Vec<WorkerSlot> = (0..3_073).map(|_| counts.claim()).collect();
-    for &slot in &slots {
-        counts.book(slot, Session::NONE);
-    }
-    assert!(counts.of(&slots).all(|count| count == 1), "a cell a slot");
-    for &slot in &slots {
-        counts.free(slot, Session::NONE);
-    }
-    // Both ends of each piece, a count of its own on each.
-    let marked = [0, 1, 1_023, 1_024, 3_071, 3_072];
-    for (times, &at) in (1..).zip(&marked) {
-        for _ in 0..times {
-            counts.book(slots[at], Session::NONE);
-        }
-    }
-    counts.book(WorkerSlot::NONE, Session::NONE);
-    let ends = marked.iter().rev().map(|&at| slots[at]);
-    let run: Vec<WorkerSlot> = ends.chain([WorkerSlot::NONE, slots[2]]).collect();
-    assert_eq!(
-        counts.of(&run).collect::<Vec<_>>(),
-        [6, 5, 4, 3, 2, 1, 0, 0]
-    );
-    // A lease that leaves gives one back, and a count at zero stays there.
-    for slot in [slots[1_024], slots[2], WorkerSlot::NONE] {
-        counts.free(slot, Session::NONE);
-    }
-    let read: Vec<u32> = counts.of(&[slots[1_024], slots[2]]).collect();
-    assert_eq!(read, [3, 0]);
-}
-
-/// A member keeps its slot whichever member leaves or joins beside it, and
-/// the slot of a worker that left is given to no member after it: a worker
-/// that joins reads zero, and the leaver's leases end on the count they
-/// booked.
-#[test]
-fn a_member_keeps_its_slot_and_a_leavers_slot_is_given_to_no_one() {
+fn a_members_count_is_its_own_whoever_leaves_or_joins_beside_it() {
     let keys = ["http://a:1", "http://b:1", "http://c:1"];
     for leaver in 0..keys.len() {
-        let store = MemoryStore::new();
+        let store = hosted(MemoryStore::new());
         let ids: Vec<WorkerId> = keys.iter().map(|key| ready(&store, key)).collect();
-        let leases: &dyn LeasesStore = &store;
+        let leases: &MemoryStore = &store;
         let (gateway, now) = (GatewayId(1), Instant::now());
         leases.set_term(1);
         // One lease on the first worker, two on the second, three on the
@@ -113,7 +73,7 @@ fn a_member_keeps_its_slot_and_a_leavers_slot_is_given_to_no_one() {
                 }
             }
         }
-        let revision = store.get(ids[leaver]).expect("the row");
+        let revision = store.row(ids[leaver]).expect("the row");
         assert!(store.remove(ids[leaver], revision.revision).is_some());
         let joined = ready(&store, "http://d:1");
         let stayers = (1..).zip(&ids).filter(|&(_, &id)| id != ids[leaver]);
@@ -133,18 +93,18 @@ fn a_member_keeps_its_slot_and_a_leavers_slot_is_given_to_no_one() {
 /// worker's count and asks for no build: its host's count reads the lease
 /// inside the window and behind the window's build, and each lease ends
 /// on the count it booked.
-fn filed_ahead_of_a_first_build(file: fn(&dyn LeasesStore, GatewayId, &[LeaseRecord; 2])) {
-    let store = MemoryStore::new();
+fn filed_ahead_of_a_first_build(file: fn(&MemoryStore, GatewayId, &[LeaseRecord; 2])) {
+    let store = hosted(MemoryStore::new());
     let built = ready(&store, "http://a:1");
     // No build is asked for the second worker: its registration's is owed
     // to the window when its lease is filed.
     let owed = store.upsert(facts("http://b:1", 1)).id();
-    let revision = store.get(owed).expect("the row").revision;
+    let revision = store.row(owed).expect("the row").revision;
     store
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
     assert!(store.publish_due().is_some(), "a build is owed");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let records = [
@@ -172,8 +132,8 @@ fn filed_ahead_of_a_first_build(file: fn(&dyn LeasesStore, GatewayId, &[LeaseRec
     assert_eq!(in_flight(&store), of(0));
 }
 
-/// The issue door books the slot a member's write gave it, inside the
-/// member's registration window too.
+/// The issue door books a member's count inside the member's registration
+/// window too.
 #[test]
 fn a_lease_issued_ahead_of_its_workers_first_build_books_its_count() {
     filed_ahead_of_a_first_build(|leases, _, records| {
@@ -183,7 +143,7 @@ fn a_lease_issued_ahead_of_its_workers_first_build_books_its_count() {
     });
 }
 
-/// The restore door reads the same slot: a gateway's pages may list a
+/// The restore door books the same count: a gateway's pages may list a
 /// lease on a member inside its registration window.
 #[test]
 fn a_lease_restored_ahead_of_its_workers_first_build_books_its_count() {
@@ -197,12 +157,12 @@ fn a_lease_restored_ahead_of_its_workers_first_build_books_its_count() {
 /// build to its window.
 #[test]
 fn a_lease_issued_leaves_an_owed_build_to_its_window() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let built = ready(&store, "http://a:1");
     let owed = store.upsert(facts("http://b:1", 1)).id();
     assert!(store.publish_due().is_some(), "a build is owed");
     let builds = store.membership_builds();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, built, now)), Ok(()));
@@ -228,15 +188,15 @@ fn a_lease_issued_leaves_an_owed_build_to_its_window() {
 /// window's build, and the lease ends on the count it booked.
 #[test]
 fn a_lease_dispatched_onto_a_worker_inside_its_window_books_its_count() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let built = ready(&store, "http://a:1");
     let owed = store.upsert(facts("http://b:1", 1)).id();
-    let revision = store.get(owed).expect("the row").revision;
+    let revision = store.row(owed).expect("the row").revision;
     store
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
     let builds = store.membership_builds();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let mut targets = Targets::new();
@@ -273,19 +233,19 @@ fn a_lease_dispatched_onto_a_worker_inside_its_window_books_its_count() {
     assert_eq!(in_flight(&store), of(0));
 }
 
-/// A member that leaves inside its registration window takes its slot
-/// with it: the lease filed on it ends on the count it booked, and the
-/// member that joins next is given another.
+/// A lease filed on a member that leaves inside its registration window
+/// ends on the count it booked: the member that joins next reads none of
+/// it.
 #[test]
-fn a_member_that_leaves_inside_its_window_takes_its_slot_with_it() {
-    let store = MemoryStore::new();
+fn a_lease_on_a_member_that_left_inside_its_window_ends_on_its_own_count() {
+    let store = hosted(MemoryStore::new());
     let built = ready(&store, "http://a:1");
     let left = store.upsert(facts("http://b:1", 1)).id();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, left, now)), Ok(()));
-    let revision = store.get(left).expect("the row").revision;
+    let revision = store.row(left).expect("the row").revision;
     assert!(store.remove(left, revision).is_some());
     let joined = ready(&store, "http://c:1");
     let mut rows = [(built, 0), (joined, 0)];
@@ -300,7 +260,7 @@ fn a_member_that_leaves_inside_its_window_takes_its_slot_with_it() {
 /// joined inside the window.
 #[test]
 fn a_membership_build_leaves_no_member_in_the_table() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let first = ready(&store, "http://a:1");
     assert_eq!(store.filed_members(), 0, "the first build listed it");
     let second = store.upsert(facts("http://b:1", 1)).id();
@@ -316,12 +276,12 @@ fn a_membership_build_leaves_no_member_in_the_table() {
 /// its window books its count.
 #[cfg(feature = "controller")]
 #[test]
-fn a_generation_that_builds_no_membership_leaves_a_joiners_slot_on_file() {
-    let store = MemoryStore::new();
+fn a_generation_that_builds_no_membership_leaves_a_joiner_on_file() {
+    let store = hosted(MemoryStore::new());
     store.apply(manual_ruled(1, 60, 30)).expect("generation 1");
     let built = ready(&store, "http://a:1");
     let owed = store.upsert(facts("http://b:1", 1)).id();
-    let revision = store.get(owed).expect("the row").revision;
+    let revision = store.row(owed).expect("the row").revision;
     store
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
@@ -331,7 +291,7 @@ fn a_generation_that_builds_no_membership_leaves_a_joiners_slot_on_file() {
         (true, 1),
         "the generation built no membership"
     );
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, owed, now)), Ok(()));
@@ -341,13 +301,12 @@ fn a_generation_that_builds_no_membership_leaves_a_joiners_slot_on_file() {
     assert_eq!(in_flight(&store), rows);
 }
 
-/// A member filed with no model stands in no pool, and the world of the
-/// build behind its write names its slot all the same. The refresh that
-/// gives it its first model pays its own build, and a lease on the
-/// member books its count.
+/// A member filed with no model is named by the build behind its write.
+/// The refresh that gives it its first model owes its build as any
+/// refresh does, and a lease on the member books its count.
 #[test]
-fn a_member_given_its_first_model_pays_that_build_and_books_a_lease() {
-    let store = MemoryStore::new();
+fn a_member_given_its_first_model_owes_its_build_and_books_a_lease() {
+    let store = hosted(MemoryStore::new());
     let built = ready(&store, "http://a:1");
     let bare = WorkerFacts {
         models: Vec::new(),
@@ -356,16 +315,19 @@ fn a_member_given_its_first_model_pays_that_build_and_books_a_lease() {
     let owed = store.upsert(bare).id();
     store.publish_now();
     assert_eq!(store.filed_members(), 0, "the build named it, in no pool");
-    // The same incarnation with a model: the row and its slot stay.
+    // The same incarnation with a model: the row stays under its id.
     let builds = store.membership_builds();
     assert_eq!(store.upsert(facts("http://b:1", 1)).id(), owed);
-    let paid = (store.membership_builds() - builds, store.publish_due());
-    assert_eq!(paid, (1, None), "the refresh paid its build");
-    let revision = store.get(owed).expect("the row").revision;
+    let paid = (
+        store.membership_builds() - builds,
+        store.publish_due().is_some(),
+    );
+    assert_eq!(paid, (0, true), "the refresh owes its build");
+    let revision = store.row(owed).expect("the row").revision;
     store
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, owed, now)), Ok(()));
@@ -379,7 +341,7 @@ fn a_member_given_its_first_model_pays_that_build_and_books_a_lease() {
 /// and through the write that gives it its first model.
 #[test]
 fn a_lease_on_a_member_in_no_pool_books_its_count() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let built = ready(&store, "http://a:1");
     let bare = WorkerFacts {
         models: Vec::new(),
@@ -388,14 +350,14 @@ fn a_lease_on_a_member_in_no_pool_books_its_count() {
     let owed = store.upsert(bare).id();
     store.publish_now();
     assert_eq!(store.filed_members(), 0, "the build named it, in no pool");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, owed, now)), Ok(()));
     assert_eq!(in_flight(&store), [(built, 0)], "it serves no model");
     assert_eq!(booked_on(&store, owed), Some(1), "booked, in no pool");
     assert_eq!(store.upsert(facts("http://b:1", 1)).id(), owed);
-    let revision = store.get(owed).expect("the row").revision;
+    let revision = store.row(owed).expect("the row").revision;
     store
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
@@ -405,126 +367,79 @@ fn a_lease_on_a_member_in_no_pool_books_its_count() {
     assert_eq!(in_flight(&store), rows);
 }
 
-/// A world names the slot of a member in no pool from the build behind
-/// its write to the build behind its leave, a slot of its own, and of
-/// no worker beside the members its build read.
-#[test]
-fn a_world_names_a_member_in_no_pool_until_it_leaves() {
-    let store = MemoryStore::new();
-    let pooled = ready(&store, "http://a:1");
-    let bare = WorkerFacts {
-        models: Vec::new(),
-        ..facts("http://b:1", 1)
-    };
-    let owed = store.upsert(bare).id();
-    let listed = store.snapshot().booked_of(pooled);
-    assert!(listed.is_some());
-    assert!(
-        store.snapshot().booked_of(owed).is_none(),
-        "inside its window"
-    );
-    store.publish_now();
-    let named = store.snapshot().booked_of(owed);
-    assert!(named.is_some(), "named, in no pool");
-    assert_ne!(named, listed, "a slot of its own");
-    assert_eq!(store.snapshot().booked_of(pooled), listed);
-    let revision = store.get(owed).expect("the row").revision;
-    assert!(store.remove(owed, revision).is_some());
-    assert!(store.snapshot().booked_of(owed).is_none(), "it left");
-    assert_eq!(store.snapshot().booked_of(pooled), listed);
-}
-
-/// A generation of the standing pairing mode builds no membership: the
-/// world it publishes still names the slot of a member in no pool.
-#[cfg(feature = "controller")]
-#[test]
-fn a_generation_that_builds_no_membership_still_names_a_member_in_no_pool() {
-    let store = MemoryStore::new();
-    store.apply(manual_ruled(1, 60, 30)).expect("generation 1");
-    ready(&store, "http://a:1");
-    let bare = WorkerFacts {
-        models: Vec::new(),
-        ..facts("http://b:1", 1)
-    };
-    let owed = store.upsert(bare).id();
-    store.publish_now();
-    let named = store.snapshot().booked_of(owed);
-    assert!(named.is_some());
-    store.apply(manual_ruled(2, 60, 30)).expect("generation 2");
-    assert_eq!(
-        store.snapshot().booked_of(owed),
-        named,
-        "the generation built no membership"
-    );
-}
-
-/// A standby follows the refresh as its leader wrote it: its restored
-/// world names the slot of the member given its first model, the
-/// followed refresh pays its own build and files nothing, and a lease on
-/// the member books its count.
+/// A standby follows the refresh as its leader wrote it: the followed
+/// refresh of a member given its first model owes its build and files
+/// nothing, and a lease on the member books its count.
 #[test]
 fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
-    let leader = MemoryStore::new();
+    let leader = hosted(MemoryStore::new());
     let bare = WorkerFacts {
         models: Vec::new(),
         ..facts("http://b:1", 1)
     };
     let owed = leader.upsert(bare).id();
-    let revision = leader.get(owed).expect("the row").revision;
+    let revision = leader.row(owed).expect("the row").revision;
     leader
         .set_status(owed, WorkerStatus::Ready, revision)
         .expect("ready");
     leader.publish_now();
-    let standby = MemoryStore::new();
+    let standby = hosted(MemoryStore::new());
     assert!(standby.restore_from(leader.checkpoint()));
     assert_eq!(standby.filed_members(), 0, "the restore built its world");
-    let restored = standby.snapshot().booked_of(owed);
-    assert!(restored.is_some(), "the restored world names its slot");
     // The leader gives the member its first model and the standby follows.
     let unjournaled = Position::default();
     let refresh = leader.upsert(facts("http://b:1", 1));
-    let row = leader.get(owed);
+    let row = leader.row(owed);
     let builds = standby.membership_builds();
-    standby.follow(unjournaled, WorkersStore::epoch(&leader), refresh, row);
+    standby.follow(unjournaled, MemoryStore::epoch(&leader), refresh, row);
     let built = standby.membership_builds() - builds;
     assert_eq!(
-        (built, standby.publish_due(), standby.filed_members()),
-        (1, None, 0),
-        "the followed refresh pays its build and files nothing"
+        (
+            built,
+            standby.publish_due().is_some(),
+            standby.filed_members()
+        ),
+        (0, true, 0),
+        "the followed refresh owes its build and files nothing"
     );
-    let leases: &dyn LeasesStore = &standby;
+    let leases: &MemoryStore = &standby;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     assert_eq!(leases.issue(booking(gateway, 1, owed, now)), Ok(()));
     assert_eq!(in_flight(&standby), [(owed, 1)]);
 }
 
-/// A member back under its key and incarnation is one that joined: it is
-/// given the table's next slot, and the leases on file for the one that
-/// left end on the count they booked.
+/// A member back under its key and incarnation takes its id again, and
+/// the leases on file for the registration that left end on the count
+/// they booked. The cases' host keeps one count an id, so it reads them
+/// under the id until they end: a host of worker objects counts the new
+/// registration on its new object.
 #[test]
-fn a_member_back_under_its_id_is_given_the_next_slot() {
-    let store = MemoryStore::new();
+fn the_leases_of_a_member_that_left_end_on_the_count_they_booked() {
+    let store = hosted(MemoryStore::new());
     let (stays, leaves) = (ready(&store, "http://a:1"), ready(&store, "http://b:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     for id in 1..=2 {
         assert_eq!(leases.issue(booking(gateway, id, leaves, now)), Ok(()));
     }
-    let row = store.get(leaves).expect("the row");
+    let row = store.row(leaves).expect("the row");
     assert!(store.remove(leaves, row.revision).is_some());
     // The same key and incarnation after the leave: the same id, and the
     // two leases of the registration that left still on file.
     let back = ready(&store, "http://b:1");
     assert_eq!(back, leaves);
-    let mut stand = [(stays, 0), (back, 0)];
-    stand.sort_unstable();
-    assert_eq!(in_flight(&store), stand);
+    let stand = |held| {
+        let mut stand = [(stays, 0), (back, held)];
+        stand.sort_unstable();
+        stand
+    };
+    assert_eq!(in_flight(&store), stand(2), "on the count they booked");
     for id in 1..=2 {
         assert!(leases.released(gateway, LeaseId(id), None, ReleaseReason::WorkerRemoved));
     }
-    assert_eq!(in_flight(&store), stand);
+    assert_eq!(in_flight(&store), stand(0));
 }
 
 /// A record filed over one on file under its key gives the first's count
@@ -532,9 +447,9 @@ fn a_member_back_under_its_id_is_given_the_next_slot() {
 /// one count.
 #[test]
 fn a_record_filed_over_one_on_file_gives_the_firsts_count_back() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let page = booking(gateway, 7, a, now);
@@ -547,9 +462,9 @@ fn a_record_filed_over_one_on_file_gives_the_firsts_count_back() {
 /// their workers.
 #[test]
 fn a_sweeps_one_write_gives_back_the_counts_of_every_gateway_that_goes() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let (a, b) = (ready(&store, "http://a:1"), ready(&store, "http://b:1"));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let now = Instant::now();
     leases.set_term(1);
     // Gateways 1 and 3 go, gateway 2 stays with its two leases.
@@ -570,7 +485,7 @@ fn a_sweeps_one_write_gives_back_the_counts_of_every_gateway_that_goes() {
 
 #[test]
 fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let (a, b) = (ready(&store, "http://a:1"), ready(&store, "http://b:1"));
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
@@ -591,7 +506,7 @@ fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
         picked: PickRecord::of(&targets),
         ..booking(gateway, id, a, now)
     };
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     leases.issue(picked(1)).expect("filed");
     assert_eq!(in_flight(&store), of(1, 0));
     // The gateway dispatched to the pick's second target: the count is b's.
@@ -626,7 +541,7 @@ fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
 /// target and the counts as the first set them.
 #[test]
 fn a_second_dispatch_on_a_third_target_of_the_pick_moves_nothing() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let workers = ["http://a:1", "http://b:1", "http://c:1"].map(|key| ready(&store, key));
     let [a, b, c] = workers;
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -647,7 +562,7 @@ fn a_second_dispatch_on_a_third_target_of_the_pick_moves_nothing() {
         picked: PickRecord::of(&targets),
         ..booking(gateway, 1, a, now)
     };
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     leases.issue(record).expect("filed");
     let on = |target_index| Dispatch {
         target_index,
@@ -674,7 +589,7 @@ fn a_second_dispatch_on_a_third_target_of_the_pick_moves_nothing() {
 /// the dispatch all the same.
 #[test]
 fn a_dispatch_on_another_rank_of_the_leases_worker_moves_the_index_alone() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
@@ -690,7 +605,7 @@ fn a_dispatch_on_another_rank_of_the_leases_worker_moves_the_index_alone() {
         picked: PickRecord::of(&targets),
         ..booking(gateway, 1, a, now)
     };
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     leases.issue(record).expect("filed");
     let on = Dispatch {
         target_index: 1,
@@ -710,9 +625,9 @@ fn a_dispatch_on_another_rank_of_the_leases_worker_moves_the_index_alone() {
 /// of what it filed.
 #[test]
 fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_other() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let [p, d0, d1] = ["p", "d0", "d1"].map(|name| ready(&store, &format!("http://{name}:1")));
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     let gone = ReleaseReason::ClientGone;
     leases.set_term(1);
@@ -770,8 +685,7 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     read("the last side's release", &filed);
     // A decision's issue of a single, under an id the store mints, beside
     // a pair; a release of the pair whole.
-    let slot = store.snapshot().booked_of(p);
-    let single = store.issue_decided(booking(gateway, 0, p, now), slot, |_| ());
+    let single = store.issue_decided(booking(gateway, 0, p, now), |_| ());
     let single = single.expect("minted under the store's term").id;
     issue_pair(leases, pair(10, p, &[d0], now)).expect("free");
     filed.extend([(single.0, false), (10, true)]);
@@ -816,9 +730,9 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
 
 #[test]
 fn every_door_that_takes_a_lease_off_the_file_gives_its_count_back() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let ok = Outcome {

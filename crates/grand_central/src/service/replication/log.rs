@@ -295,13 +295,13 @@ impl Ring {
 /// locks go ([`Log::on_watched`]).
 ///
 /// The bound in bytes: a slot is at most 120 bytes whatever the event. A
-/// membership event's rows stand apart from its slot, 352 bytes a
-/// row and its strings: about 0.55 KB an event at a row of a short URL, one
-/// model, no label, no pairing descriptor and no encode connector, a second
-/// row for a replacement, so 4,096 membership events are about 2.2 MB at
-/// that row. A pairing descriptor stands apart from its row, 168 bytes and
-/// its strings, held once for every copy of that row, and so does a
-/// provider's key, 64 bytes and its strings.
+/// membership event's rows stand apart from its slot, 376 bytes a
+/// row and its strings: about 0.57 KB an event at a row of a short URL, one
+/// model, no label, no pairing descriptor and no text of an encode offer, a
+/// second row for a replacement, so 4,096 membership events are about
+/// 2.3 MB at that row. A pairing descriptor stands apart from its row, 168
+/// bytes and its strings, held once for every copy of that row, and so does
+/// a provider's key, 64 bytes and its strings.
 ///
 /// The fields stand in the order written (`repr(C)`), the lock first: a
 /// read addresses the ring off the log's own pointer, whatever the ring's
@@ -466,9 +466,9 @@ impl Log {
     /// log again for its words. Four callers read it, each in its own
     /// turn: the election's reader, the replication's check, the door's check
     /// of its term and the door's word for a status it writes. The check
-    /// runs ahead of a life's mint, of each row a registration writes or
-    /// removes and of a refresh's write, and once more behind a write the
-    /// store did not take. The word is asked under an object's lock and under
+    /// runs ahead of a life's mint and of each row a registration writes
+    /// or removes, and once more behind a write the store did not take.
+    /// The word is asked under an object's lock and under
     /// the store's membership lock: this read takes the log's lock alone,
     /// and no holder of the log's lock takes one of those two. A write
     /// that names its term meets the same test once more, in the take of
@@ -507,6 +507,28 @@ impl Log {
     /// log and no longer).
     pub fn holds(&self, at: Position) -> bool {
         (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
+    }
+
+    /// Whether a standby's log stands behind `at` and may come to hold it
+    /// by the events it applies: a place past the head, under a term no
+    /// lower than the head's, and no further past the head than the writes
+    /// the log retains. A leader numbers its writes one after the other
+    /// and its terms never fall, so a later place under a lower term is
+    /// another history's. A leader whose log let go a write after this
+    /// head restores the standby from a snapshot, and the log restarts at
+    /// another place. A place that names no term is no leader's
+    /// ([`Log::holds`]). A controller's watch asks it, and no other build
+    /// of the crate.
+    #[cfg(feature = "controller")]
+    pub(crate) fn behind(&self, at: Position) -> bool {
+        let head = self.ring.lock().head;
+        at.term != 0
+            && at.term >= head.term
+            && at
+                .seq
+                .checked_sub(head.seq)
+                .and_then(|ahead| usize::try_from(ahead).ok())
+                .is_some_and(|ahead| (1..=self.watched).contains(&ahead))
     }
 
     /// The writes after `after`, oldest first, into `out` (cleared first):

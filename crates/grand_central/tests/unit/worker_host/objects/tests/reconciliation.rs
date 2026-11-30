@@ -474,7 +474,7 @@ fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock(
     let row = row.expect("the store takes the write").id();
     let id = objects.object(row).expect("the row's object");
     let worker = registry.get(&id).expect("a registered worker");
-    let revision = store.get(row).expect("the worker's row").revision;
+    let revision = store.row(row).expect("the worker's row").revision;
     assert!(store
         .set_status(row, WorkerStatus::NotReady, revision)
         .is_some());
@@ -495,7 +495,7 @@ fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock(
         },
     );
     assert_eq!(
-        store.get(row).map(|row| row.status),
+        store.row(row).map(|row| row.status),
         Some(WorkerStatus::Ready)
     );
     assert_eq!(
@@ -614,7 +614,7 @@ fn an_objects_entry_stands_before_the_registry_tells_of_it() {
     );
 
     assert!(objects.patch(&store, row, labels("gold"), built).is_some());
-    let replaced = store.get(row).expect("a row").revision;
+    let replaced = store.row(row).expect("a row").revision;
     assert_ne!(replaced, built);
     let at_replacement = READ.take();
     assert!(!at_replacement.is_empty(), "a replacement publishes");
@@ -623,4 +623,118 @@ fn an_objects_entry_stands_before_the_registry_tells_of_it() {
         "{at_replacement:?}"
     );
     WATCHED.set(None);
+}
+
+/// A row holds its worker's KV connector as a label, and every object the
+/// holder lays of the row states the connector in its own field: the one a
+/// write adds, the one a write or a patch of another label lays in its
+/// place, the one a cut laid whole lays, and the one laid once the
+/// connector's own label moves. A row that drops the label states none.
+/// What a host's dispatch reads of a pair's side is the object in the
+/// registry, so each of these is a followed side's connector.
+#[test]
+fn a_rows_connector_stands_on_each_object_laid_of_it() {
+    let stated = |connector: Option<&str>, tier: &str| {
+        let mut labels = BTreeMap::from([("tier".to_string(), tier.to_string())]);
+        if let Some(connector) = connector {
+            labels.insert("kv_connector".to_string(), connector.to_string());
+        }
+        WorkerFacts {
+            labels,
+            ..facts(A, 1)
+        }
+    };
+    let replica = Replica::new();
+    let held = |tier: &str| {
+        let spec = replica.at(A).metadata().spec.clone();
+        assert_eq!(spec.labels.get("tier").map(String::as_str), Some(tier));
+        assert!(!spec.labels.contains_key("kv_connector"));
+        spec.kv_connector.clone()
+    };
+
+    // An addition.
+    replica.write(stated(Some("NixlConnector"), "gold"));
+    assert_eq!(held("gold").as_deref(), Some("NixlConnector"));
+
+    // A replacement: another label moves, by a registration's write, by a
+    // patch, and by a patch around the holder that a cut laid whole lays.
+    replica.write(stated(Some("NixlConnector"), "silver"));
+    assert_eq!(held("silver").as_deref(), Some("NixlConnector"));
+    let relabelled = |tier: &str| WorkerPatch {
+        labels: Some(stated(Some("NixlConnector"), tier).labels),
+        ..WorkerPatch::default()
+    };
+    replica.patch(A, relabelled("bronze"));
+    assert_eq!(held("bronze").as_deref(), Some("NixlConnector"));
+    replica.patch_around(A, relabelled("copper"));
+    replica.lay_standing();
+    assert_eq!(held("copper").as_deref(), Some("NixlConnector"));
+
+    // The connector's own label moves, by a write and by a patch, then
+    // leaves.
+    replica.write(stated(Some("MooncakeConnector"), "copper"));
+    assert_eq!(held("copper").as_deref(), Some("MooncakeConnector"));
+    replica.patch(
+        A,
+        WorkerPatch {
+            labels: Some(stated(Some("NixlConnector"), "copper").labels),
+            ..WorkerPatch::default()
+        },
+    );
+    assert_eq!(held("copper").as_deref(), Some("NixlConnector"));
+    replica.write(stated(None, "copper"));
+    assert_eq!(held("copper"), None);
+}
+
+/// A row holds its worker's KV transfer engine id as a label, and every
+/// object the holder lays of the row is built with it: the one a write
+/// adds, the one a patch of another label lays in its place, and the one
+/// laid once the id's own label moves, as a follower lays a row its
+/// controller wrote again. A row that drops the label states none.
+#[test]
+fn a_rows_engine_id_stands_on_each_object_laid_of_it() {
+    let stated = |id: Option<&str>, tier: &str| {
+        let mut labels = BTreeMap::from([("tier".to_string(), tier.to_string())]);
+        if let Some(id) = id {
+            labels.insert("kv_engine_id".to_string(), id.to_string());
+        }
+        WorkerFacts {
+            labels,
+            ..facts(A, 1)
+        }
+    };
+    let replica = Replica::new();
+    let held = |tier: &str| {
+        let object = replica.at(A);
+        let spec = object.metadata().spec.clone();
+        assert_eq!(spec.labels.get("tier").map(String::as_str), Some(tier));
+        assert!(!spec.labels.contains_key("kv_engine_id"));
+        assert_eq!(object.kv_engine_id(), spec.kv_engine_id);
+        spec.kv_engine_id.clone()
+    };
+
+    replica.write(stated(Some("engine-1"), "gold"));
+    assert_eq!(held("gold").as_deref(), Some("engine-1"));
+    replica.patch(
+        A,
+        WorkerPatch {
+            labels: Some(stated(Some("engine-1"), "silver").labels),
+            ..WorkerPatch::default()
+        },
+    );
+    assert_eq!(held("silver").as_deref(), Some("engine-1"));
+
+    // The id's own label moves, by a write and by a patch, then leaves.
+    replica.write(stated(Some("engine-2"), "silver"));
+    assert_eq!(held("silver").as_deref(), Some("engine-2"));
+    replica.patch(
+        A,
+        WorkerPatch {
+            labels: Some(stated(Some("engine-3"), "silver").labels),
+            ..WorkerPatch::default()
+        },
+    );
+    assert_eq!(held("silver").as_deref(), Some("engine-3"));
+    replica.write(stated(None, "silver"));
+    assert_eq!(held("silver"), None);
 }

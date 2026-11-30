@@ -5,7 +5,8 @@ use smg_worker::{
     model_card::ModelCard,
     pd::pairing::{layout_labels, PairingMismatch, PdPairingMode},
     worker::{
-        ConnectionMode, HealthCheckConfig, OverloadUpdate, RuntimeType, WorkerSpec, WorkerType,
+        ConnectionMode, ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, RuntimeType,
+        WorkerSpec, WorkerType,
     },
 };
 
@@ -644,5 +645,50 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
     for verb in [None, Some(Over::Updated(&object)), replaced] {
         assert_eq!(alone(&[Some(4_096)], verb), windowed(4_096));
         assert_eq!(alone(&[None], verb), windowed(0));
+    }
+}
+
+/// The policy a worker's spec states for constrained decoding reaches the
+/// row among its labels, under the label a worker reads where its spec
+/// states none, the spec's value over a label of the name. So the object
+/// built of the row is read through a grammar when the worker is, and the
+/// reading of that object states the row's labels again. A spec that
+/// states none leaves the label as it stands.
+#[test]
+fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
+    let found = |policy: Option<ConstrainedDecoding>, label: Option<&str>| {
+        let mut spec = WorkerSpec::new(URL.to_owned());
+        spec.constrained_decoding = policy;
+        spec.labels.insert("tier".to_owned(), "gold".to_owned());
+        if let Some(label) = label {
+            let name = ConstrainedDecoding::LABEL.to_owned();
+            spec.labels.insert(name, label.to_owned());
+        }
+        <BasicWorkerBuilder>::from_spec(spec).build()
+    };
+    let (always, requested) = (ConstrainedDecoding::Always, ConstrainedDecoding::Requested);
+    for (policy, label, laid, read) in [
+        (Some(always), None, Some("always"), always),
+        (Some(always), Some("requested"), Some("always"), always),
+        (
+            Some(requested),
+            Some("always"),
+            Some("requested"),
+            requested,
+        ),
+        (None, Some("always"), Some("always"), always),
+        (None, None, None, requested),
+    ] {
+        let worker = found(policy, label);
+        assert_eq!(ConstrainedDecoding::of(&worker.metadata().spec), read);
+        let stated = facts(&worker, None);
+        let named = stated.labels.get(ConstrainedDecoding::LABEL);
+        assert_eq!(named.map(String::as_str), laid, "{policy:?} {label:?}");
+        assert_eq!(stated.labels.get("tier").map(String::as_str), Some("gold"));
+        let built = object(&row(stated.clone()));
+        let of_row = ConstrainedDecoding::of(&built.metadata().spec);
+        assert_eq!(of_row, read, "{policy:?} {label:?}");
+        let back = facts(built.as_ref(), Some(&stated));
+        assert_eq!(back.labels, stated.labels, "{policy:?} {label:?}");
     }
 }

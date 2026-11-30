@@ -225,6 +225,98 @@ fn a_text_alone_states_its_length_in_characters_where_a_stage_reads_a_size() {
     assert_eq!(sizes(&sized, Some(&[3; 9])), (9, (0, 0), 9));
 }
 
+/// The facts a request holds of its prompt beside the size of one block:
+/// the blocks, what they hash, the partition's seed and the three sizes.
+#[cfg(feature = "in-process")]
+fn beside_the_block_size(facts: &RequestFacts<'_>) -> (Vec<u64>, HashKind, u64, [u32; 3]) {
+    let sizes = [facts.prompt_tokens, facts.prompt_chars, facts.prompt_bytes];
+    (
+        facts.block_hashes.to_vec(),
+        facts.hash_kind,
+        facts.namespace_seed,
+        sizes,
+    )
+}
+
+/// Under a document that reads no block of a request, the sizes written
+/// with no value made are the ones the hashes' value writes: of token ids,
+/// of a text, of both and of neither, into a request that holds no size
+/// and into one that holds each. The size of one block alone differs. The
+/// value writes the model's, and the sizes written alone leave it `0`,
+/// which reads the view's. The two presets here read no block: one reads a
+/// request's size, so a text's characters are counted, and one does not.
+/// The engine's own placing call writes the sizes so: the case builds with
+/// that call.
+#[cfg(feature = "in-process")]
+#[test]
+fn sizes_written_with_no_value_made_are_the_ones_the_value_writes() {
+    assert!(
+        !document().reads_no_block(),
+        "the cache-aware preset reads blocks"
+    );
+    let tokens: Vec<u32> = (1..=40).collect();
+    let text = "\u{e9}".repeat(40);
+    let seeds = HashSeeds {
+        event: namespace_seed(None, Some("partition")),
+        partition: 7,
+    };
+    let prompts: [(Option<&[u32]>, Option<&str>); 4] = [
+        (Some(&tokens), None),
+        (None, Some(&text)),
+        (Some(&tokens), Some(&text)),
+        (None, None),
+    ];
+    let mut sized_ones = 0;
+    for name in ["bucket", "round_robin"] {
+        let spec = PolicySpec::preset(name).expect("the preset");
+        let spec = AppliedSpec::validate(&spec).expect("the preset validates");
+        assert!(spec.reads_no_block(), "{name}");
+        let sized = spec.needs().prompt_size;
+        sized_ones += usize::from(sized);
+        for (tokens, text) in prompts {
+            for held in [[0, 0, 0], [37, 0, 0], [0, 5, 6], [37, 5, 6]] {
+                let said = format!(
+                    "{name}, tokens {}, text {}, held {held:?}",
+                    tokens.is_some(),
+                    text.is_some()
+                );
+                let holding = || RequestFacts {
+                    prompt_tokens: held[0],
+                    prompt_chars: held[1],
+                    prompt_bytes: held[2],
+                    ..RequestFacts::default()
+                };
+                let value =
+                    PromptHashes::under_document(&spec, Some(BLOCK_SIZE), tokens, text, seeds);
+                let mut by_value = holding();
+                // A request with no prompt makes no value.
+                if tokens.is_some() || text.is_some() {
+                    value.write_to(&mut by_value);
+                }
+                let mut alone = holding();
+                PromptHashes::sizes_into(&mut alone, tokens, text, sized, seeds);
+                assert_eq!(
+                    beside_the_block_size(&alone),
+                    beside_the_block_size(&by_value),
+                    "{said}"
+                );
+                assert!(alone.block_hashes.is_empty(), "{said}");
+                assert_eq!(alone.block_size, 0, "{said}");
+                let of_model = match (tokens, text) {
+                    (Some(_), _) => BLOCK_SIZE,
+                    (None, Some(_)) => BLOCK_SIZE * TEXT_BYTES_PER_TOKEN,
+                    (None, None) => 0,
+                };
+                assert_eq!(by_value.block_size, of_model, "{said}");
+            }
+        }
+    }
+    assert_eq!(
+        sized_ones, 1,
+        "one preset reads a request's size and one does not"
+    );
+}
+
 /// No block is hashed past the depth the document reads, of token
 /// blocks and of text windows. A document that reads no hashes gets
 /// none, and the model's block size is still written.

@@ -143,28 +143,65 @@ fn perf_csv_skips_unsupported_and_comments() {
     assert_eq!(parsed["task-clock"], 4.5);
 }
 
-const JEMALLOC_LOG: &str = concat!(
-    "gateway lines\n",
-    r#"{"jemalloc": {"stats": {"allocated": 10, "resident": 20},"#,
-    r#" "arenas": {"bin": [{"size": 8}, {"size": 16}], "lextent": [{"size": 16384}]},"#,
-    r#" "stats.arenas": {"merged": {"small": {"nrequests": 30, "nmalloc": 20}, "large": {"nrequests": 2, "nmalloc": 2},"#,
-    r#" "bins": [{"nrequests": 10}, {"nrequests": 20}], "lextents": [{"nrequests": 2}]}}}}"#,
-    "\ntrailer\n"
-);
+/// A real exit print of a gateway (jemalloc 5.3.0, `stats_print_opts:axe`) cut short: the
+/// first rows of the two size-class tables, a `---` gap in the large one, under summary
+/// rows whose `nmalloc` and `nrequests` count the kept rows alone, as jemalloc sums them.
+const JEMALLOC_LOG: &str = r"gateway lines
+___ Begin jemalloc statistics ___
+Allocated: 6248384, active: 7962624, metadata: 4166720 (n_thp 0), resident: 26451968, mapped: 55984128, retained: 33669120
+Merged arenas stats:
+                            allocated         nmalloc   (#/sec)         ndalloc   (#/sec)       nrequests   (#/sec)           nfill   (#/sec)          nflush   (#/sec)
+small:                        1398720           41568      1612          138463      1538         1417446     51148           47063       522           14877       165
+large:                        4849664            1483       172           15538       172           16070       334           15557       172            2318        25
+total:                        6248384           43051      1785          154001      1711         1433516     51483           62620       695           17195       191
+bins:           size ind    allocated      nmalloc (#/sec)      ndalloc (#/sec)    nrequests   (#/sec)  nshards      curregs     curslabs  nonfull_slabs regs pgs   util       nfills (#/sec)     nflushes (#/sec)       nslabs     nreslabs (#/sec)
+                   8   0         2912        25324     281        24960     277       111545      1239        1          364            8              3  512   1  0.088         1779      19          898       9           47            6       0
+                  16   1         5936        16244     180        15873     176      1305901     14510        1          371           13              6  256   1  0.111         5059      56          755       8           28           18       0
+large:          size ind    allocated      nmalloc (#/sec)      ndalloc (#/sec)    nrequests (#/sec)  curlextents
+               16384  36        16384         1391      15         1390      15        14046     156            1
+               20480  37       102400           88       0           83       0         2020      22            5
+                     ---
+              262144  52            0            4       0            4       0            4       0            0
+--- End jemalloc statistics ---
+trailer
+";
 
 #[test]
 fn jemalloc_exit_statistics_count_requests_and_bytes_by_size_class() {
     let je = parse_jemalloc(JEMALLOC_LOG);
-    assert_eq!(je["nrequests"], 32);
-    assert_eq!(je["small_nrequests"], 30);
-    assert_eq!(je["large_nrequests"], 2);
-    assert_eq!(je["bytes_requested"], 10 * 8 + 20 * 16 + 2 * 16384);
-    assert_eq!(je["nmalloc"], 22);
-    assert_eq!(je["allocated"], 10);
+    let (small, large): (u64, u64) = (111_545 + 1_305_901, 14_046 + 2_020 + 4);
+    assert_eq!(je["nrequests"], small + large);
+    assert_eq!(je["small_nrequests"], small);
+    assert_eq!(je["large_nrequests"], large);
+    // every printed class counts, the large ones as well
+    let small_bytes: u64 = 8 * 111_545 + 16 * 1_305_901;
+    let large_bytes: u64 = 16_384 * 14_046 + 20_480 * 2_020 + 262_144 * 4;
+    assert_eq!(je["bytes_requested"], small_bytes + large_bytes);
+    let calls: u64 = 25_324 + 16_244 + 1_391 + 88 + 4;
+    assert_eq!(je["nmalloc"], calls);
+    assert_eq!(je["allocated"], 6_248_384_u64);
+    assert_eq!(je["resident"], 26_451_968_u64);
     assert!(parse_jemalloc("no statistics here").get("error").is_some());
-    assert!(parse_jemalloc(r#"{"jemalloc": {broken"#)
-        .get("error")
-        .is_some());
+    let no_tables = "___ Begin jemalloc statistics ___\n--- End jemalloc statistics ---";
+    assert!(parse_jemalloc(no_tables).get("error").is_some());
+    // a print cut before its end line (a gateway killed while it printed) is no measurement
+    let cut = JEMALLOC_LOG.replace("--- End jemalloc statistics ---", "");
+    assert!(parse_jemalloc(&cut).get("error").is_some());
+}
+
+#[test]
+fn a_size_class_table_read_short_of_its_summary_row_is_an_error() {
+    let unreadable = |log: &str| parse_jemalloc(log).get("error").is_some();
+    assert!(!unreadable(JEMALLOC_LOG));
+    // a row that does not parse ends its table: the rows behind it would be missing unseen
+    assert!(unreadable(&JEMALLOC_LOG.replace("16244", "16244?")));
+    assert!(unreadable(&JEMALLOC_LOG.replace("20480", "20480?")));
+    // two columns that ran together shift the cells behind them: the row parses, wrongly
+    assert!(unreadable(
+        &JEMALLOC_LOG.replace("1305901     14510", "130590114510")
+    ));
+    // without the summary row nothing says the table was read whole
+    assert!(unreadable(&JEMALLOC_LOG.replace("small:", "other:")));
 }
 
 #[test]

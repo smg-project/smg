@@ -957,6 +957,9 @@ class TestParseRouterArgs:
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
 
+        enabled = parse_router_args(["--tenant-token-metrics-enabled"])
+        assert enabled.tenant_token_metrics_enabled is True
+
         defaults = parse_router_args([])
         assert defaults.trust_tenant_header is False
         assert defaults.tenant_header_name == "x-smg-tenant-id"
@@ -967,6 +970,7 @@ class TestParseRouterArgs:
         assert defaults.priority_scheduler_tenant_metric_top_n == 32
         assert defaults.tenant_rate_limit_enabled is False
         assert defaults.tenant_rate_limit_config is None
+        assert defaults.tenant_token_metrics_enabled is False
 
     def test_tenant_api_key_without_separator_is_rejected(self):
         """A key without the ':' separator fails to parse, and the error does
@@ -2725,6 +2729,24 @@ class TestEngineMetrics:
         assert _rust_router_kwargs()["engine_metrics"] is False
 
 
+class TestDebugHeaders:
+    """--debug-headers is off by default, as on the Rust CLI, and reaches the Rust
+    router: a launcher-started router keeps the routed worker's address off its
+    responses unless asked."""
+
+    def test_off_by_default(self):
+        assert RouterArgs().debug_headers is False
+        assert parse_router_args([]).debug_headers is False
+
+    def test_flag_turns_it_on(self):
+        assert parse_router_args(["--debug-headers"]).debug_headers is True
+        assert _prefixed(["--router-debug-headers"]).debug_headers is True
+
+    def test_reaches_the_rust_router(self):
+        assert _rust_router_kwargs(debug_headers=True)["debug_headers"] is True
+        assert _rust_router_kwargs()["debug_headers"] is False
+
+
 class TestPdPairingMode:
     """--pd-pairing-mode takes the Rust CLI's choices with its default (lenient) and
     reaches the Rust router; a launcher-started router always paired leniently."""
@@ -2772,6 +2794,23 @@ class TestGrandCentral:
         keywords = _rust_router_kwargs(grand_central="on", policy_spec="routing.yaml")
         assert keywords["grand_central"] == "on"
         assert keywords["policy_spec"] == "routing.yaml"
+
+    def test_a_controllers_address_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_address is None
+        assert _rust_router_kwargs()["grand_central_address"] is None
+
+    def test_a_controllers_address_survives_parsing(self):
+        address = "controller:30100"
+        parsed = parse_router_args(["--grand-central-address", address])
+        assert parsed.grand_central_address == address
+        prefixed = _prefixed(["--router-grand-central-address", address])
+        assert prefixed.grand_central_address == address
+
+    def test_a_controllers_address_reaches_the_native_constructor(self):
+        address = "controller:30100"
+        keywords = _rust_router_kwargs(grand_central="on", grand_central_address=address)
+        assert keywords["grand_central_address"] == address
 
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None

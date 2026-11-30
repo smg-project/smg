@@ -27,7 +27,7 @@ fn a_drain_whose_call_lost_its_term_writes_nothing_and_is_refused_as_not_leading
         drain: true,
     };
     let lost = || {
-        store::LeasesStore::set_term(store.as_ref(), TERM + 1);
+        MemoryStore::set_term(store.as_ref(), TERM + 1);
         Ok(TERM)
     };
     let epoch = store.epoch();
@@ -41,13 +41,13 @@ fn a_drain_whose_call_lost_its_term_writes_nothing_and_is_refused_as_not_leading
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.get(id)), status(door.row(id))),
+        (status(store.row(id)), status(door.row(id))),
         (pending, pending)
     );
     assert_eq!(store.epoch(), epoch);
     door.deregister(&operator(), under(TERM + 1), &drain)
         .expect("draining");
-    assert_eq!(status(store.get(id)), Some(WorkerStatus::Draining));
+    assert_eq!(status(store.row(id)), Some(WorkerStatus::Draining));
 }
 
 /// A connect signal goes with the word of its call's term too. This
@@ -70,14 +70,14 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.get(id)), status(door.row(id))),
+        (status(store.row(id)), status(door.row(id))),
         (pending, pending)
     );
     assert_eq!(store.epoch(), 1, "the registration's write alone");
     // The registration sent again finds the row unmoved, and its signal
     // has the word of its own term. The log leads a later term now: a
     // call admitted under the one that ended sends nothing.
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     let again = proto::RegisterWorkerRequest {
         wait_ready: true,
         ..ask(unchecked(URL), Mode::Upsert)
@@ -86,7 +86,7 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         .register(&operator(), under(TERM), &again)
         .expect("unmoved");
     assert_eq!(row_of(&ended), row);
-    assert_eq!((status(store.get(id)), store.epoch()), (pending, 1));
+    assert_eq!((status(store.row(id)), store.epoch()), (pending, 1));
     // One admitted under the term the log leads sends the signal, and
     // as it waits it answers the row behind it: ready, with no row
     // written and no life made.
@@ -99,7 +99,7 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         (ready.id, ready.revision, ready.status),
         (row.id, row.revision, proto::WorkerStatus::Ready as i32)
     );
-    let stored = store.get(id).expect("the row");
+    let stored = store.row(id).expect("the row");
     assert_eq!(
         (stored.status, stored.revision),
         (WorkerStatus::Ready, row.revision)
@@ -127,7 +127,7 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
 #[test]
 fn a_change_in_place_whose_call_lost_its_term_writes_nothing() {
     let (store, door, _) = lost_its_lead_at(0, &ask(unchecked(URL), Mode::Add));
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     let stood = store.by_key(URL).expect("the row");
     let relabelled = || {
         let labelled = proto::WorkerSpec {
@@ -143,10 +143,10 @@ fn a_change_in_place_whose_call_lost_its_term_writes_nothing() {
         (refused.code(), refused.message()),
         (Code::Unavailable, super::super::LEADS_NO_TERM)
     );
-    assert_eq!(store.get(stood.id).as_ref(), Some(&stood));
+    assert_eq!(store.row(stood.id).as_ref(), Some(&stood));
     door.register(&operator(), under(TERM + 2), &relabelled())
         .expect("in place");
-    let ready = store.get(stood.id).expect("the row");
+    let ready = store.row(stood.id).expect("the row");
     assert_eq!(
         (ready.status, ready.revision, ready.facts.labels.len()),
         (WorkerStatus::Ready, stood.revision + 1, 1)
@@ -168,7 +168,7 @@ fn a_replicas_own_drain_whose_term_ended_is_refused_as_not_leading() {
     let (seen, epoch) = (standing(&row), store.epoch());
     let taken = Arc::clone(&store);
     let hosted = ReplicaMembershipWriter::new(door, operator(), move || {
-        store::LeasesStore::set_term(taken.as_ref(), TERM + 1);
+        MemoryStore::set_term(taken.as_ref(), TERM + 1);
         Ok(TERM)
     });
     assert_eq!(
@@ -194,8 +194,8 @@ fn the_holders_public_connect_signal_and_drain_write_under_no_term() {
             .expect("registered"),
     );
     let (id, revision) = (WorkerId(row.id), row.revision);
-    store::LeasesStore::set_term(store.as_ref(), TERM + 1);
-    let status = || store.get(id).map(|row| row.status);
+    MemoryStore::set_term(store.as_ref(), TERM + 1);
+    let status = || store.row(id).map(|row| row.status);
     door.connect_row(id, revision, TERM);
     assert!(!door.drain_row(id, revision, TERM));
     assert_eq!(status(), Some(WorkerStatus::Pending));

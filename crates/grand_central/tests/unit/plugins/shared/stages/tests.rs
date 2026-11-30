@@ -3,7 +3,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
-use super::{BoundPlugin, Fallback, PluginFilter, PluginPicker, PluginScorer, Stage};
+use super::{BoundPlugin, Fallback, Loaded, PluginFilter, PluginPicker, PluginScorer, Stage};
 use crate::{
     document::spec::{Needs, PolicySpec, SpecError},
     engine::{
@@ -631,9 +631,8 @@ fn an_adapter_hands_the_kinds_the_row_lists_and_no_other() {
 
 /// Of the scorers and pickers made through one binder one forwards, the
 /// first made, and every scorer and picker of a plugin that hears says it
-/// needs the lifecycle's calls, the forwarding one or not: a host that
-/// makes none refuses each. A plugin that hears nothing leaves that word
-/// to its fallback.
+/// needs the lifecycle's calls, the forwarding one or not. A plugin that
+/// hears nothing leaves that word to its fallback.
 #[test]
 fn a_plugin_that_hears_needs_the_lifecycle_whichever_adapter_forwards() {
     let hearing = Told::listing(EventSet::of([EventKind::Released]));
@@ -671,12 +670,45 @@ fn a_fallback_is_told_every_event_whatever_the_row_lists() {
     }
 }
 
-/// A document that names a hearing plugin's scorer is refused by a host
-/// that makes no lifecycle call, by the stage's field. One that hears
-/// nothing is built there, and a host that makes the calls builds the
-/// hearing one.
+/// A plugin outlives the stage that forwards to it, and that stage
+/// answers the part that forwards as what hears on
+/// ([`Lifecycle::lasting_part`]). Told every event, the part hands the plugin
+/// each kind its row lists and the stage's fallback none. A stage that
+/// forwards nothing answers no part: the second made through the binder,
+/// and one whose plugin's row lists nothing.
 #[test]
-fn a_document_naming_a_plugin_that_hears_is_refused_where_the_host_makes_no_call() {
+fn a_stage_that_forwards_answers_its_part_that_hears_on_for_the_plugin() {
+    for as_picker in [false, true] {
+        let role = role(as_picker);
+        let hearing = Told::listing(EventSet::ALL);
+        let record = Signals::keeping(false);
+        let fallback = || Reports {
+            plugin: Arc::clone(&hearing),
+            signals: Arc::clone(&record),
+        };
+        let first = staged(as_picker, &hearing, Some(fallback()));
+        let part = first.lasting_part().expect("the stage forwards");
+        tell(part);
+        assert_eq!(hearing.told(), [1; 6], "{role}: each kind once");
+        assert_eq!(record.told(), (0, 0), "{role}: its fallback is told none");
+
+        let second = staged(as_picker, &hearing, Some(fallback()));
+        assert!(second.lasting_part().is_none(), "{role}: the second made");
+        let unlisted = Told::listing(EventSet::NONE);
+        let quiet = staged(as_picker, &unlisted, None);
+        assert!(
+            quiet.lasting_part().is_none(),
+            "{role}: a row that lists none"
+        );
+    }
+}
+
+/// A document that names a hearing plugin's scorer is built by every
+/// host, one whose leases are on file among them: each makes the calls,
+/// and the engine built says it needs them. One whose plugin hears
+/// nothing needs none.
+#[test]
+fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     let catalog_of = |listed: EventSet| {
         let plugin = Told::listing(listed);
         let mut catalog = StageRegistry::builtin();
@@ -695,24 +727,81 @@ fn a_document_naming_a_plugin_that_hears_is_refused_where_the_host_makes_no_call
     };
     let hearing = EventSet::of([EventKind::Signal]);
 
-    let refused = document()
-        .validate_in(&catalog_of(hearing).without_lifecycle(), &[])
-        .err();
-    assert_eq!(
-        refused,
-        Some(SpecError::NotInBuild {
-            path: "profiles.p.score[0].told".to_string(),
-            what: "the lifecycle this stage needs",
-        })
-    );
+    for catalog in [catalog_of(hearing), catalog_of(hearing).without_lifecycle()] {
+        let served = document()
+            .validate_in(&catalog, &[])
+            .expect("every host makes the calls");
+        assert!(served.needs_lifecycle());
+    }
     let unheard = document()
         .validate_in(&catalog_of(EventSet::NONE).without_lifecycle(), &[])
         .expect("a plugin that hears nothing needs no call");
     assert!(!unheard.needs_lifecycle());
-    let served = document()
-        .validate_in(&catalog_of(hearing), &[])
-        .expect("the host makes the calls");
-    assert!(served.needs_lifecycle());
+}
+
+/// A loaded plugin as a catalog takes it, over [`Told`]: each place of a
+/// build binds the one plugin.
+struct Loads(Arc<Told>);
+
+impl Loaded for Loads {
+    type Bound = Told;
+
+    fn name(&self) -> &'static str {
+        "told"
+    }
+
+    fn observes(&self) -> EventSet {
+        self.0.observes
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<Told>> {
+        let plugin = Arc::clone(&self.0);
+        Box::new(move || Arc::clone(&plugin))
+    }
+}
+
+/// A plugin that a document names in its `plugins` block meets the checks
+/// that a host's own adapter meets. Every host builds a hearing plugin's
+/// scorer, one whose leases are on file among them, and the engine built
+/// says it needs the lifecycle's calls. One whose plugin hears nothing
+/// needs none. A shadow profile that names a plugin is refused as not in
+/// this build, by the plugin's name.
+#[test]
+fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
+    let catalog_of = |listed: EventSet| {
+        let mut catalog = StageRegistry::builtin();
+        let loaded = Arc::new(Loads(Told::listing(listed)));
+        catalog.plugin(&loaded).expect("a free name");
+        catalog
+    };
+    let read =
+        |text: &str| -> PolicySpec { serde_json::from_str(text).expect("a well-formed document") };
+    let scored = r#"{"apiVersion":"smg.policy/v1","plugins":{"told":{}},"profiles":{"p":{"score":["told"],"pick":"best"}}}"#;
+    let hearing = EventSet::of([EventKind::Signal]);
+
+    for catalog in [catalog_of(hearing), catalog_of(hearing).without_lifecycle()] {
+        let served = read(scored)
+            .validate_in(&catalog, &[])
+            .expect("every host makes the calls");
+        assert!(served.needs_lifecycle());
+    }
+    let unheard = read(scored)
+        .validate_in(&catalog_of(EventSet::NONE).without_lifecycle(), &[])
+        .expect("a plugin that hears nothing needs no call");
+    assert!(!unheard.needs_lifecycle());
+
+    // The plugin's profile as the shadow of another.
+    let shadowed = r#"{"apiVersion":"smg.policy/v1","plugins":{"told":{}},"profiles":{"live":{"pick":"best"},"p":{"score":["told"],"pick":"best"}},"bindings":[{"profile":"live","shadow":"p"}]}"#;
+    let refused = read(shadowed)
+        .validate_in(&catalog_of(EventSet::NONE), &[])
+        .err();
+    assert_eq!(
+        refused,
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].shadow".to_string(),
+            what: "told",
+        })
+    );
 }
 
 /// A plugin's scorer and a plugin's picker answer whether they keep

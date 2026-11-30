@@ -10,7 +10,9 @@
 //! - `demands`: a frame that states its request's hard demands;
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
-//! - `named`: a frame whose request names its worker.
+//! - `named`: a frame whose request names its worker;
+//! - `vetoes`: a veto where the worker list and the world disagree on a
+//!   worker's models.
 
 use std::{
     collections::BTreeSet,
@@ -66,9 +68,8 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
-        pairing::PairingDescriptor, AtWork, DecodeIssue, DecodeMark, GatewayId, Hand, HealthSink,
-        LeaseRecord, LeaseState, LeasesStore, LookOutcome, MemoryStore, PickRecord, Reachability,
-        WorkerFacts, WorkerStatus,
+        pairing::PairingDescriptor, AtWork, DecodeIssue, DecodeMark, GatewayId, Hand, LeaseRecord,
+        LeaseState, LookOutcome, MemoryStore, PickRecord, Reachability, WorkerFacts, WorkerStatus,
     },
     tracking::lease::{
         Dispatch, EventKind, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Side, DISPATCH_TTL,
@@ -80,10 +81,12 @@ mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod leaving;
 mod named;
 mod pair;
 mod sessions;
 mod single;
+mod vetoes;
 
 /// A gateway that is not the cases' own.
 const OTHER: GatewayId = GatewayId(12);
@@ -122,7 +125,8 @@ fn served_booked(
     let own = Part::default();
     // The load monitor published nothing: the request reads no report.
     let loads = Arc::new(LoadSnapshot::default());
-    let decided = store.deciding(|world| decide(world, objects, &taken, &mut frames, &loads, &own));
+    let decided =
+        store.deciding(|world| decide(store, world, objects, &taken, &mut frames, &loads, &own));
     decided.expect("the engine decides")
 }
 
@@ -168,7 +172,7 @@ fn file(store: &MemoryStore, id: u64, target: WorkerId, now: Instant) {
 
 /// [`file`] for a lease of `session`, which counts for its key.
 fn file_of(store: &MemoryStore, id: u64, target: WorkerId, session: Session, now: Instant) {
-    let leases: &dyn LeasesStore = store;
+    let leases: &MemoryStore = store;
     let filed = leases.issue(LeaseRecord {
         lease: Lease {
             id: LeaseId(1 << 63 | id),
@@ -208,7 +212,7 @@ fn booked(
     let members: Vec<WorkerId> = (0..held.len())
         .map(|i| member(&store, &objects, i))
         .collect();
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let targets = members.iter().zip(held);
     let targets = targets.flat_map(|(&member, &held)| (0..held).map(move |_| member));
@@ -355,6 +359,16 @@ fn stock_pair_plan() -> AppliedSpec {
     pair_plan(&StageRegistry::builtin(), r#"["healthy"]"#, draws)
 }
 
+/// What the leases on file book on the worker of the row `id`, as its
+/// object counts it. The holder is asked for the object, so the worker of
+/// a row the store holds no more reads too.
+fn load_of(objects: &Objects<Members>, id: WorkerId) -> usize {
+    let held = objects
+        .object(id)
+        .and_then(|object| objects.registry().get(&object));
+    held.expect("its object").load()
+}
+
 /// A ready member `name` of [`PAIRED`] on `role`'s side, on the HTTP wire,
 /// written through `objects`: one `only` alone dials where it names a
 /// gateway.
@@ -459,8 +473,8 @@ fn served_pair_reading(
     let taken = taken_at(&request, gateway, (now, now), None);
     let mut frames = FrameBuffers::default();
     let own = Part::default();
-    let decided =
-        store.deciding(|world| decide_pair(world, objects, &taken, &mut frames, loads, &own));
+    let decided = store
+        .deciding(|world| decide_pair(store, world, objects, &taken, &mut frames, loads, &own));
     decided.expect("the engine decides").0
 }
 
@@ -478,7 +492,7 @@ fn leased_pair(
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
     store.deciding(|world| {
-        let decided = decide_pair(world, objects, &taken, &mut frames, &loads, &own);
+        let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let filed = issue_pair(store, world, &taken, 1, &decision, booked);
         let (prefill, decode) = filed.expect("the store's own term").expect("a pick");
@@ -554,8 +568,8 @@ fn served_alone(
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
-    let decided =
-        store.deciding(|world| decide_alone(world, objects, &taken, &mut frames, &loads, &own));
+    let decided = store
+        .deciding(|world| decide_alone(store, world, objects, &taken, &mut frames, &loads, &own));
     decided.expect("the engine decides").0
 }
 
@@ -614,9 +628,19 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0);
-    let decided = store
-        .deciding(|world| decide_decode(world, objects, &taken, held, &mut frames, loads, &own));
+    let held = (held.0, held.1, Default::default(), 0, false);
+    let decided = store.deciding(|world| {
+        decide_decode(
+            store,
+            world,
+            objects,
+            &taken,
+            held,
+            &mut frames,
+            loads,
+            &own,
+        )
+    });
     decided.expect("the engine decides").0
 }
 
@@ -639,7 +663,16 @@ fn leased_call(
     let held = store.held_pair(GATEWAY, lease);
     let held = held.expect("the lease takes a decode side");
     store.deciding(|world| {
-        let decided = decide_decode(world, objects, &taken, held, &mut frames, &loads, &own);
+        let decided = decide_decode(
+            store,
+            world,
+            objects,
+            &taken,
+            held,
+            &mut frames,
+            &loads,
+            &own,
+        );
         let (decision, booked) = decided.expect("the engine decides");
         let issued = issue_decode(store, world, &taken, lease, &decision, booked);
         (decision, issued.expect("the side stands chosen"))

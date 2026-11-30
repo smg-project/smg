@@ -36,6 +36,8 @@ mod leaves;
 mod placement_map;
 mod places;
 mod record;
+mod request_match;
+mod standing;
 mod stated;
 mod string_tree;
 mod table;
@@ -924,10 +926,16 @@ impl Bed {
         facts: &RequestFacts<'_>,
         phase: Phase,
     ) -> (Vec<AffinityFacts>, Option<PrefixRead>) {
-        let mut filled = vec![AffinityFacts {
+        // The thread's copy stands for no table and holds an entry of
+        // another fill: the fill writes over it.
+        let stale = AffinityFacts {
             overlap_blocks: 99,
             ..AffinityFacts::default()
-        }];
+        };
+        let mut filled = Column {
+            entries: vec![stale],
+            ..Column::default()
+        };
         let read = column(
             &self.affinity,
             &self.pool,
@@ -938,7 +946,7 @@ impl Bed {
             facts,
             &mut filled,
         );
-        (filled, read)
+        (filled.rows().to_vec(), read)
     }
 }
 
@@ -3187,7 +3195,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
         } else {
             (&prefills.pool, &prefills.spec)
         };
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &prefills.affinity,
             pool,
@@ -3199,7 +3207,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
             &mut filled,
         );
         let read = read.expect("the record speaks for the third prefill");
-        (filled, read, pool)
+        (filled.rows().to_vec(), read, pool)
     };
     let record = |(filled, read, pool): (Vec<AffinityFacts>, PrefixRead, &PoolAffinity)| {
         record_by_column(pool, Phase::Prefill, &facts, read, &filled, prefills.ids[1]);
@@ -3291,7 +3299,7 @@ fn a_decode_asked_alone_reads_no_record_beside_a_pairs_side() {
         ..paired
     };
     let side = || {
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &decodes.affinity,
             &decodes.pool,
@@ -3302,7 +3310,8 @@ fn a_decode_asked_alone_reads_no_record_beside_a_pairs_side() {
             &paired,
             &mut filled,
         );
-        (filled, read.expect("the record speaks to the side"))
+        let read = read.expect("the record speaks to the side");
+        (filled.rows().to_vec(), read)
     };
     let holds = || held(&side().0);
 
@@ -3399,7 +3408,7 @@ fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
         ..paired
     };
     let side = || {
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &decodes.affinity,
             &decodes.pool,
@@ -3410,7 +3419,8 @@ fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
             &paired,
             &mut filled,
         );
-        (filled, read.expect("the record speaks to the side"))
+        let read = read.expect("the record speaks to the side");
+        (filled.rows().to_vec(), read)
     };
     let holds = || held(&side().0);
 
@@ -4259,6 +4269,62 @@ fn a_record_named_ahead_is_not_named_again_behind_the_index() {
     assert_eq!(bed.holders(&asked, NOW), [(0, 4, 0), (1, 0, 4)]);
 }
 
+/// Under a temperature the prefix stage weighs every holder of the request,
+/// and under a decay it decays every one, as the classic policy reads each
+/// holder under a selection temperature and under a decay. The stage then
+/// answers no row by row, so its profile takes no sample: over a pool with
+/// more holders than the preset's sixteen the index names every one of
+/// them, the shallower ones too. With neither the preset's sample stands,
+/// and the sixteen deepest are named.
+#[test]
+fn under_a_temperature_or_a_decay_every_holder_is_named_past_the_presets_sample() {
+    use crate::document::spec::ScoreSpec;
+
+    let cache_aware = |temperature: Option<f32>, decay: Option<f32>| {
+        let mut document = PolicySpec::preset("cache_aware").expect("the preset");
+        document.generation = 1;
+        let profile = document
+            .profiles
+            .get_mut("cache_aware")
+            .expect("the profile");
+        for stage in &mut profile.score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                (prefix.temperature, prefix.decay) = (temperature, decay);
+            }
+        }
+        AppliedSpec::validate(&document).expect("the document validates")
+    };
+    let asked = prompt(1_000, 8);
+    let hashes = hashes_of(&asked);
+    // Twenty workers hold the whole prompt and twenty its first half.
+    let named = |spec: AppliedSpec| {
+        let (affinity, _, index) = hosted(true);
+        let index = index.expect("the index");
+        for row in 0..40 {
+            let held = if row < 20 { 8 } else { 4 };
+            store(&index, row, &hashes[..held]);
+        }
+        Bed::new(affinity, spec, 40).holders(&asked, NOW)
+    };
+    let depths = |holders: &[(u32, u32, u32)]| {
+        let of = |depth| holders.iter().filter(|holder| holder.1 == depth).count();
+        (of(8), of(4))
+    };
+
+    let plain = cache_aware(None, None);
+    assert_eq!(plain.engine().sample_for(MODEL, Phase::Single), 16);
+    assert_eq!(plain.engine().affinity_rows_cap(MODEL, Phase::Single), 16);
+    assert_eq!(depths(&named(plain)), (16, 0));
+
+    for (temperature, decay) in [(Some(1.0), None), (None, Some(0.5)), (Some(1.0), Some(0.5))] {
+        let weighed = cache_aware(temperature, decay);
+        assert_eq!(weighed.engine().sample_for(MODEL, Phase::Single), 0);
+        let cap = weighed.engine().affinity_rows_cap(MODEL, Phase::Single);
+        assert_eq!(cap, u32::MAX, "no sample: every holder is named");
+        assert_eq!(depths(&named(weighed)), (20, 20));
+    }
+}
+
 /// A naming is made once a decision, ahead of its filters. The holders the
 /// record names under a hash index stand in it by row, each with its depth,
 /// and they stand whole where the filters refuse every worker. The model
@@ -4376,12 +4442,13 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
     let record = table.record.as_ref().expect("the model's record");
     assert_eq!(record.predictor.read().len(), 4, "the text's four windows");
     let reads = |prompt: &PromptHashes| {
-        let (mut buffers, mut column) = (Buffers::new(), Vec::new());
+        let (mut buffers, mut column) = (Buffers::new(), Column::default());
         let read = table.fill(
             &request(prompt, 7, NOW),
             table.alone,
             &mut buffers,
             &mut column,
+            table.column.len(),
         );
         (read.is_some(), buffers.keys.len())
     };

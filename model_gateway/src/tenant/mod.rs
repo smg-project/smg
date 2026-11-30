@@ -98,17 +98,58 @@ pub use smg_external_router::tenant::{storage_tenant, RouteRequestMeta, TenantKe
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPlaneCaller {
     tenant_key: TenantKey,
+    named_tenant_id: Option<Arc<str>>,
 }
 
 impl DataPlaneCaller {
     #[must_use]
     pub fn new(tenant_key: TenantKey) -> Self {
-        Self { tenant_key }
+        Self {
+            tenant_key,
+            named_tenant_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_named_tenant(tenant_key: TenantKey, tenant_id: Arc<str>) -> Self {
+        Self {
+            tenant_key,
+            named_tenant_id: Some(tenant_id),
+        }
     }
 
     #[must_use]
     pub fn tenant_key(&self) -> &TenantKey {
         &self.tenant_key
+    }
+
+    #[must_use]
+    pub fn named_tenant_id(&self) -> Option<&Arc<str>> {
+        self.named_tenant_id.as_ref()
+    }
+}
+
+/// The configured tenant ID of a caller authenticated with a per-tenant API
+/// key (`tenant_api_keys`), carried as a [`RouteRequestMeta`] extension for
+/// bounded-cardinality tenant observability. Absent for shared `--api-key`,
+/// header, IP, and anonymous callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedTenantId(Arc<str>);
+
+impl AuthenticatedTenantId {
+    #[must_use]
+    pub fn new(id: Arc<str>) -> Self {
+        Self(id)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn arc(&self) -> &Arc<str> {
+        &self.0
     }
 }
 

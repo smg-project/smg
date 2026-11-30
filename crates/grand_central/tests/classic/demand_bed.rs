@@ -390,24 +390,24 @@ impl Bed {
     /// says of each worker, by its place in the row's list, whether that
     /// rule takes it. The engine keeps no fact for such a rule. A host
     /// states it with the request, through the engine's one call for a host
-    /// in process ([`InProcess::place`]). The call asks the rule of the
-    /// workers its decision names, best first, and takes the first the rule
-    /// takes. Where the rule takes none of them, the call asks it of every
-    /// worker of the list. It sheds the request under the rule's name where
-    /// the rule takes nobody, and decides again among the workers the rule
-    /// takes otherwise.
+    /// in process ([`InProcess::place`]). The bed's picker takes turns, so
+    /// the call asks the rule of every worker of the list ahead of its
+    /// first decision. It sheds the request under the rule's name where
+    /// the rule takes nobody, and decides among the workers the rule takes
+    /// otherwise.
     ///
     /// A host's rule is its whole test of a worker for the request, so the
     /// rule stated here takes a worker that `takes` names and that meets
     /// `demands`. `takes` holds one answer for each worker of the list, in
     /// the list's order, and a rule of another length is refused. The
     /// engine is stated the demands too: a request they leave nobody is
-    /// shed under the demand's own name, and the rule is not asked.
+    /// refused by its decision, under the demand's own name, whatever the
+    /// rule said of the list.
     ///
     /// The answer has the shape of [`Self::answer`]'s, over as many
     /// placements: the set of the workers they named, and not how often
-    /// each was. A refusal is the engine's own shed. A first decision that
-    /// sheds for its workers' state asks no rule, where the gateway judges
+    /// each was. A refusal is the engine's own shed. A decision that sheds
+    /// for its workers' state names that state, where the gateway judges
     /// the hints ahead of a worker's state and words the miss itself. So a
     /// request by rule replays over workers that are ready and under their
     /// thresholds: the pools of the rows that record one.

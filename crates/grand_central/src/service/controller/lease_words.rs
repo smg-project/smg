@@ -53,7 +53,9 @@ use crate::{
 /// The stages told are the ones of the lease's own generation, where that
 /// generation is in force. Under a later generation they are what that
 /// generation kept of the stages that stood at the issue ([`issuing`]): a
-/// stage built since never saw the issue and hears nothing of it. A lease
+/// stage built since never saw the issue and hears nothing of it, but by
+/// the part of it that hears on for what outlived a stage that stood, as
+/// a plugin outlives its stage. A lease
 /// of a generation above the one in force tells no stage: no stage of
 /// this replica booked it. A dispatch also enters the counts of sends of
 /// the generation in force, whichever generation issued the lease: a
@@ -82,9 +84,11 @@ use crate::{
 /// worker, and an end once a side the lease held live, the frame's side
 /// or with none every side.
 ///
-/// So the dispatch of a single request its sessions rule keeps from the
-/// profile ([`LeaseRecord::untold`]) is told to the session table alone,
-/// where the key's pin moves. No count of sends takes it, under whichever
+/// So the dispatch of a request its sessions rule keeps from the profile
+/// is told to the session table alone, where the key's pin moves: a
+/// single request's by its record's word ([`LeaseRecord::untold`]), and
+/// each side's of a pair by that side's own, the decode side's being
+/// [`DecodeSide::untold`]. No count of sends takes it, under whichever
 /// generation is in force, and no stage hears it. Its end and its
 /// release are told as any lease's.
 ///
@@ -103,6 +107,7 @@ use crate::{
 /// and ends no thread.
 ///
 /// [`LeaseRecord::untold`]: crate::store::LeaseRecord::untold
+/// [`DecodeSide::untold`]: crate::store::DecodeSide::untold
 pub(crate) fn told(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -142,9 +147,11 @@ pub(crate) fn told(
 /// the store's engine's for every generation: the lease's claim was made
 /// in it. A stage the generation built new heard no issue of the lease
 /// and hears nothing of it, no dispatch, no end, and no issue of a side a
-/// call decides later. Nobody hears a lease of a generation above the
-/// world's. On one replica none is on file: a run loads its world behind
-/// every issue on its file, and the store's generations only rise.
+/// call decides later. One part of such a stage hears on: the part that
+/// forwards to what outlived a stage that stood. Nobody hears a lease of
+/// a generation above the world's. On one replica none is on file: a run
+/// loads its world behind every issue on its file, and the store's
+/// generations only rise.
 #[inline]
 pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Stood<'a>> {
     world.front().hearing(lease.generation)

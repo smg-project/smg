@@ -20,14 +20,14 @@ use crate::{
                 tests::{journaled_from, parts},
                 Replication,
             },
-            worker_objects::WorkerObjects,
+            worker_objects::{FoundDial, WorkerObjects},
         },
         elector::{ElectionSettings, Elector, TickOutcome},
         proto::grand_central_server::{GrandCentral, GrandCentralServer},
         replication::{Entry, Event},
     },
     stages::registry,
-    store::{LeasesStore, WorkerFacts, WorkerStatus, WorkersStore},
+    store::{WorkerFacts, WorkerStatus},
     worker_host::tests::lay_standing,
 };
 

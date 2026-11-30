@@ -161,6 +161,9 @@ pub(crate) struct ModelLabels {
     pub(crate) grammar_start: GrammarStart,
     /// The structural-tag vocabulary every worker's compiler takes.
     pub(crate) vocabulary: TagVocabulary,
+    /// The table the facts of the model's cards mark, when they mark one
+    /// (`symphony::formats::table_for_card`).
+    pub(crate) table: Option<symphony::formats::Table>,
 }
 
 /// What the regular HTTP workers of a generation say together to the

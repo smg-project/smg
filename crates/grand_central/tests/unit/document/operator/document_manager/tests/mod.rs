@@ -958,34 +958,40 @@ impl crate::engine::Scorer for Kept {
     }
 }
 
-/// A dry run answers a stage in need of the lifecycle's calls as an
-/// apply does: refused by the stage's field, as not in this build.
+/// A dry run answers by the host's own catalog, as an apply does. In the
+/// build of a host whose leases are on file both refuse a canary, by its
+/// path. Both take a stage in need of the lifecycle's calls, under one
+/// number.
 #[test]
-fn a_dry_run_refuses_a_stage_in_need_of_the_lifecycle_as_an_apply_does() {
+fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let mut stages = StageRegistry::builtin();
     stages
         .scorer("kept", || Box::new(Kept))
         .expect("a free name");
     let store = Arc::new(MemoryStore::new());
-    let generations = DocumentManager::new(store, Arc::new(stages.without_lifecycle()), Vec::new());
-    let document =
-        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n"
-            .to_vec();
+    let on_file = Arc::new(stages.without_lifecycle());
+    let generations = DocumentManager::new(store, on_file, Vec::new());
+    let canary: &[u8] = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  - profile: p\n    canary:\n      profile: q\n      percent: 5\n";
     let refused = generations
-        .dry_run("", &document, Format::Yaml)
+        .dry_run("", canary, Format::Yaml)
         .expect("no guard")
         .would_run
         .expect_err("refused");
+    assert_eq!(refused.field_path(), "bindings[0].canary", "{refused}");
+    assert_eq!(yaml(&generations, canary), Err(refused));
+    let kept: &[u8] =
+        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n";
+    let would = generations
+        .dry_run("", kept, Format::Yaml)
+        .expect("no guard")
+        .would_run;
+    let number = would
+        .map(|(number, _)| number)
+        .expect("every host makes the calls");
     assert_eq!(
-        refused.field_path(),
-        "profiles.default.score[0].kept",
-        "{refused}"
+        yaml(&generations, kept),
+        Ok(ApplyOutcome::Generation(number))
     );
-    assert!(
-        refused.to_string().contains("is not in this build"),
-        "{refused}"
-    );
-    assert_eq!(yaml(&generations, document), Err(refused));
 }
 
 /// A dry run refuses what an apply would, by the same name: a changed

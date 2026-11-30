@@ -19,7 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::grpc_harness::{grpc_router, grpc_router_config, serve_mock_worker_with};
+use common::grpc_harness::{
+    grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+};
 use llm_tokenizer::{
     chat_template::ChatTemplateContentFormat, traits::Tokenizer, MockTokenizer, TokenizerRegistry,
 };
@@ -33,6 +35,7 @@ use smg::{
     workflow::Job,
 };
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
+use tokio::net::TcpListener;
 
 use crate::common;
 
@@ -54,15 +57,6 @@ const ROLES: [(Role, &str, WorkerType); 3] = [
     (Role::Prefill, "prefill", WorkerType::Prefill),
     (Role::Decode, "decode", WorkerType::Decode),
 ];
-
-/// A free loopback port: bound, read and released. The prefill worker binds
-/// it as its bootstrap port right after.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free loopback port")
-        .port()
-}
 
 /// The capability a worker reports in its server info under the name `role`,
 /// the JSON text its engine writes there: the three share every contract,
@@ -96,10 +90,16 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
 /// server info what its engine reports in that role; returns its port. The
 /// encode worker reports that it processes media references itself and the
 /// URL schemes it fetches; the prefill and the decode worker report the key
-/// they pair by, and the prefill worker binds `bootstrap_port` and
-/// advertises it.
-async fn worker(role: Role, name: &str, bootstrap_port: Option<u16>) -> u16 {
-    let port = serve_mock_worker_with(|port| Config {
+/// they pair by, and the prefill worker answers the `bootstrap` listener
+/// its caller bound and advertises its port.
+async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
+    let bootstrap_port = bootstrap.as_ref().map(|listener| {
+        listener
+            .local_addr()
+            .expect("the bootstrap listener's address")
+            .port()
+    });
+    let configure = |port| Config {
         http_count: 0,
         grpc_base_port: port,
         grpc_count: 1,
@@ -113,8 +113,11 @@ async fn worker(role: Role, name: &str, bootstrap_port: Option<u16>) -> u16 {
         realistic: false,
         supports_vision: Some(true),
         ..Config::default()
-    })
-    .await;
+    };
+    let port = match bootstrap {
+        Some(bootstrap) => serve_mock_worker_with_bootstrap(bootstrap, configure).await,
+        None => serve_mock_worker_with(configure).await,
+    };
     let mut info = serde_json::Map::new();
     info.insert(
         "sglang_prepared".to_owned(),
@@ -161,14 +164,28 @@ fn counted_since(ports: [u16; 3], before: [[u64; 2]; 3]) -> [[u64; 2]; 3] {
 /// One non-streaming chat turn of `content` through `router`: the status
 /// and the body.
 async fn chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, Value) {
+    chat_naming(router, content, None).await
+}
+
+/// One non-streaming chat turn of `content` through `router`, naming
+/// `adapter` as its LoRA adapter where one is given: the status and the
+/// body.
+async fn chat_naming(
+    router: &dyn RouterTrait,
+    content: Value,
+    adapter: Option<&str>,
+) -> (http::StatusCode, Value) {
     let tenant = TenantRequestMeta::new(TenantKey::new("pd-prepared-input-test-tenant"));
-    let request = serde_json::from_value(json!({
+    let mut request = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": content}],
         "max_completion_tokens": 8,
         "stream": false,
-    }))
-    .expect("a chat request");
+    });
+    if let Some(adapter) = adapter {
+        request["lora_path"] = json!(adapter);
+    }
+    let request = serde_json::from_value(request).expect("a chat request");
     let response = router
         .route_chat(None, &tenant, Arc::new(request), MODEL)
         .await;
@@ -185,22 +202,40 @@ async fn chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, Va
 /// and the encode worker counts no request. A turn with an image is
 /// answered the same way and the encode worker counts its one encode
 /// request: the prefill worker answered the layout first and the decode
-/// worker took it, or the turn had been refused. The gateway runs with its
+/// worker took it, or the turn had been refused. A turn with two images is
+/// answered so too: the one encode worker takes both. The gateway runs with its
 /// media processing mode unset: it hands the image's reference on because
-/// the encode worker reports that it processes references itself.
+/// the encode worker reports that it processes references itself. A turn
+/// with an image that names a LoRA adapter is refused before any worker is
+/// asked: a prepared request holds no adapter.
 #[tokio::test]
 async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
-    let bootstrap = free_port();
+    // The prefill worker's bootstrap port, bound ahead of every worker and
+    // of the gateway and handed over as it stands: a number read from a
+    // listener that was released could go to another worker's own port
+    // before the prefill worker bound it.
+    let bootstrap_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the bootstrap port");
+    let bootstrap = bootstrap_listener
+        .local_addr()
+        .expect("the bootstrap listener's address")
+        .port();
+    let mut bootstrap_listener = Some(bootstrap_listener);
     let mut ports = [0_u16; 3];
     for (port, (role, name, _)) in ports.iter_mut().zip(ROLES) {
-        *port = worker(role, name, (role == Role::Prefill).then_some(bootstrap)).await;
+        let handed = if role == Role::Prefill {
+            bootstrap_listener.take()
+        } else {
+            None
+        };
+        *port = worker(role, name, handed).await;
     }
     let [encode, prefill, decode] = ports;
     // A port the system hands out again carries what another test's
     // finished worker counted under it: one encode stands under the encode
     // worker's port here as such a count would. The test reads what its
-    // registration and its two turns add to the counts its workers start
-    // with.
+    // registration and its turns add to the counts its workers start with.
     AdminOps::register(&format!("grpc:{encode}")).record_encode();
     let before = ports.map(counted);
     let url = |port: u16| format!("grpc://127.0.0.1:{port}");
@@ -317,5 +352,55 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         [[0, 1], [2, 0], [2, 0]],
         "the image is one encode request of the encode worker, and the turn one more request \
          of the prefill and of the decode worker"
+    );
+
+    let (status, body) = chat_naming(
+        router.as_ref(),
+        json!([
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ]),
+        Some("adapter"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        http::StatusCode::BAD_REQUEST,
+        "a turn with an image and a LoRA adapter: {body}"
+    );
+    assert_eq!(
+        body["error"]["code"], "sglang_epd_capability",
+        "a turn with an image and a LoRA adapter: {body}"
+    );
+    assert_eq!(
+        counted_since(ports, before),
+        [[0, 1], [2, 0], [2, 0]],
+        "a prepared request holds no LoRA adapter: the turn is refused before the encode, the \
+         prefill or the decode worker is asked"
+    );
+
+    let (status, body) = chat(
+        router.as_ref(),
+        json!([
+            {"type": "text", "text": "What is in these pictures?"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "a turn with two images: {body}"
+    );
+    assert_eq!(
+        body["usage"]["completion_tokens"], OUTPUT_TOKENS,
+        "a turn with two images: {body}"
+    );
+    assert_eq!(
+        counted_since(ports, before),
+        [[0, 2], [3, 0], [3, 0]],
+        "the two images are one encode request of the one encode worker, and the turn one more \
+         request of the prefill and of the decode worker"
     );
 }

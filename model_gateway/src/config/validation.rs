@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use axum::http::{HeaderName, HeaderValue, Uri};
+use axum::http::{uri::Authority, HeaderName, HeaderValue, Uri};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
@@ -2008,8 +2008,66 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// The refusals of a controller's address (`--grand-central-address`)
+    /// that could not be followed as it was given. The gateway decides over
+    /// the list it follows with its own engine, so the address needs Grand
+    /// Central on, in a mode that places by a routing policy. The
+    /// controller supplies the workers, so the address stands beside no
+    /// worker URL and no discovery provider. The crate's client builds on
+    /// Linux and macOS, so the address is refused on any other target. The
+    /// validator holds a configuration to them, and so can a start that is
+    /// handed a configuration it never validated.
+    pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        let Some(address) = &config.grand_central_address else {
+            return Ok(());
+        };
+        let refuse = |reason: &str| {
+            Err(ConfigError::invalid_value(
+                "grand_central_address",
+                address,
+                reason,
+            ))
+        };
+        if !config.grand_central {
+            return refuse(
+                "a gateway under a controller decides with Grand Central: set --grand-central on",
+            );
+        }
+        if !config.engine_decides() {
+            return refuse(&format!(
+                "mode = {} places its requests by no routing policy: such a gateway goes under no controller",
+                config.mode_type()
+            ));
+        }
+        if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+            return refuse("a controller is followed on Linux and macOS alone");
+        }
+        let shaped = address.parse::<Authority>().is_ok_and(|authority| {
+            !address.contains('@')
+                && url::Host::parse(authority.host()).is_ok()
+                && authority.port_u16().is_some_and(|port| port != 0)
+        });
+        if !shaped {
+            return refuse(
+                "the address is host:port, with a port from 1 to 65535 and brackets around an IPv6 address",
+            );
+        }
+        if config.mode.worker_count() != 0 {
+            return refuse(
+                "the controller supplies the workers: remove --worker-urls, --encode, --prefill and --decode",
+            );
+        }
+        if config.discovery.is_some() {
+            return refuse(
+                "the controller supplies the workers: remove --service-discovery and --discovery-provider",
+            );
+        }
+        Ok(())
+    }
+
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
+        Self::validate_grand_central_address(config)?;
 
         let has_service_discovery = config.discovery.is_some();
         let invalid_decode_policy = match &config.mode {
@@ -2054,3 +2112,7 @@ impl ConfigValidator {
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/grand_central_address.rs"]
+mod grand_central_address;

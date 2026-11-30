@@ -33,12 +33,11 @@ use super::{
     pd_protocol::{EncodeHandoff, PdProtocol},
     ContextRequirements,
 };
+#[cfg(test)]
+use crate::observability::log_throttle::KeyedLogThrottle;
 use crate::{
-    middleware::{tenant_resolution::AcceptedAt, ReportedRefusal, SHED_RETRY_AFTER_SECS},
-    observability::{
-        log_throttle::KeyedLogThrottle,
-        metrics::{metrics_labels, Metrics},
-    },
+    middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
+    observability::metrics::{metrics_labels, Metrics},
     policies::{
         hash_ring::HashRing, policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy,
         PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
@@ -97,9 +96,8 @@ type AdmittedPdPair = (Arc<dyn Worker>, Placed, RuntimeType);
 const ACCEPTS_MEDIA_REFS: CandidateFilter<'static> = &accepts_media_refs;
 
 /// Why an EPD selection produced nothing: a full Prefill pool, unsupported
-/// media references, an encode item for a prepared-input pair where Grand
-/// Central places the gateway's requests, or a failure judged per role
-/// afterwards by [`WorkerSelectionStage::selection_failure`].
+/// media references, or a failure judged per role afterwards by
+/// [`WorkerSelectionStage::selection_failure`].
 enum EpdSelectionFailure {
     Unavailable,
     Placement(Box<PairFailure>),
@@ -110,10 +108,6 @@ enum EpdSelectionFailure {
     /// The references carry per-item hints and no push encoder that would
     /// take them applies hints.
     HintsNotApplied,
-    /// Grand Central places the gateway's requests, and it places no
-    /// encoder that hands a prepared input on: a request that carries an
-    /// encode item for such a pair is not served.
-    EncodeUnderGrandCentral,
 }
 
 impl PrefillCandidateError for EpdSelectionFailure {
@@ -170,21 +164,6 @@ type AdmittedEpdSelection = (
 /// selection because it had already waited longer than the queue timeout
 /// inside the gateway.
 pub(crate) const SELECTION_QUEUE_TIMEOUT_ERROR_CODE: &str = "selection_queue_timeout";
-
-/// Client-visible, gateway-owned code for a request refused because it
-/// carries media for encode workers that hand a prepared input on
-/// ([`EncodeHandoff::PreparedInput`]) and the gateway places its requests
-/// by Grand Central (`--grand-central on`), which places no such encoder.
-pub(crate) const ENCODE_UNDER_GRAND_CENTRAL_CODE: &str = "encode_under_grand_central";
-
-/// The lines of that refusal, a model at a time under the refusal lines'
-/// own allowance: a client that sends one such request sends the next
-/// alike.
-static ENCODE_UNDER_GRAND_CENTRAL_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    placement::REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    placement::REFUSAL_LOG_MODELS,
-);
 
 /// What an encode request states for Grand Central alone: what its
 /// pair states ([`placement::Stated`]), and the media it carries, by count.
@@ -1280,9 +1259,6 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::DecodeVisionUnsupported => {
                         return self.vision_refusal(model_id, "decode workers")
                     }
-                    EpdSelectionFailure::EncodeUnderGrandCentral => {
-                        return self.encode_under_grand_central(model_id)
-                    }
                     EpdSelectionFailure::Unavailable => {}
                 }
                 // Encode is a demanded role only when the request carries
@@ -2248,41 +2224,6 @@ impl WorkerSelectionStage {
         )
     }
 
-    /// The gateway places its requests by Grand Central
-    /// (`--grand-central on`), which places no encoder that hands a
-    /// prepared input on ([`EncodeHandoff::PreparedInput`]): a request that
-    /// carries media is not served where the stage's classic lines send it
-    /// to a pair such encoders serve ([`Self::encode_selection_over`]). A
-    /// 501, as the gateway answers a kind of request that one of its routes
-    /// does not serve. A 501 is terminal for the retry layer by status, and
-    /// on a fleet of that one handoff no retry changes this answer. Its
-    /// line is written under the refusal lines' allowance, and the answer
-    /// is marked as reported ([`ReportedRefusal`]): the pipeline and the
-    /// access log write their own lines for it at debug, and none above.
-    fn encode_under_grand_central(&self, model_id: &str) -> Response {
-        if let Some(admitted) = ENCODE_UNDER_GRAND_CENTRAL_LOG.admit(model_id) {
-            warn!(
-                function = "WorkerSelectionStage::execute",
-                mode = ?self.mode,
-                model_id = %model_id,
-                code = ENCODE_UNDER_GRAND_CENTRAL_CODE,
-                suppressed = admitted.suppressed,
-                "Refused a request that carries media for prepared-input encode workers: Grand Central places none of them"
-            );
-        }
-        let mut refusal = error::not_implemented(
-            ENCODE_UNDER_GRAND_CENTRAL_CODE,
-            format!(
-                "model '{model_id}' takes a request's media on prepared-input encode workers, and \
-                 this gateway runs with --grand-central on, which places no request on such \
-                 workers yet: send the request without media, or to a gateway that runs with \
-                 --grand-central off"
-            ),
-        );
-        refusal.extensions_mut().insert(ReportedRefusal);
-        refusal
-    }
-
     /// The response for a failed pair placement. The verdict was judged from
     /// the role's own candidates inside the placement, so a shed is answered
     /// as it was built and counted once; a role nobody serves is a 404 unless
@@ -2940,15 +2881,21 @@ impl WorkerSelectionStage {
     /// is lent places the item where that policy's walk does. The one key
     /// of a fleet that pushes is stated the same way for a request that is
     /// no fan-out ([`one_key`]): the engine reads it for a pair whose
-    /// encoders push, and for no other. The request states one rule of its
-    /// route: a decode states its runtime ([`states_runtime`]). The
-    /// engine's encode pass holds the pair to the rest of what the classic
-    /// rule holds it to. `inputs` are the request's with that rule in its
-    /// filter's place.
+    /// encoders push, and for no other. The request states two rules of
+    /// its route, which the arm puts in its filter's place: a decode states
+    /// its runtime ([`states_runtime`]), and a decode whose runtime hands a
+    /// prepared input on is one an encoder serves
+    /// ([`prepared_decode_is_served`]). The engine's encode pass holds the
+    /// pair to the rest of what the classic rule holds it to.
     ///
-    /// An item's encoder is counted as a classic encode selection counts
-    /// it: once a placed key, under the name the settings give the encode
-    /// side ([`PolicyRegistry::side_policy_name`]). The engine's placement
+    /// The engine names an encoder a placed key: an item's, the one key's,
+    /// or a chunk's where it spreads several items of a prepared input.
+    /// The chunks' encoders come in the order the classic spread hands its
+    /// own on ([`assign_prepared_encode_workers`]), and the route cuts the
+    /// items among them. An encoder is counted as a classic encode
+    /// selection counts it: once a placed key, under the name the settings
+    /// give the encode side ([`PolicyRegistry::side_policy_name`]). The
+    /// engine's placement
     /// names no label of the profile that placed an encoder, so under a
     /// supplied spec whose encode profile is another policy the count
     /// still names the settings' one.
@@ -2966,8 +2913,7 @@ impl WorkerSelectionStage {
     /// fault: the request is refused with the 500 a pair's route answers
     /// ([`placement::decision_failed`]). Any other miss is answered by the
     /// classic lines themselves ([`Self::encode_selection_over`]). They
-    /// name the gap as they name it for a classic request, and refuse by
-    /// name the request of a pair whose encoders the engine reads none of.
+    /// name the gap as they name it for a classic request.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -2985,6 +2931,16 @@ impl WorkerSelectionStage {
         stated: EncodeStated,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        // The two rules of this route the engine's encode pass does not
+        // hold a pair to, in the request's filter's place.
+        let serving = snapshot.pool(RoutingPool::GrpcEncode);
+        let ruled = |worker: &dyn Worker| {
+            states_runtime(worker) && prepared_decode_is_served(serving, worker)
+        };
+        let asked = PlacementInputs {
+            candidate_filter: Some(&ruled),
+            ..inputs
+        };
         let columns = if demand.encode.hints {
             snapshot.encode_columns(true, hinted_encode_offer)
         } else {
@@ -3025,7 +2981,7 @@ impl WorkerSelectionStage {
             &pairs,
             demand.wire,
             prefill_capacity,
-            inputs,
+            asked,
             || stated.stated,
             Some(encode),
             |placement| encoders.extend_from_slice(placement.encoders.workers()),
@@ -3075,8 +3031,11 @@ impl WorkerSelectionStage {
     /// `snapshot`, the generation its caller read. A request that carries
     /// an item is handed to Grand Central first, where the gateway started
     /// it ([`Self::encode_by_engine`]). The classic lines follow: the gaps
-    /// membership proves, the pair, and each item's encoder by the encode
-    /// policy.
+    /// membership proves, the pair, and the items' encoders. Each item's is
+    /// picked by the encode policy. For a pair that takes a prepared input
+    /// one item's is picked under that policy's load bound, and several
+    /// items are spread over distinct encoders, a chunk of items each
+    /// ([`assign_prepared_encode_workers`]).
     ///
     /// `missed` says Grand Central was asked and placed nobody for the
     /// request: its arm calls these lines with it. They ask the engine for
@@ -3086,11 +3045,8 @@ impl WorkerSelectionStage {
     /// request's ahead of its encoders: the engine places that pair, by one
     /// more call ([`placement::select_pair`]). The pair's own failure is
     /// the answer. A pair that is placed is let go, which the engine hears
-    /// as a release. Where its runtime hands a prepared input on
-    /// ([`EncodeHandoff::PreparedInput`]) the engine was told of no encoder
-    /// for it ([`encode_offer`]), and the request is refused by name
-    /// ([`EpdSelectionFailure::EncodeUnderGrandCentral`]). For any other
-    /// pair the answer is no role's own: the stage judges each role.
+    /// as a release. The answer is then no role's own: the stage judges
+    /// each role.
     ///
     /// Inlined by force into its two callers, where `missed` is a constant:
     /// a classic request's lines hold no test of it.
@@ -3113,19 +3069,14 @@ impl WorkerSelectionStage {
         let needs_encode = !encode_item_hashes.is_empty();
         if needs_encode && !missed {
             if let Some(engine) = self.policy_registry.engine() {
-                // The arm takes inputs made here, with the one rule of this
-                // route the engine's encode pass does not hold a pair to
-                // in the request's filter's place: the lines below put
-                // their own there. Made in this branch, they cost a
-                // classic request nothing.
+                // The arm puts the rules of this route in the request's
+                // filter's place itself, as the lines below put their own
+                // there: a classic request pays for none of them.
                 return self.encode_by_engine(
                     engine,
                     snapshot,
                     model_id,
-                    PlacementInputs {
-                        candidate_filter: Some(&states_runtime),
-                        ..inputs
-                    },
+                    inputs,
                     encode_item_hashes,
                     demand,
                     prefill_capacity,
@@ -3312,14 +3263,8 @@ impl WorkerSelectionStage {
         .map_err(EpdSelectionFailure::Placement)?;
         if missed {
             // The engine placed nobody for the items, and no policy of
-            // these lines places them: the pair is let go. The engine
-            // reads no encoder of a pair that takes a prepared input, and
-            // that pair's request is refused by name.
-            return Err(if engine_places_encoders(pair.runtime) {
-                EpdSelectionFailure::Unavailable
-            } else {
-                EpdSelectionFailure::EncodeUnderGrandCentral
-            });
+            // these lines places them: the pair is let go.
+            return Err(EpdSelectionFailure::Unavailable);
         }
         let handoff = PdProtocol::encode_handoff(pair.runtime);
         // The encoders that pair with the chosen prefill side: its runtime,
@@ -3724,7 +3669,7 @@ fn one_key(item_hashes: &[Vec<u8>]) -> Vec<u8> {
     hash.finalize().as_bytes().to_vec()
 }
 
-/// The one rule of the encode route that Grand Central is stated for a
+/// The first rule of the encode route that Grand Central is stated for a
 /// request with items: a decode states its runtime.
 ///
 /// The classic lines hold each worker of the pair to the runtime of an
@@ -3740,20 +3685,87 @@ fn states_runtime(worker: &dyn Worker) -> bool {
         || worker.metadata().spec.runtime_type.is_specified()
 }
 
+/// The second rule of the encode route that Grand Central is stated for a
+/// request with items: a decode whose runtime hands a prepared input on is
+/// one that an encoder of `encoders`, the generation's, serves.
+///
+/// The classic lines hold each worker of the pair to an encoder that
+/// serves it, by one test ([`prepared_input::compatible`]). The engine's
+/// encode pass holds the prefill to a class an encoder hands to, which is
+/// that test of the prefill ([`prepared_contract`]), and reads no class of
+/// a decode: this rule asks the same test of the decode. Every other
+/// worker passes.
+fn prepared_decode_is_served(encoders: &[Arc<dyn Worker>], worker: &dyn Worker) -> bool {
+    worker.worker_type() != &WorkerType::Decode
+        || PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
+            != Some(EncodeHandoff::PreparedInput)
+        || encoders
+            .iter()
+            .any(|encoder| prepared_input::compatible(encoder.as_ref(), worker))
+}
+
+/// The contract a worker states to Grand Central under a prepared input:
+/// the four words the classic rule holds equal between an encoder and a
+/// prefill, as one text ([`contract_text`]). An encoder or a prefill whose
+/// capability that rule takes on no side states none, and so does a worker
+/// that holds no capability: it hands to nobody, or takes from nobody.
+///
+/// Which capability the rule takes is the rule's own answer
+/// ([`prepared_input::PreparedInputCapability::serves`]), asked of the
+/// worker against the other side stating the worker's own words. So an
+/// encoder and a prefill of one runtime state one contract exactly where
+/// the classic lines find the encoder to serve the prefill.
+fn prepared_contract(worker: &dyn Worker) -> Option<String> {
+    let stated = worker.prepared_input()?;
+    let mut other = stated.clone();
+    let taken = match worker.worker_type() {
+        WorkerType::Encode => {
+            "prefill".clone_into(&mut other.role);
+            stated.serves(&other, "prefill")
+        }
+        WorkerType::Prefill => {
+            "encoder".clone_into(&mut other.role);
+            other.serves(stated, "prefill")
+        }
+        _ => false,
+    };
+    taken.then(|| {
+        contract_text([
+            &stated.model_revision,
+            &stated.processor_contract,
+            &stated.embedding_dtype,
+            &stated.embedding_backend,
+        ])
+    })
+}
+
+/// The words of a contract as one text: each word behind its length, so no
+/// word runs into the next and two lists of words are one text only where
+/// they are word for word the same.
+fn contract_text(words: [&str; 4]) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = String::new();
+    for word in words {
+        // Writing to a `String` cannot fail.
+        let _ = write!(text, "{}:{word};", word.len());
+    }
+    text
+}
+
 /// A worker's end of the encode handoff as Grand Central's class rule
 /// reads one, made of what the classic lines read of its registration: the
 /// form its runtime hands an item on in, the role it states on a connector,
 /// and whether it takes an item's references. A rendezvous encoder takes
-/// none, whatever it processes itself. A runtime that hands a prepared
-/// input on states no form that rule reads: its workers hand to nobody
-/// there, and the stage answers by name the request its classic lines
-/// send to their pair ([`WorkerSelectionStage::encode_under_grand_central`]).
+/// none, whatever it processes itself. Under a prepared input the worker
+/// states its contract ([`prepared_contract`]): an encoder hands to the
+/// prefills of its runtime that state the same one.
 fn encode_offer(worker: &dyn Worker) -> store::EncodeOffer {
     let handoff = match PdProtocol::encode_handoff(worker.metadata().spec.runtime_type) {
         Some(EncodeHandoff::Push) => store::EncodeHandoff::Push,
         Some(EncodeHandoff::Rendezvous) => store::EncodeHandoff::Rendezvous,
-        // No class of the engine's reads a prepared input.
-        Some(EncodeHandoff::PreparedInput) | None => store::EncodeHandoff::None,
+        Some(EncodeHandoff::PreparedInput) => store::EncodeHandoff::PreparedInput,
+        None => store::EncodeHandoff::None,
     };
     let connector = worker.metadata().spec.labels.get("ec_connector");
     let mut offer = store::EncodeOffer::default();
@@ -3761,7 +3773,17 @@ fn encode_offer(worker: &dyn Worker) -> store::EncodeOffer {
     offer.producer = ec_role(worker, "ec_producer");
     offer.consumer = ec_role(worker, "ec_consumer");
     offer.connector = connector.filter(|name| !name.is_empty()).cloned();
-    offer.references = handoff == store::EncodeHandoff::Push && accepts_media_refs(worker);
+    // An encoder that pushes, or that hands a prepared input on, may take
+    // an item's references. A rendezvous encoder takes the items the
+    // gateway processed, and no other.
+    let refers = matches!(
+        handoff,
+        store::EncodeHandoff::Push | store::EncodeHandoff::PreparedInput
+    );
+    offer.references = refers && accepts_media_refs(worker);
+    if handoff == store::EncodeHandoff::PreparedInput {
+        offer.contract = prepared_contract(worker);
+    }
     offer
 }
 
@@ -6405,38 +6427,86 @@ mod tests {
 
     /// A gateway of many routers mounts this stage in every mode, and its
     /// routing settings plan an encode side in each, with one exception. A
-    /// regular configuration under the manual policy plans its single
-    /// requests alone, and such a gateway answers a request that carries
-    /// items as a model with no encode plan. Started in the regular
-    /// or in the prefill-decode mode with Grand Central on, it places a
-    /// request that carries items as a gateway in the encode mode does: the
-    /// pair's prefill, and each item on the encoder that pairs with it. The
+    /// pair mode whose main policy has no document plans its pair alone,
+    /// and answers a request that carries items as a model with no encode
+    /// plan. A regular configuration names no side, so each side of its
+    /// pair takes the main policy, the manual one too. Started in the
+    /// regular or in the prefill-decode mode with Grand Central on, it
+    /// places a request that carries items as a gateway in the encode mode
+    /// does: the pair's prefill, and each item on the encoder that pairs
+    /// with it. A request with no item is placed as its pair alone. The
     /// stage refused such a request by name while no gateway handed the
-    /// engine its three lists.
+    /// engine its three lists. Under the manual policy in the regular mode
+    /// it was refused as a model with no plan, pair or encode, while the
+    /// settings planned that gateway's single requests alone. Under the
+    /// sticky routing-key override the settings keep the plan of three
+    /// sides, so round robin's rows run again with the override on.
     #[test]
     fn a_gateway_of_many_routers_places_an_encode_request_in_every_mode() {
-        use crate::config::{types::RoutingMode, RouterConfig};
+        use crate::config::{
+            types::{ManualAssignmentMode, RoutingMode},
+            RouterConfig,
+        };
 
-        let modes = [
-            RoutingMode::Regular {
-                worker_urls: vec![],
-            },
-            RoutingMode::PrefillDecode {
-                prefill_urls: vec![],
-                decode_urls: vec![],
-                prefill_policy: None,
-                decode_policy: None,
+        let modes = || {
+            [
+                RoutingMode::Regular {
+                    worker_urls: vec![],
+                },
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: None,
+                    decode_policy: None,
+                },
+            ]
+        };
+        let policies = [
+            PolicyConfig::RoundRobin,
+            PolicyConfig::Manual {
+                eviction_interval_secs: 60,
+                max_idle_secs: 14_400,
+                assignment_mode: ManualAssignmentMode::Random,
             },
         ];
-        for mode in modes {
-            let config = RouterConfig {
+        let demands = |items: bool| EpdDemands {
+            wire: None,
+            encode: MediaDemands {
+                media_refs: false,
+                vision: items,
+                pipeline: PipelinePin::Any,
+                refs_stripped_decode: false,
+                hints: false,
+            },
+            decode_vision: false,
+            image_fanout: items,
+        };
+        // Each policy in each mode, and round robin again under the sticky
+        // routing-key override: the settings keep the plan of three sides
+        // there, and the manual policy takes no rule of the override.
+        let rows = policies
+            .iter()
+            .flat_map(|policy| modes().map(move |mode| (policy, mode, false)))
+            .chain(modes().map(|mode| (&policies[0], mode, true)));
+        for (policy, mode, sticky) in rows {
+            let mut config = RouterConfig {
                 mode,
-                policy: PolicyConfig::RoundRobin,
+                policy: policy.clone(),
                 connection_mode: ConnectionMode::Grpc,
                 enable_igw: true,
                 ..RouterConfig::default()
             };
-            let said = config.mode_type();
+            config.routing_key_override.enabled = sticky;
+            let said = format!(
+                "the {} mode under {}{}",
+                config.mode_type(),
+                policy.name(),
+                if sticky {
+                    " and the sticky override"
+                } else {
+                    ""
+                }
+            );
             let model = "epd-pairing";
             let registry = ec_registry(
                 model,
@@ -6458,30 +6528,36 @@ mod tests {
                     model,
                     PlacementInputs::default(),
                     &[vec![1], vec![2]],
-                    EpdDemands {
-                        wire: None,
-                        encode: MediaDemands {
-                            media_refs: false,
-                            vision: true,
-                            pipeline: PipelinePin::Any,
-                            refs_stripped_decode: false,
-                            hints: false,
-                        },
-                        decode_vision: false,
-                        image_fanout: true,
-                    },
+                    demands(true),
                     None,
                 )
-                .unwrap_or_else(|_| panic!("the EPD set is selected in the {said} mode"));
-            assert_eq!(prefill.url(), "grpc://127.0.0.1:8912", "the {said} mode");
-            assert_eq!(encoders.len(), 2, "the {said} mode");
+                .unwrap_or_else(|_| panic!("the EPD set is selected in {said}"));
+            assert_eq!(prefill.url(), "grpc://127.0.0.1:8912", "{said}");
+            assert_eq!(encoders.len(), 2, "{said}");
             for assignment in &encoders {
                 assert_eq!(
                     assignment.worker.url(),
                     "grpc://127.0.0.1:8910",
-                    "only the encoder on the prefill's connector takes an item in the {said} mode"
+                    "only the encoder on the prefill's connector takes an item in {said}"
                 );
             }
+            // A request with no item: its pair alone, and no encoder.
+            let (encoders, prefill, decode, _runtime) = stage
+                .select_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    &[],
+                    demands(false),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("the pair is selected in {said}"));
+            assert!(encoders.is_empty(), "{said}");
+            assert_eq!(
+                (prefill.url(), decode.url()),
+                ("grpc://127.0.0.1:8912", "grpc://127.0.0.1:8913"),
+                "{said}"
+            );
+            assert_eq!(stage.policy_registry.classic_made_or_asked(), 0, "{said}");
         }
     }
 
@@ -7334,6 +7410,99 @@ mod tests {
         }
     }
 
+    /// The encode mode under the sticky routing-key override, with Grand
+    /// Central on. The stage hands the engine a request's headers with its
+    /// item, and the rule the routing settings write pins the pair by the
+    /// request's key: a key's requests keep one prefill and one decode, and
+    /// another key takes a pair of its own. Both sides run round robin,
+    /// which moves on between two requests it places. The classic sticky
+    /// map pins each role of the pair so and no encoder
+    /// (`PolicyRegistry::select_worker_for_model`). No classic policy is
+    /// made or asked.
+    #[test]
+    fn a_keyed_item_request_keeps_its_pair_under_the_sticky_override_and_the_engine() {
+        use smg_grand_central::document::AppliedSpec;
+
+        use crate::{
+            config::{
+                types::{RoutingKeyOverrideConfig, RoutingMode},
+                RouterConfig,
+            },
+            routers::common::placement::tests::engine_on,
+        };
+
+        let model = "epd-sticky";
+        let (vllm, cpu) = (RuntimeType::Vllm, "ECCPUConnector");
+        let config = RouterConfig {
+            mode: RoutingMode::EncodePrefillDecode {
+                encode_urls: vec![],
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            connection_mode: ConnectionMode::Grpc,
+            routing_key_override: RoutingKeyOverrideConfig {
+                enabled: true,
+                ..RoutingKeyOverrideConfig::default()
+            },
+            ..RouterConfig::default()
+        };
+        let policies =
+            PolicyRegistry::for_engine(config.policy.clone(), config.routing_key_override.clone());
+        let document = config
+            .policy_document()
+            .expect("the encode mode's document under the override");
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        engine_on(&policies, spec);
+        let fleet = [
+            (WorkerType::Encode, vllm, cpu, true),
+            (WorkerType::Prefill, vllm, cpu, true),
+            (WorkerType::Prefill, vllm, cpu, true),
+            (WorkerType::Prefill, vllm, cpu, true),
+            (WorkerType::Decode, vllm, cpu, true),
+            (WorkerType::Decode, vllm, cpu, true),
+            (WorkerType::Decode, vllm, cpu, true),
+        ];
+        let stage = WorkerSelectionStage::new(
+            named_fleet(model, 9520, &fleet),
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let pair_of = |key: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-smg-routing-key", key.parse().unwrap());
+            let inputs = PlacementInputs {
+                headers: Some(&headers),
+                ..PlacementInputs::default()
+            };
+            let (encoders, prefill, decode, _) = stage
+                .select_encode_prefill_decode_workers(
+                    model,
+                    inputs,
+                    &[vec![1]],
+                    one_image(false),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("the EPD set is selected for {key}"));
+            assert_eq!(encoders.len(), 1, "{key}");
+            (prefill.url().to_owned(), decode.url().to_owned())
+        };
+        let first = pair_of("talk-1");
+        for _ in 0..3 {
+            assert_eq!(pair_of("talk-1"), first, "a key's requests keep its pair");
+        }
+        let second = pair_of("talk-2");
+        assert_ne!(second.0, first.0, "another key's prefill");
+        assert_ne!(second.1, first.1, "another key's decode");
+        assert_eq!(pair_of("talk-2"), second, "the second key's pin");
+        assert_eq!(pair_of("talk-1"), first, "the first key's pin stands");
+        assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
+    }
+
     /// The route's one rule holds for a request that carries an item and
     /// names its worker ([`states_runtime`]). Where the one decode states no
     /// runtime, the request takes nobody under either, and is refused: 503
@@ -7618,19 +7787,21 @@ mod tests {
         );
     }
 
-    /// A pair whose encoders hand a prepared input on is one Grand Central
-    /// reads no encoder for ([`encode_offer`]). The classic lines place a
-    /// request with an item on such a fleet. Under the engine the request
-    /// is refused by name: the 501 `encode_under_grand_central`, with no
-    /// retry hint, which the retry layer does not repeat. The engine placed
-    /// nobody for the item. The stage's classic lines asked it for the pair
-    /// alone and let that pair go, which the engine hears as a release of
-    /// both sides, and no classic policy is made or asked. The answer is
-    /// marked as reported, so the pipeline and the access log write their
-    /// lines for it at debug. A request with no item is placed on the
-    /// engine's pair. The fleet is one encoder, one prefill and one decode.
+    /// A pair whose encoders hand a prepared input on takes its items by
+    /// Grand Central as the classic lines place them ([`encode_offer`]):
+    /// one item, and two, on the fleet's one encoder.
+    ///
+    /// Where the engine places nobody for two items, the request reads
+    /// what one item reads there, and no refusal of its own. The encoder
+    /// is put over its overload thresholds, with no shed option. The
+    /// classic lines use such an encoder, and the engine steers no item to
+    /// it: either request reads the 503 `no_available_workers`. The
+    /// stage's classic lines asked the engine for the pair alone and let
+    /// that pair go, which the engine hears as a release of both sides,
+    /// and no classic policy is made or asked. A request with no item is
+    /// placed on the engine's pair.
     #[tokio::test]
-    async fn an_item_for_a_prepared_input_pair_is_refused_by_name_under_the_engine() {
+    async fn items_the_engine_places_nobody_for_read_one_503_whatever_their_count() {
         use crate::{
             config::types::RoutingKeyOverrideConfig,
             routers::common::placement::tests::hearing_encode_on,
@@ -7638,8 +7809,8 @@ mod tests {
 
         let model = "epd-overload-model";
         // The fixture's second encoder leaves.
-        let (registry, classic, encoders) = prepared_epd_overload_fixture(false);
-        let left = registry.remove_by_url(encoders[1].url());
+        let (registry, classic, listed) = prepared_epd_overload_fixture(false);
+        let left = registry.remove_by_url(listed[1].url());
         assert!(left.is_some(), "the second encoder was registered");
         let demand = |items: bool| EpdDemands {
             wire: None,
@@ -7651,22 +7822,7 @@ mod tests {
             image_fanout: false,
         };
         let pair = ("grpc://127.0.0.1:8972", "grpc://127.0.0.1:8973");
-
-        // The classic lines place the item on an encoder of the pair's.
-        let (encoders, prefill, decode, runtime) = classic
-            .select_encode_prefill_decode_workers(
-                model,
-                PlacementInputs::default(),
-                &[vec![1]],
-                demand(true),
-                None,
-            )
-            .unwrap_or_else(|_| panic!("the classic lines place the request"));
-        assert_eq!(runtime, RuntimeType::Sglang);
-        assert_eq!(encoders.len(), 1);
-        assert_eq!((prefill.url(), decode.url()), pair);
-
-        // The engine places nobody for the item, and the pair is let go.
+        let encoder = "grpc://127.0.0.1:8970";
         let policies = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig::default(),
@@ -7674,40 +7830,61 @@ mod tests {
         let heard = hearing_encode_on(&policies);
         let said = || heard.lock().expect("the stage heard").clone();
         let stage = WorkerSelectionStage::new(
-            registry,
+            Arc::clone(&registry),
             Arc::new(policies),
             WorkerSelectionMode::EncodePrefillDecode,
             None,
         );
-        let refusal = stage
-            .admit_encode_prefill_decode_workers(
-                model,
-                PlacementInputs::default(),
-                None,
-                &[vec![1]],
-                demand(true),
-                || pictured(1),
-            )
-            .await
-            .err()
-            .expect("the engine places no such encoder");
-        assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
-        // The code by its letters, in the gateway's own record of it and
-        // in the header a client reads.
-        assert_eq!(
-            error::extract_error_code_from_response(&refusal),
-            "encode_under_grand_central"
-        );
-        let header = refusal.headers().get(error::HEADER_X_SMG_ERROR_CODE);
-        assert_eq!(
-            header.and_then(|code| code.to_str().ok()),
-            Some("encode_under_grand_central")
-        );
-        assert_eq!(retry_after(&refusal), None);
-        assert!(!is_retryable_response(&refusal));
-        assert!(refusal.extensions().get::<ReportedRefusal>().is_some());
-        let released = "released Abandoned";
-        assert_eq!(said(), ["issued", "issued", released, released]);
+        let (one, two) = (&[vec![1]][..], &[vec![1], vec![2]][..]);
+        let placed = |arm: &WorkerSelectionStage, items: &[Vec<u8>]| {
+            let (encoders, prefill, decode, runtime) = arm
+                .select_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    items,
+                    demand(true),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("{} items are placed", items.len()));
+            assert_eq!(runtime, RuntimeType::Sglang);
+            assert_eq!(encoders.len(), 1);
+            assert_eq!(encoders[0].worker.url(), encoder);
+            assert_eq!((prefill.url(), decode.url()), pair);
+        };
+
+        // Both arms place one item and two on the pair, with its encoder.
+        for arm in [&classic, &stage] {
+            placed(arm, one);
+            placed(arm, two);
+        }
+
+        // The encoder goes over its thresholds. The classic lines use it
+        // still. The engine places nobody, and the pair it placed alone is
+        // let go.
+        registry.set_worker_overloaded(&listed[0], true);
+        for items in [one, two] {
+            placed(&classic, items);
+            heard.lock().expect("the stage heard").clear();
+            let refusal = stage
+                .admit_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    None,
+                    items,
+                    demand(true),
+                    || pictured(items.len() as u16),
+                )
+                .await
+                .err()
+                .expect("the engine steers no item to the encoder");
+            assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refusal),
+                "no_available_workers"
+            );
+            let released = "released Abandoned";
+            assert_eq!(said(), ["issued", "issued", released, released]);
+        }
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
 
         // No item: the engine's pair, and no encoder.
@@ -7722,6 +7899,437 @@ mod tests {
             .unwrap_or_else(|_| panic!("the engine places the pair"));
         assert!(encoders.is_empty());
         assert_eq!((prefill.url(), decode.url()), pair);
+    }
+
+    /// A prepared-input worker of `model` at `port`, on the side `role`,
+    /// that states `capability` and, where `limit` holds one, that limit of
+    /// running requests. With no capability it states none.
+    fn prepared_worker(
+        model: &str,
+        port: u16,
+        role: WorkerType,
+        capability: Option<&serde_json::Value>,
+        limit: Option<u16>,
+    ) -> Arc<dyn Worker> {
+        let mut made = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(model))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("supports_vision", "true")
+            .label("sglang_prepared_key", "same-pd-contract")
+            .label(
+                "mm_processor",
+                if role == WorkerType::Encode {
+                    "smg"
+                } else {
+                    ""
+                },
+            )
+            .label("mm_media_ref_schemes", "http,https,data");
+        if let Some(capability) = capability {
+            made = made.label("sglang_prepared", capability.to_string());
+        }
+        if let Some(limit) = limit {
+            made = made.label("max_running_requests", limit.to_string());
+        }
+        Arc::new(made.build())
+    }
+
+    /// The sample capability of a prepared-input worker on the side `role`,
+    /// as the label's own text reads.
+    fn sample_capability(role: WorkerType) -> serde_json::Value {
+        use crate::routers::grpc::common::stages::encode::test_capability;
+
+        serde_json::to_value(test_capability(role, 2)).expect("the capability as JSON")
+    }
+
+    /// Under a prepared input the class Grand Central reads of an encoder
+    /// and a prefill is the classic rule's own answer, worker by worker: an
+    /// encoder hands to a prefill exactly where the classic lines find the
+    /// encoder to serve it ([`prepared_input::compatible`]). Each side of
+    /// the fleet states the sample capability, the sample with one word
+    /// turned, and no capability at all. A word of the contract turned
+    /// alike on both sides is one contract again. A word the rule does not
+    /// read parts no contract.
+    #[test]
+    fn a_prepared_input_class_is_the_classic_rules_answer_worker_by_worker() {
+        use serde_json::json;
+
+        let model = "epd-prepared-classes";
+        let turned = [
+            ("version", json!(2)),
+            ("role", json!("decode")),
+            ("topology_contract", json!("single-host-tp4")),
+            ("layout_contract", json!("another-layout")),
+            ("model_revision", json!("other-weights")),
+            ("processor_contract", json!("other-processor")),
+            ("embedding_dtype", json!("float32")),
+            ("embedding_backend", json!("other-backend")),
+            ("kv_backend", json!("other-kv")),
+            ("receive_endpoint", json!("tcp://elsewhere")),
+        ];
+        let registry = WorkerRegistry::new();
+        for (base, role) in [(9400, WorkerType::Encode), (9420, WorkerType::Prefill)] {
+            let sample = sample_capability(role);
+            let mut stated = vec![Some(sample.clone()), None];
+            for (word, value) in &turned {
+                let mut capability = sample.clone();
+                capability[*word] = value.clone();
+                stated.push(Some(capability));
+            }
+            for (port, capability) in (base..).zip(&stated) {
+                let worker = prepared_worker(model, port, role, capability.as_ref(), None);
+                registry.register(worker).unwrap();
+            }
+        }
+        let snapshot = registry.get_routing_snapshot(model);
+        let columns = snapshot.encode_columns(false, encode_offer);
+        let encoders = snapshot.pool(RoutingPool::GrpcEncode);
+        let prefills = snapshot.pool(RoutingPool::GrpcPrefill);
+        assert_eq!((encoders.len(), prefills.len()), (12, 12));
+        assert!(!columns.pushes);
+        let mut handed = 0;
+        for (encoder, of) in encoders.iter().zip(&columns.facts) {
+            assert_eq!(of.handoff, store::EncodeHandoff::PreparedInput);
+            assert_eq!(of.references, accepts_media_refs(encoder.as_ref()));
+            for (prefill, class) in prefills.iter().zip(&columns.prefill_classes) {
+                let hands = of.class != 0 && of.class == *class;
+                let serves = prepared_input::compatible(encoder.as_ref(), prefill.as_ref());
+                assert_eq!(hands, serves, "{} to {}", encoder.url(), prefill.url());
+                handed += usize::from(hands);
+            }
+        }
+        // The sample and the two words the rule does not read, on each
+        // side: nine. The four words of the contract, each turned alike on
+        // both sides: four.
+        assert_eq!(handed, 9 + 4);
+        assert!(columns.facts.iter().any(|of| of.references));
+    }
+
+    /// Two contracts that differ in one word differ in their text, and so
+    /// do two whose words run into each other differently. The same words
+    /// are the same text.
+    #[test]
+    fn two_contracts_that_differ_in_one_word_differ_in_their_text() {
+        let text = contract_text;
+        let sample = ["weights", "processor", "bfloat16", "backend"];
+        assert_eq!(text(sample), text(sample));
+        for at in 0..4 {
+            let mut other = sample;
+            other[at] = "another";
+            assert_ne!(text(other), text(sample), "the word {at}");
+            other[at] = "";
+            assert_ne!(text(other), text(sample), "the word {at}, left out");
+        }
+        // A word's end is not the next word's start.
+        assert_ne!(text(["ab", "c", "", ""]), text(["a", "bc", "", ""]));
+        assert_ne!(text(["1:a;", "", "", ""]), text(["", "1:a;", "", ""]));
+        assert_ne!(text(["a", "", "", ""]), text(["a;0:", "", "", ""]));
+    }
+
+    /// The encoders the items of the keys `items` are placed on, in the
+    /// assignments' order, over a prepared-input fleet of encoders, one
+    /// prefill and one decode, by the classic encode policy `encode` or by
+    /// Grand Central under the document that policy means, each from a
+    /// registry of its own. `held` says how many requests each encoder
+    /// holds, and `limits` the limit of running requests each states, by
+    /// its place.
+    fn prepared_encoders_of(
+        encode: &PolicyConfig,
+        engine: bool,
+        items: &[Vec<u8>],
+        held: &[usize],
+        limits: &[Option<u16>],
+    ) -> Vec<usize> {
+        let model = "epd-prepared-held";
+        let url = |at: usize| format!("grpc://127.0.0.1:{}", 9440 + at);
+        let registry = Arc::new(WorkerRegistry::new());
+        for (at, (&held, &limit)) in held.iter().zip(limits).enumerate() {
+            let capability = sample_capability(WorkerType::Encode);
+            let port = 9440 + at as u16;
+            let encoder =
+                prepared_worker(model, port, WorkerType::Encode, Some(&capability), limit);
+            for _ in 0..held {
+                encoder.increment_load();
+            }
+            registry.register(encoder).unwrap();
+        }
+        let sides = [WorkerType::Prefill, WorkerType::Decode];
+        for (port, role) in (9440 + held.len() as u16..).zip(sides) {
+            let capability = sample_capability(role);
+            let worker = prepared_worker(model, port, role, Some(&capability), None);
+            registry.register(worker).unwrap();
+        }
+        let stage = WorkerSelectionStage::new(
+            registry,
+            Arc::new(epd_policies(Some(encode.clone()), engine, false)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let demand = EpdDemands {
+            wire: None,
+            encode: MediaDemands {
+                vision: true,
+                ..MediaDemands::NONE
+            },
+            decode_vision: false,
+            image_fanout: false,
+        };
+        let (encoders, ..) = stage
+            .select_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                items,
+                demand,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("the EPD set is selected"));
+        let place = |assignment: &EncodeWorkerAssignment| {
+            let place = (0..held.len()).position(|at| assignment.worker.url() == url(at));
+            place.expect("an encoder of the fleet")
+        };
+        encoders.iter().map(place).collect()
+    }
+
+    /// One item of a pair that takes a prepared input goes to the encoder
+    /// the classic lines take for it, under consistent hashing: the ring's
+    /// walk under the load bound. The fleets hold each rule of the bound:
+    /// every encoder idle, one busy among idle ones, the ceiling's two
+    /// edges, an encoder at its own limit, and none under its cap, with
+    /// unequal and with equal counts. Sixteen keys stand all over the ring.
+    #[test]
+    fn one_item_of_a_prepared_input_pair_takes_the_encoder_classic_takes_under_the_bound() {
+        let ring = PolicyConfig::ConsistentHashing;
+        let none = [None; 4];
+        let fleets = [
+            ([0, 0, 0, 0], none),
+            ([0, 0, 1, 0], none),
+            ([4, 3, 3, 3], none),
+            ([5, 3, 3, 3], none),
+            ([2, 2, 2, 2], [Some(2), None, None, None]),
+            ([2, 1, 1, 2], [Some(2), Some(1), Some(1), Some(2)]),
+            ([9, 1, 1, 1], [None, Some(1), Some(1), Some(1)]),
+            ([1, 1, 1, 1], [Some(1); 4]),
+        ];
+        let items: Vec<Vec<u8>> = (0u8..16)
+            .map(|item| blake3::hash(&[item]).as_bytes().to_vec())
+            .collect();
+        let mut taken = vec![[0usize; 4]; fleets.len()];
+        for ((held, limits), taken) in fleets.into_iter().zip(&mut taken) {
+            for item in &items {
+                let item = std::slice::from_ref(item);
+                let placed =
+                    |engine: bool| prepared_encoders_of(&ring, engine, item, &held, &limits);
+                let (classic, engine) = (placed(false), placed(true));
+                assert_eq!(classic, engine, "{held:?} under {limits:?}");
+                let [encoder] = classic[..] else {
+                    panic!("one encoder for one item, not {}", classic.len());
+                };
+                taken[encoder] += 1;
+            }
+        }
+        // The fleets hold something. Idle encoders share the keys. A busy
+        // one among idle ones takes none, and neither does one at the
+        // ceiling or at its own limit. With none under its cap the one
+        // under its limit takes every key, and encoders that are all at
+        // their limit share the keys by each key's place.
+        let sharing = |taken: &[usize; 4]| taken.iter().filter(|&&keys| keys > 0).count();
+        assert!(sharing(&taken[0]) > 2, "{:?}", taken[0]);
+        assert_eq!(taken[1][2], 0);
+        assert!(taken[2][0] > 0 && taken[3][0] == 0, "{taken:?}");
+        assert_eq!(taken[4][0], 0);
+        assert_eq!(taken[6], [16, 0, 0, 0]);
+        assert!(sharing(&taken[7]) > 2, "{:?}", taken[7]);
+    }
+
+    /// A decode that no encoder serves takes no request with an item of a
+    /// pair that takes a prepared input, under the classic lines and under
+    /// Grand Central alike. The fleet's first decode states another model
+    /// revision than its encoder, and the pair index pairs it with the
+    /// prefill all the same. Under round robin every request takes the
+    /// second decode. A request with no item takes either.
+    #[test]
+    fn a_decode_no_encoder_serves_takes_no_item_of_a_prepared_input_pair() {
+        let model = "epd-prepared-decodes";
+        let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+        for engine in [false, true] {
+            let registry = Arc::new(WorkerRegistry::new());
+            for (port, role, revision) in [
+                (9450, WorkerType::Encode, None),
+                (9451, WorkerType::Prefill, None),
+                (9452, WorkerType::Decode, Some("other-weights")),
+                (9453, WorkerType::Decode, None),
+            ] {
+                let mut capability = sample_capability(role);
+                if let Some(revision) = revision {
+                    capability["model_revision"] = revision.into();
+                }
+                let worker = prepared_worker(model, port, role, Some(&capability), None);
+                registry.register(worker).unwrap();
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(epd_policies(None, engine, false)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let decodes = |items: &[Vec<u8>]| -> Vec<String> {
+                let demand = EpdDemands {
+                    wire: None,
+                    encode: MediaDemands {
+                        vision: !items.is_empty(),
+                        ..MediaDemands::NONE
+                    },
+                    decode_vision: false,
+                    image_fanout: false,
+                };
+                let decode_of = |_| {
+                    let (_, _, decode, _) = stage
+                        .select_encode_prefill_decode_workers(
+                            model,
+                            PlacementInputs::default(),
+                            items,
+                            demand,
+                            None,
+                        )
+                        .unwrap_or_else(|_| panic!("the EPD set is selected, engine {engine}"));
+                    decode.url().to_owned()
+                };
+                (0..6).map(decode_of).collect()
+            };
+            assert_eq!(decodes(&[vec![1]]), vec![url(9453); 6], "engine {engine}");
+            let either = decodes(&[]);
+            assert!(either.contains(&url(9452)), "engine {engine}: {either:?}");
+        }
+    }
+
+    /// Several items of a pair that takes a prepared input go to the
+    /// encoders the classic lines take for them, chunk by chunk
+    /// ([`assign_prepared_encode_workers`]), under consistent hashing. The
+    /// fleets hold each rule of the spread: every encoder light, light
+    /// encoders that hold a request, two light encoders, one at its own
+    /// limit, one light encoder, and none. A request carries two items to
+    /// five, from eight places of the keys.
+    #[test]
+    fn several_items_of_a_prepared_input_pair_take_the_encoders_classic_takes() {
+        let ring = PolicyConfig::ConsistentHashing;
+        let none = [None; 4];
+        let fleets = [
+            ([0, 0, 0, 0], none),
+            ([1, 0, 1, 0], none),
+            ([1, 1, 1, 1], none),
+            ([2, 0, 1, 5], none),
+            ([1, 0, 0, 1], [Some(1), None, None, Some(2)]),
+            ([2, 1, 2, 2], none),
+            ([2, 2, 3, 2], none),
+            ([2, 1, 1, 2], [Some(2), Some(1), Some(1), Some(2)]),
+        ];
+        let keys: Vec<Vec<u8>> = (0u8..12)
+            .map(|item| blake3::hash(&[item]).as_bytes().to_vec())
+            .collect();
+        let mut answers = [0usize; 5];
+        for (held, limits) in fleets {
+            for first in 0..8 {
+                for count in 2..=5 {
+                    let items = &keys[first..first + count];
+                    let placed =
+                        |engine: bool| prepared_encoders_of(&ring, engine, items, &held, &limits);
+                    let (classic, engine) = (placed(false), placed(true));
+                    assert_eq!(
+                        classic, engine,
+                        "{held:?} under {limits:?}, {count} items from {first}"
+                    );
+                    answers[classic.len()] += 1;
+                }
+            }
+        }
+        // The fleets hold something: answers of one encoder, and of two,
+        // three and four chunks.
+        assert!(answers[1..].iter().all(|&count| count > 0), "{answers:?}");
+    }
+
+    /// The engine cuts a request's items into chunks as the classic lines
+    /// cut them ([`chunk_anchor_indices`]), for every count of items to
+    /// sixteen and of idle encoders to that count. A chunk's encoder goes
+    /// by the chunk's first item, so the two arms name the same encoders
+    /// in the same order where their cuts agree.
+    #[test]
+    fn a_spread_is_cut_as_the_classic_lines_cut_it_for_every_count_to_sixteen() {
+        let ring = PolicyConfig::ConsistentHashing;
+        let keys: Vec<Vec<u8>> = (0u8..16)
+            .map(|item| blake3::hash(&[item]).as_bytes().to_vec())
+            .collect();
+        for items in 2..=keys.len() {
+            for encoders in 2..=items {
+                let (held, limits) = (vec![0; encoders], vec![None; encoders]);
+                let placed = |engine: bool| {
+                    prepared_encoders_of(&ring, engine, &keys[..items], &held, &limits)
+                };
+                let (classic, engine) = (placed(false), placed(true));
+                let what = format!("{items} items over {encoders} encoders");
+                assert_eq!(classic.len(), encoders, "{what}");
+                assert_eq!(classic, engine, "{what}");
+            }
+        }
+    }
+
+    /// A model with pairs of two handoffs: one whose encoders push, and one
+    /// whose encoders hand a prepared input on. A request of one item and
+    /// one of several reach both pairs, under the classic lines and under
+    /// Grand Central alike: the engine's encode pass spreads the items of
+    /// a prepared input over its encoders.
+    #[test]
+    fn several_items_take_either_pair_of_a_model_with_two_handoffs() {
+        let model = "epd-two-handoffs";
+        let connector = "ECCPUConnector";
+        let runtimes = |engine: bool, items: &[Vec<u8>]| -> Vec<RuntimeType> {
+            let registry = ec_registry(
+                model,
+                &[
+                    (9460, WorkerType::Encode, connector),
+                    (9461, WorkerType::Prefill, connector),
+                    (9462, WorkerType::Decode, connector),
+                ],
+            );
+            for (port, role) in [
+                (9463, WorkerType::Encode),
+                (9464, WorkerType::Prefill),
+                (9465, WorkerType::Decode),
+            ] {
+                let capability = sample_capability(role);
+                let worker = prepared_worker(model, port, role, Some(&capability), None);
+                registry.register(worker).unwrap();
+            }
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(epd_policies(None, engine, false)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let runtime_of = |_| {
+                let (_, _, _, runtime) = stage
+                    .select_encode_prefill_decode_workers(
+                        model,
+                        PlacementInputs::default(),
+                        items,
+                        one_image(false),
+                        None,
+                    )
+                    .unwrap_or_else(|_| panic!("placed, engine {engine}, {} items", items.len()));
+                runtime
+            };
+            (0..8).map(runtime_of).collect()
+        };
+        let (one, two) = (&[vec![1]][..], &[vec![1], vec![2]][..]);
+        let both = |taken: &[RuntimeType]| {
+            taken.contains(&RuntimeType::Vllm) && taken.contains(&RuntimeType::Sglang)
+        };
+        assert!(both(&runtimes(false, one)), "the classic lines, one item");
+        assert!(both(&runtimes(false, two)), "the classic lines, two items");
+        assert!(both(&runtimes(true, one)), "the engine, one item");
+        assert!(both(&runtimes(true, two)), "the engine, two items");
     }
 
     /// With no shed option the classic lines may use an encoder over its
@@ -7848,7 +8456,7 @@ mod tests {
         registry
     }
 
-    /// One image forwarded as a reference, with per-item hints or with
+    /// An image forwarded as a reference, with per-item hints or with
     /// none, for a decode that is held to no images.
     fn image_reference(hints: bool) -> EpdDemands {
         EpdDemands {
@@ -8091,7 +8699,7 @@ mod tests {
                 )
                 .await
                 .err()
-                .unwrap_or_else(|| panic!("number {misses} is refused, engine {engine}"));
+                .unwrap_or_else(|| panic!("number {misses} was placed, engine {engine}"));
             assert_eq!(
                 refusal.status(),
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -8952,22 +9560,26 @@ mod tests {
         assert_eq!(columns.facts.len(), 5);
         assert_eq!(columns.prefill_classes.len(), 5);
         assert!(columns.pushes);
+        // Whether an encoder's form, as the engine's facts state it, is a push.
+        let pushes = |form: store::EncodeHandoff| form == store::EncodeHandoff::Push;
 
         // The pushing encoders, each by its connector.
         let (first, second) = (encoder(8980), encoder(8981));
         assert!(first.class != 0 && second.class != 0 && first.class != second.class);
         assert_eq!((prefill(8986), prefill(8985)), (first.class, second.class));
-        assert!(first.pushes && first.references && second.pushes);
+        assert!(pushes(first.handoff) && first.references && pushes(second.handoff));
         // A pushing encoder with no producer role, and a prefill with no
         // connector, state no end.
         let no_role = encoder(8982);
-        assert_eq!((no_role.class, no_role.pushes, prefill(8987)), (0, true, 0));
+        let pushing = pushes(no_role.handoff);
+        assert_eq!((no_role.class, pushing, prefill(8987)), (0, true, 0));
         // The rendezvous runtime: one class, and no reference.
         let meets = encoder(8983);
         assert!(meets.class != 0 && meets.class != first.class && meets.class != second.class);
         assert_eq!(prefill(8988), meets.class);
-        assert!(!meets.pushes && !meets.references);
-        // A runtime that hands a prepared input on states no end the engine reads.
+        assert!(!pushes(meets.handoff) && !meets.references);
+        // A worker of a runtime that hands a prepared input on states no
+        // end where it holds no capability.
         assert_eq!((encoder(8984).class, prefill(8989)), (0, 0));
 
         let asked_once =
@@ -9610,6 +10222,82 @@ mod tests {
         .unwrap();
         assert_eq!(fallback_pick.len(), 1);
         assert_eq!(fallback_pick[0].worker.url(), healthy_enc.url());
+    }
+
+    /// A policy with no load bound of its own keeps the provided bounded
+    /// pick of the policy trait, which answers its plain pick. The stage
+    /// asks the bounded pick in two places: once an item, and once a part
+    /// of the fan-out over lightly loaded encoders. Both place an item on
+    /// the worker the plain pick answers.
+    #[test]
+    fn a_policy_with_no_bound_of_its_own_places_encode_items_by_its_plain_pick() {
+        /// Answers the last worker of the list it is handed and keeps the
+        /// provided bounded pick.
+        #[derive(Debug)]
+        struct LastWorker;
+
+        impl LoadBalancingPolicy for LastWorker {
+            fn select_worker(
+                &self,
+                workers: &[Arc<dyn Worker>],
+                _info: &SelectWorkerInfo,
+            ) -> Option<usize> {
+                workers.len().checked_sub(1)
+            }
+
+            fn name(&self) -> &'static str {
+                "last_worker"
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let make = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let encoders = vec![
+            make("grpc://enc-0:30000"),
+            make("grpc://enc-1:30000"),
+            make("grpc://enc-2:30000"),
+        ];
+        let hashes = vec![vec![1; 32], vec![2; 32]];
+
+        // One pick an item over the whole list: both items land on the last
+        // encoder.
+        let per_item = assign_encode_workers(
+            &encoders,
+            &hashes,
+            "test-model",
+            &LastWorker,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        let picked: Vec<&str> = per_item.iter().map(|a| a.worker.url()).collect();
+        assert_eq!(picked, ["grpc://enc-2:30000", "grpc://enc-2:30000"]);
+
+        // The fan-out takes each picked encoder out of its candidates: the
+        // second item lands on the last encoder of what is left.
+        let fan_out = assign_prepared_encode_workers(
+            &encoders,
+            &hashes,
+            "test-model",
+            &LastWorker,
+            None,
+            false,
+        )
+        .unwrap();
+        let picked: Vec<&str> = fan_out.iter().map(|a| a.worker.url()).collect();
+        assert_eq!(picked, ["grpc://enc-2:30000", "grpc://enc-1:30000"]);
     }
 
     /// EPD selects a compatible EC consumer even with mixed runtimes and

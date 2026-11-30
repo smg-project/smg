@@ -52,6 +52,7 @@
 //! ([`overlap`]).
 
 mod budget;
+mod by_canary;
 mod document;
 pub(super) mod encode;
 mod keys;
@@ -61,6 +62,7 @@ pub(super) mod membership;
 pub mod overlap;
 pub(super) mod pair;
 pub(super) mod place;
+pub(super) mod policy_labels;
 mod sample;
 mod signals;
 mod single;
@@ -103,11 +105,12 @@ use self::{
 use super::{
     decision_engine::{
         AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
-        Request, RequestMaker,
+        Plain, Request, RequestMaker,
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord, ShadowRows,
+        release, AloneAsks, AloneProfile, Canary, Engine, Issuing, NotAlone, Picker, Place,
+        PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -300,6 +303,22 @@ impl LendsLists for Request<'_> {}
 /// how its shadow profile reads the live decision's affinity rows.
 type ShadowWord = (u32, ShadowRows);
 
+/// The document's word of the single place of a list's model
+/// ([`Engine::alone_for`]): the profile one pick decides it by, and what
+/// the short path asks a request's maker ahead of that pick.
+type AloneWord = (AloneProfile, AloneAsks);
+
+/// The document's word of the second profile a binding names.
+#[derive(Clone, Copy, Debug)]
+enum Second<'a> {
+    /// The binding names no canary: its shadow's word, where it names one.
+    Shadow(Option<ShadowWord>),
+    /// The binding's canary as the document's engine holds it, and its
+    /// shadow's word where it names one beside it: the shadow of the
+    /// requests the canary leaves.
+    Canary(&'a Canary, Option<ShadowWord>),
+}
+
 /// One pool of one model as the engine keeps it: the gateway's shared list
 /// of worker objects and the pool's own word.
 ///
@@ -333,13 +352,14 @@ pub(crate) struct PoolMembers {
     /// The wires the list's workers are dialed on ([`Self::wires`]): read
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,
-    /// The model of the list's first single request and the profile the
-    /// engine picks alone for it, where the document holds one
-    /// ([`Self::alone`]).
-    alone: OnceLock<(Box<str>, Option<AloneProfile>)>,
+    /// The model of the list's first single request and what one pick
+    /// decides of that model's single place ([`Self::alone`]).
+    alone: OnceLock<(Box<str>, Option<AloneWord>)>,
     /// The model of the list's first whole decision under a document that
-    /// names a shadow, and the document's word of that model's shadow
-    /// ([`Self::shadow`]).
+    /// names a shadow or a canary, whose binding names no canary, and the
+    /// document's word of that model's shadow ([`Self::second`]). The word
+    /// of a model whose requests are named their holders by the request
+    /// stands in its place.
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     /// What a decision whose stages read affinity keeps of the list
     /// ([`Self::affinity`]): read at the list's first such decision, and by
@@ -410,17 +430,19 @@ impl PoolMembers {
         &self.affinity
     }
 
-    /// The profile the engine picks alone for a single request of `model`
-    /// over this list ([`Place::Alone`]), under a binding that states no
-    /// sessions rule and names no shadow: `None` where the place's decision
-    /// asks more than one pick. Found once a list, for the model of its
-    /// first request: a gateway's list is one model's. Another model's
-    /// request is answered by the document at its call.
-    fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneProfile> {
-        let find = || match spec.engine().place_for(model, Phase::Single) {
-            Place::Alone(profile) => Some(profile),
-            _ => None,
-        };
+    /// The profile one pick decides a single request of `model` by over
+    /// this list, and what the short path asks the request's maker ahead
+    /// of that pick ([`Engine::alone_for`]). The pick is every such
+    /// request's under a binding that states no sessions rule and names no
+    /// shadow and no canary ([`Place::Alone`]). It is a request's with no key under a
+    /// sessions rule whose assignment makes that pick, and under a hash
+    /// ring keyed by a key's own text, which ranks no row for it. `None`
+    /// where the place's decision asks more than one pick. Found once a
+    /// list, for the model of its first request: a gateway's list is one
+    /// model's. Another model's request is answered by the document at its
+    /// call.
+    fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
+        let find = || spec.engine().alone_for(model, Phase::Single);
         let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *alone
@@ -429,22 +451,48 @@ impl PoolMembers {
         }
     }
 
-    /// What the document says of the shadow of a request of `model` that
-    /// stands alone at `phase` ([`ShadowWord`]): `None` under a binding
-    /// that names no shadow. A single request's word is found once a list,
-    /// as [`Self::alone`] is: a request of the list's model pays no second
-    /// read of its binding. A binding matches by phase, so a request of
-    /// another phase asks the document each time.
-    fn shadow(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> Option<ShadowWord> {
-        let find = || spec.engine().shadow_for(model, phase);
+    /// What the document says of the second profile of a request of
+    /// `model` that stands alone at `phase` ([`Second`]): its binding's
+    /// shadow word, or its canary with the shadow's word where the binding
+    /// names both. A single request's word is found once a list where its
+    /// binding names no canary, as [`Self::alone`] is: a request of the
+    /// list's model pays no second read of its binding. A binding matches
+    /// by phase, so a request of another phase asks the document each
+    /// time.
+    ///
+    /// The list keeps no word of a binding that names a canary: such a
+    /// request asks the document each time. So a word that stands says
+    /// "no canary" by standing, and a request under a document that names
+    /// none runs what it ran before a binding could name one.
+    ///
+    /// Under a document a binding of which matches by a fact of the
+    /// request, the word of a model whose requests are named their holders
+    /// by the request stands in a shadow's place
+    /// ([`Engine::list_word_at`]): each request of it then asks its own
+    /// word where a shadowed one is decided ([`with_shadow::decide`]).
+    fn second<'a>(&self, spec: &'a AppliedSpec, model: &str, phase: Phase) -> Second<'a> {
+        let find = || {
+            let engine = spec.engine();
+            let at = engine.binding_position(model, phase);
+            match at.and_then(|at| engine.canary_at(at)) {
+                Some(canary) => Second::Canary(canary, at.and_then(|at| engine.shadow_at(at))),
+                None => Second::Shadow(engine.list_word_at(at, model, phase)),
+            }
+        };
         if phase != Phase::Single {
             return find();
         }
-        let (named, shadow) = self.shadow.get_or_init(|| (model.into(), find()));
-        if **named == *model {
-            *shadow
-        } else {
-            find()
+        match self.shadow.get() {
+            Some((named, shadow)) if **named == *model => Second::Shadow(*shadow),
+            Some(_) => find(),
+            None => {
+                let found = find();
+                if let Second::Shadow(shadow) = found {
+                    // Another thread's word of the same list is the same.
+                    let _ = self.shadow.set((model.into(), shadow));
+                }
+                found
+            }
         }
     }
 }
@@ -915,6 +963,37 @@ impl Loaded<'_, '_> {
             hand_turn_back(engine, profile, pool);
         })
     }
+
+    /// The draws of the assignment `random` over `members`, ahead of a
+    /// whole decision: the short path of a request with no key, at a place
+    /// whose sessions rule's assignment decides it and at a place whose
+    /// hash ring ranks no row for it ([`single::alone`]). The
+    /// draws are the `random` picker's own, of the calling thread's
+    /// sequence ([`Picker::pick_alone`]): a place of the list, drawn again
+    /// while its worker's read does not pass `admits`, as many draws as the
+    /// picker makes of a pool. `None` where none of them passes: the whole
+    /// decision behind them draws among the workers its filters keep, so
+    /// the two together are a uniform draw over those workers.
+    ///
+    /// The list is not read behind the draws, as the picker's rule for a
+    /// pool reads it ([`Self::pick_ahead`]): over a list no worker of which
+    /// passes, that read would stand ahead of a whole decision that reads
+    /// the list again. A miss costs the reads its draws landed on, whatever
+    /// the list's size.
+    #[inline]
+    pub(super) fn pick_assigned(
+        self,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool,
+    ) -> Option<usize> {
+        let workers = &members.workers;
+        let picker = self.document.spec.engine().random_assignment();
+        let pool = PoolWord {
+            rows: workers.len(),
+            word: &members.rotation.0,
+        };
+        pick_alone_by(picker, &pool, workers, admits)
+    }
 }
 
 /// Hands a pool's rotation back the turn that a pick alone took and kept
@@ -1036,9 +1115,9 @@ impl InProcess {
     ) -> Result<Decided, DecisionRefused> {
         let mut whole = None;
         let document = self.in_force();
-        let alone = self
-            .under(&document)
-            .decide_into(maker, None, clock, &mut whole);
+        let alone =
+            self.under(&document)
+                .decide_into(maker, None, || maker.plain(), clock, &mut whole);
         // The document is let go ahead of the answer's making: an answer
         // made while it is held is moved once more behind its release.
         drop(document);
@@ -1066,14 +1145,21 @@ impl Loaded<'_, '_> {
     /// holders asks it for the block hashes its making left to the road
     /// that reads them ([`Made::hashed_whole`]). A host's own maker hashes
     /// its request itself and hands none.
+    ///
+    /// `plain` says what the request states where it is plain and its
+    /// place is still to be asked ([`Self::placed_or`]). It is asked under
+    /// the catch, once: a host's maker answers it
+    /// ([`RequestMaker::plain`]), and the engine's own call says what its
+    /// ask found ([`place::decide`]).
     fn decide_into(
         self,
         maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
+        plain: impl FnOnce() -> Option<Plain>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<Option<AlonePick>, DecisionRefused> {
-        self.caught(|| self.placed_or(maker, late, clock, whole))
+        self.caught(|| self.placed_or(maker, late, plain, clock, whole))
     }
 }
 
@@ -1262,9 +1348,13 @@ impl Loaded<'_, '_> {
     ///
     /// Under a binding that names a shadow, the shadow profile decides
     /// behind the live one ([`with_shadow::decide`]). What it said is
-    /// written into `said`, for the caller to count behind its issue. A
-    /// document that names no shadow pays one test: its path holds nothing
-    /// else of a shadow.
+    /// written into `said`, for the caller to count behind its issue.
+    /// Under a binding that names a canary, the canary's profile decides
+    /// the requests its draw takes ([`by_canary::decide`]). Under one that
+    /// names both, the shadow decides behind the requests the canary
+    /// leaves and behind none the canary decides. A document that names
+    /// neither pays one test: its path holds nothing else of a shadow or a
+    /// canary.
     ///
     /// A request whose profile reads a named signal is decided with its
     /// list's signal cells in its facts, made of that one snapshot
@@ -1321,15 +1411,28 @@ impl Loaded<'_, '_> {
         now: Instant,
         said: &mut Option<Shadowed>,
     ) -> super::decision::Decision {
-        // Under a document that names a shadow the list's word says
-        // whether this binding does.
-        if self.document.any_shadow {
+        // Under a document that names a shadow or a canary the list's word
+        // says whether this binding does. So it says which model's requests
+        // are named their holders by the request, under a document that
+        // matches by one.
+        if self.document.any_second {
             let (model, phase) = (request.facts.model, request.facts.phase);
-            if let Some(binding) = members.shadow(&self.document.spec, model, phase) {
-                let (decision, shadow) =
-                    with_shadow::decide(self, request, members, maker, late, loads, now, binding);
-                *said = shadow;
-                return decision;
+            match members.second(&self.document.spec, model, phase) {
+                // The canary decides the requests its draw takes, and the
+                // binding's own profile every other, as under no canary. A
+                // request the canary decides asks no shadow: a shadow's
+                // answer is held against the binding's own profile's.
+                Second::Canary(canary, _) if canary.takes(&request.facts) => {
+                    return by_canary::decide(self, request, members, maker, late, loads, now);
+                }
+                Second::Shadow(Some(binding)) | Second::Canary(_, Some(binding)) => {
+                    let (decision, shadow) = with_shadow::decide(
+                        self, request, members, maker, late, loads, now, binding,
+                    );
+                    *said = shadow;
+                    return decision;
+                }
+                Second::Shadow(None) | Second::Canary(_, None) => {}
             }
         }
         single::decide(
@@ -1347,10 +1450,16 @@ impl Loaded<'_, '_> {
     /// The decision's pass: the place it answers, or its whole decision
     /// written into `whole` with whether the request made stated the later
     /// decode.
+    ///
+    /// `plain` is asked once, ahead of the request's making: what the
+    /// request states where it is plain ([`Plain`]). `None` asks no pick
+    /// for the request's place: the request is not plain, or its caller
+    /// asked that pick itself ahead of this pass and it kept nobody.
     fn placed_or(
         self,
         maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
+        plain: impl FnOnce() -> Option<Plain>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<Option<AlonePick>, DecisionRefused> {
@@ -1360,12 +1469,12 @@ impl Loaded<'_, '_> {
         let mut picked = None;
         // The cell the pick asked, with the value it gave.
         let mut asked = None;
-        match (maker.plain(), maker.workers()) {
+        match (plain(), maker.workers()) {
             (Some(plain), WorkerLists::Single(lent)) if plain.phase == Phase::Single => {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);
                 asked = Some((lent.cell, members));
-                if let Some(pick) = single::alone(self, maker.model(), plain, members) {
+                if let Some(pick) = single::alone(self, maker, plain, members) {
                     // No stage takes a word of the request and the
                     // document keeps no sample: the place is the whole
                     // answer.
@@ -1382,6 +1491,7 @@ impl Loaded<'_, '_> {
                     }
                     // The session table alone takes a word, and it has none
                     // for the pick, made under a binding that states no
+                    // rule or for a request that states no key of its
                     // rule: the place is the whole answer where its worker
                     // reads ready a second time, as a noted pick's target
                     // is read at its walk. A worker that turned not ready
@@ -1562,8 +1672,9 @@ impl DecisionEngine for InProcess {
         // dispatch may carry its decode's issue: where the document hears
         // any word of a lease, every word of a pair goes to the rule of a
         // lease's words, which says what its stages hear. Where it hears
-        // none of them, a pair's word is told to nobody either. Both rules
-        // are of a lease the document in force issued.
+        // none of them, a pair's word is told to nobody either: such a pair
+        // holds its lease for a decode decided later, or is an encode
+        // request's. Both rules are of a lease the document in force issued.
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -1571,9 +1682,10 @@ impl DecisionEngine for InProcess {
         };
         // A word of a decision made under an earlier document goes to the
         // stages that stood when its lease was issued, and to no stage
-        // built since. Its dispatch is counted by every count of sends in
-        // force: a send is a fact of its worker, whatever document decided
-        // it.
+        // built since but by the part of one that hears on for what
+        // outlived a stage that stood. Its dispatch is counted by every
+        // count of sends in force: a send is a fact of its worker,
+        // whatever document decided it.
         let document = self.in_force();
         if held.lease.generation != document.spec.generation() {
             self.told_older(&document, held, said);
@@ -1619,6 +1731,25 @@ impl DecisionEngine for InProcess {
     }
 }
 
+/// A picker's own pick over `pool`'s word, by one test of a worker's read:
+/// a place it picked whose worker's read passes `admits`, or `None` where
+/// its pick kept nobody. The test of a place stands here once, for a
+/// profile's pick ([`pick_by`]) and for the draws ahead of a whole decision
+/// ([`Loaded::pick_assigned`]): the two keep the same workers.
+#[inline(always)]
+fn pick_alone_by(
+    picker: &dyn Picker,
+    pool: &PoolWord<'_>,
+    workers: &[Arc<dyn Worker>],
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    picker.pick_alone(pool, &mut |at| {
+        workers
+            .get(at)
+            .is_some_and(|worker| admits(worker.routing_state()))
+    })
+}
+
 /// [`InProcess::pick`] by one test of a worker's read, compiled once a
 /// test: the picker's own pick over the pool's word, then the pass where
 /// that pick left the pool open. Where neither keeps a worker,
@@ -1635,11 +1766,7 @@ fn pick_by(
         rows: workers.len(),
         word,
     };
-    let picked = picker.pick_alone(&pool, &mut |at| {
-        workers
-            .get(at)
-            .is_some_and(|worker| admits(worker.routing_state()))
-    });
+    let picked = pick_alone_by(picker, &pool, workers, admits);
     if picked.is_some() {
         return picked;
     }

@@ -41,7 +41,10 @@
 //! copy of the cell's profile as its binding's shadow, so each decision is
 //! followed by its shadow profile's. `--shadow other` names that shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
-//! under a document that names one. `--other-models N` states `N` other
+//! under a document that names one. `--canary N` names a copy of the
+//! cell's profile as its binding's canary, for `N` in a hundred of the
+//! cell's requests: no request of the cell is then answered by one pick.
+//! `--other-models N` states `N` other
 //! models ahead of the cell's own, each bound to a copy of the cell's
 //! profile under a name of its own: the document then holds `N` more
 //! profiles, as one that gives each model a profile does. No request
@@ -51,7 +54,9 @@
 //! A cell the engine picks alone for finds its binding once a list: a
 //! timed decision that keeps that pick looks no binding up. A call that
 //! decides again looks one up, as under `--entry place_held` where the
-//! rule refuses the first pick.
+//! rule refuses the first pick. So does a call that states a rule under
+//! a document one of whose pickers takes turns: it reads its own
+//! picker's word by its binding.
 //! A single request's cell alone takes the switch, and a run under an
 //! `N` over 0 says `N` on its row.
 //! `--runtimes N` has the host state a
@@ -273,6 +278,18 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell behind a binding that asks a prompt's size:
+    // each turn's binding is found by its request, at each lookup its
+    // decision makes, and the turn is named its holders by its own word.
+    Cell {
+        name: "cache_aware_by_size",
+        document: by_size,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_held",
         document: || preset("cache_aware"),
@@ -376,6 +393,16 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // The request of `encode_ring` over encoders that take a prepared
+    // input: its items are spread over them, a chunk an encoder, each
+    // chunk placed under the form's load bound.
+    Cell {
+        name: "encode_ring_prepared",
+        document: encode::ringed,
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "encode_round_robin",
         document: || encode::of("round_robin"),
@@ -469,6 +496,12 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "pair_power_of_two_requests",
+        document: pair_two_by_requests,
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "pair_round_robin",
         document: || pair::of("round_robin"),
         request: pair::request,
@@ -489,6 +522,15 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // A pair of a session that comes back, under the rule a gateway's
+    // routing settings write for the sticky override: the rule places both
+    // sides and keeps the pair from their profiles.
+    Cell {
+        name: "pair_sessions",
+        document: pair::kept,
+        request: pair::returning,
+        ..Cell::PLAIN
+    },
     // A pair under a sessions rule whose decode is asked for once its
     // session's key has ended. Each turn's session is new, so the call
     // claims its decode and dates that claim by the pair's lease.
@@ -497,6 +539,15 @@ const CELLS: &[Cell] = &[
         document: pair::sessions,
         request: pair::session_later,
         words: pair::call_claims,
+        ..Cell::PLAIN
+    },
+    // The pair of `pair_sessions` under the document of three sides: what
+    // the rule's pair pays for a side it does not use, counted against that
+    // cell, the same two sides and the same rule under the pair plan.
+    Cell {
+        name: "pair_sessions_three_sided",
+        document: pair::kept_three_sided,
+        request: pair::returning,
         ..Cell::PLAIN
     },
     Cell {
@@ -513,6 +564,20 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "power_of_two",
         document: || preset("power_of_two"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "power_of_two_requests",
+        document: two_by_requests,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "prefix_affinity_requests",
+        document: affinity_by_requests,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
         ..Cell::PLAIN
     },
     Cell {
@@ -580,6 +645,22 @@ fn keyed_by_block(name: &str) -> PolicySpec {
     document
 }
 
+/// The `cache_aware_by_size` cell's document: the `cache_aware` preset
+/// behind a binding that takes the model's prompts of a million tokens and
+/// more for a profile that reads no holder. No turn of the cell is that
+/// long: the preset's own binding takes each, past the one that asks.
+fn by_size() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+    let plain = serde_json::from_str(plain).expect("a profile");
+    document.profiles.insert("plain".to_owned(), plain);
+    let mut long = document.bindings[0].clone();
+    long.profile = Some("plain".to_owned());
+    long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
+    document.bindings.insert(0, long);
+    document
+}
+
 /// The pair document of a round-robin prefill beside the hash ring's
 /// decode: the decode's side alone reads a request's target source.
 fn ring_decode() -> PolicySpec {
@@ -594,6 +675,44 @@ fn resident_work() -> PolicySpec {
         request_tokens: 2_048,
     };
     PolicySpec::power_of_two(metric).expect("a form of the preset")
+}
+
+/// The `power_of_two_requests` cell's document, one an operator writes: the
+/// `power_of_two` preset's profile with `least-requests` as its one scorer.
+/// The picker's two draws are compared by their requests in flight.
+fn two_by_requests() -> PolicySpec {
+    let mut document = preset("power_of_two");
+    let profile = document.profiles.get_mut("power_of_two");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec!["least-requests".into()];
+    document
+}
+
+/// The `pair_power_of_two_requests` cell's document: the pair of that
+/// profile, `least-requests` as the one scorer of each side.
+fn pair_two_by_requests() -> PolicySpec {
+    let mut document = pair::of("power_of_two");
+    for profile in document.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+    }
+    document
+}
+
+/// The `prefix_affinity_requests` cell's document, one an operator writes:
+/// the `cache_aware` preset's profile with two scorers, its
+/// `prefix-affinity` and `least-requests`, under the preset's picker,
+/// `best` over a sample of 16. The cell's callers are the `cache_aware`
+/// cell's.
+fn affinity_by_requests() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let affinity = r#"{"prefix-affinity":{"weight":4}}"#;
+    profile.score = vec![
+        serde_json::from_str(affinity).expect("a scorer"),
+        "least-requests".into(),
+    ];
+    document
 }
 
 /// The `sent_cost` cell's document: the `least_load` preset costed by its
@@ -788,6 +907,9 @@ enum Shadowed {
 /// One run, as the switches state it.
 struct Run {
     callers: usize,
+    /// How many in a hundred of the cell's requests a copy of the cell's
+    /// profile decides, as its binding's canary; `0` names none.
+    canary: u64,
     cell: Cell,
     /// The KiB a caller walks before each timed decision; `0` walks none.
     cold_kb: usize,
@@ -824,6 +946,7 @@ const COLD_KB_MOST: u64 = 1 << 20;
 fn run() -> Run {
     let mut run = Run {
         callers: 1,
+        canary: 0,
         cell: Cell::named("round_robin"),
         cold_kb: 0,
         decisions: 1_000_000,
@@ -849,6 +972,7 @@ fn run() -> Run {
         let number = || value.parse::<u64>().expect("a number");
         match switch.as_str() {
             "--callers" => run.callers = number() as usize,
+            "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
             "--cold-kb" => {
                 // Here, where the size is read: the bytes of a greater one
@@ -1153,6 +1277,14 @@ fn main() {
         } else {
             document.bindings[0].shadow = named;
         }
+    }
+    if run.canary != 0 {
+        // A copy of the profile the cell's binding names, as its canary.
+        let live = document.bindings[0].profile.clone();
+        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        document.profiles.insert("twin".to_owned(), twin);
+        let canary = format!(r#"{{"profile":"twin","percent":{}}}"#, run.canary);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
     }
     if run.other_models != 0 {
         // The cell's own binding stands behind the one a shadow of another

@@ -71,6 +71,7 @@ mod spec_file;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 mod standby;
 pub(crate) mod tls;
+mod watch_regime;
 mod watch_workers;
 pub(crate) mod wire;
 mod worker_objects;
@@ -92,6 +93,10 @@ use tonic::transport::{server::TcpIncoming, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
+// The vetoes one gateway holds at most, for a link: it holds the bound at
+// its own door, so no hello of its lists more.
+#[cfg(feature = "client")]
+pub(crate) use self::gateways::VETOES_MAX;
 // The Decide call's two bounds, for the reference client: it holds them at
 // its own door and reads no second copy.
 #[cfg(feature = "client")]
@@ -118,7 +123,7 @@ use self::{
 use crate::{
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
-    store::{MemoryStore, WorkersStore},
+    store::MemoryStore,
     worker_host::{KvFeed, KvTables, Members, Objects},
 };
 
@@ -387,11 +392,13 @@ impl Controller {
     /// connect. A policy document names the stages `catalog` holds: the
     /// stock build's and the ones the host added. One that needs the
     /// lifecycle's calls ([`crate::stages::Lifecycle::needs_lifecycle`]) is
-    /// refused as not in this build: the controller makes the membership call,
-    /// and a stage hears a lease's issue, its dispatch, completion and release
-    /// at its gateway's word and its end at the dispatch deadline or where its
-    /// answer does not leave here, and not yet the end of a lease whose gateway
-    /// was let go.
+    /// served: the controller makes the membership call, and a stage hears a
+    /// lease's issue, its dispatch, completion and release at its gateway's
+    /// word, and its end at the dispatch deadline, where its answer does not
+    /// leave here and where its gateway is let go. One whose sessions rule
+    /// keeps a request from its profile is served too, a single request's
+    /// and each side's of a pair: the controller tells a lease's words off
+    /// its file, which keeps a word for each side.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -406,10 +413,13 @@ impl Controller {
         );
         // The store makes the membership call. A served decision tells a
         // stage of its lease, a gateway's frame of the lease's dispatch,
-        // completion or release, and the dispatch deadline or an answer
-        // that does not leave of its end; no line tells one of a lease
-        // that left with its gateway yet: a stage that needs the calls is
-        // refused by name, never run on state half kept.
+        // completion or release, and the dispatch deadline, an answer that
+        // does not leave or the gateway's own end of the lease's end: a
+        // stage that needs the calls hears every one. Each word is told off
+        // the file of leases, which keeps a word for each side of a pair.
+        // The catalog says that this host tells off a file, and the
+        // validator refuses by that word what needs the decision in a
+        // host's own hand: a canary.
         let catalog = Arc::new(catalog.without_lifecycle());
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {
@@ -490,9 +500,22 @@ impl Controller {
         let (standing, stood) = watch::channel(ElectionObservation::default());
         let steps = stood.clone();
         let journal = replication::journaled(&config.election.lease, config.decide_shards);
+        // What this replica's start gives for the workers its discovery
+        // finds, the key and the client identity: every replica holds them
+        // by its own start, so the object of a found row takes them
+        // whichever replica found the row.
+        #[cfg(feature = "discovery")]
+        let found = config
+            .discovery
+            .as_ref()
+            .map(DiscoverySettings::found_dial)
+            .unwrap_or_default();
+        #[cfg(not(feature = "discovery"))]
+        let found = worker_objects::FoundDial::default();
         let workers = Arc::new(worker_objects::WorkerObjects::stating(
             Arc::clone(&journal.0),
             config.worker_overload,
+            found,
         ));
         let kv_feed = KvFeed::new(workers.holder());
         // The engine reads the index the feed's streams write: the store is
@@ -534,7 +557,8 @@ impl Controller {
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
         )
-        .map_err(Error::DecisionThreads)?;
+        .map_err(Error::DecisionThreads)?
+        .polling(config.load_poll_interval);
         let (phase, readiness) = readiness::channel(elector.fence(), steps, lag, log);
         let shared = Arc::new(shared);
         #[cfg(feature = "discovery")]
@@ -556,6 +580,7 @@ impl Controller {
                     Arc::new(door),
                     elector.fence(),
                     config.worker_overload,
+                    (&store, shared.generations.entries()),
                 )
                 .map(Box::new)
             })
@@ -886,7 +911,9 @@ impl Controller {
     /// `ABORTED` when this replica stops leading, an idle one where the
     /// fence closes. A lead opens between two steps, a moment before its
     /// telling: a watch admitted in that moment is ended by any telling
-    /// that finds no leader here, the drain's first.
+    /// that finds no leader here, the drain's first. A watch a synced
+    /// standby opened is ended by no such telling: it ends when the telling
+    /// itself ends, with the serve.
     ///
     /// A listener, an election thread or a deciding thread that ends before
     /// the shutdown ends the serve with its error, the other listeners

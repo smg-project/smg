@@ -24,11 +24,13 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod bound_families;
 mod item_placement;
 mod lent_rings;
 mod masks;
 mod pins_and_claims;
 mod places;
+mod prepared_input;
 mod rotations;
 mod scratch;
 mod sheds_and_declines;
@@ -38,6 +40,18 @@ mod wires;
 /// A profile of an engine no other engine shares yet, to change in a case.
 fn own(profile: &mut Arc<Profile>) -> &mut Profile {
     Arc::get_mut(profile).expect("a profile held once")
+}
+
+/// The engine's fold of each profile's filters, taken again from the
+/// profiles as they stand ([`RowTests::of`]). An engine takes the fold
+/// where it is built, and a pair's side asks it ahead of the stages: a
+/// case that changes a built engine's filters calls this behind the
+/// change, or the side is asked the filters the engine was built with.
+fn refold(engine: &mut Engine) {
+    use crate::stages::filters::RowTests;
+
+    let fold = |profile: &Arc<Profile>| RowTests::of(&profile.filters);
+    engine.row_tests = engine.profiles.iter().map(fold).collect();
 }
 
 /// The document of [`engine`]: the `epd` plan with every side taking the row
@@ -84,7 +98,16 @@ fn unready(row: Candidate) -> Candidate {
 fn pushing(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
-        pushes: true,
+        handoff: EncodeHandoff::Push,
+        references: false,
+    }
+}
+
+/// An encoder's facts: its class, taking a prepared input and no references.
+fn prepared(class: u32) -> EncoderFacts {
+    EncoderFacts {
+        class,
+        handoff: EncodeHandoff::PreparedInput,
         references: false,
     }
 }
@@ -122,6 +145,9 @@ struct Bed {
     /// encoder states for one; none until a case states them.
     demands: Demands,
     stated: Vec<DemandFacts>,
+    /// Each encoder's limit of running requests, by its place; empty
+    /// until a case states them, and the pool then states no limit.
+    limits: Vec<u32>,
 }
 
 impl Bed {
@@ -150,6 +176,7 @@ impl Bed {
             ring: None,
             demands: Demands::default(),
             stated: Vec::new(),
+            limits: Vec::new(),
         }
     }
 
@@ -229,6 +256,8 @@ impl Bed {
             decode_signal_cells: decode.as_ref(),
             ..self.pools()
         };
+        let limit = |at: usize| self.limits.get(at).copied().unwrap_or(u32::MAX);
+        let limit: &dyn Fn(usize) -> u32 = &limit;
         let encode = EncodePool {
             encoders: &self.encoders,
             facts: &self.facts,
@@ -236,6 +265,7 @@ impl Bed {
             affinity: &self.encode_affinity,
             signal_cells: encoders.as_ref(),
             demands: &self.stated,
+            limit: (!self.limits.is_empty()).then_some(limit),
         };
         let items = EncodeItems {
             keys: &self.keys,
@@ -488,6 +518,7 @@ fn noting(engine: &mut Engine) -> Notes {
         engine.marks[profile] =
             framework::Marks::of(&engine.profiles[profile], engine.orders[profile]);
     }
+    refold(engine);
     notes
 }
 

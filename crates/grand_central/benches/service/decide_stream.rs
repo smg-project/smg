@@ -90,6 +90,13 @@
 //! one-side row's binding a twin of its profile as its shadow. Set to
 //! `other`, a binding of another model names that shadow. No cell asks a
 //! shadow: each then counts a decision under a document that names one.
+//! `DECIDE_STREAM_REGIMES` names a count of `WatchRegime` streams the run
+//! holds open on the control listener, told every model each second, the
+//! shortest interval a stream is given: the load monitor polls every
+//! second then, under a count row too. A count of 0 opens none under the
+//! same monitor. A count row then counts the monitor's polls and the
+//! streams' ticks beside its decisions: it is read with four streams
+//! against none, over runs of one length.
 //!
 //! A measured run pins a cell's busy threads to a core each, over the
 //! cores the process was given, in their order: the deciders, the

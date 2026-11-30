@@ -77,7 +77,8 @@ pub const ALIASES: [(&str, Table); 21] = [
 /// name here keeps the legacy parsers, and a reasoning name here alone selects nothing, so
 /// the next source decides: after a worker's labels the registry's table for a model it
 /// knows, else the gateway's flags, else the legacy parsers (`passthrough` excepted, which
-/// keeps the legacy parsers either way).
+/// keeps the legacy parsers either way). A model whose cards mark a table is read by that
+/// table ahead of every name, the names here among them.
 pub const UNANSWERED: [(&str, &str); 9] = [
     (
         "passthrough",

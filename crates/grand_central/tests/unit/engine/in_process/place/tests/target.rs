@@ -52,21 +52,29 @@ fn naming(name: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// A request's headers that count how often the target header is read.
+/// A request's headers that count how often the target header is read,
+/// and how often any header is.
 pub(super) struct Counted<'a> {
     carried: &'a [(&'a str, &'a str)],
     pub(super) reads: Cell<u32>,
+    /// Every read of a header, whatever its name.
+    pub(super) every: Cell<u32>,
 }
 
 impl<'a> Counted<'a> {
     pub(super) fn of(carried: &'a [(&'a str, &'a str)]) -> Self {
-        let reads = Cell::new(0);
-        Self { carried, reads }
+        let (reads, every) = (Cell::new(0), Cell::new(0));
+        Self {
+            carried,
+            reads,
+            every,
+        }
     }
 }
 
 impl HeaderRead for Counted<'_> {
     fn header(&self, name: &str) -> Option<&[u8]> {
+        self.every.set(self.every.get() + 1);
         if name == TARGET {
             self.reads.set(self.reads.get() + 1);
         }
@@ -275,6 +283,38 @@ fn the_number_counts_among_the_workers_the_routes_rule_takes() {
     assert_eq!(placed("3"), Ok(id(5)));
     assert_eq!(placed("4"), Err(MISSED), "the rule takes four workers");
     assert_eq!(asked.borrow().len(), 6, "each worker once, and no pick");
+}
+
+/// A request that names its worker keeps that worker's one place under a
+/// picker that takes turns too. Its call holds the place from ahead of its
+/// first ask, and the hold such a picker lays on a ruled request keeps
+/// what a call holds: the rule is asked of the count's workers and of the
+/// pick, and of the list at no other time. Four requests that name the
+/// second worker their rule takes all go to it.
+#[test]
+fn a_named_worker_keeps_its_place_under_a_picker_that_takes_turns() {
+    let engine = naming("round_robin");
+    let list = pool(6);
+    let members = PublishedList::new(Arc::clone(&list));
+    let id = |at: usize| worker_id(list[at].as_ref());
+    let asked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        asked.borrow_mut().push(worker_id(worker));
+        worker_id(worker) != id(1) && worker_id(worker) != id(2)
+    };
+    let headers = [(TARGET, "1")];
+    let request = PlaceRequest {
+        headers: &headers,
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let calls: Vec<_> = [0, 1, 2, 3, 3].map(id).to_vec();
+    for turn in 0..4 {
+        asked.borrow_mut().clear();
+        let placed = engine.place(&request).map(|placement| placement.id());
+        assert_eq!(placed, Ok(id(3)), "turn {turn}");
+        assert_eq!(*asked.borrow(), calls, "turn {turn}: the count, the pick");
+    }
 }
 
 /// The number counts among the workers that meet the request's hard

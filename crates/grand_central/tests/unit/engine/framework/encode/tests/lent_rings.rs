@@ -72,7 +72,7 @@ fn encoder_at(at: u32) -> String {
 
 /// `count` ready encoders, each carrying its address's id as a row of a
 /// gateway's list does: a lent ring names a worker by its address.
-fn addressed(count: u32) -> Vec<Candidate> {
+pub(super) fn addressed(count: u32) -> Vec<Candidate> {
     (0..count)
         .map(|at| Candidate {
             id: WorkerId::from_address(&encoder_at(at)),
@@ -82,7 +82,7 @@ fn addressed(count: u32) -> Vec<Candidate> {
 }
 
 /// A caller's ring that reaches the encoders at `places` in that order.
-fn reaches(places: &[u32]) -> InOrder {
+pub(super) fn reaches(places: &[u32]) -> InOrder {
     InOrder(places.iter().map(|&at| encoder_at(at)).collect())
 }
 
@@ -90,17 +90,17 @@ fn reaches(places: &[u32]) -> InOrder {
 /// hash. The cases' ring places a text by its fingerprint, whose last bits
 /// read each byte's last bits alone: these eight stand at eight places
 /// modulo eight, so they spread over the encoders of every case's ring.
-const TEXTS: [&str; 8] = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"];
+pub(super) const TEXTS: [&str; 8] = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"];
 
 /// The `epd` plan whose encode side is the preset `encode`.
-fn encoding_by(encode: &str) -> Engine {
+pub(super) fn encoding_by(encode: &str) -> Engine {
     let document = PolicySpec::epd_presets(encode, "power_of_two", "power_of_two");
     let engine = document.expect("the presets").validate();
     engine.expect("the form validates")
 }
 
 /// Each placed key's encoder under `engine`, by its row in the encode pool.
-fn encoders_of(bed: &Bed, engine: &Engine) -> Vec<u32> {
+pub(super) fn encoders_of(bed: &Bed, engine: &Engine) -> Vec<u32> {
     let (decision, placed) = bed.decide_with(engine);
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     placed.encoders().iter().map(|t| t.position).collect()

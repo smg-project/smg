@@ -7,7 +7,9 @@
 //! `symphony` on, one precedence decides what reads a model ([`reads`](names::reads)), among the parser names
 //! set for it (`ParserResolver::names`: the `tool_parser` and `reasoning_parser` of the model's
 //! card, its workers' labels, apart from the gateway's `--tool-call-parser` and
-//! `--reasoning-parser` flags) and the registry: the labels, when they select anything; else the
+//! `--reasoning-parser` flags) and the registry: the table the facts of the model's cards mark
+//! (`symphony::formats::table_for_card`), when they mark one; else the labels, when they select
+//! anything; else the
 //! flags, when they select anything; else the registry's table for a model it knows
 //! (`symphony::formats::for_model`); else the legacy parsers with their own detection. A reasoning
 //! name alone in the flags does not come before the registry
@@ -21,7 +23,8 @@
 //! deciding, and the table then reads every request for the model; [`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER) selects
 //! the table the model's tokenizer's `response_template` compiles into ([`template`]), which
 //! refuses the request when the model has none; any other legacy tool-call parser's name selects
-//! the legacy parsers, which is the labels' way back for one model when its table misbehaves,
+//! the legacy parsers, which is the labels' way back for one model when its table misbehaves
+//! (not for a model whose cards mark a table, which that table reads ahead of every name),
 //! `passthrough` among them (the legacy parsers then take the labels' names, and from the flags
 //! only names they read: a table's name or [`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER) there is nothing to them,
 //! `ParserResolver::new`), the rule being that every legacy name whose format a table reads is
@@ -34,7 +37,8 @@
 //! ([`set_aside_by_the_registry`]).
 //! Every request read with `legacy` keeps the older parsers. The response names
 //! the parser that read it in `x-smg-parser`, legacy when the choice was Symphony but no table
-//! took the request, so a client comparing the two can tell which one read each answer, and the
+//! took the request, so a client comparing the two can tell which one read each answer (the
+//! gateway sends that header only under `--debug-headers`; the edge removes it otherwise), and the
 //! gateway counts such a request once by the reason (`smg_symphony_fallback_total`,
 //! [`telemetry`]), so an operator can tell how often, and why, before and after the default
 //! changes. What a
@@ -157,8 +161,9 @@ pub(crate) use self::{
     },
     names::{
         check_names, keeps_special_tokens_for, labels_select_nothing, named_table, names_template,
-        read_by_alias, reading, reasoning_open, reasoning_open_for, set_aside_by_the_registry,
-        table_label_read, tables_by_alias, ByAlias, PromptReplay, Reading,
+        read_by_alias, read_over_by_the_mark, reading, reasoning_open, reasoning_open_for,
+        set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias, PromptReplay,
+        Reading,
     },
-    reader::{assign_for, engine_finish, finished, Assignment, Delta, Reader},
+    reader::{asked, assign_for, engine_finish, finished, handing_on, Assignment, Delta, Reader},
 };

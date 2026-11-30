@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
-    connection::engine::EngineConnector, health::overload::OverloadThresholds,
+    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    health::overload::OverloadThresholds,
     registry::WorkerRegistry,
 };
 
@@ -13,6 +14,17 @@ use crate::{
     store::MemoryStore,
     worker_host::{EventIndexes, KvTables, Members, Objects},
 };
+
+/// What the replica's start gives the object of each row its discovery
+/// made, and of no other row. It has no debug text: it holds the key.
+#[derive(Default)]
+pub(crate) struct FoundDial {
+    /// The worker key the object calls its worker with.
+    pub(crate) credential: Option<String>,
+    /// The HTTP clients the object dials with: they present the start's
+    /// client identity and trust its private CAs.
+    pub(crate) clients: Option<Arc<WorkerHttpClientCache>>,
+}
 
 /// The replica's worker objects: their holder and the store their rows
 /// stand in. The registry is built here, and the holder alone
@@ -40,6 +52,17 @@ use crate::{
 /// signal and a drain are written on the object, and the store is told.
 /// While it follows, the holder lays each status its leader's log tells.
 /// So the holder follows no log of its own store.
+///
+/// The object of a row the replica's discovery made is called with the
+/// worker key the replica's start gave, where it gave one: a row the
+/// leader's own pass wrote, and a row a standby applies from its leader's
+/// log. The key is the start's alone and no row holds it, so a replica
+/// started without it builds those objects with none. The same holds for
+/// the client identity and the private CAs such an object dials with.
+///
+/// A lease on file counts on its worker's object. The store keeps no count
+/// of its own: it is given the holder here, once, as the reader of its
+/// workers' counts ([`MemoryStore::counted_by`], [`Objects::count_of`]).
 pub(crate) struct WorkerObjects {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -52,9 +75,14 @@ impl WorkerObjects {
     /// The objects of `store`'s rows, none built yet: the write that makes
     /// a row lays its object. `overload` is the thresholds the object of an
     /// engine's row states for each signal its row names none for: the
-    /// start's.
-    pub(crate) fn stating(store: Arc<MemoryStore>, overload: OverloadThresholds) -> Self {
-        Self::with_connector(store, Arc::new(GrpcConnector), overload)
+    /// start's. `found` is what the replica's start gives for the workers
+    /// its discovery finds.
+    pub(crate) fn stating(
+        store: Arc<MemoryStore>,
+        overload: OverloadThresholds,
+        found: FoundDial,
+    ) -> Self {
+        Self::with_connector(store, Arc::new(GrpcConnector), overload, found)
     }
 
     /// [`Self::stating`] with `connector` making each object's engine
@@ -63,19 +91,32 @@ impl WorkerObjects {
         store: Arc<MemoryStore>,
         connector: Arc<dyn EngineConnector>,
         overload: OverloadThresholds,
+        found: FoundDial,
     ) -> Self {
         // The KV tables are the replica's own, made here once: the holder
         // states its rows to them and the feed writes them.
         let tables = Arc::new(KvTables::default());
+        let objects = Objects::new(Arc::new(WorkerRegistry::new()))
+            .with_connector(connector)
+            .with_host_local_unchecked()
+            .with_overload_thresholds(overload)
+            .with_kv_tables(Arc::clone(&tables));
+        let objects = match found.credential {
+            Some(key) => objects.with_found_credential(key),
+            None => objects,
+        };
+        let objects = Arc::new(match found.clients {
+            Some(clients) => objects.with_found_http_clients(clients),
+            None => objects,
+        });
+        // The first reader a store is given stays: a store has one holder.
+        // A second holder built over the store keeps objects that no lease
+        // of the store counts on.
+        let counts = Arc::clone(&objects);
+        let _ = store.counted_by(move |row| counts.count_of(row));
         Self {
             store,
-            objects: Arc::new(
-                Objects::new(Arc::new(WorkerRegistry::new()))
-                    .with_connector(connector)
-                    .with_host_local_unchecked()
-                    .with_overload_thresholds(overload)
-                    .with_kv_tables(Arc::clone(&tables)),
-            ),
+            objects,
             tables,
         }
     }

@@ -5,11 +5,30 @@ use smg_service_discovery::RuntimeDiscoveryConfig;
 use tempfile::tempdir;
 
 use super::*;
-use crate::service::controller::{config::tests::valid, discovery::DiscoverySettings};
+use crate::service::controller::{
+    config::tests::valid,
+    discovery::{tests::Authority, DiscoverySettings},
+};
 
 impl Credential {
     pub(in crate::service::controller::discovery) fn for_test(value: &str) -> Self {
         Self(value.to_owned())
+    }
+}
+
+impl ClientTls {
+    /// The identity and the CAs a case made, as PEM.
+    pub(in crate::service::controller::discovery) fn for_test(
+        identity: Option<&str>,
+        ca_certificates: &[&str],
+    ) -> Self {
+        Self {
+            identity: identity.map(|pem| pem.as_bytes().to_vec()),
+            ca_certificates: ca_certificates
+                .iter()
+                .map(|pem| pem.as_bytes().to_vec())
+                .collect(),
+        }
     }
 }
 
@@ -55,6 +74,13 @@ fn every_discovery_flag_of_the_gateway_parses_here() {
         &["--consul-datacenter", "dc"],
         &["--api-key", "worker-key"],
         &["--api-key-file", "/run/key"],
+        &["--client-cert-path", "/run/tls/client.pem"],
+        &["--client-key-path", "/run/tls/client-key.pem"],
+        &[
+            "--ca-cert-paths",
+            "/run/tls/ca.pem",
+            "/run/tls/other-ca.pem",
+        ],
     ] {
         assert!(parse(args).is_ok(), "{args:?}");
     }
@@ -366,6 +392,9 @@ fn flags_without_their_providers_are_refused() -> Result<(), Box<dyn Error>> {
         ["--consul-datacenter", "dc"],
         ["--api-key", "worker-key"],
         ["--api-key-file", "worker-key.txt"],
+        ["--client-cert-path", "client.pem"],
+        ["--client-key-path", "client-key.pem"],
+        ["--ca-cert-paths", "ca.pem"],
     ] {
         let error = parse(&args)?
             .settings()
@@ -661,5 +690,183 @@ fn the_key_is_read_from_the_flag_the_environment_or_its_file_and_never_prints(
         .credential_with_env(|_| None)
         .is_err());
     assert!(parse(&[])?.credential_with_env(|_| None)?.is_none());
+    Ok(())
+}
+
+/// The files of the client identity are read for a selected provider. The
+/// certificate and its key make one PEM, the certificate first, each part
+/// ending its line. Each CA file holds a certificate and is kept as it
+/// stands, and several come with one flag or with the flag again. No PEM
+/// prints.
+#[test]
+fn the_client_identity_is_read_from_its_files_and_never_prints() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let file = |name: &str, content: &str| -> Result<String, Box<dyn Error>> {
+        let path = dir.path().join(name);
+        fs::write(&path, content)?;
+        Ok(path.to_str().expect("a UTF-8 path").to_owned())
+    };
+    let cert = file("client.pem", "CERTIFICATE-PEM")?;
+    let key = file("client-key.pem", "KEY-PEM\n")?;
+    let (first_ca, second_ca) = (Authority::mint("first").pem, Authority::mint("second").pem);
+    let first = file("ca.pem", &first_ca)?;
+    let second = file("other-ca.pem", &second_ca)?;
+    let manifest = file("workers.json", "{}")?;
+    let flags = parse(&[
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        &manifest,
+        "--client-cert-path",
+        &cert,
+        "--client-key-path",
+        &key,
+        "--ca-cert-paths",
+        &first,
+        &second,
+        "--ca-cert-paths",
+        &first,
+    ])?;
+    let dial = flags.client_tls()?;
+    assert_eq!(dial.identity(), Some(&b"CERTIFICATE-PEM\nKEY-PEM\n"[..]));
+    let authorities = [
+        first_ca.as_bytes(),
+        second_ca.as_bytes(),
+        first_ca.as_bytes(),
+    ];
+    assert_eq!(dial.ca_certificates(), authorities);
+    assert_eq!(dial.flag(), "--client-cert-path");
+
+    let settings = flags.configured(|_| None)?;
+    let text = format!("{dial:?} {settings:?}");
+    for pem in ["CERTIFICATE-PEM", "KEY-PEM", "BEGIN CERTIFICATE"] {
+        assert!(!text.contains(pem), "{text}");
+    }
+    assert!(text.contains("identity: true"), "{text}");
+    assert!(text.contains("ca_certificates: 3"), "{text}");
+
+    // The CAs alone: no identity, and a client that does not build is
+    // refused under their flag.
+    let alone = parse(&["--service-discovery", "--ca-cert-paths", &first])?.client_tls()?;
+    assert!(alone.identity().is_none() && !alone.is_empty());
+    assert_eq!(alone.flag(), "--ca-cert-paths");
+    assert!(parse(&["--service-discovery"])?.client_tls()?.is_empty());
+    Ok(())
+}
+
+/// A certificate and its key come together: one alone is refused under the
+/// flag that is missing. A file that cannot be read and an empty one are
+/// refused under the flag that names them, with the path and no content.
+#[test]
+fn a_client_identity_is_refused_without_its_other_half_or_its_file() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let path = |name: &str| {
+        let path = dir.path().join(name);
+        path.to_str().expect("a UTF-8 path").to_owned()
+    };
+    let (cert, key) = (path("client.pem"), path("client-key.pem"));
+    let (empty, missing) = (path("empty.pem"), path("missing.pem"));
+    let authority = path("ca.pem");
+    fs::write(&cert, "CERTIFICATE-PEM\n")?;
+    fs::write(&key, "KEY-PEM\n")?;
+    fs::write(&empty, " \n")?;
+    fs::write(&authority, Authority::mint("authority").pem)?;
+    for (given, flag) in [
+        (vec!["--client-cert-path", &cert], "--client-key-path"),
+        (vec!["--client-key-path", &key], "--client-cert-path"),
+        (
+            vec!["--client-cert-path", &missing, "--client-key-path", &key],
+            "--client-cert-path",
+        ),
+        (
+            vec!["--client-cert-path", &cert, "--client-key-path", &missing],
+            "--client-key-path",
+        ),
+        (
+            vec!["--ca-cert-paths", &authority, &missing],
+            "--ca-cert-paths",
+        ),
+        (vec!["--ca-cert-paths", &empty], "--ca-cert-paths"),
+    ] {
+        let mut args = vec!["--discovery-provider", "file", "--discovery-file", "w.json"];
+        args.extend(given.iter().copied());
+        let refused = parse(&args)?.configured(|_| None);
+        let error = refused.expect_err("the identity is refused");
+        assert!(
+            matches!(&error, ConfigError::DiscoveryFlag { flag: at, .. } if *at == flag),
+            "{args:?}: {error:?}"
+        );
+        assert!(!error.to_string().contains("PEM"), "{error}");
+    }
+    Ok(())
+}
+
+/// A CA file is held to its kind where it is read. One that holds no
+/// certificate is refused under its flag, with its path, and so is one
+/// with a certificate that does not read: beside an identity too, whose
+/// files are sound. The refusal holds nothing of the file. A bundle of
+/// whole certificates is kept as it stands, with the text between them.
+#[test]
+fn a_ca_file_is_held_to_whole_certificates_and_refused_with_its_path() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    let path = |name: &str| {
+        let path = dir.path().join(name);
+        path.to_str().expect("a UTF-8 path").to_owned()
+    };
+    let authority = Authority::mint("authority");
+    let (client, key) = authority.issue("client");
+    let whole = authority.pem.as_bytes();
+    let der = CertificateDer::from_pem_slice(whole)?;
+    // A section cut short: its last lines and its end are gone.
+    let cut = &whole[..whole.len() / 2];
+    let none = "the file holds no certificate";
+    let unread = "a certificate of the file does not read";
+    let files: [(&str, Vec<u8>, &str); 6] = [
+        ("text.pem", b"no certificate stands here\n".to_vec(), none),
+        ("key.pem", key.clone().into_bytes(), none),
+        ("ca.der", der.to_vec(), none),
+        ("cut.pem", cut.to_vec(), unread),
+        (
+            "other.pem",
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_vec(),
+            unread,
+        ),
+        ("bundle.pem", [whole, cut].concat(), unread),
+    ];
+    let (cert_path, key_path) = (path("client.pem"), path("client-key.pem"));
+    fs::write(&cert_path, &client)?;
+    fs::write(&key_path, &key)?;
+    let identity = [
+        "--client-cert-path",
+        &cert_path,
+        "--client-key-path",
+        &key_path,
+    ];
+    for (name, content, reason) in &files {
+        let file = path(name);
+        fs::write(&file, content)?;
+        for beside in [&[][..], &identity[..]] {
+            let mut args = vec!["--discovery-provider", "file", "--discovery-file", "w.json"];
+            args.extend(beside);
+            args.extend(["--ca-cert-paths", &file]);
+            let refused = parse(&args)?.configured(|_| None);
+            let error = refused.expect_err("the CA file is refused");
+            assert!(
+                matches!(&error, ConfigError::DiscoveryFlag { flag, .. } if *flag == "--ca-cert-paths"),
+                "{args:?}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains(&file) && text.contains(reason), "{text}");
+            assert!(!text.contains("BEGIN") && !text.contains("AAAA"), "{text}");
+        }
+    }
+
+    let other = Authority::mint("other").pem;
+    let bundle = format!("the first\n{}\nand the second\n{other}", authority.pem);
+    let file = path("whole.pem");
+    fs::write(&file, &bundle)?;
+    let kept = parse(&["--service-discovery", "--ca-cert-paths", &file])?.client_tls()?;
+    assert_eq!(kept.ca_certificates(), [bundle.as_bytes()]);
     Ok(())
 }

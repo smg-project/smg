@@ -462,9 +462,25 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             // The rows are filled with no read of a worker object where
             // the three lists are wholly available and the host states no
-            // veto beside any.
-            let live = live.rested_where(spec.engine(), |word| {
-                pair.prefill_stalled.is_empty()
+            // veto beside any. A request the encode side lays no pass for
+            // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
+            // no stage of the encode profile, and is asked the pair's word.
+            // The engine asks which only where a binding answers. The word
+            // the lists were asked under is kept for the encoders, which
+            // are written behind the host's admission. A request the pass
+            // may spread is read from the objects all the same: it states
+            // several items, and an encoder hands a prepared input on. The
+            // spread takes the encoders by their count of requests under
+            // every profile, and a row filled so states no count.
+            let laid = || items.lays_a_pass(facts.media.holds_pixels());
+            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let mut asked_under = 0;
+            let prepared =
+                |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;
+            let live = live.rested_where(stands, |word| {
+                asked_under = word;
+                (items.keys.len() < 2 || !self.facts.iter().any(prepared))
+                    && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
                     && prefill_records.stands(workers, word)
@@ -485,7 +501,27 @@ impl EncodeLists<'_> {
             };
             let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
+            // The host's admission was asked between the word's read and
+            // this write: where a published state moved meanwhile, the
+            // encoders are read whole.
+            let moved;
+            let encode_live = if encode_live.stands_still(asked_under) {
+                encode_live
+            } else {
+                moved = encode_live.read_whole();
+                &moved
+            };
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
+            // An encoder's limit of running requests, as its registration
+            // states it: the worker object's own, read in place where the
+            // pass holds an encoder of a prepared input to it, and for no
+            // other request.
+            let limit = |at: usize| {
+                let stated = encode_workers
+                    .get(at)
+                    .and_then(|worker| worker.max_running_requests());
+                stated.map_or(u32::MAX, u32::from)
+            };
             // A hard demand the request states is judged here for each side
             // of the pair that it holds, and the engine's pass is handed the
             // places that meet it. The encoders' part is the pass's to keep.
@@ -562,6 +598,7 @@ impl EncodeLists<'_> {
                     // What each encoder states for a demand, as its list
                     // keeps it: read where the encode side states one.
                     demands: records.demand_facts(),
+                    limit: Some(&limit),
                     ..EncodePool::default()
                 };
                 let mut placed = placed.borrow_mut();
@@ -922,5 +959,6 @@ pub(super) fn decided(
         sends_to_encoder,
         counted,
     );
-    issued(own, request, decision, None, now)
+    // An encode request's pair always takes its lease.
+    issued(own, request, decision, None, now, true)
 }

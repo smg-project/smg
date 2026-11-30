@@ -9,7 +9,9 @@ use super::*;
 /// The session rule and the key sources are each policy's own, either
 /// way round. Under a main policy of `manual` a round robin label's
 /// binding names no rule and no key, so its model's keyed requests take
-/// turns. Under round robin a `manual` label brings the manual rule and
+/// turns. In a gateway of many routers under the sticky override that
+/// main policy keeps its bindings, and the label takes the override's
+/// rule. Under round robin a `manual` label brings the manual rule and
 /// its header to the view, and a hash ring label its own sources.
 #[test]
 fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
@@ -21,6 +23,36 @@ fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
     assert!(own.bindings[0].sessions.is_some());
     assert_eq!(document.bindings[1], own.bindings[0]);
     assert_eq!(document.view, own.view);
+
+    // A gateway of many routers under the sticky override, the same way
+    // round. The manual main keeps its two bindings and its own rule: the
+    // override places no manual side. The round robin label takes the
+    // rule and the key its policy gets as the main policy there, which
+    // are the override's. A label changes no family the document binds.
+    let mut sticky = many_routers(manual);
+    sticky.routing_key_override.enabled = true;
+    let own = sticky.policy_document().expect("the manual document");
+    let document = with_labels(&sticky, &[("m", "round_robin")]).expect("a labelled one");
+    let [sides, single] = own.bindings.as_slice() else {
+        panic!("three sides and a single binding, not {:?}", own.bindings);
+    };
+    assert_eq!(sides.plan, Some(PlanName::Epd));
+    assert_eq!(document.bindings.len(), 3);
+    assert_eq!(&document.bindings[0], sides);
+    assert_eq!(&document.bindings[2], single);
+    let as_main = RoutingSettings {
+        policy: at_flag_defaults("round_robin"),
+        ..sticky.clone()
+    };
+    let as_main = as_main.policy_document().expect("the round robin document");
+    let as_main = as_main.bindings.last().expect("its single binding");
+    let label = &document.bindings[1];
+    assert_eq!(label.matcher.model, "m");
+    assert!(label.sessions.is_some());
+    assert_eq!(label.sessions, as_main.sessions);
+    assert_eq!(label.routing_key, as_main.routing_key);
+    assert_ne!(label.sessions, single.sessions);
+    assert_eq!(sticky.left_out(&document), Ok(Vec::new()));
 
     let turns = config(at_flag_defaults("round_robin"));
     let own = turns.policy_document().expect("the round robin document");
@@ -99,10 +131,10 @@ fn a_label_adds_no_binding_where_no_single_request_is_bound() {
     // What a label's binding would cost the document is checked only
     // where the binding is written: a ring another block size refuses
     // beside a single binding is passed over where there is none.
-    let blocks = round_robin_pairs_under(cache_aware_over(32));
+    let blocks = round_robin_pairs_under(cache_aware_over(48));
     assert!(matches!(
         with_labels(&blocks, &[("m", "prefix_hash")]),
-        Err(RoutingSettingsError::Label { reason, .. }) if reason.starts_with("block_size = 16 and 32: ")
+        Err(RoutingSettingsError::Label { reason, .. }) if reason.starts_with("block_size = 16 and 48: ")
     ));
     let unbound = RoutingSettings {
         connection_mode: ConnectionModeSetting::Grpc,
@@ -170,8 +202,8 @@ fn a_parting_of_the_presets_is_no_labels_refusal() {
 /// refused as two sides of the settings are, by the builder's own
 /// sentence. The settings' document keeps its families: the refusal is
 /// the label's, and no family is left out for it. A prefix ring keeps
-/// the blocks of its own document, and the builder holds one list of
-/// cache boundaries for the document.
+/// the depth its key ends at, which blocks of 48 would cut short, and
+/// the builder holds one list of cache boundaries for the document.
 ///
 /// A label's ring is held to the document's block size in a gateway of
 /// many routers too, where the settings' own document stands as it
@@ -180,13 +212,13 @@ fn a_parting_of_the_presets_is_no_labels_refusal() {
 /// with no label named.
 #[test]
 fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
-    let blocks = config(cache_aware_over(32));
+    let blocks = config(cache_aware_over(48));
     assert_eq!(
             with_labels(&blocks, &[("m", "prefix_hash")]),
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 32: a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own"
+                "block_size = 16 and 48: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
             )),
         );
     let fleet = many_routers(config(cache_aware_over(512)));
@@ -197,7 +229,7 @@ fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own"
+                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
             )),
         );
     assert_eq!(

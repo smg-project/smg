@@ -29,9 +29,10 @@
 //! verdicts state.
 //! An encode-pair row holds the gateway's answers to requests that carry
 //! encode items. The encode rule's part of each answer replays: the
-//! encoders a prefill is handed items by. A row with an encoder of the
-//! form that rule does not read, a prepared input, is not replayed: it is
-//! a defect by its name, and the replay goes on to its sheet's other rows.
+//! encoders a prefill is handed items by. A row of a prepared input states
+//! each worker's contract and, where a ring places its items, the walk of
+//! the gateway's ring from each key's place: it replays on that ring, key
+//! for key.
 //! A sticky rank row holds the rank each request of one grouped worker was
 //! pinned to by its key. Two hashes place no key alike, so it must replay
 //! with the requests of one key on one rank, and a counted row count for
@@ -71,6 +72,19 @@
 //! settings give for the row, answer for answer, and a drawn row pair for
 //! pair and share for share. Its module names the recorded rows the
 //! settings write no document for.
+//! A sticky-families row holds the gateway's answers to one key's single
+//! requests, token counts and pairs under that override, over a pool of
+//! single workers beside the two. Its replay is its own as well: through
+//! that one call, under the document the routing settings give a gateway
+//! of many routers for the row, answer for answer, and a drawn row share
+//! for share.
+//! A ruled-turn row holds the gateway's answers to one round of requests
+//! placed again and again under round robin, some of them under a rule of
+//! their route: the workers the first rounds went to, and each request's
+//! share of every worker. Its replay is its own: through that one call,
+//! under the preset and under the preset with a scorer behind its picker,
+//! share for share and rotation for rotation, each rotation from a start
+//! of its own.
 //! No row is decided differently but where its module names it. The prefix
 //! hash module holds a recorded row that a key of whole blocks cannot
 //! decide as recorded to the outcome its entry gives. The sticky rank
@@ -118,6 +132,8 @@ mod classic {
     pub mod power_of_two;
     pub mod prefix_hash;
     pub mod retry_wire;
+    pub mod ruled_turns;
+    pub mod sticky_families;
     pub mod sticky_override;
     pub mod sticky_rank;
 }
@@ -319,7 +335,12 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// A pair-sticky row is a list of steps: its module brings its own replay,
 /// through that call under the settings' own document, and holds a copied
 /// row whole.
-const MODULES: [Module; 20] = [
+/// A sticky-families row is such a list over three pools: its module
+/// brings its own replay the same way, and holds a copied row whole.
+/// A ruled-turn row is a round of requests placed over and over: its
+/// module brings its own replay, through that call on two roads, and
+/// holds a copied row whole.
+const MODULES: [Module; 22] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
     module::<classic::bucket::Row>(classic::bucket::INLINE),
     module::<classic::cache_aware::Row>(classic::cache_aware::INLINE),
@@ -402,6 +423,18 @@ const MODULES: [Module; 20] = [
         inline: classic::retry_wire::INLINE,
         replay: classic::retry_wire::replay_rows,
         copied: classic::pair_index::copied_row_defects,
+    },
+    Module {
+        policy: classic::ruled_turns::POLICY,
+        inline: classic::ruled_turns::INLINE,
+        replay: classic::ruled_turns::replay_rows,
+        copied: whole_row_defects,
+    },
+    Module {
+        policy: classic::sticky_families::POLICY,
+        inline: classic::sticky_families::INLINE,
+        replay: classic::sticky_families::replay_rows,
+        copied: whole_row_defects,
     },
     module::<classic::sticky_override::Row>(classic::sticky_override::INLINE),
     Module {
@@ -872,6 +905,13 @@ fn the_classic_context_window_rows_replay_over_workers_a_controller_finds() {
 #[test]
 fn the_classic_retry_wire_rows_replay_answer_for_answer() {
     let (rows, defects) = replay_sheet(classic::retry_wire::INLINE, "the inline rows");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
+fn the_classic_ruled_turn_rows_replay_share_for_share_and_rotation_for_rotation() {
+    let (rows, defects) = replay_sheet(classic::ruled_turns::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
 }
@@ -1445,62 +1485,78 @@ fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
         .all(|defect| defect.contains("under one renaming")));
 }
 
-/// A sheet with an encoder of the recorder's third form, a prepared input,
-/// is a sheet of these rows all the same: it loads, and each of its rows
-/// counts. A row with such an encoder is not replayed: it is one defect, by
-/// the row's name and the place of its first such encoder, be that the
-/// row's last. The replay goes on behind such a row: a defect of a later
-/// row is found.
+/// A row of the recorder's third form, a prepared input, replays, and is
+/// held to what it records of that form. An encoder that states the
+/// prefill's contract joins its class and a prefill of the other contract
+/// leaves it: each is a defect of the rule's part at every request. On the
+/// ring the row lends, an encoder whose limit is left out keeps the key the
+/// walk hands it first, and a walk in another order hands the key to
+/// another encoder: each is one defect of the decision, at the one request
+/// it moves.
 #[test]
-fn an_encode_pair_sheet_with_a_prepared_input_encoder_loads_and_names_its_row() {
+fn a_prepared_input_row_is_held_to_its_contracts_its_walk_and_its_limit() {
     let inline = classic::encode_pair::INLINE;
-    let (rows, defects) = replay_sheet(inline, "sheet");
-    assert_eq!(defects, Vec::<String>::new(), "the copied rows replay");
-    let mut sheet: Value = serde_json::from_str(inline).expect("the inline sheet");
-    let all = sheet.get_mut("rows").and_then(Value::as_array_mut);
-    let all = all.expect("its rows");
-    // Of the first row's four encoders, the second and the third record the
-    // third form. Of the third row's three encoders, the last alone does.
-    let placed = "two-runtimes-the-items-go-to-the-encoders-of-the-pushing-pair";
-    let fewer = "push-a-prefill-takes-the-encoders-of-its-connector-the-one-that-holds-fewer";
-    let mut record = |at: usize, name: &str, encoders: usize, places: &[usize]| {
-        let row = all.get_mut(at).expect("the row");
-        assert_eq!(row.get("name").and_then(Value::as_str), Some(name));
-        let count = row.get("encoders").and_then(Value::as_array).map(Vec::len);
-        assert_eq!(count, Some(encoders));
-        for place in places {
-            let form = row.pointer_mut(&format!("/encoders/{place}/handoff"));
-            *form.expect("the encoder's form") = Value::from("prepared_input");
-        }
+    let (_, unchanged) = replay_sheet(inline, "sheet");
+    assert_eq!(unchanged, Vec::<String>::new(), "the copied rows replay");
+    let defects_of = |name: &str, change: &dyn Fn(&mut Value)| {
+        let mut sheet: Value = serde_json::from_str(inline).expect("the inline sheet");
+        let rows = sheet.get_mut("rows").and_then(Value::as_array_mut);
+        let row = rows
+            .expect("its rows")
+            .iter_mut()
+            .find(|row| row.get("name").and_then(Value::as_str) == Some(name));
+        change(row.expect("the row of that name"));
+        let (_, defects) = replay_sheet(&sheet.to_string(), "sheet");
+        defects
     };
-    record(0, placed, 4, &[1, 2]);
-    record(2, fewer, 3, &[2]);
-    // The last row: an encoder is offered to its request that carries no
-    // item, a defect the replay finds only where it goes on behind the two
-    // rows.
-    let bare = "an-encoder-whose-runtime-states-no-handoff-serves-no-item";
-    let last = all.last_mut().expect("a last row");
-    assert_eq!(last.get("name").and_then(Value::as_str), Some(bare));
-    let offered = last.pointer_mut("/outcome/sequence/2/placed/offered");
-    *offered.expect("the offered encoders") = Value::from(vec![0]);
-    let (with_them, defects) = replay_sheet(&sheet.to_string(), "sheet");
-    assert_eq!(
-        with_them, rows,
-        "the sheet loads and each of its rows counts"
-    );
-    let skipped = |name: &str, place: usize| {
+    let naming = |defects: &[String], words: &str| {
+        let named = defects.iter().filter(|defect| defect.contains(words));
+        named.count()
+    };
+
+    // The first and the third encoder state the prefill's contract, the
+    // second another: the prefill's class is the two.
+    let classed = "prepared-a-prefill-is-offered-the-encoders-of-its-contract";
+    let joined = defects_of(classed, &|row| {
+        let contract = row.pointer("/prefills/0/contract").cloned();
+        let of_encoder = row.pointer_mut("/encoders/1/contract");
+        *of_encoder.expect("the second encoder's contract") = contract.expect("the prefill's");
+    });
+    let wider = "was offered the encoders [0, 2]; its class holds [0, 1, 2]";
+    assert_eq!(naming(&joined, wider), 3, "{joined:#?}");
+    let left = defects_of(classed, &|row| {
+        let contract = row.pointer("/encoders/1/contract").cloned();
+        let of_prefill = row.pointer_mut("/prefills/0/contract");
+        *of_prefill.expect("the prefill's contract") = contract.expect("the second encoder's");
+    });
+    let other = "was offered the encoders [0, 2]; its class holds [1]";
+    assert_eq!(naming(&left, other), 3, "{left:#?}");
+    let on_the_one = "of the offered [0, 2], replayed [1]";
+    assert!(naming(&left, on_the_one) >= 3, "{left:#?}");
+
+    // Three encoders that hold two requests each, under a ceiling of three.
+    // The second states a limit of two, and the first key's walk reaches it
+    // first, then the third, then the first.
+    let limited = "prepared-an-owner-at-its-own-limit-is-passed";
+    let moved = |to: u32| {
         format!(
-            "sheet: {name}: encoder {place} states the prepared-input form, which this crate's encode rule does not read: the row is not replayed"
+            "sheet: {limited}: on a ring lent for the items: request 0: the encoders [2] of the offered [0, 1, 2], replayed [{to}]"
         )
     };
-    assert!(
-        matches!(defects.as_slice(), [first, third, later]
-            if *first == skipped(placed, 1)
-                && *third == skipped(fewer, 2)
-                && later.starts_with(&format!("sheet: {bare}: "))
-                && later.contains("carries no item")),
-        "{defects:#?}"
-    );
+    let unlimited = defects_of(limited, &|row| {
+        let encoder = row.pointer_mut("/encoders/1");
+        let encoder = encoder.and_then(Value::as_object_mut);
+        let limit = encoder.expect("the second encoder").remove("limit");
+        assert_eq!(limit, Some(Value::from(2)));
+    });
+    assert_eq!(unlimited, [moved(1)]);
+    let walked = defects_of(limited, &|row| {
+        let walk = row.pointer_mut("/outcome/sequence/0/placed/walks/0");
+        let walk = walk.expect("the first key's walk");
+        assert_eq!(*walk, Value::from(vec![1, 2, 0]));
+        *walk = Value::from(vec![1, 0, 2]);
+    });
+    assert_eq!(walked, [moved(0)]);
 }
 
 /// A sheet whose head names no commit it was recorded from is a defect by
@@ -1576,6 +1632,8 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
             "power_of_two.json",
             "prefix_hash.json",
             "retry-wire.json",
+            "ruled-turns.json",
+            "sticky-families.json",
             "sticky_override.json",
             "sticky_rank.json",
             "stray.json",

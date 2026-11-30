@@ -147,11 +147,21 @@ pub struct PrefixAffinityParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub threshold: Option<f32>,
-    /// The decay of the overlap by the candidate's waiting backlog; at or
-    /// above zero (default 0, off).
+    /// The decay of a holder's match by its waiting backlog; at or above
+    /// zero (default 0, off). The match is divided by `1 + decay * x`:
+    /// `x` is the holder's waiting uncached tokens above the least among
+    /// the holders that report, in blocks, over the request's blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0))]
     pub decay: Option<f32>,
+    /// The temperature of the draw among the workers that hold a part of
+    /// the request's prefix; at or above zero (default 0, off). A holder
+    /// weighs `exp((held - deepest) / (spread * temperature))` by the
+    /// blocks it holds: the spread is the deepest match less the
+    /// shallowest. The holder drawn names the match that leads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub temperature: Option<f32>,
     /// Where placements come from (default `merged`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AffinitySource>,
@@ -170,6 +180,7 @@ impl Default for PrefixAffinityParams {
             weight: 1.0,
             threshold: None,
             decay: None,
+            temperature: None,
             source: None,
             accounting_ttl_ms: None,
             spill: None,
@@ -588,8 +599,12 @@ pub struct BestParams {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct BestWithTemperatureParams {
-    /// The softmax temperature over the combined scores; at or above zero,
-    /// 0 picks the best.
+    /// The temperature of the draw by score. A row weighs
+    /// `exp((score - best) / (spread * temperature))`: the spread is the
+    /// best combined score less the lowest. At or above zero; 0 picks as
+    /// the `best` picker does. The draw covers every row: a
+    /// `prefix-affinity` scorer's own `temperature` draws among the
+    /// workers that hold the request's prefix.
     #[schemars(range(min = 0.0))]
     pub temperature: f32,
 }

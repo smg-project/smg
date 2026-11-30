@@ -20,7 +20,10 @@ use sg::{
 };
 use smg_grpc_client::{
     common_proto as common, sglang_encoder_proto as enc,
-    sglang_managed::{proto as epd, validate_binding, VERSION},
+    sglang_managed::{
+        proto as epd, validate_binding, validate_encode_plan, validate_prepared_request, Limits,
+        VERSION,
+    },
     sglang_proto as sg,
 };
 use tonic::{Request, Response, Status};
@@ -628,8 +631,11 @@ enum Prepared {
 
 /// Read a request's prepared control as `role` takes it, refusing what the
 /// engine refuses of a gateway that slipped. A worker with no role takes no
-/// prepared input, and a request of the road carries no raw media: its
-/// encode worker took the references. A prefill worker's request is the one
+/// prepared input, and a request of the road is one the client crate's
+/// `validate_prepared_request` passes, as the engine holds it: its sampling
+/// parameters with at most one sequence asked, and no raw media (its encode
+/// worker took the references), input embeddings, media identity, LoRA name
+/// or hidden states asked. A prefill worker's request is the one
 /// its control's binding names as the prefill side, carries no layout, and
 /// names the encoder's endpoint where its control counts media; it exports
 /// a layout that carries the binding and its own prompt ids. A decode
@@ -637,12 +643,20 @@ enum Prepared {
 /// prefill side exported: one with no layout, or with a layout that names
 /// another decode request or carries another version or binding than its
 /// control, is refused. A worker with a role refuses a layout that comes
-/// with no control, and reads a control in its engine's order: a binding
-/// that is missing or not whole (the client crate's `validate_binding`) is
-/// refused first, then another version than the wire's, then raw media,
-/// then a timeout of zero. The engine also holds the binding's contract
-/// names and the timeout's upper bound to its own configuration: the mock
-/// has none and reads neither. A worker with no role reads no layout.
+/// with no control, and reads a control in its engine's order: a control or
+/// a layout above the byte bound of the client crate's `Limits` is refused
+/// first, then a binding that is missing or not whole (the client crate's
+/// `validate_binding`), then another version than the wire's, then a request
+/// the road does not carry, then a timeout of zero; a prefill worker then
+/// holds the control's encode plan to the client crate's
+/// `validate_encode_plan`, as the engine does.
+/// Ahead of that rule it refuses a control that counts media and names no
+/// single endpoint, also where the control lists its encoders: the engine
+/// reads the single endpoint only where no list stands, so the mock refuses
+/// that one split plan the engine serves.
+/// The engine also holds the binding's contract names, the timeout's upper
+/// bound and a bound on the media items to its own configuration: the mock
+/// has none and reads none of them. A worker with no role reads no layout.
 /// `Generate` reads all of this ahead of the request's media batches
 /// (`check_mm_inputs`), as the engine does: a request both refuse draws the
 /// refusal of its control.
@@ -660,6 +674,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
             "mock-worker: a worker with no role takes no prepared input",
         ));
     };
+    let limits = Limits::default();
+    if req.prepared_control.len() > limits.manifest_bytes
+        || req.prepared_input.len() > limits.manifest_bytes
+    {
+        return Err(Status::resource_exhausted(
+            "mock-worker: a prepared control or layout is larger than the engine takes: prepared \
+             metadata exceeds byte limit",
+        ));
+    }
     let control = epd::PrefillStart::decode(req.prepared_control.as_slice()).map_err(|e| {
         Status::invalid_argument(format!(
             "mock-worker: a prepared control that does not decode: {e}"
@@ -683,12 +706,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
             control.version
         )));
     }
-    if req.mm_inputs.is_some() || !req.extra_mm_inputs.is_empty() {
-        return Err(Status::invalid_argument(
-            "mock-worker: a prepared request carries no raw media, its encode worker took the \
-             references",
-        ));
-    }
+    validate_prepared_request(req).map_err(|refusal| {
+        Status::new(
+            refusal.code(),
+            format!(
+                "mock-worker: a prepared request is not one the engine takes: {}",
+                refusal.message()
+            ),
+        )
+    })?;
     if control.timeout_ms == 0 {
         return Err(Status::invalid_argument(
             "mock-worker: a prepared control names its timeout, got zero",
@@ -716,6 +742,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                      its encoder, got none",
                 ));
             }
+            validate_encode_plan(&control).map_err(|refusal| {
+                Status::new(
+                    refusal.code(),
+                    format!(
+                        "mock-worker: the encode plan of a prepared control is not whole: {}",
+                        refusal.message()
+                    ),
+                )
+            })?;
             let unpadded_ids = req
                 .tokenized
                 .as_ref()
@@ -2285,6 +2320,197 @@ mod tests {
             matches!(&taken, Ok(Prepared::Import(ids)) if ids[..] == [1, 2, 3]),
             "the request its control and its layout bind is taken"
         );
+    }
+
+    /// A prefill worker holds the encode plan of a prepared control to the
+    /// client crate's `validate_encode_plan`, as its engine: a plan split
+    /// over two encoders is served where its count list is whole, and
+    /// refused where the list is missing, of another sum, or leaves an
+    /// encoder with no item.
+    #[tokio::test]
+    async fn a_prefill_worker_refuses_a_split_encode_plan_that_is_not_whole() {
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8994),
+                ..Config::default()
+            },
+            65_399,
+        );
+        let start = disaggregated(request("sw-e11-p", &[1, 9, 9, 2], false), 8994);
+        let split = |image_counts: &[u32]| {
+            let mut req = start.clone();
+            req.prepared_control = epd::PrefillStart {
+                image_count: 2,
+                encoder_receive_endpoints: vec![
+                    "127.0.0.1:9000".to_string(),
+                    "127.0.0.1:9001".to_string(),
+                ],
+                encoder_image_counts: image_counts.to_vec(),
+                ..prepared_start("sw-e11", "127.0.0.1:9000")
+            }
+            .encode_to_vec();
+            req
+        };
+        for (what, counts) in [
+            ("no count list", &[][..]),
+            ("a list of another sum", &[2, 1][..]),
+            ("an encoder with no item", &[2, 0][..]),
+        ] {
+            let status = prefill
+                .generate(Request::new(split(counts)))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
+            assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status:?}");
+            assert!(
+                status.message().contains("invalid prepared encode plan"),
+                "{what}: {status:?}"
+            );
+        }
+        prefill
+            .generate(Request::new(split(&[1, 1])))
+            .await
+            .expect("a whole split plan is served");
+    }
+
+    /// A worker with a role holds a prepared request to the client crate's
+    /// `validate_prepared_request`, as its engine: on either side a request
+    /// with no sampling parameters, with two sequences asked, with input
+    /// embeddings, a media identity, a LoRA name, hidden states asked, raw
+    /// media or extra media is refused in the engine's words behind the
+    /// mock's prefix, and the request with none of them is taken.
+    #[test]
+    fn a_worker_with_a_role_refuses_a_prepared_request_the_road_does_not_carry() {
+        let mut whole = request("sw-e12-p", &[1, 9, 9, 2], false);
+        whole.prepared_control = prepared_control("sw-e12");
+        let spoiled = |spoil: fn(&mut sg::GenerateRequest)| {
+            let mut req = whole.clone();
+            spoil(&mut req);
+            req
+        };
+        for role in [Role::Prefill, Role::Decode] {
+            for (what, req) in [
+                (
+                    "no sampling parameters",
+                    spoiled(|req| req.sampling_params = None),
+                ),
+                (
+                    "two sequences asked",
+                    spoiled(|req| {
+                        req.sampling_params = Some(sg::SamplingParams {
+                            n: 2,
+                            ..Default::default()
+                        });
+                    }),
+                ),
+                (
+                    "input embeddings",
+                    spoiled(|req| req.input_embeds = vec![0.5]),
+                ),
+                (
+                    "a media identity",
+                    spoiled(|req| req.media_identity = Some(Box::default())),
+                ),
+                (
+                    "a LoRA name",
+                    spoiled(|req| req.lora_id = "adapter".to_string()),
+                ),
+                (
+                    "hidden states asked",
+                    spoiled(|req| req.return_hidden_states = true),
+                ),
+                (
+                    "raw media",
+                    spoiled(|req| req.mm_inputs = Some(Box::default())),
+                ),
+                (
+                    "extra media",
+                    spoiled(|req| req.extra_mm_inputs = vec![Default::default()]),
+                ),
+            ] {
+                let status = prepared(Some(role), &req)
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?}, {what}: refused, not taken"));
+                assert_eq!(
+                    status.code(),
+                    Code::InvalidArgument,
+                    "{role:?}, {what}: {status:?}"
+                );
+                assert_eq!(
+                    status.message(),
+                    "mock-worker: a prepared request is not one the engine takes: prepared \
+                     inputs require n=1 without raw media, LoRA or hidden states",
+                    "{role:?}, {what}"
+                );
+            }
+        }
+        assert!(
+            matches!(
+                prepared(Some(Role::Prefill), &whole),
+                Ok(Prepared::Export(_))
+            ),
+            "the request with none of them is taken"
+        );
+    }
+
+    /// A worker with a role holds a prepared control and a layout to the
+    /// byte bound of the client crate's `Limits` ahead of any read of them,
+    /// as its engine: on either side a control or a layout one byte above
+    /// the bound is refused as exhausted in the engine's words behind the
+    /// mock's prefix, and one at the bound draws the refusal that follows.
+    #[test]
+    fn a_worker_with_a_role_refuses_a_control_or_a_layout_above_the_byte_bound() {
+        let bound = Limits::default().manifest_bytes;
+        let mut whole = request("sw-e13-p", &[1, 9, 9, 2], false);
+        whole.prepared_control = prepared_control("sw-e13");
+        let sized = |control: Option<usize>, layout: Option<usize>| {
+            let mut req = whole.clone();
+            if let Some(bytes) = control {
+                req.prepared_control = vec![0; bytes];
+            }
+            if let Some(bytes) = layout {
+                req.prepared_input = vec![0; bytes];
+            }
+            req
+        };
+        let above = [
+            ("a control above the bound", sized(Some(bound + 1), None)),
+            ("a layout above the bound", sized(None, Some(bound + 1))),
+        ];
+        let at = [
+            ("a control at the bound", sized(Some(bound), None)),
+            ("a layout at the bound", sized(None, Some(bound))),
+        ];
+        for role in [Role::Prefill, Role::Decode] {
+            for (what, req) in &above {
+                let status = prepared(Some(role), req)
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?}, {what}: refused, not taken"));
+                assert_eq!(
+                    status.code(),
+                    Code::ResourceExhausted,
+                    "{role:?}, {what}: {status:?}"
+                );
+                assert_eq!(
+                    status.message(),
+                    "mock-worker: a prepared control or layout is larger than the engine takes: \
+                     prepared metadata exceeds byte limit",
+                    "{role:?}, {what}"
+                );
+            }
+            for (what, req) in &at {
+                let status = prepared(Some(role), req)
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?}, {what}: zero bytes are not taken"));
+                assert_ne!(
+                    status.code(),
+                    Code::ResourceExhausted,
+                    "{role:?}, {what}: {status:?}"
+                );
+            }
+        }
     }
 
     /// A worker reads a prepared control ahead of the request's media

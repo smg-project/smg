@@ -1,6 +1,6 @@
 //! What a host asks of the holder for the objects it builds: a host-local
-//! row's checks off, each row's overload thresholds, and its document's
-//! overload switch.
+//! row's checks off, each row's overload thresholds, its document's
+//! overload switch, and its own names for models.
 
 use super::*;
 
@@ -346,7 +346,7 @@ fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
         let registry = Arc::clone(replica.objects.registry());
         replica.objects = Arc::new(Objects::new(registry).with_overload_thresholds(defaults));
         let row = replica.write(facts(A, 1));
-        let before = replica.store.get(row).expect("the row");
+        let before = replica.store.row(row).expect("the row");
         assert_eq!(before.status, WorkerStatus::Pending);
         // The driver's move, with no word to the table.
         replica.at(A).set_status(ObjectStatus::Ready);
@@ -356,7 +356,7 @@ fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
             .objects
             .state_overload_switch(store, false, &|| leads);
         assert_eq!(laid, 1);
-        let after = replica.store.get(row).expect("the row");
+        let after = replica.store.row(row).expect("the row");
         let object = replica.at(A).status();
         if leads {
             assert_eq!(after.status, WorkerStatus::Ready, "the table is told");
@@ -529,4 +529,84 @@ fn an_external_rows_object_states_no_default_threshold() {
     assert_eq!(stated(F), none, "in any spelling of the name");
     assert_eq!(stated(C), defaults, "an engine's row takes the default");
     assert_eq!(stated(E), defaults, "one that names its runtime too");
+}
+
+/// A host that names models itself hands the holder its aliases, an alias
+/// to its model. A card built from a row then carries the aliases that
+/// name its model, as a registration on that host adds them: the registry
+/// answers a lookup under the alias with the model's workers, over a
+/// lay-again too. An alias of a model no row names reaches no card. A
+/// holder that was handed none builds each card with no alias.
+#[test]
+fn an_objects_card_carries_the_hosts_aliases_for_its_model() {
+    let aliases = HashMap::from([
+        ("an-alias".to_string(), "m".to_string()),
+        ("another".to_string(), "a-model-no-row-names".to_string()),
+    ]);
+    let mut naming = Replica::new();
+    let registry = Arc::clone(naming.objects.registry());
+    naming.objects = Arc::new(Objects::new(registry).with_model_aliases(aliases));
+    for (replica, asked) in [(Replica::new(), false), (naming, true)] {
+        let registry = replica.objects.registry();
+        let found = |name: &str| registry.get_by_model(name).len();
+        let carried = || {
+            let cards = replica.at(A).models();
+            cards
+                .into_iter()
+                .flat_map(|card| card.aliases)
+                .collect::<Vec<_>>()
+        };
+        let own = if asked {
+            vec!["an-alias".to_string()]
+        } else {
+            Vec::new()
+        };
+
+        replica.write(facts(A, 1));
+        assert_eq!(found("m"), 1, "the model's own name");
+        assert_eq!(carried(), own);
+        assert_eq!(found("an-alias"), usize::from(asked));
+        let resolved = registry.resolve_model_alias("an-alias");
+        assert_eq!(resolved.as_deref(), asked.then_some("m"));
+        assert_eq!(found("another"), 0, "an alias of a model no row names");
+
+        // The row's labels move: its object is laid again, with the alias.
+        replica.write(labelled(A, 1, "gold"));
+        let labels = replica.at(A).metadata().spec.labels.clone();
+        assert_eq!(labels.get("tier").map(String::as_str), Some("gold"));
+        assert_eq!(carried(), own, "over a lay-again");
+        assert_eq!(found("an-alias"), usize::from(asked), "over a lay-again");
+    }
+}
+
+/// A lay-again builds a row's object by the holder's one builder, so its
+/// card carries the host's aliases again, and the registry answers under
+/// the alias across the replacement. Here the overload switch lays the
+/// row again: its object stated the host's default and states none now.
+#[test]
+fn a_lay_again_keeps_the_hosts_aliases_on_a_card() {
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let aliases = HashMap::from([("an-alias".to_string(), "m".to_string())]);
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    replica.objects = Arc::new(
+        Objects::new(registry)
+            .with_overload_thresholds(defaults)
+            .with_model_aliases(aliases),
+    );
+    replica.write(facts(A, 1));
+    assert_eq!(replica.at(A).metadata().overload, defaults);
+
+    assert_eq!(switch(&replica, false), 1, "the row's object is laid again");
+    let again = replica.at(A);
+    assert_eq!(again.metadata().overload, OverloadThresholds::default());
+    let carried = again.models().into_iter().flat_map(|card| card.aliases);
+    assert_eq!(carried.collect::<Vec<_>>(), ["an-alias"]);
+    let registry = replica.objects.registry();
+    assert_eq!(registry.get_by_model("an-alias").len(), 1);
+    let resolved = registry.resolve_model_alias("an-alias");
+    assert_eq!(resolved.as_deref(), Some("m"));
 }

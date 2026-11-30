@@ -395,7 +395,12 @@ impl Engine {
         // where the first partners' answer stands, and the test is asked
         // again where the second run needs it. Chosen behind the test, the
         // classes were chosen by value, and a pair under no rule paid 9
-        // instructions for it.
+        // instructions for it. A side run by its profile carries the
+        // profile's fold, which its run asks ahead of the stages where
+        // the fold is asked about a side ([`fold_side`]). A side that is
+        // placed reads no fold here: an assignment's pass reads its own
+        // ([`Self::assign`]).
+        let prefill_fold = || self.row_tests[usize::from(binding.profile)];
         let mut prefill =
             if self.places_side(entry, binding.profile, PairSide::Prefill, &prefill_facts) {
                 self.placed_prefill(
@@ -414,7 +419,7 @@ impl Engine {
                     binding.profile,
                     &prefill_facts,
                     pool,
-                    Set::side(prefills, None, Some(shown)),
+                    Set::side(prefills, None, Some(shown)).folded(prefill_fold()),
                     run_cx,
                     &mut scratch.single,
                 )
@@ -472,7 +477,7 @@ impl Engine {
                         binding.profile,
                         &prefill_facts,
                         pool,
-                        Set::side(prefills, None, Some(&scratch.classes)),
+                        Set::side(prefills, None, Some(&scratch.classes)).folded(prefill_fold()),
                         run_cx,
                         &mut scratch.single,
                     )
@@ -742,12 +747,15 @@ impl Engine {
                         scratch,
                     )
                 } else {
+                    // The partners carry the decode profile's fold, as
+                    // the prefill side carries its own.
+                    let fold = self.row_tests[usize::from(decode_index)];
                     run_profile(
                         decode_profile,
                         decode_index,
                         &decode_facts,
                         pool,
-                        partners,
+                        partners.folded(fold),
                         decode_cx,
                         &mut scratch.decode,
                     )
@@ -1688,12 +1696,16 @@ impl Engine {
                 scratch,
             )
         } else {
+            // The partners carry the profile's fold, as a decode side of
+            // a pair's first decision does: the run asks it ahead of the
+            // stages where the fold is asked about a side.
+            let fold = self.row_tests[usize::from(index)];
             run_side(
                 profile,
                 index,
                 &decode_facts,
                 pool,
-                partners,
+                partners.folded(fold),
                 decode_cx,
                 &mut scratch.decode,
                 first_decode.filter(|_| keeps_its_first(profile)),

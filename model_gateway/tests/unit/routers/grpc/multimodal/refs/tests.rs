@@ -1197,14 +1197,14 @@ fn a_hinted_plan_carries_the_requests_video_rate_on_each_clip_without_one() {
         hinted_video("https://a/2.mp4", Some(1.0), None),
         hinted_video("https://a/3.mp4", None, None),
     ])
-    .with_request_words(|| Some(2.0), || (None, None));
+    .with_request_words(|| (Some(2.0), None), || (None, None));
     let refs = assemble_media_refs(&hinted).expect("assembles");
     let rates: Vec<Option<f64>> = refs.items.iter().map(|item| item.fps).collect();
     assert_eq!(rates, [None, Some(2.0), Some(1.0), Some(2.0)]);
     assert_eq!(refs.items[1].max_long_side_pixel, Some(1008));
 
     let unhinted = plan(vec![hinted_video("https://a/3.mp4", None, None)])
-        .with_request_words(|| Some(2.0), || (None, None));
+        .with_request_words(|| (Some(2.0), None), || (None, None));
     let refs = assemble_media_refs(&unhinted).expect("assembles");
     assert!(
         !refs.items[0].has_item_hints(),

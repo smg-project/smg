@@ -116,6 +116,35 @@ pub struct DerivedKeys<'a> {
     pub ring_position: Option<u64>,
 }
 
+impl<'a> DerivedKeys<'a> {
+    /// The keys of a request that carries the routing key `key`: no
+    /// client's key is read beside one. `ring_position` is where the key's
+    /// text stands on the ring its caller lends, none where none is lent.
+    pub(crate) const fn keyed(key: DerivedKey<'a>, ring_position: Option<u64>) -> Self {
+        Self {
+            session: Some(key),
+            client_key: 0,
+            ring_position,
+        }
+    }
+
+    /// The keys of a request that carries no routing key, by `client`,
+    /// its client's value as [`KeySources::client`] answered it: none for
+    /// a request that carries neither. `place` is asked where that
+    /// value's text stands on the ring the request's caller lends, and is
+    /// not asked for a request with no such value.
+    pub(crate) fn of_client(
+        client: Option<&'a str>,
+        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
+    ) -> Self {
+        Self {
+            session: None,
+            client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
+            ring_position: client.and_then(|value| place(value, None)),
+        }
+    }
+}
+
 impl KeySources {
     /// The sources of `binding`: its `routing_key` block, or the headers of
     /// its sessions rule where the rule names them. `None` where the
@@ -207,8 +236,12 @@ impl KeySources {
     }
 
     /// [`Self::derive`], with the key's text as its source handed it: the
-    /// text a lent ring places the request by.
-    fn session<'a>(
+    /// text a lent ring places the request by. A maker that is asked ahead
+    /// of its request's making whether the request states a key asks it
+    /// here, and keeps what it was answered for that making
+    /// ([`Self::derive_keys_from`], [`DerivedKeys::keyed`]): the one rule
+    /// says the key both times.
+    pub(crate) fn session<'a>(
         &self,
         header: &impl Fn(&str) -> Option<&'a [u8]>,
         rid: Option<&'a str>,
@@ -265,8 +298,12 @@ impl KeySources {
     }
 
     /// The value [`Self::derive_client`] takes the client's key of, where
-    /// it can be handed: visible ASCII, and so text.
-    fn client<'a>(&self, header: &impl Fn(&str) -> Option<&'a [u8]>) -> Option<&'a str> {
+    /// it can be handed: visible ASCII, and so text. A maker that is
+    /// asked ahead of its request's making whether the request states a
+    /// client's value asks it here, and keeps what it was answered for
+    /// that making ([`DerivedKeys::of_client`]): the one rule says the
+    /// value both times.
+    pub(crate) fn client<'a>(&self, header: &impl Fn(&str) -> Option<&'a [u8]>) -> Option<&'a str> {
         let mut clients = self.sources.iter().filter(|source| source.client);
         text(clients.find_map(|source| header(source.header?))?)
     }
@@ -326,20 +363,24 @@ impl KeySources {
         rid: Option<&'a str>,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
-        match self.session(&header, rid) {
-            Some((key, text)) => DerivedKeys {
-                session: Some(key),
-                client_key: 0,
-                ring_position: place(text, Some(key.source)),
-            },
-            None => {
-                let client = self.client(&header);
-                DerivedKeys {
-                    session: None,
-                    client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
-                    ring_position: client.and_then(|value| place(value, None)),
-                }
-            }
+        let session = self.session(&header, rid);
+        self.derive_keys_from(session, header, place)
+    }
+
+    /// [`Self::derive_keys_by`] behind the request's routing key, which
+    /// `session` hands as [`Self::session`] answered it for the same
+    /// request: the sources of the key are read no second time. The
+    /// client's sources are read here, where the request carries no
+    /// routing key.
+    pub(crate) fn derive_keys_from<'a>(
+        &self,
+        session: Option<(DerivedKey<'a>, &'a str)>,
+        header: impl Fn(&str) -> Option<&'a [u8]>,
+        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
+    ) -> DerivedKeys<'a> {
+        match session {
+            Some((key, text)) => DerivedKeys::keyed(key, place(text, Some(key.source))),
+            None => DerivedKeys::of_client(self.client(&header), place),
         }
     }
 }

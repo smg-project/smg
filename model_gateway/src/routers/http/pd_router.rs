@@ -171,7 +171,8 @@ struct PdLoadGuards {
 /// dispatch at that call and the decode's end where that guard is dropped. A
 /// decode that is never sent (its prefill failed, the request was refused on
 /// the way) is dropped whole: its worker is counted no more, and the engine
-/// hears its side of the pair released.
+/// hears its side of the pair released. Of a pair the engine is owed nothing
+/// of, it hears none of the three.
 struct DecodeAhead {
     guard: WorkerLoadGuard,
     answer: Placed,
@@ -2990,6 +2991,7 @@ impl PDRouter {
                 guard: decode_guard,
                 headers: response_headers,
                 mode: ChunkMode::Hook(hook),
+                usage: None,
             },
         )
     }

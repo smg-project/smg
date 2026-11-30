@@ -329,6 +329,7 @@ fn a_block_of_an_encode_offer_is_the_rows_whole_and_one_left_out_keeps_the_rows(
         consumer: true,
         connector: "connector-a".to_owned(),
         references: true,
+        contract: "contract-a".to_owned(),
     };
     let held = EncodeOffer {
         handoff: EncodeHandoff::Push,
@@ -336,6 +337,7 @@ fn a_block_of_an_encode_offer_is_the_rows_whole_and_one_left_out_keeps_the_rows(
         consumer: true,
         connector: Some("connector-a".to_owned()),
         references: true,
+        contract: Some("contract-a".to_owned()),
     };
     assert_eq!(stated(&spec(), None), Ok(EncodeOffer::default()));
     assert_eq!(stated(&with(every.clone()), None), Ok(held.clone()));
@@ -390,9 +392,24 @@ fn a_block_of_an_encode_offer_is_the_rows_whole_and_one_left_out_keeps_the_rows(
         read(&text(ROW_BYTES)).map_err(|refused| refused.path),
         Err("spec")
     );
+    // A registration's contract is the store's text too, read past the
+    // blanks around it, and a blank one states none.
+    let under = |contract: &str| proto::EncodeOffer {
+        handoff: proto::EncodeHandoff::PreparedInput as i32,
+        contract: contract.to_owned(),
+        ..Default::default()
+    };
+    let read = |contract: &str| stated(&with(under(contract)), None);
+    let prepared = |contract: Option<&str>| EncodeOffer {
+        handoff: EncodeHandoff::PreparedInput,
+        contract: contract.map(str::to_owned),
+        ..EncodeOffer::default()
+    };
+    assert_eq!(read("  contract b\t"), Ok(prepared(Some("contract b"))));
+    assert_eq!(read(" \t "), Ok(prepared(None)));
     // A form this build does not know is refused by its path.
     let unknown = proto::EncodeOffer {
-        handoff: 3,
+        handoff: 4,
         ..every.clone()
     };
     let Refused { path, why } = stated(&with(unknown), None).expect_err("the form is refused");

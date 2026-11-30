@@ -693,6 +693,10 @@ async fn a_restored_standby_reads_synced_once_it_applied_what_was_written_during
                 part.head_seq = head;
                 opened.says(part).await;
             }
+            // The standby acknowledges the restore, at the snapshot's
+            // place.
+            let restored = Frame::Ack(proto::ReplicationAck { seq: place.seq });
+            assert_eq!(opened.frame().await, Some(restored));
             if tail {
                 opened.says(batch_of(&written, head)).await;
                 let ack = Frame::Ack(proto::ReplicationAck { seq: head });
@@ -765,6 +769,9 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
         for part in &parts {
             opened.says(part.clone()).await;
         }
+        // The standby acknowledges the restore, at the snapshot's place.
+        let restored = Frame::Ack(proto::ReplicationAck { seq: place.seq });
+        assert_eq!(opened.frame().await, Some(restored));
         // The log from the snapshot's place, on the same stream: the
         // standby applies it there and acknowledges it.
         leader.0.upsert(facts("http://c:8000", 1));

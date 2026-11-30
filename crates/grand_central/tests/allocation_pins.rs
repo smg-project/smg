@@ -48,9 +48,8 @@ use smg_grand_central::{
     },
     stages::Lifecycle,
     store::{
-        identity, GatewayId, Hand, HealthSink, LeaseRecord, LeaseState, LeasesStore,
-        MembershipChange, MemoryStore, PickRecord, Position, Registrant, WorkerFacts, WorkerRow,
-        WorkerStatus, WorkersStore,
+        identity, GatewayId, Hand, LeaseRecord, LeaseState, MembershipChange, MemoryStore,
+        PickRecord, Position, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
     },
     tracking::{Dispatch, Lease, LeaseId, Outcome, Said, Side, TransportClass},
 };
@@ -646,7 +645,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             ..WorkerFacts::default()
         });
         let id = row.id;
-        let epoch = WorkersStore::epoch(&store) + 1;
+        let epoch = MemoryStore::epoch(&store) + 1;
         let registered = MembershipChange::Registered { id };
         store.follow(Position::default(), epoch, registered, Some(row));
         store.publish_now();
@@ -656,7 +655,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             to: WorkerStatus::Ready,
         };
         store.follow(Position::default(), epoch + 1, ready, None);
-        let landed = WorkersStore::epoch(&store);
+        let landed = MemoryStore::epoch(&store);
         assert_eq!(landed, epoch + 1, "the member's two writes landed");
         id
     };
@@ -687,7 +686,7 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
         let began = Instant::now();
         let gateway = GatewayId(7);
         let hand = Hand::new(gateway);
-        let term = LeasesStore::term(&store);
+        let term = MemoryStore::term(&store);
         let life = |request: u32| {
             let now = began + STEP * request;
             let worker = ids[request as usize % n];
@@ -763,13 +762,13 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
             // The row is stated ahead of the count: the count holds the
             // store's write and the build it owes.
             let row = row_of(facts);
-            let epoch = WorkersStore::epoch(&store) + 1;
+            let epoch = MemoryStore::epoch(&store) + 1;
             let registered = MembershipChange::Registered { id: row.id };
             let counted = allocations_during(|| {
                 store.follow(Position::default(), epoch, registered, Some(row));
                 store.publish_now();
             });
-            let landed = WorkersStore::epoch(&store);
+            let landed = MemoryStore::epoch(&store);
             assert_eq!(landed, epoch, "the registration landed");
             counted.1
         };
@@ -808,9 +807,9 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
     // Each membership write is a decided change the store takes
     // ([`MemoryStore::follow`]), at the epoch it steps to.
     let follow = |change: MembershipChange, row: Option<WorkerRow>| {
-        let epoch = WorkersStore::epoch(&store) + 1;
+        let epoch = MemoryStore::epoch(&store) + 1;
         store.follow(Position::default(), epoch, change, row);
-        let landed = WorkersStore::epoch(&store);
+        let landed = MemoryStore::epoch(&store);
         assert_eq!(landed, epoch, "the store took {change:?}");
     };
     let write = |kind: usize, turn: usize| match kind {
@@ -1039,9 +1038,11 @@ mod in_process {
     /// under a stage that takes every word of a lease the pick is leased on
     /// both roads, and the decision with its lease, the take, the dispatch
     /// and the completion are each told where they are said. A pair holds
-    /// one guard for its two sides, under either document: the call that
-    /// places it allocates that guard, and its two dispatches and its two
-    /// ends allocate nothing. Each request is counted alone, so a second
+    /// one guard for its two sides under a document that takes a word of a
+    /// lease: the call that places it allocates that guard, and its two
+    /// dispatches and its two ends allocate nothing. Under the stock pair
+    /// document a pair holds no lease and allocates nothing, as a single
+    /// request does. Each request is counted alone, so a second
     /// allocation of any one fails. Its frees are counted beside: a guard
     /// is freed once, at its request's end, on the thread that held it.
     #[test]
@@ -1118,9 +1119,10 @@ mod in_process {
                 &Open,
             );
             let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
+            let guards = usize::from(hears);
             let serve = || {
                 let mut placement = engine.place(&request).expect("a pair of the lists");
-                assert!(placement.owes_events(), "a pair's pick is leased");
+                assert_eq!(placement.owes_events(), hears, "a pair's lease");
                 placement.sent(Side::Prefill);
                 placement.sent(Side::Decode);
                 placement.ended(Side::Prefill, ok());
@@ -1132,7 +1134,7 @@ mod in_process {
                 let freed = frees();
                 let ((), allocations) = allocations_during(serve);
                 let counted = (allocations, frees() - freed);
-                assert_eq!(counted, (1, 1), "hears {hears}: a held pair's guard");
+                assert_eq!(counted, (guards, guards), "hears {hears}: a held pair");
             }
             // Each side's issue is told once, and none is released.
             let after = told.read();
@@ -1254,7 +1256,8 @@ mod in_process {
     fn each_alone(host: &LendsMap, mut work: impl FnMut()) -> Vec<usize> {
         let counted = (0..256).filter_map(|_| between_tables(host, &mut work).1);
         let counted: Vec<usize> = counted.collect();
-        assert!(counted.len() >= 192, "a table's read fell into most runs");
+        let bound = "a table's read fell into more than 64 of 256 runs";
+        assert!(counted.len() >= 192, "{bound}");
         counted
     }
 
@@ -1414,6 +1417,9 @@ mod in_process {
     /// share: a handle is empty, and its report is told to nobody. Under a
     /// stage that takes an end each side allocates once more, for what it
     /// shares with its handles, and the stage hears each reported end.
+    /// Under a document that takes no word of a lease a pair holds none:
+    /// the same code of its host runs, its two sides share no value, and
+    /// nothing is allocated.
     #[test]
     fn a_side_allocates_nothing_for_an_end_no_stage_takes() {
         let no_end = EventSet::NONE.with(EventKind::Dispatched);
@@ -1421,6 +1427,40 @@ mod in_process {
             let end = side.side_end();
             assert_eq!(end.is_empty(), empty);
             end.reported(Outcome::reported(200, TransportClass::Ok));
+        };
+        // What the two sides of 256 pairs allocate under `engine`: the one
+        // code of a host that sends a pair by its sides, under each document.
+        let pairs = |engine: &'static InProcess, empty: bool| -> usize {
+            let prefills: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://prefill:9000", WorkerType::Prefill)]);
+            let decodes: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://decode:9000", WorkerType::Decode)]);
+            let (prefill_cell, decode_cell) = (ListCell::default(), ListCell::default());
+            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+            let lists = PairLists::of(
+                LentList::of(&prefills, &prefill_cell),
+                LentList::of(&decodes, &decode_cell),
+                &classes,
+                &Open,
+            );
+            let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
+            let serve = || {
+                let placement = engine.place(&request).expect("a pair of the lists");
+                let placement = placement.kept();
+                let ((), allocations) = allocations_during(|| {
+                    let (mut prefill, decode) = placement.sides();
+                    let mut decode = decode.expect("a pair's decode side");
+                    prefill.sent();
+                    decode.sent();
+                    report(&prefill, empty);
+                    report(&decode, empty);
+                });
+                allocations
+            };
+            for _ in 0..16 {
+                serve();
+            }
+            (0..256).map(|_| serve()).sum()
         };
         for (takes, a_side) in [(no_end, 0), (EventSet::LEASE, 1)] {
             let empty = a_side == 0;
@@ -1460,38 +1500,12 @@ mod in_process {
             let document = PolicySpec::pair_presets("round_robin", "round_robin");
             let document = document.expect("the pair presets");
             let engine = engine_under(document, "decode", Some((&told, takes)));
-            let prefills: Arc<[Arc<dyn Worker>]> =
-                Arc::from([typed("grpc://prefill:9000", WorkerType::Prefill)]);
-            let decodes: Arc<[Arc<dyn Worker>]> =
-                Arc::from([typed("grpc://decode:9000", WorkerType::Decode)]);
-            let (prefill_cell, decode_cell) = (ListCell::default(), ListCell::default());
-            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
-            let lists = PairLists::of(
-                LentList::of(&prefills, &prefill_cell),
-                LentList::of(&decodes, &decode_cell),
-                &classes,
-                &Open,
-            );
-            let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
-            let serve = || {
-                let placement = engine.place(&request).expect("a pair of the lists");
-                let placement = placement.kept();
-                let ((), allocations) = allocations_during(|| {
-                    let (mut prefill, decode) = placement.sides();
-                    let mut decode = decode.expect("a pair's decode side");
-                    prefill.sent();
-                    decode.sent();
-                    report(&prefill, empty);
-                    report(&decode, empty);
-                });
-                allocations
-            };
-            for _ in 0..16 {
-                serve();
-            }
-            let allocations: usize = (0..256).map(|_| serve()).sum();
+            let allocations = pairs(engine, empty);
             assert_eq!(allocations, 256 * (1 + 2 * a_side), "a pair's two sides");
         }
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        let engine = engine_under(document.expect("the pair presets"), "decode", None);
+        assert_eq!(pairs(engine, true), 0, "a pair that holds no lease");
     }
 }
 

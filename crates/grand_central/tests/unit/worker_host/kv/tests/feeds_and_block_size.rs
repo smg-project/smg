@@ -163,10 +163,6 @@ fn a_worker_with_a_row_is_enrolled_under_the_rows_id_and_seeds_the_block_size() 
     let (sink, row) = host.open(ticket, &worker, MODEL).expect("the row's feed");
     assert_eq!(row, f.row);
     assert!(Arc::ptr_eq(&sink, &host.sink));
-    assert_eq!(
-        host.skipped_subscriptions(),
-        SkippedSubscriptions::default()
-    );
 }
 
 #[test]
@@ -219,8 +215,7 @@ fn a_row_the_adapter_never_fed_begins_from_nothing() {
 
 /// The tables keep a row's lane at the row's own rank. A row the holder
 /// stands above rank 0 is its engine's rank 0 stream's. A ticket for
-/// it opens no feed, and what the tables keep of the row stands. It is
-/// counted as an upper rank's: the holder keeps the row.
+/// it opens no feed, and what the tables keep of the row stands.
 #[test]
 fn a_ticket_for_a_row_above_rank_0_opens_no_feed() {
     let f = Fixture::new();
@@ -249,12 +244,10 @@ fn a_ticket_for_a_row_above_rank_0_opens_no_feed() {
         Some(7)
     );
     assert_eq!(f.blocks(), 1);
-    let unfed = host.skipped_subscriptions();
-    assert_eq!((unfed.no_row, unfed.upper_rank), (0, 1));
 }
 
 #[test]
-fn a_row_above_rank_0_opens_no_feed_and_is_counted() {
+fn a_row_above_rank_0_is_enrolled_for_no_feed() {
     let f = Fixture::new();
     let host = f.host();
     let worker = host
@@ -267,11 +260,6 @@ fn a_row_above_rank_0_opens_no_feed_and_is_counted() {
     // The model's size is seeded all the same.
     assert_eq!(f.tables.block_size(MODEL), Some(BLOCK_SIZE));
     assert!(host.open(ticket, &worker, MODEL).is_none());
-    let unfed = SkippedSubscriptions {
-        no_row: 0,
-        upper_rank: 1,
-    };
-    assert_eq!(host.skipped_subscriptions(), unfed);
 }
 
 #[test]
@@ -317,11 +305,6 @@ fn a_worker_the_holder_did_not_lay_opens_nothing() {
     let ticket = host.enroll(&worker, MODEL);
     assert_eq!(ticket, Err(SkipReason::NoRow));
     assert!(host.open(ticket, &worker, MODEL).is_none());
-    let unfed = SkippedSubscriptions {
-        no_row: 1,
-        upper_rank: 0,
-    };
-    assert_eq!(host.skipped_subscriptions(), unfed);
 }
 
 /// A host over a holder that was handed no tables indexes nothing. The

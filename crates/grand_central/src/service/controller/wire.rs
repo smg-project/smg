@@ -53,6 +53,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::gateways::SpecAnswer;
 use crate::{
     document::{
         operator::{Document, NeedsRow, Status},
@@ -930,8 +931,9 @@ pub(super) fn millis(duration: Duration) -> u32 {
 /// own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered under a
 /// later term names a lease an earlier one minted. The decide call issues
 /// one kind of lease, a credit: on a single request's target, or on each
-/// side of a pair under one id.
-fn lease(lease: &Lease, left: Duration) -> proto::Lease {
+/// side of a pair under one id. A snapshot's row of a lease on file tells
+/// it by this too.
+pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     let side = match lease.side {
         Side::Single => proto::Side::Single,
         Side::Prefill => proto::Side::Prefill,
@@ -1062,24 +1064,43 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
     }
 }
 
+/// A gateway's answer to a pushed policy spec as the spec read call lists
+/// it: the gateway by its subject, and the answer as its session kept it.
+pub(super) fn ack_row((gateway_id, answer): (String, SpecAnswer)) -> proto::GatewayAckRow {
+    proto::GatewayAckRow {
+        gateway_id,
+        generation: answer.generation,
+        accepted: answer.accepted,
+        error: answer.error,
+    }
+}
+
+/// The source's document as a push carries it, to a gateway's session and
+/// in a standby's event: the source's bytes in the form it wrote them,
+/// under the door's number and digest. No needs are told.
+pub(super) fn spec_push(document: Document) -> proto::SpecPush {
+    proto::SpecPush {
+        generation: document.generation,
+        digest: document.digest.to_string(),
+        document: document.document,
+        format: document.format.as_str().to_owned(),
+        needs: None,
+    }
+}
+
 /// The source's document and its status as a standby is sent them.
 pub(super) fn generation_event(document: Document) -> proto::GenerationEvent {
-    let digest = document.digest.to_string();
+    let applied = unix_micros(document.applied);
+    let push = spec_push(document);
     proto::GenerationEvent {
         status: Some(proto::SpecStatus {
-            generation: document.generation,
-            digest: digest.clone(),
-            applied_unix_micros: unix_micros(document.applied),
+            generation: push.generation,
+            digest: push.digest.clone(),
+            applied_unix_micros: applied,
             mode: proto::ApplyMode::Enforce.into(),
             ..proto::SpecStatus::default()
         }),
-        document: Some(proto::SpecPush {
-            generation: document.generation,
-            digest,
-            document: document.document,
-            format: document.format.as_str().to_owned(),
-            needs: None,
-        }),
+        document: Some(push),
     }
 }
 

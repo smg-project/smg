@@ -227,6 +227,35 @@ pub enum CallSyntax {
     Shaped(&'static CallShape),
 }
 
+/// Whether calls of `syntax` are one JSON value each (the object is the call), so that a quoted
+/// spelling inside their arguments is a string's text under the JSON-answer option; the tagged,
+/// keyed, XML, pythonic, Gemma and shaped syntaxes carry their values otherwise. Every syntax is
+/// classed by name: a new one does not compile until it is. One classing for the table's own
+/// calls ([`Format::json_calls`]) and for the syntax an engine builds an assembler of.
+pub(crate) fn json_calls(syntax: Option<&CallSyntax>) -> bool {
+    match syntax {
+        None
+        | Some(
+            CallSyntax::Json
+            | CallSyntax::NamedJson(_)
+            | CallSyntax::NamedArguments { .. }
+            | CallSyntax::JsonList
+            | CallSyntax::JsonAlone(_)
+            | CallSyntax::ForcedArguments
+            | CallSyntax::ForcedList,
+        ) => true,
+        Some(
+            CallSyntax::Tagged(..)
+            | CallSyntax::Keyed(_)
+            | CallSyntax::Pythonic(_)
+            | CallSyntax::Xml
+            | CallSyntax::Attributed(_)
+            | CallSyntax::Gemma(_)
+            | CallSyntax::Shaped(_),
+        ) => false,
+    }
+}
+
 impl CallSyntax {
     /// The tags the syntax writes inside a call besides the table's terminals: the markers a
     /// grammar writes inside a call's region, which free text before a call may not write (the
@@ -397,6 +426,11 @@ pub struct Format {
     layout: Option<Box<Layout>>,
     /// How much whitespace the answer's JSON may hold between its tokens.
     answer_whitespace: Whitespace,
+    /// The syntax of the calls a reader of calls takes after this table
+    /// ([`Self::without_calls_as_written`]), where each is one JSON value: under the
+    /// JSON-answer option the engine names the bytes of a handed call's value with its
+    /// assembler.
+    handed_calls: Option<CallSyntax>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,6 +468,9 @@ struct State {
     /// malformed run of its own, as the table the variant was made of added none there (a
     /// thought's marker is the thought's text; a call's header is the call's to judge).
     remade: bool,
+    /// The state held a call of one JSON value that the variant hands on to a reader of calls
+    /// ([`Format::without_calls_as_written`]).
+    json_handed: bool,
 }
 
 /// What the replay of a prompt leaves ([`Format::replayed`]): the state the output starts in,
@@ -513,6 +550,7 @@ impl Format {
             marker_tokens: Vec::new(),
             layout: None,
             answer_whitespace: Whitespace::Free,
+            handed_calls: None,
         }
     }
 
@@ -581,6 +619,7 @@ impl Format {
             kept: false,
             closes_at_stop: false,
             remade: false,
+            json_handed: false,
         });
         self
     }
@@ -991,7 +1030,9 @@ impl Format {
     /// thought, an update and the answer come back as their bodies in the order the model wrote
     /// them, and a plain answer comes back bare. A call's marker reads as a call, or stays shown
     /// where [`Self::without_calls`] showed it: a call written with no tools declared comes back
-    /// behind those bodies as the invoke the model wrote. A table that starts in a framing state
+    /// behind those bodies as the invoke the model wrote. Where
+    /// [`Self::without_calls_as_written`] showed that frame, the thought's header is shown with
+    /// it. A table that starts in a framing state
     /// without that word (one compiled from a response template whose every field has an open)
     /// shows the tags of its thought as every other table does.
     /// A marker whose every row stays in a content state (Command's response tags) frames the
@@ -1013,8 +1054,13 @@ impl Format {
             .states
             .first()
             .is_some_and(|state| state.emits == Emits::Wrapper);
-        let framed =
-            self.addressed_messages && self.states.first().is_some_and(|state| state.framing);
+        // Where the message frame is handed on as written, the thought's opener is too: nothing
+        // is taken out of the text.
+        let mut frame = self.terminals.iter();
+        let written = frame.any(|terminal| terminal.frames_messages && terminal.shown);
+        let framed = !written
+            && self.addressed_messages
+            && self.states.first().is_some_and(|state| state.framing);
         let answers: Vec<usize> = self
             .transitions
             .iter()
@@ -1033,10 +1079,6 @@ impl Format {
             })
             .map(|row| row.on)
             .collect();
-        // Where the message frame is handed on as written, the thought's opener is too: nothing
-        // is taken out of the text.
-        let mut frame = self.terminals.iter();
-        let written = frame.any(|terminal| terminal.frames_messages && terminal.shown);
         for (index, terminal) in self.terminals.iter_mut().enumerate() {
             if !terminal.ignored
                 && !calls.contains(&index)
@@ -1133,8 +1175,23 @@ impl Format {
     /// thought, and the engine drops it with the thought, so the text handed on holds no
     /// opener the reader of calls would take for a name. The space between two messages stays
     /// the template's. With [`Self::without_reasoning`], whichever is made first, the thought's
-    /// opener is shown with the rest of the frame and every byte of the messages is content. A
-    /// table without the frame is its [`Self::without_calls`].
+    /// opener is shown with the rest of the frame and every byte of the messages is content.
+    /// Where the turn is a run of addressed messages (`Self::addressed_messages`: Muse Spark's,
+    /// which starts in the text between two messages), the markers with a row into or out of
+    /// that first state are the frame the same way, all but the thought's header: the header of
+    /// an answer and of an update, a call's invoke and its close, and the end of every message
+    /// but a call's closed whole (the thought's too, and the end that cuts a call) are shown, so
+    /// the reader of calls finds the answer, an update and each call apart; the text between the
+    /// messages, a call's ` to=NAME<|message|>` header and what follows its close in it, stays
+    /// the template's, dropped. A
+    /// table without the frame is its [`Self::without_calls`] but for one thing: under the
+    /// JSON-answer option ([`Engine::reads_json_answer`](crate::Engine::reads_json_answer)) the
+    /// engine reads the quote state in a call of one JSON value this variant hands on, over the
+    /// bytes the table's own assembler names as the value: a spelling quoted inside its
+    /// arguments is the arguments' text and the call is handed on whole, and a quote in its
+    /// header, between calls or behind the value moves nothing, as in the table. Made of a
+    /// [`Self::without_calls`] variant, which keeps no word of the calls' syntax, it flags no
+    /// state: a marker quoted inside a call's arguments moves it as it moves that variant.
     #[must_use]
     pub fn without_calls_as_written(self) -> Self {
         let reasons = |state: usize| self.emits(state) == Emits::Reasoning;
@@ -1142,15 +1199,36 @@ impl Format {
             let mut rows = self.transitions.iter();
             rows.any(|row| row.on == on && !reasons(row.from) && reasons(row.to))
         };
+        let addressed =
+            self.addressed_messages && self.states.first().is_some_and(|state| state.framing);
         let frame: Vec<usize> = self
-            .message_framing()
-            .into_iter()
+            .transitions
+            .iter()
+            .filter(|row| addressed && (row.from == 0 || row.to == 0))
+            .map(|row| row.on)
+            .chain(self.message_framing())
             .filter(|&on| !thinks(on))
+            .collect();
+        // No marker, nothing that reads the quote state: such a table flags no state. A variant
+        // this one is made of has no calls left and keeps what it flagged.
+        let json = self
+            .calls
+            .filter(|_| self.json_calls() && !self.terminals.is_empty())
+            .or(self.handed_calls);
+        let handed: Vec<bool> = self
+            .states
+            .iter()
+            .map(|state| state.json_handed || (json.is_some() && state.emits == Emits::Arguments))
             .collect();
         let mut kept = self.without_calls();
         for on in frame {
             kept.terminals[on].shown = true;
+            kept.terminals[on].frames_messages = true;
         }
+        for (state, handed) in kept.states.iter_mut().zip(handed) {
+            state.json_handed = handed;
+        }
+        kept.handed_calls = json;
         kept
     }
 
@@ -1197,6 +1275,7 @@ impl Format {
             kept: false,
             closes_at_stop: false,
             remade: false,
+            json_handed: false,
         }];
         // Where each state of the table stands in the variant: a thought's state after the
         // arguments state, in the table's order, every other state at the arguments state.
@@ -2025,6 +2104,24 @@ impl Format {
     /// counted none: a thought's marker is the thought's text, a call's header the call's.
     pub(crate) fn is_remade(&self, index: usize) -> bool {
         self.states[index].remade
+    }
+
+    /// Whether state `index` held a call of one JSON value that the variant hands on
+    /// ([`Self::without_calls_as_written`]): under the JSON-answer option the engine reads the
+    /// quote state there, as it does in the table's call.
+    pub(crate) fn hands_on_json(&self, index: usize) -> bool {
+        self.states[index].json_handed
+    }
+
+    /// The syntax of the JSON calls the variant hands on
+    /// ([`Self::without_calls_as_written`]), if it hands any on.
+    pub(crate) fn handed_calls(&self) -> Option<CallSyntax> {
+        self.handed_calls
+    }
+
+    /// Whether the table's calls are one JSON value each ([`json_calls`]).
+    pub(crate) fn json_calls(&self) -> bool {
+        json_calls(self.calls.as_ref())
     }
 
     /// What every table must hold before an engine runs it: a state to start in, which does not

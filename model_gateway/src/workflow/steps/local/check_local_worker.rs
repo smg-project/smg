@@ -25,8 +25,8 @@ use crate::{
                 mm_settings, pool_processes_media_refs, registration_lacks_media_processing,
             },
             regular::symphony::{
-                check_names, labels_select_nothing, set_aside_by_the_registry, table_label_read,
-                tables_by_alias, ByAlias,
+                check_names, labels_select_nothing, read_over_by_the_mark,
+                set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias,
             },
             utils::{ModelNames, Names},
             zmq_client::zmq_handshake_address,
@@ -86,6 +86,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         );
 
         let flags = Names {
+            table: None,
             tool: app_context.router_config.tool_call_parser.clone(),
             reasoning: app_context.router_config.reasoning_parser.clone(),
         };
@@ -93,6 +94,16 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             &model_card,
             &config.url,
             app_context.router_config.parser,
+            &flags,
+            &app_context.worker_registry,
+        ) {
+            warn!(model = %model_card.id, worker = %Endpoint::redacted_str(&config.url), "{message}");
+        }
+        if let Some(message) = mark_reads_over_the_names(
+            &model_card,
+            &config.url,
+            app_context.router_config.parser,
+            *connection_mode,
             &flags,
             &app_context.worker_registry,
         ) {
@@ -269,14 +280,20 @@ pub(super) fn validate_parser_overrides(
 /// The overrides creation resolved from the worker's card and labels.
 fn card_names(card: &ModelCard) -> Names {
     Names {
+        table: symphony::formats::table_for_card(
+            &card.architectures,
+            card.hf_model_type.as_deref(),
+            &card.id,
+        ),
         tool: card.tool_parser.clone(),
         reasoning: card.reasoning_parser.clone(),
     }
 }
 
 /// Under `--parser symphony`, the table whose failure classes the registration step publishes at
-/// zero for a gRPC or ZMQ worker of `card`'s model, as this worker's labels and the gateway's flags
-/// select it, so `failed`, `malformed` and the rest exist before the first such output
+/// zero for a gRPC or ZMQ worker of `card`'s model, as the table this worker's card marks, its
+/// labels and the gateway's flags select it, so `failed`, `malformed` and the rest exist before
+/// the first such output
 /// (`regular::symphony::telemetry::init_table_series`, called once the worker is in the registry).
 /// Every worker of a model resolves one (a later worker whose labels select another table brings
 /// that table's series; publishing a table again sets nothing). An HTTP worker resolves none: only
@@ -311,7 +328,8 @@ fn symphony_table_of(
 /// (`regular::symphony::names::reads`). When that name selects another table than the registry's,
 /// the registration of the model's first worker says so: `Some(message)` while no worker of the
 /// model is registered, naming the model, both tables and the one used; `None` for the model's
-/// later workers, a worker whose labels select a reader, a model the registry does not know, flags
+/// later workers, a worker whose labels select a reader or whose card marks a table
+/// ([`mark_reads_over_the_names`]), a model the registry does not know, flags
 /// that read first, select nothing or name the registry's own table, and the legacy parser
 /// choice. Workers of one model registering at the same moment may each say it, as the override
 /// check above may: the registry gains the worker a step later.
@@ -338,6 +356,65 @@ fn registry_reads_over_the_flags(
         card.id,
         Endpoint::redacted_str(worker_url),
         flags.reasoning.as_deref().unwrap_or_default(),
+    ))
+}
+
+/// Under `--parser symphony`, the table the facts of a gRPC or ZMQ worker's card mark
+/// (`symphony::formats::table_for_card`) reads the model ahead of every parser name
+/// (`regular::symphony::names::read_over_by_the_mark`): a name of the worker's card or a flag of
+/// the gateway that is set and does not select that table is not asked for the model. The
+/// registration says so: `Some(message)` naming the model, the table and each name not asked, the
+/// worker's own at every worker that carries them and the gateway's flags, which every model
+/// shares, while no worker of the model is registered. `None` for a card that marks no table,
+/// names that select the marked table, no name at all, an HTTP worker and the legacy parser
+/// choice.
+fn mark_reads_over_the_names(
+    card: &ModelCard,
+    worker_url: &str,
+    parser: ParserChoice,
+    connection_mode: ConnectionMode,
+    flags: &Names,
+    registry: &WorkerRegistry,
+) -> Option<String> {
+    if parser != ParserChoice::Symphony || connection_mode == ConnectionMode::Http {
+        return None;
+    }
+    let labels = card_names(card);
+    let table = labels.table?;
+    let set = |names: &Names, tool: &str, reasoning: &str| {
+        [
+            (tool, names.tool.as_deref()),
+            (reasoning, names.reasoning.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(what, name)| name.map(|name| format!("{what} '{name}'")))
+        .collect::<Vec<_>>()
+    };
+    let mut not_asked = Vec::new();
+    if read_over_by_the_mark(&labels, table) {
+        not_asked.extend(set(
+            &labels,
+            "the worker's tool_parser",
+            "the worker's reasoning_parser",
+        ));
+    }
+    if read_over_by_the_mark(flags, table) && registry.get_by_model(&card.id).is_empty() {
+        not_asked.extend(set(
+            flags,
+            "the gateway's --tool-call-parser",
+            "the gateway's --reasoning-parser",
+        ));
+    }
+    if not_asked.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the table '{}', which the card of model '{}' marks, reads the model for worker {} ahead \
+         of every parser name; not asked for it: {}",
+        table.name(),
+        card.id,
+        Endpoint::redacted_str(worker_url),
+        not_asked.join(", "),
     ))
 }
 

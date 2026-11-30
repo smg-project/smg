@@ -33,6 +33,14 @@ pub(crate) struct MediaPlan {
     /// model's. It is no part's own rate, so it decides nothing about where
     /// the media is processed.
     request_video_fps: Option<f64>,
+    /// The count of frames the request states for sampling its video clips:
+    /// in the gateway's own pipeline it lowers the frame budget in force for
+    /// this plan's clips (the engine start's, else the family's own) under
+    /// [`llm_multimodal::FrameSampling::UpTo`], and changes nothing where it
+    /// is at or above that budget or under another placement. Like the rate
+    /// it is no part's own word; sixteen bits hold it, so the plan is no
+    /// larger with it.
+    request_video_frames: Option<NonZeroU16>,
     /// The long-side caps the request states for its image and video parts
     /// that name none (the image cap, then the clip cap), for the gateway's
     /// own pipeline. They are no part's own cap, so they decide nothing about
@@ -57,6 +65,7 @@ impl Default for MediaPlan {
             modalities: Vec::new(),
             counts: HashMap::new(),
             request_video_fps: None,
+            request_video_frames: None,
             request_long_sides: (None, None),
             language_model_reads_grids: true,
         }
@@ -93,15 +102,16 @@ impl MediaPlan {
         plan
     }
 
-    /// Carry what the request states for the gateway's own pipeline: `rate`,
-    /// the rate for sampling its video clips, read only for a plan that holds
-    /// a video part, and `caps`, the long-side caps for its image and video
-    /// parts that name none (the image cap, then the clip cap), read only for
-    /// a plan that holds an image or a video part. One pass over the plan's
-    /// modalities answers both; a cap that sixteen bits do not hold is none.
+    /// Carry what the request states for the gateway's own pipeline: `clips`,
+    /// the rate and then the count of frames for sampling its video clips,
+    /// read only for a plan that holds a video part, and `caps`, the
+    /// long-side caps for its image and video parts that name none (the image
+    /// cap, then the clip cap), read only for a plan that holds an image or a
+    /// video part. One pass over the plan's modalities answers both; a cap
+    /// that sixteen bits do not hold is none.
     pub(crate) fn with_request_words(
         mut self,
-        rate: impl FnOnce() -> Option<f64>,
+        clips: impl FnOnce() -> (Option<f64>, Option<NonZeroU16>),
         caps: impl FnOnce() -> (Option<u32>, Option<u32>),
     ) -> Self {
         let (mut image, mut video) = (false, false);
@@ -113,7 +123,7 @@ impl MediaPlan {
             }
         }
         if video {
-            self.request_video_fps = rate();
+            (self.request_video_fps, self.request_video_frames) = clips();
         }
         if image || video {
             let held = |cap: Option<u32>| NonZeroU16::new(u16::try_from(cap?).ok()?);
@@ -127,6 +137,13 @@ impl MediaPlan {
     /// states one in range and the plan holds a clip.
     pub(crate) fn request_video_fps(&self) -> Option<f64> {
         self.request_video_fps
+    }
+
+    /// The count of frames the request states for sampling its video clips,
+    /// if it states one in range and the plan holds a clip.
+    pub(crate) fn request_video_frames(&self) -> Option<usize> {
+        self.request_video_frames
+            .map(|count| usize::from(count.get()))
     }
 
     /// The plan's items of `modality` per source (`url`, `data_url`,

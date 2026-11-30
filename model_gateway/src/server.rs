@@ -39,8 +39,8 @@ use openai_protocol::{
     tokenize::{AddTokenizerRequest, DetokenizeRequest, TokenizeRequest},
     validated::{ValidatedJson, ValidatedPath, ValidatedQuery, ValueBody},
     worker::{
-        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerListFormat, WorkerSpec,
-        WorkerUpdateRequest,
+        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerErrorResponse,
+        WorkerListFormat, WorkerSpec, WorkerUpdateRequest,
     },
 };
 use serde::Deserialize;
@@ -87,7 +87,7 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, ParserChoice, RouterConfig,
+        validate_mesh_listener_port, ConfigError, ParserChoice, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -197,7 +197,9 @@ async fn liveness() -> Response {
 /// [`crate::server::health::spawn_readiness_maintainer`]) and the drain flag — no registry
 /// scan per probe. The decision logic lives in
 /// [`crate::server::health::ProbeState::recompute`] and is unchanged from the previous
-/// inline implementation, plus the drain gate (not-ready while draining).
+/// inline implementation, plus the drain gate (not-ready while draining). A
+/// gateway under a controller is not ready either before its follower has
+/// taken the controller's first worker list.
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     state.probe_state.readiness_response()
 }
@@ -1012,6 +1014,37 @@ async fn replace_worker(
     }
 }
 
+/// What a worker write is told on a gateway under a controller
+/// (`--grand-central-address`).
+pub(crate) const WORKER_WRITE_UNDER_A_CONTROLLER: &str =
+    "This gateway is under a Grand Central controller (--grand-central-address): \
+     the controller owns the worker list. Add, change and remove workers at the controller.";
+
+/// The code of that refusal. It stands beside the worker service's
+/// `WORKER_DISCOVERY_OWNED`, the refusal of a write to a worker its
+/// discovery source owns.
+pub(crate) const WORKER_CONTROLLER_OWNED: &str = "WORKER_CONTROLLER_OWNED";
+
+/// The layer of the worker routes on a gateway under a controller. The
+/// controller owns the worker list, and the follower alone writes it into
+/// the registry. So a write (`POST`, `PUT`, `PATCH`, `DELETE`) is refused
+/// 409 in the routes' own error body, behind the routes' authentication and
+/// ahead of the request's body. Any other method passes to its standing
+/// answer.
+async fn refuse_worker_writes(request: Request, next: axum::middleware::Next) -> Response {
+    if !matches!(
+        *request.method(),
+        http::Method::POST | http::Method::PUT | http::Method::PATCH | http::Method::DELETE
+    ) {
+        return next.run(request).await;
+    }
+    let refusal = WorkerErrorResponse {
+        error: WORKER_WRITE_UNDER_A_CONTROLLER.to_owned(),
+        code: WORKER_CONTROLLER_OWNED.to_owned(),
+    };
+    (StatusCode::CONFLICT, Json(refusal)).into_response()
+}
+
 // ============================================================================
 // Tokenize / Detokenize Handlers
 // ============================================================================
@@ -1589,6 +1622,14 @@ pub fn build_apps(
                 .patch(update_worker)
                 .delete(delete_worker),
         );
+    // A gateway under a controller refuses a worker write: the controller
+    // owns the list. The layer exists under a controller's address alone, so
+    // any other gateway serves the routes above as they are.
+    let worker_routes = if app_state.context.follows_controller() {
+        worker_routes.route_layer(axum::middleware::from_fn(refuse_worker_writes))
+    } else {
+        worker_routes
+    };
 
     // Fallback (no control-plane auth) normally uses `admin_auth_config`.
     // If only tenant keys are configured (no shared `--api-key`), there's no
@@ -1668,6 +1709,7 @@ pub fn build_apps(
             request_id_headers.clone(),
             cors_allowed_origins.clone(),
             access_log_fields,
+            app_state.context.router_config.debug_headers,
         )
         .with_state(Arc::clone(&app_state))
     };
@@ -1723,6 +1765,10 @@ fn own_request_id_layer(
 /// not-found fallback goes in first. Registered after the layers, unknown
 /// routes ran outside all of them: no log line, no metric (the metrics layer
 /// already labels them `other`), no `x-request-id`, no CORS headers.
+///
+/// `debug_headers` keeps the debug headers on the responses (the routed
+/// worker's and the parser's, `--debug-headers`); without it they leave no
+/// response.
 fn attach_edge_layers<S>(
     app: Router<S>,
     max_payload_size: usize,
@@ -1730,6 +1776,7 @@ fn attach_edge_layers<S>(
     request_id_headers: Vec<String>,
     cors_allowed_origins: Vec<String>,
     access_log_fields: middleware::AccessLogFields,
+    debug_headers: bool,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -1740,22 +1787,35 @@ where
         // once per layer call and a request clones the boxed stack at every
         // level, so one call costs one level where seven cost seven (and
         // their clones). Outermost first: the request id; the HTTP metrics;
-        // the access log; the trace context on the response; the Messages
+        // the debug headers (the routed worker, the parser), removed unless
+        // `debug_headers` (outside the access log, which reads the worker
+        // first); the access log; the trace
+        // context on the response; the Messages
         // envelope outside the body-size limit (a declared over-limit length
         // is refused by the limit layer before any route layer runs, and
-        // still leaves in the envelope); the payload limit on the request
+        // still leaves in the envelope); the shutdown's answer to a request
+        // its drain gave up on (inside the envelope and the log, so it is
+        // shaped, logged and counted); the payload limit on the request
         // body (a declared over-limit length is refused there, in the
         // gateway's envelope, before any layer inside runs; a chunked upload
         // is capped on its way in); innermost, the default body limit.
         .layer(
             tower::ServiceBuilder::new()
                 .layer(middleware::RequestIdLayer::new(request_id_headers))
-                .layer(middleware::HttpMetricsLayer::new(inflight_tracker))
+                .layer(middleware::HttpMetricsLayer::new(Arc::clone(
+                    &inflight_tracker,
+                )))
+                .layer(tower::util::MapResponseLayer::new(
+                    middleware::debug_headers(debug_headers),
+                ))
                 .layer(middleware::create_logging_layer(access_log_fields))
                 .layer(tower::util::MapResponseLayer::new(
                     middleware::trace_context_on_response,
                 ))
                 .layer(middleware::MessagesErrorEnvelopeLayer)
+                .layer(middleware::shutdown_notice::ShutdownNoticeLayer::new(
+                    inflight_tracker,
+                ))
                 .layer(middleware::RequestBodyLimitLayer::new(max_payload_size))
                 .layer(axum::extract::DefaultBodyLimit::max(max_payload_size)),
         )
@@ -1830,7 +1890,12 @@ async fn start_observability(
     app_context: &Arc<AppContext>,
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
-    let probe_state = ProbeState::new(app_context.inflight_tracker.clone());
+    // Under a controller the state holds the follower of its worker list:
+    // readiness waits for the first snapshot.
+    let probe_state = ProbeState::following(
+        app_context.inflight_tracker.clone(),
+        app_context.worker_follower.as_ref(),
+    );
     let _readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
         app_context.worker_registry.clone(),
@@ -2369,6 +2434,27 @@ fn start_line_policy(config: &RouterConfig) -> String {
     }
 }
 
+/// The refusal of what stands beside a controller's address and writes the
+/// worker registry too: the discovery's runtime settings, or the mesh. It
+/// reads as the validator's refusals of the address do: the field, its
+/// value and the reason, which names the flags to remove. `None` for a
+/// gateway under no controller, and for one that brings neither.
+fn beside_a_controller(config: &ServerConfig) -> Option<ConfigError> {
+    let address = config.router_config.grand_central_address.as_ref()?;
+    let flags = if config.service_discovery_config.is_some() {
+        "--service-discovery and --discovery-provider"
+    } else if config.mesh_server_config.is_some() {
+        "--enable-mesh"
+    } else {
+        return None;
+    };
+    Some(ConfigError::invalid_value(
+        "grand_central_address",
+        address,
+        format!("the controller supplies the workers: remove {flags}"),
+    ))
+}
+
 /// Start the gateway listeners and drain them within the configured shutdown budget.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     Box::pin(startup_with(config, Extensions::default())).await
@@ -2390,6 +2476,15 @@ pub async fn startup_with(
     // of construction path — a bypassed empty/duplicate tenant key would
     // otherwise silently reach `AuthConfig`.
     config.router_config.validate()?;
+    // A gateway under a controller follows the controller's worker list, and
+    // nothing else writes its registry. The discovery's runtime settings and
+    // the mesh, which shares each gateway's workers with its peers, stand
+    // beside the router configuration, out of the validator's sight: refused
+    // here, the one place the CLI, the Python binding and a library caller
+    // all pass.
+    if let Some(refused) = beside_a_controller(&config) {
+        return Err(refused.into());
+    }
     // The mesh listener's port against the others: the mesh configuration is
     // not part of `RouterConfig`, so the validator cannot see it, and this is
     // the one place the CLI, the Python binding and a library caller all pass.
@@ -2639,27 +2734,40 @@ pub async fn startup_with(
     // workers that wait on the connect signal) and skips it otherwise. ZMQ
     // workers are promoted only by the connect signal, so pass the configured
     // transport up front: config workers register in the background after this
-    // point, so the registry cannot yet reveal them.
-    let _worker_manager = WorkerManager::maybe_start(
-        app_context.worker_registry.clone(),
-        WorkerManagerConfig {
-            default_check_interval_secs: config.router_config.health_check.check_interval_secs,
-            remove_unhealthy: config.router_config.unhealthy_removal_scope(),
-        },
-        app_context
-            .worker_job_queue
-            .get()
-            .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
-        !config.router_config.health_check.disable_health_check,
-        config.router_config.connection_mode == ConnectionMode::Zmq,
-    );
+    // point, so the registry cannot yet reveal them. A gateway under a
+    // controller starts no loop: the controller probes the workers, and its
+    // worker list tells each worker's status.
+    let under_controller = app_context.follows_controller();
+    let _worker_manager = (!under_controller)
+        .then(|| {
+            WorkerManager::maybe_start(
+                app_context.worker_registry.clone(),
+                WorkerManagerConfig {
+                    default_check_interval_secs: config
+                        .router_config
+                        .health_check
+                        .check_interval_secs,
+                    remove_unhealthy: config.router_config.unhealthy_removal_scope(),
+                },
+                app_context
+                    .worker_job_queue
+                    .get()
+                    .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
+                !config.router_config.health_check.disable_health_check,
+                config.router_config.connection_mode == ConnectionMode::Zmq,
+            )
+        })
+        .flatten();
 
     // WorkerMonitor subscribes to registry events. Starting its event
     // loop here (after the synchronous worker population in
     // Gateway::from_config above) means the bootstrap reconcile
     // captures every worker that exists at this point and the event
-    // task picks up everything registered afterwards.
-    if let Some(ref worker_monitor) = app_context.worker_monitor {
+    // task picks up everything registered afterwards. A gateway under a
+    // controller polls no load: the workers' reports go to the controller
+    // alone, and its own engine decides without them.
+    let worker_monitor = app_context.worker_monitor.as_ref();
+    if let Some(worker_monitor) = worker_monitor.filter(|_| !under_controller) {
         worker_monitor.start_event_loop();
         debug!("Started WorkerMonitor event loop");
     }
@@ -3017,18 +3125,28 @@ fn stop_the_mesh(mesh_handler: Option<&MeshServerHandler>) {
     }
 }
 
+/// How long before the end of the grace the drain gives up on what is still
+/// in flight: the time the `503` of a request still waiting for its handler
+/// has to leave (see `middleware::shutdown_notice`) before the listeners
+/// close the connections that still stand. It is taken out of the drain,
+/// never more than half of it, so the shutdown ends within the grace.
+const SHUTDOWN_NOTICE: Duration = Duration::from_millis(250);
+
 /// The graceful shutdown after the signal, in its phases. Phase 1: readiness
 /// flips to 503 and the listeners stay open through the settle window, during
 /// which `leave_mesh` runs (with no window, it gets what the grace allows;
 /// one that does not finish in time is cut short and `stop_mesh` is called),
 /// then `stop_listeners` gates new connections with what is left of the
 /// grace. Phase 2: the in-flight requests drain within that, or the drain
-/// gives up and says so. Phase 3, the teardown, is the caller's once the
+/// gives up one [`SHUTDOWN_NOTICE`] ahead of its end and says so, and a
+/// request still waiting for its handler is woken to answer `503` (see
+/// `middleware::shutdown_notice`) while the grace lasts. Phase 3,
+/// the teardown, is the caller's once the
 /// listeners have stopped and this drain has ended (see
 /// [`drain_before_teardown`]). Returns the end of the grace, the deadline
 /// the phases share, for the caller's own wait to end by; `None` when this
-/// drain ran to that deadline and gave up there, which it said: the caller
-/// has nothing left to wait for or to say.
+/// drain gave up, which it said, and ran to that deadline with work still
+/// in flight: the caller has nothing left to wait for or to say.
 async fn graceful_shutdown(
     inflight_tracker: &InFlightRequestTracker,
     budget: ShutdownBudget,
@@ -3078,7 +3196,12 @@ async fn graceful_shutdown(
     // Re-check after gating to catch requests that arrived between the
     // snapshot and graceful_shutdown stopping the accept loop.
     if !inflight_tracker.is_empty() {
-        let drained = inflight_tracker.wait_for_drain(drain_timeout).await;
+        // The last of the drain is the notice: the listeners close what
+        // stands at the end of the grace, as they did, and a `503` written
+        // at that instant would not leave.
+        let notice = SHUTDOWN_NOTICE.min(drain_timeout / 2);
+        let waited = drain_timeout.saturating_sub(notice);
+        let drained = inflight_tracker.wait_for_drain(waited).await;
         if drained {
             info!("All in-flight requests drained");
         } else {
@@ -3087,7 +3210,17 @@ async fn graceful_shutdown(
                 timeout_secs = drain_timeout.as_secs(),
                 "Drain timed out, forcing shutdown with requests still in-flight"
             );
-            return None;
+            // Who still waits for a handler answers now, a 503 that names
+            // the shutdown, and has the notice to leave in. Where all of it
+            // left inside the notice, this drain ended ahead of the deadline
+            // after all, and what is admitted since gets what is left.
+            inflight_tracker.give_up_drain();
+            // The notice ends with the grace: where the wait above woke
+            // late, it is that much shorter.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !inflight_tracker.wait_for_drain(left).await {
+                return None;
+            }
         }
     }
     // Phase 3: the teardown is the main task's, once the listeners have
@@ -3561,6 +3694,165 @@ mod graceful_shutdown_tests {
         );
         assert!(tracker.is_draining());
     }
+
+    /// A request still waiting for its handler when the drain gives up is
+    /// answered through the edge's layers: `503` in the gateway's envelope
+    /// with the code that names the shutdown, and it leaves the in-flight
+    /// count. (Its future was dropped with its connection before, and its
+    /// client read nothing.) The answer is made one notice ahead of the end
+    /// of the grace, where the listeners close what stands, as they did, and
+    /// the shutdown itself ends on that deadline, as it did.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_still_waiting_when_the_drain_gives_up_is_answered_503() {
+        use axum::{body::Body, http::StatusCode, routing::get, Router};
+        use tower::ServiceExt;
+
+        use crate::middleware::{self, shutdown_notice::SERVER_SHUTTING_DOWN_CODE};
+
+        let tracker = InFlightRequestTracker::new();
+        let app = super::attach_edge_layers(
+            Router::new().route("/never", get(std::future::pending::<StatusCode>)),
+            1024,
+            Arc::clone(&tracker),
+            vec![],
+            vec![],
+            middleware::AccessLogFields::NONE,
+            false,
+        );
+        let start = tokio::time::Instant::now();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the request waits in a task of its own while the shutdown runs"
+        )]
+        let waiting = tokio::spawn(async move {
+            let request = http::Request::builder()
+                .uri("/never")
+                .body(Body::empty())
+                .unwrap();
+            (app.oneshot(request).await, start.elapsed())
+        });
+        while tracker.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let gated = Arc::new(Mutex::new(None));
+        let ended = graceful_shutdown(
+            &tracker,
+            ShutdownBudget::from_grace_secs(10, None),
+            async {},
+            || panic!("a completed mesh leave must not be stopped again"),
+            {
+                let gated = Arc::clone(&gated);
+                move |drain_timeout| {
+                    *gated.lock().expect("no poison") = Some((start.elapsed(), drain_timeout));
+                }
+            },
+        )
+        .await;
+        assert_eq!(ended, None, "the drain gave up");
+        assert_eq!(
+            gated.lock().expect("no poison").take(),
+            Some((Duration::from_secs(5), Duration::from_secs(5))),
+            "the listeners close what stands at the end of the grace"
+        );
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the deadline held"
+        );
+        let (response, answered_at) = waiting.await.expect("the request's task ended");
+        assert_eq!(
+            answered_at,
+            Duration::from_secs(10) - super::SHUTDOWN_NOTICE,
+            "the answer is made one notice ahead of the end of the grace"
+        );
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], SERVER_SHUTTING_DOWN_CODE, "{body}");
+        assert!(tracker.is_empty(), "the answered request left the count");
+    }
+
+    /// On the Messages route that answer leaves in the route's own error
+    /// shape, which carries no `code`: the notice sits inside the Messages
+    /// envelope.
+    #[tokio::test(start_paused = true)]
+    async fn the_shutdowns_503_leaves_the_messages_route_in_its_error_shape() {
+        use axum::{body::Body, http::StatusCode, routing::post, Router};
+        use tower::ServiceExt;
+
+        use crate::middleware::{self, shutdown_notice::SERVER_SHUTTING_DOWN_CODE};
+
+        let tracker = InFlightRequestTracker::new();
+        let app = super::attach_edge_layers(
+            Router::new().route("/v1/messages", post(std::future::pending::<StatusCode>)),
+            1024,
+            Arc::clone(&tracker),
+            vec![],
+            vec![],
+            middleware::AccessLogFields::NONE,
+            false,
+        );
+        tracker.give_up_drain();
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/v1/messages")
+            .body(Body::empty())
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(1), app.oneshot(request))
+            .await
+            .expect("a request that parks after the giving up is answered at once")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-smg-error-code")
+                .map(http::HeaderValue::as_bytes),
+            Some(SERVER_SHUTTING_DOWN_CODE.as_bytes()),
+            "a Messages client reads the code in the header"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
+        assert!(body["error"].get("code").is_none(), "{body}");
+    }
+
+    /// The notice ends with the grace also where the wait before it woke
+    /// late: it takes what is left to the deadline, not its whole length.
+    #[tokio::test(start_paused = true)]
+    async fn the_notice_ends_with_the_grace_after_a_late_wake() {
+        let tracker = InFlightRequestTracker::new();
+        // Never answered: the drain gives up on it.
+        let _request = tracker.track();
+        let start = tokio::time::Instant::now();
+        let shutdown = graceful_shutdown(
+            &tracker,
+            ShutdownBudget::from_grace_secs(10, None),
+            async {},
+            || panic!("a completed mesh leave must not be stopped again"),
+            |_| {},
+        );
+        // The drain's wait runs from 5 s in to one notice ahead of the end
+        // of the grace. At 6 s the clock passes the end of that wait by
+        // 100 ms in one step, as where the task is woken late.
+        let late = Duration::from_millis(100);
+        let late_wake = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio::time::advance(Duration::from_secs(4) - super::SHUTDOWN_NOTICE + late).await;
+        };
+        let (ended, ()) = tokio::join!(shutdown, late_wake);
+        assert_eq!(ended, None, "the drain gave up");
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the notice ended with the grace"
+        );
+    }
 }
 
 /// Both listeners, until both have stopped. The normal end is the shutdown
@@ -3795,8 +4087,9 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::HeaderName::from_static("tracestate"),
             ])
             // The request id under both of its names, the echoed trace
-            // context, and the document routes' ETag and revision, readable
-            // by browser clients.
+            // context, the document routes' ETag and revision, the code of
+            // a gateway error and the back-off of a shed answer, readable by
+            // browser clients.
             .expose_headers([
                 http::header::HeaderName::from_static("x-request-id"),
                 http::header::HeaderName::from_static("request-id"),
@@ -3804,11 +4097,17 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::HeaderName::from_static("tracestate"),
                 http::header::ETAG,
                 rate_limit_document::REVISION_HEADER,
+                http::header::HeaderName::from_static("x-smg-error-code"),
+                http::header::RETRY_AFTER,
             ])
     };
 
     Some(cors.max_age(Duration::from_secs(3600)))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/server/beside_a_controller_tests.rs"]
+mod beside_a_controller_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3965,6 +4264,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         for (path, status) in [("/known", StatusCode::OK), ("/nope", StatusCode::NOT_FOUND)] {
             let response = app
@@ -3982,6 +4282,74 @@ mod tests {
                 response.headers().contains_key("x-request-id"),
                 "{path} skipped the edge middleware"
             );
+        }
+    }
+
+    /// The headers a router describes its serving by (the worker's address,
+    /// the parser that read the answer) leave the gateway only under
+    /// `--debug-headers`; the edge removes them otherwise, whatever route set
+    /// them. A client's `X-SMG-Parser` request header still reaches the route.
+    #[tokio::test]
+    async fn the_debug_headers_leave_only_under_debug_headers() {
+        use axum::{body::Body, http::HeaderMap, response::IntoResponse};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        const WORKER: &str = "grpc://10.0.0.7:8080@3";
+        for debug_headers in [false, true] {
+            let app = attach_edge_layers(
+                Router::new().route(
+                    "/v1/chat/completions",
+                    post(|headers: HeaderMap| async move {
+                        // The route answers with the parser the request asked for.
+                        let asked = headers["x-smg-parser"].to_str().unwrap().to_owned();
+                        (
+                            [
+                                ("x-smg-routed-worker-id", WORKER.to_owned()),
+                                ("x-smg-parser", "symphony".to_owned()),
+                            ],
+                            asked,
+                        )
+                            .into_response()
+                    }),
+                ),
+                1024,
+                InFlightRequestTracker::new(),
+                vec![],
+                vec![],
+                middleware::AccessLogFields::NONE,
+                debug_headers,
+            );
+            let response = app
+                .oneshot(
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("x-smg-parser", "legacy")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_owned())
+            };
+            assert_eq!(
+                header("x-smg-routed-worker-id"),
+                debug_headers.then(|| WORKER.to_owned()),
+                "debug_headers {debug_headers}"
+            );
+            assert_eq!(
+                header("x-smg-parser"),
+                debug_headers.then(|| "symphony".to_owned()),
+                "debug_headers {debug_headers}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "legacy", "the request header reached the route");
         }
     }
 
@@ -4038,6 +4406,7 @@ mod tests {
                 vec![],
                 vec![],
                 middleware::AccessLogFields::NONE,
+                false,
             );
             let response = app
                 .oneshot(
@@ -4070,14 +4439,9 @@ mod tests {
 
     /// A recorded control-plane mutation whose handler waits at a gate, sent
     /// through the real edge stack over the control-plane layer with the
-    /// state the gateway attaches. Returns the call, polled once (the
-    /// handler waits and the client is still there), and the gate that lets
-    /// the handler answer.
-    fn a_mutation_at_its_gate(
-        tracker: &Arc<InFlightRequestTracker>,
-    ) -> (ClientCall, Arc<tokio::sync::Notify>) {
-        use std::task::{Context, Waker};
-
+    /// state the gateway attaches. Returns the call, not polled yet, and the
+    /// gate that lets the handler answer.
+    fn a_mutation(tracker: &Arc<InFlightRequestTracker>) -> (ClientCall, Arc<tokio::sync::Notify>) {
         use axum::{body::Body, extract::State, middleware::from_fn_with_state};
         use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, ControlPlaneAuthState, Role};
         use tokio::sync::Notify;
@@ -4114,6 +4478,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         let request = http::Request::builder()
             .method("POST")
@@ -4122,7 +4487,18 @@ mod tests {
             .body(Body::empty())
             .unwrap();
 
-        let mut call: ClientCall = Box::pin(app.oneshot(request));
+        let call: ClientCall = Box::pin(app.oneshot(request));
+        (call, gate)
+    }
+
+    /// That mutation with its call polled once: the handler waits and the
+    /// client is still there.
+    fn a_mutation_at_its_gate(
+        tracker: &Arc<InFlightRequestTracker>,
+    ) -> (ClientCall, Arc<tokio::sync::Notify>) {
+        use std::task::{Context, Waker};
+
+        let (mut call, gate) = a_mutation(tracker);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(
             call.as_mut().poll(&mut cx).is_pending(),
@@ -4462,6 +4838,60 @@ mod tests {
                 times,
                 (secs(7), secs(exit_at)),
                 "the mutation answers at {answers_at:?} s"
+            );
+        }
+    }
+
+    /// The same once the task's drain gave up: what it gave up on left
+    /// inside the notice, so that drain too ended ahead of the deadline, and
+    /// a mutation admitted after it, while the listeners still close their
+    /// connections, and whose client leaves, is waited for until it answers,
+    /// or to the end of the grace when it never does.
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_admitted_after_the_notice_emptied_the_count_holds_the_exit() {
+        use std::task::{Context, Poll, Waker};
+
+        let secs = Duration::from_secs;
+        // The drain of a grace of 30 s gives up one notice ahead of its end.
+        // What it gives up on leaves a fifth into the notice, the mutation
+        // is admitted a fifth later, and the listeners, stopped at 5 s, have
+        // closed their connections a fifth after that.
+        let (gave_up, fifth) = (secs(30) - SHUTDOWN_NOTICE, SHUTDOWN_NOTICE / 5);
+        let (left_at, admitted_at, closed_at) =
+            (gave_up + fifth, gave_up + 2 * fifth, gave_up + 3 * fifth);
+        for (answers_at, exit_at) in [
+            (Some(gave_up + 4 * fifth), gave_up + 4 * fifth),
+            (None, secs(30)),
+        ] {
+            let tracker = InFlightRequestTracker::new();
+            let budget = ShutdownBudget::from_grace_secs(30, Some(5));
+            let given_up_on = tracker.track();
+            let admitted = async {
+                tokio::time::sleep(left_at).await;
+                drop(given_up_on);
+                tokio::time::sleep(admitted_at - left_at).await;
+                // The drain gave up: the notice answers the client at the
+                // first poll, and the mutation runs on, in the count.
+                let (mut call, gate) = a_mutation(&tracker);
+                let mut cx = Context::from_waker(Waker::noop());
+                let Poll::Ready(Ok(answer)) = call.as_mut().poll(&mut cx) else {
+                    panic!("the notice answers at the first poll");
+                };
+                assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+                drop((answer, call));
+                if let Some(at) = answers_at {
+                    tokio::time::sleep(at - admitted_at).await;
+                    gate.notify_one();
+                }
+            };
+            let (times, ()) = tokio::join!(
+                exit(&tracker, budget, WayOut::Signal, closed_at - secs(5)),
+                admitted
+            );
+            assert_eq!(
+                times,
+                (closed_at, exit_at),
+                "the mutation answers at {answers_at:?}"
             );
         }
     }
@@ -4961,6 +5391,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         for (method, path, version, status, messages_shape) in [
             (
@@ -5136,6 +5567,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         // Chunked: only the body read can discover the overrun.
         chunked_over_limit_post_is_refused_at_the_limit(app.clone()).await;
@@ -5218,6 +5650,7 @@ mod tests {
             vec![],
             vec![],
             middleware::AccessLogFields::NONE,
+            false,
         );
         chunked_over_limit_post_is_refused_at_the_limit(app).await;
     }
@@ -5239,6 +5672,7 @@ mod tests {
                 vec![],
                 origins,
                 middleware::AccessLogFields::NONE,
+                false,
             );
             let mut request = http::Request::builder()
                 .method(if preflight { "OPTIONS" } else { "GET" })
@@ -5475,6 +5909,88 @@ mod tests {
                 "{header} is not exposed"
             );
         }
+    }
+
+    /// A browser client under a named origin can read the code of a gateway
+    /// error: the answer carries it in the `X-SMG-Error-Code` header, and
+    /// the listed policy exposes that header.
+    #[tokio::test]
+    async fn configured_cors_exposes_the_error_code() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let code_header = route_error::HEADER_X_SMG_ERROR_CODE;
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|| async { route_error::model_not_found("absent") }),
+            )
+            .layer(
+                create_cors_layer(vec!["https://client.example".into()])
+                    .expect("a configured origin list attaches the layer"),
+            );
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("origin", "https://client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[code_header], "model_not_found");
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        assert!(
+            exposed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case(code_header)),
+            "{code_header} is not exposed: {exposed}"
+        );
+    }
+
+    /// A browser client under a named origin can read how long to back off
+    /// from a shed answer: the answer carries `Retry-After`, and the listed
+    /// policy exposes that header.
+    #[tokio::test]
+    async fn configured_cors_exposes_retry_after() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        use crate::middleware::scheduler::SchedulerError;
+
+        let app = Router::new()
+            .route("/v1/messages", post(|| async { SchedulerError::QueueFull }))
+            .layer(
+                create_cors_layer(vec!["https://client.example".into()])
+                    .expect("a configured origin list attaches the layer"),
+            );
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("origin", "https://client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        assert!(
+            exposed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case("retry-after")),
+            "Retry-After is not exposed: {exposed}"
+        );
     }
 
     #[tokio::test]

@@ -42,7 +42,7 @@ use smg_grand_central::{
     engine::{EncodeClasses, EncodeMember, Role, WireModes},
     store::{
         identity, EncodeHandoff, EncodeOffer, MembershipChange, MemoryStore, Position, Registrant,
-        WorkerFacts, WorkerRow, WorkerStatus, WorkersStore,
+        WorkerFacts, WorkerRow, WorkerStatus,
     },
 };
 
@@ -132,7 +132,7 @@ fn written_again(store: &MemoryStore, epoch: u64, row: WorkerRow) {
 
 /// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
-    assert_eq!(WorkersStore::epoch(store), epoch, "a write did not land");
+    assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
 
 /// A store that holds `fleet`.
@@ -206,7 +206,7 @@ fn membership_write(c: &mut Criterion) {
             let store = store_of(&fleet);
             let refreshed = fleet.first().expect("a prefill").clone();
             let now = Instant::now();
-            let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+            let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
             group.bench_function(BenchmarkId::new(name, n), |b| {
                 b.iter_batched(
                     || {
@@ -252,7 +252,7 @@ fn models_write(c: &mut Criterion) {
         };
         let mut turn = false;
         let now = Instant::now();
-        let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+        let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
         group.bench_function(BenchmarkId::new("apart", models), |b| {
             b.iter_batched(
                 || {

@@ -627,12 +627,17 @@ pub(crate) struct PreparedInputPlan {
 pub(crate) fn plan_prepared_input(
     ctx: &RequestContext,
 ) -> Result<Option<PreparedInputPlan>, PreparedInputError> {
-    let (plan, unsupported_flags) = match &ctx.input.request_type {
+    let (plan, unsupported_flags, names_adapter) = match &ctx.input.request_type {
         RequestType::Chat(body) => (
             media_plan_chat(&body.messages, &body.other),
             body.session_params.is_some() || body.return_hidden_states,
+            // A chat's wire request carries its LoRA adapter. A blank name is
+            // left to the wire builder, which refuses it.
+            body.lora_path
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
         ),
-        RequestType::Messages(body) => (media_plan_messages(&body.messages), false),
+        RequestType::Messages(body) => (media_plan_messages(&body.messages), false, false),
         _ => return Ok(None),
     };
     if plan.is_empty() {
@@ -658,6 +663,14 @@ pub(crate) fn plan_prepared_input(
         return Err(PreparedInputError::Capability(tonic::Status::invalid_argument(format!(
             "prepared-input requires at most {max_items} media items without session params or hidden states"
         ))));
+    }
+    // A prepared request holds no LoRA adapter: the engine refuses one at the
+    // generate call, behind the encode. The refusal answers here instead,
+    // before an encoder works.
+    if names_adapter {
+        return Err(PreparedInputError::Capability(
+            tonic::Status::invalid_argument("prepared-input does not support a LoRA adapter"),
+        ));
     }
     check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;

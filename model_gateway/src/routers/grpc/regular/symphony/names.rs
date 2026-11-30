@@ -52,7 +52,8 @@ pub(crate) fn named_table(names: &Names) -> Option<Table> {
 /// answers to, which is the way back for one model when its table misbehaves, or by `passthrough`
 /// alone, the choice to leave the thought as written, which no table does; or nothing, by no name
 /// at all, or a reasoning name alone that no table answers to, since every table reads the thought
-/// channel, or one that gives way ([`gives_way`]).
+/// channel, or one that gives way ([`gives_way`]). None of it is asked for a model whose cards
+/// mark a table: [`decision`] takes the mark first ([`read_over_by_the_mark`]).
 enum Selection {
     Template,
     Table(Table),
@@ -81,9 +82,18 @@ fn selection(names: &Names) -> Selection {
 /// Whether `names`, one source's, select nothing (no name at all, or a reasoning name alone that no
 /// table answers to, `passthrough` excepted, or that gives way), so that [`decision`] passes them
 /// over for the next source: a worker labeled so is read by the registry's table, as an unlabeled
-/// one is.
+/// one is. Names that hold a table the cards mark select it: [`decision`] reads it first.
 pub(crate) fn labels_select_nothing(names: &Names) -> bool {
-    matches!(selection(names), Selection::Nothing)
+    names.table.is_none() && matches!(selection(names), Selection::Nothing)
+}
+
+/// Whether the table the facts of a model's cards mark reads over `names`, one source's:
+/// [`decision`] takes the mark ahead of every name, so names that are set and do not select
+/// `marked` itself are not asked for the model. Registration says which
+/// (`workflow::steps::local::check_local_worker`).
+pub(crate) fn read_over_by_the_mark(names: &Names, marked: Table) -> bool {
+    (names.tool.is_some() || names.reasoning.is_some())
+        && !matches!(selection(names), Selection::Table(named) if named == marked)
 }
 
 /// Why the legacy parsers read a request Symphony was configured for: the precedence among the
@@ -103,10 +113,12 @@ pub(crate) enum Fallback {
     ReasoningNameOnly,
     /// A legacy tool-call parser's name no table answers to (`pythonic`): the way back
     /// to the legacy parsers for one model (the labels) or for every model (the flags), the
-    /// registry's included.
+    /// registry's included; not for a model whose cards mark a table, which that table reads
+    /// ahead of every name ([`decision`]).
     LegacyToolName,
     /// `passthrough`, as the tool-call name or alone as the reasoning name: the choice to leave a
-    /// channel as written, which no table does.
+    /// channel as written, which no table does (a model whose cards mark a table excepted, as
+    /// above).
     Passthrough,
 }
 
@@ -162,8 +174,18 @@ fn nothing_reason(names: &ModelNames<'_>) -> Fallback {
 /// as before its table came, and its table reads the model where the legacy parsers would read
 /// with the name: neither source selects anything, and it is the reasoning name in force, the
 /// labels' before the flags'. The registry is asked once per path, as before the flags came
-/// apart: the path that reaches the aliases reads what the start recorded of them.
+/// apart: the path that reaches the aliases reads what the start recorded of them. Ahead of every
+/// name stands the table the facts of the model's cards mark
+/// (`symphony::formats::table_for_card`), when they mark one: it reads the model whatever the
+/// labels and the flags name, with the model's own turn opener where the registry gives the model
+/// the same table.
 pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
+    // The table the facts of the model's cards mark reads the model ahead of every name, the
+    // registry's own format of it where the registry gives `model` the same table, as a
+    // name's table is taken ([`decided_by`]).
+    if let Some(table) = names.labels.table {
+        return Decision::Table(format_of(table, model));
+    }
     if let Some(decided) = decided_by(&names.labels, model) {
         return decided;
     }
@@ -215,11 +237,18 @@ fn decided_by(names: &Names, model: &str) -> Option<Decision> {
         Selection::Nothing => return None,
         Selection::Template => Decision::Template,
         Selection::Legacy => Decision::Legacy(legacy_reason(names)),
-        Selection::Table(table) => Decision::Table(match for_model_shared(model) {
-            Some(format) if table_for(model) == Some(table) => format,
-            _ => table.shared(),
-        }),
+        Selection::Table(table) => Decision::Table(format_of(table, model)),
     })
+}
+
+/// `table`'s format for `model`: the registry's own format of it where the registry gives `model`
+/// the same table, so the model keeps its own turn opener; the table's shared format for another
+/// model, or one the registry does not know.
+fn format_of(table: Table, model: &str) -> Arc<Format> {
+    match for_model_shared(model) {
+        Some(format) if table_for(model) == Some(table) => format,
+        _ => table.shared(),
+    }
 }
 
 /// Whether the gateway's flags decide ahead of the registry ([`decision`]): they do unless they

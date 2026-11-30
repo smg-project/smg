@@ -58,7 +58,8 @@ def _panicked_outputs(gateway) -> int:
 @pytest.mark.gpu(1)
 @pytest.mark.model("RedHatAI/Llama-3.2-1B-Instruct-FP8")
 @pytest.mark.gateway(
-    extra_args=["--tool-call-parser", "llama"],
+    # --debug-headers: the streamed case reads the answer's x-smg-parser.
+    extra_args=["--tool-call-parser", "llama", "--debug-headers"],
     # The trap armed; the panic hook without a backtrace, since symbolizing one
     # of a debug build takes tens of seconds on a loaded host and the hook's
     # cost is not what this class measures.

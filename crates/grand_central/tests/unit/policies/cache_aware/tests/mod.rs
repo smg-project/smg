@@ -9,7 +9,9 @@ use crate::{
     },
 };
 
+mod decayed;
 mod prefix_affinity;
+mod tempered;
 mod warmup_slice;
 
 /// A row and its entry of the affinity column, as a case writes a pool.

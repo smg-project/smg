@@ -49,6 +49,7 @@ where
             end: RequestEnd::default(),
             headers: HeaderMap::new(),
             mode,
+            usage: None,
         },
     )
 }
@@ -354,6 +355,7 @@ where
             end: RequestEnd::default(),
             headers: HeaderMap::new(),
             mode: ChunkMode::Plain,
+            usage: None,
         },
     )
 }
@@ -552,6 +554,7 @@ async fn a_sized_sse_bodys_content_length_leaves_with_the_relay_and_another_body
                 end: RequestEnd::default(),
                 headers,
                 mode: ChunkMode::Plain,
+                usage: None,
             },
         );
         assert_eq!(

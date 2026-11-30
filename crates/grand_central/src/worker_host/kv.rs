@@ -300,7 +300,7 @@ use std::{
     collections::HashMap,
     mem,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
         Arc,
     },
 };
@@ -1344,22 +1344,10 @@ pub enum SkipReason {
     UpperRank,
 }
 
-/// How many subscriptions a host gave no feed, by the reason.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct SkippedSubscriptions {
-    /// The holder kept no row for the worker's object.
-    pub no_row: u64,
-    /// The worker's row was a rank above 0.
-    pub upper_rank: u64,
-}
-
 /// The KV collector's host over the tables an events subscription feeds.
 pub struct KvHost<G> {
     objects: Arc<Objects<G>>,
     sink: Arc<KvAdapter>,
-    no_row: AtomicU64,
-    upper_rank: AtomicU64,
 }
 
 impl<G: Generation> KvHost<G> {
@@ -1378,8 +1366,6 @@ impl<G: Generation> KvHost<G> {
         Self {
             objects,
             sink: Arc::new(KvAdapter::over(tables, Some(ranks))),
-            no_row: AtomicU64::new(0),
-            upper_rank: AtomicU64::new(0),
         }
     }
 
@@ -1390,16 +1376,6 @@ impl<G: Generation> KvHost<G> {
         self.objects
             .standing_of(&id, worker)
             .map(|standing| standing.row)
-    }
-}
-
-impl<G> KvHost<G> {
-    /// How many subscriptions got no feed so far, by the reason.
-    pub fn skipped_subscriptions(&self) -> SkippedSubscriptions {
-        SkippedSubscriptions {
-            no_row: self.no_row.load(Ordering::Relaxed),
-            upper_rank: self.upper_rank.load(Ordering::Relaxed),
-        }
     }
 }
 
@@ -1432,7 +1408,7 @@ where
     }
 
     /// The feed names the worker's row. A subscription with no feed is
-    /// counted and said here, by its reason. Where a leaving stream still
+    /// said here, by its reason. Where a leaving stream still
     /// clears the row, the call returns behind that clear: it waits on
     /// the subscription's task, and holds no lock while it waits. For a
     /// ticket that names a row, the holder is asked once, and once more
@@ -1462,7 +1438,6 @@ where
         match ticket {
             Ok(row) => Some((Arc::clone(&self.sink), row)),
             Err(SkipReason::NoRow) => {
-                self.no_row.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     worker_url = %worker.redacted_url(),
                     "no KV event feed: the holder keeps no row for the worker's object"
@@ -1470,7 +1445,6 @@ where
                 None
             }
             Err(SkipReason::UpperRank) => {
-                self.upper_rank.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     worker_url = %worker.redacted_url(),
                     "no KV event feed for a rank above 0: its engine's rank 0 stream feeds it"

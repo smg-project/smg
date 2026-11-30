@@ -1,17 +1,18 @@
 //! The worker object a row makes: the module's one table, as code.
 
-use std::sync::Arc;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    model_card::ModelCard,
     worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
     },
+    workflow::build_model_card,
 };
 
+use super::found::{KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::view::{Role, WireModes},
     store::{HealthPolicy, Overload, WorkerFacts, WorkerRow, WorkerStatus},
@@ -19,18 +20,19 @@ use crate::{
 
 /// The worker object of `row`: every fact of the row a collector or the
 /// connector reads, each in the field the module's table names, and the
-/// row's status as the object's first. It is built with no connector and no
-/// credential: neither is a row's fact.
+/// row's status as the object's first. It is built with no connector, no
+/// credential and no alias of a host's: none is a row's fact.
 ///
 /// The facts are taken apart with no rest pattern, so a fact added to the
 /// row does not build until this function and the table name it.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
-    Arc::new(builder(row).build())
+    Arc::new(builder(row, &HashMap::new()).build())
 }
 
-/// [`object`] before its build. The holder can give it the host's connector
-/// and credential.
-pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
+/// [`object`] before its build, each card with the aliases of `aliases` that
+/// name its model: an alias to its model, the host's own. The holder can
+/// give it the host's connector and credential.
+pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let WorkerFacts {
         key,
         engine: _,
@@ -58,7 +60,39 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         demand_facts: _,
     } = &row.facts;
     let mut spec = WorkerSpec::new(key.clone());
-    spec.models = models.iter().map(ModelCard::new).collect::<Vec<_>>().into();
+    spec.labels = labels
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    // A row holds its worker's KV connector and its KV transfer engine id
+    // as labels, where the reading of a worker wrote them. One that names
+    // something leaves the labels for the object's own field, as a
+    // registration takes it: a host's dispatch reads the fields. An empty
+    // one names nothing. A registration drops it. Here it stays a label,
+    // so the reading of the object states every label of the row again.
+    for (label, field) in [
+        (KV_CONNECTOR_LABEL, &mut spec.kv_connector),
+        (KV_ENGINE_ID_LABEL, &mut spec.kv_engine_id),
+    ] {
+        if spec
+            .labels
+            .get(label)
+            .is_some_and(|named| !named.is_empty())
+        {
+            *field = spec.labels.remove(label);
+        }
+    }
+    // Each card as a registration builds one, by the worker crate's own
+    // conversion: from the row's labels, with the host's aliases for its
+    // model. A row holds no card of an operator's and no alias.
+    let cards = {
+        let labels = card_labels(&spec.labels, models.len());
+        models
+            .iter()
+            .map(|model| build_model_card(model, &spec, &labels, aliases))
+            .collect::<Vec<_>>()
+    };
+    spec.models = cards.into();
     spec.worker_type = match role {
         Role::Single => WorkerType::Regular,
         Role::Prefill => WorkerType::Prefill,
@@ -67,10 +101,6 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
     };
     spec.connection_mode = wire(*wire_modes);
     spec.runtime_type = engine_kind.parse().unwrap_or_default();
-    spec.labels = labels
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
     spec.kv_block_size = kv_block_size.and_then(|size| usize::try_from(size).ok());
     spec.bootstrap_port = *bootstrap_port;
     let address = dial_address(&row.facts);
@@ -90,11 +120,41 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         .status(status(row.status))
 }
 
+/// The most class labels the cards of one row hold together: the bytes a
+/// row's bound gives one label's value, so no label map a row states
+/// outright can pass it.
+const CLASS_LABELS_A_ROW: u64 = 4_096;
+
+/// The labels a row's cards are built from: the row's own, with
+/// `num_labels` only where it reads as the worker crate's conversion reads
+/// it and asks for at most [`CLASS_LABELS_A_ROW`] class labels over the
+/// row's `cards` cards together. That conversion writes a label map of
+/// that many entries on each card and holds the count to no bound, and a
+/// row's bound holds a value's bytes, not what the value counts. A row
+/// past the bound gets cards with no label map; the object's own labels
+/// stay the row's. The guard goes when that conversion bounds the count
+/// itself.
+fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMap<String, String>> {
+    let Some(count) = labels.get("num_labels") else {
+        return Cow::Borrowed(labels);
+    };
+    let cards = u64::try_from(cards).unwrap_or(u64::MAX);
+    let within = count
+        .parse::<u32>()
+        .is_ok_and(|asked| u64::from(asked).saturating_mul(cards) <= CLASS_LABELS_A_ROW);
+    if within {
+        return Cow::Borrowed(labels);
+    }
+    let mut held = labels.clone();
+    held.remove("num_labels");
+    Cow::Owned(held)
+}
+
 /// [`builder`] with the checks off, whatever the row's policy says: what
 /// the holder builds from for a row its host cannot dial.
-pub(super) fn unchecked(row: &WorkerRow) -> BasicWorkerBuilder {
+pub(super) fn unchecked(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let facts = &row.facts;
-    builder(row).health_config(HealthCheckConfig {
+    builder(row, aliases).health_config(HealthCheckConfig {
         disable_health_check: true,
         ..checks(&facts.health, facts.drain_settle_secs)
     })

@@ -874,10 +874,10 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
     assert!(!serialized.contains("kind"), "{serialized}");
 
     let err = parse_error(
-        r#"{ "apiVersion": "smg.policy/v1", "plugins": [],
+        r#"{ "apiVersion": "smg.policy/v1", "stages": [],
           "profiles": { "p": { "pick": "random" } } }"#,
     );
-    assert!(err.contains("unknown field `plugins`"), "{err}");
+    assert!(err.contains("unknown field `stages`"), "{err}");
     let err = parse_error(
         r#"{ "apiVersion": "smg.policy/v1",
           "profiles": { "p": { "pick": "random" } },
@@ -1304,7 +1304,7 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
 /// is refused: no weight left out can bring it back.
 #[test]
 fn a_deferred_profile_is_refused_for_an_infinite_part_of_its_weights_alone() {
-    let deferred = r#"{"prefix-affinity":{"decay":0.9}}"#;
+    let deferred = r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#;
     let small = format!(r#"{{"least-load":{{"weight":1e-40}}}},{deferred}"#);
     let (path, what) = not_in_build(&spec_with_score(&small));
     assert_eq!(path, "profiles.p.score[1].prefix-affinity");
@@ -1827,12 +1827,13 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         r#"{"kv-pressure":{"spread":0.3,"ceiling":0.9}}"#,
         r#"{"warmup-slice":{"secs":0,"miss_share":0.5}}"#,
         r#"{"prefix-affinity":{"threshold":0.5,"source":"merged","spill":{"abs":8,"rel":2.0}}}"#,
+        r#"{"prefix-affinity":{"decay":0.9}}"#,
+        r#"{"prefix-affinity":{"decay":0.9,"temperature":0.05}}"#,
         r#"{"bucket":{"abs_threshold":32,"rel_threshold":1.0001,"adjust_interval_s":5}}"#,
     ] {
         assert!(spec_with_score(score).validate().is_ok(), "{score}");
     }
     let with_params = [
-        (r#"{"prefix-affinity":{"decay":0.9}}"#, "prefix-affinity"),
         (
             r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
             "prefix-affinity",
@@ -1980,6 +1981,45 @@ fn stage_parameters_are_range_checked_before_the_build_check() {
     }
 }
 
+/// A `prefix-affinity` entry takes a temperature under the bound of its
+/// decay: a finite number at or above zero, refused at the entry's path in
+/// the decay's words. Within the bound the entry builds, in the build of a
+/// host that makes some lifecycle calls only as in one that makes them
+/// all.
+#[test]
+fn a_prefix_affinity_temperature_is_bounded_as_its_decay_is() {
+    let entry = |name: &str, value: &str| {
+        spec_with_score(&format!(
+            r#"{{"prefix-affinity":{{"{name}":{value}}}}},"least-load""#
+        ))
+    };
+    let refusal = |name: &str, value: &str| match entry(name, value).validate() {
+        Err(SpecError::BadField { path, reason, .. }) => (path, reason),
+        other => panic!("{name} of {value} validated as {other:?}"),
+    };
+    // A number below zero, far from it and next to it. A number past the
+    // greatest finite one is held with every field of single precision.
+    for value in ["-0.5", "-1e-30"] {
+        let (path, reason) = refusal("temperature", value);
+        assert_eq!(path, "profiles.p.score[0].prefix-affinity.temperature");
+        assert_eq!(reason, "a finite number at or above zero", "{value}");
+        assert_eq!(reason, refusal("decay", value).1, "{value}");
+    }
+    let some = StageRegistry::builtin().without_lifecycle();
+    for value in ["0", "0.05", "0.3", "3.4e38"] {
+        let written = entry("temperature", value);
+        assert!(written.validate().is_ok(), "{value}");
+        assert!(written.validate_in(&some, &[]).is_ok(), "{value}");
+        // The decay builds within the same bound, in both builds.
+        let decayed = entry("decay", value);
+        assert!(decayed.validate().is_ok(), "a decay of {value}");
+        assert!(
+            decayed.validate_in(&some, &[]).is_ok(),
+            "a decay of {value}"
+        );
+    }
+}
+
 /// One profile for every assignment: the `manual` preset's picker
 /// leaves the placement to the binding's rule, the rule names the
 /// classic default, and each other assignment is that one field and
@@ -2105,12 +2145,77 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     assert!(single.validate().is_ok());
 }
 
+/// A binding that says `override: allowed` validates under the single plan
+/// in the build of a host that hands the engine the profile a request
+/// names, as its catalog says (`StageRegistry::naming_profiles`). In that
+/// build the word is refused by the field's path under each plan of a
+/// pair, where one name says no side, with that reason. A build without
+/// the engine over worker lists has no call that takes a name, and no
+/// catalog that says so.
+///
+/// A host that hands no name refuses the word under every plan, in the
+/// words it was refused in before. The stock catalog is such a host's, and
+/// so is the catalog of a host that makes some of the lifecycle's calls
+/// only. `locked`, the default, validates in each.
+#[test]
+fn override_allowed_runs_under_the_single_plan_of_a_host_in_process() {
+    let bound = |plan: &str, word: &str| {
+        let profiles = match plan {
+            "single" => r#""profile":"p""#,
+            "pd-pair" => r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"q"}"#,
+            _ => r#""plan":"epd","profiles":{"encode":"q","prefill":"p","decode":"q"}"#,
+        };
+        spec_with_binding(&format!(r#"{{{profiles},"override":"{word}"}}"#))
+    };
+    let lacks = |plan: &str, catalog: &StageRegistry| match bound(plan, "allowed")
+        .validate_in(catalog, &[])
+    {
+        Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+        Ok(_) => None,
+        Err(other) => panic!("{plan}: refused as {other:?}"),
+    };
+    let at = || "bindings[0].override".to_owned();
+    #[cfg(feature = "in-process")]
+    {
+        let naming = StageRegistry::builtin().naming_profiles();
+        assert_eq!(lacks("single", &naming), None);
+        let pair = "a request that names its profile under the pd-pair plan";
+        let three = "a request that names its profile under the epd plan";
+        assert_eq!(lacks("pd-pair", &naming), Some((at(), pair)));
+        assert_eq!(lacks("epd", &naming), Some((at(), three)));
+        for plan in ["single", "pd-pair", "epd"] {
+            let locked = bound(plan, "locked").validate_in(&naming, &[]);
+            assert!(locked.is_ok(), "{plan}");
+        }
+    }
+    // A host that hands no name: the words of the build before, whatever
+    // the plan.
+    let unnamed = "the profile override header";
+    let stock = StageRegistry::builtin();
+    let some = StageRegistry::builtin().without_lifecycle();
+    for plan in ["single", "pd-pair", "epd"] {
+        for catalog in [&stock, &some] {
+            assert_eq!(lacks(plan, catalog), Some((at(), unnamed)), "{plan}");
+        }
+    }
+    let refused = bound("single", "allowed").validate().err();
+    let printed = refused.map(|refused| refused.to_string());
+    let said = format!("bindings[0].override: {unnamed} is not in this build");
+    assert_eq!(printed, Some(said));
+    for plan in ["single", "pd-pair", "epd"] {
+        for catalog in [&stock, &some] {
+            let locked = bound(plan, "locked").validate_in(catalog, &[]);
+            assert!(locked.is_ok(), "{plan}");
+        }
+    }
+}
+
 /// The manual picker runs on the prefill and the decode side of `epd`, as
 /// on the two sides of a pair. It runs on both, and on either one beside a
 /// picker of its own. With no rule on its binding such a side is placed by
 /// its assignment. Under a rule that tells its stages it follows its key.
-/// Both hold in the build of a host that makes the lifecycle's calls and
-/// in the build of one that makes some only.
+/// Both hold in the build of a host that holds its decisions and in the
+/// build of one whose leases are on file.
 ///
 /// A gateway's own check takes any policy on the prefill and the decode
 /// side of its encode mode, the manual one among them: `validate_mode` in
@@ -2135,11 +2240,11 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
     }
 }
 
-/// A sessions rule under the pair plan is in the build of a host that
-/// makes some lifecycle calls only, as of one that makes them all: a
-/// file of leases keeps each side's own session verdict.
+/// A sessions rule under the pair plan is in the build of a host whose
+/// leases are on file, as of one that holds its decisions: a file of
+/// leases keeps each side's own session verdict.
 #[test]
-fn a_pairs_sessions_rule_is_in_the_build_of_a_host_that_makes_some_lifecycle_calls() {
+fn a_pairs_sessions_rule_is_in_the_build_of_a_host_whose_leases_are_on_file() {
     let rule = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
     let pair = format!(
         r#"{{"plan":"pd-pair","profiles":{{"prefill":"q","decode":"q"}},"sessions":{rule}}}"#
@@ -2157,15 +2262,21 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
         bad_field(&spec_with_pick(r#""best-with-temperature""#)),
         "profiles.p.pick"
     );
-    assert_eq!(
-        not_in_build(&spec_with_pick(
-            r#"{"best-with-temperature":{"temperature":0.05}}"#
-        )),
-        (
-            "profiles.p.pick".to_string(),
-            "the best-with-temperature picker"
-        )
-    );
+    // A temperature within the bounds builds the picker: zero, a small
+    // one, and one near the greatest finite number.
+    for temperature in ["0", "0.05", "3.4e38"] {
+        let pick = format!(r#"{{"best-with-temperature":{{"temperature":{temperature}}}}}"#);
+        assert!(spec_with_pick(&pick).validate().is_ok(), "{temperature}");
+    }
+    // Beside a prefix-affinity entry the picker is built too, at zero and
+    // above it: there it draws by the combined score over every row. The
+    // draw among a prefix's holders is that entry's own `temperature`.
+    for temperature in ["0", "0.05"] {
+        let beside_affinity = doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":["least-load","prefix-affinity"],"pick":{{"best-with-temperature":{{"temperature":{temperature}}}}}}}}}}}"#
+        ));
+        assert!(beside_affinity.validate().is_ok(), "{temperature}");
+    }
     assert_eq!(
         bad_field(&spec_with_pick(
             r#"{"best-with-temperature":{"temperature":-1}}"#
@@ -2200,6 +2311,98 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
     }
     let alone = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"manual"}}}"#);
     assert!(alone.validate().is_ok());
+}
+
+/// The tempered picker runs wherever `best` runs: under each plan and as
+/// a shadow, in the build of a host that makes some lifecycle calls only
+/// as in one that makes them all. An engine under a temperature of zero
+/// hands out the targets of the engine under `best`, seed for seed, over
+/// a pool read whole and over one large enough to be decided by rank.
+/// Above zero a seed draws the same targets each time it is asked, and
+/// the rows that hold the fewest requests do not lead under every seed.
+#[test]
+fn the_tempered_picker_runs_where_best_runs_and_at_zero_decides_as_it_does() {
+    use crate::engine::{Health, Scratch, WorkerId};
+    let tempered = r#"{"best-with-temperature":{"temperature":0.5}}"#;
+    let bound = |bindings: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"t":{{"score":["least-requests"],"pick":{tempered}}},"q":{{"pick":"random"}}}},"bindings":[{bindings}]}}"#
+        ))
+    };
+    let some = StageRegistry::builtin().without_lifecycle();
+    for catalog in [StageRegistry::builtin(), some] {
+        for binding in [
+            r#"{"profile":"t"}"#,
+            r#"{"profile":"q","shadow":"t"}"#,
+            r#"{"plan":"pd-pair","profiles":{"prefill":"t","decode":"t"}}"#,
+            r#"{"plan":"epd","profiles":{"encode":"t","prefill":"t","decode":"t"}}"#,
+        ] {
+            let built = bound(binding).validate_in(&catalog, &[]);
+            assert!(built.is_ok(), "{binding}: {:?}", built.err());
+        }
+    }
+
+    let engine = |score: &str, pick: &str| -> Engine {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":[{score}],"pick":{pick}}}}}}}"#
+        ))
+        .validate()
+        .expect("the document validates")
+    };
+    let row = |(position, in_flight): (u32, u32)| Candidate {
+        position,
+        id: WorkerId(100 + u64::from(position)),
+        in_flight,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        ..Candidate::default()
+    };
+    let targets = |engine: &Engine, rows: &[Candidate], seed: u64| -> Vec<WorkerId> {
+        let pool = PoolFacts {
+            pool_size: rows.len() as u32,
+            generation: 1,
+            ..PoolFacts::default()
+        };
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decision = engine.decide(&facts, &pool, rows, &cx, &mut Scratch::new());
+        let pick = decision.pick().expect("a pick");
+        pick.targets.as_slice().iter().map(|t| t.id).collect()
+    };
+    let zero = r#"{"best-with-temperature":{"temperature":0}}"#;
+    for rows in [8u32, 24] {
+        let rows: Vec<Candidate> = (0..rows).map(|at| row((at, (at * 7) % 5))).collect();
+        for score in [
+            r#""least-requests""#,
+            r#""least-requests","fewest-sessions""#,
+        ] {
+            let (best, cold) = (engine(score, r#""best""#), engine(score, zero));
+            let warm = engine(score, tempered);
+            let mut leaders = BTreeSet::new();
+            for seed in 0..64u64 {
+                assert_eq!(
+                    targets(&cold, &rows, seed),
+                    targets(&best, &rows, seed),
+                    "{} rows under {score}, seed {seed}",
+                    rows.len()
+                );
+                let drawn = targets(&warm, &rows, seed);
+                assert_eq!(drawn, targets(&warm, &rows, seed), "seed {seed} replays");
+                assert_eq!(drawn.len(), 4, "seed {seed}");
+                leaders.insert(rows[(drawn[0].0 - 100) as usize].in_flight);
+            }
+            assert!(
+                leaders.len() > 1,
+                "{score}: every seed led with {leaders:?}"
+            );
+        }
+    }
 }
 
 /// The start a binding is built from by hand ([`Binding::of`]) is the
@@ -2327,11 +2530,81 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         })
     );
 
+    // The canary of a binding of one profile is decided: by a share, by a
+    // header of the view, and by tenants under a host that states each
+    // request's tenant. Every other canary is refused by its own path.
+    let canary = r#""canary":{"profile":"q","percent":5}"#;
+    let taken = spec_with_binding(&format!(r#"{{"profile":"p",{canary}}}"#));
+    assert_eq!(taken.validate().err(), None);
+    let tenants =
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme"]}}"#);
     assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","percent":5}}"#
-        )),
-        ("bindings[0].canary".to_string(), "the canary binding")
+        not_in_build(&tenants),
+        (
+            "bindings[0].canary.tenants".to_string(),
+            "a canary by tenants"
+        )
+    );
+    let stating = StageRegistry::builtin().stating_tenants();
+    assert_eq!(tenants.validate_in(&stating, &[]).err(), None);
+    // A tenant is named by an id, as a binding's `match.tenant` names it.
+    assert_eq!(
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme",""]}}"#)
+            .validate_in(&stating, &[])
+            .err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.tenants".into(),
+            value: "\"\"".into(),
+            reason: "a tenant id",
+        })
+    );
+    let pair =
+        format!(r#"{{"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},{canary}}}"#);
+    assert_eq!(
+        not_in_build(&spec_with_binding(&pair)),
+        (
+            "bindings[0].canary".to_string(),
+            "a canary under a pair plan"
+        )
+    );
+    // A binding names a shadow beside its canary: a third profile. The
+    // canary's own profile decides live, so no shadow names it. A canary
+    // of every request would leave the shadow none, and is refused at its
+    // share.
+    let mut both = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"r",{canary}}}"#));
+    let third = both.profiles["q"].clone();
+    both.profiles.insert("r".into(), third);
+    assert_eq!(both.validate().err(), None);
+    let same = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"q",{canary}}}"#));
+    assert_eq!(
+        same.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].shadow".into(),
+            value: "q".into(),
+            reason: "a profile unused by live decisions",
+        })
+    );
+    let mut every = both.clone();
+    let share = every.bindings[0].canary.as_mut().expect("the canary");
+    share.percent = Some(100);
+    assert_eq!(
+        every.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.percent".into(),
+            value: "100".into(),
+            reason: "under 100 beside a shadow: the canary would decide every request and the shadow none",
+        })
+    );
+    let alone = r#"{"profile":"p","canary":{"profile":"q","percent":100}}"#;
+    assert_eq!(spec_with_binding(alone).validate().err(), None);
+    // A host that makes some lifecycle calls only serves no canary yet.
+    let served = StageRegistry::builtin().without_lifecycle();
+    assert_eq!(
+        taken.validate_in(&served, &[]).err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary".into(),
+            what: "a canary through a served controller",
+        })
     );
     assert_eq!(
         spec_with_binding(
@@ -2365,26 +2638,23 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         )),
         "bindings[0].canary.percent"
     );
-    assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
+    // A canary by a header names a header of the view's list.
+    let header = |name: &str| {
+        spec_with_binding(&format!(
+            r#"{{"profile":"p","canary":{{"profile":"q","header":{{"name":"{name}","values":["beta"]}}}}}}"#
         ))
-        .1,
-        "the canary binding"
+    };
+    assert_eq!(header("x-session-id").validate().err(), None);
+    assert_eq!(
+        header("x-unlisted").validate().err(),
+        Some(SpecError::HeaderNotAllowed {
+            path: "bindings[0].canary.header.name".into(),
+            name: "x-unlisted".into(),
+        })
     );
 
-    assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","override":"allowed"}"#
-        )),
-        (
-            "bindings[0].override".to_string(),
-            "the profile override header"
-        )
-    );
-    assert!(spec_with_binding(r#"{"profile":"p","override":"locked"}"#)
-        .validate()
-        .is_ok());
+    // A binding's `override` has a case of its own
+    // ([`override_allowed_runs_under_the_single_plan_of_a_host_in_process`]).
     assert_eq!(
         spec_with_binding(r#"{"profile":"p","admission":{"enabled":true}}"#)
             .validate()
@@ -2629,10 +2899,28 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         not_in_build(&matching(r#"{"priority":{"max":-1}}"#)).1,
         "the priority matcher"
     );
+    // A header is honoured: its name is checked in shape and each of its
+    // values is named once, and a binding that states it validates, with
+    // values and with none.
     assert_eq!(
-        not_in_build(&matching(r#"{"header":{"name":"x-session-id"}}"#)).1,
-        "the header matcher"
+        bad_field(&matching(r#"{"header":{"name":"X-Session-Id"}}"#)),
+        "bindings[0].match.header.name"
     );
+    assert_eq!(
+        matching(r#"{"header":{"name":"x-session-id","values":["a","b","a"]}}"#)
+            .validate()
+            .err(),
+        Some(SpecError::Duplicate {
+            path: "bindings[0].match.header.values".into(),
+            name: "a".into()
+        })
+    );
+    for honoured in [
+        r#"{"header":{"name":"x-session-id"}}"#,
+        r#"{"header":{"name":"x-session-id","values":["a","b"]}}"#,
+    ] {
+        assert!(matching(honoured).validate().is_ok(), "{honoured}");
+    }
     assert_eq!(
         matching(r#"{"header":{"name":"x-other","values":["a"]}}"#)
             .validate()
@@ -2642,10 +2930,20 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
             name: "x-other".into()
         })
     );
+    // The prompt's size is honoured: its bounds are checked in shape, and
+    // a binding that states them validates.
     assert_eq!(
-        not_in_build(&matching(r#"{"prompt_tokens":{"min":1024}}"#)).1,
-        "the prompt-tokens matcher"
+        bad_field(&matching(r#"{"prompt_tokens":{}}"#)),
+        "bindings[0].match.prompt_tokens"
     );
+    assert_eq!(
+        bad_field(&matching(r#"{"prompt_tokens":{"min":2,"max":1}}"#)),
+        "bindings[0].match.prompt_tokens.min"
+    );
+    for bounds in [r#"{"min":1024}"#, r#"{"max":8}"#, r#"{"min":8,"max":8}"#] {
+        let sized = matching(&format!(r#"{{"prompt_tokens":{bounds}}}"#));
+        assert!(sized.validate().is_ok(), "{bounds}");
+    }
     assert_eq!(
         matching(r#"{"labels":["large","large"]}"#).validate().err(),
         Some(SpecError::Duplicate {
@@ -2657,6 +2955,69 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         not_in_build(&matching(r#"{"labels":["large"]}"#)).1,
         "the label matcher"
     );
+}
+
+/// A binding matches by a tenant, or by a priority band, under a host that
+/// states that fact of each request, which its catalog says. Over any
+/// other catalog the field is refused by its own name, as it was before
+/// the engine could ask it: the stock catalog, the one the stock
+/// controller validates in, and one that says the other word alone. A
+/// field's shape is checked over each.
+#[test]
+fn a_tenant_and_a_priority_band_are_matched_under_a_host_that_states_them() {
+    type Says = fn(StageRegistry) -> StageRegistry;
+    let tenants: Says = StageRegistry::stating_tenants;
+    let priorities: Says = StageRegistry::stating_priorities;
+    for (matcher, path, what, says, other) in [
+        (
+            r#"{"tenant":"acme"}"#,
+            "bindings[0].match.tenant",
+            "the tenant matcher",
+            tenants,
+            priorities,
+        ),
+        (
+            r#"{"priority":{"min":3,"max":3}}"#,
+            "bindings[0].match.priority",
+            "the priority matcher",
+            priorities,
+            tenants,
+        ),
+    ] {
+        let document = spec_with_binding(&format!(r#"{{"match":{matcher},"profile":"p"}}"#));
+        let refused = Some(SpecError::NotInBuild {
+            path: path.to_owned(),
+            what,
+        });
+        for unsaid in [
+            StageRegistry::builtin(),
+            StageRegistry::builtin().without_lifecycle(),
+            other(StageRegistry::builtin()),
+        ] {
+            assert_eq!(document.validate_in(&unsaid, &[]).err(), refused, "{path}");
+        }
+        let said = says(StageRegistry::builtin());
+        assert!(document.validate_in(&said, &[]).is_ok(), "{path}");
+    }
+    // A host that states both takes a binding that states both, and a
+    // shape error stands over it as over any catalog.
+    let both = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
+    let stating = |m: &str| {
+        let binding = format!(r#"{{"match":{m},"profile":"p"}}"#);
+        spec_with_binding(&binding).validate_in(&both, &[])
+    };
+    assert!(stating(r#"{"tenant":"acme","priority":{"max":-1}}"#).is_ok());
+    for (matcher, path) in [
+        (r#"{"tenant":""}"#, "bindings[0].match.tenant"),
+        (r#"{"priority":{}}"#, "bindings[0].match.priority"),
+    ] {
+        match stating(matcher).err() {
+            Some(SpecError::BadField { path: at, .. }) => assert_eq!(at, path),
+            other => panic!("{matcher} validated as {other:?}"),
+        }
+    }
 }
 
 /// A binding's overload block names no number. Either one is refused by
@@ -2859,7 +3220,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
         not_in_build(&spec),
         (
             "profiles.cache_aware.score[0].prefix-affinity".to_string(),
-            "the prefix-affinity decay"
+            "the prefix-affinity accounting"
         )
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
@@ -3492,6 +3853,7 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
         across_ranks: AcrossRanks::default(),
     };
     let signals = BTreeMap::from([("held".to_owned(), held)]);
+    let plugins = BTreeMap::from([("named".to_owned(), NamedPlugin::default())]);
     let mut profiles = base.profiles.clone();
     let profile = profiles.values().next().expect("a profile").clone();
     profiles.insert("another".to_owned(), profile);
@@ -3545,6 +3907,13 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
             "plans",
             PolicySpec {
                 plans,
+                ..base.clone()
+            },
+        ),
+        (
+            "plugins",
+            PolicySpec {
+                plugins,
                 ..base.clone()
             },
         ),

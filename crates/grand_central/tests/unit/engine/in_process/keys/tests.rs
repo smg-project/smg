@@ -922,3 +922,27 @@ fn a_key_with_no_pin_takes_the_lists_turn_and_claims_its_worker() {
         SessionVerdict::Claimed(targets(&passed)[0].1)
     );
 }
+
+/// No pick reads the size of one block under a preset no stage of which
+/// declares a request's hashes. One request is decided twice, each time by
+/// an engine and a list of its own: once with a model's block size stated
+/// and once with none. It names the same workers in the same order, at
+/// sixteen keys a preset. The engine's own call states no size of a block
+/// for a request it makes under such a document.
+#[test]
+fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
+    for name in ["power_of_two", "least_load", "consistent_hashing"] {
+        for key in 1..=16 {
+            let named = |block_size: u32| {
+                let engine = preset(name);
+                assert!(engine.spec().reads_no_block(), "{name}");
+                let members = PublishedList::new(pool(8));
+                let mut asks = keyed(key, &members);
+                asks.request.facts.prompt_tokens = 300;
+                asks.request.facts.block_size = block_size;
+                targets(&decided(&engine, &asks).decision)
+            };
+            assert_eq!(named(16), named(0), "{name}, key {key}");
+        }
+    }
+}

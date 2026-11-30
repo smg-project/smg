@@ -72,7 +72,9 @@ pub struct DecisionNames {
     pub plan: &'static str,
     /// The profile named by the trace. This and the stage names are empty
     /// where the decision was made ahead of every profile, or the trace's
-    /// profile is outside the binding.
+    /// profile is outside a pair's binding. Under the `single` plan the
+    /// trace's profile is named whichever profile the binding names: a
+    /// request may name its own there (`override: allowed`).
     pub profile: String,
     /// The profile's picker.
     pub picker: String,
@@ -103,7 +105,15 @@ impl DecisionRecord {
         let Some(at) = trace.made_under() else {
             return Some(names);
         };
-        if let Some(profile) = engine.profile_under(binding, at) {
+        // A single request may name its profile, and its binding's canary
+        // may decide it: its trace then names a profile of the document
+        // that is not the binding's own.
+        let named = || {
+            let named = engine.profiles().get(usize::from(at));
+            let named = named.filter(|_| binding.plan == Plan::Single);
+            named.map(|profile| &**profile)
+        };
+        if let Some(profile) = engine.profile_under(binding, at).or_else(named) {
             names.profile.clone_from(&profile.name);
             profile.picker.name().clone_into(&mut names.picker);
             names.filters = profile

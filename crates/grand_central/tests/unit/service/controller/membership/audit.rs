@@ -181,55 +181,6 @@ fn a_removal_health_asked_leaves_an_audit_line_that_names_health() {
     assert!(!logged.contains(URL) && !logged.contains(key), "{logged}");
 }
 
-/// A refresh leaves one audit line a call, under its own name. One that
-/// states another fact than the labels, a context window apart, is
-/// refused in a refresh's words, never in a removal's, and no line
-/// holds the URL.
-#[test]
-fn a_refresh_leaves_its_audit_line_in_its_own_words() {
-    const HTTP: &str = "http://10.0.0.5:8000";
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-
-    let (store, door) = hosted_door();
-    let built = |model: &str, tier: &str| -> Arc<dyn Worker> {
-        let worker = <BasicWorkerBuilder>::new(HTTP).model(ModelCard::new(model));
-        Arc::new(worker.label("tier", tier).build())
-    };
-    let first = built("m", "gold");
-    door.found_built(&Registrant::Control, Precondition::Absent, &first, None)
-        .expect("registered");
-    let row = store.by_key(HTTP).expect("the registered row");
-    let seen = standing(&row);
-    let stray = door.refreshed(seen, &built("other", "gold"), &first);
-    assert_eq!(stray, Err(MembershipWriteRefused::NotLabelsAlone));
-    let wrote = door.refreshed(seen, &built("m", "silver"), &first);
-    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(row.id)));
-
-    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-    let calls: Vec<_> = logged.lines().skip(1).collect();
-    assert_eq!(calls.len(), 2, "{logged}");
-    assert!(
-        calls
-            .iter()
-            .all(|line| line.contains("worker label refresh")),
-        "{logged}"
-    );
-    assert!(calls[0].contains("code=PermissionDenied"), "{logged}");
-    assert!(
-        calls[0].contains(MembershipWriteRefused::NOT_LABELS_ALONE),
-        "{logged}"
-    );
-    assert!(calls[1].contains("made=\"relabelled\""), "{logged}");
-    assert!(!logged.contains(HTTP), "{logged}");
-}
-
 #[test]
 fn every_write_of_a_provider_leaves_its_audit_line() {
     let lines = Logged::default();

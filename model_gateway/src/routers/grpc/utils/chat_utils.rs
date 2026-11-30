@@ -801,16 +801,45 @@ fn resolve_template_thinking(
 }
 
 /// Validate content sent to a model template, using the tool declarations
-/// that the template will receive.
+/// that the template will receive; `media` says how the caller's road lists
+/// the request's media.
 pub(crate) fn validate_chat_template_content_parts(
     request: &ChatCompletionRequest,
+    media: MediaListing,
 ) -> Result<(), String> {
-    validate_chat_parts(&request.messages, Some(request))
+    validate_chat_parts(&request.messages, Some(request), media)
 }
 
-/// Validate gRPC chat content outside the regular template preparation path.
+/// Validate gRPC chat content outside the regular template preparation path:
+/// the door of the plain render ([`process_chat_messages_with_encoding`]) and
+/// of a builder that lists no media ahead of it.
 pub(crate) fn validate_chat_content_parts(messages: &[ChatMessage]) -> Result<(), String> {
-    validate_chat_parts(messages, None)
+    validate_chat_parts(messages, None, MediaListing::AsRendered)
+}
+
+/// How the road a chat request takes lists its media for the placeholders of
+/// its prompt, which decides the roles the door takes a media part in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaListing {
+    /// As the rendered prompt holds them
+    /// (`multimodal::media_plan_chat_as_rendered`): a media part is taken in
+    /// every role whose media the plan lists.
+    AsRendered,
+    /// In request order: a renderer may move a system, developer or root
+    /// message, and a media part of one would then be bound to the
+    /// placeholder of another, so the door keeps media to user and tool
+    /// messages.
+    RequestOrder,
+}
+
+impl MediaListing {
+    /// The roles a media part is taken in, as the refusal names them.
+    fn taking_roles(self) -> &'static str {
+        match self {
+            Self::AsRendered => "user, tool, system, developer and root",
+            Self::RequestOrder => "user and tool",
+        }
+    }
 }
 
 /// Reject unsupported parts and permit a homogeneous list of declared Flash
@@ -818,6 +847,7 @@ pub(crate) fn validate_chat_content_parts(messages: &[ChatMessage]) -> Result<()
 fn validate_chat_parts(
     messages: &[ChatMessage],
     template_request: Option<&ChatCompletionRequest>,
+    media: MediaListing,
 ) -> Result<(), String> {
     for message in messages {
         let content = match message {
@@ -830,18 +860,20 @@ fn validate_chat_parts(
             ChatMessage::Function { .. } => None,
         };
         let assistant = matches!(message, ChatMessage::Assistant { .. });
-        // The roles whose content the public contract keeps to text: a media
-        // part there is refused here, before any fetch, in this door's own
-        // sentence, not after the pipeline processed it and the rendered
-        // prompt's anchors did not match it (none for a system, developer or
-        // root part; one too many for an assistant part on a template that
-        // renders assistant media). The binding carries the role's article
-        // for the sentence.
+        // The roles whose content this door keeps to text: a media part
+        // there is refused here, before any fetch, in this door's own
+        // sentence. The plan lists no media of an assistant message, so such
+        // a part would reach no prompt on any road, or stand one too many
+        // against the anchors of a template that renders it. A system,
+        // developer or root part is refused where the road lists media in
+        // request order ([`MediaListing::RequestOrder`]). The binding carries
+        // the role's article for the sentence.
+        let in_request_order = media == MediaListing::RequestOrder;
         let text_only_role = match message {
-            ChatMessage::System { .. } => Some("a system"),
-            ChatMessage::Developer { .. } => Some("a developer"),
+            ChatMessage::System { .. } => in_request_order.then_some("a system"),
+            ChatMessage::Developer { .. } => in_request_order.then_some("a developer"),
             ChatMessage::Assistant { .. } => Some("an assistant"),
-            ChatMessage::Root { .. } => Some("a root"),
+            ChatMessage::Root { .. } => in_request_order.then_some("a root"),
             ChatMessage::User { .. } | ChatMessage::Tool { .. } | ChatMessage::Function { .. } => {
                 None
             }
@@ -881,7 +913,8 @@ fn validate_chat_parts(
                         if let (Some(kind), Some(role)) = (media_part_type(part), text_only_role) {
                             return Err(format!(
                                 "Unsupported chat content part type {kind:?} in {role} message \
-                                 for gRPC backends: media parts are taken in user and tool messages"
+                                 for gRPC backends: media parts are taken in {} messages",
+                                media.taking_roles()
                             ));
                         }
                     }

@@ -599,9 +599,9 @@ fn a_ranks_row_taken_anew_behind_a_last_removal_leaves_that_stream() {
     assert_eq!((blocks(), f.stream_of(upper)), (1, Some((beside, 1))));
 }
 
-/// A ticket from before the row's object was laid again opens nothing
-/// and is counted. The row is another stream's by then, and what that
-/// stream wrote stands.
+/// A ticket from before the row's object was laid again opens nothing.
+/// The row is another stream's by then, and what that stream wrote
+/// stands.
 #[test]
 fn a_ticket_from_before_the_row_was_laid_again_opens_nothing() {
     let f = Ranked::new();
@@ -625,7 +625,6 @@ fn a_ticket_from_before_the_row_was_laid_again_opens_nothing() {
 
     assert!(f.host.open(ticket, &worker, MODEL).is_none());
     assert_eq!(f.tables.indexed_blocks(row, 1), 1);
-    assert_eq!(f.host.skipped_subscriptions().no_row, 1);
 }
 
 /// No stream takes a row its leaving stream still clears: a batch
@@ -1500,7 +1499,7 @@ fn an_opening_the_holder_names_no_rows_for_is_refused_and_releases_nothing() {
     let lower = store.upsert(rank_facts(URL, URL, 0)).id();
     let upper = store.upsert(rank_facts(UPPER, URL, 1)).id();
     for id in [lower, upper] {
-        tables.member(&store.get(id).expect("the row"));
+        tables.member(&store.row(id).expect("the row"));
     }
     let (stands, asked) = (0, AtomicU32::new(0));
     let between = Arc::new(Between {
@@ -1539,7 +1538,7 @@ fn an_opening_refused_at_its_second_call_has_released_its_rows() {
     let lower = store.upsert(rank_facts(URL, URL, 0)).id();
     let upper = store.upsert(rank_facts(UPPER, URL, 1)).id();
     for id in [lower, upper] {
-        tables.member(&store.get(id).expect("the row"));
+        tables.member(&store.row(id).expect("the row"));
     }
     let (stands, asked) = (1, AtomicU32::new(0));
     let between = Arc::new(Between {
@@ -1585,7 +1584,7 @@ fn an_opening_refused_for_its_object_at_its_second_call_has_released_its_rows() 
     let lower = store.upsert(rank_facts(URL, URL, 0)).id();
     let upper = store.upsert(rank_facts(UPPER, URL, 1)).id();
     for id in [lower, upper] {
-        tables.member(&store.get(id).expect("the row"));
+        tables.member(&store.row(id).expect("the row"));
     }
     // The holder names the row alone, at every ask.
     let between = Arc::new(Between {
@@ -1791,7 +1790,7 @@ fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     let lower = store.upsert(rank_facts(URL, URL, 0)).id();
     let upper = store.upsert(rank_facts(UPPER, URL, 1)).id();
     for id in [lower, upper] {
-        tables.member(&store.get(id).expect("the row"));
+        tables.member(&store.row(id).expect("the row"));
     }
     let asked = Arc::new(Asked {
         upper,

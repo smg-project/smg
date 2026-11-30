@@ -122,6 +122,10 @@ impl<S: ReadsLoad> Lifecycle for WithLoadReportAgeLimit<S> {
     fn hears(&self) -> EventSet {
         self.stage.hears()
     }
+
+    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+        self.stage.lasting_part()
+    }
 }
 
 impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
@@ -267,6 +271,13 @@ impl Scorer for LeastRequests {
     // Scores by the count in flight: a late count moves the pick.
     fn refuses_by_reports(&self) -> bool {
         false
+    }
+
+    /// The rows a picker drew are costed among themselves: each row's
+    /// count is read off that row alone, and the scores are normalized
+    /// over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
     }
 
     fn score(
@@ -1129,25 +1140,6 @@ fn with_costs(work: impl FnOnce(&mut Vec<RowCost>) -> TieBand) -> TieBand {
     costs.clear();
     COSTS.set(costs);
     band
-}
-
-/// Writes scores from finite costs with a finite span, lower cost better.
-/// Costs within `margin` of the least cost score `1.0`. The returned band
-/// is zero, since the tie is already in the scores. Calls `cost` once for
-/// each position of `out`, in order.
-pub fn score_costs(
-    out: &mut [f32],
-    margin: CostMargin,
-    mut cost: impl FnMut(usize) -> f64,
-) -> TieBand {
-    with_costs(|costs| {
-        costs.extend((0..out.len()).map(|i| RowCost::Sum(cost(i))));
-        let mut bounds = CostBounds::EMPTY;
-        for &cost in costs.iter() {
-            bounds.include(cost.value());
-        }
-        write_cost_scores(out, margin, costs, bounds)
-    })
 }
 
 fn write_cost_scores(

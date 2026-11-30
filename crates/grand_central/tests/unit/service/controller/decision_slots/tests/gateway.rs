@@ -55,12 +55,11 @@ fn late_single(bed: &Bed) -> WorkerId {
         ..WorkerFacts::default()
     };
     let late = rewritten(bed, facts);
-    let row = bed.store.get(late).expect("the row");
+    let row = bed.store.row(late).expect("the row");
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);
-    let listed = bed.store.snapshot().booked_of(late);
-    assert_eq!(listed, None, "no world lists the worker yet");
+    assert!(bed.store.unlisted(late), "no world lists the worker yet");
     late
 }
 
@@ -133,7 +132,7 @@ async fn a_veto_on_a_worker_given_one_more_model_in_place_holds_it_back_there() 
             bed.store.gateway_veto(GATEWAY, vetoed, Some(until));
         }
         for worker in [beside, vetoed] {
-            let mut facts = bed.store.get(worker).expect("the row").facts;
+            let mut facts = bed.store.row(worker).expect("the row").facts;
             facts.models.push(ADDED.to_owned());
             assert_eq!(rewritten(&bed, facts), worker, "the id stands");
         }

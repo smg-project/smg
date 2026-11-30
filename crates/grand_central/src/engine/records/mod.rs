@@ -87,6 +87,7 @@ use smg_worker::{
 };
 
 pub use self::single::decide;
+pub(crate) use self::single::decide_by_canary;
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
     framework::{Engine, Scratch, WholeRows},
@@ -227,6 +228,9 @@ pub struct Live<'a> {
     /// Whether nobody reads the best rows of the decision's trace
     /// ([`Self::unread`]).
     unread: bool,
+    /// Whether the decision's caller reads its first target and no other
+    /// ([`Self::first_alone`]).
+    first_alone: bool,
     /// The list's own word, where the decision is over one list
     /// ([`Self::turning`]).
     word: Option<&'a AtomicU64>,
@@ -273,6 +277,7 @@ impl<'a> Live<'a> {
             counted_key: session_key.filter(|_| needs.session_in_flight),
             sessions: needs.active_sessions,
             unread: false,
+            first_alone: false,
             word: None,
             rest: false,
         }
@@ -281,22 +286,49 @@ impl<'a> Live<'a> {
     /// These reads with every record of the decision written at rest: the
     /// row is copied with its health clear, and no worker object is read
     /// to fill it.
-    /// Only under a document no stage of which reads a count a worker
-    /// object alone holds ([`Engine::rows_stand`]), and only where `stand`
+    /// Only where `stands`: no stage the decision runs reads a count a
+    /// worker object alone holds, by its binding's word
+    /// ([`Engine::rows_stand_under`]). And only where `stand`
     /// says, of the process's word of published states
     /// ([`published_word`]), that every list of the decision stands under
     /// it ([`PoolRecords::stands`]) and that its host states no veto beside
-    /// the rows. The word is read here, ahead of every question a list asks
-    /// its workers under it and of every record the decision writes.
+    /// the rows. An encode request's caller says no there as well for a
+    /// request its pass may spread: the spread reads each encoder's count
+    /// of requests under every profile. The word is read here, ahead of
+    /// every question a list asks its workers under it and of every record
+    /// the decision writes.
     ///
     /// Every list, because the engine's rule for an emptied pool picks by
     /// the count in flight, also of rows that carry no veto: it steers
     /// only where a row of the decision carries a veto or its host masks
     /// one, and then every record is read as it always was.
     #[must_use]
-    pub(crate) fn rested_where(self, engine: &Engine, stand: impl FnOnce(u64) -> bool) -> Self {
+    pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
         Self {
-            rest: engine.rows_stand() && stand(published_word()),
+            rest: stands && stand(published_word()),
+            ..self
+        }
+    }
+
+    /// Whether a list the decision writes behind a call of its host is
+    /// written by these reads as they stand, where `word` is the
+    /// process's word as [`Self::rested_where`] read it: yes where they
+    /// are not at rest, which loads nothing, and where the word reads
+    /// the same still. A host's call takes its own time: a worker that
+    /// publishes a veto inside it is read behind it
+    /// ([`Self::read_whole`]), as a decision not at rest reads it.
+    #[must_use]
+    pub(crate) fn stands_still(&self, word: u64) -> bool {
+        !self.rest || published_word() == word
+    }
+
+    /// These reads with every record read from its worker object: for a
+    /// list written behind a call of its host inside which a published
+    /// state moved ([`Self::stands_still`]).
+    #[must_use]
+    pub(crate) fn read_whole(self) -> Self {
+        Self {
+            rest: false,
             ..self
         }
     }
@@ -315,6 +347,21 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// These reads for a decision whose caller reads its first target and
+    /// no other, where `first_alone`: the engine's own call on its first
+    /// ask, of a request that states no rule of its route, where nobody
+    /// reads the decision's best rows ([`Self::unread`]) and the document
+    /// names no shadow. The front that runs the decision states the word
+    /// to the engine's scratch ([`Scratch::first_alone`]), which the
+    /// borrow of the thread's buffers hands it cleared.
+    #[must_use]
+    pub(crate) fn first_alone(self, first_alone: bool) -> Self {
+        Self {
+            first_alone,
+            ..self
+        }
+    }
+
     /// These reads for a decision nobody reads the best rows of, where
     /// `unread`: one kept behind a placement, which hands out no trace,
     /// under a document none of whose stages takes its issue and that
@@ -325,6 +372,12 @@ impl<'a> Live<'a> {
     #[must_use]
     pub(crate) fn unread(self, unread: bool) -> Self {
         Self { unread, ..self }
+    }
+
+    /// Whether nobody reads the best rows of the decision's trace
+    /// ([`Self::unread`]).
+    pub(crate) const fn is_unread(&self) -> bool {
+        self.unread
     }
 
     /// These reads with the request's key counted under `session_key`: for
@@ -380,7 +433,7 @@ impl<'a> Live<'a> {
     /// request's whose every list is wholly available
     /// ([`Self::rested_where`]): its rows are written ready with no other
     /// bit, as the object would say, and their counts stay at rest, which
-    /// no stage of its document reads.
+    /// nothing the decision runs reads.
     #[inline]
     fn object(&self, worker: &dyn Worker, row: &mut Candidate) {
         if self.rest {
@@ -404,18 +457,7 @@ impl<'a> Live<'a> {
             };
             return;
         }
-        let state = worker.routing_state();
-        let held = !state.can_execute;
-        row.health = Health {
-            healthy: state.healthy,
-            breaker_open: held,
-            stalled: state.stalled || held,
-            // Asked of a worker that is not ready alone: a ready one is
-            // not being drained.
-            draining: !state.healthy && worker.status() == WorkerStatus::Draining,
-            overloaded: state.overloaded,
-        };
-        row.in_flight = u32::try_from(state.load).unwrap_or(u32::MAX);
+        (row.health, row.in_flight) = object_stated(worker);
         if let Some(key) = self.counted_key {
             row.session_in_flight =
                 u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
@@ -439,6 +481,27 @@ impl<'a> Live<'a> {
             load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
         }
     }
+}
+
+/// What `worker`'s object says of its health and of its requests in
+/// flight: one read of the object for its status, its circuit breaker and
+/// its overload and liveness vetoes, as a decision's record states them
+/// ([`Live::object`]). A reader of the rows that makes no decision asks it
+/// too, so both read one object alike.
+#[inline(always)]
+pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
+    let state = worker.routing_state();
+    let held = !state.can_execute;
+    let health = Health {
+        healthy: state.healthy,
+        breaker_open: held,
+        stalled: state.stalled || held,
+        // Asked of a worker that is not ready alone: a ready one is
+        // not being drained.
+        draining: !state.healthy && worker.status() == WorkerStatus::Draining,
+        overloaded: state.overloaded,
+    };
+    (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
 /// Writes `worker`'s report of `loads` into `row`, with the sample's
@@ -466,7 +529,7 @@ fn report_into(
 
 /// A worker's role as its record states it, by its registration: one
 /// reading for a list's record and for the report a stage is told.
-pub(super) fn stated_role(spec: &WorkerSpec) -> Role {
+pub(crate) fn stated_role(spec: &WorkerSpec) -> Role {
     Role::from(spec.worker_type)
 }
 
@@ -928,6 +991,15 @@ impl PoolRecords {
         self.places.get(at).map(|&(_, place)| place)
     }
 
+    /// The list's ids in rising order, each with its place: what
+    /// [`Self::place_of`] searches. A reader that holds ids in rising
+    /// order joins the two in one pass. Empty where two rows of the list
+    /// carry one id.
+    #[cfg(feature = "controller")]
+    pub(crate) fn by_id(&self) -> &[(WorkerId, u32)] {
+        &self.places
+    }
+
     /// Whether an engine of the list holds several rows, as a data-parallel
     /// engine holds one for each of its ranks ([`Engines`]).
     #[must_use]
@@ -1121,7 +1193,7 @@ impl PoolRecords {
     /// a worker's status, its circuit breaker, its overload and liveness
     /// vetoes and its count of requests in flight. A pair's or an encode
     /// request's decision whose every list is wholly available, under a
-    /// document no stage of which reads a count, reads none of them: its
+    /// binding nothing of which reads a count, reads none of them: its
     /// records are written ready.
     ///
     /// A worker's load report with its sample's instant is the one the
@@ -1786,7 +1858,9 @@ thread_local! {
 /// A live decision and the shadow profile decided behind it on this
 /// borrow share the word: the front states it once, for both. Its word on
 /// the rows written whole is taken back here too ([`Scratch::whole`]): a
-/// front states it behind its write, for the decisions of this borrow.
+/// front states it behind its write, for the decisions of this borrow. So
+/// is the word of a caller that reads a decision's first target alone
+/// ([`Live::first_alone`]), which no front states beside a shadow.
 #[inline]
 fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
     // The key's own call hands out the pointer alone: what a decision
@@ -1798,6 +1872,7 @@ fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
         return decide(&mut Buffers::default());
     };
     buffers.scratch.unread(false);
+    buffers.scratch.first_alone(false);
     buffers.scratch.no_whole();
     decide(&mut buffers)
 }

@@ -125,6 +125,120 @@ async fn explain_echoes_the_key_and_decision_and_names_only_the_standing_generat
     assert!(old.filter_names.is_empty() && old.scorer_names.is_empty());
 }
 
+/// A decision under a spec that matches by the prompt's size is kept
+/// under the binding its request resolved to. The answer names that
+/// binding, with its plan, its profile and the profile's stages: the
+/// model's first binding answers for no request of another size.
+#[tokio::test]
+async fn explain_names_the_binding_a_request_resolved_to_by_its_prompt_size() {
+    let (_elector, _standing, control) = electing(true);
+    let _ = bed::fleet(&control.shared.store, &control.shared.objects);
+    let document = "apiVersion: smg.policy/v1\nprofiles:\n  long: {filter: [healthy], score: [least-load], pick: best}\n  short: {filter: [healthy], pick: random}\nbindings:\n  - match: {prompt_tokens: {min: 64}}\n    profile: long\n  - profile: short\nexplain: {sample: 1}";
+    let generations = &control.shared.generations;
+    generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect("a valid document");
+
+    for (id, tokens, binding, profile, picker, scorers) in [
+        (1, 64, 0, "long", "best", &["least-load"][..]),
+        (2, 63, 1, "short", "random", &[][..]),
+    ] {
+        let mut frame = bed::frame(id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        let decided = decide_for_explain(&control, frame).await;
+        assert!(!decided.leases.is_empty(), "{tokens}");
+        let record = control
+            .explain(explain_request(id))
+            .await
+            .expect("a hit")
+            .into_inner();
+        assert_eq!((record.generation, record.binding), (1, binding));
+        assert_eq!(record.plan_name, "single");
+        assert_eq!(record.profile_name, profile);
+        assert_eq!(record.picker_name, picker);
+        assert_eq!(record.filter_names, ["healthy"]);
+        assert_eq!(record.scorer_names, scorers);
+    }
+}
+
+/// A frame's one header, the first of its view's list, with `value`.
+fn first_header(value: &str) -> Vec<proto::Header> {
+    vec![proto::Header {
+        name: 0,
+        value: value.to_owned(),
+    }]
+}
+
+/// So is a decision under a spec that matches by a header: the answer
+/// names the binding each frame's headers resolved to, and the last
+/// binding for a frame that carries none. The stock controller takes no
+/// spec that matches by a tenant or by a priority band: its catalog does
+/// not say that its callers state either one.
+#[tokio::test]
+async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
+    let (_elector, _standing, control) = electing(true);
+    let _ = bed::fleet(&control.shared.store, &control.shared.objects);
+    let bindings = [
+        "  - match: {header: {name: x-tier, values: [gold]}}\n    profile: reserved",
+        "  - match: {header: {name: x-tier}}\n    profile: tiered",
+        "  - profile: shared",
+    ];
+    let document = |bindings: &[&str]| {
+        let text = format!(
+            "apiVersion: smg.policy/v1\nview: {{headers: [x-tier]}}\nprofiles:\n  \
+             reserved: {{filter: [healthy], score: [least-load], pick: best}}\n  \
+             shared: {{filter: [healthy], pick: random}}\n  \
+             tiered: {{filter: [healthy], pick: round-robin}}\nbindings:\n{}\n\
+             explain: {{sample: 1}}",
+            bindings.join("\n")
+        );
+        text.into_bytes()
+    };
+    let generations = &control.shared.generations;
+    generations
+        .apply(document(&bindings), Format::Yaml)
+        .expect("a valid document");
+
+    for (id, value, binding, profile) in [
+        (1, Some("gold"), 0, "reserved"),
+        (2, Some("bronze"), 1, "tiered"),
+        (3, None, 2, "shared"),
+    ] {
+        let mut frame = bed::frame(id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.headers = value.map(first_header).unwrap_or_default();
+        let decided = decide_for_explain(&control, frame).await;
+        assert!(!decided.leases.is_empty(), "{id}");
+        let record = control
+            .explain(explain_request(id))
+            .await
+            .expect("a hit")
+            .into_inner();
+        assert_eq!((record.generation, record.binding), (1, binding), "{id}");
+        assert_eq!(record.profile_name, profile, "{id}");
+    }
+
+    // A spec that matches by a tenant, or by a band, is refused at the
+    // field's own path, in the words of a build that lacks the matcher.
+    for (matcher, said) in [
+        (
+            "{tenant: acme}",
+            "bindings[0].match.tenant: the tenant matcher is not in this build",
+        ),
+        (
+            "{priority: {min: 10}}",
+            "bindings[0].match.priority: the priority matcher is not in this build",
+        ),
+    ] {
+        let first = format!("  - match: {matcher}\n    profile: reserved");
+        let refused = generations
+            .apply(document(&[&first, "  - profile: shared"]), Format::Yaml)
+            .expect_err("a field its host does not state");
+        assert_eq!(refused.to_string(), said);
+    }
+}
+
 #[tokio::test]
 async fn explain_names_only_the_plan_for_a_shed_ahead_of_the_first_profile() {
     let (_elector, _standing, control) = electing(true);

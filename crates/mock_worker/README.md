@@ -101,19 +101,37 @@ a prepared control answers its layout before any frame, and a decode worker
 takes its prompt from that layout. A worker refuses the prepared request its
 engine refuses: a prefill worker one that its control does not name as the
 prefill side, that carries a layout, or whose control counts media and names
-no endpoint of the encoder; a decode worker one whose layout is missing,
+no single endpoint or carries an encode plan that is not whole (the
+client crate's `validate_encode_plan`: per-encoder counts only beside an
+endpoint list; such a list comes with counted media, at most one encoder an
+item, no empty endpoint, a count list for each modality with items and no
+other, each naming every encoder and summing to the modality's count, and an
+item for every encoder); a decode worker one whose layout is missing,
 names another request, or carries another version or binding than its
-control; either one whose control carries no binding or a binding that is
+control; either one whose control or layout is larger than the byte bound of
+the client crate's `Limits` (`RESOURCE_EXHAUSTED`, as the engine answers),
+whose control carries no binding or a binding that is
 not whole (the client crate's `validate_binding`: both request names, a
 bootstrap with a host, a port and a room, the wire's layout contract, a
 processor contract and a model revision), is of another version than the
-wire's, or names a timeout of zero, one that still carries raw media, or a
+wire's, or names a timeout of zero, one the client crate's
+`validate_prepared_request` refuses (raw media or extra media, input
+embeddings, a media identity, no sampling parameters or more than one
+sequence asked, a LoRA name, hidden states asked), or a
 layout with no control; a worker with no role every request with a prepared
 control. A worker reads the control ahead of the request's media batches, as
 the engine does: a request both refuse draws the refusal of its control. The
-engine also holds the binding's contract names and the
-timeout's upper bound to its own configuration: the mock has none and reads
-neither.
+engine also holds the binding's contract names, the timeout's upper bound
+and a bound on the media items to its own configuration: the mock has none
+and reads none of them. The engine holds a decode worker's layout to the
+client crate's `validate_manifest` (padded ids, the media items with their
+spans, the placeholder token ids); the mock's prefill worker answers a
+layout of the version, the binding and the prompt ids alone, and its decode
+worker reads the request name, the version, the binding and the prompt ids
+of a layout and no more. Ahead of the encode plan a prefill worker refuses a
+control that counts media and names no single endpoint, also where the
+control lists its encoders: the engine reads the single endpoint only where
+no list stands, so the mock refuses that one split plan the engine serves.
 What a gateway reads of such a worker at registration is set through the
 admin API's info patch: the capability (the `sglang_prepared` server arg) and,
 on the encode worker, the server args by which the engine's encoder says that
@@ -534,7 +552,11 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
   worker is registered) and advertises it as
-  `disaggregation_bootstrap_port`.
+  `disaggregation_bootstrap_port`. A test that serves a gRPC worker
+  in-process can bind that port itself and hand the listener over
+  (`grpc::serve_with_listeners_until`), so the number is never free between
+  the pick and the bind; a listener on another port than the worker numbers
+  stops the worker.
   With `--prefill-engine true` a realistic gRPC prefill worker first runs
   the prompt on its engine as a request of no output, as a regular worker
   prefills it: the prefix cache holds the prompt, `/admin/requests` records

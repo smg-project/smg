@@ -82,6 +82,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - The record of sent prefixes stands as a rule: [The record of sent prefixes](#the-record-of-sent-prefixes) names the new specs that can start one anew.
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 - That holds where the new spec changes no `signals`, and its `view` is the same or differs in its header list alone.
+- A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 - A profile is built anew too where one of its stages, built again, describes itself otherwise than the standing one. A host's own factory may build such a stage. A stage built again under another name is refused at validation.
 - A host with a stage table of its own validates both specs over the one table. A table built anew for each spec keeps no stage.
 - [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules, a tally of sends among them.
@@ -103,6 +104,9 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 **A lease of an earlier spec.**
 
 - What a stage hears of a lease, it hears of such a lease where it stood under the lease's spec and stands still. No stage built since hears it.
+- A plugin outlives its stage. Where an apply builds that stage anew, the new stage of the same name hears on for the plugin where it forwards, and its fallback stage hears nothing.
+- A spec that names the plugin under no `score` or `pick` ends that. The plugin then hears no more of a lease in flight, even where a later spec names it again.
+- A plugin that a spec names hears a lease's words through one stage: its first `score` or `pick` place, with the profiles taken in name order. Where an apply builds that stage anew, the new one hears on.
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new. A dispatch told while an apply is under way can miss a tally that apply builds new.
 
 ## Worker objects
@@ -110,7 +114,10 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 A host built with `worker-host` can keep a worker object for each membership row.
 
 - Make the holder with `Objects::new(registry)`.
+- A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
+- A host that files leases over the holder gives the store the holder's reader of counts once: `store.counted_by(move |row| objects.count_of(row))`. The call answers whether the store kept the reader: the first one stays.
+- A lease then counts on its worker's object from its booking to its end. With no reader, a lease books no count.
 - A row registered by a decided change around the holder (`MemoryStore::follow`) stands apart from the holder. The holder's registration of its key is refused until a snapshot is laid whole.
 - A standby and a `Watcher` also lay such a row at the next event that tells it and that the store takes.
 - The worker object's status is the one that counts. A status told the store the same way does nothing to the object.
@@ -181,7 +188,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - A pick carries the decode side's lease under the pair's id, and a shed carries none.
 - That lease keeps the generation and the time of the pair's first issue.
 - The guard counts the decode's dispatch from the first decision.
-- Behind a new spec the engine in force decides the side. It tells the issue only to stages it kept since the pair's spec.
+- Behind a new spec the engine in force decides the side. It tells the issue to the stages it kept since the pair's spec, and to a plugin whose stage it built anew.
 - A refusal comes back as `DecisionRefused::Decode` with its reason, and a decision that panics as `DecisionRefused::Faulted`.
 
 ### What a stage hears
@@ -193,7 +200,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - As a rule a stage that keeps state by issue hears the issue of each decode it is told of, before that decode's dispatch.
 - Under a pair asked with `decode_later`, a decode call issues the decode side. That issue is the one the stage hears.
 - A decode sent with no call goes out as the first pick's. The stage hears its issue at that dispatch, just ahead of the dispatch's own word.
-- A stage that a later spec built new hears none of these words: it never heard the pair's issue.
+- A stage that a later spec built new hears none of these words: it never heard the pair's issue. A plugin still hears them through such a stage, as under a lease of an earlier spec.
 - The lease told at that dispatch names the target taken.
 - At that dispatch a guard lends the stage the decision it holds. A controller's file lends each target's workers and ranks, with no trace beside the generation and the default row position, 0: there a stage reads a worker by its id.
 - One issue can go unheard in a host's own process. Where a stage panics at an issue, the stages behind it do not hear that issue. `InProcess::unheard` counts it.
@@ -209,13 +216,13 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 
 ### A host that files leases itself
 
-- A host that files pairs directly through `LeasesStore::issue_pair` can set the decode side to `LeaseState::Chosen`.
+- A host that files pairs directly through `MemoryStore::issue_pair` can set the decode side to `LeaseState::Chosen`.
 - The side keeps the pick's decode targets without booking a worker or starting a dispatch deadline.
 - A side still chosen leaves the store when its prefill ends.
 - Once the prefill is dispatched, `store.issue_decode(gateway, id, decode, now)` can replace that choice once, while the prefill is held.
 - It books the new first target and gives the decode five seconds to dispatch.
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
-- `LeasesStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
+- `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
 
 `issue_decode` refuses with a reason:
 
@@ -226,7 +233,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 | `PrefillNotHeld` | Its prefill does not stand dispatched. |
 | `DecodeStands` | Its chosen side has already been issued or dispatched, or its gateway ended it, or it took as many calls as one lease takes. |
 
-A guard answers the same four from its own note of the pair. A guard over a link asks its controller nothing and is refused: such a guard sends no decode call.
+A guard answers the same four from its own note of the pair. Over a link the guard's own call asks its controller nothing and is refused. A placement made by a controller's answer asks that decode again over the link in two halves: `Placement::decode_asked`, then `decode_placed`.
 
 ## Signals a decision can read
 
@@ -331,9 +338,9 @@ The lists below take the rows in that order.
 
 ### Feeding the store and the cache index
 
-- An embedded host can implement or use the store's ingress traits for health and leases.
+- An embedded host can use the store's own entries for health and leases.
 - One that keeps no worker objects writes a row as a decided change (`MemoryStore::follow`). Its own write hands that call the default place, `Position::default()`. A journaled store journals that write only under a term it took.
-- That host reads no row of the store: it keeps the rows it handed the store. `WorkersStore` gives it the epoch of the store's last write, and holds no write.
+- That host reads no row of the store: it keeps the rows it handed the store. `MemoryStore::epoch` gives it the epoch of the store's last write.
 - It feeds cache events through the worker host, under the `worker-host` feature.
 - It hands the holder of its worker objects the KV tables (`worker_host::KvTables`, `Objects::with_kv_tables`). `worker_host::KvHost` over that holder gives each event subscription its row.
 - The holder makes a row's lane where it states the row's facts, and retires it where the row leaves. A row has a lane under its first model, while its signals ask for events.
@@ -405,3 +412,11 @@ These calls belong to a host's own code, not to a spec.
 - Under a sessions rule the shadow then starts from the session pins that decision read, whether or not the decision is committed first.
 - With a scratch that holds no reading of that decision, it reads the pins as they stand.
 - A host that shadows a request decides it through `Engine::decide_keeping`, each time it decides it. A debug build can stop on a mix of the two entries on one request.
+
+**A request that names its profile.**
+
+- A host says that it hands names where it validates a spec: its catalog is `StageRegistry::builtin().naming_profiles()`. Over any other catalog the validator refuses `override: allowed`.
+- The host hands the name to `InProcess::place_overriding`, beside the request. It reads the name where its client states it. The engine reads no header for it.
+- Under a binding that says `override: allowed`, the named profile decides the request. Under any other binding the call places the request as `InProcess::place` does.
+- For such a binding `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs. A host that feeds what they say feeds a named request too.
+- A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`). [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.

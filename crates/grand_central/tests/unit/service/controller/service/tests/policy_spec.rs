@@ -665,3 +665,70 @@ fn a_write_call_that_found_no_place_is_told_to_ask_again() {
         "32 applies wait their turn: ask again later"
     );
 }
+
+/// The read call lists the gateways that answered a pushed document: one
+/// row for each gateway whose standing session said a `SpecAck`, in the
+/// gateways' order, with the generation its answer names. A gateway that
+/// answered nothing has no row, and a session's end takes its row. An
+/// answer changes its row once: one said again changes nothing, and
+/// neither does the answer of a session a newer one replaced.
+#[tokio::test]
+async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document() {
+    use crate::service::controller::gateways::SpecAnswer;
+
+    let (_elector, _standing, control) = sourced(true);
+    let now = Instant::now();
+    let term = control.shared.leading(now).expect("the bed leads");
+    let seat = |subject: &str| {
+        let gateway = told(subject).gateway();
+        let seated = control.shared.welcome(gateway, subject, term, now);
+        seated.expect("a seat")
+    };
+    let rows = || async {
+        let read = from("operator-a", proto::GetPolicySpecRequest::default());
+        let answer = control.get_policy_spec(read).await;
+        answer.expect("the standing document").into_inner().acks
+    };
+    let row = |gateway_id: &str, generation, accepted, error: &str| proto::GatewayAckRow {
+        gateway_id: gateway_id.to_owned(),
+        generation,
+        accepted,
+        error: error.to_owned(),
+    };
+
+    // Three gateways are present, and none answered yet.
+    let (ahead, behind, silent) = (seat("gateway-b"), seat("gateway-a"), seat("gateway-c"));
+    assert_eq!(rows().await, []);
+
+    // One took the standing generation and one refused another: a row
+    // carries the generation its own answer names.
+    let took = SpecAnswer {
+        generation: 1,
+        accepted: true,
+        error: String::new(),
+    };
+    let refusal = SpecAnswer {
+        generation: 7,
+        accepted: false,
+        error: "no such stage".to_owned(),
+    };
+    assert!(ahead.answered(took));
+    assert!(behind.answered(refusal.clone()));
+    let refused = row("gateway-a", 7, false, "no such stage");
+    let both = [refused.clone(), row("gateway-b", 1, true, "")];
+    assert_eq!(rows().await, both);
+
+    // An answer the row holds changes nothing: its session logs a refusal
+    // once. Nor does the answer of a session a newer one replaced.
+    assert!(!behind.answered(refusal.clone()));
+    let (replaced, newer) = (silent, seat("gateway-c"));
+    assert!(!replaced.answered(refusal));
+    assert_eq!(rows().await, both);
+
+    // A session's end takes its row: the gateway's next session answers
+    // for itself.
+    drop(ahead);
+    assert_eq!(rows().await, [refused]);
+    drop((behind, replaced, newer));
+    assert_eq!(rows().await, []);
+}

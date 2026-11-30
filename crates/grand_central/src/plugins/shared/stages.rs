@@ -10,7 +10,13 @@
 //! and picker say they need the lifecycle's calls, forwarding or not. One
 //! word it keeps from a plugin whose row lists signals: a load report told
 //! to a stage whose fallback said it keeps reports, which is the fallback's
-//! alone. A scorer or picker answers whether it keeps reports as its fallback
+//! alone. The plugin outlives the adapter that forwards to it, so that
+//! adapter answers the part that forwards as one that hears on
+//! ([`Lifecycle::lasting_part`]): behind a later document that builds the
+//! adapter anew, the plugin still hears the end of a lease it heard
+//! issued where the new adapter forwards too, and the new adapter's
+//! fallback hears none of that lease.
+//! A scorer or picker answers whether it keeps reports as its fallback
 //! answered where the adapter was made, and no where it has none: a
 //! fallback's panic at that question passes through the adapter's `new`. A
 //! fallback is asked with no scope of its own: the engine opens the scopes
@@ -30,7 +36,7 @@ use crate::{
         framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
         view::{Candidate, Constraints, RequestFacts},
     },
-    stages::{lifecycle::Lifecycle, pickers::Best},
+    stages::{lifecycle::Lifecycle, pickers::Best, registry::PluginHold},
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
     },
@@ -111,6 +117,49 @@ pub trait BoundPlugin: DecisionScope + 'static {
     fn observe_signal(&self, signal: &Signal<'_>);
 }
 
+/// A loaded plugin as a stage catalog takes it
+/// ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)). This
+/// crate's plugin kinds implement it. It is public for the catalog's bound
+/// and no public path names it.
+pub trait Loaded: Send + Sync + 'static {
+    /// What the plugin binds to one place of a profile.
+    type Bound: BoundPlugin;
+    /// The name the plugin was loaded under: a document names the plugin
+    /// by it.
+    fn name(&self) -> &'static str;
+    /// The kinds of lifecycle event the plugin's row lists.
+    fn observes(&self) -> EventSet;
+    /// One engine build's hold on the plugin. Each call binds the plugin to
+    /// one more place of the build's profiles, and the places of one build
+    /// share one observer of the lifecycle.
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<Self::Bound>>;
+}
+
+/// One engine build's hold on a loaded plugin, as the validator asks it for
+/// the stage of a place: the adapters of this file over a binding of the
+/// place's own, with no fallback stage, under the failure word the document
+/// writes. Beside the binder stands whether the plugin's row lists a
+/// lifecycle event.
+pub(crate) struct BuildHold<B>(pub(crate) Box<dyn Fn() -> Arc<B>>, pub(crate) bool);
+
+impl<B: BoundPlugin> PluginHold for BuildHold<B> {
+    fn listens(&self) -> bool {
+        self.1
+    }
+
+    fn filter(&self, failure: Failure) -> Box<dyn Filter> {
+        Box::new(PluginFilter::new((self.0)(), None).failing(failure))
+    }
+
+    fn scorer(&self) -> Box<dyn Scorer> {
+        Box::new(PluginScorer::new((self.0)(), None))
+    }
+
+    fn picker(&self, failure: Failure) -> Box<dyn Picker> {
+        Box::new(PluginPicker::new((self.0)(), None).failing(failure))
+    }
+}
+
 /// What one adapter needs from the host: its plugin's declared needs and
 /// its fallback's, since either answers the call. The same for each stage
 /// kind: a plugin that reads the affinity facts as the filter alone or as
@@ -120,14 +169,73 @@ fn stage_needs<B: BoundPlugin>(bound: &B, fallback: Option<Needs>) -> Needs {
     fallback.map_or(own, |fallback| own.or(fallback))
 }
 
-/// What one scorer or picker forwards of the lifecycle: the kinds the
-/// plugin's row lists where the adapter is its binder's observer, none
-/// where another adapter is.
-fn forwarded<B: BoundPlugin>(bound: &B) -> EventSet {
-    if bound.take_observer() {
-        bound.observes()
-    } else {
-        EventSet::NONE
+/// What one scorer or picker forwards of the lifecycle to its plugin: the
+/// kinds the plugin's row lists where the adapter is its binder's observer,
+/// none where another adapter is. It is the part of the adapter that hears
+/// for the plugin alone ([`Lifecycle::lasting_part`]): the plugin outlives the
+/// adapter, and the adapter's fallback does not.
+#[derive(Debug)]
+struct Forwards<B> {
+    bound: Arc<B>,
+    /// The kinds of event the adapter forwards.
+    observes: EventSet,
+}
+
+impl<B: BoundPlugin> Forwards<B> {
+    /// Claims the lifecycle of `bound` for the adapter that asks.
+    fn claimed(bound: &Arc<B>) -> Self {
+        let observes = if bound.take_observer() {
+            bound.observes()
+        } else {
+            EventSet::NONE
+        };
+        Self {
+            bound: Arc::clone(bound),
+            observes,
+        }
+    }
+}
+
+impl<B: BoundPlugin> Lifecycle for Forwards<B> {
+    fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+        if self.observes.contains(EventKind::Issued) {
+            self.bound.observe_issued(lease, decision);
+        }
+    }
+
+    fn on_dispatched(&self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+        if self.observes.contains(EventKind::Dispatched) {
+            self.bound
+                .observe_dispatched(lease, target, side, since_micros);
+        }
+    }
+
+    fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
+        if self.observes.contains(EventKind::Completed) {
+            self.bound.observe_completed(lease, outcome);
+        }
+    }
+
+    fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
+        if self.observes.contains(EventKind::Released) {
+            self.bound.observe_released(lease, reason);
+        }
+    }
+
+    fn on_membership(&self, change: &Membership<'_>) {
+        if self.observes.contains(EventKind::Membership) {
+            self.bound.observe_membership(change);
+        }
+    }
+
+    fn on_signal(&self, signal: &Signal<'_>) {
+        if self.observes.contains(EventKind::Signal) {
+            self.bound.observe_signal(signal);
+        }
+    }
+
+    fn hears(&self) -> EventSet {
+        self.observes
     }
 }
 
@@ -141,6 +249,9 @@ pub struct PluginFilter<B> {
     bound: Arc<B>,
     fallback: Option<Box<dyn Filter>>,
     soft: bool,
+    /// The failure word of a document that names the plugin, where one
+    /// does: the plugin's row's own otherwise.
+    failure: Option<Failure>,
 }
 
 impl<B: BoundPlugin> PluginFilter<B> {
@@ -150,6 +261,7 @@ impl<B: BoundPlugin> PluginFilter<B> {
             bound,
             fallback,
             soft: false,
+            failure: None,
         }
     }
 
@@ -157,6 +269,18 @@ impl<B: BoundPlugin> PluginFilter<B> {
     pub fn soft(mut self, soft: bool) -> Self {
         self.soft = soft;
         self
+    }
+
+    /// The stage fails as `failure` says, whatever its plugin's row says.
+    pub(crate) fn failing(mut self, failure: Failure) -> Self {
+        self.failure = Some(failure);
+        self
+    }
+
+    /// What the stage does where its plugin does not answer and it has no
+    /// fallback: the word it was given, or its plugin's row's.
+    fn failure(&self) -> Failure {
+        self.failure.unwrap_or_else(|| self.bound.failure())
     }
 }
 
@@ -170,7 +294,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
             Ok(keep) => keep,
             Err(Fallback) => match &self.fallback {
                 Some(fallback) => fallback.keep(facts, candidate, cx),
-                None => self.bound.failure() == Failure::Open,
+                None => self.failure() == Failure::Open,
             },
         }
     }
@@ -195,7 +319,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
             Err(Fallback) => match &self.fallback {
                 Some(fallback) => fallback.retain(facts, candidates, cx, kept),
                 None => {
-                    if self.bound.failure() == Failure::Closed {
+                    if self.failure() == Failure::Closed {
                         kept.clear();
                     }
                 }
@@ -214,8 +338,8 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
 pub struct PluginScorer<B> {
     bound: Arc<B>,
     fallback: Option<Box<dyn Scorer>>,
-    /// The kinds of event this adapter forwards.
-    observes: EventSet,
+    /// What this adapter forwards to its plugin.
+    forwards: Forwards<B>,
     /// Whether the fallback said it keeps load reports where this adapter
     /// was made ([`Lifecycle::keeps_loads`]).
     keeps: bool,
@@ -229,11 +353,11 @@ impl<B: BoundPlugin> PluginScorer<B> {
             .as_ref()
             .is_some_and(|fallback| fallback.keeps_loads());
         bound.bound_to(Stage::Score);
-        let observes = forwarded(&*bound);
+        let forwards = Forwards::claimed(&bound);
         Self {
             bound,
             fallback,
-            observes,
+            forwards,
             keeps,
         }
     }
@@ -280,11 +404,14 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
 pub struct PluginPicker<B> {
     bound: Arc<B>,
     fallback: Option<Box<dyn Picker>>,
-    /// The kinds of event this adapter forwards.
-    observes: EventSet,
+    /// What this adapter forwards to its plugin.
+    forwards: Forwards<B>,
     /// Whether the fallback said it keeps load reports where this adapter
     /// was made ([`Lifecycle::keeps_loads`]).
     keeps: bool,
+    /// The failure word of a document that names the plugin, where one
+    /// does: the plugin's row's own otherwise.
+    failure: Option<Failure>,
 }
 
 impl<B: BoundPlugin> PluginPicker<B> {
@@ -295,13 +422,26 @@ impl<B: BoundPlugin> PluginPicker<B> {
             .as_ref()
             .is_some_and(|fallback| fallback.keeps_loads());
         bound.bound_to(Stage::Pick);
-        let observes = forwarded(&*bound);
+        let forwards = Forwards::claimed(&bound);
         Self {
             bound,
             fallback,
-            observes,
+            forwards,
             keeps,
+            failure: None,
         }
+    }
+
+    /// The stage fails as `failure` says, whatever its plugin's row says.
+    pub(crate) fn failing(mut self, failure: Failure) -> Self {
+        self.failure = Some(failure);
+        self
+    }
+
+    /// What the stage does where its plugin does not answer and it has no
+    /// fallback: the word it was given, or its plugin's row's.
+    fn failure(&self) -> Failure {
+        self.failure.unwrap_or_else(|| self.bound.failure())
     }
 }
 
@@ -340,7 +480,7 @@ impl<B: BoundPlugin> Picker for PluginPicker<B> {
         match &self.fallback {
             Some(fallback) => fallback.pick(facts, candidates, kept, scores, band, out),
             None => {
-                if self.bound.failure() == Failure::Open {
+                if self.failure() == Failure::Open {
                     Best.pick(facts, candidates, kept, scores, band, out);
                 }
             }
@@ -360,9 +500,7 @@ macro_rules! forward_lifecycle {
     ($ty:ident) => {
         impl<B: BoundPlugin> Lifecycle for $ty<B> {
             fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
-                if self.observes.contains(EventKind::Issued) {
-                    self.bound.observe_issued(lease, decision);
-                }
+                self.forwards.on_decision_issued(lease, decision);
                 if let Some(fallback) = &self.fallback {
                     fallback.on_decision_issued(lease, decision);
                 }
@@ -375,37 +513,29 @@ macro_rules! forward_lifecycle {
                 side: Side,
                 since_decision_micros: u32,
             ) {
-                if self.observes.contains(EventKind::Dispatched) {
-                    self.bound
-                        .observe_dispatched(lease, target, side, since_decision_micros);
-                }
+                self.forwards
+                    .on_dispatched(lease, target, side, since_decision_micros);
                 if let Some(fallback) = &self.fallback {
                     fallback.on_dispatched(lease, target, side, since_decision_micros);
                 }
             }
 
             fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
-                if self.observes.contains(EventKind::Completed) {
-                    self.bound.observe_completed(lease, outcome);
-                }
+                self.forwards.on_completed(lease, outcome);
                 if let Some(fallback) = &self.fallback {
                     fallback.on_completed(lease, outcome);
                 }
             }
 
             fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
-                if self.observes.contains(EventKind::Released) {
-                    self.bound.observe_released(lease, reason);
-                }
+                self.forwards.on_released(lease, reason);
                 if let Some(fallback) = &self.fallback {
                     fallback.on_released(lease, reason);
                 }
             }
 
             fn on_membership(&self, change: &Membership<'_>) {
-                if self.observes.contains(EventKind::Membership) {
-                    self.bound.observe_membership(change);
-                }
+                self.forwards.on_membership(change);
                 if let Some(fallback) = &self.fallback {
                     fallback.on_membership(change);
                 }
@@ -416,8 +546,8 @@ macro_rules! forward_lifecycle {
                 // said it keeps reports: the engine lists this stage for
                 // them on that word.
                 let kept = self.keeps && matches!(signal, Signal::Load { .. });
-                if !kept && self.observes.contains(EventKind::Signal) {
-                    self.bound.observe_signal(signal);
+                if !kept {
+                    self.forwards.on_signal(signal);
                 }
                 if let Some(fallback) = &self.fallback {
                     fallback.on_signal(signal);
@@ -444,9 +574,18 @@ macro_rules! forward_lifecycle {
 
             // The events the plugin observes, and its fallback's.
             fn hears(&self) -> EventSet {
-                self.fallback.as_ref().map_or(self.observes, |fallback| {
-                    self.observes.union(fallback.hears())
-                })
+                let forwards = self.forwards.observes;
+                self.fallback
+                    .as_ref()
+                    .map_or(forwards, |fallback| forwards.union(fallback.hears()))
+            }
+
+            // The part that forwards to the plugin, where this stage
+            // forwards any kind: the plugin outlives the stage, and a
+            // fallback does not.
+            fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+                let part: &dyn Lifecycle = &self.forwards;
+                (!self.forwards.observes.is_empty()).then_some(part)
             }
         }
     };

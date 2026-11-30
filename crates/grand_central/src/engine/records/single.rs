@@ -164,6 +164,11 @@ pub fn decide(
     let decide = |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
+            // A caller that reads the first target alone reads no best row
+            // of the trace either: the word is asked under that one.
+            if live.first_alone {
+                buffers.scratch.first_alone(true);
+            }
         }
         let Buffers {
             rows,
@@ -233,4 +238,41 @@ pub fn decide(
         engine.decide(facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
+}
+
+/// [`decide`] for a request its binding's canary decides
+/// ([`Canary::takes`](crate::engine::framework::Canary::takes)): every
+/// worker's record is written as [`decide`] writes it for its whole pass,
+/// over the rows of the thread that stand, and put to the engine's whole
+/// decision under the canary's profile ([`Engine::decide_by_canary`]). No
+/// draw is asked ahead of the records: the draws [`decide`] asks are the
+/// binding's own profile's. The decision's instant is written into
+/// `facts`, as [`decide`] writes it. The word of a caller that reads the
+/// decision's first target alone ([`Live::first_alone`]) is not carried
+/// to the scratch here: a canary's decision is answered up to four
+/// targets.
+///
+/// A standing veto stated beside the records stays beside them: a canary
+/// profile shows its rows to no plugin, and the crate's own stages read
+/// the mask.
+pub(crate) fn decide_by_canary(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    facts.now_micros = live.now_micros;
+    with_buffers(|buffers: &mut Buffers| {
+        if live.unread {
+            buffers.scratch.unread(true);
+        }
+        let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
+        let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        if engine.turns_a_set() {
+            buffers.scratch.whole(pool.whole_rows(rows));
+        }
+        engine.decide_by_canary(facts, &pool_facts, rows, cx, &mut buffers.scratch)
+    })
 }

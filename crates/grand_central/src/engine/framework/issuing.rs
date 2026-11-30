@@ -27,8 +27,8 @@
 //! items of that module as they stand: the engine's fields `sessions`,
 //! `takers`, `profiles`, `keepers` and `hears`, its method `with_sends`,
 //! [`StagePlace`] and its method `stage`, the method `of` of [`Takers`],
-//! and under `in-process` the engine's field `born` and the method
-//! `profile` of [`StagePlace`].
+//! and under `in-process` the engine's field `born`, its method
+//! `heard_on` and the method `profile` of [`StagePlace`].
 
 // `Takers` is named only by doc links of this module.
 #[cfg(doc)]
@@ -266,7 +266,11 @@ fn tell_completed<'p>(
 /// It holds nothing of its own. A word told to the stages walks the
 /// engine's list of the stages that take it ([`Takers`]), beside the
 /// generations their profiles were made under, and tells the ones whose
-/// profile stood. So an engine keeps no list for an earlier generation,
+/// profile stood. Of a stage built since it tells one part at most: the
+/// part that hears for something that outlived a stage that stood, as a
+/// plugin outlives its stage ([`Lifecycle::lasting_part`]), where the engine
+/// carried that hearing ([`Engine::keep_from`]): one entry for each such
+/// stage of its own. So an engine keeps no list for an earlier generation,
 /// whatever the number of generations its profiles were made under: a
 /// document that gained one profile at each of a thousand applies holds a
 /// thousand profiles once.
@@ -288,15 +292,19 @@ pub(crate) struct Stood<'a> {
 impl<'a> Stood<'a> {
     /// The stages of `takers`, one of the engine's lists of the stages
     /// that take a word ([`Engine::taking`]), whose profile stood: in the
-    /// list's order.
+    /// list's order. A stage built since stands in that order by one part
+    /// at most: the part that hears on in the place of a stage that stood
+    /// ([`Lifecycle::lasting_part`]), where the engine carried that hearing
+    /// from a generation below the bound ([`Engine::keep_from`]).
     #[inline]
     fn stages(self, takers: &'a [StagePlace]) -> impl Iterator<Item = &'a dyn Lifecycle> {
         let Self { engine, below } = self;
-        let stood = move |place: &&StagePlace| {
-            below.is_none_or(|below| engine.born[place.profile()] < below)
-        };
-        let stood = takers.iter().filter(stood);
-        stood.map(move |place| place.stage(&engine.profiles))
+        takers.iter().filter_map(move |place| {
+            if below.is_none_or(|below| engine.born[place.profile()] < below) {
+                return Some(place.stage(&engine.profiles));
+            }
+            engine.heard_on(*place, below?)
+        })
     }
 }
 
@@ -306,9 +314,10 @@ impl<'a> Stood<'a> {
 /// decisions names it as the engine itself, and a host with a file of
 /// leases as a [`Stood`] under no bound (`Engine::stands`). What a later
 /// engine kept of the stages that stood by the lease's generation is the
-/// other (a [`Stood`] by [`Engine::stood_by`]): the same table, and no
-/// stage built since. The rule of a lease's words tells either in its one
-/// order ([`lease_events`](crate::engine::lease_events)).
+/// other (a [`Stood`] by [`Engine::stood_by`]): the same table, and of a
+/// stage built since no more than the part that hears on
+/// ([`Lifecycle::lasting_part`]). The rule of a lease's words tells either in
+/// its one order ([`lease_events`](crate::engine::lease_events)).
 #[cfg(feature = "in-process")]
 pub(crate) trait Issuing: Copy {
     /// The session table's part of a dispatch

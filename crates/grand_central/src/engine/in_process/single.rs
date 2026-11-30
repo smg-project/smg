@@ -13,6 +13,25 @@
 //! decisions the request's maker is asked its id behind the pick
 //! ([`RequestMaker::request_id`]).
 //!
+//! A place whose profile leaves the placement to its binding's sessions
+//! rule is decided so too, for a request that states no key of the rule,
+//! where the rule's assignment is `random` ([`Engine::alone_for`]): the
+//! rule pins nothing for such a request, and its assignment draws a worker
+//! for it. There the request's maker is asked one word ahead of the pick,
+//! with the document: whether the request states a key
+//! ([`RequestMaker::states_session_key`]). A request that states one, and
+//! one whose maker does not say, is made and decided as before. A place
+//! whose one scorer is the hash ring keyed by a key's own text is decided
+//! so as well, for a request that states no key the ring places by: the
+//! ring ranks no row for it, and its picker draws a worker for it. There
+//! the maker is asked that word and, behind a request that states no
+//! session's key, one more: whether it states a client's value
+//! ([`RequestMaker::states_client_key`]). The pick
+//! is the `random` picker's draws of the calling thread's own over the
+//! list ([`Loaded::pick_assigned`]): a draw that lands on a worker that is
+//! not eligible is made again, and draws that all do leave the request to
+//! the whole pass.
+//!
 //! **A key's rows, between** ([`keys::decide`]). A keyed request that is
 //! made is decided by the rows its key names: under a sessions rule its
 //! key's pin, which is one worker's record, and under a ring the workers
@@ -23,9 +42,9 @@
 //! and put to the engine's whole decision over records written for it from
 //! the gateway's own data ([`records::decide`]): where no key's rows
 //! answered it, a retry that names the workers it tried, a list the
-//! picker's turns find no eligible worker of, and a place whose profile
-//! scores. The binding's rule for a pool every worker of which is vetoed,
-//! and the test of a tried worker, so have one home.
+//! picker's turns find no eligible worker of, and a place a scorer orders
+//! the rows of. The binding's rule for a pool every worker of which is
+//! vetoed, and the test of a tried worker, so have one home.
 //!
 //! **A hard demand** ([`Demands`](crate::engine::Demands)). A request that
 //! states one is held to the places of its list whose worker meets it, by
@@ -70,11 +89,12 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::Ro
 
 use super::{keys, overlap, place::Made, Loaded, PoolMembers};
 use crate::{
+    document::AppliedSpec,
     engine::{
         decision::{Decision, Shed, ShedReason, Trace, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{Engine, RowTest},
+        framework::{AloneAsks, Engine, RowTest},
         lease_events,
         records::{self, PoolRecords},
         sticky_sessions::SessionVerdict,
@@ -97,8 +117,8 @@ thread_local! {
     pub(super) static TRIED: Cell<Vec<WorkerId>> = const { Cell::new(Vec::new()) };
 
     /// The calling thread's own run of lease ids ([`lease_id`]): the number
-    /// of the document its engine decides under, the run's next id and how
-    /// many ids the run has left.
+    /// the document its engine decides under keeps a thread's own under,
+    /// the run's next id and how many ids the run has left.
     static IDS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
 }
 
@@ -112,9 +132,13 @@ pub(super) const ID_RUN: u64 = 64;
 /// lease made each caller wait for the others' line. The ids a thread leaves
 /// of its run name no lease. A pair's lease takes its own step of the
 /// counter, so its id may read above a single's the thread issues after it.
+///
+/// The run stands under the number the document keeps a thread's own under.
+/// A request that names its profile is decided under a document held beside
+/// the one in force, and takes the next id of the same run.
 #[inline]
 fn lease_id(own: Loaded<'_, '_>) -> LeaseId {
-    let engine = own.document.applied;
+    let engine = own.document.thread_keeps_under;
     let (of, next, left) = IDS.get();
     if left != 0 && of == engine {
         IDS.set((of, next + 1, left - 1));
@@ -132,12 +156,27 @@ fn lease_id(own: Loaded<'_, '_>) -> LeaseId {
 pub(super) use crate::engine::decision::PLACES;
 
 /// The short path: the place in `members`, the engine's value of the list
-/// its host lent, of the worker picked for a plain single request of
-/// `model`, and the profile whose picker picked it ([`AlonePick`]). `None`
+/// its host lent, of the worker picked for the plain single request `maker`
+/// would make, and the profile whose pick it is ([`AlonePick`]). `None`
 /// where the request takes the whole pass ([`decide`]): its place is not
-/// decided by one pick of a picker, a worker of the list is not dialed on a
-/// wire it states, or the picker's rule finds no eligible worker. Its
-/// caller asks no list's value for a request of another phase.
+/// decided by one pick, a worker of the list is not dialed on a wire it
+/// states, or the pick's rule finds no eligible worker. Its caller asks no
+/// list's value for a request of another phase.
+///
+/// The pick is the profile's picker's, for every plain request of a place
+/// that picker decides alone. At a place whose sessions rule's assignment
+/// decides a request with no key ([`Engine::alone_for`]) it is the draws
+/// of that assignment ([`Loaded::pick_assigned`]), for a request whose maker
+/// says it states no key of the rule
+/// ([`RequestMaker::states_session_key`]): a request that states a key is
+/// made and decided by its rule, as before. At a place whose hash ring
+/// ranks no row for a request with no key it is the same draws, for a
+/// request whose maker says it states no session's key and then no
+/// client's value ([`RequestMaker::states_client_key`]): a request that
+/// states either is made and placed by the ring, as before. The maker is
+/// asked at those two kinds of place and nowhere else, with the document.
+/// Draws that all land on workers that are not eligible answer `None`
+/// too.
 ///
 /// Where the rule finds no eligible worker, the turn a rotation took of the
 /// list is handed back, under a profile whose whole decision draws the
@@ -145,31 +184,72 @@ pub(super) use crate::engine::decision::PLACES;
 /// the whole pass then draws for takes one turn of its list, and one it
 /// draws nothing for takes none.
 ///
-/// It ends in the place picked. It reads no fact of a request, so none is
-/// made ahead of it, and nothing a host is handed of a pick is built here.
+/// It ends in the place picked. It reads no fact of a request but that one
+/// word, so none is made ahead of it, and nothing a host is handed of a
+/// pick is built here.
 /// Under a document that takes no word on a lease the place is the whole
 /// answer. Under one whose session table alone takes a word it is the whole
 /// answer where its worker reads ready a second time ([`still_ready`]): the
 /// table has no word for a pick made under a binding that states no rule,
-/// as a whole pass's lease has it ([`issued`]). Any other pick is noted
-/// ([`noted`]).
+/// or for a request that states no key of its rule, as a whole pass's
+/// lease has it ([`issued`]). Any other pick is noted ([`noted`]).
 pub(super) fn alone(
+    own: Loaded<'_, '_>,
+    maker: &(impl RequestMaker + ?Sized),
+    plain: Plain,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    alone_by(own, maker.model(), plain, members, |spec, by_client| {
+        maker.states_session_key(spec) || (by_client && maker.states_client_key(spec))
+    })
+}
+
+/// [`alone`] by what a request states, for a caller that holds no maker of
+/// it: its `model`, and `states_key`, whether it states a key of its
+/// place's. The word is asked at the two kinds of place that ask a key and
+/// nowhere else, with the document and with whether a client's value
+/// counts behind a session's key (a ring's place). [`alone`] answers it by
+/// its maker. The call that picks a place ahead of its own maker
+/// ([`super::place`]) answers yes, so a request of such a place is handed
+/// to its decision: that call picks under a document none of whose places
+/// asks a key.
+#[inline]
+pub(super) fn alone_by(
     own: Loaded<'_, '_>,
     model: &str,
     plain: Plain,
     members: &PoolMembers,
+    states_key: impl FnOnce(&AppliedSpec, bool) -> bool,
 ) -> Option<AlonePick> {
     debug_assert_eq!(plain.phase, Phase::Single, "a single request's");
     // The whole pass declines such a list by name.
     if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
         return None;
     }
-    let profile = members.alone(&own.document.spec, model)?;
-    let position = own.pick_ahead(profile, members, |state: RoutingState| state.eligible())?;
+    let spec = &own.document.spec;
+    let (profile, asks) = members.alone(spec, model)?;
+    let eligible = |state: RoutingState| state.eligible();
+    let position = match asks {
+        AloneAsks::Nothing => own.pick_ahead(profile, members, eligible)?,
+        // The rule's assignment decides a request with no key, and the
+        // rule itself one that states a key: the maker says which this is.
+        // The ring ranks no row for a request that states no key it
+        // places by, a session's or else a client's: the client's value is
+        // asked for behind a request that states no session's key.
+        //
+        // Both places end in one call of the draws. Two calls of them
+        // stand out of line, 19 instructions a pick.
+        AloneAsks::SessionKey | AloneAsks::RingKey => {
+            if states_key(spec, asks == AloneAsks::RingKey) {
+                return None;
+            }
+            own.pick_assigned(members, eligible)?
+        }
+    };
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,
-        generation: own.document.spec.generation(),
+        generation: spec.generation(),
     })
 }
 
@@ -248,9 +328,28 @@ pub(super) fn noted(
 /// caller of [`decide`] states the form where it is written, so [`decide`]
 /// holds no test of it. One form runs the binding's live profile alone
 /// ([`WithoutShadow`]): one call of [`records::decide`] and nothing else.
-/// The other runs the binding's shadow profile behind it
-/// ([`super::with_shadow`]).
+/// Another runs the binding's shadow profile behind it
+/// ([`super::with_shadow`]). A third runs the binding's canary profile in
+/// the live profile's place ([`super::by_canary`]). A fourth is the first
+/// for a request whose model's requests are named their holders by the
+/// request ([`ByRequest`]).
 pub(super) trait WholeDecision {
+    /// Whether a keyed request is answered by the rows its key names
+    /// where they answer, ahead of this decision ([`keys::decide`]). Those
+    /// rows say what the binding's own profile would, so the canary's form
+    /// answers for its key itself. A constant of the form: no decision
+    /// tests it.
+    const KEYED: bool = true;
+
+    /// Whether the request is named who holds its prompt, where a binding
+    /// of its phase reads them. Every form says so of its type but one,
+    /// which says its request's own word ([`ByRequest`]): a form that
+    /// names every request holds no test of this.
+    #[inline(always)]
+    fn names_holders(&self) -> bool {
+        true
+    }
+
     /// The engine's whole decision over `records`, the records of
     /// `workers`, for the request `facts` state. It is run by reference:
     /// the lookup that names a request's holders takes a decision it may
@@ -266,10 +365,46 @@ pub(super) trait WholeDecision {
     ) -> Decision;
 }
 
+/// [`WholeDecision::KEYED`] of `whole`'s form. Its caller's test of it is
+/// of a constant, and compiles to nothing under a form that is keyed.
+const fn keyed_first<W: WholeDecision>(_: &W) -> bool {
+    W::KEYED
+}
+
 /// The whole decision by the live profile alone.
 pub(super) struct WithoutShadow;
 
 impl WholeDecision for WithoutShadow {
+    #[inline(always)]
+    fn decide(
+        &mut self,
+        engine: &Engine,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Decision {
+        records::decide(engine, records, workers, live, facts, cx)
+    }
+}
+
+/// The whole decision by the live profile alone, of a request whose
+/// model's requests are named their holders by the request
+/// ([`Engine::names_by_request`]): under a document a binding of which
+/// matches by a fact of the request, the model's bindings name more
+/// profiles than one, and one of them reads who holds a prompt. The value
+/// says whether the profile that decides this request is that one
+/// ([`Engine::names_holders`]). A request another profile decides takes
+/// the whole pass, and nothing is kept of where its prompt went.
+pub(super) struct ByRequest(pub(super) bool);
+
+impl WholeDecision for ByRequest {
+    #[inline(always)]
+    fn names_holders(&self) -> bool {
+        self.0
+    }
+
     #[inline(always)]
     fn decide(
         &mut self,
@@ -384,9 +519,23 @@ pub(super) fn decide(
     // issue are the two readers of the best rows of its trace.
     let document = own.document;
     let read = document.samples || document.takes(EventKind::Issued);
+    let unread = late.is_some() && !read;
+    // On its first ask that call reads the decision's first target and no
+    // other, for a request that states no rule of its route
+    // ([`Made::names_first_target_alone`], which keeps the word with the
+    // call): it sends to that target or decides again, and an ask named
+    // fewer than four workers is none of the call's three, as a ring's
+    // walk named one is none. The document says once whether such a
+    // decision may be answered the rows a rank left in front
+    // ([`InForce::fronts_first_asks`]): one of its profiles decides by
+    // rank, nobody reads its decisions and it names no shadow. Under any
+    // other document the word costs this one test.
+    let first_alone =
+        document.fronts_first_asks && late.is_some_and(Made::names_first_target_alone);
     let live = records::Live::at(spec.engine(), &own.clock, now, loads, key)
         .turning(&members.rotation.0)
-        .unread(late.is_some() && !read);
+        .unread(unread)
+        .first_alone(first_alone);
     // A retry leaves every worker of the engines it tried: over a list
     // where an engine holds several, its facts name them all.
     let decision = if facts.tried.is_empty() || !records.has_ranks() {
@@ -452,7 +601,19 @@ fn by_facts<const RETRY: bool>(
     // Read ahead of the keyed entry: a leave told behind a pin's choice is
     // seen where the pin is handed on.
     let leaves = own.affinity.leaves();
-    match keys::decide(engine, records, workers, live, facts, cx) {
+    // A call that reads the first target of this decision and no other is
+    // named that target alone: nobody reads the best rows of its trace, and
+    // the call sends to its first target or gives the decision up. The
+    // keyed entry asks that of `late` where a ring's walk is reached.
+    let keyed = if keyed_first(&whole) {
+        keys::decide(engine, records, workers, live, facts, cx, late)
+    } else {
+        // The keyed entry dates the decision. A form that passes it by is
+        // dated here: the lookup below reads its list by that instant.
+        facts.now_micros = live.now_micros();
+        None
+    };
+    match keyed {
         // A pin its rule keeps from the profile: no holder is named for it
         // and nothing is kept of where its prompt went.
         Some(keyed) if !lease_events::stages_hear(&keyed, Side::Single) => keyed,
@@ -465,17 +626,20 @@ fn by_facts<const RETRY: bool>(
         // asked here. The lookup below asks the same first, but its call
         // lays its arguments ahead of that, the holders' test among them,
         // and a decision that reads none of them is not to pay for them.
-        // The lookup's own check of the phase's needs is kept here.
-        None if !engine.needs_for_phase(facts.phase).affinity => {
+        // The lookup's own check of the phase's needs is kept here. A
+        // request that is named no holder takes the whole pass too: its
+        // form says so, and a form that names every request holds no
+        // test of it.
+        None if !whole.names_holders() || !engine.needs_for_phase(facts.phase).affinity => {
             debug_assert!(
-                !engine.needs_for(facts.model, facts.phase).affinity,
+                !whole.names_holders() || !engine.needs_for(facts.model, facts.phase).affinity,
                 "a phase's needs hold the needs of each of its decisions"
             );
             whole.decide(engine, records, workers, live, facts, cx)
         }
         // A profile whose stages read who holds the prompt is named its
-        // rows from the gateway's own data, at the decision's instant the
-        // keyed entry wrote, and its pick can be recorded behind it. Under
+        // rows from the gateway's own data, at the decision's instant
+        // written above, and its pick can be recorded behind it. Under
         // a tree index the prefix of a pick that is named its rows by no
         // tree is recorded nowhere.
         None => overlap::decide_hashed(

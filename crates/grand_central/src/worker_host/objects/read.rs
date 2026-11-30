@@ -37,6 +37,8 @@
 //! the store takes.
 
 use parking_lot::MutexGuard;
+#[cfg(feature = "controller")]
+use smg_worker::identity::basic::Worker;
 use smg_worker::registry::Generation;
 
 use super::{Laid, Objects};
@@ -89,7 +91,9 @@ impl<G: Generation> Objects<G> {
 
     /// Every row whose facts name `engine`, as [`Self::read_row`] reads
     /// one: its plain row, or each rank that stands. In no order. Asked
-    /// once a registration at a door: no decision reads it.
+    /// once a registration at a door, and once a row that a host's pass
+    /// over its found rows' event signals reads in its second half: no
+    /// decision reads it.
     pub(crate) fn records_of(&self, engine: &str) -> Vec<WorkerRow> {
         let _turn = self.turn.lock();
         let dialing: Vec<WorkerId> = {
@@ -191,6 +195,37 @@ impl<G: Generation> Objects<G> {
         drop(turn);
         rows.sort_by(|a, b| a.facts.key.cmp(&b.facts.key));
         (rows, count)
+    }
+
+    /// Hands `each` every worker object that stands, with the zone its row
+    /// states: the pass of a read that sums the workers a model and zone.
+    /// In the holder's turn, as a first copy is cut: a writer of a row
+    /// waits for the pass, and no decision does. No row is built and
+    /// nothing is copied: `each` reads the object as a decision reads it,
+    /// and must not read the holder. The objects come in no order.
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_zoned(&self, mut each: impl FnMut(&dyn Worker, Option<&str>)) {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        for laid in held.rows.values() {
+            each(laid.object.as_ref(), laid.remainder.zone.as_deref());
+        }
+    }
+
+    /// What `read` reads off the worker object that stands for the row
+    /// `row`: an operator's read of what a decision reads of the object.
+    /// `None` where no object stands for the row. Under the entries' lock
+    /// and in no turn: no row is built, and `read` must not ask the
+    /// holder.
+    #[cfg(feature = "controller")]
+    pub(crate) fn read_object<T>(
+        &self,
+        row: WorkerId,
+        read: impl FnOnce(&dyn Worker) -> T,
+    ) -> Option<T> {
+        let held = self.held.read();
+        let (_, laid) = held.objects.get(&row)?;
+        Some(read(laid.object.as_ref()))
     }
 
     /// The holder's turn for a first copy, with the statuses the journal

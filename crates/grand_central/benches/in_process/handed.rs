@@ -11,7 +11,8 @@
 //! and the thread that warms the cell up ahead of them. A caller waits where
 //! [`AHEAD`] requests stand handed and not yet taken, so it runs at most one
 //! more than that ahead of its thread. A run ends with its callers: the
-//! requests a caller is ahead by at its end are not let go. A request of
+//! requests a caller is ahead by at its end are let go behind it, or not
+//! at all where the process ends first. A request of
 //! which nothing is owed keeps no side, as a gateway keeps none: nothing is
 //! handed, and a cell of such requests starts no second thread.
 //!

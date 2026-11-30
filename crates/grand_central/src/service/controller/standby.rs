@@ -1004,6 +1004,11 @@ impl Standby {
                 );
                 self.asks.store(false, Ordering::Relaxed);
                 self.fresh.store(true, Ordering::Relaxed);
+                // A restore is acknowledged as a batch of events is: the
+                // leader reads there that this standby holds the
+                // snapshot's place.
+                let seq = at.seq;
+                let _ = frames.try_send(frame(Frame::Ack(proto::ReplicationAck { seq })));
             } else {
                 match self.follower.apply(&batch, now) {
                     Ok(()) => {}

@@ -1,10 +1,11 @@
-//! The contract tests of the store ingress, run over [`MemoryStore`] through
-//! the trait objects: what every implementation of a trait promises. A case
+//! The contract tests of the store ingress, run over [`MemoryStore`]: what
+//! its entries promise. A case
 //! that reads a row of the table, or the table whole, reads it by the
 //! cases' road, which is the memory store's own.
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     sync::{
         atomic::{AtomicU32, Ordering},
         mpsc, Arc, Mutex,
@@ -13,12 +14,9 @@ use std::{
 };
 
 use super::{
-    identity, identity_of,
-    leases::{InFlightCounts, WorkerSlot},
-    AtWork, DecodeMark, DecodeSide, GatewayId, Hand, HealthSink, Journal, LeaseRecord,
-    LeaseRefused, LeaseState, LeasesStore, LookOutcome, MembershipChange, MemoryStore, PickRecord,
-    Position, Sides, StoreSnapshot, VetoWrite, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
-    WorkersStore,
+    identity, identity_of, AtWork, DecodeMark, DecodeSide, GatewayId, Hand, Journal, LeaseRecord,
+    LeaseRefused, LeaseState, LookOutcome, MembershipChange, MemoryStore, PickRecord, Position,
+    Sides, StoreSnapshot, VetoWrite, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
 };
 use crate::{
     document::spec,
@@ -66,7 +64,7 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
 fn ready(store: &MemoryStore, key: &str) -> WorkerId {
     let id = store.upsert(facts(key, 1)).id();
     store.publish_now();
-    let revision = store.get(id).expect("the row").revision;
+    let revision = store.row(id).expect("the row").revision;
     store
         .set_status(id, WorkerStatus::Ready, revision)
         .expect("ready");
@@ -112,13 +110,13 @@ fn manual_ruled(generation: u64, ttl_s: u32, sweep_s: u32) -> spec::AppliedSpec 
 fn followed(leader: &MemoryStore, follower: &MemoryStore, change: MembershipChange) {
     let row = match change {
         MembershipChange::Registered { id } | MembershipChange::Replaced { new: id, .. } => {
-            leader.get(id)
+            leader.row(id)
         }
         _ => None,
     };
-    let epoch = WorkersStore::epoch(leader);
+    let epoch = MemoryStore::epoch(leader);
     follower.follow(Position::default(), epoch, change, row);
-    assert_eq!(WorkersStore::epoch(follower), epoch, "the change landed");
+    assert_eq!(MemoryStore::epoch(follower), epoch, "the change landed");
 }
 
 /// What the leases on file book on each of `workers`, in their order.
@@ -164,7 +162,7 @@ fn pair(
 
 /// Files a pair's two parts by the pair's door.
 fn issue_pair(
-    leases: &dyn LeasesStore,
+    leases: &MemoryStore,
     (record, decode): (LeaseRecord, DecodeSide),
 ) -> Result<(), LeaseRefused> {
     leases.issue_pair(record, decode)
@@ -206,9 +204,11 @@ fn chosen_pair(
     (record, decode)
 }
 
-/// One worker's requests in flight as its host counts them: a number the
-/// store steps ([`HostCount`]).
-struct Tally(Arc<AtomicU32>);
+/// One worker's requests in flight as the cases' host counts them: a
+/// number the store steps through the handle the host answered
+/// ([`HostCount`]).
+#[derive(Default)]
+struct Tally(AtomicU32);
 
 impl HostCount for Tally {
     fn booked(&self) {
@@ -220,21 +220,37 @@ impl HostCount for Tally {
     }
 }
 
-/// The count a host keeps of the row `id` from here on: handed to the
-/// store, which steps it with each lease that books the row and each that
-/// books it no longer ([`WorkersStore::host_count`]). A count handed for a
-/// row takes a step for each lease that books the row by then. `None` for
-/// a row that left: the store takes no count for it.
-fn handed_count(store: &MemoryStore, id: WorkerId) -> Option<Arc<AtomicU32>> {
-    let count = Arc::new(AtomicU32::new(0));
-    let handed = store.host_count(id, Box::new(Tally(Arc::clone(&count))));
-    handed.then_some(count)
+thread_local! {
+    /// The count the cases' host answered last on this thread: what
+    /// [`booked_on`] reads behind its own ask.
+    static ANSWERED: RefCell<Option<Arc<Tally>>> = const { RefCell::new(None) };
 }
 
-/// What the leases on file book on the row `id`, as a host that asks now
-/// counts it ([`handed_count`]).
+/// `store` with the cases' host: it keeps one count a worker id, from the
+/// store's first ask for the id and for the store's life, and gives the
+/// store its reader ([`MemoryStore::counted_by`]). The host knows no row:
+/// a worker back under its id reads the leases still on file for the life
+/// before it, where a host of worker objects counts on the new object.
+fn hosted(store: MemoryStore) -> MemoryStore {
+    let counts: Mutex<HashMap<WorkerId, Arc<Tally>>> = Mutex::default();
+    let kept = store.counted_by(move |id| {
+        let mut counts = counts.lock().expect("no case panics under the host's lock");
+        let count = Arc::clone(counts.entry(id).or_default());
+        ANSWERED.with(|answered| *answered.borrow_mut() = Some(Arc::clone(&count)));
+        Some(count)
+    });
+    assert!(kept, "the store's first reader");
+    store
+}
+
+/// What the leases on file book on the worker `id`, as the cases' host
+/// counts it ([`hosted`]): the count its reader answers the store for
+/// `id` now. `None` for a store with another host, or with none.
 fn booked_on(store: &MemoryStore, id: WorkerId) -> Option<u32> {
-    Some(handed_count(store, id)?.load(Ordering::Relaxed))
+    ANSWERED.with(|answered| answered.borrow_mut().take());
+    store.asked_count(id)?;
+    let count = ANSWERED.with(|answered| answered.borrow_mut().take())?;
+    Some(count.0.load(Ordering::Relaxed))
 }
 
 /// Each member's requests in flight, by worker id: what the leases on
@@ -259,6 +275,7 @@ fn decode_side(target: WorkerId) -> DecodeSide {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     }
 }
 
@@ -312,11 +329,10 @@ fn issued_at(store: &MemoryStore, target: WorkerId, at: Instant) -> (u64, Vec<u6
         dispatch_deadline: at + Duration::from_secs(5),
         ..booking(GatewayId(1), 0, target, at)
     };
-    let world = store.snapshot();
     store.tell_through(heard);
     let before = told_sides();
     let lease = store
-        .issue_decided(record, world.booked_of(target), |_| ())
+        .issue_decided(record, |_| ())
         .expect("minted under the store's term");
     // What the issue told: the ends of the leases it found past their
     // deadline, taken here, and the frames it applied, kept for the case.
@@ -344,9 +360,9 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// its word, and `leases` leases issued on that worker at `now`: the
 /// store, the worker and the leases' ids.
 fn handed_bed(leases: u64, now: Instant) -> (Arc<MemoryStore>, WorkerId, Vec<LeaseId>) {
-    let store = Arc::new(MemoryStore::new());
+    let store = Arc::new(hosted(MemoryStore::new()));
     let a = ready(&store, "http://a:1");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let ids = (0..leases).map(|_| LeaseId(1 << 32 | issued_at(&store, a, now).0));
     let ids = ids.collect();
     drop(told());

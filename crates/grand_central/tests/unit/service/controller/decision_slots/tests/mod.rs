@@ -57,8 +57,8 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
-        DecodeIssue, DecodeMark, GatewayId, HealthSink, LeaseState, LeasesStore, MembershipChange,
-        MemoryStore, Registrant, WorkerFacts, WorkerStatus,
+        DecodeIssue, DecodeMark, GatewayId, LeaseState, MembershipChange, MemoryStore, Registrant,
+        WorkerFacts, WorkerPatch, WorkerStatus,
     },
     tracking::lease::{
         Dispatch, EventKind, EventSet, Lease, LeaseId, ReleaseReason, Said, Side, DISPATCH_TTL,
@@ -728,7 +728,7 @@ async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() 
     let (store, objects) = (Arc::clone(&bed.store), Arc::clone(&bed.reads.objects));
     let set = |worker: WorkerId, status: WorkerStatus| {
         if status == WorkerStatus::Draining {
-            let row = store.get(worker).expect("the row");
+            let row = store.row(worker).expect("the row");
             assert!(objects.drain_row(&store, worker, row.revision));
         } else {
             stand(&objects, &store, worker, status);
@@ -949,7 +949,7 @@ async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.get(sent).expect("the row");
+    let row = bed.store.row(sent).expect("the row");
     (bed, sent, row.facts)
 }
 
@@ -982,7 +982,7 @@ async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_befor
     let next = keyed_cache_aware(2);
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.get(sent).expect("the row");
+    let row = bed.store.row(sent).expect("the row");
     bed.store.remove(sent, row.revision).expect("removed");
     assert_eq!(
         sent_prefixes(&bed),
@@ -1249,8 +1249,7 @@ pub(crate) fn a_frame_under_the_second_files_watch(
             dispatch_deadline: now + DISPATCH_TTL,
             state: LeaseState::ISSUED,
         };
-        let booked = store.snapshot().booked_of(member);
-        let issued = store.issue_decided(record, booked, |_| ());
+        let issued = store.issue_decided(record, |_| ());
         issued.expect("minted under the store's term").id
     };
     let first = issue(1);
@@ -1382,6 +1381,21 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
     );
 }
 
+/// Takes the row of `worker` out of the bed's store around its holder,
+/// which is told nothing. The worker's object stands as it stood, and
+/// neither the standing world nor the store's table lists it: what the
+/// removal of a worker a world listed leaves between its store's write and
+/// its object's end.
+fn row_taken_out(bed: &Bed, worker: WorkerId) {
+    let row = bed.store.row(worker).expect("the row");
+    bed.store.remove(worker, row.revision).expect("removed");
+    let listed = bed.store.snapshot().lists(worker);
+    assert!(!listed, "the world lists it");
+    assert!(!bed.store.lists(worker), "the table lists it");
+    let stands = bed.reads.objects.object(worker);
+    assert!(stands.is_some(), "the worker's object left");
+}
+
 /// The bed's one worker of `role`: its fleet holds one a side.
 fn side_of(bed: &Bed, role: Role) -> WorkerId {
     let (_, rows) = bed.store.all_rows();
@@ -1445,7 +1459,7 @@ fn sides_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u32)> {
 /// objects count it.
 fn booked<const N: usize>(bed: &Bed, workers: [WorkerId; N]) -> [usize; N] {
     workers.map(|id| {
-        let row = bed.store.get(id).expect("the row");
+        let row = bed.store.row(id).expect("the row");
         let object = bed.reads.objects.registry().get_by_url(&row.facts.key);
         object.expect("its object").load()
     })
@@ -1459,61 +1473,55 @@ fn decode_on_file(bed: &Bed, lease: u64) -> (LeaseState, WorkerId) {
     (decode.state, decode.target)
 }
 
+/// A model no member serves: its decider hands the engine no list, and
+/// the answer is the engine's own for a host that holds no worker of a
+/// model (`single::over_none`): no endpoint, under no stage's name,
+/// whatever the document.
 #[tokio::test]
-async fn the_engine_answers_where_no_generation_binds_the_model_and_where_no_member_serves_it() {
-    // The unbound generation: number 0, declined by the binding.
-    let mut unbound = bed(None, true, (2, 8), []);
-    let frame = frame(1, 1);
-    let answer = unbound.ask(frame.clone()).await;
-    assert_eq!(
-        *outcome(&answer),
-        declined(proto::ShedReason::PolicyDeclined, "binding")
-    );
-    assert_eq!(answer, unbound.engines(&frame, 1));
-    assert_eq!(unbound.counts.awaited.load(Ordering::Relaxed), 0);
-    // A model no member serves: its decider hands the engine no list,
-    // and the answer is the engine's own for a host that holds no
-    // worker of a model (`single::over_none`): no endpoint, under no
-    // stage's name, whatever the document. The unbound generation's
-    // binding is not asked.
+async fn the_engine_answers_where_no_member_serves_the_model() {
     let none = declined(proto::ShedReason::NoEndpoints, "none");
-    let answer = unbound.ask(frame_for("model-nobody-serves", 3, 3)).await;
-    assert_eq!(*outcome(&answer), none);
     let mut bed = leading([]);
     let frame = frame_for("model-nobody-serves", 2, 2);
     let answer = bed.ask(frame.clone()).await;
     assert_eq!(*outcome(&answer), none);
     assert_eq!(answer, bed.engines(&frame, 1));
+    assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
 }
 
-/// While the start's document of a replica under a shared lease waits
-/// for its first lead, a request is no decision: `Busy` with no
-/// reason, so with no lease and no trace, under a count of its own. The
-/// first request behind the document's landing is decided under it.
+/// A controller that holds no document decides nothing. Its store runs
+/// the unbound start: it was given no source, its spec store is empty, or
+/// its start's document waits for its replica's first lead. Under it a
+/// request is no decision: `Busy` with no reason, so with no lease and no
+/// trace, under a count of its own, and its gateway decides it. So it is
+/// for a model the members serve and for one nobody serves. A shed would
+/// say that a document refuses the request, and none has read it. The
+/// first request behind a document's landing is decided under it.
 #[tokio::test]
-async fn a_request_ahead_of_the_starts_document_is_no_decision() {
+async fn a_request_under_no_document_is_no_decision() {
     let mut bed = bed(None, true, (2, 8), []);
-    bed.store.snapshot().spec().mark_document_awaited();
-    let answer = bed.ask(frame(1, 1)).await;
-    assert_eq!(
-        (busy(&answer), answer.request_id.as_slice(), answer.term),
-        (Reason::Unspecified, &[1][..], 1)
-    );
     let counted = |count: &AtomicU64| count.load(Ordering::Relaxed);
-    assert_eq!(
-        (
+    let frames = [frame(1, 1), frame_for("model-nobody-serves", 3, 3)];
+    for (asked, frame) in (1..).zip(frames) {
+        let id = frame.request_id.clone();
+        let answer = bed.ask(frame).await;
+        assert_eq!(
+            (busy(&answer), &answer.request_id, answer.term),
+            (Reason::Unspecified, &id, 1)
+        );
+        let counts = (
             counted(&bed.counts.awaited),
-            counted(&bed.counts.pair_sides)
-        ),
-        (1, 0)
-    );
-    // The document lands, and the mark goes with the unbound start.
+            counted(&bed.counts.pair_sides),
+        );
+        assert_eq!(counts, (asked, 0));
+    }
+    assert_eq!(bed.store.live(GATEWAY), 0, "no lease is filed");
+    // The document lands, and the unbound start goes.
     bed.store
         .apply(preset("random", 1))
         .expect("above the unbound start");
     let answer = bed.ask(frame(2, 1)).await;
     assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
-    assert_eq!(counted(&bed.counts.awaited), 1);
+    assert_eq!(counted(&bed.counts.awaited), 2);
 }
 
 /// `frame` with what its gateway alone knows.

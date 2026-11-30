@@ -144,16 +144,18 @@ fn a_place_is_found_by_its_model_and_phase() {
 }
 
 /// The places one pick decides: the picker places by itself, no stage
-/// scores, and the filters are the two tests of a worker's health.
-/// Round robin's preset is one, random's and passthrough's. No other preset
-/// is one, and each names its own profile and the stage of it that asks more.
+/// orders the rows, and the filters are the two tests of a worker's health.
+/// Round robin's preset is one, random's and passthrough's. So is
+/// `bucket`'s: its scorer orders a prefill's rows alone, and its picker
+/// draws among rows that tie. No other preset is one, and each names its
+/// own profile and the stage of it that asks more.
 #[test]
 fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
-    for name in ["round_robin", "random", "passthrough"] {
+    for name in ["round_robin", "random", "passthrough", "bucket"] {
         let engine = preset(name);
         let document = engine.spec();
         let place = document.place_for(MODEL, Phase::Single);
-        assert!(matches!(place, Place::Alone(_)), "{place:?}");
+        assert!(matches!(place, Place::Alone(_)), "{name}: {place:?}");
     }
     for name in [
         "power_of_two",
@@ -162,7 +164,6 @@ fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
         "prefix_hash",
         "manual",
         "cache_aware",
-        "bucket",
     ] {
         let engine = preset(name);
         let document = engine.spec();

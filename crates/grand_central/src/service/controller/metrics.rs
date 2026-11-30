@@ -91,9 +91,13 @@ pub const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// Decide requests this build had no decision for, by `cause` (`fault`,
 /// `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`,
-/// `document_awaited`): the `Busy` answers with no reason, each under what
-/// took its decision. `document_awaited` is a new leader's moment: the
-/// start's document of a replica under a shared lease had not landed yet.
+/// `document_awaited`, `no_member`): the `Busy` answers with no reason,
+/// each under what took its decision. `document_awaited` is a request
+/// under no document: the controller holds none, or the start's document
+/// of a replica under a shared lease has not landed yet. Its gateway
+/// decides such a request. `no_member` is a side issued on a worker that is no
+/// member of the store: neither the decision's world nor the store's own
+/// lookup lists it, and the side got no lease.
 pub const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 /// Decide requests that carried more block hashes than their generation
 /// reads of them: decided over the first ones, the rest hashed for nothing.
@@ -243,8 +247,8 @@ struct DecideCounters {
     /// In the order of [`DecideStats::BUSY`].
     busy: [Counter; 9],
     /// `fault`, `pair_side`, `prompt_text`, `decider_gone`,
-    /// `lease_ids_spent`, `document_awaited`.
-    no_decision: [Counter; 6],
+    /// `lease_ids_spent`, `document_awaited`, `no_member`.
+    no_decision: [Counter; 7],
     hashes_cut: Counter,
     /// `queue_full`, `stream_gone`.
     dropped: [Counter; 2],
@@ -411,6 +415,7 @@ impl Metrics {
                 "decider_gone",
                 "lease_ids_spent",
                 "document_awaited",
+                "no_member",
             ]
             .map(|cause| counter(DECIDE_NO_DECISION_TOTAL, "cause", cause)),
             hashes_cut: recorder
@@ -537,6 +542,7 @@ impl Metrics {
             &counts.gone,
             &counts.unleased,
             &counts.awaited,
+            &counts.no_member,
         ];
         for (counter, count) in self.decides.no_decision.iter().zip(causes) {
             counter.absolute(read(count));

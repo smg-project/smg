@@ -44,8 +44,8 @@ use crate::{
 /// match. It is so in a gateway's own process and behind a controller,
 /// which keeps the rule's word on the lease it files. A side of a pair
 /// the rule placed alone is kept from its stages in the same way, each
-/// side by its own decision, in a gateway's own process: a controller
-/// takes `told` alone under `pd-pair`.
+/// side by its own decision, in either host: a controller's file keeps a
+/// word for each side.
 pub trait Lifecycle: Send + Sync {
     /// The engine issued `decision` under `lease`. Its host filed the
     /// lease as it issued it, in process as behind a served controller:
@@ -141,11 +141,9 @@ pub trait Lifecycle: Send + Sync {
     /// these calls: `true` for one whose state the calls keep, as the
     /// workers it lists or the bookings it learns from. The standalone
     /// controller makes the membership call and tells a stage of a lease's
-    /// issue, of its dispatch, completion and release at its gateway's word
-    /// and of its end at the dispatch deadline or where its answer does not
-    /// leave, and not yet of the end of a lease whose gateway was let go: it
-    /// refuses a document that names such a stage as not in this build
-    /// ([`crate::document::SpecError::NotInBuild`]). A host that embeds the engine
+    /// issue, of its dispatch, completion and release at its gateway's word,
+    /// and of its end at the dispatch deadline, where its answer does not
+    /// leave and where its gateway is let go. A host that embeds the engine
     /// makes every call, and under a sessions rule that says so it leaves
     /// out the two the trait's own note names. `false` by
     /// default: a stage that takes a call to shed state early decides the
@@ -208,6 +206,43 @@ pub trait Lifecycle: Send + Sync {
             EventSet::NONE
         }
     }
+
+    /// The part of the stage that hears for something that outlives the
+    /// stage, where the stage has one: none by default. A stage holds what
+    /// it keeps of a lease, and one a later document's build made anew
+    /// holds nothing of a lease issued before it: the engine tells it no
+    /// word of that lease. A stage that hands a lease's words on to
+    /// something its later build hands them on to as well answers here
+    /// the part that hands them on. A plugin's stage does, for its plugin.
+    ///
+    /// A later document's engine may build anew the profile such a stage
+    /// stood in. A stage of the same name it builds in a profile built
+    /// anew then hears on in that one's place. The engine tells the part
+    /// that stage answers here the later words of each lease the standing
+    /// stage of its name heard issued, and of each lease that stage heard
+    /// on for in the same way. It tells the part nothing of a lease issued
+    /// while no stage of that name stood. A lease's word reaches the stage
+    /// whole or its part, and never both.
+    ///
+    /// The stages are matched by name, one for one in the engine's order,
+    /// over one stage table that took no stage between the two builds:
+    /// there one name is one stage, and nothing is carried otherwise. Of
+    /// the stages of one build that hear for one thing, one answers a
+    /// part: a plugin's binder gives its lifecycle to one stage of a
+    /// build. The engine tells the part each word of a kind the stage
+    /// names ([`Self::hears`]) and asks the part nothing: a part lets a
+    /// word it does not take go by. A part takes what the stage's own
+    /// hooks would hand on and nothing else of the stage: a plugin's stage
+    /// answers no part of its fallback stage. A stage that only wraps
+    /// another, and forwards every hook to it, forwards this call too.
+    ///
+    /// A later document that builds no stage of the name ends the
+    /// hearing: what the stage heard for hears no more of the leases in
+    /// flight, though a document after it names the stage again. So what
+    /// counts by lease bounds the life of a count.
+    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+        None
+    }
 }
 
 /// A boxed stage forwards to the stage it holds.
@@ -252,6 +287,10 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
 
     fn hears(&self) -> EventSet {
         (**self).hears()
+    }
+
+    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+        (**self).lasting_part()
     }
 }
 

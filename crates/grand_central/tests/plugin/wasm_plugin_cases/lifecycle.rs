@@ -813,3 +813,187 @@ fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
     assert_eq!(picked, Some(100), "no name was counted: {stats:?}");
     assert_eq!(stats.observed - warmed, 1, "one snapshot: {stats:?}");
 }
+
+/// A plugin hears a lease to its end across a document that builds anew
+/// the stage it heard the lease's issue through. The stage of the same
+/// name the later document builds hears on for the plugin, in the same
+/// profile or under another profile's name, across two such documents,
+/// behind a later document that keeps the new stage's profile,
+/// and behind a document that keeps no profile because its `view` or
+/// its `signals` changed: the plugin hears the lease's dispatch and its
+/// release once each. The later stage's fallback never heard the issue and hears
+/// neither. Where the later document names the plugin in no profile its
+/// hearing of that lease ends, and a document that names it again does
+/// not take the lease up. Nothing is carried over a stage table that took
+/// a stage between the two documents: one name is one stage only over a
+/// table as it stood.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_anew() {
+    use std::time::Instant;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            Candidate, InProcess, LendsLists, LentList, ListCell, Request, RequestMaker, Scorer,
+            TieBand, WorkerLists,
+        },
+        plugins::shared::PluginScorer,
+        stages::StageRegistry,
+        store::GatewayId,
+        tracking::{DecisionGuard, ReleaseReason},
+    };
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    /// A fallback scorer that counts the words of a lease it is told.
+    #[derive(Debug)]
+    struct Counts(Arc<AtomicU64>);
+
+    impl Lifecycle for Counts {
+        fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_released(&self, _: &Lease, _: ReleaseReason) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::LEASE
+        }
+    }
+
+    impl Scorer for Counts {
+        fn name(&self) -> &'static str {
+            "counts"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    /// One request and the list its host lends.
+    struct Asks<'a> {
+        request: Request<'a>,
+        members: LentList<'a>,
+    }
+
+    impl RequestMaker for Asks<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.request
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members)
+        }
+    }
+
+    let runtime = runtime();
+    let list: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://worker-{at}:8000"), "m"))
+        .collect();
+    let named = r#""score":["hears"],"pick":"best""#;
+    let first = format!(r#""profiles":{{"p":{{{named}}}}}"#);
+    let anew = format!(r#""profiles":{{"p":{{"filter":["healthy"],{named}}}}}"#);
+    let elsewhere = format!(r#""profiles":{{"q":{{{named}}}}}"#);
+    let unnamed = r#""profiles":{"p":{"pick":"round-robin"}}"#.to_owned();
+    // The first document's profile under another `view`, and beside a
+    // `signals` block: each a document that keeps no profile, whatever
+    // its profiles' text.
+    let viewed = format!(r#""view":{{"max_report_age_ms":5000}},{first}"#);
+    let signalled = format!(r#""signals":{{"free":{{"unit":"blocks"}}}},{first}"#);
+    // The documents applied between the lease's issue and its dispatch,
+    // whether the stage table takes a stage ahead of them, and the words
+    // the plugin hears behind them: the dispatch and the release, or none.
+    let arms: [(&[&String], bool, u64); 9] = [
+        (&[&anew], false, 2),
+        (&[&anew, &anew], false, 2),
+        (&[&anew, &first], false, 2),
+        (&[&elsewhere], false, 2),
+        (&[&viewed], false, 2),
+        (&[&signalled], false, 2),
+        (&[&unnamed], false, 0),
+        (&[&unnamed, &first], false, 0),
+        (&[&anew], true, 0),
+    ];
+    for (later, takes, heard) in arms {
+        let hears = load(
+            &runtime,
+            "hears",
+            guest::record_guest(),
+            mode::LEAST_IN_FLIGHT,
+        );
+        let calls = Arc::new(AtomicU64::new(0));
+        let (plugin, counted) = (Arc::clone(&hears), Arc::clone(&calls));
+        // Each stage is its build's one binding of the plugin, so each
+        // forwards, over a fallback of its own.
+        let scorer = move || -> Box<dyn Scorer> {
+            let fallback: Box<dyn Scorer> = Box::new(Counts(Arc::clone(&counted)));
+            Box::new(PluginScorer::new(plugin.bind(), Some(fallback)))
+        };
+        let mut stages = StageRegistry::builtin();
+        let free = stages.scorer("hears", scorer);
+        free.expect("a free name, the stage's own");
+        let applied = |stages: &StageRegistry, generation: usize, members: &str| {
+            let head = r#""apiVersion":"smg.policy/v1""#;
+            let text = format!(r#"{{{head},"generation":{generation},{members}}}"#);
+            let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+            let spec = AppliedSpec::validate_in(&document, stages, &[]);
+            spec.expect("the table holds the stage")
+        };
+
+        let host = InProcess::new(applied(&stages, 1, &first));
+        let cell = ListCell::default();
+        let asks = Asks {
+            request: Request::of(b"request", facts(1)),
+            members: LentList::of(&list, &cell),
+        };
+        let held = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now());
+        let mut held = held.expect("a decision");
+        let issued = (hears.stats().observed, calls.load(Ordering::Relaxed));
+        assert_eq!(issued, (1, 1), "{later:?}: the lease's issue");
+
+        if takes {
+            // One name is one stage only over a table as it stood at the
+            // first build: over one that took a stage nothing is carried.
+            let more = || -> Box<dyn Scorer> { Box::new(Counts(Arc::default())) };
+            let free = stages.scorer("counts", more);
+            free.expect("a free name, the stage's own");
+        }
+        for (at, members) in later.iter().enumerate() {
+            let applied = host.apply(applied(&stages, at + 2, members));
+            applied.expect("a number above the standing one");
+        }
+        assert!(held.take(0).is_some(), "{later:?}: the first target");
+        held.dispatched(Instant::now());
+        drop(held);
+        assert_eq!(
+            hears.stats().observed - 1,
+            heard,
+            "{later:?}: the lease's words behind the documents"
+        );
+        let told = calls.load(Ordering::Relaxed);
+        assert_eq!(
+            told, 1,
+            "{later:?}: no fallback built since hears the lease"
+        );
+    }
+}

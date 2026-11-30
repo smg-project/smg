@@ -243,6 +243,10 @@ impl PreparedAttempt<'_> {
     /// part carries item options only where one of its images named `low` or
     /// `high`: then one option an image, the empty word for an image that
     /// named none.
+    ///
+    /// With no encoder endpoint or no media nothing is laid: the answer is
+    /// empty and `generation` stays as it came, its own media inputs
+    /// included.
     pub fn lay_on(
         self,
         generation: &mut GenerateRequest,
@@ -263,6 +267,9 @@ impl PreparedAttempt<'_> {
         let total_videos = video_urls.len();
 
         let num_encoders = self.encoder_receive_endpoints.len();
+        if num_encoders == 0 || total_images + total_videos == 0 {
+            return Vec::new();
+        }
         let mut image_counts = partition_counts(total_images, num_encoders);
         image_counts.resize(num_encoders, 0);
         let image_chunks = total_images.min(num_encoders);
@@ -429,6 +436,77 @@ pub fn validate_binding(binding: &proto::InputBinding) -> Result<(), Status> {
     Ok(())
 }
 
+/// Require a request the prepared road carries: its sampling parameters
+/// with at most one sequence asked, and none of raw media, extra media,
+/// input embeddings, a media identity, a LoRA name or hidden states asked.
+pub fn validate_prepared_request(request: &GenerateRequest) -> Result<(), Status> {
+    if request.mm_inputs.is_some()
+        || !request.extra_mm_inputs.is_empty()
+        || !request.input_embeds.is_empty()
+        || request.media_identity.is_some()
+        || request.sampling_params.as_ref().is_none_or(|p| p.n > 1)
+        || !request.lora_id.is_empty()
+        || request.return_hidden_states
+    {
+        return Err(Status::invalid_argument(
+            "prepared inputs require n=1 without raw media, LoRA or hidden states",
+        ));
+    }
+    Ok(())
+}
+
+/// Require a whole encode plan in a prefill control. With no endpoint list
+/// the plan is the single one: no per-encoder counts, and an endpoint where
+/// media is counted. With a list the media is split: at least one item, no
+/// more encoders than items, no empty endpoint, for each modality a count
+/// list that names every encoder and sums to the modality's count (no list
+/// where the modality counts nothing), and no encoder without an item. A
+/// bound on the item count is the caller's.
+pub fn validate_encode_plan(control: &proto::PrefillStart) -> Result<(), Status> {
+    let refused = || Status::invalid_argument("invalid prepared encode plan");
+    let total_items = control.image_count.saturating_add(control.video_count);
+    if control.encoder_receive_endpoints.is_empty() {
+        if !control.encoder_image_counts.is_empty()
+            || !control.encoder_video_counts.is_empty()
+            || (total_items > 0 && control.encoder_receive_endpoint.is_empty())
+        {
+            return Err(refused());
+        }
+        return Ok(());
+    }
+    let num_encoders = control.encoder_receive_endpoints.len();
+    if total_items == 0
+        || num_encoders > total_items as usize
+        || control
+            .encoder_receive_endpoints
+            .iter()
+            .any(String::is_empty)
+    {
+        return Err(refused());
+    }
+    let valid_counts = |expected: u32, counts: &[u32]| -> bool {
+        if expected == 0 {
+            counts.is_empty()
+        } else {
+            counts.len() == num_encoders
+                && counts.iter().try_fold(0u32, |acc, &n| acc.checked_add(n)) == Some(expected)
+        }
+    };
+    if !valid_counts(control.image_count, &control.encoder_image_counts)
+        || !valid_counts(control.video_count, &control.encoder_video_counts)
+    {
+        return Err(refused());
+    }
+    for idx in 0..num_encoders {
+        let img = control.encoder_image_counts.get(idx).copied().unwrap_or(0);
+        let vid = control.encoder_video_counts.get(idx).copied().unwrap_or(0);
+        if img == 0 && vid == 0 {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
 /// Refuse malformed/foreign layouts before D constructs any native request.
 pub fn validate_manifest(
     manifest: &proto::PreparedDecodeInput,
@@ -577,6 +655,7 @@ mod tests {
     use smg_worker::pd::prepared_input::PreparedInputCapability;
 
     use super::{proto::*, *};
+    use crate::sglang_proto::{MultimodalInputs, SamplingParams};
 
     fn sample_binding() -> InputBinding {
         InputBinding {
@@ -966,6 +1045,45 @@ mod tests {
     /// index, the part count and the item options.
     type PartRow = (usize, String, Vec<String>, u32, u32, Vec<String>);
 
+    /// With no encoder endpoint or no media nothing is laid: no part goes
+    /// out and the generation keeps its own media inputs and gets no control.
+    #[test]
+    fn an_attempt_with_no_encoder_endpoint_or_no_media_lays_nothing_on_its_generation() {
+        let image = PreparedMedia::Image {
+            url: "a".into(),
+            detail: None,
+        };
+        for (encoder_receive_endpoints, media) in [
+            (Vec::new(), vec![image]),
+            (vec!["e0:5000".to_owned()], Vec::new()),
+        ] {
+            let attempt = PreparedAttempt {
+                prefill_rid: "attempt-p",
+                decode_rid: "attempt-d",
+                timeout: Duration::from_millis(1_500),
+                rendezvous: DisaggregatedParams {
+                    bootstrap_host: "prefill.service".into(),
+                    bootstrap_port: 8998,
+                    bootstrap_room: 17,
+                },
+                model_revision: "weights".into(),
+                processor_contract: "processor".into(),
+                prefill_host: "10.0.0.8",
+                encoder_receive_endpoints,
+            };
+            let mut generation = GenerateRequest {
+                request_id: "client".into(),
+                mm_inputs: Some(Default::default()),
+                extra_mm_inputs: vec![Default::default()],
+                ..Default::default()
+            };
+            let before = generation.clone();
+            let parts = attempt.lay_on(&mut generation, media);
+            assert!(parts.is_empty());
+            assert_eq!(generation, before);
+        }
+    }
+
     /// Lay one fixed attempt over `media` on `encoders` selected encoders and
     /// answer its control and, a part, the encoder index, the modality, the
     /// items, the part index, the part count and the item options.
@@ -1193,5 +1311,167 @@ mod tests {
         );
         assert_eq!(control.encoder_image_counts, [2, 1, 1]);
         assert_eq!(control.encoder_video_counts, [1, 0, 0]);
+    }
+
+    /// The encode plan of a control, by cases: the single plan and the split
+    /// plan the rule lets through, and each shape it refuses, all with the
+    /// one code and the one text.
+    #[test]
+    fn an_encode_plan_passes_only_where_it_is_whole() {
+        let single = |endpoint: &str, images: u32, videos: u32| PrefillStart {
+            encoder_receive_endpoint: endpoint.into(),
+            image_count: images,
+            video_count: videos,
+            ..Default::default()
+        };
+        let split =
+            |images: u32, image_counts: &[u32], videos: u32, video_counts: &[u32]| PrefillStart {
+                encoder_receive_endpoints: vec!["a:5000".into(), "b:5000".into()],
+                image_count: images,
+                video_count: videos,
+                encoder_image_counts: image_counts.to_vec(),
+                encoder_video_counts: video_counts.to_vec(),
+                ..Default::default()
+            };
+        for (what, whole) in [
+            ("no media and no endpoint", single("", 0, 0)),
+            ("one endpoint and its media", single("a:5000", 2, 1)),
+            ("images split over two encoders", split(3, &[2, 1], 0, &[])),
+            ("one modality an encoder", split(1, &[1, 0], 1, &[0, 1])),
+        ] {
+            assert!(validate_encode_plan(&whole).is_ok(), "{what}: {whole:?}");
+        }
+        let mut lone_list = single("a:5000", 1, 0);
+        lone_list.encoder_image_counts = vec![1];
+        let mut empty_endpoint = split(2, &[1, 1], 0, &[]);
+        empty_endpoint.encoder_receive_endpoints[1].clear();
+        for (what, refused) in [
+            ("media and no endpoint", single("", 1, 0)),
+            ("a count list and no endpoint list", lone_list),
+            ("an endpoint list and no media", split(0, &[], 0, &[])),
+            ("more encoders than items", split(1, &[1, 0], 0, &[])),
+            ("an empty endpoint in the list", empty_endpoint),
+            (
+                "a list for a modality with no item",
+                split(2, &[1, 1], 0, &[0, 0]),
+            ),
+            ("a list of another length", split(2, &[2], 0, &[])),
+            ("a list of another sum", split(3, &[1, 1], 0, &[])),
+            ("a sum past the integer", split(2, &[u32::MAX, 3], 0, &[])),
+            ("an encoder with no item", split(2, &[2, 0], 0, &[])),
+        ] {
+            let status = validate_encode_plan(&refused).expect_err(what);
+            assert_eq!(
+                (status.code(), status.message()),
+                (tonic::Code::InvalidArgument, "invalid prepared encode plan"),
+                "{what}: {refused:?}"
+            );
+        }
+    }
+
+    /// A request of the prepared road, by cases: the two the rule lets
+    /// through, and each thing it refuses, all with the one code and the one
+    /// text.
+    #[test]
+    fn a_prepared_request_passes_only_where_the_road_carries_it() {
+        let whole = || GenerateRequest {
+            sampling_params: Some(SamplingParams::default()),
+            ..Default::default()
+        };
+        let sequences = |n: u32| GenerateRequest {
+            sampling_params: Some(SamplingParams {
+                n,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (what, passed) in [
+            ("no count of sequences", whole()),
+            ("one sequence", sequences(1)),
+        ] {
+            assert!(validate_prepared_request(&passed).is_ok(), "{what}");
+        }
+        for (what, refused) in [
+            (
+                "raw media",
+                GenerateRequest {
+                    mm_inputs: Some(Box::default()),
+                    ..whole()
+                },
+            ),
+            (
+                "extra media",
+                GenerateRequest {
+                    extra_mm_inputs: vec![MultimodalInputs::default()],
+                    ..whole()
+                },
+            ),
+            (
+                "input embeddings",
+                GenerateRequest {
+                    input_embeds: vec![0.5],
+                    ..whole()
+                },
+            ),
+            (
+                "a media identity",
+                GenerateRequest {
+                    media_identity: Some(Box::default()),
+                    ..whole()
+                },
+            ),
+            ("no sampling parameters", GenerateRequest::default()),
+            ("two sequences", sequences(2)),
+            (
+                "a LoRA name",
+                GenerateRequest {
+                    lora_id: "adapter".into(),
+                    ..whole()
+                },
+            ),
+            (
+                "hidden states asked",
+                GenerateRequest {
+                    return_hidden_states: true,
+                    ..whole()
+                },
+            ),
+        ] {
+            let status = validate_prepared_request(&refused).expect_err(what);
+            assert_eq!(
+                (status.code(), status.message()),
+                (
+                    tonic::Code::InvalidArgument,
+                    "prepared inputs require n=1 without raw media, LoRA or hidden states"
+                ),
+                "{what}"
+            );
+        }
+    }
+
+    /// Every control `lay_on` lays holds a whole encode plan: over one
+    /// encoder or several, with one modality or both.
+    #[test]
+    fn every_plan_an_attempt_lays_is_whole() {
+        let image = || PreparedMedia::Image {
+            url: "image".into(),
+            detail: None,
+        };
+        let video = || PreparedMedia::Video {
+            url: "video".into(),
+        };
+        for encoders in 1..=3 {
+            for media in [
+                vec![image()],
+                vec![video(), video()],
+                vec![image(), video(), image(), image()],
+            ] {
+                let (control, _) = laid_parts(encoders, media);
+                assert!(
+                    validate_encode_plan(&control).is_ok(),
+                    "{encoders} encoders: {control:?}"
+                );
+            }
+        }
     }
 }

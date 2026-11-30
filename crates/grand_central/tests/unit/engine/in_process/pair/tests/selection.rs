@@ -1682,6 +1682,40 @@ fn a_side_a_demand_leaves_nobody_sheds_the_pair_under_that_demands_stage() {
     assert_eq!(shed_under(each), blind);
 }
 
+/// A pair under the `manual` presets and the stock sessions rule, which
+/// assigns at random, is drawn among the rows its filters keep. Its rows
+/// are written with no read of a worker object while every worker
+/// publishes available, so a veto has to reach the next decision by the
+/// process's word of published states: with every prefill but one vetoed
+/// each draw lands on the one left, and the draws spread again where the
+/// vetoes are lifted.
+#[test]
+fn a_manual_pair_draws_past_its_vetoed_prefills_at_the_next_decision() {
+    let pair = PolicySpec::pair_presets("manual", "manual");
+    let mut document = pair.expect("the pair presets");
+    let stock = PolicySpec::preset("manual").expect("a built-in preset");
+    document.bindings[0]
+        .sessions
+        .clone_from(&stock.bindings[0].sessions);
+    let host = host_of(document, 4, 4);
+    let drawn = |seeds: std::ops::Range<u64>| {
+        let prefill = |seed| host.picked(&host.decide(&OPEN, seed, None)).0;
+        let mut prefills: Vec<usize> = seeds.map(prefill).collect();
+        prefills.sort_unstable();
+        prefills.dedup();
+        prefills
+    };
+    assert!(drawn(0..32).len() > 1, "the draws spread over the prefills");
+    for vetoed in &host.prefills[1..] {
+        assert!(vetoed.set_overloaded(true));
+    }
+    assert_eq!(drawn(32..64), [0], "the vetoes reach the next decision");
+    for lifted in &host.prefills[1..] {
+        assert!(lifted.set_overloaded(false));
+    }
+    assert!(drawn(64..96).len() > 1, "the draws spread again");
+}
+
 /// Four prefills and four decodes under the pair document of the two
 /// presets, every pair open.
 fn of_presets(prefill: &str, decode: &str) -> (Host, PartnerClasses) {

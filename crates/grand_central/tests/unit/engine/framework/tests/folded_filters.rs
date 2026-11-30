@@ -591,9 +591,9 @@ fn has_room_with_a_rule_folds_into_nothing_and_still_draws_first() {
     assert!(draws_first(&bare.profiles[0]) && draws_first(&rule.profiles[0]));
 }
 
-/// A set that is not the plan's whole pool is asked a stage at a time:
-/// an encode item's own rules stand ahead of the profile's filters, and
-/// the fold holds none of them.
+/// A whole pass over an encode item's set asks a stage at a time: the
+/// set is not the plan's whole pool, the item's own rules stand ahead of
+/// the profile's filters, and the fold holds none of them.
 #[test]
 fn a_whole_pass_over_an_encode_items_set_is_asked_a_stage_at_a_time() {
     use crate::stages::filters::tests::filters_of;
@@ -852,6 +852,381 @@ fn a_folded_engine_decides_as_a_staged_one_on_scratches_that_are_kept() {
     assert!(
         whole > 10_000 && drawn > 10_000 && emptied > 500 && steered > 500 && aside > 500,
         "{whole} whole, {drawn} drawn, {emptied} emptied, {steered} steered, {aside} aside"
+    );
+}
+
+/// The fold's pass over a side of a pair keeps the rows the staged pass
+/// leaves, wherever it keeps one ([`keep_side_folded`], [`filter`]). Under
+/// no standing veto it keeps one exactly where one of the first
+/// [`FOLD_LEAD`] rows of the side's classes passes every filter. Over
+/// every set of the engine's filters, a side's list is narrowed by one
+/// class, by two, by class 0 and by a class no row has, as a decode
+/// side's classes and as a prefill side's partnered list in turn. A
+/// request names workers it tried, and its host excludes one, masks one
+/// row, every row, or as many places as the list holds, and lifts the
+/// overload veto. No fold is asked of a side held to places, of a set
+/// that carries none, or of a set under the `epd` plan's rules
+/// ([`side_fold`]). The lead's count is held last, by lists whose first
+/// rows of the class are refused.
+#[test]
+fn a_sides_fold_keeps_the_rows_its_stages_leave() {
+    use crate::stages::filters::tests::filters_of;
+    // Rows of three classes, by position: 1, 2, 1 and 0, and so on.
+    let pools: Vec<Vec<Candidate>> = pools_under_the_floor()
+        .iter()
+        .map(|pool| {
+            let classed = |row: &Candidate| Candidate {
+                pair_class: [1, 2, 1, 0][row.position as usize % 4],
+                ..*row
+            };
+            pool.iter().map(classed).collect()
+        })
+        .collect();
+    let lists: [&[u32]; 5] = [&[1], &[2], &[1, 2], &[0], &[3]];
+    let (mut stood, mut fell, mut masked) = (0u32, 0u32, 0u32);
+    for set in 0..32u8 {
+        let profile = Profile {
+            name: "p".into(),
+            filters: filters_of(set),
+            scorers: Vec::new(),
+            picker: Box::new(Passthrough),
+        };
+        let fold = RowTests::of(&profile.filters);
+        assert!(fold.is_some(), "the engine's own filters fold");
+        for (number, pool) in pools.iter().enumerate() {
+            let middle = pool.len() / 2;
+            let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
+            let places: Vec<u32> = (0..pool.len() as u32).collect();
+            // A mask as long as the list that names its first place
+            // twice: over two rows or more it leaves the last row free.
+            let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
+            for (which, list) in lists.into_iter().enumerate() {
+                for seed in 0..10u64 {
+                    let facts = RequestFacts {
+                        tried: match seed % 3 {
+                            0 => &[],
+                            1 => &ids[middle..=middle],
+                            _ => &ids,
+                        },
+                        ..request(seed ^ u64::from(set) << 32)
+                    };
+                    let cx = Constraints {
+                        excluded: if seed % 4 == 3 {
+                            &ids[middle..=middle]
+                        } else {
+                            &[]
+                        },
+                        stalled: match seed % 5 {
+                            2 => &doubled,
+                            3 => &places[middle..=middle],
+                            4 => &places,
+                            _ => &[],
+                        },
+                        overload_lifted: seed % 7 == 0,
+                        ..Constraints::default()
+                    };
+                    // A decode side's classes, or a prefill side's
+                    // partnered list.
+                    let side = if (seed + number as u64).is_multiple_of(2) {
+                        Set::side(pool, Some(list), None)
+                    } else {
+                        Set::side(pool, None, Some(list))
+                    };
+                    let at = format!("set {set:#07b}, pool {number}, list {which}, seed {seed}");
+                    // No fold is asked of a side held to places, of a set
+                    // that carries none, or of an encode item's.
+                    let held = Constraints {
+                        places: Some(&places[..=middle]),
+                        ..cx
+                    };
+                    let item = Set {
+                        encode: true,
+                        ..side.folded(fold)
+                    };
+                    assert!(
+                        side_fold(&facts, side.folded(fold), &held).is_none(),
+                        "{at}: held to places"
+                    );
+                    assert!(side_fold(&facts, side, &cx).is_none(), "{at}: no fold");
+                    assert!(side_fold(&facts, item, &cx).is_none(), "{at}: an item's");
+                    let mut buf = Buffers::default();
+                    let emptied = filter(&profile, &facts, &cx, &mut buf, side);
+                    let (tests, classes) = side_fold(&facts, side.folded(fold), &cx)
+                        .expect("a side under no places is asked its fold");
+                    assert_eq!(classes, list, "{at}: the side's classes");
+                    let mut kept = Vec::new();
+                    let stands = keep_side_folded(tests, &facts, pool, classes, &cx, &mut kept);
+                    if stands {
+                        assert_eq!(emptied, None, "{at}: no stage empties the side");
+                        assert_eq!(kept, buf.kept, "{at}: the rows the stages leave");
+                        stood += 1;
+                    } else {
+                        assert!(kept.is_empty(), "{at}: nothing kept is left behind");
+                        fell += 1;
+                    }
+                    // Under a standing veto a row the mask names is neither
+                    // kept nor refused: the pass may end later than the
+                    // first rows say, or keep none behind them. A mask as
+                    // long as the list is taken to name every row.
+                    if tests.masked(&cx) {
+                        masked += 1;
+                        assert!(
+                            cx.stalled.len() < pool.len() || !stands,
+                            "{at}: a mask as long as the list"
+                        );
+                        continue;
+                    }
+                    // Each filter's own `keep` over the first rows of the
+                    // side's classes says whether the pass stands.
+                    let led = pool
+                        .iter()
+                        .filter(|c| classed(list, c.pair_class))
+                        .take(FOLD_LEAD)
+                        .any(|c| profile.filters.iter().all(|f| f.keep(&facts, c, &cx)));
+                    assert_eq!(stands, led, "{at}: the first rows of its classes");
+                }
+            }
+        }
+    }
+    // The fold kept rows often and kept none often, and a standing veto
+    // was asked often.
+    assert!(
+        stood > 15_000 && fell > 45_000 && masked > 18_000,
+        "{stood} stood, {fell} fell, {masked} under a standing veto"
+    );
+    // The lead's count, by a list whose class stands at the even places
+    // and whose first rows of it are unhealthy: the pass stands where
+    // fewer than `FOLD_LEAD` of them stand ahead of the first healthy one,
+    // whatever rows of another class stand between them. A list of one
+    // class is the usual side's loop, and a list of two is searched.
+    let every = RowTests::of(&filters_of(31));
+    let narrowed: [&[u32]; 2] = [&[1], &[1, 3]];
+    for list in narrowed {
+        for ahead in 0..FOLD_LEAD + 2 {
+            let rows: Vec<Candidate> = (0..16u32)
+                .map(|i| {
+                    let mut c = Candidate {
+                        has_capacity: true,
+                        has_room: true,
+                        pair_class: 1 + i % 2,
+                        ..candidate(i, 0)
+                    };
+                    c.health.healthy = c.pair_class == 2 || (i / 2) as usize >= ahead;
+                    c
+                })
+                .collect();
+            let (facts, cx) = (request(7), Constraints::default());
+            let side = Set::side(&rows, Some(list), None).folded(every);
+            let (tests, classes) =
+                side_fold(&facts, side, &cx).expect("a side under no places is asked its fold");
+            let mut kept = Vec::new();
+            assert_eq!(
+                keep_side_folded(tests, &facts, &rows, classes, &cx, &mut kept),
+                ahead < FOLD_LEAD,
+                "list {list:?}: {ahead} rows of the class refused ahead of the first one kept"
+            );
+            assert_eq!(kept.len(), if ahead < FOLD_LEAD { 8 - ahead } else { 0 });
+        }
+    }
+}
+
+/// A pair decided by an engine that folds each side's filters beside an
+/// engine that holds the same filters as a host's own, over lists of one
+/// to ten rows of any health, each on a scratch kept from decision to
+/// decision. Every first decision is equal, with the word of the list a
+/// shed is made over, and so is the decode decided again behind each
+/// pick. The sides' rows carry three classes under no table or under one
+/// whose first prefill class pairs with two decode classes, a request
+/// names workers it tried, its host excludes workers and masks rows of
+/// either list and lifts the overload veto, and now and then holds a side
+/// to its list's front places. Four pickers run each side by its profile
+/// ([`run_side`]), and under the one that leaves the placement to its
+/// binding both sides are placed by the assignment ([`Engine::assign`]).
+/// A pass that left a list behind for the next decision to read would
+/// part the two engines, so the scratches change hands every seventh
+/// decision.
+#[test]
+fn a_folded_pair_decides_as_a_staged_one_on_scratches_that_are_kept() {
+    use crate::stages::filters::tests::filters_of;
+    /// A side's list: one to ten rows of any health, mostly of class 1.
+    fn rows(next: &mut impl FnMut(u64) -> u64, first_id: u64) -> Vec<Candidate> {
+        let count = 1 + u32::try_from(next(10)).expect("a small list");
+        (0..count)
+            .map(|i| {
+                let held = u32::try_from(next(5)).expect("a small count");
+                let class = usize::try_from(next(5)).expect("a small index");
+                let mut c = Candidate {
+                    id: WorkerId(first_id + u64::from(i)),
+                    has_capacity: next(4) != 0,
+                    has_room: next(3) != 0,
+                    pair_class: [1, 1, 1, 2, 0][class],
+                    ..candidate(i, held)
+                };
+                c.health.healthy = next(6) != 0;
+                c.health.overloaded = next(3) == 0;
+                c.health.stalled = next(9) == 0;
+                c.health.draining = next(11) == 0;
+                c.health.breaker_open = next(13) == 0;
+                c
+            })
+            .collect()
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let (ends, listed) = table_of(&[&[1, 2], &[2]]);
+    // The picker that leaves the placement to its binding's assignment,
+    // behind the four that run a side by its profile.
+    let manual: fn() -> Box<dyn Picker> = || Box::new(Manual);
+    let (mut picked, mut shed, mut steered, mut later) = (0u32, 0u32, 0u32, 0u32);
+    let mut placed = 0u32;
+    for set in 0..32u8 {
+        // The decode side's filters are the set's own turned by one bit:
+        // the two sides fold apart, but for the empty set and the full
+        // one.
+        let other = (set << 1 | set >> 4) & 31;
+        for (which, picker) in PICKERS.into_iter().chain([manual]).enumerate() {
+            let pair = |hosted: bool| {
+                let side = |name: &str, set: u8| Profile {
+                    name: name.into(),
+                    filters: filters_of(set)
+                        .into_iter()
+                        .map(|filter| {
+                            if hosted {
+                                Box::new(Hosted(filter)) as Box<dyn Filter>
+                            } else {
+                                filter
+                            }
+                        })
+                        .collect(),
+                    scorers: Vec::new(),
+                    picker: picker(),
+                };
+                let mut engine = Engine::new(
+                    vec![side("prefill", set), side("decode", other)],
+                    vec![Binding {
+                        decode_profile: Some(1),
+                        ..pair_binding()
+                    }],
+                    1,
+                    Needs::default(),
+                );
+                // Every second set sheds a list wholly over its
+                // thresholds, and the others steer.
+                if set % 2 == 1 {
+                    engine.shed_when_all_vetoed(0);
+                }
+                engine
+            };
+            let (folded, each) = (pair(false), pair(true));
+            assert!(
+                folded.row_tests.iter().all(Option::is_some),
+                "the engine's own filters fold on both sides"
+            );
+            // One scratch an engine, kept from decision to decision.
+            let (mut ours, mut theirs) = (Scratch::new(), Scratch::new());
+            for step in 0..120u32 {
+                let (prefills, decodes) = (rows(&mut next, 100), rows(&mut next, 500));
+                let (mut tried, mut excluded) = (Vec::new(), [Vec::new(), Vec::new()]);
+                let mut stalled = [Vec::new(), Vec::new()];
+                let (t, e, m) = (next(3), next(4), next(4));
+                for (side, list) in [&prefills, &decodes].into_iter().enumerate() {
+                    for c in list {
+                        if t == 0 && next(3) == 0 {
+                            tried.push(c.id);
+                        }
+                        if e == 0 && next(4) == 0 {
+                            excluded[side].push(c.id);
+                        }
+                        if m == 0 && next(3) == 0 {
+                            stalled[side].push(c.position);
+                        }
+                    }
+                }
+                // A side held to places is held to its list's places
+                // through the middle one: one decision in six a side.
+                let front = |list: &[Candidate]| -> Vec<u32> {
+                    (0..=u32::try_from(list.len() / 2).expect("a small list")).collect()
+                };
+                let fronts = [front(&prefills), front(&decodes)];
+                let facts = RequestFacts {
+                    tried: &tried,
+                    ..request(next(1 << 20))
+                };
+                let lifts = [next(6) == 0, next(6) == 0];
+                let holds = [next(6) == 0, next(6) == 0];
+                let cx = |side: usize| Constraints {
+                    excluded: &excluded[side],
+                    stalled: &stalled[side],
+                    overload_lifted: lifts[side],
+                    places: holds[side].then_some(&fronts[side][..]),
+                    ..Constraints::default()
+                };
+                let (prefill_cx, decode_cx) = (cx(0), cx(1));
+                let pools = PairPools {
+                    prefills: &prefills,
+                    decodes: &decodes,
+                    table: if next(3) == 0 {
+                        PairTable::new(&ends, &listed)
+                    } else {
+                        PairTable::default()
+                    },
+                    ..PairPools::default()
+                };
+                let shown = PoolFacts::default();
+                let at = format!("set {set:#07b}, picker {which}, step {step}");
+                let got =
+                    folded.decide_pair(&facts, &shown, pools, &prefill_cx, &decode_cx, &mut ours);
+                let want =
+                    each.decide_pair(&facts, &shown, pools, &prefill_cx, &decode_cx, &mut theirs);
+                assert_eq!(got, want, "{at}");
+                assert_eq!(
+                    ours.shed_over(),
+                    theirs.shed_over(),
+                    "{at}: the list shed over"
+                );
+                if step % 7 == 6 {
+                    std::mem::swap(&mut ours, &mut theirs);
+                }
+                let Decision::Pick(pick) = &got else {
+                    shed += 1;
+                    continue;
+                };
+                picked += 1;
+                placed += u32::from(which == PICKERS.len());
+                steered += u32::from(pick.trace.lifted == LiftedVeto::Overload);
+                // The decode decided again behind the pick's prefill,
+                // handed the decode the pick named on every second step.
+                let Some(lead) = pick.targets.first() else {
+                    continue;
+                };
+                let named = lead
+                    .pair
+                    .filter(|_| step % 2 == 0)
+                    .and_then(|pair| decodes.get(pair.decode_position as usize))
+                    .map(|decode| (decode.id, decode.dp_rank));
+                let again = |engine: &Engine, scratch: &mut Scratch| {
+                    engine.decide_decode(&facts, &shown, pools, lead.id, named, &decode_cx, scratch)
+                };
+                assert_eq!(
+                    again(&folded, &mut ours),
+                    again(&each, &mut theirs),
+                    "{at}: the decode decided again"
+                );
+                later += 1;
+            }
+        }
+    }
+    // The walk reached pairs that formed, pairs an assignment placed,
+    // pairs that were shed, pairs the all-vetoed rule steered, and decodes
+    // decided again.
+    assert!(
+        picked > 10_000 && placed > 2_000 && shed > 3_500 && steered > 150 && later > 10_000,
+        "{picked} picked, {placed} placed, {shed} shed, {steered} steered, {later} decided again"
     );
 }
 

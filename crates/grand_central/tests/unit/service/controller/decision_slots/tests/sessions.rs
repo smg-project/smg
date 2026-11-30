@@ -39,7 +39,7 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
         let at = bed.script.taken;
         let untold = |bed: &Bed, answer: &proto::DecideAnswer| {
             let id = LeaseId(lease_of(answer).id);
-            let filed = LeasesStore::get(&*bed.store, GATEWAY, id);
+            let filed = MemoryStore::get(&bed.store, GATEWAY, id);
             filed.expect("the lease is on file").untold
         };
         let first = bed.ask(keyed(1, 1_001)).await;
@@ -90,7 +90,7 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
         let answer = bed.ask(keyed(key, 1_000 + key)).await;
         let worker = picked(&answer);
         let id = LeaseId(lease_of(&answer).id);
-        let filed = LeasesStore::get(&*bed.store, GATEWAY, id);
+        let filed = MemoryStore::get(&bed.store, GATEWAY, id);
         let lease = filed.expect("the lease is on file").lease;
         assert_eq!(lease.session_verdict, SessionVerdict::Claimed(worker));
         let word = proto::Released {
@@ -101,7 +101,7 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
         lifecycle::released(&bed.store, &hand, &word).expect("the frame reads");
         // The hand leaves the release to a decider still at work behind
         // its answer, which applies it as it leaves that work.
-        settled(|| LeasesStore::get(&*bed.store, GATEWAY, id).is_none()).await;
+        settled(|| MemoryStore::get(&bed.store, GATEWAY, id).is_none()).await;
         let left = if stays { worker } else { WorkerId(0) };
         let pins = pins_of(&bed.store, lease.session);
         assert_eq!(pins, Some([left, WorkerId(0)]), "{reason:?}");
@@ -194,7 +194,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
                 dispatch_deadline: at + DISPATCH_TTL,
                 state: LeaseState::ISSUED,
             };
-            assert_eq!(LeasesStore::issue(&*bed.store, held), Ok(()));
+            assert_eq!(MemoryStore::issue(&bed.store, held), Ok(()));
         }
         // The two workers' reports, the second with `waiting` tokens in
         // its queue, sampled ahead of every send: none reflects one.
@@ -213,7 +213,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
         };
         let filed = |bed: &Bed, answer: &proto::DecideAnswer| {
             let id = LeaseId(lease_of(answer).id);
-            let filed = LeasesStore::get(&*bed.store, GATEWAY, id);
+            let filed = MemoryStore::get(&bed.store, GATEWAY, id);
             let filed = filed.expect("the lease is on file");
             (filed.lease.session_verdict, filed.untold)
         };
@@ -319,7 +319,7 @@ async fn the_session_table_lists_a_worker_the_store_removed_until_it_returns() {
     };
     let pinned = picked(&bed.ask(keyed(1, 1_001)).await);
     assert_eq!(absent(&bed), 0, "every worker stands");
-    let row = bed.store.get(pinned).expect("the row");
+    let row = bed.store.row(pinned).expect("the row");
     let objects = &bed.reads.objects;
     let removed = objects.remove(&bed.store, pinned, row.revision);
     assert!(removed.is_some(), "the store took the worker out");
@@ -356,14 +356,14 @@ async fn a_keyed_session_keeps_its_worker_across_an_apply() {
     let mut bed = bed(Some(preset("manual", 1)), true, (1, 8), []);
     let at = bed.script.taken;
     let verdict = |bed: &Bed, answer: &proto::DecideAnswer| {
-        LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(answer).id))
+        MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(answer).id))
             .expect("the lease is on file")
             .lease
             .session_verdict
     };
     // The key's value as its decision made it, read off the lease.
     let session = |bed: &Bed, answer: &proto::DecideAnswer| {
-        LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(answer).id))
+        MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(answer).id))
             .expect("the lease is on file")
             .lease
             .session
@@ -455,7 +455,7 @@ async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let at = bed.script.taken;
     let verdict = |bed: &Bed, answer: &proto::DecideAnswer| {
-        LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(answer).id))
+        MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(answer).id))
             .expect("the lease is on file")
             .lease
             .session_verdict
@@ -487,12 +487,8 @@ async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
     // One of the two ended: the key's next request is under the cap.
     let ended = LeaseId(lease_of(&third).id);
     let gone = ReleaseReason::ClientGone;
-    assert!(LeasesStore::released(
-        &*bed.store,
-        GATEWAY,
-        ended,
-        None,
-        gone
+    assert!(MemoryStore::released(
+        &bed.store, GATEWAY, ended, None, gone
     ));
     let fifth = bed.ask(frame(1_005)).await;
     assert_eq!(picked(&fifth), moved);
@@ -574,7 +570,7 @@ async fn the_service_places_a_new_key_by_the_keys_its_leases_count_under_no_cap(
         assert_ne!(picked(&answer), busy, "key {key}");
         let ended = LeaseId(lease_of(&answer).id);
         let gone = ReleaseReason::ClientGone;
-        let store: &dyn LeasesStore = bed.store.as_ref();
+        let store: &MemoryStore = bed.store.as_ref();
         assert!(store.released(GATEWAY, ended, None, gone));
     }
     // The three keys of the first worker alone: each new key's count
@@ -590,7 +586,7 @@ async fn a_key_under_a_rule_with_no_cap_is_counted_until_its_lease_is_released()
     let answer = bed.ask(keyed(1, 1_001)).await;
     assert_eq!(keys_counted(&bed), 1);
     let ended = LeaseId(lease_of(&answer).id);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert!(store.released(GATEWAY, ended, None, ReleaseReason::ClientGone));
     assert_eq!(keys_counted(&bed), 0);
 }
@@ -608,7 +604,7 @@ async fn a_key_under_a_rule_with_no_cap_is_counted_until_its_dispatch_deadline()
     bed.script.steps.lock().push_back(Step::At(late));
     assert_eq!(bed.submit_at(frame(2, 1_002), GATEWAY, late), None);
     bed.answer().await;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(GATEWAY), 1, "the late request's lease alone");
     assert_eq!(keys_counted(&bed), 0);
 }
@@ -667,7 +663,7 @@ async fn a_cap_a_new_document_sets_counts_the_requests_that_stood_before_it() {
     // Three of the key's requests on its pin, two from before the cap.
     let fourth = bed.ask(keyed(1, 1_004)).await;
     assert_ne!(picked(&fourth), owner);
-    let filed = LeasesStore::get(&*bed.store, GATEWAY, LeaseId(lease_of(&fourth).id));
+    let filed = MemoryStore::get(&bed.store, GATEWAY, LeaseId(lease_of(&fourth).id));
     let verdict = filed.expect("the lease is on file").lease.session_verdict;
     assert_eq!(verdict, SessionVerdict::Respill);
 }

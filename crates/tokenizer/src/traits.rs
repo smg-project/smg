@@ -518,6 +518,39 @@ pub trait Tokenizer: Encoder + Decoder {
         self.chat_template_content_format()
     }
 
+    /// The places of the request messages whose media the prompt holds, in
+    /// the order the prompt holds them, for messages with these `roles`
+    /// rendered through the template of the request. The answer plays the
+    /// role rewrites of a renderer and the merge they end in, and no other
+    /// move: `None` when those leave the request order.
+    ///
+    /// `tools` is how many tools the request declares. `None`, a request
+    /// that declares none, renders through the template of a request
+    /// without tools. `Some(0)`, a declared list that holds no tool, renders
+    /// through the template of a request with tools (a declared list picks
+    /// it, as `has_tools` of
+    /// [`Self::chat_template_content_format_for_request`]), and a renderer
+    /// that hands its template the tools as one more message hands it none.
+    /// `Some` of a count above zero renders through that template with that
+    /// message, which the answer plays at its place.
+    ///
+    /// A renderer hands a template with no branch for a role that message as
+    /// a `system` message, and then merges the system messages into one at
+    /// the front when one stands behind the first place. The merged message
+    /// keeps the texts of its messages alone: where each message reaches the
+    /// template as one string, its media are written in that text and so
+    /// stand first, in the order of the merged texts; where the content
+    /// stays a parts list, the media of a merged message reach no prompt and
+    /// their places are left out. A renderer that moves messages another way
+    /// (one that writes a run of tool results in the order of their calls,
+    /// say) is not played: the answer keeps those messages in request order.
+    /// A caller that pairs the media of a request with the placeholders of
+    /// its prompt walks the messages by this answer.
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let _ = (roles, tools);
+        None
+    }
+
     /// Get the thinking toggle support for this template.
     fn thinking_toggle(&self) -> ThinkingToggle {
         ThinkingToggle::None

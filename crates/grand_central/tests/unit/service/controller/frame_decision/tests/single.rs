@@ -20,7 +20,7 @@ fn a_served_decision_whose_stages_refuse_by_no_report_applies_nothing_at_the_oth
         .apply(preset("random", 1))
         .expect("above the unbound start");
     let member = member(&store, &objects, 0);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let mut watch = a_frame_under_the_second_files_watch(&store, member);
     // The first file's decision, its place lent, under the preset's stages:
     // each says it refuses by no report.
@@ -88,7 +88,7 @@ fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its
     );
     // The cap's two requests of the key on file on its owner: the frame's
     // session is the number its key hashes to.
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     for id in 1..=2 {
         file_of(&store, id, owner, Session::from_raw(17), now);
     }
@@ -127,7 +127,7 @@ fn a_served_lease_filed_after_a_records_first_read_moves_nothing_the_decision_re
         .apply(staged(&document, &catalog))
         .expect("above the unbound start");
     let members: Vec<WorkerId> = (0..3).map(|i| member(&store, &objects, i)).collect();
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     for (target, id) in [members[0], members[2], members[2]].into_iter().zip(1..) {
         file(&store, id, target, now);
@@ -347,7 +347,7 @@ fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_w
     let objects = holder(&store);
     fleet(&store, &objects);
     store.apply(spec(1, "")).expect("above the unbound start");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let request = Checked::new(frame_for(MODEL, 1, 1)).expect("a frame the record holds");
     let taken = taken_at(&request, GATEWAY, (now, now), None);
@@ -357,7 +357,7 @@ fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_w
     let (decision, lease) = store.deciding(|world| {
         // A generation starts while the decision holds its world.
         store.apply(next).expect("a later generation");
-        let decided = decide(world, &objects, &taken, &mut frames, &loads, &own);
+        let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let filed = issue(&store, world, &taken, 1, &decision, booked);
         let lease = filed.expect("the store files it");
@@ -646,7 +646,7 @@ fn a_frame_that_stands_alone_applies_what_waits_where_its_own_phases_binding_rea
                 .apply(staged(&document, &catalog))
                 .expect("above the unbound start");
             let member = side_member(&store, &objects, "w0", role, None);
-            LeasesStore::set_term(&*store, 1);
+            MemoryStore::set_term(&store, 1);
             let mut watch = a_frame_under_the_second_files_watch(&store, member);
             // The first file's decision, its place lent.
             let _acting = DecisionSlot::new(0).enter();
@@ -657,4 +657,84 @@ fn a_frame_that_stands_alone_applies_what_waits_where_its_own_phases_binding_rea
             assert_eq!(watch.look(), waited, "{phase:?} under {picks:?}");
         }
     }
+}
+
+/// A pick that is no member of the store meets the store's word on the
+/// decision's term first, as a member's pick does. Under a term the store
+/// left behind and under one it has not taken, the two picks meet one
+/// refusal. Under the store's own term the pick is refused as no member,
+/// and nothing went on file.
+#[test]
+fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
+    use crate::store::LeaseRefused;
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let worker = member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 2);
+    let now = Instant::now();
+    let request = Checked::new(frame_for(BOOKED, 1, 1)).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let loads = Arc::new(LoadSnapshot::default());
+    // The refusal the worker's pick meets under `term`.
+    let refused = |term: u64| {
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        store.deciding(|world| {
+            let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            assert_eq!(first(&decision), Some(worker), "its one worker");
+            issue(&store, world, &taken, term, &decision, booked).err()
+        })
+    };
+    let behind = Some(LeaseRefused::Unminted { lease: 1, store: 2 });
+    let ahead = Some(LeaseRefused::TermAhead { lease: 3, store: 2 });
+    assert_eq!([refused(1), refused(3)], [behind, ahead], "a member's");
+    // The row leaves around the holder: the object stands, and neither
+    // the standing world nor the store's table lists its worker.
+    let row = store.row(worker).expect("the row");
+    store.remove(worker, row.revision).expect("removed");
+    assert_eq!([refused(1), refused(3)], [behind, ahead], "no member's");
+    assert_eq!(refused(2), Some(LeaseRefused::NoMember));
+    assert_eq!(store.live(GATEWAY), 0, "a lease went on file");
+}
+
+/// A pick made under a world that lists its worker is filed as any
+/// member's is, where the worker's row left behind the decision's read:
+/// that world lists it, and its worker's count is booked. The store's
+/// slower lookup, which lists it no more by then, is not asked.
+#[test]
+fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let worker = member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let request = Checked::new(frame_for(BOOKED, 1, 1)).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let loads = Arc::new(LoadSnapshot::default());
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let filed = store.deciding(|world| {
+        let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        assert_eq!(first(&decision), Some(worker), "its one worker");
+        // The row leaves around the holder while the decision holds its
+        // world: that world lists the worker, and the store's lookup does
+        // no more.
+        let row = store.row(worker).expect("the row");
+        store.remove(worker, row.revision).expect("removed");
+        assert!(world.lists(worker), "the decision's world");
+        assert!(!store.lists(worker), "the store lists it");
+        assert_eq!(load_of(&objects, worker), 0, "a lease books the count");
+        issue(&store, world, &taken, 1, &decision, booked)
+    });
+    let lease = filed.expect("the store files it").expect("a pick's lease");
+    assert_eq!(lease.booked, worker);
+    // The lease books its worker's count.
+    assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (1, 1));
 }

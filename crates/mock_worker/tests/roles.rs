@@ -10,9 +10,9 @@ use std::{
 use anyhow::Context as _;
 use futures::StreamExt as _;
 use mock_worker::{
-    config::{Config, Role, SchedulerWire},
+    config::{Config, ReplayConfig, Role, SchedulerWire},
     drain,
-    grpc::serve_with_listener,
+    grpc::{serve_with_listener, serve_with_listeners_until},
     http, script,
 };
 use prost::Message as _;
@@ -234,6 +234,118 @@ async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
         None,
         "no protocol named, none advertised"
     );
+}
+
+/// A canned worker of `role` on `port` as worker 0 of its process, with the
+/// base bootstrap port `bootstrap_base_port`.
+fn worker_zero(port: u16, role: Role, bootstrap_base_port: Option<u16>) -> Config {
+    Config {
+        model_id: "roles-test".to_string(),
+        grpc_base_port: port,
+        grpc_count: 1,
+        output_tokens: 3,
+        role: Some(role),
+        bootstrap_base_port,
+        ..Config::default()
+    }
+}
+
+/// Serve the worker `configure` makes of its free port and of the port of a
+/// bootstrap listener bound here and handed over as it stands: the worker's
+/// port, the bootstrap port and the worker's task.
+async fn start_handed(
+    configure: impl FnOnce(u16, u16) -> Config,
+) -> anyhow::Result<(u16, u16, tokio::task::JoinHandle<()>)> {
+    let bootstrap = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind a bootstrap port")?;
+    let bootstrap_port = bootstrap.local_addr().context("bootstrap address")?.port();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind a free port")?;
+    let port = listener.local_addr().context("listener address")?.port();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test reads the end of the task or leaves it to the test process"
+    )]
+    let server = tokio::spawn(serve_with_listeners_until(
+        Arc::new(configure(port, bootstrap_port)),
+        listener,
+        bootstrap,
+        std::future::pending(),
+    ));
+    Ok((port, bootstrap_port, server))
+}
+
+#[tokio::test]
+async fn a_prefill_worker_answers_the_bootstrap_listener_its_caller_bound() {
+    // The listener is bound before the worker exists and is never released:
+    // no other bind can take its number between the pick and the worker.
+    let (port, bootstrap_port, _server) =
+        start_handed(|port, bootstrap| worker_zero(port, Role::Prefill, Some(bootstrap)))
+            .await
+            .expect("the worker starts");
+    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
+        .await
+        .expect("connect to the mock worker");
+
+    let info = client.get_server_info().await.expect("server info");
+    assert_eq!(
+        server_arg(&info, "disaggregation_bootstrap_port"),
+        Some(bootstrap_port.to_string())
+    );
+    // The gateway's probe: a connection the worker accepts, then closes.
+    let mut probe = TcpStream::connect(("127.0.0.1", bootstrap_port))
+        .await
+        .expect("the bootstrap port accepts a connection");
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), probe.read(&mut buf))
+        .await
+        .expect("the worker closes the connection")
+        .expect("a clean close");
+    assert_eq!(read, 0, "the port says nothing and closes");
+}
+
+/// A worker that does not number the port of the bootstrap listener handed
+/// to it stops by itself, as on a bootstrap port it cannot bind: one that
+/// numbers another port, one that numbers none, and a recorder, which binds
+/// none whatever its configuration numbers.
+#[tokio::test]
+async fn a_worker_stops_on_a_bootstrap_listener_it_does_not_number() {
+    stops_on_a_handed_listener("another port", |port, bootstrap| {
+        worker_zero(port, Role::Prefill, Some(bootstrap ^ 1))
+    })
+    .await
+    .expect("the worker is spawned");
+    stops_on_a_handed_listener("no port", |port, _| worker_zero(port, Role::Decode, None))
+        .await
+        .expect("the worker is spawned");
+    let dir = tempfile::tempdir().expect("temp dir");
+    stops_on_a_handed_listener("a recorder", |port, bootstrap| Config {
+        replay: ReplayConfig {
+            record_upstream: Some(format!("grpc://127.0.0.1:{port}")),
+            record: Some(dir.path().join("session.jsonl")),
+            ..ReplayConfig::default()
+        },
+        ..worker_zero(port, Role::Prefill, Some(bootstrap))
+    })
+    .await
+    .expect("the worker is spawned");
+}
+
+/// Hand a bootstrap listener to the worker `configure` makes of its own port
+/// and of the listener's, and wait for the worker to stop by itself.
+async fn stops_on_a_handed_listener(
+    row: &str,
+    configure: impl FnOnce(u16, u16) -> Config,
+) -> anyhow::Result<()> {
+    let (_, _, server) = start_handed(configure).await?;
+    let stopped = tokio::time::timeout(Duration::from_secs(10), server).await;
+    assert!(
+        matches!(stopped, Ok(Ok(()))),
+        "{row}: the worker serves on a listener it does not number: {stopped:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1450,10 +1562,13 @@ async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
 
 #[tokio::test]
 async fn a_prefill_worker_refuses_a_rendezvous_naming_another_port() {
-    let bootstrap_port = free_port().expect("a free port");
-    let (client, _) = start(Role::Prefill, Some(bootstrap_port), None)
+    let (port, bootstrap_port, _server) =
+        start_handed(|port, bootstrap| worker_zero(port, Role::Prefill, Some(bootstrap)))
+            .await
+            .expect("the worker starts");
+    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
         .await
-        .expect("the worker starts");
+        .expect("connect to the mock worker");
     // Its decode partner would come to the named port for the handoff: a
     // port other than the one this worker bound is refused with both named.
     let elsewhere = client
@@ -1501,25 +1616,19 @@ async fn start_tokenspeed_encoder(
     String,
     String,
 )> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
-    let port = listener.local_addr().context("listener address")?.port();
-    let cfg = Config {
+    // The bootstrap listener is bound here and handed over as it stands: no
+    // other bind of this binary takes its number ahead of the worker.
+    let (port, _, _server) = start_handed(|port, bootstrap| Config {
         model_id: "roles-test".to_string(),
         grpc_base_port: port,
         grpc_count: 1,
         grpc_wire: SchedulerWire::TokenSpeed,
         realistic,
         role: Some(Role::Encode),
-        bootstrap_base_port: Some(free_port()?),
+        bootstrap_base_port: Some(bootstrap),
         ..Config::default()
-    };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
-    )]
-    let _server = tokio::spawn(serve_with_listener(Arc::new(cfg), listener));
+    })
+    .await?;
     let endpoint = format!("http://127.0.0.1:{port}");
     let scheduler = TokenSpeedSchedulerClient::connect(&endpoint)
         .await

@@ -362,7 +362,7 @@ pub(super) fn single<'a>(
 /// under the target source its binding has in `spec`: `None` where it
 /// names none, and `Some(None)` where its text is no number
 /// ([`KeySources::target`](crate::document::KeySources::target)).
-fn number(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
+pub(super) fn number(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
     let sources = spec.key_sources_for(request.model, request.phase());
     let headers = request.headers;
     sources.and_then(|sources| sources.target(|name| headers.header(name)))

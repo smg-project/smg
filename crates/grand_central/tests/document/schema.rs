@@ -254,6 +254,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "view",
         "index",
         "signals",
+        "plugins",
         "profiles",
         "plans",
         "bindings",
@@ -290,6 +291,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "OverloadSpec",
         "SessionsSpec",
         "CanarySpec",
+        "NamedPlugin",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
     }
@@ -474,6 +476,7 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
         ("Match", "labels"),
+        ("HeaderMatch", "values"),
         ("CanarySpec", "tenants"),
     ] {
         assert_eq!(

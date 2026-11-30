@@ -94,7 +94,7 @@ impl Fixture {
     /// State the row `id` to the tables by the facts the store holds
     /// for it now, as a holder does where it lays the row.
     fn state(&self, id: WorkerId) {
-        let row = self.store.get(id).expect("the row");
+        let row = self.store.row(id).expect("the row");
         self.tables.member(&row);
     }
 

@@ -183,7 +183,7 @@ fn a_slot_is_at_most_120_bytes_and_a_membership_row_stands_apart() {
     // replacement), each with its strings. A provider's key stands
     // apart from its row, behind a pointer's two counts.
     assert!(size_of::<Entry>() <= 120);
-    assert!(size_of::<WorkerRow>() <= 352);
+    assert!(size_of::<WorkerRow>() <= 376);
     assert!(size_of::<crate::store::ProviderKey>() + 2 * size_of::<usize>() <= 64);
 }
 

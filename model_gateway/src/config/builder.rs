@@ -98,6 +98,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Put the gateway under the Grand Central controller whose gateway
+    /// listener stands at this address, as `host:port`.
+    pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self
@@ -543,6 +550,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn tenant_token_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.config.tenant_token_metrics_enabled = enabled;
+        self
+    }
+
     // ==================== Security & CORS ====================
 
     pub fn api_key<S: Into<String>>(mut self, key: S) -> Self {
@@ -639,6 +651,13 @@ impl RouterConfigBuilder {
     /// The optional fields of the access-log record (none by default).
     pub fn access_log_fields(mut self, fields: Vec<AccessLogField>) -> Self {
         self.config.access_log_fields = fields;
+        self
+    }
+
+    /// Send the debug response headers: the routed worker and the parser (off
+    /// by default).
+    pub fn debug_headers(mut self, enabled: bool) -> Self {
+        self.config.debug_headers = enabled;
         self
     }
 

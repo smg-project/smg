@@ -80,10 +80,12 @@ impl ParserResolver {
         reasoning: &ReasoningParserFactory,
     ) -> Self {
         let flags = Names {
+            table: None,
             tool: configured_tool_parser,
             reasoning: configured_reasoning_parser,
         };
         let legacy_flags = Names {
+            table: None,
             tool: flags.tool.clone().filter(|name| tools.has_parser(name)),
             reasoning: flags
                 .reasoning
@@ -124,6 +126,7 @@ impl ParserResolver {
         configured_reasoning_parser: Option<String>,
     ) -> Self {
         let flags = Names {
+            table: None,
             tool: configured_tool_parser,
             reasoning: configured_reasoning_parser,
         };
@@ -187,7 +190,8 @@ impl ParserResolver {
     /// not read; and the gateway's flags as set. A request's preparation
     /// hands in the card names the registry's membership snapshot keeps of
     /// that walk, so no request walks the workers for them. Symphony reads
-    /// the two in that order with its registry between
+    /// the table the cards' facts mark first, where they mark one, then the
+    /// two in that order with its registry between
     /// (`regular::symphony::names::reads`); the legacy parsers take each
     /// kind's first, from the flags only a name they read
     /// ([`Self::tool_parser`], [`Self::reasoning_parser`],
@@ -271,14 +275,29 @@ impl ParserResolver {
     pub(crate) fn card_names_among(workers: &[Arc<dyn Worker>], model: &str) -> Names {
         let mut tool = CardPick::default();
         let mut reasoning = CardPick::default();
+        // The table the cards' facts mark: the card of the model where a worker holds one, the
+        // worker's own id where it holds none. One row of the registry says marks, so two
+        // workers cannot mark two tables; the first found in the walk's order stands.
+        let mut table = None;
         for worker in workers {
             let Some(card) = worker.metadata().spec.models.find(model) else {
+                table = table.or_else(|| {
+                    symphony::formats::table_for_card::<&str>(&[], None, worker.model_id())
+                });
                 continue;
             };
+            table = table.or_else(|| {
+                symphony::formats::table_for_card(
+                    &card.architectures,
+                    card.hf_model_type.as_deref(),
+                    &card.id,
+                )
+            });
             tool.offer(ParserKind::Tool.of(card));
             reasoning.offer(ParserKind::Reasoning.of(card));
         }
         Names {
+            table,
             tool: tool.chosen(model, ParserKind::Tool.label()),
             reasoning: reasoning.chosen(model, ParserKind::Reasoning.label()),
         }
@@ -369,15 +388,21 @@ impl<'a> CardPick<'a> {
 /// The parser names one source sets for a model: the tool-call parser's and the reasoning
 /// parser's, each `None` when nothing names one. A source is a model's card (its workers' labels,
 /// or the operator's card for it) or the gateway's `--tool-call-parser` and `--reasoning-parser`
-/// flags, which every model shares; [`ModelNames`] holds a model's two.
+/// flags, which every model shares; [`ModelNames`] holds a model's two. A card's source also holds
+/// the table the card's facts mark, when they mark one (`table`): it reads the model ahead of both
+/// names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Names {
     pub tool: Option<String>,
     pub reasoning: Option<String>,
+    /// The table the facts of the model's cards mark (`symphony::formats::table_for_card`): it
+    /// reads the model ahead of every name. `None` in the flags, and where no card marks one.
+    pub table: Option<symphony::formats::Table>,
 }
 
 /// No names at all.
 static NO_NAMES: Names = Names {
+    table: None,
     tool: None,
     reasoning: None,
 };
@@ -385,7 +410,8 @@ static NO_NAMES: Names = Names {
 /// The parser names set for one model, apart by who set them ([`ParserResolver::names_of`]): the
 /// names of its card, which its workers' labels (or the operator's card) set for the one model,
 /// and the gateway's flags, which every model shares. Symphony reads the two in that order ahead
-/// of its registry (`regular::symphony::names::reads`): the card's names when they select
+/// of its registry (`regular::symphony::names::reads`): the table the card's facts mark, when
+/// they mark one (`Names::table`), else the card's names when they select
 /// anything, else the flags when they select anything (a reasoning name alone that selects a table
 /// excepted, `regular::symphony::names::flags_read_first`), else the registry's table for a model it
 /// knows; the legacy parsers

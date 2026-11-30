@@ -128,6 +128,62 @@ pub trait RequestMaker {
         None
     }
 
+    /// Whether the request states a value for the key of its place's
+    /// sessions rule, as the request made would state it
+    /// ([`RequestFacts::session_key`](super::view::RequestFacts::session_key)).
+    /// `true` from a maker that does not say: its request may state one.
+    ///
+    /// An engine that decides over its host's lists asks this ahead of
+    /// [`RequestMaker::make`], with the document, for a plain single
+    /// request of a place whose sessions rule's assignment decides a
+    /// request with no key by one pick. It asks it of a place whose one
+    /// scorer is the hash ring keyed by a key's own text too
+    /// ([`RequestMaker::states_client_key`]), and nowhere else. A request
+    /// that states no key is then decided by that pick where the pick
+    /// finds its worker, with none made, as a plain request of a place one
+    /// pick of a picker decides is: a pick that finds none leaves the
+    /// request to its whole decision, which makes it. One that states a
+    /// key, and one whose maker does not say, is made and decided as
+    /// before.
+    ///
+    /// The answer is the making's own. A maker that reads the key of the
+    /// document's sources answers by the rule that derives it
+    /// ([`KeySources::derive`](crate::document::KeySources::derive)): a
+    /// request answered `false` here and made with a key would have
+    /// stepped past its pin.
+    fn states_session_key(&self, spec: &AppliedSpec) -> bool {
+        let _ = spec;
+        true
+    }
+
+    /// Whether the request states a client's value, as the request made
+    /// would state it
+    /// ([`RequestFacts::client_key`](super::view::RequestFacts::client_key)):
+    /// what a hash ring places a request by where it states no session's
+    /// key. `true` from a maker that does not say: its request may state
+    /// one.
+    ///
+    /// An engine that decides over its host's lists asks this ahead of
+    /// [`RequestMaker::make`], with the document, for a plain single
+    /// request of a place whose one scorer is the hash ring keyed by a
+    /// key's own text, behind a [`RequestMaker::states_session_key`] that
+    /// said the request states none, and nowhere else. The ring ranks no
+    /// row for a request that states neither, and its picker draws such a
+    /// request a worker among the ones the filters keep. So that request
+    /// is decided by one pick where the pick finds its worker, with none
+    /// made. One that states either value, and one whose maker does not
+    /// say, is made and placed by the ring as before.
+    ///
+    /// The answer is the making's own. A maker that reads the value of the
+    /// document's sources answers by the rule that derives it
+    /// ([`KeySources::derive_client`](crate::document::KeySources::derive_client)):
+    /// a request answered `false` here and made with a client's key would
+    /// have left the worker the ring places it on.
+    fn states_client_key(&self, spec: &AppliedSpec) -> bool {
+        let _ = spec;
+        true
+    }
+
     /// The length of the request's text in characters, as the request made
     /// would state it
     /// ([`RequestFacts::prompt_chars`](super::view::RequestFacts::prompt_chars)):
@@ -333,6 +389,16 @@ impl RequestMaker for Request<'_> {
         })
     }
 
+    // The request is made: its facts state the key or none.
+    fn states_session_key(&self, _: &AppliedSpec) -> bool {
+        !self.facts.session_key.is_none()
+    }
+
+    // And its client's key or none.
+    fn states_client_key(&self, _: &AppliedSpec) -> bool {
+        self.facts.client_key != 0
+    }
+
     fn prompt_chars(&self) -> u32 {
         self.facts.prompt_chars
     }
@@ -355,7 +421,8 @@ impl RequestMaker for Request<'_> {
 /// lifts no veto, and no standing veto of its host masks a row.
 ///
 /// A lease issued for a plain request that was never made states no
-/// session: no rule of a place picked by its picker alone reads one.
+/// session: a place one pick decides has no sessions rule, or its request
+/// states no key of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Plain {
@@ -616,12 +683,15 @@ impl Decided {
 }
 
 /// A plain single request's pick, where the document decides the request's
-/// place by one pick of its picker and no stage of the document takes a
-/// word on a lease ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)).
+/// place by one pick and no stage of the document takes a word on a lease
+/// ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)). The pick is
+/// the profile's picker's, or its sessions rule's assignment's for a
+/// request that states no key of the rule
+/// ([`RequestMaker::states_session_key`]).
 ///
 /// The worker is the one at `place` of the list its host handed
-/// (`WorkerLists::Single`): the picker's turn landed on it and read it
-/// eligible at this call. No request was made for the pick, no lease is
+/// (`WorkerLists::Single`): the pick landed on it and read it eligible at
+/// this call. No request was made for the pick, no lease is
 /// issued, no id is taken and nothing is dated. The host sends to the
 /// worker and owes the engine no word of the request.
 ///
@@ -634,8 +704,8 @@ impl Decided {
 pub struct AlonePick {
     /// The worker's place in the list.
     pub place: u32,
-    /// The profile whose picker picked, by its position in the document:
-    /// with `generation`, what a host counts the decision under.
+    /// The profile the pick was made under, by its position in the
+    /// document: with `generation`, what a host counts the decision under.
     pub profile: u16,
     /// The document's generation.
     pub generation: u64,
@@ -799,14 +869,15 @@ pub struct DecideOutcome {
     pub decision: Decision,
     /// The lease issued for a pick, with the target index it books. For
     /// a pair this is the prefill side. `None` for a decision that
-    /// picks no worker.
+    /// picks no worker, and for a pick that takes no lease: a single
+    /// request's, or a pair's first, of which the engine is owed no word.
     pub lease: Option<Leased>,
     /// A pair's session under the decode phase: the decode side's lease
     /// carries it, and it cannot be told from the prefill side's. A guard
     /// lends it back with each word
     /// ([`HeldDecision`]).
-    /// [`Session::NONE`] for a single, for a pair with no key, and from an
-    /// engine whose file of leases holds the decode side whole.
+    /// [`Session::NONE`] for a single, for a pair with no key or no lease,
+    /// and from an engine whose file of leases holds the decode side whole.
     pub decode_session: Session,
 }
 
