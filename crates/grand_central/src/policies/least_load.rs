@@ -395,6 +395,12 @@ impl Scorer for LeastLoad {
         self.score_front_with(facts, candidates, kept, asked, out, |c| c.load.as_ref())
     }
 
+    // It costs the rows it is handed by their reports and their counts:
+    // no fact of the request ([`RequestFacts::in_flight`] reads a row).
+    fn reads_request(&self) -> bool {
+        false
+    }
+
     fn needs(&self) -> Needs {
         Needs {
             loads: true,

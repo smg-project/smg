@@ -91,6 +91,14 @@ target/release/grand-central-example --controller-id controller-0 \
 - The seed's own stream is `Draw::new(facts.seed)`. `best` reads it between tied rows.
 - A stage that draws one of two from that stream can draw the very number `best` draws between two tied rows. The two choices are then one draw, not two.
 
+### A stage that reads no request
+
+- A scorer or a picker you register is taken to read the request it is handed: `Scorer::reads_request` and `Picker::reads_request` answer yes by default.
+- A stage that reads the request's seed and the decision's instant, and no other fact of the request, can answer no. The rows it is handed are no fact of the request.
+- Where every scorer and the picker of a profile answer no, `InProcess::place` can decide a plain single request of that profile without building the request. The design's section 5.6 lists what else the place must hold.
+- The stages are then handed the request's model, phase, seed, budget and prompt sizes and the decision's instant, and every other fact at its default.
+- The engine reads the answer when it is built for a spec. A stage that answers no and reads another fact reads that default: nothing reports it.
+
 ### A host with a store of its own
 
 - A host that holds a store of its own, with no controller around it, validates a spec over the same catalog.

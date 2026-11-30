@@ -497,3 +497,103 @@ fn no_other_place_of_a_ring_is_one_picks() {
         assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
     }
 }
+
+/// The profile of the `power_of_two` preset in `document`.
+#[cfg(feature = "in-process")]
+fn two_draws_of(document: &mut PolicySpec) -> &mut ProfileSpec {
+    let profile = document.profiles.get_mut("power_of_two");
+    profile.expect("the preset's profile")
+}
+
+/// The stages of the `power_of_two` preset read of a request its seed and
+/// the decision's instant alone: its picker draws two rows by the seed,
+/// and its scorer costs the rows it is handed. The place asks a whole
+/// decision of every request, so a caller that asks for picks of a picker
+/// alone is named the scorer by both of its answers, as it was. The short
+/// path of an engine in a gateway's own process is answered that no pick
+/// decides the place and that its decision reads no request made, with
+/// the place's profile by its position in the document.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_place_whose_stages_read_no_request_is_decided_with_none_made() {
+    // A spare profile ahead of the bound one: the bound is the second.
+    let mut document = preset("power_of_two");
+    document
+        .profiles
+        .insert("a_spare".into(), profile_of("random"));
+    let engine = engine_of(&document);
+    let (profile, in_the_way) = ("power_of_two", InTheWay::Scorer("least-load"));
+    let place = engine.place_for(MODEL, Phase::Single);
+    assert_eq!(
+        place,
+        Place::NotAlone {
+            profile,
+            in_the_way
+        }
+    );
+    let named = engine
+        .not_alone()
+        .map(|place| (place.phase, place.in_the_way));
+    assert_eq!(named, Some((Phase::Single, in_the_way)));
+    assert!(!engine.singles_alone(), "no pick decides the place");
+    let asked = Some((AloneProfile(1), AloneAsks::Bare));
+    assert_eq!(short_path(&document), asked);
+}
+
+/// A whole decision reads no request made at that one kind of place alone.
+/// A stage that does not say what it reads is taken to read the request:
+/// the picker that compares its two draws by their counts first, the
+/// picker that takes the best score, and a second scorer. A sessions rule
+/// places by a key the request made states, a shadow decides behind a
+/// request made, and a canary draws its requests by a fact of each. A
+/// profile that leaves a health test out names the test. The short path
+/// is answered no place under any of these, and a caller is named what
+/// stands in the way of each as before.
+#[cfg(feature = "in-process")]
+#[test]
+fn no_other_place_is_decided_with_no_request_made() {
+    use crate::policies::power_of_two::PowerOfTwoMetric;
+
+    let scorer = InTheWay::Scorer("least-load");
+    let counted = PolicySpec::power_of_two(PowerOfTwoMetric::Requests);
+    let mut second = preset("power_of_two");
+    two_draws_of(&mut second)
+        .score
+        .push("least-requests".into());
+    let mut unfiltered = preset("power_of_two");
+    two_draws_of(&mut unfiltered).filter.remove(1);
+    let mut canaried = preset("power_of_two");
+    canaried
+        .profiles
+        .insert("next".into(), profile_of("random"));
+    let canary = serde_json::json!({ "profile": "next", "percent": 5 });
+    canaried.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
+    let places = [
+        (
+            "two draws compared by count first",
+            counted.expect("a form of the preset"),
+            scorer,
+        ),
+        ("the best score's picker", preset("least_load"), scorer),
+        ("a second scorer", second, scorer),
+        ("a sessions rule", ruled("power_of_two"), scorer),
+        ("a shadow", shadowed_by("power_of_two", "random"), scorer),
+        ("a canary", canaried, scorer),
+        (
+            "a health test left out",
+            unfiltered,
+            InTheWay::NoFilter("not-overloaded"),
+        ),
+    ];
+    for (what, document, in_the_way) in &places {
+        assert_eq!(short_path(document), None, "{what}");
+        let engine = engine_of(document);
+        let place = engine.place_for(MODEL, Phase::Single);
+        let named = match place {
+            Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+            _ => None,
+        };
+        assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
+    }
+}

@@ -544,6 +544,27 @@ pub trait Scorer: Lifecycle + Debug {
         Needs::default()
     }
 
+    /// Whether the scorer reads a fact of the request it scores for
+    /// beside the request's seed ([`RequestFacts::seed`]) and the
+    /// decision's instant ([`RequestFacts::now_micros`]): yes by default.
+    /// A scorer that reads the rows it is handed and nothing else of the
+    /// request answers no. [`RequestFacts::in_flight`] reads a row.
+    ///
+    /// Where every scorer and the picker of a profile answer no
+    /// ([`Picker::reads_request`]), the engine of a gateway's own process
+    /// decides a plain request of that profile's place with no request
+    /// made (`Engine::alone_for`). The stages are then handed facts that
+    /// state the request's model, its phase, its seed, the instant, its
+    /// budget and the sizes of its prompt, and every other fact at its
+    /// default: a stage that answers no and reads another fact reads that
+    /// default.
+    ///
+    /// Asked where an engine is built, as [`Self::needs`] is: no decision
+    /// asks.
+    fn reads_request(&self) -> bool {
+        true
+    }
+
     /// Whether the scorer weighs load against affinity by a gate of its
     /// own: it places a request by who holds its prefix, and its gate
     /// bounds where it sends the request by the workers' load. The default
@@ -893,6 +914,13 @@ pub trait Picker: Lifecycle + Debug {
     /// no membership write asks.
     fn needs(&self) -> Needs {
         Needs::default()
+    }
+
+    /// As [`Scorer::reads_request`], for a picker: whether it reads a fact
+    /// of the request it picks for beside the request's seed and the
+    /// decision's instant. Yes by default.
+    fn reads_request(&self) -> bool {
+        true
     }
 
     /// The per-decision scope this stage reads, if it holds one.
@@ -5384,6 +5412,17 @@ pub struct Engine {
     /// this question ([`Self::turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Per profile, whether no stage of it reads a fact of a request
+    /// beside its seed and the decision's instant: every scorer and the
+    /// picker say so ([`Scorer::reads_request`], [`Picker::reads_request`]),
+    /// the profile draws for every request, holds no scope and leaves no
+    /// placement to an assignment, and its needs are within the workers'
+    /// load reports. No run of the engine reads it: what decides a request
+    /// ahead of its making does, by its one lookup (`Engine::alone_for`).
+    /// It is a table beside the marks, whose sixteen are taken. A profile
+    /// kept from the engine before is one whose word there was the same
+    /// ([`Self::read_as`]).
+    reads_no_request: Box<[bool]>,
     /// Per profile, which of its leading stages are ranks ([`Order`]). A
     /// decision reads it where the profile's mark says so, and no other
     /// decision does.
@@ -6017,6 +6056,13 @@ impl Marks {
     /// A profile whose requests take their list's own turn first.
     const fn turns(self) -> bool {
         self.0 & Self::TURNS != 0
+    }
+
+    /// A profile that draws for every request, holds no scope and leaves no
+    /// placement to an assignment: the draw's mark alone of the four.
+    const fn draws_plainly(self) -> bool {
+        let asked = Self::DRAWS_FIRST | Self::JOINED | Self::SCOPED | Self::BY_ASSIGNMENT;
+        self.0 & asked == Self::DRAWS_FIRST
     }
 
     /// A scorer that weighs load against affinity by a gate of its own.
@@ -6767,6 +6813,24 @@ impl Engine {
             .zip(&orders)
             .map(|(profile, &order)| Marks::of(profile, order))
             .collect();
+        // The stages say it themselves: a name can be answered by a
+        // host's stage that reads a request. A filter is held by the test
+        // of a place's filters, where the table is read.
+        let fed = Needs {
+            loads: true,
+            ..Needs::default()
+        };
+        let unread = |((profile, marks), needs): ((&Profile, &Marks), &Needs)| {
+            let reads = |stage: &WeightedScorer| stage.scorer.reads_request();
+            let read = profile.picker.reads_request() || profile.scorers.iter().any(reads);
+            marks.draws_plainly() && !read && needs.within(fed)
+        };
+        let reads_no_request: Box<[bool]> = profiles
+            .iter()
+            .zip(&marks)
+            .zip(&profile_needs)
+            .map(unread)
+            .collect();
         // Per phase, the bindings that cover it in the spec's order; a
         // binding behind a catch-all model glob decides no request of the
         // phase and adds nothing (the gateway's own document binds every
@@ -7185,6 +7249,7 @@ impl Engine {
             takes_turns,
             #[cfg(feature = "in-process")]
             some_take_turns,
+            reads_no_request,
             orders,
             #[cfg(feature = "in-process")]
             written_from,
@@ -7466,6 +7531,11 @@ impl Engine {
     /// pass turns its set is read of the picker's name, in an engine a
     /// document's build made, and no other engine keeps a profile. A table
     /// added to the making is added here.
+    ///
+    /// Whether a profile's stages read a request is such a table, compared
+    /// as the picker's turns are: a standing stage whose word of it
+    /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
+    /// than its twin's of the later build is not kept.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
@@ -7477,6 +7547,7 @@ impl Engine {
         };
         self.marks[at] == standing.marks[stood]
             && self.takes_turns[at] == standing.takes_turns[stood]
+            && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
             && self.row_tests[at] == standing.row_tests[stood]

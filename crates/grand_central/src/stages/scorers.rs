@@ -196,6 +196,11 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.needs()
     }
 
+    // The limit reads the decision's instant, and no fact of the request.
+    fn reads_request(&self) -> bool {
+        self.stage.reads_request()
+    }
+
     fn balances_load_against_affinity(&self) -> bool {
         self.stage.balances_load_against_affinity()
     }
