@@ -31,8 +31,11 @@
 //!
 //! `--entry place` asks the one call a host makes for a request instead
 //! ([`InProcess::place`]): the model, the two lists and a prompt of the
-//! plain request's size, with both dispatches and each side's end said of
-//! the placement. Such a request states no later decode, and its run
+//! plain request's size with its entry in a token tree, with both
+//! dispatches and each side's end said of the placement. Under a host
+//! that lends a tree a side each side walks its tree by that entry, and
+//! the call hashes no block of the prompt. Such a request states no later
+//! decode, and its run
 //! takes every `--refused`. Under `limit` each request is answered the
 //! wait for a prefill's room, and a turn counts that wait: where the run
 //! states a rule, the rule is asked of both lists before the call waits,
@@ -486,6 +489,7 @@ impl Decodes {
     fn called<const HANDED: bool>(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, self.lists(host));
         request.prompt.tokens = Some(&place::PROMPT);
+        request.prompt.entry = Some(&place::Whole);
         request.admits = ruled::admits(rule);
         request.demands = self.demands;
         if named {

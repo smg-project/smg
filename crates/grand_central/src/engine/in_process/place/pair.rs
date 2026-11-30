@@ -69,6 +69,37 @@ pub(super) fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str 
     position.map_or("", |position| engine.label_at(position))
 }
 
+/// Whether each side of a pair over `lists` may be decided inside a token
+/// tree its host lends, as the two lists' own words stand at this ask
+/// ([`PoolAffinity::holds_a_tree`]): the pair's request is then made with
+/// no block of its prompt hashed ([`Made::side_trees`]), since a side that
+/// walks its tree reads none of the list. The words are read under a
+/// document whose making may leave a list out: one that reads a block and
+/// none of whose stages reads the list itself. Under any other no list's
+/// word is read. The prefills' word is read first, and the decodes' behind
+/// its yes: a pair whose host lends no tree pays the document's two words
+/// and that one.
+///
+/// A word is read off the value its list's cell took first under the
+/// decision's document, the one the pair's decision reads
+/// ([`Loaded::members_of`]): a cell that holds none there answers no. A
+/// word never goes down, so the decision behind a yes takes the road that
+/// asks for the trees.
+///
+/// [`PoolAffinity::holds_a_tree`]: crate::engine::in_process::overlap::PoolAffinity::holds_a_tree
+fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
+    let spec = &engine.document.spec;
+    if spec.reads_no_block() || !spec.hashes_named_alone() {
+        return false;
+    }
+    let number = engine.document.applied;
+    let holds = |lent: LentList<'_>| {
+        let members = lent.cell.first_under(number);
+        members.is_some_and(|members| members.affinity().holds_a_tree())
+    };
+    holds(lists.prefill) && holds(lists.decode)
+}
+
 /// One ask of `call` for a pair over `lists`, the two lists its caller
 /// handed with their pair classes: one decision told to leave out the
 /// workers the call missed so far ([`Call::missed`]), and the first of its
@@ -79,6 +110,10 @@ pub(super) fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str 
 ///
 /// The placement names the request's routing value, and the profile of its
 /// decode side by its label ([`decode_label`]).
+///
+/// The request is made with no block of its prompt hashed where each of the
+/// two lists says that its side may be decided inside a token tree
+/// ([`side_trees`]).
 ///
 /// `None` where no target holds. The decision is then given up by name,
 /// and each side that could not be sent to joins the call's missed
@@ -110,6 +145,7 @@ pub(super) fn ask<'a>(
     let mut made = Made {
         lists: lent,
         named_decode: call.named_decode,
+        side_trees: side_trees(engine, lists),
         ..Made::asked(engine, request, call)
     };
     let mut whole = None;

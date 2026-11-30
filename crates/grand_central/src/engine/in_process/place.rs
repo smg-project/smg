@@ -18,7 +18,8 @@
 //!   making, or where the lookup of the request's holders reads the list
 //!   when no stage reads it itself ([`Made::hashed_whole`]), and never for
 //!   a request a place answers ([`RequestMaker::plain`]): such a request is
-//!   not made at all.
+//!   not made at all. Nor are they hashed for a pair each side of which is
+//!   decided inside a token tree its host lends ([`pair::ask`]).
 //!
 //! One thing of the request the engine does not make: the prompt's entry in
 //! a tree or a placement map its caller lends. The caller names it
@@ -723,6 +724,13 @@ pub(super) struct Made<'r, 'a> {
     /// ([`RequestMaker::prompt_chars`]). A call says it ([`Made::asked`]).
     /// False outside one: the decode entry leases no plain pick.
     sized: bool,
+    /// Whether each side of the request's pair may be decided inside a
+    /// token tree its host lends, as the two lists' words said where the
+    /// call asked ([`pair::ask`]): a request of token ids that states its
+    /// entry is then made with no block hashed ([`Self::leaves_hashes`]).
+    /// False for every other request, and under a document whose making
+    /// leaves no list out.
+    side_trees: bool,
     /// The number a pair's request names its decode by, where the decision
     /// counts it behind the prefill it picks ([`Call::named_decode`]): the
     /// request made states it ([`Constraints::target_worker`]). `None` for
@@ -820,6 +828,7 @@ impl<'r, 'a> Made<'r, 'a> {
             encoders: RefCell::new(Answered(Vec::new())),
             decode_alone: false,
             sized: false,
+            side_trees: false,
             named_decode: None,
         }
     }
@@ -920,10 +929,30 @@ impl<'r, 'a> Made<'r, 'a> {
     /// of a prompt of more token ids, or of more bytes of text, than a
     /// request's size counts may be what sizes it. The asks of a call
     /// answer alike: its decisions are one document's.
+    ///
+    /// A pair's request leaves the list too where each of its two lists
+    /// says that its side may be decided inside a token tree its host lends
+    /// ([`Self::walks_its_sides`]): a side that walks its tree reads none of
+    /// the list, and a side that walks none after all asks for it as that
+    /// lookup does ([`super::overlap::decide_in_trees`]). A list's word may
+    /// turn to yes between two asks of a call. The call's one value of the
+    /// prompt's blocks stands as its first making left it, and a request
+    /// whose facts hold the list asks for none.
     fn leaves_hashes(&self, spec: &AppliedSpec) -> bool {
-        self.sized_with_no_list()
+        (self.sized_with_no_list() || self.walks_its_sides())
             && self.request.prompt.entry.is_some()
             && spec.hashes_named_alone()
+    }
+
+    /// Whether the request is a pair's each side of which may walk its
+    /// tree: both lists' words said yes at its ask ([`Self::side_trees`]),
+    /// and its prompt is of token ids a request's size counts. Token ids
+    /// alone are walked: a pair's request of text reads the list in its
+    /// columns. And a prompt of more ids than a request's size counts may
+    /// be sized by its list, as a single request's.
+    fn walks_its_sides(&self) -> bool {
+        let counted = |tokens: &[u32]| u32::try_from(tokens.len()).is_ok();
+        self.side_trees && self.request.prompt.tokens.is_some_and(counted)
     }
 
     /// Whether the request's making hashes no block that no stage reads:
@@ -961,7 +990,8 @@ impl<'r, 'a> Made<'r, 'a> {
 
     /// The prompt's block hashes as deep as `spec` reads them, for the
     /// lookup of a request whose making left them out
-    /// ([`Self::leaves_hashes`]), on a road that reads the list: hashed at
+    /// ([`Self::leaves_hashes`]), on a road that reads the list, and for a
+    /// pair's side that walks no tree: hashed at
     /// the call's first such ask, by the block size its making read. `None`
     /// for a request hashed at its making: its facts hold the list. `None`
     /// too under a document that reads no block: there is no list.

@@ -1132,9 +1132,10 @@ request goes to.
   there. A host of its own that asks a side's phase alone is named by its index or by the tree
   it lends for that phase, else by nobody.
 
-  The hash table has not left a side of a pair, below. Nor has it left a single decision whose
-  profile is named no row and is handed its column whole: no tree's match fills a column
-  yet. Under a hash index it left a single request that is decided inside a placement map its
+  The hash table has left a side of a pair that walks the token tree its host lends, two items
+  below, and no other side of a pair. Nor has it left a single decision whose profile is named
+  no row and is handed its column whole: a tree's match fills the column of a pair's side alone.
+  Under a hash index it left a single request that is decided inside a placement map its
   host lends (above). Another decision can still read it there: where the host lends no map,
   at a phase other than the single one, or for a profile that is handed its column whole.
 - **[built]** A prefill-decode pair decided over worker lists reads the host's index of cache
@@ -1161,7 +1162,10 @@ request goes to.
   walked, and the decode side reads the hash table. The decode asked again walks the decodes'
   tree alone, and an encode request's pair walks as a pair does. A host lends a side its tree
   from the start. Where a list's table was read with none lent, the decision that reads the
-  first table lent one still reads the hash table. **[planned]** A side's string
+  first table lent one still reads the hash table. The one call (`InProcess::place`) hashes no
+  block of a pair's prompt where both of its lists hold such a tree: a side that walks reads no
+  hash, and a side that walks no tree after all has them hashed for its read of the hash table.
+  **[planned]** A side's string
   tree, for a request given as text: such a request reads the hash table on both sides.
 
 A decision of the engine publishes no insert to other gateways.

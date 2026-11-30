@@ -3251,11 +3251,22 @@ fn in_table<T>(
 /// walking side's tree stores the request for its worker of that target,
 /// and a side that read its record writes it there ([`record_by_column`]),
 /// each where its profile is told of the side.
+///
+/// THE REQUEST'S LIST OF HASHES. A side that walks its tree reads none of
+/// it. The engine's own call makes a pair's request with no block hashed
+/// where both lists' words say that their sides may walk
+/// ([`PoolAffinity::holds_a_tree`]), and `hashed` answers the whole list of
+/// such a request ([`Made::hashed_whole`]). It is asked once, where the
+/// facts hold no list and a side walks no tree after all: that side is
+/// filled, and its record written, by a copy of the facts that holds the
+/// list. A request hashed at its making asks nothing ([`no_list`]).
+///
+/// [`Made::hashed_whole`]: super::place::Made::hashed_whole
 #[expect(
     clippy::too_many_arguments,
-    reason = "what `decide_by_columns` takes, and the request's entry in a tree"
+    reason = "what `decide_by_columns` takes, the request's entry in a tree, and its hashes where its making left them out"
 )]
-pub(super) fn decide_in_trees<'a, 'p>(
+pub(super) fn decide_in_trees<'a, 'p, 'h>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
@@ -3263,6 +3274,7 @@ pub(super) fn decide_in_trees<'a, 'p>(
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     mut decide: impl FnMut(&[AffinityFacts], &[AffinityFacts]) -> Decision,
     mut turn: impl FnMut(&mut Decision, &[AffinityFacts]),
@@ -3279,22 +3291,36 @@ pub(super) fn decide_in_trees<'a, 'p>(
         ask: Some(token_key),
         named: None,
     };
+    // Taken once, where it is asked at all: it stands beside the closure
+    // as the entry's question does, so the closure is run by reference.
+    let mut hashed = Some(hashed);
     let mut in_tables = |prefill_table: Option<&Table>, decode_table: Option<&Table>| {
         // The entry is asked for once, by the page of the first side that
         // holds a tree: the prefills' ahead of the decodes'.
         let prefill_walks = prefill_table.and_then(|table| table.side_walks(&mut entry));
         let decode_walks = decode_table.and_then(|table| table.side_walks(&mut entry));
         let key = entry.named.as_ref().map(|(_, key)| key);
-        // A side that walks no tree is filled as on the other road.
+        // A side that walks no tree is filled as on the other road, by the
+        // request's list of hashes. Where the request's making left the
+        // list out it is asked for here, once, and such a side reads a
+        // copy of the facts that holds it.
+        let prefill_unwalked = prefill_table.filter(|_| prefill_walks.is_none());
+        let decode_unwalked = decode_table.filter(|_| decode_walks.is_none());
+        let unlisted = facts.block_hashes.is_empty()
+            && (prefill_unwalked.is_some() || decode_unwalked.is_some());
+        let mut whole = None;
+        let listed = if unlisted {
+            late_list(&mut whole, &mut hashed, facts)
+        } else {
+            facts
+        };
         let fill = |table: Option<&Table>, list: Option<SideList<'_>>, column: &mut Column| {
             let rows = list?.workers.len();
             let table = table?;
-            with_buffers(|buffers| table.fill(facts, table.side_alone, buffers, column, rows))
+            with_buffers(|buffers| table.fill(listed, table.side_alone, buffers, column, rows))
         };
-        let prefill_read = prefill_table.filter(|_| prefill_walks.is_none());
-        let prefill_read = fill(prefill_read, prefill_list, prefill_column);
-        let decode_read = decode_table.filter(|_| decode_walks.is_none());
-        let decode_read = fill(decode_read, decode_list, decode_column);
+        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column);
+        let decode_read = fill(decode_unwalked, decode_list, decode_column);
         // The target a side's prompt is kept for: none where the side's
         // profile is not told of the side, and the caller is asked once.
         let sent = OnceCell::new();
@@ -3345,13 +3371,13 @@ pub(super) fn decide_in_trees<'a, 'p>(
         let decision = decided.unwrap_or_else(|| decide_over(prefills, decodes));
         if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
             if let Some(sent) = sent_for(&decision, Side::Prefill) {
-                record_by_column(list.pool, Phase::Prefill, facts, read, prefills, sent.id);
+                record_by_column(list.pool, Phase::Prefill, listed, read, prefills, sent.id);
             }
         }
         if let (Some(read), Some(list)) = (decode_read, decode_list) {
             if let Some(pair) = sent_for(&decision, Side::Decode).and_then(|sent| sent.pair) {
                 let id = pair.decode_id;
-                record_by_column(list.pool, Phase::Decode, facts, read, decodes, id);
+                record_by_column(list.pool, Phase::Decode, listed, read, decodes, id);
             }
         }
         decision
@@ -3362,6 +3388,34 @@ pub(super) fn decide_in_trees<'a, 'p>(
             in_tables(prefill_table, decode_table)
         })
     })
+}
+
+/// The facts a side that walks no tree is read by, where the request's
+/// making left its list of hashes out: a copy of `facts` that holds the
+/// list `hashed` answers, kept in `whole`, and `facts` themselves where it
+/// answers none, or was taken already. Cold and out of line: the copy is
+/// a request's facts whole. `hashed` is taken through a reference: a
+/// closure that took it by value would be run by value itself, and moved
+/// whole into each closure that runs it.
+#[cold]
+#[inline(never)]
+fn late_list<'f, 'h: 'f>(
+    whole: &'f mut Option<RequestFacts<'f>>,
+    hashed: &mut Option<impl FnOnce() -> Option<&'h PromptHashes>>,
+    facts: &'f RequestFacts<'f>,
+) -> &'f RequestFacts<'f> {
+    match hashed.take().and_then(|hashed| hashed()) {
+        Some(hashes) => whole.insert(hashes.over(facts)),
+        None => facts,
+    }
+}
+
+/// What [`decide_in_trees`] is answered for the list of a request whose
+/// making hashed its prompt: nothing, since the request's facts hold the
+/// list. A host's own maker hashes its request itself, and the engine's own
+/// call hashes an encode request at its making.
+pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
+    None
 }
 
 /// A pair's decision over its two lists' columns of who holds the prompt,
@@ -3595,6 +3649,17 @@ fn record_by_column(
 }
 
 impl PoolAffinity {
+    /// Whether a table of the list found its side a token tree to be
+    /// decided inside ([`A_TREE`]): the list's word as it stands. The
+    /// engine's own call reads it of a pair's two lists ahead of the
+    /// request's making, and hashes no block of a request each side of
+    /// which may walk its tree. A word never goes down, so the decision
+    /// behind that making reads the same yes ([`sides_may_walk`]).
+    #[inline]
+    pub(super) fn holds_a_tree(&self) -> bool {
+        self.trees.load(Ordering::Relaxed) == A_TREE
+    }
+
     /// Runs `with` over the list's table for the place asked: the one that
     /// stands, or the one this decision reads.
     fn with_table<T>(&self, asked: &Asked<'_>, with: impl FnOnce(&Table) -> T) -> T {

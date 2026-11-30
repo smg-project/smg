@@ -642,6 +642,8 @@ impl EncodeLists<'_> {
                     || listed(decode, decode_records),
                     &mut buffers.columns,
                     token_key,
+                    // An encode request is hashed at its making.
+                    overlap::no_list,
                     sends,
                     over_columns,
                     |_, _| {},

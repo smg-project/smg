@@ -68,6 +68,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Past the profile's sample the holders named are a draw.
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`). Its column holds the match in whole blocks, a tree a side.
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
+- `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 
