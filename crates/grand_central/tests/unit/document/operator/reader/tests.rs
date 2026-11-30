@@ -668,6 +668,7 @@ fn every_field_of_single_precision_refuses_a_number_past_it_in_both_forms() {
         ("prefix-affinity", "weight", ABOVE),
         ("prefix-affinity", "threshold", UNIT),
         ("prefix-affinity", "decay", FROM),
+        ("prefix-affinity", "temperature", FROM),
         ("prefix-affinity", "spill.rel", ONE),
         ("kv-pressure", "weight", ABOVE),
         ("kv-pressure", "spread", ABOVE),

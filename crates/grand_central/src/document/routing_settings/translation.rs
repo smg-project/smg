@@ -11,11 +11,11 @@ use super::{
 };
 use crate::{
     document::spec::{
-        Assignment, BestWithTemperatureParams, BindingSpec, BoundedLoadParams, BucketParams,
-        ConsistentHashParams, IndexKind, IndexSpec, KeySourceSpec, KvPressureParams,
-        LeastLoadParams, OverloadSpec, PickStage, PolicySpec, PrefixAffinityParams, ProfileSpec,
-        Recovery, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec, SpecError,
-        SpillParams, WarmupSliceParams, MANUAL_SESSION_HEADER, MAX_HEADERS, MAX_KEY_SOURCES,
+        Assignment, BindingSpec, BoundedLoadParams, BucketParams, ConsistentHashParams, IndexKind,
+        IndexSpec, KeySourceSpec, KvPressureParams, LeastLoadParams, OverloadSpec, PolicySpec,
+        PrefixAffinityParams, ProfileSpec, Recovery, RoutingKeySpec, RulePlaced, ScoreSpec,
+        ScoreStage, SessionsSpec, SpecError, SpillParams, WarmupSliceParams, MANUAL_SESSION_HEADER,
+        MAX_HEADERS, MAX_KEY_SOURCES,
     },
     engine::view::Phase,
     policies::{
@@ -746,6 +746,9 @@ fn write_policy<'a>(
             let affinity = PrefixAffinityParams {
                 threshold: unless(match_threshold, DEFAULT_THRESHOLD),
                 decay: unless(*overlap_decay, 0.0),
+                // The classic policy draws under its temperature among the
+                // workers that hold the prefix: the stage's own draw.
+                temperature: unless(*selection_temperature, 0.0),
                 accounting_ttl_ms: unless(*selection_accounting_ttl_ms, 0),
                 spill: unless(spill, SpillParams::default()),
                 ..PrefixAffinityParams::default()
@@ -801,12 +804,6 @@ fn write_policy<'a>(
                 restage(profile, name, "warmup-slice", warmup.weight, |weight| {
                     ScoreStage::WarmupSlice(WarmupSliceParams { weight, ..warmup })
                 })?;
-            }
-            if *selection_temperature != 0.0 {
-                profile.pick = PickStage::BestWithTemperature(BestWithTemperatureParams {
-                    temperature: *selection_temperature,
-                })
-                .into();
             }
             share(&mut shared.block_size, *block_size, "block_size")?;
             shared.bound.block_size = Some(*block_size);

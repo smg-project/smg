@@ -81,7 +81,8 @@ enum Matcher {
 }
 
 /// The policy's configuration, each field in the spelling of the gateway's
-/// configuration file.
+/// configuration file. A row writes a selection temperature only where it
+/// sets one, and the policy's default stands elsewhere: zero.
 #[derive(Clone, Copy, Serialize)]
 struct Config {
     cache_threshold: f32,
@@ -90,6 +91,8 @@ struct Config {
     block_size: usize,
     balance_token_usage_threshold: f32,
     overload_token_usage_threshold: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection_temperature: Option<f32>,
 }
 
 /// What the router holds of a worker besides its requests and its report.
@@ -541,6 +544,7 @@ const PLAIN: Config = Config {
     block_size: 16,
     balance_token_usage_threshold: 1.0,
     overload_token_usage_threshold: 1.0,
+    selection_temperature: None,
 };
 
 /// The gateway's command line defaults where the policy's own differ: a
@@ -940,6 +944,117 @@ fn rows() -> Vec<Row> {
         PLAIN,
         free(&[2, 2, 0]),
         vec![stored(0, &WHOLE), stored(1, &WHOLE), pick(&WHOLE)],
+    ));
+    // Under a selection temperature the policy draws which holders keep
+    // the request: a holder weighs by its depth among the holders, the
+    // holder drawn names its depth, and the loads settle among the holders
+    // of that depth. A worker that holds nothing is never drawn. The rows
+    // stand at the command line's defaults, at 0.05 and at 0.3.
+    let at = |selection_temperature| Config {
+        selection_temperature: Some(selection_temperature),
+        ..COMMAND_LINE
+    };
+    let equal = vec![stored(0, &WHOLE), stored(1, &WHOLE), pick(&WHOLE)];
+    let deeper = vec![stored(0, &WHOLE), stored(1, &HALF), pick(&WHOLE)];
+    let lone = vec![stored(0, &WHOLE), pick(&WHOLE)];
+    // Equal holders are one group at any temperature: the lighter one
+    // takes the request, whatever the workers that hold nothing carry.
+    for (name, temperature, in_flight) in [
+        (
+            "events-at-a-temperature-of-0.05-equal-holders-go-by-load",
+            0.05,
+            [1, 3, 2, 2],
+        ),
+        (
+            "events-at-a-temperature-of-0.3-equal-holders-go-by-load",
+            0.3,
+            [1, 3, 2, 2],
+        ),
+        (
+            "events-at-a-temperature-of-0.05-equal-holders-go-by-load-beside-an-idle-worker",
+            0.05,
+            [2, 3, 0, 6],
+        ),
+        (
+            "events-at-a-temperature-of-0.3-equal-holders-go-by-load-beside-an-idle-worker",
+            0.3,
+            [2, 3, 0, 6],
+        ),
+    ] {
+        rows.push(sequence_row(
+            name,
+            Events,
+            at(temperature),
+            free(&in_flight),
+            equal.clone(),
+        ));
+    }
+    // A lone holder is drawn among nobody: it keeps the request over idle
+    // workers.
+    for (name, temperature) in [
+        (
+            "events-at-a-temperature-of-0.05-a-lone-holder-keeps-the-request",
+            0.05,
+        ),
+        (
+            "events-at-a-temperature-of-0.3-a-lone-holder-keeps-the-request",
+            0.3,
+        ),
+    ] {
+        rows.push(sequence_row(
+            name,
+            Events,
+            at(temperature),
+            free(&[3, 0, 0, 0]),
+            lone.clone(),
+        ));
+    }
+    // Holders of two depths, the deeper one busier. At 0.05 the shallower
+    // holder weighs exp(-20) of the deeper one and is never drawn. At 0.3
+    // it weighs exp(-1 / 0.3) and takes about one request in thirty.
+    rows.push(sequence_row(
+        "events-at-a-temperature-of-0.05-the-deeper-holder-keeps-the-request",
+        Events,
+        at(0.05),
+        free(&[3, 1, 0, 0]),
+        deeper.clone(),
+    ));
+    rows.push(drawn_row(
+        "events-at-a-temperature-of-0.3-holders-of-two-depths-are-drawn-by-depth",
+        Events,
+        at(0.3),
+        free(&[3, 1, 0, 0]),
+        deeper,
+    ));
+    // At a temperature of 1 the weights stand closer. Holders of three
+    // depths weigh 1, exp(-1/2) and exp(-1): the weight reads a depth by
+    // its place between the shallowest holder and the deepest.
+    rows.push(drawn_row(
+        "events-at-a-temperature-of-1-holders-of-three-depths-are-drawn-by-depth",
+        Events,
+        at(1.0),
+        free(&[0, 0, 0, 0]),
+        vec![
+            stored(0, &WHOLE),
+            stored(1, &MOST),
+            stored(2, &HALF),
+            pick(&WHOLE),
+        ],
+    ));
+    // Each holder weighs for its depth: two shallower holders weigh twice
+    // exp(-1) against the deeper one, and the lighter of the two takes
+    // the requests their depth is drawn for.
+    rows.push(drawn_row(
+        "events-at-a-temperature-of-1-two-holders-of-a-depth-weigh-twice-and-go-by-load",
+        Events,
+        at(1.0),
+        free(&[0, 1, 0, 0]),
+        vec![
+            stored(0, &WHOLE),
+            stored(1, &HALF),
+            stored(2, &HALF),
+            pick(&WHOLE),
+        ],
     ));
 
     // The tree of text decides as the tree of token ids does, over

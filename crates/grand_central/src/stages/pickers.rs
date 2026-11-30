@@ -751,14 +751,18 @@ impl Picker for SampledBest {
 /// does not, the band is not read: two rows the `best` picker ties are
 /// told apart by their scores. At a temperature of zero the picker is the
 /// `best` picker: the same pick, and the same word to the engine of the
-/// rows it may be handed.
+/// rows it may be handed. It does not pick alone as `best` does
+/// ([`Picker::picks_alone`]): where one pick decides a single request's
+/// place it still runs the whole pass, draws from the decision's seed and
+/// names its alternates.
 ///
 /// The classic policy weighs its candidates by the same formula under a
 /// selection temperature. Its candidates are the workers that hold a
 /// request's prefix, weighed by what each holds. This picker's are every
-/// row it is handed, weighed by the profile's combined score. So the
-/// validator refuses a temperature above zero in a profile that scores by
-/// prefix affinity: there the draw would leave the holders.
+/// row it is handed, weighed by the profile's combined score. So beside
+/// a stage that scores by prefix affinity this picker's draw can leave
+/// the holders: the classic policy's draw is that stage's own
+/// temperature, and the gateway's settings write theirs there.
 #[derive(Debug)]
 pub struct BestWithTemperature {
     temperature: f32,
@@ -779,6 +783,19 @@ impl Lifecycle for BestWithTemperature {}
 /// The step between the values a tempered draw makes of 52 bits of its
 /// stream.
 const UNIT_STEP: f64 = 1.0 / (1u64 << 52) as f64;
+
+/// The key of a tempered draw. `term` is what a row lies below the best
+/// by, over the spread and the temperature: zero or below. `value` is the
+/// row's own value of a draw: its 52 high bits and a half make a number
+/// strictly between zero and one, and the key is the term less that
+/// number's double logarithm. Of rows keyed so, the highest key falls on a
+/// row with the chance of `exp(term)` over the sum of the rows' such
+/// weights.
+#[inline]
+pub(crate) fn tempered_key(term: f64, value: u64) -> f64 {
+    let u = ((value >> 12) as f64 + 0.5) * UNIT_STEP;
+    term - (-u.ln()).ln()
+}
 
 /// The rows of a tempered pick, by their places in `scores`, handed to
 /// `pick` in slot order: as many as a target list holds or `scores` holds.
@@ -821,9 +838,7 @@ fn draw_tempered(
     for (row, &score) in scores.iter().enumerate() {
         let term = (f64::from(score) - top) * scale;
         let term = if term.is_nan() { 0.0 } else { term };
-        // The stream's 52 high bits and a half: no zero and no one.
-        let u = ((draw.next_u64() >> 12) as f64 + 0.5) * UNIT_STEP;
-        let key = term - (-u.ln()).ln();
+        let key = tempered_key(term, draw.next_u64());
         // Every key is a finite number, so the first rows fill the slots.
         if key > keys[slots - 1] {
             let mut at = slots - 1;

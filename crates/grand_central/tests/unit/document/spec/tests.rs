@@ -1980,6 +1980,38 @@ fn stage_parameters_are_range_checked_before_the_build_check() {
     }
 }
 
+/// A `prefix-affinity` entry takes a temperature under the bound of its
+/// decay: a finite number at or above zero, refused at the entry's path in
+/// the decay's words. Within the bound the entry builds, in the build of a
+/// host that makes some lifecycle calls only as in one that makes them
+/// all.
+#[test]
+fn a_prefix_affinity_temperature_is_bounded_as_its_decay_is() {
+    let entry = |name: &str, value: &str| {
+        spec_with_score(&format!(
+            r#"{{"prefix-affinity":{{"{name}":{value}}}}},"least-load""#
+        ))
+    };
+    let refusal = |name: &str, value: &str| match entry(name, value).validate() {
+        Err(SpecError::BadField { path, reason, .. }) => (path, reason),
+        other => panic!("{name} of {value} validated as {other:?}"),
+    };
+    // A number below zero, far from it and next to it. A number past the
+    // greatest finite one is held with every field of single precision.
+    for value in ["-0.5", "-1e-30"] {
+        let (path, reason) = refusal("temperature", value);
+        assert_eq!(path, "profiles.p.score[0].prefix-affinity.temperature");
+        assert_eq!(reason, "a finite number at or above zero", "{value}");
+        assert_eq!(reason, refusal("decay", value).1, "{value}");
+    }
+    let some = StageRegistry::builtin().without_lifecycle();
+    for value in ["0", "0.05", "0.3", "3.4e38"] {
+        let written = entry("temperature", value);
+        assert!(written.validate().is_ok(), "{value}");
+        assert!(written.validate_in(&some, &[]).is_ok(), "{value}");
+    }
+}
+
 /// One profile for every assignment: the `manual` preset's picker
 /// leaves the placement to the binding's rule, the rule names the
 /// classic default, and each other assignment is that one field and
@@ -2228,23 +2260,15 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
         let pick = format!(r#"{{"best-with-temperature":{{"temperature":{temperature}}}}}"#);
         assert!(spec_with_pick(&pick).validate().is_ok(), "{temperature}");
     }
-    // Beside a prefix-affinity entry a temperature above zero is refused
-    // as before: the draw among a prefix's holders, which the classic
-    // policy makes, is not in this build. At zero the picker is `best`
-    // there too.
-    let beside_affinity = |temperature: &str| {
-        doc(&format!(
+    // Beside a prefix-affinity entry the picker is built too, at zero and
+    // above it: there it draws by the combined score over every row. The
+    // draw among a prefix's holders is that entry's own `temperature`.
+    for temperature in ["0", "0.05"] {
+        let beside_affinity = doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":["least-load","prefix-affinity"],"pick":{{"best-with-temperature":{{"temperature":{temperature}}}}}}}}}}}"#
-        ))
-    };
-    assert_eq!(
-        not_in_build(&beside_affinity("0.05")),
-        (
-            "profiles.p.pick".to_string(),
-            "the best-with-temperature picker"
-        )
-    );
-    assert!(beside_affinity("0").validate().is_ok());
+        ));
+        assert!(beside_affinity.validate().is_ok(), "{temperature}");
+    }
     assert_eq!(
         bad_field(&spec_with_pick(
             r#"{"best-with-temperature":{"temperature":-1}}"#

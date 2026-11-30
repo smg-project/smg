@@ -364,19 +364,25 @@ neither threshold (decision 10). A supplied document that binds no single reques
 single request, in any gateway. For a prefill-decode mode of one router over HTTP that is the
 token count.
 
-**`--selection-temperature` [planned].** Where the flag is above zero, the settings write it into
-the `best-with-temperature` picker of the `cache_aware` profile, in the place of the preset's
-`best` over a sample (section 3.2). The validator refuses that profile as not in this build: the
-picker is built, but not beside a `prefix-affinity` stage. What the flag means there is classic's
-draw. Classic tempers the overlap alone, among the workers that hold the request's prefix, and
-the load then settles the group it drew, with no draw
-(`model_gateway/src/policies/cost/default.rs`). The picker tempers the combined score over every
-row the filters keep, so the load is drawn too. A build that took the picker there was measured
-at the preset's weights, over 20,000 seeds a pool of four workers. At a temperature of 0.3 a
-request whose prefix one worker held went to a worker that held none of it 17 times in 100. At
-classic's own 0.05, two holders of one depth under near-equal loads shared the picks 78 to 22.
-Classic sends each such request to one worker. So the flag stays refused until the draw among
-the holders is built.
+**`--selection-temperature`.** Where the flag is above zero, the settings write it as the
+`temperature` of the `cache_aware` profile's `prefix-affinity` stage, and the preset's picker
+stays. The stage then draws as classic does (`model_gateway/src/policies/cost/default.rs`).
+The draw weighs every holder, as classic reads each one under a temperature: the stage answers
+no row by row, so its profile takes no sample and reads the pool whole.
+Classic tempers the overlap alone, among the workers that hold the request's prefix. A holder
+weighs `exp((held - deepest) / (spread * temperature))` by the blocks it holds, where the spread
+is the deepest match less the shallowest.
+
+The holder drawn names its match. Every holder of that match stands first under the spill gate,
+and the load settles among them with no draw. Holders of one match are one group, and a tree's
+match names one group, so nothing is drawn there. Once `decay` is built, `held` is the decayed
+match, as classic's effective score is.
+
+The stage draws from the request's seed and the holder's id, so a decision replays. Classic
+draws from a generator of its thread. Classic's recorded rows under a temperature replay through
+the stage share for share (`tests/classic/sheets/cache_aware.json`). The `best-with-temperature`
+picker is another rule: it tempers the combined score over every row the filters keep, so the
+load is drawn too (section 3.5).
 
 **A worker's `policy` label [partly].** With the classic policies a registration can name its
 model's policy. Under the engine the gateway follows the label where its document is built from
@@ -590,7 +596,7 @@ The built-in stages:
 | scorer | `least-load`, `least-requests`, `fewest-sessions`, `session-affinity`, `prefix-affinity`, `kv-pressure`, `warmup-slice`, `bucket`, `consistent-hash`, `resident-work`, `least-cost` |
 | picker | `best`, `round-robin`, `random`, `power-of-two`, `count-first`, `power-of-two-count-first`, `passthrough`, `manual`, `best-with-temperature` |
 
-`best-with-temperature` draws its targets by score under a temperature, from the request's seed. A row weighs `exp((score - best) / (spread * temperature))`, where the spread is the best combined score less the lowest, and each alternate is drawn the same way among the rows left. At a temperature of zero it picks as `best` does. Beside a `prefix-affinity` stage a temperature above zero is refused as not in this build: section 3.3 says why.
+`best-with-temperature` draws its targets by score under a temperature, from the request's seed. A row weighs `exp((score - best) / (spread * temperature))`, where the spread is the best combined score less the lowest, and each alternate is drawn the same way among the rows left. At a temperature of zero it picks as `best` does. Beside a `prefix-affinity` stage it still draws over every row, one that holds none of the prefix among them: the draw among the holders is that stage's own `temperature` (section 3.3).
 
 A program that embeds the crate can add stages of its own under new names
 (`StageRegistry::filter`, `scorer`, `picker`) and validate documents against that table.
