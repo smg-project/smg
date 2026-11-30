@@ -146,10 +146,21 @@ impl Engine {
     /// ([`ShadowRows`]). A pool keeps one ruling of its warming rows and
     /// one record of sent prefixes, the binding's own profile's, and the
     /// canary reads those. A canary profile that shows its rows to a
-    /// plugin is named no row and handed the column whole: beside a
-    /// profile that is named rows it would read rows of its own. Over
-    /// the column it rules its warming rows by its own numbers, as it
-    /// does as a binding's own profile.
+    /// plugin is named no row. Where a stage of it reads the column, it
+    /// is handed the column whole: beside a profile that is named rows it
+    /// would read rows of its own. Over the column it rules its warming
+    /// rows by its own numbers, as it does as a binding's own profile.
+    /// The record of sent prefixes it reads there as the pool keeps it:
+    /// one that reads the record by another source than the binding's
+    /// own profile would read another column ([`ShadowRows::Apart`]).
+    ///
+    /// Under a document that matches by a fact of the request, a request
+    /// is named its holders by the word of its binding's own profile
+    /// ([`Self::names_holders`]). A canary profile that reads who holds
+    /// a prompt would decide over no column behind an own profile that
+    /// reads none, so it is refused there as one that reads rows of its
+    /// own.
+    ///
     /// Where rows are named, both profiles hold a naming to one test and
     /// both stand under the key's mark or neither does, as a shadow inside
     /// a lent placement map ([`Self::shadow_held_alike`]). And it reads a
@@ -189,9 +200,16 @@ impl Engine {
             .zip(by(second))
             .is_some_and(|(own, by)| own.held.same_test(by.held));
         let alike = held && marks(live).keyed() == marks(second).keyed();
+        // A request of a document that matches by a fact of the request is
+        // named its holders by its binding's own profile's word.
+        let holders = |at: usize| {
+            let needs = self.profile_needs.get(at);
+            needs.is_some_and(|needs| needs.affinity)
+        };
+        let unheld = self.matches_requests() && holders(second) && !holders(live);
         let unnamed = match rows {
             ShadowRows::Unnamed => true,
-            ShadowRows::Same if !named || alike => false,
+            ShadowRows::Same if !unheld && (!named || alike) => false,
             _ => return Err("a canary profile that reads affinity rows of its own"),
         };
         let reads = |at: usize| self.profile_needs.get(at).is_some_and(|needs| needs.ring);
@@ -259,7 +277,9 @@ impl Engine {
     /// needs ([`Self::with_canary_needs`]), and its word that it shows
     /// its rows to a plugin. A decision of the place may be that
     /// profile's, and a host that writes its rows for one profile of a
-    /// place writes them for each. One test under a binding that names
+    /// place writes them for each. The word that a stage may refuse by a
+    /// report of leases stays the binding's own profile's: the host that
+    /// reads it takes no canary yet. One test under a binding that names
     /// none.
     #[inline]
     pub(super) fn with_canary_reads(

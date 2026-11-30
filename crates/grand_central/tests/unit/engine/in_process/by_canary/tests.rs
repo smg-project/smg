@@ -25,8 +25,8 @@ use super::super::{
 };
 use crate::{
     document::spec::{
-        AppliedSpec, Assignment, Needs, PolicySpec, ProfileSpec, ScoreStage, SpecError,
-        WarmupSliceParams,
+        AffinitySource, AppliedSpec, Assignment, Needs, PolicySpec, PrefixAffinityParams,
+        ProfileSpec, ScoreStage, SpecError, WarmupSliceParams,
     },
     engine::{
         decision::{Decision, ShadowKind},
@@ -1101,7 +1101,9 @@ fn showing(percent: u8, sized: bool) -> (InProcess, Arc<AtomicU64>, Seen) {
 /// column: a copy of the binding's own stages with one such stage among
 /// them. It is taken where it rules its warming rows by another ruling
 /// than the binding's own profile: over the column each rules by its own
-/// numbers.
+/// numbers. It is refused where it reads the record of sent prefixes by
+/// another source than the binding's own profile: the pool fills the
+/// column's count of sent prefixes by that profile's source.
 #[test]
 fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_handed() {
     let (stages, ..) = shown_stages();
@@ -1179,6 +1181,68 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
         answer("cache_aware", &shows, "cache_aware", &ruled_apart),
         None
     );
+    // Both show their rows and read the record of sent prefixes in the
+    // column. The pool fills that count by the binding's own profile's
+    // source: beside the cache events there, and alone here. A canary of
+    // the other source would read another column, either way round.
+    let alone = |profile: &mut ProfileSpec| {
+        shows(profile);
+        let prefix = PrefixAffinityParams {
+            weight: 4.0,
+            source: Some(AffinitySource::Predictor),
+            ..PrefixAffinityParams::default()
+        };
+        profile.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+    };
+    assert_eq!(
+        answer("cache_aware", &shows, "cache_aware", &alone),
+        own_rows
+    );
+    assert_eq!(
+        answer("cache_aware", &alone, "cache_aware", &shows),
+        own_rows
+    );
+    assert_eq!(answer("cache_aware", &alone, "cache_aware", &alone), None);
+}
+
+/// Under a document that matches by a fact of the request, a request is
+/// named its holders by its binding's own profile. A canary profile that
+/// reads who holds a prompt would decide over no column there, behind an
+/// own profile that reads none. So the validator refuses it by the
+/// canary's path, on the binding that asks and on the one behind it. The
+/// same canary is taken under a document that asks nothing: the needs of
+/// the binding's place hold its canary's, and its column is filled
+/// ([`a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers`]).
+#[test]
+fn a_canary_that_reads_holders_is_refused_beside_a_request_match_behind_a_profile_that_reads_none()
+{
+    let (stages, ..) = shown_stages();
+    // What the validator answers for `document`, its canary's profile with
+    // the stage that reads the column, the canary moved to the second
+    // binding where `behind` says so.
+    let answer = |mut document: PolicySpec, behind: bool| {
+        let next = document.profiles.get_mut("next");
+        let next = next.expect("the canary's profile");
+        next.filter.push("shown-column".into());
+        if behind {
+            let canary = document.bindings[0].canary.take();
+            document.bindings[1].canary = canary;
+        }
+        match AppliedSpec::validate_in(&document, &stages, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+            Ok(_) => None,
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    let own_rows = |at: usize| {
+        Some((
+            format!("bindings[{at}].canary.profile"),
+            "a canary profile that reads affinity rows of its own",
+        ))
+    };
+    assert_eq!(answer(document_by_size(5), false), own_rows(0));
+    assert_eq!(answer(document_by_size(5), true), own_rows(1));
+    assert_eq!(answer(document(5, ""), false), None);
 }
 
 /// A canary profile that shows its rows and rules its warming rows by
@@ -1194,6 +1258,10 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
 /// blocks a cache worth catching up to: the fourth worker is thin by it and
 /// takes every miss. The binding's own profile rules by the stock numbers,
 /// by which nobody is thin, and sends none of the same misses there.
+///
+/// The canary decides the same behind a profile that reads no affinity
+/// column: under a document that asks nothing of a request, its column is
+/// filled there too.
 #[test]
 fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
     use kv_index::{request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
@@ -1233,7 +1301,23 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
     let mut with_canary = shown.clone();
     with_canary.profiles.insert("next".into(), next.clone());
     let canary = serde_json::json!({ "profile": "next", "percent": 100 });
-    with_canary.bindings[0].canary = serde_json::from_value(canary).ok();
+    with_canary.bindings[0].canary = serde_json::from_value(canary.clone()).ok();
+    // The same canary behind a profile that reads no affinity column. Its
+    // prefix stage reads the cache events alone there: the pool of such a
+    // profile keeps no record of sent prefixes.
+    let mut behind_none = PolicySpec::preset("least_load").expect("a built-in preset");
+    behind_none.generation = 1;
+    behind_none.view = shown.view.clone();
+    behind_none.index = shown.index.clone();
+    let mut by_events = next.clone();
+    let prefix = PrefixAffinityParams {
+        weight: 4.0,
+        source: Some(AffinitySource::Index),
+        ..PrefixAffinityParams::default()
+    };
+    by_events.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+    behind_none.profiles.insert("next".into(), by_events);
+    behind_none.bindings[0].canary = serde_json::from_value(canary).ok();
     let mut as_own = shown.clone();
     as_own.profiles = [("next".to_owned(), next)].into();
     as_own.bindings[0].profile = Some("next".into());
@@ -1283,6 +1367,10 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
     assert_eq!(sent(&as_own), [(Some(LIVE), THIN); 16]);
     // As the canary behind the binding's own profile, the same.
     assert_eq!(sent(&with_canary), [(Some(NEXT), THIN); 16]);
+    // Behind a profile that reads no affinity column the canary is handed
+    // the column filled all the same: the needs of the binding's place
+    // hold its canary's.
+    assert_eq!(sent(&behind_none), [(Some(NEXT), THIN); 16]);
     // The binding's own ruling slices none of them.
     let live = sent(&shown);
     let idle = |&(under, place): &(Option<u16>, u32)| under == Some(LIVE) && place != THIN;

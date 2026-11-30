@@ -544,8 +544,8 @@ impl Engine {
     /// Whether a binding of the document asks a fact of the request
     /// ([`Self::match_requests`]): a request's binding is then found by
     /// the request, and what a host keeps of a model's binding for a list
-    /// is no request's own.
-    #[cfg(feature = "in-process")]
+    /// is no request's own. The canary's check asks it too
+    /// ([`Self::decides_a_share`]).
     pub(crate) fn matches_requests(&self) -> bool {
         let by_model = self.by_model.as_deref();
         by_model.is_some_and(|table| !table.asked.is_empty())
