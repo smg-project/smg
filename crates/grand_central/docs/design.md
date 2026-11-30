@@ -754,7 +754,7 @@ derived once for a `G` and a pairing mode, at the first ask, and stand with it.
 
 A controller knows no admission window of a gateway. So it reads a pair's admission open
 (`OpenAdmission`), as the rows its store builds state it. The gateway that asks is to gate
-capacity when it commits **[planned]**: no gateway calls a controller yet (section 11). The crate's
+capacity when it commits **[planned]**: no gateway asks a controller yet (section 11). The crate's
 call for a pair reads that admission where it places the answer: of the target's two places
 (`Asked::place`). A host that queues a pair at an admission of its own reads the controller's
 refusal first (`Asked::refused`) and places it at once: a pair its controller refused takes no
@@ -3918,7 +3918,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | Call | For | On main |
 |---|---|---|
 | `Decide` (stream) | a gateway asks for one placement | served; no gateway calls it |
-| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. A gateway under a controller's address says its hello on it and reports nothing |
+| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. A gateway under a controller's address says its hello on it, puts each pushed document in force and reports nothing |
 | `WatchWorkers` (stream) | a gateway follows the worker list | served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | served where the controller keeps a folder; under a watched file an apply answers read-only, and a controller with standbys must use a file |
@@ -4562,15 +4562,57 @@ gateway                                           controller (leader)
   has no field for one.
 
 On main the controller's half is served (section 10.1): `Decide`, `Session` in part and
-`WatchWorkers`. The gateway's half is built in part: the option and the worker list. Under the
-option a gateway follows the controller's list into its own registry, and runs no discovery, no
-health checker and no load monitor. The option needs `--grand-central on`, and is refused beside
-worker URLs, a discovery provider or a mesh.
+`WatchWorkers`. The gateway's half is built in part: the option, the worker list and the pushed
+document. Under the option a gateway follows the controller's list into its own registry, and
+runs no discovery, no health checker and no load monitor. The option needs `--grand-central on`,
+and is refused beside worker URLs, a discovery provider or a mesh.
 
 No gateway asks a controller for a decision yet, and none reports a request. The gateway's own
-engine decides each request over the followed list, under the document its own flags mean: the
-road of a gateway that gets no answer in time. A session is pushed the document, and the gateway
-applies no push yet.
+engine decides each request over the followed list, under the document in force on that engine:
+the last one its controller pushed, else its start's. That is the road of a gateway that gets no
+answer in time. The controller pushes its document on `Session` behind every welcome where it
+holds one, and at each generation that enters. Each push takes the pass every document takes,
+and goes in force on the gateway's own engine under that engine's next number. A push the pass
+refuses is answered in the refusal's words, and the document in force stays. A session dialed
+again is pushed the document again. Where the engine runs those bytes already, by their digest,
+the push is answered taken and nothing is applied.
+
+One reader takes the pushes, for the life of the gateway. A reader that ends by itself says so
+in one error line and is not started again: the document in force then stays until the gateway
+starts again.
+
+At its shutdown the gateway leaves its controller behind the drain, so the worker list is
+followed while the requests in flight end. The reader and the keeper of the link end and are
+waited for, and the session ends there: the controller reads its end at the shutdown.
+
+Two words are not read from a pushed document yet: a pair's `pairing` and the overload block's
+`shed`. Each stays what the gateway's start made it: the word of the document the gateway was
+started with, else its own option (`--pd-pairing-mode`, `--worker-overload-shed`). So a request
+the gateway decides by itself, and today that is every request, is paired and shed by the
+start's words. Until a push sets them, an operator gives the two options the document's words.
+The shed word reaches no request today. Under a controller the gateway polls no load and builds
+a followed worker with no overload threshold, so it judges none overloaded, and the block's
+`enabled` has no reader there. A start refuses a document whose bindings differ on an overload
+word, and one whose block is on while the gateway has no threshold. A push holds neither
+refusal: such a document goes in force.
+
+A pushed document is not made from the gateway's own settings, and two more things of it do
+not move the gateway yet. The trees the gateway lends its engine were made with one block
+size. A push of another size (`view.block_size`) leaves their page as it was. Where the pushed
+document reads those trees, the gateway says so in one warning at each such push. And a start
+refuses a shadow profile on a single request's binding whose match leaves the `single` phase
+out. A push holds no such refusal: that shadow is loaded and never runs.
+
+Two things a label's document cannot do are met behind a push's apply. A push can write a
+model's `index` entry anew. The trees of a size and a cadence that the document names no more
+are let go, with their timers. Where another model still takes that size and cadence, its
+trees stay, and the trees of the model that left are emptied. A model that goes back to
+numbers it had starts from an empty tree. And a push can start a sample (`explain.sample`),
+and end one. A gateway under a controller restates a request's id on the request while the
+document in force keeps a sample, so a decision kept behind such a push stands under the id
+the response shows. While the document keeps none, a client's own value under that header
+stays as it came. A request that crossed the gateway's edge ahead of a push is decided with
+what stood under the header then.
 
 The gateway states one name to its controller, made once at the start: its host's name, a dash
 and its listen port, as `gateway-7c9f4-30000`. With no `HOSTNAME`, under port 0, or where the
@@ -4864,7 +4906,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list and decides each request by itself; it asks for no decision, reports no request and applies no pushed document (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for two of its words, its block size and a shadow outside the `single` phase, and decides each request by itself; it asks for no decision and reports no request (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
@@ -5003,7 +5045,8 @@ too.
 The costs of (b):
 
 - The document comes by the controller's push. The controller sends it on the session, and the
-  gateway applies no push yet.
+  gateway puts each push in force on its own engine. Two words of it, its block size and a
+  shadow outside the `single` phase do not move the gateway yet (section 11).
 - Gateways and controller must be built with the same stages.
 - The gateway decides without load reports and cache events, over a worker list that no longer
   changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.
