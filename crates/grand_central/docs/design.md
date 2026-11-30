@@ -2231,11 +2231,14 @@ policy, so the override's rule names the other side. And `manual` on one side of
 rule written with that side named: the other side is placed by its own policy, as a gateway's
 routing places each side by its own.
 
-The settings still refuse two pairs:
+The settings still refuse three pairs:
 
 - `manual` on one side with the override on the other, which needs two rules on one binding;
 - `manual` on both sides under settings that differ as written: the two sides name two values, and
-  the document holds one for every side.
+  the document holds one for every side;
+- `manual` or `consistent_hashing` on one side with `prefix_hash` on the other, where the
+  override's header list leaves the routing key header out: the two sides then read two lists of
+  key sources, and a binding names one.
 
 The session table takes no new key once it holds 4,194,304 keys. A request of such a key is
 placed with no pin, until keys leave the table.

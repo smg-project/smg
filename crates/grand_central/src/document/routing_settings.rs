@@ -106,11 +106,8 @@ use crate::{
 /// # What is left out
 ///
 /// A document of two families plans one where the other has no document.
-/// Pairs are left out of a regular configuration of many routers under the
-/// manual policy, whose pairs this module does not plan beside its single
-/// requests yet, and beside the encode mode. Single requests are left out
-/// of a pair gateway of one router that reaches its workers over gRPC or
-/// ZMQ: it places none.
+/// Single requests are left out of a pair gateway of one router that
+/// reaches its workers over gRPC or ZMQ: it places none.
 /// They are left out of a pair configuration whose main policy reads a
 /// setting no document says: a gateway of one router then refuses its token
 /// count, which its own policies place. That gateway leaves them out as well
