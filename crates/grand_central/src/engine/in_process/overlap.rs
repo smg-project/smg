@@ -848,10 +848,11 @@ impl Reader {
     const EVENTS: Self = Self(0);
     /// A reader that reads sent prefixes alone.
     const ALONE: Self = Self(u32::MAX);
-    /// The longest accounting time, in milliseconds: under half a stamp's
-    /// range, about 24.8 days, so a block no stamp was written for reads
-    /// as behind every time ([`PrefixPredictor::record_stamped`]).
-    const LONGEST: u32 = (1 << 31) - 1;
+    /// The longest accounting time, in milliseconds: half the range of a
+    /// stamp's clock, about 12.4 days. A stamp inside a time is then told
+    /// from a later one by the clock's wrap
+    /// ([`PrefixPredictor::record_stamped`]).
+    const LONGEST: u32 = (1 << 30) - 1;
 
     /// The word of a profile over a list: `alone` where it reads sent
     /// prefixes alone, else its accounting time of `within` milliseconds
@@ -902,6 +903,12 @@ enum Speaks {
 trait Stamp: Copy {
     /// The stamp, where the write states one.
     fn stated(self) -> Option<u32>;
+
+    /// Whether the write's thread kept it past its pick ([`Kept`]).
+    #[inline(always)]
+    fn kept(self) -> bool {
+        false
+    }
 }
 
 impl Stamp for () {
@@ -915,6 +922,24 @@ impl Stamp for u32 {
     #[inline(always)]
     fn stated(self) -> Option<u32> {
         Some(self)
+    }
+}
+
+/// The stamp of a write its thread kept behind a held lock ([`Waiting`]):
+/// the instant of its own pick, older than the write. A block another
+/// write stamped since keeps the later stamp.
+#[derive(Clone, Copy)]
+struct Kept(u32);
+
+impl Stamp for Kept {
+    #[inline(always)]
+    fn stated(self) -> Option<u32> {
+        Some(self.0)
+    }
+
+    #[inline(always)]
+    fn kept(self) -> bool {
+        true
     }
 }
 
@@ -946,8 +971,9 @@ struct RecordRead {
     reader: Reader,
 }
 
-/// The decision clock in milliseconds, in the 32 bits of a block's stamp:
-/// it wraps as a stamp does.
+/// The decision clock in milliseconds, as a write states it and a read
+/// asks by it. A block's stamp keeps its low 31 bits, so the two wrap
+/// alike ([`PrefixPredictor::record_stamped`]).
 const fn stamp_of(now_micros: u64) -> u32 {
     (now_micros / 1_000) as u32
 }
@@ -1132,9 +1158,13 @@ impl PrefixRecord {
                 return None;
             }
             // A write behind a read under an accounting time states its
-            // pick's instant: each block it stands on or makes takes it.
+            // pick's instant: each block it stands on or makes takes it,
+            // but a block stamped later than a kept write's pick.
             match stamp.stated() {
-                Some(stamp) => predictor.record_stamped(&keys[..end], done, target, tick, stamp),
+                Some(at) => {
+                    let kept = stamp.kept();
+                    predictor.record_stamped(&keys[..end], done, target, tick, at, kept);
+                }
                 None => predictor.record_behind(&keys[..end], done, target, tick),
             }
             if end == keys.len() {
@@ -1961,9 +1991,11 @@ impl Table {
     ///
     /// Under a tree index the record names one decision more: a single
     /// reader's under an accounting time, for a model whose index of cache
-    /// events holds a block ([`Reader`]). Its keys are then one a block.
-    /// The classic policy books a dispatch beside that index on this road
-    /// alone, so a hash index reads no time.
+    /// events holds a block ([`Reader`]), on a request hashed by token
+    /// blocks ([`Self::name`]). Its keys are then one a block. The classic
+    /// policy books a dispatch beside that index on this road alone, so a
+    /// hash index reads no time, and a request hashed by its text reads
+    /// none.
     ///
     /// Whether the record names a decision is asked here and nowhere
     /// else. [`Self::read`] asks the kind itself, for what it asks of its
@@ -2069,11 +2101,17 @@ impl Table {
         let mut draw = Draw::new(facts.seed ^ HOLDERS_STREAM);
         let hashed = !facts.block_hashes.is_empty();
         // The record is read where it speaks for a row of the list. A
-        // decision that is named its rows reads it under a hash index
-        // alone: under a tree index it names nobody here. That test stands
-        // first, so under a tree index nothing more is asked of the record.
+        // decision that is named its rows reads it under a hash index, and
+        // under a tree index for a reader under an accounting time. That
+        // test stands first, so under a tree index nothing more is asked
+        // of the record with no time. Under a tree index the record names
+        // a request hashed by token blocks alone: one hashed by its text
+        // reads no time, is named nobody and writes nothing, as with none.
         let record = self.record.as_deref().filter(|_| {
-            self.named_by_record() && hashed && self.recorded(facts.hash_kind, self.reader, None)
+            self.named_by_record()
+                && hashed
+                && (self.boundaries.is_some() || facts.hash_kind == HashKind::Token)
+                && self.recorded(facts.hash_kind, self.reader, None)
         });
         let mut read = None;
         // The record that names behind the index: none for a reader of
@@ -2759,7 +2797,8 @@ struct WaitingWrite {
     left: u64,
     /// The stamp of the write's own pick, where its reader read under an
     /// accounting time: the write is made with it whenever it is made, so
-    /// a placement that waited is never read as newer than its pick.
+    /// a placement that waited is never read as newer than its pick. A
+    /// block another write stamped since keeps that later stamp ([`Kept`]).
     stamp: Option<u32>,
 }
 
@@ -2890,9 +2929,10 @@ impl Waiting {
         while let Some(write) = self.writes.first_mut() {
             let (record, keys) = (&write.record, &write.keys);
             let (from, target, left) = (write.done, write.target, write.left);
-            // The write states the stamp of its own pick, where it has one.
+            // The write states the stamp of its own pick, where it has
+            // one: it moves no stamp back that another write left since.
             let done = match write.stamp {
-                Some(stamp) => record.write(keys, from, target, tick, left, stamp),
+                Some(stamp) => record.write(keys, from, target, tick, left, Kept(stamp)),
                 None => record.write(keys, from, target, tick, left, ()),
             };
             if let Some(done) = done {

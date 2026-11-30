@@ -1125,14 +1125,9 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     }
 
     /// Row by row, unless the fleet's KV gate is configured: that gate
-    /// reads every row. Nor under an accounting time: a placement the
-    /// engines have not reported may be deeper than every holder a sample
-    /// names. The classic policy reads every row it gathered under its
-    /// accounting: the pool where it scans it, and its sample beside the
-    /// holders over a sampled pool. The profile of such a stage takes no
-    /// sample, and its pool is read whole.
+    /// reads every row.
     fn row_wise(&self) -> bool {
-        !self.gates.kv_configured() && !(TEMPERED && self.accounts)
+        !self.gates.kv_configured()
     }
 
     /// Yes where the stage draws under a temperature or decays under a
@@ -1141,11 +1136,16 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     /// its decay, and a sample's cap names the deepest holders alone.
     /// Behind a draw the stage is then handed every holder beside the
     /// rows drawn, and takes its draw and its decay's floor over them.
-    /// Under the fleet's KV gate and under an accounting time the stage
-    /// is not row-wise ([`Self::row_wise`]): its profile then reads the
-    /// pool whole, whatever is said here.
+    /// Yes under an accounting time too: a placement the engines have not
+    /// reported may be deeper than every holder a sample's cap names, and
+    /// the classic policy reads its sample beside the holders under its
+    /// accounting. The stage is then handed each worker the index or the
+    /// record of sent prefixes names for the request.
+    /// Under the fleet's KV gate the stage is not row-wise
+    /// ([`Self::row_wise`]): its profile then reads the pool whole,
+    /// whatever is said here.
     fn weighs_every_holder(&self) -> bool {
-        (TEMPERED && self.temperature > 0.0) || self.decays()
+        (TEMPERED && (self.temperature > 0.0 || self.accounts)) || self.decays()
     }
 
     /// A holder of the deepest match, a row under the gate, a row over it.

@@ -373,7 +373,7 @@ const CELLS: &[Cell] = &[
     // The `cache_aware_indexed` cell under an accounting time: the index
     // holds a block and none of a turn's prompt, so the engine's record of
     // sent prefixes names a turn its conversation's worker inside the
-    // time, and the stage reads every row.
+    // time, beside the rows its profile draws.
     Cell {
         name: "cache_aware_indexed_accounted",
         document: accounted,

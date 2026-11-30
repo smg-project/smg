@@ -2257,6 +2257,62 @@ fn under_a_temperature_a_sampled_decision_weighs_every_holder_on_either_road() {
     }
 }
 
+/// Under an accounting time the cache-aware preset keeps its sample of
+/// sixteen, and its decision behind the draw leads as the whole pass
+/// does. The index names two holders, at two blocks and at one. The record
+/// names a third worker at three blocks: under the share a predicted
+/// placement must clear with no time, and counted at any share under one.
+/// Three holders are fewer than the sample, so the decision draws its rows
+/// first and each holder joins them. The recorded worker leads there and
+/// on the whole pass, whether the draw reached its row or not. Named one
+/// holder more than the sample the request is read whole, to the same
+/// lead. With no time the deeper holder of the index leads on both roads.
+#[test]
+fn under_an_accounting_time_a_sampled_decision_leads_as_the_whole_pass_does() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    let cache_aware = |time: Option<u64>| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a preset");
+        let profile = document.profiles.get_mut("cache_aware");
+        for stage in &mut profile.expect("the preset's profile").score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                prefix.accounting_ttl_ms = time;
+            }
+        }
+        document.validate().expect("the document validates")
+    };
+    let recorded = crate::engine::AffinityHolder {
+        row: 40,
+        overlap_blocks: 0,
+        predicted_blocks: 3,
+    };
+    let few = [holding(20, 2), holding(30, 1), recorded];
+    let many: Vec<crate::engine::AffinityHolder> = (0..16)
+        .map(|row| holding(row, 1 + row % 2))
+        .chain([recorded])
+        .collect();
+    let pool = pool_of(64, |_| false);
+    for (time, leads) in [(Some(200), 40), (None, 20)] {
+        let engine = cache_aware(time);
+        assert_eq!(engine.sample_for("m", Phase::Single), 16, "{time:?}");
+        let cap = if time.is_some() { u32::MAX } else { 16 };
+        assert_eq!(engine.affinity_rows_cap("m", Phase::Single), cap);
+        for seed in 0..200 {
+            let within = naming(seed, &few);
+            let got = drawn(&engine, &within, &pool);
+            assert!(got.trace().drew_first(), "{time:?}, seed {seed}");
+            assert_eq!(lead(&got), Some(leads), "{time:?}, seed {seed}");
+            let whole = whole_pass(&engine, &within, &pool);
+            assert_eq!(lead(&whole), Some(leads), "{time:?}, seed {seed}");
+            if time.is_some() {
+                let got = drawn(&engine, &naming(seed, &many), &pool);
+                assert!(!got.trace().drew_first(), "seed {seed}: read whole");
+                assert_eq!(lead(&got), Some(40), "seed {seed}: read whole");
+            }
+        }
+    }
+}
+
 /// The mean in flight is the engine's to set behind a draw. A host that
 /// writes one stops a debug build, by the assertion's own words: on a
 /// pool read whole the stages would read its number for their rows'.

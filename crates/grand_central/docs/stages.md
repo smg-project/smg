@@ -144,10 +144,12 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
 Under an `accounting_ttl_ms` above zero a request the profile sent names its worker before the engine reports its blocks:
 
 - The engine's record of sent prefixes names the worker a prefix was sent to, for that many milliseconds after its last send. Each send arms the time again.
-- The engine reads the time under a `tree` index, for a model whose index of cache events holds a block. Under a `hash` index, and for a model with no such block, the record names as with no time.
+- The engine reads the time under a `tree` index, for a model whose index of cache events holds a block, on a request hashed by token blocks.
+- Under a `hash` index, for a model with no such block, and on a request hashed by its text, the record names as with no time.
+- On a pair plan each side reads under its own profile's time.
 - A stage whose `source` is `merged` reads the time. Under another source the stage is the one with no time.
 - For a stage that reads a time, a depth the record states counts at any share of the request, as a hit of the index does. Past the index's own depth it takes no decay, and its worker sets no floor.
-- Such a stage reads every row. Its profile takes no sample and reads its whole pool. Under its accounting time the classic policy reads every worker where it scans the pool. Over more than 32 workers with cache events it reads a sample of 16 beside the holders.
+- Such a stage is handed every holder. Its profile keeps its sample, and a request is named each worker the index or the record names. Under its accounting time the classic policy reads a sample of 16 beside the holders, over more than 32 workers with cache events.
 - One time names a block's whole group. A worker sent the block long before is named beside the one sent it now.
 - Where the deepest block a worker was sent is older than the time, the record names nobody on the request, though a shallower block is newer.
 - The record keys every block. The classic policy keys a dispatch at its first block, at every doubling and at its end, so the record can state a deeper match between two of those.
@@ -160,7 +162,7 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 | `decay` | 0: no decay | Finite, 0 or above. |
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
-| `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 2,147,483,647 at most, about 24.8 days. |
+| `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 1,073,741,823 at most, about 12.4 days. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |

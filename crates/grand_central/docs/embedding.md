@@ -378,7 +378,7 @@ The lists below take the rows in that order.
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 - Under an accounting time a placement names its worker for that many milliseconds after its last send. Behind the time it is passed over, not forgotten: it stays until the record's bound takes it.
 - The time is told by the decision clock, the `now` each request states, in milliseconds. A controller reads its own process's record by its own clock. A gateway that asks a controller keeps neither.
-- A write its thread keeps is stamped at its pick, whenever it is written. Another thread reads it only once it is written, so a time shorter than that wait tells another thread nothing.
+- A write its thread keeps is stamped at its pick, whenever it is written. A block another write stamped since keeps the later stamp. Another thread reads a kept write only once it is written, so a time shorter than that wait tells another thread nothing.
 - A record read under a time holds four bytes a block more, in a column of its own. A record no decision reads under a time holds none of it.
 - The store tells the engine each word of its membership. The record forgets a worker that left, was replaced, stopped serving a model or changed its role.
 - As a rule the record stands across a new spec. A new spec can start a model's record anew: one that states another `kind` for the model's index, or other `view.boundaries` under a `hash` index.

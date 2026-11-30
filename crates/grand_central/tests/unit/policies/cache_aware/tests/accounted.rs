@@ -1,5 +1,5 @@
-//! The `prefix-affinity` stage under an accounting time: it reads every
-//! row, and a depth the record states past the index's takes no decay.
+//! The `prefix-affinity` stage under an accounting time: it weighs every
+//! holder, and a depth the record states past the index's takes no decay.
 
 use super::*;
 
@@ -37,17 +37,19 @@ fn sent(position: u32, indexed: u32, sent: u32, waiting: u32) -> Held {
 }
 
 /// Under an accounting time a placement the engines have not reported may
-/// be deeper than every holder a sample names, and the classic policy
-/// gathers every row where it scans the pool under its accounting. So the
-/// stage answers no row by row. A time of zero, or none, leaves the stage
-/// asked as it was, and a time alone reads no load.
+/// be deeper than every holder a sample's cap names, and the classic
+/// policy reads its sample beside the holders under its accounting. So
+/// the stage says that it weighs every holder, and answers row by row as
+/// it did: its profile keeps its sample and is named each holder. A time
+/// of zero, or none, says no such word, and a time alone reads no load.
 #[test]
-fn a_stage_under_an_accounting_time_is_not_asked_row_by_row() {
-    assert!(!accounted(Some(200), None).row_wise());
-    assert!(!accounted(Some(200), Some(0.5)).row_wise());
-    assert!(accounted(Some(0), None).row_wise());
-    assert!(accounted(None, None).row_wise());
-    assert!(affinity(None).row_wise());
+fn a_stage_under_an_accounting_time_says_that_it_weighs_every_holder() {
+    assert!(accounted(Some(200), None).weighs_every_holder());
+    assert!(accounted(Some(200), None).row_wise());
+    assert!(accounted(Some(200), Some(0.5)).row_wise());
+    assert!(!accounted(Some(0), None).weighs_every_holder());
+    assert!(!accounted(None, None).weighs_every_holder());
+    assert!(!affinity(None).weighs_every_holder());
     assert!(!accounted(Some(200), None).needs().loads);
 }
 

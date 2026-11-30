@@ -47,7 +47,7 @@
 //! a moment ago.
 //!
 //! A write under a time states a stamp beside its tick: the caller's clock
-//! in milliseconds, in 32 bits. The stamp is written at every block the
+//! in milliseconds, in 31 bits. The stamp is written at every block the
 //! write stands on or makes: the block it starts behind, each block it
 //! makes, each block that stood and gains its worker, and the block it
 //! ends at. A read says whether its deepest block was stamped within a
@@ -55,9 +55,13 @@
 //! whole group: a worker sent the block long before is read beside the
 //! one sent it now. The stamps stand in a column of their own, made at the
 //! first write that states one: a record no write stamps holds no byte of
-//! them, and its writes run the code they ran. A block no stamp was
-//! written for reads as stamped at no time. A stamp wraps at 2^32
-//! milliseconds, about 49.7 days: a block last stamped that long ago reads
+//! them, and its writes run the code they ran. A stamp's word says by a
+//! bit of its own that a write stamped the block: a block no stamp was
+//! written for reads as stamped at no time, and so does the place of a
+//! block that left, whichever write makes the next block there. A write
+//! its caller kept past its instant moves no later stamp back
+//! ([`PrefixPredictor::record_stamped`]). A stamp wraps at 2^31
+//! milliseconds, about 24.8 days: a block last stamped that long ago reads
 //! as stamped now, for the length of the time asked.
 //!
 //! What is forgotten. The bound is a count of placements, a block for a
@@ -260,14 +264,20 @@ pub struct PrefixPredictor {
     /// The placements a write did not make, for the bound or for places.
     dropped: u64,
     /// The blocks' stamps, one a block, in pieces as the blocks stand:
-    /// empty until a write states a stamp ([`Self::record_stamped`]).
+    /// empty until a write states a stamp ([`Self::record_stamped`]). A
+    /// word holds the stamp's clock ([`STAMP_CLOCK`]) under the bit that
+    /// says a write left it ([`STAMP_LEFT`]).
     stamps: Vec<Box<[u32]>>,
 }
 
-/// Half the range of a stamp: a block no stamp was written for stands
-/// that far from the stamp that made its piece of the column, and reads
-/// as stamped within no time a caller asks.
-const UNSTAMPED: u32 = 1 << 31;
+/// The bit of a stamp's word that says a write stamped the block. A word
+/// with the bit clear holds no stamp: its block reads as stamped within
+/// no time a caller asks.
+const STAMP_LEFT: u32 = 1 << 31;
+
+/// The clock of a stamp's word: the low 31 bits of the caller's clock, in
+/// milliseconds.
+const STAMP_CLOCK: u32 = STAMP_LEFT - 1;
 
 /// What a read found: the deepest block of the request that a worker of
 /// the pool was sent, and the workers sent it. A worker sent a shallower
@@ -318,7 +328,10 @@ impl<'a> DeepestPrefix<'a> {
         let at = self.at as usize;
         let stamps = self.predictor.stamps.get(at / CHUNK);
         let stamp = stamps.and_then(|stamps| stamps.get(at % CHUNK));
-        self.at != NONE && stamp.is_some_and(|&stamp| now.wrapping_sub(stamp) <= within)
+        self.at != NONE
+            && stamp.is_some_and(|&stamp| {
+                stamp & STAMP_LEFT != 0 && now.wrapping_sub(stamp) & STAMP_CLOCK <= within
+            })
     }
 
     /// The workers of the pool that were sent that many, in no order.
@@ -497,7 +510,7 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
     ) {
-        self.write::<false>(keys, known, worker, tick, 0);
+        self.write::<false>(keys, known, worker, tick, 0, false);
     }
 
     /// [`Self::record_behind`] under a time: the write states `stamp`, the
@@ -510,6 +523,13 @@ impl PrefixPredictor {
     /// worker reads a block stamped now ([`DeepestPrefix::stamped_within`]),
     /// where the part reaches the block the write started behind or a
     /// deeper one. The first such write makes the stamps' column.
+    ///
+    /// `kept` says the caller kept the write past its instant: `stamp` is
+    /// then older than the call, and another write may have stamped a
+    /// block of it since. Such a write moves no later stamp back: a block
+    /// keeps a stamp that stands ahead of `stamp`, by at most half the
+    /// clock's range. A write made at its own instant states the latest
+    /// stamp there is, and leaves it at each block.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(dead_code, reason = "the engine over worker lists writes by it")
@@ -521,8 +541,9 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
         stamp: u32,
+        kept: bool,
     ) {
-        self.write::<true>(keys, known, worker, tick, stamp);
+        self.write::<true>(keys, known, worker, tick, stamp, kept);
     }
 
     /// The one body of a write, made twice: a write that states no stamp
@@ -535,6 +556,7 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
         stamp: u32,
+        kept: bool,
     ) {
         let blocks = keys.len();
         if blocks == 0 {
@@ -565,7 +587,7 @@ impl PrefixPredictor {
         if STAMPED {
             // The block the write starts behind, and where the worker
             // holds the request whole, the block it ends at.
-            self.stamp(before, stamp);
+            self.stamp(before, stamp, kept);
         }
         if need == 0 {
             self.end_at(before, tick);
@@ -624,7 +646,7 @@ impl PrefixPredictor {
             if STAMPED {
                 // A block made, or one that stood and gains the worker:
                 // the last of them is the block the write ends at.
-                self.stamp(block, stamp);
+                self.stamp(block, stamp, kept);
             }
             before = block;
         }
@@ -965,8 +987,10 @@ impl PrefixPredictor {
 
     /// Leaves `stamp` at the block, where there is one. The column is made
     /// to the blocks' pieces first where it does not stand by them: at the
-    /// first stamp, and behind a write with no stamp that made a piece.
-    fn stamp(&mut self, at: u32, stamp: u32) {
+    /// first stamp, and behind a write with no stamp that made a piece. A
+    /// write its caller kept (`kept`) leaves a later stamp where it is:
+    /// one that stands ahead of `stamp` by half the clock's range at most.
+    fn stamp(&mut self, at: u32, stamp: u32, kept: bool) {
         if at == NONE {
             return;
         }
@@ -974,30 +998,33 @@ impl PrefixPredictor {
             && self.stamps.first().map(|first| first.len())
                 == self.chunks.first().map(|first| first.len());
         if !stands {
-            self.fit_stamps(stamp);
+            self.fit_stamps();
         }
-        self.stamps[at as usize / CHUNK][at as usize % CHUNK] = stamp;
+        let place = &mut self.stamps[at as usize / CHUNK][at as usize % CHUNK];
+        if kept && *place & STAMP_LEFT != 0 {
+            let ahead = place.wrapping_sub(stamp) & STAMP_CLOCK;
+            if ahead != 0 && ahead <= STAMP_CLOCK / 2 {
+                return;
+            }
+        }
+        *place = STAMP_LEFT | (stamp & STAMP_CLOCK);
     }
 
-    /// Makes the stamps' column a stamp a block, piece for piece. A place
-    /// the column gains reads as stamped at no time: half the stamp's
-    /// range from `stamp`, the stamp of the write that gains it.
+    /// Makes the stamps' column a word a block, piece for piece. A place
+    /// the column gains holds no stamp.
     #[cold]
     #[inline(never)]
-    fn fit_stamps(&mut self, stamp: u32) {
-        let unstamped = stamp.wrapping_add(UNSTAMPED);
+    fn fit_stamps(&mut self) {
         for (at, chunk) in self.chunks.iter().enumerate() {
             match self.stamps.get_mut(at) {
                 Some(stamps) if stamps.len() == chunk.len() => {}
                 Some(stamps) => {
                     // The first piece doubled: its stamps move with it.
                     let mut grown = mem::take(stamps).into_vec();
-                    grown.resize(chunk.len(), unstamped);
+                    grown.resize(chunk.len(), 0);
                     *stamps = grown.into_boxed_slice();
                 }
-                None => self
-                    .stamps
-                    .push(vec![unstamped; chunk.len()].into_boxed_slice()),
+                None => self.stamps.push(vec![0; chunk.len()].into_boxed_slice()),
             }
         }
     }
@@ -1083,6 +1110,13 @@ impl PrefixPredictor {
         };
         self.free = at;
         self.blocks -= 1;
+        // The place keeps no stamp: the block made there next was not
+        // written at that instant. A record no write stamped holds no
+        // column, and nothing is written.
+        let stamps = self.stamps.get_mut(at as usize / CHUNK);
+        if let Some(stamp) = stamps.and_then(|stamps| stamps.get_mut(at as usize % CHUNK)) {
+            *stamp = 0;
+        }
         if block.before == NONE {
             return;
         }

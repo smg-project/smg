@@ -8593,11 +8593,13 @@ impl Engine {
     /// while it is inside the time: what the router decided and the
     /// engines have not yet reported. It is the classic policy's
     /// `selection_accounting_ttl_ms`. The pool's table reads the word
-    /// once, beside the record's ([`Self::pool_record_for`]). A binding's
-    /// shadow reads under no time.
+    /// once, beside the record's ([`Self::pool_record_for`]), and of the
+    /// same profile ([`Self::holders`]): where the model's first binding
+    /// asks a fact of the request, the one of its bindings whose profile
+    /// reads who holds a prompt. A binding's shadow reads under no time.
     #[cfg(feature = "in-process")]
     pub(crate) fn accounting_for(&self, model: &str, phase: Phase) -> u32 {
-        self.resolve(model, phase).map_or(0, |(_, index, _)| {
+        self.holders(model, phase).map_or(0, |(_, index, _)| {
             self.named_by[usize::from(index)].accounting
         })
     }

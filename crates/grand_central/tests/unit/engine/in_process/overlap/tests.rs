@@ -4530,17 +4530,121 @@ fn under_an_accounting_time_a_kept_write_speaks_by_its_picks_instant() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Under an accounting time the prefix stage reads every row: a placement
-/// the engines have not reported may be deeper than every holder a sample
-/// names. The stage answers no row by row, the profile takes no sample,
-/// and the whole pool is gathered, as the classic policy gathers every
-/// row where it scans the pool under its accounting.
+/// A write its thread kept moves no later stamp back. A prompt is picked
+/// for one worker while the record's lock is held, so its write is kept.
+/// A hundred milliseconds on the prompt is picked for another worker:
+/// that write stands with its own stamp, and the kept one is written on
+/// behind it with the stamp of its own pick. Both workers are then named
+/// by the later stamp, to its last millisecond.
 #[test]
-fn under_an_accounting_time_the_profile_takes_no_sample() {
+fn under_an_accounting_time_a_kept_write_moves_no_later_stamp_back() {
+    let bed = accounting_bed(Some(200));
+    // A first pick makes the model's record, which a reader then holds.
+    bed.decide(&request(&prompt(7_000, 4), 7, NOW), Some(0));
+    let asked = prompt(1_000, 4);
+    bed.affinity.while_held(|| {
+        bed.decide(&request(&asked, 7, NOW), Some(2));
+        assert_eq!(recorded_blocks(&bed), 4, "the write is kept, not made");
+    });
+    bed.decide(&request(&asked, 7, NOW + 100 * MS), Some(3));
+    assert_eq!(
+        recorded_blocks(&bed),
+        12,
+        "the pick's write, then the kept one"
+    );
+    assert_eq!(
+        bed.holders(&asked, NOW + 300 * MS),
+        [(2, 0, 4), (3, 0, 4)],
+        "the later stamp stands"
+    );
+    assert!(bed.holders(&asked, NOW + 301 * MS).is_empty());
+    assert_eq!(bed.affinity.left_out(), 0);
+}
+
+/// A request hashed by its text reads no time. Under a tree index its
+/// naming is named nobody by the record and its pick writes nothing,
+/// under a time as with none: the record names a reader under a time for
+/// a request hashed by token blocks alone.
+#[test]
+fn under_an_accounting_time_a_request_hashed_by_its_text_is_named_nobody() {
+    let said = text(1_000, 4);
+    let asked = worded(&said);
+    for time in [None, Some(200)] {
+        let bed = accounting_bed(time);
+        let facts = request(&asked, 7, NOW);
+        assert_eq!(facts.hash_kind, HashKind::Text);
+        bed.decide(&facts, Some(2));
+        assert!(bed.holders(&asked, NOW + MS).is_empty(), "{time:?}");
+        assert_eq!(recorded_blocks(&bed), 0, "{time:?}: nothing was written");
+    }
+}
+
+/// A pair's side reads under its own profile's accounting time, over the
+/// column its host fills. The index holds a block of another prompt for
+/// the first two prefills, so it speaks for them. With no time a pick of
+/// the second prefill writes nothing, and the side's column holds nobody.
+/// Under a time the pick is written with its instant: the column holds
+/// that worker while the send is inside the time, and behind the time the
+/// index's answer stands. The classic policy books each side's dispatch
+/// under its accounting too.
+#[test]
+fn under_an_accounting_time_a_pairs_side_reads_what_it_sent_inside_the_time() {
+    use crate::document::spec::ScoreSpec;
+
+    let asked = prompt(1_000, 4);
+    let nobody = [(0, 0); 3];
+    for time in [None, Some(200)] {
+        let spec = paired_as(|mut document| {
+            for profile in document.profiles.values_mut() {
+                for stage in &mut profile.score {
+                    if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                        prefix.accounting_ttl_ms = time;
+                    }
+                }
+            }
+            document
+        });
+        let (affinity, _, index) = hosted(true);
+        let index = index.expect("the index");
+        let other = hashes_of(&prompt(9_000, 1));
+        store(&index, 0, &other);
+        store(&index, 1, &other);
+        let bed = Bed::new(affinity, spec, 3);
+        let facts = request(&asked, 7, NOW);
+        let (filled, read) = bed.column(&facts, Phase::Prefill);
+        assert_eq!(held(&filled), nobody, "{time:?}");
+        let read = read.expect("the record speaks for a prefill");
+        record_by_column(&bed.pool, Phase::Prefill, &facts, read, &filled, bed.ids[1]);
+        let side = |now: u64| held(&bed.column(&request(&asked, 7, now), Phase::Prefill).0);
+        let sent = [(0, 0), (0, 4), (0, 0)];
+        match time {
+            Some(_) => {
+                assert_eq!(side(NOW + 200 * MS), sent, "inside the time");
+                assert_eq!(side(NOW + 201 * MS), nobody, "behind the time");
+            }
+            None => assert_eq!(side(NOW + MS), nobody, "the index speaks for it"),
+        }
+        let standing = bed.pool.table.load();
+        let table = standing.as_deref().expect("the list's table");
+        assert_eq!(table.side_reader.timed(), time.is_some());
+    }
+}
+
+/// Under an accounting time the prefix stage says that it weighs every
+/// holder: a placement the engines have not reported may be deeper than
+/// every holder a sample's cap names. The stage answers row by row as it
+/// did, so the profile keeps its sample, and a decision is named each
+/// holder, the record's beside the index's.
+#[test]
+fn under_an_accounting_time_the_profile_keeps_its_sample_and_is_named_every_holder() {
     let timed = accounted(Some(200));
-    assert_eq!(timed.engine().sample_for(MODEL, Phase::Single), 0);
+    assert_eq!(timed.engine().sample_for(MODEL, Phase::Single), 16);
     let cap = timed.engine().affinity_rows_cap(MODEL, Phase::Single);
-    assert_eq!(cap, u32::MAX, "no sample: every holder is named");
+    assert_eq!(
+        cap,
+        u32::MAX,
+        "the sample stands, and every holder is named"
+    );
     let bed = accounting_bed(Some(200));
     let standing = {
         bed.holders(&prompt(1_000, 4), NOW);
