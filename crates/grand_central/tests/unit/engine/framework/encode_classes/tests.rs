@@ -45,6 +45,14 @@ fn meeter(runtime: &'static str) -> Worker {
     silent(runtime).form(EncodeHandoff::Rendezvous)
 }
 
+/// A worker of `runtime` on a prepared input under `contract`, as either
+/// part.
+fn preparer(runtime: &'static str, contract: &str) -> Worker {
+    silent(runtime)
+        .form(EncodeHandoff::PreparedInput)
+        .under(contract)
+}
+
 impl Worker {
     fn form(mut self, handoff: EncodeHandoff) -> Self {
         self.offer.handoff = handoff;
@@ -63,6 +71,11 @@ impl Worker {
 
     fn on(mut self, connector: &str) -> Self {
         self.offer.connector = Some(connector.to_string());
+        self
+    }
+
+    fn under(mut self, contract: &str) -> Self {
+        self.offer.contract = Some(contract.to_string());
         self
     }
 
@@ -257,9 +270,10 @@ fn a_class_is_numbered_as_its_first_encoder_comes_and_lists_its_encoders_in_orde
 }
 
 /// The rule as the design states it, written out apart from the code under
-/// test: one known runtime, one form that is stated, and under a push the
+/// test: one known runtime, one form that is stated, under a push the
 /// producer role on the encoder, the consumer role on the prefill and one
-/// connector that has a name.
+/// connector that has a name, and under a prepared input one contract that
+/// has a text.
 fn rule(encoder: &Worker, prefill: &Worker) -> bool {
     let (ours, theirs) = (&encoder.offer, &prefill.offer);
     if encoder.runtime.is_empty() || encoder.runtime != prefill.runtime {
@@ -276,24 +290,37 @@ fn rule(encoder: &Worker, prefill: &Worker) -> bool {
                     .as_deref()
                     .is_some_and(|name| !name.is_empty())
         }
+        (EncodeHandoff::PreparedInput, EncodeHandoff::PreparedInput) => {
+            ours.contract == theirs.contract
+                && ours
+                    .contract
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty())
+        }
         _ => false,
     }
 }
 
 #[test]
 fn the_classes_hold_exactly_the_handoffs_the_rule_makes_worker_by_worker() {
-    // Every offer over three runtimes, the three forms, the two roles and
-    // four connectors, once as an encoder and once as a prefill.
+    // Every offer over three runtimes, the four forms, the two roles, four
+    // connectors and four contracts, once as an encoder and once as a
+    // prefill.
+    let texts = [None, Some(""), Some("t1"), Some("t2")];
     let mut grid = Vec::new();
     for runtime in ["rt-a", "rt-b", ""] {
         for handoff in [
             EncodeHandoff::None,
             EncodeHandoff::Push,
             EncodeHandoff::Rendezvous,
+            EncodeHandoff::PreparedInput,
         ] {
             for (producer, consumer) in [(false, false), (true, false), (false, true), (true, true)]
             {
-                for connector in [None, Some(""), Some("c1"), Some("c2")] {
+                for (connector, contract) in texts
+                    .iter()
+                    .flat_map(|connector| texts.iter().map(move |contract| (connector, contract)))
+                {
                     grid.push(Worker {
                         runtime,
                         offer: EncodeOffer {
@@ -302,13 +329,14 @@ fn the_classes_hold_exactly_the_handoffs_the_rule_makes_worker_by_worker() {
                             consumer,
                             connector: connector.map(str::to_string),
                             references: false,
+                            contract: contract.map(str::to_string),
                         },
                     });
                 }
             }
         }
     }
-    assert_eq!(grid.len(), 144);
+    assert_eq!(grid.len(), 768);
     let classes = derive(&grid, &grid);
     assert_eq!(classes.encoders().len(), grid.len());
     assert_eq!(classes.prefills().len(), grid.len());
@@ -323,9 +351,11 @@ fn the_classes_hold_exactly_the_handoffs_the_rule_makes_worker_by_worker() {
             handoffs += usize::from(by_rule);
         }
     }
-    // Two runtimes: under a rendezvous sixteen offers a side; under a push a
-    // connector has two producers beside two consumers, on two connectors.
-    assert_eq!(handoffs, 2 * (16 * 16 + 2 * 2 * 2));
+    // Two runtimes. Under a rendezvous sixty-four offers a side. Under a
+    // push a connector has eight producers beside eight consumers, on two
+    // connectors. Under a prepared input a contract has sixteen offers a
+    // side, on two contracts.
+    assert_eq!(handoffs, 2 * (64 * 64 + 2 * 8 * 8 + 2 * 16 * 16));
     // A list is its class's encoders, in the order given, and the lists
     // name every encoder with a class once.
     let mut listed = 0;
@@ -346,6 +376,59 @@ fn the_classes_hold_exactly_the_handoffs_the_rule_makes_worker_by_worker() {
     assert!(firsts.is_sorted());
 }
 
+/// Under a prepared input the contract tells two classes apart, as the
+/// connector does under a push: an encoder hands to the prefills of its
+/// runtime that state its contract, text for text. A worker that states no
+/// contract, or a blank one, states no end. What a decision reads of such
+/// an encoder names the form.
+#[test]
+fn under_a_prepared_input_the_contract_tells_two_classes_apart() {
+    let classes = derive(
+        &[
+            preparer("rt-a", "t1"),
+            preparer("rt-a", "t2"),
+            preparer("rt-a", "t2"),
+            silent("rt-a").form(EncodeHandoff::PreparedInput),
+            preparer("rt-a", ""),
+        ],
+        &[
+            preparer("rt-a", "t1"),
+            preparer("rt-a", "t2"),
+            silent("rt-a").form(EncodeHandoff::PreparedInput),
+            preparer("rt-b", "t1"),
+            preparer("rt-a", "t1 "),
+        ],
+    );
+    assert_eq!(classes.encoders(), [1, 2, 2, 0, 0]);
+    assert_eq!(classes.prefills(), [1, 2, 0, 0, 0]);
+    assert_eq!(classes.list(2), [1, 2]);
+    assert_eq!(classes.form(1), EncodeHandoff::PreparedInput);
+    // The roles of a push are not read: a prepared input states none.
+    let (encoder, prefill) = (preparer("rt-a", "t1"), preparer("rt-a", "t1"));
+    assert!(hands_to(&encoder.member(), &prefill.member()));
+    assert!(!hands_to(
+        &encoder.member(),
+        &taker("rt-a", "t1").under("t1").member()
+    ));
+    // What a decision reads of each encoder: its class and its form.
+    let offer = preparer("rt-a", "t1").offer;
+    let facts: Vec<EncoderFacts> = classes.encoder_facts([&offer]);
+    let stated = EncoderFacts {
+        class: 1,
+        handoff: EncodeHandoff::PreparedInput,
+        references: false,
+    };
+    assert_eq!(facts, [stated]);
+    // The store's door reads a contract past its blanks, and a blank one
+    // states none: the connector's own rule.
+    let mut written = offer.clone();
+    written.contract = Some("  t1\t".to_owned());
+    assert_eq!(written.normalized(), offer);
+    let mut blank = offer.clone();
+    blank.contract = Some(" \t ".to_owned());
+    assert_eq!(blank.normalized().contract, None);
+}
+
 /// What a decision reads of an encoder beside its row comes from its class
 /// and its own offer. A pusher that states no role has no class and still
 /// pushes. An encoder that processes references says so whatever its class.
@@ -363,18 +446,18 @@ fn an_encoders_facts_are_its_class_and_what_its_offer_states() {
     ];
     let classes = derive(&encoders, &[taker("rt-a", "c1"), meeter("rt-b")]);
     assert_eq!(classes.encoders(), [1, 0, 2, 0]);
-    let of = |class, pushes, references| EncoderFacts {
+    let of = |class, handoff, references| EncoderFacts {
         class,
-        pushes,
+        handoff,
         references,
     };
     let offers = || encoders.iter().map(|worker| &worker.offer);
     let facts: Vec<EncoderFacts> = classes.encoder_facts(offers());
     let stated = [
-        of(1, true, false),
-        of(0, true, false),
-        of(2, false, true),
-        of(0, false, false),
+        of(1, EncodeHandoff::Push, false),
+        of(0, EncodeHandoff::Push, false),
+        of(2, EncodeHandoff::Rendezvous, true),
+        of(0, EncodeHandoff::None, false),
     ];
     assert_eq!(facts, stated);
 
@@ -382,7 +465,7 @@ fn an_encoders_facts_are_its_class_and_what_its_offer_states() {
     let late = pusher("rt-a", "c1");
     let facts: Vec<EncoderFacts> = classes.encoder_facts(offers().chain([&late.offer]));
     assert_eq!(facts[..4], stated);
-    assert_eq!(facts[4], of(0, true, false));
+    assert_eq!(facts[4], of(0, EncodeHandoff::Push, false));
 
     // No class at all: each offer keeps what it states.
     let facts: Vec<EncoderFacts> = EncodeClasses::default().encoder_facts(offers());

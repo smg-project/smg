@@ -16,7 +16,7 @@ use crate::{
         view::{fingerprint, Role, WireModes, WorkerId},
     },
     store::{encoding::EncodeOffer, pairing::PairingDescriptor, GatewayId},
-    tracking::{in_flight::HostCount, lease::Membership},
+    tracking::lease::Membership,
 };
 
 /// The stable identity of a registration: the key (the URL today) and the
@@ -417,68 +417,5 @@ impl MembershipChange {
             | Self::Resized { id } => id,
             Self::Replaced { new, .. } => new,
         }
-    }
-}
-
-/// The membership store, as its host reads it: the epoch of its last write,
-/// and a count the host keeps beside a row. No entry reads a row.
-///
-/// The trait holds no write. A host writes a row through the holder of its
-/// worker objects. A store with no holder takes a decided change
-/// ([`crate::store::MemoryStore::follow`]). Its own write hands that call
-/// the default place. A journaled store journals it only under a term the
-/// store took.
-///
-/// Every write moves the store's epoch; a write of a row's facts moves the
-/// row's revision, a status change does not. The store keeps no log of
-/// its changes. A journaled store tells each write to its journal
-/// ([`Journal::member`](super::Journal::member), and a status write
-/// [`Journal::status`](super::Journal::status)), and a watcher reads
-/// the journal's log. A
-/// snapshot carries the
-/// facts the gateways' pools derive from (role, wire modes, engine kind,
-/// reachability), never a pool list.
-///
-/// A write is answered once its row is written, told to the journal and
-/// counted in the epoch. What a decision reads follows it. The crate's
-/// store builds its members' slots once a publication window
-/// ([`crate::store::PUBLISH_WINDOW`]) for the writes that leave their
-/// build to it, however many the window took. The build of a
-/// registration, its refresh and a patch starts within one window of
-/// their answer, where the store's host pays the due instant
-/// ([`crate::store::MemoryStore::publish_due`]), and they are in force
-/// for decisions when it ends. A caller that needs its own write in force
-/// at once, or whose host runs no loop, asks for the build
-/// ([`crate::store::MemoryStore::publish_now`]). A removal and a replaced
-/// incarnation pay the build before they answer, and so does a
-/// registration that takes its worker off a model. A gateway's veto
-/// waits for no build ([`crate::store::HealthSink::gateway_veto`]). A
-/// status change builds nothing and publishes nothing: a
-/// decision reads a worker's status on its worker object, which the holder
-/// of the objects moves with the row's.
-///
-/// A host with a holder reads a row off its worker objects:
-/// `Objects::read_row`, `Objects::read_row_under` and
-/// `Objects::checkpoint`, under the `worker-host` feature. Each takes the
-/// holder's turn, so code that runs inside that turn calls none of them:
-/// the read never returns there. The store calls its journal inside the
-/// turn of a holder's write of a row,
-/// [`Journal::released`](super::Journal::released) too, and of its cut
-/// ([`Journal::head`](super::Journal::head)). A journal is told the row a
-/// write leaves and the one it takes out
-/// ([`Journal::member`](super::Journal::member)). A host with no holder
-/// reads no row of the store: it keeps the rows it handed the store.
-pub trait WorkersStore: Send + Sync {
-    /// The epoch of the last write.
-    fn epoch(&self) -> u64;
-
-    /// Takes the count the store's host keeps for the row `id`
-    /// ([`HostCount`]): the store keeps it equal to the count its leases
-    /// on file book on that worker. Whether the store keeps it: `false`
-    /// for a row that is gone. The holder of a host's worker objects hands
-    /// one as it lays a row's object. A store that books no count keeps
-    /// none, which is the default.
-    fn host_count(&self, _id: WorkerId, _count: Box<dyn HostCount>) -> bool {
-        false
     }
 }

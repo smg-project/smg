@@ -20,7 +20,7 @@ use sg::{
 };
 use smg_grpc_client::{
     common_proto as common, sglang_encoder_proto as enc,
-    sglang_managed::{proto as epd, validate_binding, VERSION},
+    sglang_managed::{proto as epd, validate_binding, validate_encode_plan, VERSION},
     sglang_proto as sg,
 };
 use tonic::{Request, Response, Status};
@@ -640,9 +640,15 @@ enum Prepared {
 /// with no control, and reads a control in its engine's order: a binding
 /// that is missing or not whole (the client crate's `validate_binding`) is
 /// refused first, then another version than the wire's, then raw media,
-/// then a timeout of zero. The engine also holds the binding's contract
-/// names and the timeout's upper bound to its own configuration: the mock
-/// has none and reads neither. A worker with no role reads no layout.
+/// then a timeout of zero; a prefill worker then holds the control's encode
+/// plan to the client crate's `validate_encode_plan`, as the engine does.
+/// Ahead of that rule it refuses a control that counts media and names no
+/// single endpoint, also where the control lists its encoders: the engine
+/// reads the single endpoint only where no list stands, so the mock refuses
+/// that one split plan the engine serves.
+/// The engine also holds the binding's contract names, the timeout's upper
+/// bound and a bound on the media items to its own configuration: the mock
+/// has none and reads none of them. A worker with no role reads no layout.
 /// `Generate` reads all of this ahead of the request's media batches
 /// (`check_mm_inputs`), as the engine does: a request both refuse draws the
 /// refusal of its control.
@@ -716,6 +722,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
                      its encoder, got none",
                 ));
             }
+            validate_encode_plan(&control).map_err(|refusal| {
+                Status::new(
+                    refusal.code(),
+                    format!(
+                        "mock-worker: the encode plan of a prepared control is not whole: {}",
+                        refusal.message()
+                    ),
+                )
+            })?;
             let unpadded_ids = req
                 .tokenized
                 .as_ref()
@@ -2285,6 +2300,59 @@ mod tests {
             matches!(&taken, Ok(Prepared::Import(ids)) if ids[..] == [1, 2, 3]),
             "the request its control and its layout bind is taken"
         );
+    }
+
+    /// A prefill worker holds the encode plan of a prepared control to the
+    /// client crate's `validate_encode_plan`, as its engine: a plan split
+    /// over two encoders is served where its count list is whole, and
+    /// refused where the list is missing, of another sum, or leaves an
+    /// encoder with no item.
+    #[tokio::test]
+    async fn a_prefill_worker_refuses_a_split_encode_plan_that_is_not_whole() {
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::Sglang,
+                bootstrap_base_port: Some(8994),
+                ..Config::default()
+            },
+            65_399,
+        );
+        let start = disaggregated(request("sw-e11-p", &[1, 9, 9, 2], false), 8994);
+        let split = |image_counts: &[u32]| {
+            let mut req = start.clone();
+            req.prepared_control = epd::PrefillStart {
+                image_count: 2,
+                encoder_receive_endpoints: vec![
+                    "127.0.0.1:9000".to_string(),
+                    "127.0.0.1:9001".to_string(),
+                ],
+                encoder_image_counts: image_counts.to_vec(),
+                ..prepared_start("sw-e11", "127.0.0.1:9000")
+            }
+            .encode_to_vec();
+            req
+        };
+        for (what, counts) in [
+            ("no count list", &[][..]),
+            ("a list of another sum", &[2, 1][..]),
+            ("an encoder with no item", &[2, 0][..]),
+        ] {
+            let status = prefill
+                .generate(Request::new(split(counts)))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: refused, not a stream"));
+            assert_eq!(status.code(), Code::InvalidArgument, "{what}: {status:?}");
+            assert!(
+                status.message().contains("invalid prepared encode plan"),
+                "{what}: {status:?}"
+            );
+        }
+        prefill
+            .generate(Request::new(split(&[1, 1])))
+            .await
+            .expect("a whole split plan is served");
     }
 
     /// A worker reads a prepared control ahead of the request's media

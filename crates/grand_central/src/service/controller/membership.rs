@@ -147,7 +147,7 @@ use crate::{
     store::{
         membership::{self, life, FactPastBound, WorkerFactsChange},
         LeadWord, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts, WorkerPatch,
-        WorkerRow, WorkerStatus, WorkersStore,
+        WorkerRow, WorkerStatus,
     },
     worker_host::{
         asks_events_under, awaits_connect, dial_address, drain, lay, lay_one, lay_ready, refresh,

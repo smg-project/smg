@@ -1,23 +1,20 @@
-//! The store ingress (design 3, 5.1 and appendix A): the contracts through
-//! which the controller's store is fed, and through which a gateway in the
-//! embedded mode feeds the same store from its own process.
+//! The store ingress (design 3, 5.1 and appendix A): the entries through
+//! which the controller's store is fed.
 //!
 //! The store holds what a decision reads and nothing a request path writes:
-//! membership, health and leases. Every path that writes it
-//! today ends in one of these sinks, so the drivers that move into the
-//! controller (discovery, the handshake, the prober) and the gateway's own
-//! copies of them in the embedded mode speak one set of traits:
+//! membership, health and leases. Every path that writes it ends in an
+//! entry of [`MemoryStore`], the one-process store, in one of three groups:
 //!
-//! | trait | who calls | how often |
+//! | entries | who calls | how often |
 //! |---|---|---|
-//! | [`WorkersStore`] | a host for the epoch of the store's last write, and the holder of its worker objects for a row's count. The trait reads no row and holds no write: a host reads a row off that holder and writes one through it, or writes one as a decided change ([`MemoryStore::follow`]). A row's told status the holder reads off the crate's own store (`MemoryStore::told_status`) | in this repository: the count per object laid and per row that stands at a cut laid whole; the epoch per membership call, per veto frame at a gateway's ceiling and per turn of a controller to ready. No decision calls it |
-//! | [`HealthSink`] | every gateway's vetoes. A worker's status is its worker object's word, told by the holder of the objects | per veto a gateway sets or lifts |
-//! | [`LeasesStore`] | every decision, dispatch and completion report, the dispatch-deadline sweep, `Hello` pages | two to three frames per request |
+//! | [`MemoryStore::epoch`] and [`MemoryStore::host_count`] | a host for the epoch of the store's last write, and the holder of its worker objects for a row's count. Neither reads a row or writes one: a host reads a row off that holder and writes one through it, or writes one as a decided change ([`MemoryStore::follow`]). A row's told status the holder reads off the store too (`MemoryStore::told_status`) | in this repository: the count per object laid and per row that stands at a cut laid whole; the epoch per membership call, per veto frame at a gateway's ceiling and per turn of a controller to ready. No decision calls it |
+//! | [`MemoryStore::gateway_veto`], [`MemoryStore::gateway_veto_noted`] and [`MemoryStore::vetoed`] | every gateway's vetoes. A worker's status is its worker object's word, told by the holder of the objects | per veto a gateway sets or lifts |
+//! | the leases' entries, from [`MemoryStore::term`] to [`MemoryStore::live`] | every decision, dispatch and completion report, the dispatch-deadline sweep, `Hello` pages | two to three frames per request |
 //!
 //! KV events are not among them: their index, its lanes and its cursors are
 //! the worker host's, beside the worker objects whose rows they follow.
 //!
-//! Rules every implementation keeps:
+//! Rules the store keeps:
 //!
 //! - **Revision guards.** A write that may race a replacement of the same
 //!   registration key names the row revision it read; a stale one is refused
@@ -34,12 +31,10 @@
 //!   gateway's `Hello` pages after a failover is. Credits are rebuilt from
 //!   `Hello`, never replicated.
 //!
-//! [`MemoryStore`] is the one-process store behind every trait: the
-//! controller's own store once its drivers move in, and the double the
-//! contract tests run over. A gateway in the embedded mode implements the
-//! same traits over the structures it already holds.
+//! [`MemoryStore`] is the controller's own store once its drivers move in,
+//! and the double the contract tests run over.
 //!
-//! A decision reads none of the tables behind those traits. The store
+//! A decision reads none of the tables behind those entries. The store
 //! derives a [`StoreSnapshot`] from them (each gateway's standing vetoes
 //! and each member's slot, with no row of a worker's facts or status) and
 //! publishes it by pointer swap: `snapshot` holds the read side. Every
@@ -66,10 +61,10 @@ pub use applied::EngineFaults;
 pub use encoding::{EncodeHandoff, EncodeOffer};
 #[cfg(feature = "worker-host")]
 pub(crate) use health::LeadWord;
-pub use health::{HealthSink, HealthWrite, VetoWrite};
+pub use health::{HealthWrite, VetoWrite};
 pub use journal::{Journal, Position};
 pub use leases::{
-    DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, LeasesStore, PickRecord, Sides,
+    DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, PickRecord, Sides,
 };
 #[cfg(feature = "controller")]
 pub(crate) use memory::DecodeIssue;
@@ -78,7 +73,7 @@ pub use snapshot::{OutsideLists, StoreSnapshot, PUBLISH_WINDOW};
 pub use workers::{
     identity, identity_of, token, HealthPolicy, MembershipChange, Overload, ProviderKey,
     ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
-    WorkerStatus, WorkersStore,
+    WorkerStatus,
 };
 
 // What stands in this file itself: a record that several modules of the

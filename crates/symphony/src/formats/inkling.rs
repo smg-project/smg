@@ -969,6 +969,7 @@ mod json_answer_tests {
     use crate::{
         engine::Engine,
         event::{DropReason, Event, FinishReason, Text},
+        formats::inkling2,
         testing::{bytes, content, drive, malformed, reasoning, said, the_same_at_every_cut, Said},
         Declared,
     };
@@ -1419,6 +1420,75 @@ mod json_answer_tests {
             let said = read_at_every_cut(&format, output);
             assert_eq!(said.reasoning, "");
             assert_eq!(said.content, "plan{\"a\":\"<|content_thinking|>\"}");
+        }
+    }
+
+    #[test]
+    fn a_text_handed_on_keeps_a_spelling_quoted_in_a_calls_arguments() {
+        // Two readers in a row under the option: the first takes the thought and hands on its
+        // content, the second reads the call. A spelling quoted inside the call's arguments is
+        // the arguments' text for both, as for the table: the first reader opens no thought at a
+        // quoted opener and ends no message at a quoted close.
+        let answer = |format: Format, pieces: &[&str]| {
+            let prompt = format.unprompted(&pieces.concat());
+            drive(
+                &mut Engine::new(format, Declared::default()).reads_json_answer(),
+                &prompt,
+                pieces,
+            )
+        };
+        for (format, opener) in [(inkling as fn() -> Format, ""), (inkling2, PROMPT)] {
+            for spelling in SPELLINGS {
+                // The spelling stands in the second call of the turn: each call is read anew.
+                let args = format!("{{\"city\":\"{spelling}Paris\"}}");
+                let output = format!(
+                    "{opener}<|content_text|>{{}}<|end_message|><|message_model|>get_time{INVOKE_JSON}{{\"name\":\"get_time\",\"args\":{{}}}}<|end_message|><|message_model|>get_weather{INVOKE_JSON}{{\"name\":\"get_weather\",\"args\":{args}}}<|end_message|>"
+                );
+                let handed = the_same_at_every_cut(
+                    |pieces| answer(format().without_calls_as_written(), pieces),
+                    &output,
+                );
+                assert_eq!(handed.reasoning, "", "{spelling}");
+                assert_eq!(handed.content, output, "{spelling}");
+                let events = answer(format().without_reasoning(), &[&handed.content]);
+                let read = said(&events);
+                assert_eq!(read.content, "{}", "{spelling}");
+                assert_eq!(
+                    read.calls,
+                    [
+                        ("get_time".to_string(), "{}".to_string()),
+                        ("get_weather".to_string(), args)
+                    ],
+                    "{spelling}"
+                );
+                assert_eq!(malformed(&events), [], "{spelling}: {events:?}");
+            }
+            // The quote state follows the bytes of the value alone, as in the table: a quote in
+            // the name ahead of the marker, in a header that never reaches it or behind the
+            // object moves nothing, and the first reader still takes the next message's thought.
+            let object = "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}";
+            for call in [
+                format!("get\"weather{INVOKE_JSON}{object}"),
+                "say \"hi".to_string(),
+                format!("get_weather{INVOKE_JSON}{object} x\"y"),
+            ] {
+                let output = format!(
+                    "{call}<|end_message|>{PROMPT}<|content_thinking|>Hm.<|content_text|>after"
+                );
+                let table = said(&answer(format(), &[&output]));
+                assert_eq!(table.reasoning, "Hm.", "{call}");
+                let handed = the_same_at_every_cut(
+                    |pieces| answer(format().without_calls_as_written(), pieces),
+                    &output,
+                );
+                assert_eq!(handed.reasoning, table.reasoning, "{call}");
+                let read = said(&answer(format().without_reasoning(), &[&handed.content]));
+                assert_eq!(
+                    (read.content, read.calls),
+                    (table.content, table.calls),
+                    "{call}"
+                );
+            }
         }
     }
 }

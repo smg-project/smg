@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn a_lease_above_the_stores_term_is_refused_and_one_below_is_kept() {
     let store = MemoryStore::new();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let now = Instant::now();
     let gateway = GatewayId(1);
     leases.set_term(3);
@@ -60,7 +60,7 @@ const NONE: [u64; 0] = [];
 fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
     let store = MemoryStore::new();
     let a = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     let world = store.snapshot();
     let decided = |term: u64| {
@@ -117,7 +117,7 @@ fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
 fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
     let store = MemoryStore::new();
     let a = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(3);
     let record = LeaseRecord {
@@ -147,7 +147,7 @@ fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
 #[test]
 fn a_restore_that_raises_the_term_starts_the_blocks_under_it() {
     let standby = MemoryStore::new();
-    let term: &dyn LeasesStore = &standby;
+    let term: &MemoryStore = &standby;
     term.set_term(3);
     let (gateway, now) = (GatewayId(1), Instant::now());
     let held = standby.issue_decided(lease(gateway, 0, 3, now), None, |_| ());
@@ -169,7 +169,7 @@ fn a_restore_that_raises_the_term_starts_the_blocks_under_it() {
 fn an_issue_ends_two_leases_past_their_dispatch_deadline_at_most() {
     let store = MemoryStore::new();
     let a = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, t0) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let id = |counter: u64| LeaseId(1 << 32 | counter);
@@ -203,7 +203,7 @@ fn an_issue_ends_two_leases_past_their_dispatch_deadline_at_most() {
 fn an_issue_steps_over_four_places_of_the_deadline_queue_at_most() {
     let store = MemoryStore::new();
     let a = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, t0) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     // Seven leases at the start; the first six leave at their gateway's
@@ -228,7 +228,7 @@ fn an_issue_steps_over_four_places_of_the_deadline_queue_at_most() {
 fn a_lease_that_left_or_was_dispatched_leaves_the_deadline_queue_at_the_next_issues() {
     let store = MemoryStore::new();
     let a = ready(&store, "http://a:1");
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, t0) = (GatewayId(1), Instant::now());
     let id = |counter: u64| LeaseId(1 << 32 | counter);
     leases.set_term(1);
@@ -262,7 +262,7 @@ fn a_lease_that_left_or_was_dispatched_leaves_the_deadline_queue_at_the_next_iss
 #[test]
 fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_filed_in() {
     let store = MemoryStore::new();
-    let leases: &dyn LeasesStore = &store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     // Filed with deadlines of five, one and three seconds, in that order.

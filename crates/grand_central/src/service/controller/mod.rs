@@ -92,6 +92,10 @@ use tonic::transport::{server::TcpIncoming, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
+// The vetoes one gateway holds at most, for a link: it holds the bound at
+// its own door, so no hello of its lists more.
+#[cfg(feature = "client")]
+pub(crate) use self::gateways::VETOES_MAX;
 // The Decide call's two bounds, for the reference client: it holds them at
 // its own door and reads no second copy.
 #[cfg(feature = "client")]
@@ -118,7 +122,7 @@ use self::{
 use crate::{
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
-    store::{MemoryStore, WorkersStore},
+    store::MemoryStore,
     worker_host::{KvFeed, KvTables, Members, Objects},
 };
 
@@ -387,11 +391,12 @@ impl Controller {
     /// connect. A policy document names the stages `catalog` holds: the
     /// stock build's and the ones the host added. One that needs the
     /// lifecycle's calls ([`crate::stages::Lifecycle::needs_lifecycle`]) is
-    /// refused as not in this build: the controller makes the membership call,
-    /// and a stage hears a lease's issue, its dispatch, completion and release
-    /// at its gateway's word and its end at the dispatch deadline or where its
-    /// answer does not leave here, and not yet the end of a lease whose gateway
-    /// was let go.
+    /// served: the controller makes the membership call, and a stage hears a
+    /// lease's issue, its dispatch, completion and release at its gateway's
+    /// word, and its end at the dispatch deadline, where its answer does not
+    /// leave here and where its gateway is let go. One whose sessions rule
+    /// keeps a pair's side from its profile is refused: the controller tells
+    /// a lease's words off its file, which keeps no word of a pair's side.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -406,10 +411,12 @@ impl Controller {
         );
         // The store makes the membership call. A served decision tells a
         // stage of its lease, a gateway's frame of the lease's dispatch,
-        // completion or release, and the dispatch deadline or an answer
-        // that does not leave of its end; no line tells one of a lease
-        // that left with its gateway yet: a stage that needs the calls is
-        // refused by name, never run on state half kept.
+        // completion or release, and the dispatch deadline, an answer that
+        // does not leave or the gateway's own end of the lease's end: a
+        // stage that needs the calls hears every one. Each word is told off
+        // the file of leases, which keeps no word of a pair's side: the
+        // catalog says so, and a sessions rule that keeps a pair's side
+        // from its profile stays refused by name.
         let catalog = Arc::new(catalog.without_lifecycle());
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {
@@ -490,9 +497,20 @@ impl Controller {
         let (standing, stood) = watch::channel(ElectionObservation::default());
         let steps = stood.clone();
         let journal = replication::journaled(&config.election.lease, config.decide_shards);
+        // The key of the workers this replica's discovery finds, where its
+        // start gave one: every replica holds it by its own start, so the
+        // object of a found row takes it whichever replica found the row.
+        #[cfg(feature = "discovery")]
+        let found = config
+            .discovery
+            .as_ref()
+            .and_then(DiscoverySettings::worker_key);
+        #[cfg(not(feature = "discovery"))]
+        let found = None;
         let workers = Arc::new(worker_objects::WorkerObjects::stating(
             Arc::clone(&journal.0),
             config.worker_overload,
+            found,
         ));
         let kv_feed = KvFeed::new(workers.holder());
         // The engine reads the index the feed's streams write: the store is

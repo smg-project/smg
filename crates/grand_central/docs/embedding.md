@@ -209,13 +209,13 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 
 ### A host that files leases itself
 
-- A host that files pairs directly through `LeasesStore::issue_pair` can set the decode side to `LeaseState::Chosen`.
+- A host that files pairs directly through `MemoryStore::issue_pair` can set the decode side to `LeaseState::Chosen`.
 - The side keeps the pick's decode targets without booking a worker or starting a dispatch deadline.
 - A side still chosen leaves the store when its prefill ends.
 - Once the prefill is dispatched, `store.issue_decode(gateway, id, decode, now)` can replace that choice once, while the prefill is held.
 - It books the new first target and gives the decode five seconds to dispatch.
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
-- `LeasesStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
+- `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
 
 `issue_decode` refuses with a reason:
 
@@ -331,9 +331,9 @@ The lists below take the rows in that order.
 
 ### Feeding the store and the cache index
 
-- An embedded host can implement or use the store's ingress traits for health and leases.
+- An embedded host can use the store's own entries for health and leases.
 - One that keeps no worker objects writes a row as a decided change (`MemoryStore::follow`). Its own write hands that call the default place, `Position::default()`. A journaled store journals that write only under a term it took.
-- That host reads no row of the store: it keeps the rows it handed the store. `WorkersStore` gives it the epoch of the store's last write, and holds no write.
+- That host reads no row of the store: it keeps the rows it handed the store. `MemoryStore::epoch` gives it the epoch of the store's last write.
 - It feeds cache events through the worker host, under the `worker-host` feature.
 - It hands the holder of its worker objects the KV tables (`worker_host::KvTables`, `Objects::with_kv_tables`). `worker_host::KvHost` over that holder gives each event subscription its row.
 - The holder makes a row's lane where it states the row's facts, and retires it where the row leaves. A row has a lane under its first model, while its signals ask for events.

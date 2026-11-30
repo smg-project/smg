@@ -97,7 +97,7 @@ fn a_prefill_whose_encoders_are_on_other_wires_is_not_the_pairs() {
 fn a_gap_is_named_by_the_encoders_on_the_requests_wires() {
     let processes = |references: bool| EncoderFacts {
         class: 1,
-        pushes: false,
+        handoff: EncodeHandoff::Rendezvous,
         references,
     };
     let mut bed = Bed::new();

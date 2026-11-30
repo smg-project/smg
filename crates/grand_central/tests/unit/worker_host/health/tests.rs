@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     store::{
         membership::life, HealthPolicy, Registrant, WorkerFacts, WorkerPatch,
-        WorkerStatus as RowStatus, WorkersStore,
+        WorkerStatus as RowStatus,
     },
     worker_host::{object, objects::tests::lay_standing, Members, SoleLead},
 };

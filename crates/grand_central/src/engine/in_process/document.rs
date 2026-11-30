@@ -50,7 +50,7 @@ use crate::{
         },
         framework::{ShadowRows, Stood, SHADOWS},
         sticky_sessions::SessionVerdict,
-        view::{fingerprint, FixedFacts, Phase, WorkerId},
+        view::{fingerprint, FixedFacts, WorkerId},
     },
     stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
@@ -211,6 +211,23 @@ impl InForce {
         hears.intersects(EventSet::LEASE)
     }
 
+    /// Whether the document takes a word on the lease of a pair's first
+    /// pick, of a request that states a session key where `keyed`. A stage
+    /// or a count of sends that takes one takes it of every pick. Where
+    /// the session table alone takes one, it takes it of a keyed pair's:
+    /// the table has no word for either side of a pair that states no
+    /// key, and passes its dispatch by. Such a pair costs no lease there,
+    /// as a single request's pick the table has no word for costs none
+    /// ([`Self::hears_leases_of`]). The request's key is asked and not
+    /// the pick's two verdicts: a keyed pair under a binding that states
+    /// no rule keeps a lease the table has no use for, and no pair's
+    /// decision is read ahead of its issue.
+    #[inline]
+    pub(super) fn hears_leases_of_pair(&self, keyed: bool) -> bool {
+        self.hears_beside_table.intersects(EventSet::LEASE)
+            || (keyed && self.hears.intersects(EventSet::LEASE))
+    }
+
     /// The label of the profile at `position` in the document, and the
     /// empty label where the document holds no profile there
     /// ([`Loaded::label_at`]).
@@ -260,20 +277,19 @@ impl InForce {
     }
 
     /// `decision` pushed onto the document's ring as the decision of the
-    /// request `id` names, taken at `at`. It is kept under the binding a
-    /// request of `asked`'s model at its phase matches, and with what a
+    /// request `id` names, taken at `at`. It is kept under `binding`, the
+    /// position of the binding its request resolved to, and with what a
     /// single's shadow said. The document states its own number for the
     /// push, so no push of its own starts the ring over, and it holds the
     /// lock for that one push.
     pub(super) fn keep_sample(
         &self,
         id: &[u8],
-        asked: (&str, Phase),
+        binding: Option<u32>,
         at: Instant,
         decision: &Decision,
         shadow: Option<Shadowed>,
     ) {
-        let binding = self.spec.engine().binding_position(asked.0, asked.1);
         let taken = (at, GatewayId::LOCAL, id);
         let mut kept = self.kept.lock();
         kept.push(self.applied, binding, taken, decision, shadow, [None; 2]);

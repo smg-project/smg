@@ -23,7 +23,7 @@ use crate::{
         membership::{self, FactPastBound},
         pairing::PairingDescriptor,
         HealthPolicy, MembershipChange, MemoryStore, Position, Registrant, Signals, WorkerFacts,
-        WorkerPatch, WorkerRow, WorkerStatus, WorkersStore,
+        WorkerPatch, WorkerRow, WorkerStatus,
     },
     worker_host::{kv_tables::indexed_under, Members, Objects},
 };
@@ -58,7 +58,7 @@ macro_rules! over_the_table {
         }
 
         fn connect(&self, id: WorkerId, revision: u64) {
-            let standing = self.$store.get(id).map(|row| row.status);
+            let standing = self.$store.row(id).map(|row| row.status);
             if !matches!(standing, Some(WorkerStatus::Draining | WorkerStatus::Ready)) {
                 self.$store.set_status(id, WorkerStatus::Ready, revision);
             }
@@ -71,7 +71,7 @@ macro_rules! over_the_table {
         }
 
         fn row(&self, id: WorkerId) -> Option<WorkerRow> {
-            self.$store.get(id)
+            self.$store.row(id)
         }
 
         fn row_under(&self, url: &str) -> Option<WorkerRow> {
@@ -1023,7 +1023,7 @@ mod decided {
                 new: row.id
             })
         );
-        assert_eq!(store.get(old.id), None);
+        assert_eq!(store.row(old.id), None);
         assert!(!row.facts.vision);
         assert_eq!(row.status, WorkerStatus::Ready, "handed on by the store");
 

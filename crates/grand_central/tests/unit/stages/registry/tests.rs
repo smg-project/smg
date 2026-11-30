@@ -205,14 +205,6 @@ fn kept_catalog() -> StageRegistry {
     catalog
 }
 
-/// The refusal of a stage that needs the lifecycle's calls, by its field.
-fn lacks_lifecycle(path: &str) -> SpecError {
-    SpecError::NotInBuild {
-        path: path.to_string(),
-        what: "the lifecycle this stage needs",
-    }
-}
-
 /// A document of one profile, `p`, written as JSON.
 fn spec(profile: &str) -> PolicySpec {
     serde_json::from_str(&format!(
@@ -262,39 +254,34 @@ fn pick_of(profile: &str) -> Option<WorkerId> {
     pick(&engine)
 }
 
+/// A host whose leases are on file builds a stage that needs the
+/// lifecycle's calls, a scorer or a picker, as a host that holds its
+/// decisions does: it makes each of them.
 #[test]
-fn a_stage_that_needs_the_lifecycle_is_refused_where_the_host_makes_no_call() {
-    let unserved = kept_catalog().without_lifecycle();
-    for (profile, path) in [
-        (
-            r#"{"score":["kept"],"pick":"best"}"#,
-            "profiles.p.score[0].kept",
-        ),
-        (
-            r#"{"score":["high-id",{"kept":{"weight":2}}],"pick":"best"}"#,
-            "profiles.p.score[1].kept",
-        ),
-        (
-            r#"{"score":["high-id"],"pick":"kept-pick"}"#,
-            "profiles.p.pick",
-        ),
+fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file() {
+    let on_file = kept_catalog().without_lifecycle();
+    for profile in [
+        r#"{"score":["kept"],"pick":"best"}"#,
+        r#"{"score":["high-id",{"kept":{"weight":2}}],"pick":"best"}"#,
+        r#"{"score":["high-id"],"pick":"kept-pick"}"#,
     ] {
-        let refused = spec(profile).validate_in(&unserved, &[]).err();
-        assert_eq!(refused, Some(lacks_lifecycle(path)), "{profile}");
+        let engine = spec(profile)
+            .validate_in(&on_file, &[])
+            .expect("that host makes the calls too");
+        assert!(engine.needs_lifecycle(), "{profile}");
     }
-    // A shape error the walk meets later outranks it, as it outranks
-    // any thing a build lacks.
+    // A shape error is refused there as in any build.
     let shape = spec(r#"{"score":["kept"],"pick":"manual"}"#)
-        .validate_in(&unserved, &[])
+        .validate_in(&on_file, &[])
         .err();
     assert!(
         matches!(&shape, Some(SpecError::PickerRunsNoScorer { .. })),
         "{shape:?}"
     );
-    // The host's word refuses no other stage, its own or a built-in.
+    // A document none of whose stages needs the calls says so.
     let engine =
         spec(r#"{"filter":["odd-ids"],"score":["high-id","least-requests"],"pick":"worst"}"#)
-            .validate_in(&unserved, &[])
+            .validate_in(&on_file, &[])
             .expect("no stage of the document needs the calls");
     assert!(!engine.needs_lifecycle());
 }

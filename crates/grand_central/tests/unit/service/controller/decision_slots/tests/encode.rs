@@ -15,9 +15,7 @@ use crate::{
     },
     service::proto::{self, busy::Reason, decision::Outcome},
     stages::registry::StageRegistry,
-    store::{
-        EncodeHandoff, EncodeOffer, GatewayId, LeasesStore, MemoryStore, Reachability, WorkerFacts,
-    },
+    store::{EncodeHandoff, EncodeOffer, GatewayId, MemoryStore, Reachability, WorkerFacts},
     worker_host::{Members, Objects},
 };
 
@@ -118,6 +116,7 @@ pub(crate) fn member_stating(
             consumer: role == Role::Prefill,
             connector: Some("a".to_owned()),
             references: false,
+            contract: None,
         },
         _ => EncodeOffer::default(),
     };

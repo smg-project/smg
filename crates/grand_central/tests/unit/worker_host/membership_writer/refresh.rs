@@ -395,6 +395,62 @@ fn a_refresh_keeps_the_rows_word_of_a_fact_its_object_holds_narrower() {
     );
 }
 
+/// A row's own object states the context window its labels name, on its
+/// cards. A refresh moves no window, so the row's stands on both sides of
+/// the door's compare: a gRPC row that holds a fact its object holds
+/// narrower, and a window other than the one its labels name, still takes
+/// a refresh of its labels and keeps its window.
+#[test]
+fn a_refresh_keeps_the_rows_window_where_its_labels_name_another() {
+    let (store, door) = door();
+    let mut narrower = WorkerFacts {
+        wire_modes: WireModes::GRPC,
+        models: vec!["m".to_owned()],
+        labels: [
+            ("tier".to_owned(), "gold".to_owned()),
+            ("context_length".to_owned(), "8192".to_owned()),
+        ]
+        .into(),
+        // A part of a second and a threshold of zero: the row's object
+        // holds whole seconds and a threshold of one.
+        health: HealthPolicy {
+            failure_threshold: 0,
+            success_threshold: 0,
+            check_interval_ms: 2_500,
+            timeout_ms: 1_500,
+            probes: true,
+        },
+        ..stated()
+    };
+    narrower.demand_facts.window = 4_096;
+    let laid = door.found(&Registrant::Control, Precondition::Absent, URL, &|_| {
+        narrower.clone()
+    });
+    assert!(laid.is_ok(), "{laid:?}");
+    let row = store.by_key(URL).expect("the registered row");
+    assert_eq!(row.facts.demand_facts.window, 4_096);
+    let first = crate::worker_host::object(&row);
+
+    // The row under another tier, its window label as it was.
+    let silver = WorkerRow {
+        facts: WorkerFacts {
+            labels: [
+                ("tier".to_owned(), "silver".to_owned()),
+                ("context_length".to_owned(), "8192".to_owned()),
+            ]
+            .into(),
+            ..row.facts.clone()
+        },
+        ..row.clone()
+    };
+    let built = crate::worker_host::object(&silver);
+    let wrote = door.refreshed(standing(&row), &built, &first);
+    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(row.id)));
+    let moved = store.by_key(URL).expect("the refreshed row");
+    assert_eq!(moved.facts, silver.facts);
+    assert_eq!(moved.facts.demand_facts.window, 4_096);
+}
+
 /// A row may state a threshold of zero, which its object holds as one. A
 /// worker that states the zero states the row itself, and one rebuilt from
 /// the row states the object's one. A refresh takes each under another

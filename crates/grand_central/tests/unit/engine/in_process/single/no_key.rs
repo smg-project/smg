@@ -109,13 +109,14 @@ fn a_request_with_no_key_is_decided_by_one_pick_with_none_made() {
     assert!(picked.iter().all(|&picks| picks > 0), "{picked:?}");
 }
 
-/// The pick is one draw over the list. A draw that lands on a worker that
-/// is not ready picks nobody: the request is made and takes the whole
-/// pass, which draws among the workers its filters keep. Neither road
-/// names the worker that is not ready, and every ready worker is named
-/// over a run.
+/// The pick is the `random` picker's draws over the list. A draw that
+/// lands on a worker that is not ready is made again, eight draws at most,
+/// so with one worker of eight not ready nearly every request is answered
+/// a place with none made. A request whose draws all landed on that worker
+/// is made and takes the whole pass. Neither road names the worker that is
+/// not ready, and every ready worker is named over a run.
 #[test]
-fn a_draw_that_lands_on_a_worker_not_ready_leaves_the_whole_pass() {
+fn a_draw_that_lands_on_a_worker_not_ready_is_made_again() {
     let engine = preset("manual");
     let list = pool(8);
     list[3].set_status(WorkerStatus::NotReady);
@@ -134,11 +135,48 @@ fn a_draw_that_lands_on_a_worker_not_ready_leaves_the_whole_pass() {
         picked[place] += 1;
         assert_eq!(says.asked.get(), round, "asked once a decision");
     }
-    assert!(whole > 0, "a draw lands on the worker that is not ready");
+    // One draw alone lands on that worker 64 times of 512.
+    assert!(whole < 8, "{whole} requests took the whole pass");
     assert_eq!(says.asks.made.get(), whole, "made for the whole pass alone");
     assert_eq!(picked[3], 0, "a worker that is not ready is not picked");
     let ready = picked.iter().enumerate().filter(|&(at, _)| at != 3);
     assert!(ready.clone().all(|(_, &picks)| picks > 0), "{picked:?}");
+}
+
+/// Draws that all land on workers that are not ready pick nobody: the
+/// request is made and takes the whole pass, which draws among the workers
+/// its filters keep. Its answer is the one the whole pass gives the same
+/// request from a maker that does not say, field for field. With one
+/// worker of 64 ready most requests go so, and both roads name that worker
+/// alone.
+#[test]
+fn draws_that_all_miss_leave_the_request_to_the_whole_pass() {
+    let engine = preset("manual");
+    let list = pool(64);
+    for worker in list.iter().skip(1) {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let says = Says::of(request(), &members, false);
+    let asks = Asks::of(request(), Some(&members));
+    let silent = decided(&engine, &asks).decision;
+    let (mut alone, mut whole) = (0, 0);
+    for round in 1..=256 {
+        let place = match answered_to(&engine, &says) {
+            Decided::Alone(pick) => {
+                alone += 1;
+                pick.place
+            }
+            Decided::Whole(decided, _) => {
+                whole += 1;
+                assert_eq!(decided.decision, silent, "round {round}: the whole pass's");
+                placing(&decided).0
+            }
+        };
+        assert_eq!(place, 0, "round {round}: the one ready worker");
+    }
+    assert!(alone > 0 && whole > 0, "{alone} places, {whole} whole");
+    assert_eq!(says.asks.made.get(), whole, "made for the whole pass alone");
 }
 
 /// Over a list no worker of which is ready every draw picks nobody: each
@@ -154,9 +192,9 @@ fn a_list_with_nobody_ready_takes_the_whole_pass() {
     let members = PublishedList::new(Arc::clone(&list));
     let says = Says::of(request(), &members, false);
     let asks = Asks::of(request(), Some(&members));
-    let silent = decided(&engine, &asks).decision.pick().is_some();
+    let silent = decided(&engine, &asks).decision;
     for round in 1..=16 {
-        let said = decided_for(&engine, &says).decision.pick().is_some();
+        let said = decided_for(&engine, &says).decision;
         assert_eq!(said, silent, "round {round}: as a maker that does not say");
         assert_eq!((says.asked.get(), says.asks.made.get()), (round, round));
     }

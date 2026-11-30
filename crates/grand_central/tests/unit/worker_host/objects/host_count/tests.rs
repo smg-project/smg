@@ -6,8 +6,8 @@ use super::*;
 use crate::{
     engine::view::{Identity, RequestFacts, SessionCountedUnder},
     store::{
-        GatewayId, LeaseRecord, LeaseState, LeasesStore, MemoryStore, PickRecord, Registrant,
-        WorkerFacts, WorkerPatch,
+        GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord, Registrant, WorkerFacts,
+        WorkerPatch,
     },
     tracking::lease::{Lease, LeaseId, Outcome, TransportClass},
     worker_host::{objects::tests::lay_standing, Members},

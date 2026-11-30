@@ -161,5 +161,5 @@ pub(crate) use self::{
         read_by_alias, reading, reasoning_open, reasoning_open_for, set_aside_by_the_registry,
         table_label_read, tables_by_alias, ByAlias, PromptReplay, Reading,
     },
-    reader::{assign_for, engine_finish, finished, Assignment, Delta, Reader},
+    reader::{asked, assign_for, engine_finish, finished, handing_on, Assignment, Delta, Reader},
 };

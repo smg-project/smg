@@ -66,7 +66,7 @@ fn a_decision_in_flight_across_a_gain_holds_the_vetoed_worker_back() {
     // worker serves the new model.
     let held = store.snapshot();
     for worker in [beside, vetoed] {
-        let mut facts = store.get(worker).expect("the row").facts;
+        let mut facts = store.row(worker).expect("the row").facts;
         facts.models.push(ADDED.to_owned());
         let written = objects.upsert(&store, facts, Registrant::Control);
         assert_eq!(written.expect("the store takes the write").id(), worker);
@@ -87,7 +87,7 @@ fn a_decision_inside_a_write_that_takes_a_model_off_holds_the_vetoed_worker_back
     store.gateway_veto(GATEWAY, vetoed, Some(now + Duration::from_secs(60)));
     // The store's half of the write alone: the registry keeps the object
     // that serves the model until the holder's put.
-    let mut facts = store.get(vetoed).expect("the row").facts;
+    let mut facts = store.row(vetoed).expect("the row").facts;
     facts.models = vec![ADDED.to_owned()];
     assert_eq!(store.upsert(facts).id(), vetoed);
     let named = answered(&store, &store.snapshot(), &objects, MODEL, now);
@@ -178,7 +178,7 @@ fn a_named_ask_counts_past_a_vetoed_worker_removed_before_any_world_listed_it() 
         };
         let written = objects.upsert(store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
-        let row = store.get(id).expect("the row");
+        let row = store.row(id).expect("the row");
         objects.connect_row(store, id, row.revision);
         (key, id)
     };
@@ -243,7 +243,7 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     };
     let written = objects.upsert(&store, facts, Registrant::Control);
     let late = written.expect("the store takes the write").id();
-    let row = store.get(late).expect("the row");
+    let row = store.row(late).expect("the row");
     objects.connect_row(&store, late, row.revision);
     let now = Instant::now();
     store.gateway_veto(GATEWAY, late, Some(now + Duration::from_secs(60)));

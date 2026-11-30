@@ -14,11 +14,11 @@ use crate::{
         controller::{
             config::tests::valid,
             worker_objects::{tests::engine, WorkerObjects},
-            Controller, Error as BindError,
+            Controller,
         },
         elector::{ElectError, ElectionSettings, Elector},
     },
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerRow, WorkersStore},
+    store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
 };
 
 impl Discovery {
@@ -254,29 +254,128 @@ async fn a_leading_controller_registers_what_its_source_names_and_removes_what_i
     Ok(())
 }
 
-/// The replica keeps no key of a worker it finds yet, so a controller that
-/// is configured with one does not start: the key is not dropped in silence.
+/// An HTTP engine that asks for a key, serving `model`: its health route
+/// answers any caller, as an engine's does, and every other route answers
+/// a caller that sends [`KEY`] alone. Beside its address: a read of how
+/// many calls it has refused, and its task.
+async fn keyed_engine(model: &'static str) -> (String, impl Fn() -> usize, JoinSet<()>) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use axum::{
+        extract::Request,
+        http::{header::AUTHORIZATION, StatusCode},
+        response::IntoResponse,
+        Json, Router,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+    let listener = listener.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let refused = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&refused);
+    let routes = Router::new().fallback(move |request: Request| {
+        let counted = Arc::clone(&counted);
+        async move {
+            let path = request.uri().path();
+            if path == "/health" {
+                return StatusCode::OK.into_response();
+            }
+            let sent = request.headers().get(AUTHORIZATION);
+            if sent.map(|sent| sent.as_bytes()) != Some(format!("Bearer {KEY}").as_bytes()) {
+                counted.fetch_add(1, Relaxed);
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            if path == "/v1/models" {
+                let served = json!({ "id": model, "object": "model", "owned_by": "vllm" });
+                return Json(json!({ "object": "list", "data": [served] })).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    });
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+    let refused = move || refused.load(Relaxed);
+    (format!("http://{addr}"), refused, task)
+}
+
+/// A controller started with a worker key calls the worker its source
+/// names with it. The engine asks for the key on every route but its
+/// health route, and refuses no call: the registration reads its model,
+/// the row stands, made by the provider `discovery`, and the row's object
+/// holds the key for the calls behind the registration. No row holds it.
 #[tokio::test]
-async fn a_configured_worker_key_is_refused_at_the_bind() -> Result<(), Box<dyn Error>> {
+async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
+) -> Result<(), Box<dyn Error>> {
+    let (url, refused, _engine) = keyed_engine("served").await;
     let file = ManifestFile(tempfile::tempdir()?);
-    file.publish(&[WORKER])?;
+    file.publish(&[url.as_str()])?;
     let mut config = valid();
     config.discovery = Some(DiscoverySettings::new(
         file.settings(),
         None,
         Some(Credential::for_test(KEY)),
     )?);
-    let refused = Controller::bind(config).await.err();
+    let controller = Controller::bind(config).await?;
+    let store = controller.store();
+    let objects = controller.workers.holder();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let found = until(SERVED, || store.by_key(&url)).await;
+        let _ = stop.send(());
+        found
+    };
+    let (served, found) = tokio::join!(serve, passes);
+    served?;
+    let row = found.expect("the leader registered the keyed engine's worker");
     assert!(
-        matches!(
-            &refused,
-            Some(BindError::Config(ConfigError::DiscoveryFlag {
-                flag: "--api-key",
-                ..
-            }))
-        ),
-        "{refused:?}"
+        matches!(&row.maker, Registrant::Provider(by) if by.provider() == "discovery"),
+        "{:?}",
+        row.maker
     );
+    assert_eq!(row.facts.models, ["served"]);
+    assert_eq!(refused(), 0, "a call went out with no key");
+    let object = objects.registry().get_by_url(&row.facts.key);
+    let object = object.expect("the found row's object");
+    assert_eq!(object.api_key().map(String::as_str), Some(KEY));
+    assert!(!format!("{row:?}").contains(KEY), "the row holds the key");
+    Ok(())
+}
+
+/// The same engine before a controller started with no worker key: it
+/// refuses the registration's reads, and no row is written.
+#[tokio::test]
+async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
+) -> Result<(), Box<dyn Error>> {
+    let (url, refused, _engine) = keyed_engine("served").await;
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let controller = Controller::bind(config).await?;
+    let store = controller.store();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let asked = until(SERVED, || (refused() > 0).then_some(())).await;
+        // The registration's later reads are refused as its first was.
+        time::sleep(PASS).await;
+        let row = store.by_key(&url);
+        let _ = stop.send(());
+        (asked, row)
+    };
+    let (served, (asked, row)) = tokio::join!(serve, passes);
+    served?;
+    assert!(asked.is_some(), "the engine refused no call");
+    assert!(row.is_none(), "a row stands for the worker: {row:?}");
     Ok(())
 }
 

@@ -1316,7 +1316,7 @@ fn a_named_encode_requests_items_are_lent_the_ring_their_request_states() {
 
     // Items handed as one, over encoders that push.
     let pushing = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         ..PLAIN
     }; 8];
     let as_one = EncodeItems {

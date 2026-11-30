@@ -46,6 +46,7 @@ fn push(role: Role, connector: &str) -> EncodeOffer {
         consumer: role == Role::Prefill,
         connector: Some(connector.to_string()),
         references: false,
+        contract: None,
     }
 }
 
@@ -67,16 +68,18 @@ fn rendezvous() -> EncodeOffer {
 fn pushes(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         references: false,
     }
 }
 
-/// What the encode side reads of an encoder of `class` that states none.
+/// What the encode side reads of an encoder of `class` that states a
+/// rendezvous.
 fn meets(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
-        ..EncoderFacts::default()
+        handoff: EncodeHandoff::Rendezvous,
+        references: false,
     }
 }
 
@@ -122,7 +125,8 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
         references: true,
         ..pushes(1)
     };
-    assert_eq!(columns.facts(), [pushes(1), meets(2), references, meets(0)]);
+    let unstated = EncoderFacts::default();
+    assert_eq!(columns.facts(), [pushes(1), meets(2), references, unstated]);
     // Each prefill names the class of its own end: the rendezvous of its
     // runtime, then the push on its connector. A rendezvous under a runtime
     // no encoder states names none, and neither does a prefill that states
@@ -225,7 +229,7 @@ fn an_encoder_keeps_the_class_of_its_end_where_no_prefill_is_lent() {
 
 /// A generation asked for its encode columns once the objects of workers
 /// it lends were replaced reads no row for those workers: each states no
-/// end at its place, an encoder of class `0` that states no push and a
+/// end at its place, an encoder of class `0` that states no form and a
 /// prefill no encoder hands to. The workers that stand are classed as
 /// their rows say.
 #[test]
@@ -251,7 +255,7 @@ fn a_lent_worker_whose_object_was_replaced_states_no_end() {
     }
 
     let stale = replica.objects.encode_columns(&before);
-    assert_eq!(stale.facts(), [meets(0), pushes(1)]);
+    assert_eq!(stale.facts(), [EncoderFacts::default(), pushes(1)]);
     assert_eq!(stale.prefill_classes(), [0, 1]);
     let after = replica.generation();
     let fresh = replica.objects.encode_columns(&after);

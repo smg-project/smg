@@ -25,7 +25,7 @@ use crate::{
             LeaseRecord, MemoryLease, TickOutcome, TERM_CEILING,
         },
     },
-    store::{LeasesStore, MemoryStore, Position},
+    store::{MemoryStore, Position},
 };
 
 mod followed_term;

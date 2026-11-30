@@ -5,8 +5,9 @@
 //! reads offers into encode classes is the engine's
 //! ([`EncodeClasses`](crate::engine::EncodeClasses)).
 //!
-//! A connector is free text. The store's door normalizes it once a write
-//! ([`EncodeOffer::normalized`]), so a blank one states no connector.
+//! A connector is free text, and so is a contract. The store's door
+//! normalizes both once a write ([`EncodeOffer::normalized`]), so a blank
+//! one states none.
 
 use super::pairing::normalize;
 
@@ -21,6 +22,9 @@ pub enum EncodeHandoff {
     Push,
     /// The encoder and the prefill meet at a rendezvous.
     Rendezvous,
+    /// The encoder hands the prefill a prepared input, under a contract the
+    /// two state alike ([`EncodeOffer::contract`]).
+    PreparedInput,
 }
 
 /// A worker's end of the encode handoff, as its registration states it. The
@@ -40,16 +44,21 @@ pub struct EncodeOffer {
     pub connector: Option<String>,
     /// The worker, an encoder, processes an item's references itself.
     pub references: bool,
+    /// The contract the worker states for a prepared input: any text its
+    /// host composes, compared whole and never parsed. Read under a
+    /// prepared input alone, where a worker that states none states no end.
+    pub contract: Option<String>,
 }
 
 impl EncodeOffer {
-    /// The offer as the rule reads it: a blank connector dropped and a name
-    /// read past the blanks around it, by the one function that normalizes
-    /// a pairing descriptor's values. The store's door makes a worker's
-    /// offer so, once a write.
+    /// The offer as the rule reads it: a blank connector or contract
+    /// dropped and each read past the blanks around it, by the one function
+    /// that normalizes a pairing descriptor's values. The store's door
+    /// makes a worker's offer so, once a write.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         normalize(&mut self.connector);
+        normalize(&mut self.contract);
         self
     }
 }

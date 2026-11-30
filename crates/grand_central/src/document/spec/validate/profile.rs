@@ -955,7 +955,6 @@ pub(super) fn check_profile(
             reason: "a profile name of at least one character",
         });
     }
-    let catalog = from.catalog;
     let gates = gates_of(p, view);
     let at = At::new(format!("profiles.{name}"));
     at.nonzero("sent_ttl_ms", p.sent_ttl_ms)?;
@@ -1111,23 +1110,6 @@ pub(super) fn check_profile(
     let by_key = plain_ring
         && p.score.len() == 1
         && matches!(&p.pick, PickSpec::Name(picker) if picker == "best");
-    // A host that makes some lifecycle calls only holds no stage that needs
-    // them: it would decide on state nothing keeps. Every entry of a
-    // complete profile is built, so a scorer stands at its entry's place.
-    if complete && !catalog.makes_lifecycle_calls() {
-        let mut entries = p.score.iter().zip(&scorers).enumerate();
-        let scorer = entries.find_map(|(i, (entry, built))| {
-            let needs = built.scorer.needs_lifecycle();
-            needs.then(|| format!("{}.score[{i}].{}", at.0, entry.name()))
-        });
-        let needs = picker
-            .as_ref()
-            .is_some_and(|picker| picker.needs_lifecycle());
-        if let Some(path) = scorer.or_else(|| needs.then(|| at.field("pick"))) {
-            complete = false;
-            deferred.note(path, "the lifecycle this stage needs");
-        }
-    }
     if p.score.is_empty() && SAMPLING_PICKERS.contains(&p.pick.name()) {
         return Err(SpecError::PickerNeedsScorer {
             profile: name.to_string(),

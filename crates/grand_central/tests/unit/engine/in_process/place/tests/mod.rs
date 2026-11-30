@@ -7,6 +7,7 @@ mod lent_ring_shadows;
 mod pair;
 mod prompt_entry;
 mod request;
+mod request_match;
 mod target;
 
 use std::{
@@ -540,7 +541,14 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     let shadowed = hosted(engine_of(&document));
     assert!(kept(shadowed).contains("top_len: 0"), "nor beside a shadow");
     assert_eq!(handed(shadowed), 3, "a caller reads them behind it");
-    let books = hosted(preset("bucket"));
+    // `bucket` takes the issue. Its preset's place is one pick's, which
+    // reads no row, so `least-load` orders the rows beside it here.
+    let mut document = PolicySpec::preset("bucket").expect("a built-in preset");
+    let profile = document.profiles.get_mut("bucket");
+    let profile = profile.expect("the preset's profile");
+    profile.score.push("least-load".into());
+    document.generation = 1;
+    let books = hosted(engine_of(&document));
     assert!(kept(books).contains("top_len: 3"), "a stage is handed them");
     // A document that keeps a sample keeps a placement's decision as it
     // stands: the record names them.

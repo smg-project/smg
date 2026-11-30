@@ -219,16 +219,57 @@ bindings:
 
 Here a model whose id starts with `batch-` uses the `batch` profile. Every other model uses `chat`.
 
-A binding matches a request on two fields:
+A binding matches a request on three fields:
 
 | Field | What it takes | Default |
 |---|---|---|
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.phase` | A list of `single`, `prefill`, `decode` and `encode`. | Empty: every phase |
+| `match.prompt_tokens` | The prompt's size, from `min` to `max`. Write one bound or both. | Unset: every size |
+
+A binding takes a request when every field it states holds. The first binding that takes a request decides it, and a later one is not read. A request that no binding takes is declined, as a request for a model that no binding names is.
 
 An empty `bindings` list works with one profile. That profile then serves every model under the plan `single`.
 
-A binding holds more than its match. The sections below cover `overload`, `sessions`, `routing_key`, `shadow` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+A binding holds more than its match. The sections below cover the prompt's size, `overload`, `sessions`, `routing_key`, `shadow` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+
+### The prompt's size
+
+A binding can take requests by the size of their prompt.
+
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  long:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+  short:
+    filter: [healthy, not-tried]
+    pick: round-robin
+bindings:
+  - match: { model: "chat-*", prompt_tokens: { min: 4096 } }
+    profile: long
+  - match: { model: "chat-*" }
+    profile: short
+```
+
+Here a `chat-` request with a prompt of 4096 tokens or more uses `long`. Every other `chat-` request uses `short`.
+
+- Both bounds are inclusive. A bound left out is open: `{ min: 4096 }` has no upper bound.
+- The size is the count of the request's token ids, or the count its host states. A request of text alone is sized by its text's bytes over four. A request with no prompt has size 0.
+- A spec that states the field makes its host read the size of every request. A spec without it costs a request nothing more.
+- The engine makes a whole decision for a model whose first binding states the field. A host that asks for one pick of a picker gets none for that model.
+
+In this build a spec that states `match.prompt_tokens` is refused where it also holds one of these:
+
+| Beside the field | The refusal names |
+|---|---|
+| A binding under `pd-pair` or `epd`. | `bindings[N].plan` |
+| A binding with a `routing_key`. | `bindings[N].routing_key` |
+| A binding with `sessions`. | `bindings[N].sessions` |
+| A binding with a `shadow`. | `bindings[N].shadow` |
+| A profile with `prefix-affinity`, `warmup-slice` or `consistent-hash`. | `profiles.NAME` |
 
 ### Overload
 
@@ -281,7 +322,7 @@ A binding with no block says the defaults.
 `bindings[].sessions` configures sticky placement. The rule pins a key to a worker, and a later request of the key follows that pin where it can. Among what sends it elsewhere: the rule's cap, a filter that refuses the worker for that request, and a target entry that names another worker.
 
 - The rule runs under `single`. It also runs on the two sides of `pd-pair` and of the pair in `epd`, each side by its own session.
-- Under `pd-pair` a rule's `sides` can name the one side it covers, `prefill` or `decode`. A side it leaves out is placed by its profile alone, and the rule reads, claims and writes no pin of that side's session.
+- Under `pd-pair` and `epd` a rule's `sides` can name the one side of the pair it covers, `prefill` or `decode`. A side it leaves out is placed by its profile alone, and the rule reads, claims and writes no pin of that side's session.
 - Under `epd` it places no encode item.
 - A picker that places by session assignment runs on the pair's two sides of `epd`, and is refused on its encode side.
 - The stock controller refuses a rule that states `rule_placed: untold` under `pd-pair` and under `epd`.
@@ -296,7 +337,7 @@ A binding with no block says the defaults.
 | `inflight_cap` | 2 | Requests of one key a worker holds before the next is placed again. Above zero. 65535 means no cap. |
 | `recovery` | `original` | Which pin leads once both of a key's pins are usable again. |
 | `rule_placed` | `told` | Whether a request the rule placed alone is the profile's own. |
-| `sides` | Left out: both sides | Under `pd-pair`, the sides the rule covers: `prefill`, `decode` or both, each once. An empty list is refused. So is any list under `single` and under `epd`. |
+| `sides` | Left out: both sides | Under `pd-pair` and `epd`, the sides of the pair the rule covers: `prefill`, `decode` or both, each once. An empty list is refused. So is any list under `single`. |
 | `issue_session_id` | `false` | `true` is refused. |
 
 **The assignment.**
@@ -328,7 +369,7 @@ A binding with no block says the defaults.
 - Decisions made at the same moment for one key each read the count before the others' leases are on file. So a burst of them can pass the cap.
 - A request placed with its key counts whatever rule placed it. A pair counts on each side's worker, from that side's issue.
 - So a cap that a change sets counts the requests that stood before it.
-- A lease a host files directly counts for its key under any rule: through `LeasesStore::issue`, `issue_pair` or `restore`.
+- A lease a host files directly counts for its key under any rule: through `MemoryStore::issue`, `issue_pair` or `restore`.
 
 **When a worker leaves.** These rules hold where a store tells the session table of its workers, as a standalone controller's does.
 
@@ -489,7 +530,7 @@ A `single` binding can name a second profile, as in `shadow: next`.
 - A shadow profile's rotation takes its turn only where the shadow is asked.
 - A shadow issues no lease and tells no stage.
 - A served controller asks the shadow of a single request's binding behind its live decision.
-- A pair's sides are shadowed where a host's own process decides the pair over its two lists and issues its lease. A pair a controller serves shadows no side.
+- A pair's sides are shadowed where a host's own process decides the pair over its two lists. A pair a controller serves shadows no side.
 - A request placed with an encode side shadows no side at its first decision. One that names a worker and is answered as a pair is shadowed as a pair.
 - Use native stages, and a profile that no binding uses live.
 
@@ -544,7 +585,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | Field | What is refused | Its shape |
 |---|---|---|
 | `match.tenant` | Any value. | A tenant id. |
-| `match.priority`, `match.prompt_tokens` | Any bounds. | `min` and `max`. |
+| `match.priority` | Any bounds. | `min` and `max`. |
 | `match.header` | Any matcher. | `name` and `values`. |
 | `match.labels` | A list that is not empty. | Each label once. |
 | `canary` | Any block. | A `profile`, and exactly one of `percent` (1 to 100), `tenants` or `header`. |
@@ -650,6 +691,7 @@ Use this spec with `InProcess::decide_encode_at`. Pass the request's `EncodeItem
 
 - The encode profile can key each item by content hash.
 - A push handoff can place by one supplied key.
+- A prepared-input handoff places one item under a load bound that no field of a spec changes. A profile that places by the item's text keeps to the encoders under the bound. A request with several items is declined under `encode-items`.
 - Images and videos require a vision-capable encoder, and a request can require a vision-capable decode worker.
 - The decision writes the encoder choices to `EncodePlaced`. All choices are made before dispatch.
 

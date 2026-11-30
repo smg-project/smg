@@ -182,10 +182,10 @@ A host can add stages of its own in three ways:
 ## Not built yet
 
 - An SMG gateway that asks a standalone service for its decisions.
-- A binding that matches on a tenant, a priority, a header, a prompt size or labels.
+- A binding that matches on a tenant, a priority, a header or labels.
+- A prompt size match in a spec that also has a pair plan, a sessions rule, a routing key, a shadow, or a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
 - `canary`, `override: allowed` and `admission` on a binding.
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
-- The `bucket` scorer in the standalone service. The library runs it.
 - The `best-with-temperature` picker.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

@@ -25,7 +25,7 @@ use super::{
     facts, found::engine_of, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
     Objects, Over, Precondition, Remover, RowRevision,
 };
-use crate::store::{ProviderKeyError, Registrant, WorkersStore};
+use crate::store::{MemoryStore, ProviderKeyError, Registrant};
 
 /// The provider name used by the host's own discovery source.
 pub const DISCOVERY: &str = "discovery";
@@ -78,7 +78,7 @@ pub struct WriteWorkersToStore<G> {
     /// ([`Objects::register_keeping`]). Where the keeper's answer says so,
     /// the holder lays the address's objects again, and a lay hands each
     /// row's count to this store. No row is read from it.
-    keeping: Option<Arc<dyn WorkersStore>>,
+    keeping: Option<Arc<MemoryStore>>,
 }
 
 /// A registration that keeps credentials was asked over worker objects built
@@ -162,7 +162,7 @@ pub fn registration_into_store_keeping_credentials<H: WorkflowHost>(
     gates: RegistrationGates,
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<H::Generation>>,
-    store: Arc<dyn WorkersStore>,
+    store: Arc<MemoryStore>,
     behind: &[&'static str],
 ) -> Result<WorkflowDefinition<WorkerRegistrationWorkflowData<H>>, NoCredentials> {
     if !objects.keeps_credentials() {
@@ -184,7 +184,7 @@ fn registration_line<H: WorkflowHost>(
     gates: RegistrationGates,
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<H::Generation>>,
-    keeping: Option<Arc<dyn WorkersStore>>,
+    keeping: Option<Arc<MemoryStore>>,
     behind: &[&'static str],
 ) -> WorkflowDefinition<WorkerRegistrationWorkflowData<H>> {
     let dependencies = if behind.is_empty() {

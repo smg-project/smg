@@ -436,6 +436,58 @@ pub fn validate_binding(binding: &proto::InputBinding) -> Result<(), Status> {
     Ok(())
 }
 
+/// Require a whole encode plan in a prefill control. With no endpoint list
+/// the plan is the single one: no per-encoder counts, and an endpoint where
+/// media is counted. With a list the media is split: at least one item, no
+/// more encoders than items, no empty endpoint, for each modality a count
+/// list that names every encoder and sums to the modality's count (no list
+/// where the modality counts nothing), and no encoder without an item. A
+/// bound on the item count is the caller's.
+pub fn validate_encode_plan(control: &proto::PrefillStart) -> Result<(), Status> {
+    let refused = || Status::invalid_argument("invalid prepared encode plan");
+    let total_items = control.image_count.saturating_add(control.video_count);
+    if control.encoder_receive_endpoints.is_empty() {
+        if !control.encoder_image_counts.is_empty()
+            || !control.encoder_video_counts.is_empty()
+            || (total_items > 0 && control.encoder_receive_endpoint.is_empty())
+        {
+            return Err(refused());
+        }
+        return Ok(());
+    }
+    let num_encoders = control.encoder_receive_endpoints.len();
+    if total_items == 0
+        || num_encoders > total_items as usize
+        || control
+            .encoder_receive_endpoints
+            .iter()
+            .any(String::is_empty)
+    {
+        return Err(refused());
+    }
+    let valid_counts = |expected: u32, counts: &[u32]| -> bool {
+        if expected == 0 {
+            counts.is_empty()
+        } else {
+            counts.len() == num_encoders
+                && counts.iter().try_fold(0u32, |acc, &n| acc.checked_add(n)) == Some(expected)
+        }
+    };
+    if !valid_counts(control.image_count, &control.encoder_image_counts)
+        || !valid_counts(control.video_count, &control.encoder_video_counts)
+    {
+        return Err(refused());
+    }
+    for idx in 0..num_encoders {
+        let img = control.encoder_image_counts.get(idx).copied().unwrap_or(0);
+        let vid = control.encoder_video_counts.get(idx).copied().unwrap_or(0);
+        if img == 0 && vid == 0 {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
 /// Refuse malformed/foreign layouts before D constructs any native request.
 pub fn validate_manifest(
     manifest: &proto::PreparedDecodeInput,
@@ -1239,5 +1291,87 @@ mod tests {
         );
         assert_eq!(control.encoder_image_counts, [2, 1, 1]);
         assert_eq!(control.encoder_video_counts, [1, 0, 0]);
+    }
+
+    /// The encode plan of a control, by cases: the single plan and the split
+    /// plan the rule lets through, and each shape it refuses, all with the
+    /// one code and the one text.
+    #[test]
+    fn an_encode_plan_passes_only_where_it_is_whole() {
+        let single = |endpoint: &str, images: u32, videos: u32| PrefillStart {
+            encoder_receive_endpoint: endpoint.into(),
+            image_count: images,
+            video_count: videos,
+            ..Default::default()
+        };
+        let split =
+            |images: u32, image_counts: &[u32], videos: u32, video_counts: &[u32]| PrefillStart {
+                encoder_receive_endpoints: vec!["a:5000".into(), "b:5000".into()],
+                image_count: images,
+                video_count: videos,
+                encoder_image_counts: image_counts.to_vec(),
+                encoder_video_counts: video_counts.to_vec(),
+                ..Default::default()
+            };
+        for (what, whole) in [
+            ("no media and no endpoint", single("", 0, 0)),
+            ("one endpoint and its media", single("a:5000", 2, 1)),
+            ("images split over two encoders", split(3, &[2, 1], 0, &[])),
+            ("one modality an encoder", split(1, &[1, 0], 1, &[0, 1])),
+        ] {
+            assert!(validate_encode_plan(&whole).is_ok(), "{what}: {whole:?}");
+        }
+        let mut lone_list = single("a:5000", 1, 0);
+        lone_list.encoder_image_counts = vec![1];
+        let mut empty_endpoint = split(2, &[1, 1], 0, &[]);
+        empty_endpoint.encoder_receive_endpoints[1].clear();
+        for (what, refused) in [
+            ("media and no endpoint", single("", 1, 0)),
+            ("a count list and no endpoint list", lone_list),
+            ("an endpoint list and no media", split(0, &[], 0, &[])),
+            ("more encoders than items", split(1, &[1, 0], 0, &[])),
+            ("an empty endpoint in the list", empty_endpoint),
+            (
+                "a list for a modality with no item",
+                split(2, &[1, 1], 0, &[0, 0]),
+            ),
+            ("a list of another length", split(2, &[2], 0, &[])),
+            ("a list of another sum", split(3, &[1, 1], 0, &[])),
+            ("a sum past the integer", split(2, &[u32::MAX, 3], 0, &[])),
+            ("an encoder with no item", split(2, &[2, 0], 0, &[])),
+        ] {
+            let status = validate_encode_plan(&refused).expect_err(what);
+            assert_eq!(
+                (status.code(), status.message()),
+                (tonic::Code::InvalidArgument, "invalid prepared encode plan"),
+                "{what}: {refused:?}"
+            );
+        }
+    }
+
+    /// Every control `lay_on` lays holds a whole encode plan: over one
+    /// encoder or several, with one modality or both.
+    #[test]
+    fn every_plan_an_attempt_lays_is_whole() {
+        let image = || PreparedMedia::Image {
+            url: "image".into(),
+            detail: None,
+        };
+        let video = || PreparedMedia::Video {
+            url: "video".into(),
+        };
+        for encoders in 1..=3 {
+            for media in [
+                vec![image()],
+                vec![video(), video()],
+                vec![image(), video(), image(), image()],
+            ] {
+                let (control, _) = laid_parts(encoders, media);
+                assert!(
+                    validate_encode_plan(&control).is_ok(),
+                    "{encoders} encoders: {control:?}"
+                );
+            }
+        }
     }
 }

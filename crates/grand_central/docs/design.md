@@ -196,8 +196,9 @@ pub struct BindingSpec {
 pub struct Match {
     pub model: String,     // an exact id, `prefix*`, `*suffix` or `*`
     pub phase: Vec<Phase>, // single, prefill, decode, encode; empty covers every phase
-    // tenant, priority, header, prompt_tokens and labels are in the schema; a document that
-    // sets one is refused as not in this build (an empty `labels` list sets none)
+    pub prompt_tokens: Option<Bounds<u32>>, // the prompt's size, a closed range (section 14)
+    // tenant, priority, header and labels are in the schema; a document that sets one is
+    // refused as not in this build (an empty `labels` list sets none)
 }
 ```
 
@@ -206,6 +207,16 @@ The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them o
 id. Of any other it keeps a table of the ids its bindings name: a request's id finds its own
 bindings there. The engine then reads those bindings and the patterns' alone, in document order,
 up to the first that matches.
+
+A binding may also state the prompt's size (`prompt_tokens`). It then takes a request where every
+field it states holds, and the first binding that takes a request decides it. The engine of a
+document that states the field keeps a table with no place in it. Each lookup misses that table,
+as the lookup of a model no binding names does, and the miss reads the bindings in document order
+with the request's facts. A lookup that finds its binding under any other document runs none of
+that, so such a document pays nothing for the field. A host also asks some things of a model
+alone. They are answered where one binding takes the model's every request. Where the model's
+first binding states the size, `needs_for` answers the union over the bindings its requests can
+take, and `place_for` says that no pick alone decides the place.
 
 ### 3.2 Two documents
 
@@ -272,7 +283,7 @@ The mode and the gateway decide what the document binds:
 | one router | prefill-decode, over HTTP | two profiles under one pair binding, over the prefill and decode phases; behind it, the main policy's profile, bound to every other request |
 | one router | prefill-decode, over gRPC or ZMQ | the pair binding alone |
 | one router | encode-prefill-decode | three profiles under one binding of the `epd` plan, and no single request |
-| many routers | single workers, or prefill-decode | three profiles under one binding of the `epd` plan, over the encode, prefill and decode phases, the encode side under `consistent_hashing`; behind it, the main policy's profile for every other request; under `manual` with single workers, its one profile alone |
+| many routers | single workers, or prefill-decode | three profiles under one binding of the `epd` plan, over the encode, prefill and decode phases, the encode side under `consistent_hashing`; behind it, the main policy's profile for every other request |
 | many routers | encode-prefill-decode | three profiles under one binding of the `epd` plan, over the encode, prefill and decode phases; behind it, the main policy's profile, bound to every other request |
 
 A gateway of many routers serves pairs and single workers, however it reaches them, so its
@@ -656,7 +667,9 @@ derived once for a `G` and a pairing mode, at the first ask, and stand with it.
 
 A controller knows no admission window of a gateway. So it reads a pair's admission open
 (`OpenAdmission`), as the rows its store builds state it. The gateway that asks is to gate
-capacity when it commits **[planned]**: no gateway calls a controller yet (section 11).
+capacity when it commits **[planned]**: no gateway calls a controller yet (section 11). The crate's
+call for a pair reads that admission where it places the answer: of the target's two places
+(`Asked::place`).
 
 All of it stands in a build with the `worker-host` and `in-process` features, as a controller's
 is. A controller's decision of a pair, at its prefill and at its decode call, reads it (section
@@ -1627,14 +1640,17 @@ meets the one build of a list's value, or of a part of it, waits for it (5.2).
 hint, no demand, no lifted overload veto, no later decode, no held-back worker and no places of its
 list.
 
-A profile is decided by *one pick* when its picker needs nothing of the request, it has no scorer
-and no filter beyond the health tests, and its binding has no sessions rule and names no shadow.
-On main three pickers say so: round robin, `random` and `passthrough`.
+A profile is decided by *one pick* when its picker needs nothing of the request, none of its
+scorers orders a single request's workers, it has no filter beyond the health tests, and its
+binding has no sessions rule and names no shadow. A scorer says which phases' requests it orders
+(`Scorer::orders_at`). Of the built-in scorers, `bucket` alone leaves a phase out: it orders a
+prefill's workers and no other request's. On main four pickers pick so: round robin, `random`,
+`passthrough` and `best`. So the `bucket` preset decides a single request by one pick.
 
 A profile whose picker leaves the placement to its binding's sessions rule is decided by one pick
 too, for a request that states no key of the rule: where the rule's assignment is `random`, the
 profile holds no scorer and no filter beyond the health tests, and the binding names no shadow.
-The pick is one draw of the `random` picker (the table below): it draws from the calling thread's
+The pick is the `random` picker's draws (the table below): they come from the calling thread's
 sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
 assignment such a request takes the full path.
 
@@ -1656,7 +1672,8 @@ assignment such a request takes the full path.
    | round robin | It adds one to the list's counter and takes the worker it lands on if that worker is eligible. Where it is not, the engine reads the list once and the rotation picks among the eligible workers. |
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
-   | the `manual` picker, under a rule of assignment `random` | For a request with no key, it draws one position below the list's size from the calling thread's own draw sequence and takes the worker drawn if that worker is eligible. Where it is not, the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. It reads no other worker. |
+   | `best` | With no scorer that orders the workers, every worker ties. It draws among them as `random` does, by the same rule. |
+   | the `manual` picker, under a rule of assignment `random` | For a request with no key, the `random` picker's draws: a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. The list is not read behind the draws. |
 
    Where no worker of the list is eligible, the request takes the full path. A turn that round
    robin took of the list's counter is handed back first. Where the full path then draws the
@@ -1910,8 +1927,9 @@ exists only where the document takes a lease event. Where a stage or a count of 
 every pick has a lease. Where the session table alone takes one, a pick the table is told nothing
 of has none, a request with no session key among them. The short path's pick is one of them where
 its worker reads ready a second time, and has a lease where it does not (section 5.6). A pair's
-first pick has one where the document takes a lease event, or where its request states a later
-decode. An encode request's pick always has one.
+first pick has one where a stage or a count of sends takes a lease event, where the session table
+takes one and the request states a session key, or where its request states a later decode. An
+encode request's pick always has one.
 On a controller every pick it answers has one on file: the leases on file are its count of
 requests in flight (section 4.2).
 
@@ -2107,6 +2125,7 @@ each side's under its own session (`Engine::decide_encode_pair` in `engine/frame
 The key's next request is placed again. Decision 13 records how classic differs there.
 
 A rule under `pd-pair` covers both sides, or the one side its `sides` names (`prefill` or `decode`).
+Under `epd` the field names the sides of the plan's pair the same way, and the rule covers no encode side.
 A side it leaves out is its profile's alone. The rule reads, claims and writes no pin of that
 side's session. A decision that places the side states the stages' word, a decode asked again
 apart (the next paragraph), and the side's shadow runs as under no rule. One test holds it, where a
@@ -2116,15 +2135,14 @@ Through the engine over worker lists, a decode asked again may name first the de
 holds, by id and rank. Its list then keeps that pair's word of the decode side, on its alternates
 too, under whichever document the pair's decision ran (`Targets::decode_placed_as`).
 
-The check refuses five shapes of the field, each by the field's path:
+The check refuses four shapes of the field, each by the field's path:
 
 - a list under the single plan;
-- a list under the `epd` plan, where a rule covers the pair's two sides in this build;
 - an empty list;
 - a side named twice;
 - a name other than `prefill` and `decode`.
 
-A sixth shape is a list that leaves out a side whose picker leaves the placement to the rule. It
+A fifth shape is a list that leaves out a side whose picker leaves the placement to the rule. It
 is not in this build, by the path of that side's profile: a binding holds one rule.
 
 The engine over worker lists keeps its session table across documents. A document that takes a
@@ -2170,9 +2188,9 @@ the decode side adds `has-room`.
 | `least_load` | `least-load` | `best` | the same |
 | `consistent_hashing` | `consistent-hash` | `best` | nothing where the host lends its ring and states the request's place; else one hash ring, of the workers its decisions have read |
 | `prefix_hash` | `consistent-hash` by the routing key, else by the prompt's first 256 tokens, with a bounded-load rule; `least-requests` | `best` | the same ring |
-| `manual` | none | `manual`, with a sessions rule | routing key to pinned worker, with an expiry; a request with no key draws from the decision's seed, and its one pick is one draw from the calling thread's own draw sequence |
+| `manual` | none | `manual`, with a sessions rule | routing key to pinned worker, with an expiry; a request with no key draws from the decision's seed, and its one pick from the calling thread's own draw sequence, eight draws at most |
 | `cache_aware` | `warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load` | `best` over a sample of 16 | the record of sent prefixes; the warm-up counters; the dispatch count of `least-load` |
-| `bucket` | `bucket` | `best` | for each model, the ranges of prompt sizes each worker takes, and a time window of booked tokens |
+| `bucket` | `bucket` | `best` | for each model, the ranges of prompt sizes each worker takes, and a time window of booked tokens; a single request draws from the decision's seed, and its one pick from the calling thread's own draw sequence |
 
 Whether each preset gives classic's answer is section 13.
 
@@ -2359,6 +2377,10 @@ header's key and never the id's. A
 ring whose lender places no head answers nothing: such a request is lent no ring, the lender is
 asked about no further head, and the stage's own ring places the request. A request that has no
 head states no place and is lent no ring either.
+The stage's own ring keys a request by its block hashes. A request that states a place on the lent
+ring is keyed by none, so the one call hashes no block of it: a single request, under a document
+where no other stage reads the hashes or what the workers hold of a request, and no binding names
+a shadow.
 The items of an encode request are placed on that one ring too, each by its own text, where the
 encode profile's ring stage reads it.
 
@@ -3120,7 +3142,8 @@ What a placement holds, and so what these calls do, depends on the request:
   no lease, `sent` and `ended` tell the engine nothing. `decode_again` refuses a single request with
   a lease or without one: it has no decode side.
 - **A pair.** Its placement holds a lease only where its first pick has one (section 6). That is
-  where the document takes a word of a lease, or the request states a later decode. With no
+  where a stage or a count of sends takes a word of a lease, where the session table takes one
+  and the request states a session key, or where the request states a later decode. With no
   lease, `sent` and `ended` tell the engine nothing.
 - **An encode request.** Its placement always holds a lease: it reports its pair's two sides as
   a pair under a lease does, and nothing of an encode side. No lease stands for an encoder, so
@@ -3399,7 +3422,7 @@ request ──> route (HTTP or gRPC, any family)
 
   A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand. A pair on the prepared-input handoff reads the 501 below.
 
-  Two fleets differ from classic there, and both are **[planned]**. Encoders that hand a prepared input on are of no class the engine reads. Where the pair so placed is theirs, the request reads the 501 `encode_under_grand_central`, as every request with an item did before.
+  Two fleets differ from classic there, and both are **[planned]**. The stage states no end for encoders that hand a prepared input on, so they are of no class the engine reads there. The engine's class rule reads that form, and its encode pass places one item of it (`EncodeHandoff::PreparedInput`). Where the pair so placed is theirs, the request reads the 501 `encode_under_grand_central`, as every request with an item did before.
 
   The second is a fleet with no shed option and an encoder over its overload thresholds. Classic may use that encoder where no encoder under them serves a pair it can place. A profile that lists the overload filter steers no item to it (section 5.6, step 8). So classic places the request where the engine's reads the 503, or the two place it on two pairs.
 
@@ -3622,14 +3645,15 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | Call | For | On main |
 |---|---|---|
 | `Decide` (stream) | a gateway asks for one placement | served; no gateway calls it |
-| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is never pushed, and a gateway's replay of its leases and pins is refused. No gateway calls it |
+| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. No gateway calls it |
 | `WatchWorkers` (stream) | a gateway follows the worker list | served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | served where the controller keeps a folder; under a watched file an apply answers read-only, and a controller with standbys must use a file |
 | `GetSnapshot`, `Explain` | operators | served by the leader; `Explain` only for decisions that were sampled |
 | `Leader` | anyone | served by every replica |
 | `Replicate` (stream) | a standby follows the leader | served |
-| `StepDown`, `WatchRegime` | | not served |
+| `StepDown` | an operator hands the leader's lease over | served by the leader: a bounded wait for one standby to hold the log's head, then the lease is released, and the answer comes once the replica leads no more. A named successor is not served |
+| `WatchRegime` (stream) | | not served |
 
 A `Decide` request of the single phase is decided on one of a fixed set of threads (the model
 picks the thread) by `InProcess::decide_without_lease`, over the list of the model's workers
@@ -3785,7 +3809,7 @@ the worker crate's structures, and the one engine.
 | sessions | the engine's session table for a single request, one for the store's life | the engine's session table |
 | leases | the store's lease tables, in memory, one for each deciding thread | stay: a controller must remember what it issued to gateways |
 | decisions | a single request, a pair at its prefill, its decode call, an encode request that carries its items, and a prefill or a decode request that stands alone: `InProcess` over the registry's lists; a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan: none, the request is answered `Busy` | `InProcess::decide_without_lease` over the registry's lists, and `decide_encode_without_lease` over an encode request's three |
-| discovery | the discovery crate through its host interface, registering and removing through the worker crate's job queue while the replica leads; behind a feature the image builds; a worker's API key is refused at the start, since no replica keeps one | the same, with a worker's API key; how a replica comes by the key of a worker found before it led is open, as a gateway's way to a key is (section 11) |
+| discovery | the discovery crate through its host interface, registering and removing through the worker crate's job queue while the replica leads; behind a feature the image builds; a found worker is called with the worker key of the replica's start, which no row holds: every replica is started with it and hands it to the object of each row a discovery made | the same; a gateway's way to a worker's key is open (section 11) |
 
 **Who sends a worker's data.** Nothing changes for a worker. It pushes its load records and its
 cache events on the stream its host opens (section 4.3), and here the host is the controller. The
@@ -4249,15 +4273,20 @@ gateway                                           controller (leader)
   has no field for one.
 
 On main the controller's half is served (section 10.1): `Decide`, `Session` in part and
-`WatchWorkers`. No gateway calls it: the gateway has no option for a controller's address, and
-the document is not pushed yet.
+`WatchWorkers`. No gateway calls it: the gateway has no option for a controller's address. A
+session is pushed the document, and the gateway applies no push yet.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
 the gateway states its request once for each half. One call asks the controller once. The route's
 own rule is asked of the answer's targets and crosses in no frame yet: where none of them can be
-sent to, the answer's lease is released and the gateway's own engine decides. A pair and an encode
-request are not asked yet.
+sent to, the answer's lease is released and the gateway's own engine decides. A pair is asked at
+its prefill, for both sides at once. What the gateway states beside a pair's lists crosses in no
+frame either, and is read of the answer's targets the same way: the places a side may take, the
+gateway's vetoes, its pair classes and its admission. An encode request is its pair's one ask and
+states its items. Each item's encoder is read against the gateway's own word of its encoders the
+same way. No frame of an encode request states the number a request names its worker by: the
+gateway's own engine decides such a request.
 
 ## 12. User stages **[partly]**
 
@@ -4470,7 +4499,8 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by tenant, priority, header, prompt size, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
+| Bindings by prompt size (`match.prompt_tokens`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key or shadow, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states the field beside one of those is refused as not in this build, by the path of what stands beside it |
+| Bindings by tenant, priority, header, labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
 | `canary`, `override: allowed`, an `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
 | The ten presets and the conversion from routing settings | **[built]** | |
@@ -4488,9 +4518,9 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The host contract of section 8.2 (`place`, `Placement`) | **[partly]** | `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes; an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images (section 8.2) |
 | The crate's bench of the kept engine | **[built]** | |
 | The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals); every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
-| The controller: service, election, replication, document apply and roll back | **[partly]** | a session never pushes the document and refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
+| The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
-| The controller finding its own workers | **[partly]** | a worker's API key is refused; no flag sets a registration's timing |
+| The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
 | A gateway under a controller | **[planned]** | section 11 |
 | User stages in WebAssembly and over gRPC | **[partly]** | library code that no document reaches |
 
@@ -4629,8 +4659,8 @@ too.
 
 The costs of (b):
 
-- The document comes by the controller's push, which the contract has and the controller does not
-  send yet.
+- The document comes by the controller's push. The controller sends it on the session, and the
+  gateway applies no push yet.
 - Gateways and controller must be built with the same stages.
 - The gateway decides without load reports and cache events, over a worker list that no longer
   changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.

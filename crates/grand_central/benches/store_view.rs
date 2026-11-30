@@ -69,8 +69,8 @@ use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{Candidate, Role, WorkerId},
     store::{
-        identity, GatewayId, HealthSink, MembershipChange, MemoryStore, Position, Registrant,
-        WorkerFacts, WorkerRow, WorkerStatus, WorkersStore,
+        identity, GatewayId, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts,
+        WorkerRow, WorkerStatus,
     },
 };
 
@@ -111,7 +111,7 @@ fn row_of(
 fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
     let row = row_of(facts, WorkerStatus::Pending, 1, Instant::now());
     let id = row.id;
-    let epoch = WorkersStore::epoch(store) + 1;
+    let epoch = MemoryStore::epoch(store) + 1;
     let registered = MembershipChange::Registered { id };
     store.follow(Position::default(), epoch, registered, Some(row));
     store.publish_now();
@@ -127,7 +127,7 @@ fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
 
 /// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
-    assert_eq!(WorkersStore::epoch(store), epoch, "a write did not land");
+    assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
 
 /// One row written again in place as the store's write `epoch`, and the
@@ -206,7 +206,7 @@ impl Turn {
     fn of(store: &MemoryStore) -> Self {
         Self {
             joined: false,
-            epoch: WorkersStore::epoch(store),
+            epoch: MemoryStore::epoch(store),
         }
     }
 }
@@ -452,7 +452,7 @@ fn pair_writes(c: &mut Criterion) {
         // Each write is the prefill's row as a refresh leaves it: ready,
         // one revision on.
         let now = Instant::now();
-        let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+        let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
         let mut group = c.benchmark_group("policy_store_pairs");
         group.bench_with_input(BenchmarkId::new("kept", n), &n, |b, _| {
             b.iter_batched(
@@ -521,7 +521,7 @@ fn member_write_beside_many_models(c: &mut Criterion) {
         filled::filled(&store, wide_one, "model-0");
         let written = small(3);
         let now = Instant::now();
-        let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+        let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
         group.bench_with_input(BenchmarkId::new("member_write", ids), &ids, |b, _| {
             b.iter_batched(
                 || {

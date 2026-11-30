@@ -278,20 +278,22 @@ fn demand_facts(block: &proto::DemandFacts, path: &'static str) -> Result<Demand
 }
 
 /// The contract's block of a worker's end of the encode handoff: its
-/// numbers ([`offer_numbers`]) with its connector laid over them. An offer
-/// that states nothing tells no block, so its row is the row a build before
-/// the block told, byte for byte. An offer that states a role, a connector
-/// or references tells its block, also where it names no form.
+/// numbers ([`offer_numbers`]) with its two texts laid over them, the
+/// connector and the contract. An offer that states nothing tells no block,
+/// so its row is the row a build before the block told, byte for byte. An
+/// offer that states a role, a text or references tells its block, also
+/// where it names no form.
 fn stated_offer(offer: &EncodeOffer) -> Option<proto::EncodeOffer> {
     (*offer != EncodeOffer::default()).then(|| proto::EncodeOffer {
         connector: offer.connector.clone().unwrap_or_default(),
+        contract: offer.contract.clone().unwrap_or_default(),
         ..offer_numbers(offer)
     })
 }
 
-/// The fields of the block that are no text, in a block whose connector is
-/// empty. Nothing is allocated to tell them, so [`weight`] measures an
-/// offer's numbers here and copies no connector.
+/// The fields of the block that are no text, in a block whose two texts
+/// are empty. Nothing is allocated to tell them, so [`weight`] measures an
+/// offer's numbers here and copies no text.
 const fn offer_numbers(offer: &EncodeOffer) -> proto::EncodeOffer {
     // Every field by its name: one the store's type gains stops the build
     // here, so none stays behind unseen.
@@ -301,11 +303,13 @@ const fn offer_numbers(offer: &EncodeOffer) -> proto::EncodeOffer {
         consumer,
         connector: _,
         references,
+        contract: _,
     } = offer;
     let handoff = match handoff {
         EncodeHandoff::None => proto::EncodeHandoff::Unspecified,
         EncodeHandoff::Push => proto::EncodeHandoff::Push,
         EncodeHandoff::Rendezvous => proto::EncodeHandoff::Rendezvous,
+        EncodeHandoff::PreparedInput => proto::EncodeHandoff::PreparedInput,
     };
     proto::EncodeOffer {
         handoff: handoff as i32,
@@ -313,15 +317,17 @@ const fn offer_numbers(offer: &EncodeOffer) -> proto::EncodeOffer {
         consumer: *consumer,
         connector: String::new(),
         references: *references,
+        contract: String::new(),
     }
 }
 
 /// The store's offer of the contract's block, in a registration and in a
 /// told row alike. A form this build does not know is refused by the path
-/// `handoff`: no reader can hold it. The connector is read as told, with no
-/// rule of its words: it is the store's text, compared whole and never
-/// parsed, and its one bound is the row's. So a row a leader's store took
-/// is a row its standby reads. An empty one states none.
+/// `handoff`: no reader can hold it. The connector and the contract are
+/// read as told, with no rule of their words: each is the store's text,
+/// compared whole and never parsed, and its one bound is the row's. So a
+/// row a leader's store took is a row its standby reads. An empty one
+/// states none.
 fn offer(block: &proto::EncodeOffer, handoff: &'static str) -> Result<EncodeOffer, Refused> {
     // Every field by its name: one the contract gains stops the build here,
     // so none passes unread.
@@ -331,11 +337,13 @@ fn offer(block: &proto::EncodeOffer, handoff: &'static str) -> Result<EncodeOffe
         consumer,
         connector: name,
         references,
+        contract,
     } = block;
     let form = match proto::EncodeHandoff::try_from(*form) {
         Ok(proto::EncodeHandoff::Unspecified) => EncodeHandoff::None,
         Ok(proto::EncodeHandoff::Push) => EncodeHandoff::Push,
         Ok(proto::EncodeHandoff::Rendezvous) => EncodeHandoff::Rendezvous,
+        Ok(proto::EncodeHandoff::PreparedInput) => EncodeHandoff::PreparedInput,
         Err(_) => {
             return Err(refused(
                 handoff,
@@ -349,6 +357,7 @@ fn offer(block: &proto::EncodeOffer, handoff: &'static str) -> Result<EncodeOffe
         consumer: *consumer,
         connector: (!name.is_empty()).then(|| name.clone()),
         references: *references,
+        contract: (!contract.is_empty()).then(|| contract.clone()),
     })
 }
 
@@ -469,15 +478,18 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
         Reachability::Any => 4,
         Reachability::Gateway(_) => 20,
     };
-    // An encode offer's block: its numbers, its connector as a text under
-    // them, and the block's own key and length. An offer that states
-    // nothing is no block.
+    // An encode offer's block: its numbers, its connector and its contract
+    // as texts under them, and the block's own key and length. An offer
+    // that states nothing is no block.
     let offer = if facts.encode == EncodeOffer::default() {
         0
     } else {
         let numbers = offer_numbers(&facts.encode).encoded_len();
         let connector = facts.encode.connector.as_ref();
-        let block = numbers + connector.map_or(0, |connector| text(4, connector));
+        let contract = facts.encode.contract.as_ref();
+        let block = numbers
+            + connector.map_or(0, |connector| text(4, connector))
+            + contract.map_or(0, |contract| text(6, contract));
         key_len(30) + length(block) + block
     };
     row.encoded_len()

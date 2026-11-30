@@ -9,7 +9,8 @@
 //! ([`watch_workers`]) and the operators' snapshot of those rows and of
 //! the spec's status ([`snapshot`]), and Explain reads its deciders' recent
 //! samples. A standby serves that watch too, while it is synced with its
-//! leader's log. A controller given a spec source serves
+//! leader's log. The leader serves `StepDown` too: the planned hand-over
+//! of its lease. A controller given a spec source serves
 //! `GetPolicySpec` on the control scope, and `ApplyPolicySpec` and
 //! `RollbackPolicySpec` beside it where it leads. Every other call is
 //! refused:
@@ -35,7 +36,7 @@
 use std::{
     future::Future,
     io, mem,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime},
 };
@@ -49,12 +50,16 @@ use tonic::{
     service::{interceptor::InterceptedService, Routes},
     Code, Request, Response, Status, Streaming,
 };
+use tracing::info;
 
 use super::{
     config::Scope,
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
-    election::{self, ElectionObservation, Leader, Leadership, LeasePlace, NotLed, Running},
+    election::{
+        self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
+        Running,
+    },
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
     generations::{
@@ -85,7 +90,7 @@ use crate::{
         replication::NotLeading,
     },
     stages::registry::StageRegistry,
-    store::{GatewayId, Hand, LeasesStore, MemoryStore},
+    store::{GatewayId, Hand, MemoryStore},
     tracking::lease::ReleaseReason,
     worker_host::{Members, Objects},
 };
@@ -114,6 +119,10 @@ const NOT_SYNCED: &str = "this replica does not lead and is not synced with a le
 /// The operators' snapshot's refusal by a replica that does not lead.
 const STANDBY_SNAPSHOT: &str =
     "this replica does not lead: a standby's snapshot is not served by this build";
+
+/// The longest a `StepDown` waits for a standby to hold the log's head: a
+/// `wait_ms` above it is refused by the field's name.
+const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
 
 /// The path the transport routes the `Decide` call by.
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
@@ -219,6 +228,9 @@ pub(crate) struct Shared {
     /// ([`synced_within`](super::standby::synced_within)): the bind makes it
     /// once, where the configuration is known.
     lag: Arc<Lag>,
+    /// The election's door, from the election's start on
+    /// ([`Self::elect`]): where a `StepDown` says the planned hand-over.
+    election: OnceLock<ElectionNotifier>,
 }
 
 impl Shared {
@@ -344,14 +356,16 @@ impl Shared {
             feed,
             role,
             floors: Floors::default(),
+            election: OnceLock::new(),
         })
     }
 
     /// Starts the election thread over `elector` for this state: the term
     /// goes to its store at every take, each step's sight of the lease to
-    /// `standing`, and the election's door to the two that say a word
-    /// through it: the floors, a term a gateway saw, and the deciders, the
-    /// planned hand-over at a term's mark.
+    /// `standing`, and the election's door to the three that say a word
+    /// through it: the floors, a term a gateway saw, the deciders, the
+    /// planned hand-over at a term's mark, and a `StepDown`, the planned
+    /// hand-over an operator asks for ([`Self::hand_over`]).
     ///
     /// # Errors
     ///
@@ -370,9 +384,23 @@ impl Shared {
         let election = election::start(elector, Arc::clone(&self.store), standing)?;
         let door = election.door();
         self.floors.open(door.clone());
+        // Set once, when the election runs: a second start changes nothing.
+        let _ = self.election.set(door.clone());
         self.deciders
             .leave_through(move |term| door.hand_over(term));
         Ok(election)
+    }
+
+    /// Says the planned hand-over of the lease held under `term` to the
+    /// election ([`ElectionNotifier::hand_over`]): its holder closes the
+    /// fence, releases the lease and takes none for one lease duration. A
+    /// replica that no longer holds the lease under that term keeps on as
+    /// it is. Before the election runs nobody leads, and the word is said
+    /// to no one.
+    pub(crate) fn hand_over(&self, term: u64) {
+        if let Some(door) = self.election.get() {
+            door.hand_over(term);
+        }
     }
 
     /// The term this replica leads under at `now`, or `None`: one read of
@@ -458,7 +486,7 @@ impl Shared {
         )
     }
 
-    /// The term of this state's store ([`LeasesStore::term`]).
+    /// The term of this state's store ([`MemoryStore::term`]).
     pub(crate) fn store_term(&self) -> u64 {
         self.store.term()
     }
@@ -1268,6 +1296,13 @@ impl GrandCentral for Service {
     /// holder. Under a spec store a generation on file is answered by its
     /// number, from its file ([`Generations::read`]). A controller that was
     /// given no spec source serves no spec call.
+    ///
+    /// The answer lists the gateways that answered a pushed document: one
+    /// row for each present gateway whose standing session said a
+    /// `SpecAck`, with the generation that answer names, which need not be
+    /// the generation answered ([`Gateways::answers`]). A gateway that
+    /// answered nothing has no row. A standby holds no session, so its
+    /// answer lists none.
     async fn get_policy_spec(
         &self,
         request: Request<proto::GetPolicySpecRequest>,
@@ -1277,11 +1312,13 @@ impl GrandCentral for Service {
             return self.sourceless(Call::GetPolicySpec, &request);
         }
         self.admit(Call::GetPolicySpec, &request)?;
-        generations
-            .read(request.get_ref().generation)
-            .await
-            .map(Response::new)
-            .map_err(unanswered)
+        let wanted = request.get_ref().generation;
+        let mut document = generations.read(wanted).await.map_err(unanswered)?;
+        // The rows are copied under the presence table's lock, which no
+        // session holds across a wait.
+        let answers = self.shared.gateways.answers();
+        document.acks = answers.into_iter().map(wire::ack_row).collect();
+        Ok(Response::new(document))
     }
 
     /// `RollbackPolicySpec` by a controller with a spec source: the scope,
@@ -1334,11 +1371,66 @@ impl GrandCentral for Service {
         Ok(Response::new(self.leader_info(Instant::now())))
     }
 
+    /// `StepDown`: the planned hand-over of the lease this replica holds,
+    /// its checks in one order: the scope, the lead, the fields. A replica
+    /// that does not lead refuses by the leader's name. A named successor
+    /// is not served by this build: the election hands the lease to no
+    /// named replica. A `wait_ms` above [`STEP_DOWN_WAIT`] is refused by
+    /// its field.
+    ///
+    /// The call waits `wait_ms` at the longest for one standby to hold the
+    /// log's head as the wait's start read it
+    /// ([`Replication::synced_standby`]). The wait ends with the lead: a
+    /// replica that stops inside it holds no listener's close to the
+    /// bound. Then the call says the hand-over to the election, whatever
+    /// the wait found ([`Shared::hand_over`]). A caller that leaves inside
+    /// the wait has said nothing.
+    ///
+    /// It answers once this replica leads that term no more, by the fence,
+    /// read at each telling of the role's word. The caller's deadline
+    /// bounds that: a call that runs out leaves the word said, and its
+    /// caller reads `Leader`. A replica whose serve ends first answers
+    /// `ABORTED`: it cannot say that the lease was let go. A second call
+    /// under the same term says the word again, which changes nothing, and
+    /// is answered as the first.
     async fn step_down(
         &self,
         request: Request<proto::StepDownRequest>,
     ) -> Result<Response<proto::Ack>, Status> {
-        self.unserved(Call::StepDown, &request)
+        let by = self.admit(Call::StepDown, &request)?.subject.clone();
+        let term = self.leading(Instant::now())?;
+        let asked = request.into_inner();
+        if !asked.successor.is_empty() {
+            return Err(Status::unimplemented(
+                "StepDown to a named successor is not served by this build",
+            ));
+        }
+        let wait = Duration::from_millis(u64::from(asked.wait_ms));
+        if wait > STEP_DOWN_WAIT {
+            return Err(Status::invalid_argument(format!(
+                "wait_ms: a StepDown waits {} ms at most for a synced standby",
+                STEP_DOWN_WAIT.as_millis()
+            )));
+        }
+        let mut role = self.shared.role.clone();
+        let synced = self.shared.replication.synced_standby(term, wait).await;
+        info!(
+            call = Call::StepDown.name(),
+            %by,
+            term,
+            wait_ms = asked.wait_ms,
+            synced,
+            "a planned hand-over is said to the election"
+        );
+        self.shared.hand_over(term);
+        loop {
+            if self.shared.leading(Instant::now()) != Some(term) {
+                return Ok(Response::new(proto::Ack::default()));
+            }
+            if role.changed().await.is_err() {
+                return Err(Status::aborted("this replica is stopping"));
+            }
+        }
     }
 
     async fn watch_regime(

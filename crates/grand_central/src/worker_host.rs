@@ -25,7 +25,7 @@
 //! | `role` | `worker_type`, one to one |
 //! | `wire_modes` | `connection_mode`: gRPC where the set holds it, else HTTP, else the host-local wire; an empty set is HTTP |
 //! | `engine_kind` | `runtime_type`, as the worker crate parses the name; unspecified where it knows none |
-//! | `models` | `models`, one card an id; no id is the wildcard |
+//! | `models` | `models`, one card an id, completed from `labels` as a registration completes one, with at most 4,096 class labels over a row's cards; no id is the wildcard |
 //! | `dp_rank`, `dp_size` | `dp_size` where the width is above one, and `dp_rank` with it unless the row is the engine whole: under its engine's own address at rank 0; else neither |
 //! | `labels` | `labels` |
 //! | `kv_block_size` | `kv_block_size` |
@@ -34,7 +34,7 @@
 //! | `drain_settle_secs` | the checks' drain window, where the row states one; else the object's default |
 //! | `signals`, `reachable_from` | not carried: the object has no field for them, and a collector reads them of the row by the id the holder keeps. A host that is no gateway has the object of a row one gateway alone reaches built with its checks off ([`Objects::with_host_local_unchecked`]) |
 //! | `zone`, `encode`, `max_running`, `priority` | not carried: a decision's facts, read of the store's rows and never of an object |
-//! | `vision`, `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's, the block's context window apart. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The object a holder builds of a row has cards that state none |
+//! | `vision`, `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's, the block's context window apart. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The cards of the object a holder builds of a row state the window its labels name, where they name one: that window is not the row's, which the row keeps |
 //! | `pairing` | not carried to the object: a decision's fact, read of the store's rows. The object derives its own at its build ([`pairing_descriptor`] reads it). [`facts()`] keeps the standing row's, and so does the controller's door, whose log carries none. A row that states none pairs by its object's own, so [`facts()`] lays the pairing facts a worker's spec holds among the row's labels |
 //! | `overload` | not carried to the object by a holder built with no thresholds: nothing judges its workers. Under a host whose own load monitor judges it ([`Objects::with_overload_thresholds`]), the object's thresholds: the row's own, each over the host's default for its signal, the usage as a ratio. A row of the external runtime takes no default, and no row takes one while the host's document switches it off ([`Objects::state_overload_switch`]). [`facts()`] states the thresholds of the object's own registration over the standing row's. A replacement by id states them whole: one it leaves out is cleared ([`Over::Replaced`]) |
 //!
@@ -138,7 +138,7 @@ pub use credentials::{Credentials, KeptCredential, RegistrationInFlight};
 pub(crate) use found::stated;
 pub use found::{facts, pairing_descriptor};
 pub use health::HealthAdapter;
-pub use kv::{KvAdapter, KvHost, SkipReason, SkippedSubscriptions};
+pub use kv::{KvAdapter, KvHost, SkipReason};
 pub use kv_feed::KvFeed;
 #[cfg(feature = "controller")]
 pub(crate) use kv_read::EventIndexes;

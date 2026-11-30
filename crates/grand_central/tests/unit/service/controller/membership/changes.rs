@@ -107,7 +107,7 @@ fn a_drain_answers_the_status_change_and_a_removal_the_row_as_it_last_stood() {
     let told = door
         .deregister(&operator(), under(TERM), &drain)
         .expect("draining still");
-    let stood = store.get(WorkerId(row.id)).expect("the row stands");
+    let stood = store.row(WorkerId(row.id)).expect("the row stands");
     assert_eq!(
         told.event,
         Some(Event::Relabelled(super::super::worker_wire::row(&stood)))

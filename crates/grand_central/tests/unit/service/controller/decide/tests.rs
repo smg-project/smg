@@ -58,7 +58,7 @@ use crate::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
     },
     stages::StageRegistry,
-    store::{HealthSink, LeasesStore, MemoryStore},
+    store::MemoryStore,
     tracking::lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
 };
 
@@ -1163,7 +1163,7 @@ async fn a_decision_stopped_for_the_fence_gives_its_lease_up_at_the_send() {
     let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // Two leases of the stream's decisions and the case's own.
     assert_eq!(store.live(gateway), 3);
     assert_eq!(*heard.lock(), [(id(1), None), (id(2), None), (id(3), None)]);
@@ -1210,7 +1210,7 @@ async fn an_answer_queued_before_its_request_is_asked_again_leaves_with_the_ende
     let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 3);
     // Request 1 again, as on a second stream of its gateway, while the
     // answer to its first ask waits in the open stream's queue.
@@ -1260,7 +1260,7 @@ async fn a_stream_that_ends_gives_up_the_leases_of_the_decisions_in_its_queue() 
     let (_frames, stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // Two leases of the stream's decisions and the case's own.
     assert_eq!(store.live(gateway), 3);
     drop(stream);
@@ -1308,7 +1308,7 @@ async fn a_request_asked_again_behind_its_streams_end_finds_no_lease_to_end() {
     // The repeat found no lease that waits: `none` is counted, not `ended`.
     let again = bed.counts().again.each_ref();
     assert_eq!(again.map(|count| count.load(Ordering::Relaxed)), [1, 0]);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 2);
 }
 
@@ -1371,7 +1371,7 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
         (busy(&second), second.request_id.as_slice(), second.term),
         (Reason::BudgetGoneOnArrival, &[2][..], 1)
     );
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // The lease's release was handed at the send: its file's decider
     // applies it as it leaves its work, or this read does.
     settled(|| store.get(gateway, LeaseId(id(2))).is_none()).await;
@@ -1407,7 +1407,7 @@ async fn a_decision_sent_with_under_a_millisecond_of_its_span_takes_its_keys_cla
     };
     let (_frames, mut stream) = two_queued_of(&bed, at_read, &release, keyed).await;
     let gateway = told(NAME).gateway();
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // Both decisions wait in the queue: each lease is on file, and each
     // key holds its decision's claim.
     let filed = |count: u64| {

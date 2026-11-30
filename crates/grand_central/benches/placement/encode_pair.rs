@@ -35,6 +35,7 @@ use smg_grand_central::{
         Candidate, Constraints, EncodeItems, EncodePlaced, EncodePool, EncoderFacts, Identity,
         PairPools, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
     },
+    store::EncodeHandoff,
 };
 
 const SIZES: [usize; 3] = [8, 64, 512];
@@ -77,7 +78,7 @@ fn encode_pair(c: &mut Criterion) {
             let encoders = side_view((n / 8).max(1), Role::Encode, 30_000);
             let mut encoder = EncoderFacts::default();
             encoder.class = 1;
-            encoder.pushes = true;
+            encoder.handoff = EncodeHandoff::Push;
             encoder.references = false;
             let of_encoders = vec![encoder; encoders.len()];
             let prefill_classes = vec![1u32; prefills.len()];
@@ -188,7 +189,7 @@ fn left_out(c: &mut Criterion) {
                 .map(|at| {
                     let mut encoder = EncoderFacts::default();
                     encoder.class = first + at % 2;
-                    encoder.pushes = true;
+                    encoder.handoff = EncodeHandoff::Push;
                     encoder.references = false;
                     encoder
                 })

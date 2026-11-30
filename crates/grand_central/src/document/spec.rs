@@ -847,7 +847,9 @@ pub struct Match {
     /// A request header, present or holding one of the values.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<HeaderMatch>,
-    /// The request's prompt token count, as a closed range.
+    /// The request's prompt size, as a closed range: the count of its
+    /// token ids, and for a request of text alone its text's bytes over
+    /// four.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<Bounds<u32>>,
     /// Registration labels the binding is restricted to.
@@ -875,12 +877,6 @@ impl Default for Match {
 /// the worker's registration states no count: the crate's default. No
 /// binding states one.
 pub const OVERLOAD_WAITING_REQUESTS: u32 = 8;
-
-/// The mean active KV usage over an engine's ranks at or above which a
-/// binding whose overload block is on vetoes the engine's rows, where the
-/// worker's registration states no usage: the crate's default. No binding
-/// states one.
-pub const OVERLOAD_TOKEN_USAGE: f32 = 0.8;
 
 /// What a binding says of the overload veto on the workers of the pools
 /// decided under it, as its `overload` field: whether the default
@@ -1114,7 +1110,7 @@ pub struct SessionsSpec {
     pub rule_placed: RulePlaced,
     /// The sides of a pair the rule covers: `prefill` or `decode`, or both,
     /// each named once. Left out, the rule covers both sides. Stated under
-    /// the `pd-pair` plan alone.
+    /// the `pd-pair` plan, and under `epd` for the plan's pair.
     ///
     /// A side the rule does not name is its profile's alone. The rule reads,
     /// claims and writes no pin of that side's session. A side whose picker

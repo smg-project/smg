@@ -48,9 +48,8 @@ use smg_grand_central::{
     },
     stages::Lifecycle,
     store::{
-        identity, GatewayId, Hand, HealthSink, LeaseRecord, LeaseState, LeasesStore,
-        MembershipChange, MemoryStore, PickRecord, Position, Registrant, WorkerFacts, WorkerRow,
-        WorkerStatus, WorkersStore,
+        identity, GatewayId, Hand, LeaseRecord, LeaseState, MembershipChange, MemoryStore,
+        PickRecord, Position, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
     },
     tracking::{Dispatch, Lease, LeaseId, Outcome, Said, Side, TransportClass},
 };
@@ -646,7 +645,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             ..WorkerFacts::default()
         });
         let id = row.id;
-        let epoch = WorkersStore::epoch(&store) + 1;
+        let epoch = MemoryStore::epoch(&store) + 1;
         let registered = MembershipChange::Registered { id };
         store.follow(Position::default(), epoch, registered, Some(row));
         store.publish_now();
@@ -656,7 +655,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             to: WorkerStatus::Ready,
         };
         store.follow(Position::default(), epoch + 1, ready, None);
-        let landed = WorkersStore::epoch(&store);
+        let landed = MemoryStore::epoch(&store);
         assert_eq!(landed, epoch + 1, "the member's two writes landed");
         id
     };
@@ -687,7 +686,7 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
         let began = Instant::now();
         let gateway = GatewayId(7);
         let hand = Hand::new(gateway);
-        let term = LeasesStore::term(&store);
+        let term = MemoryStore::term(&store);
         let life = |request: u32| {
             let now = began + STEP * request;
             let worker = ids[request as usize % n];
@@ -763,13 +762,13 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
             // The row is stated ahead of the count: the count holds the
             // store's write and the build it owes.
             let row = row_of(facts);
-            let epoch = WorkersStore::epoch(&store) + 1;
+            let epoch = MemoryStore::epoch(&store) + 1;
             let registered = MembershipChange::Registered { id: row.id };
             let counted = allocations_during(|| {
                 store.follow(Position::default(), epoch, registered, Some(row));
                 store.publish_now();
             });
-            let landed = WorkersStore::epoch(&store);
+            let landed = MemoryStore::epoch(&store);
             assert_eq!(landed, epoch, "the registration landed");
             counted.1
         };
@@ -808,9 +807,9 @@ fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
     // Each membership write is a decided change the store takes
     // ([`MemoryStore::follow`]), at the epoch it steps to.
     let follow = |change: MembershipChange, row: Option<WorkerRow>| {
-        let epoch = WorkersStore::epoch(&store) + 1;
+        let epoch = MemoryStore::epoch(&store) + 1;
         store.follow(Position::default(), epoch, change, row);
-        let landed = WorkersStore::epoch(&store);
+        let landed = MemoryStore::epoch(&store);
         assert_eq!(landed, epoch, "the store took {change:?}");
     };
     let write = |kind: usize, turn: usize| match kind {

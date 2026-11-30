@@ -18,7 +18,7 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
         (row.status, row.revision, told.membership_epoch),
         (proto::WorkerStatus::Pending as i32, 1, 1)
     );
-    let stored = store.get(numbered(URL, 0)).expect("the row");
+    let stored = store.row(numbered(URL, 0)).expect("the row");
     assert_eq!(
         (stored.status, stored.revision, store.epoch()),
         (WorkerStatus::Ready, 1, 2)
@@ -62,7 +62,7 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
 #[test]
 fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal() {
     let (store, door, _) = lost_its_lead_at(0, &ask(unchecked(URL), Mode::Add));
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     let stood = store.by_key(URL).expect("the row");
     let refused = door
         .register(
@@ -72,7 +72,7 @@ fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal(
         )
         .expect_err("the row stands");
     assert_eq!(refused.code(), Code::AlreadyExists);
-    assert_eq!(store.get(stood.id).as_ref(), Some(&stood));
+    assert_eq!(store.row(stood.id).as_ref(), Some(&stood));
     let told = door
         .register(
             &operator(),
@@ -85,7 +85,7 @@ fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal(
         Some(Event::Relabelled(super::super::worker_wire::row(&stood)))
     );
     assert_eq!(told.membership_epoch, 1);
-    let ready = store.get(stood.id).expect("the row");
+    let ready = store.row(stood.id).expect("the row");
     assert_eq!(
         (ready.status, ready.revision, store.epoch()),
         (WorkerStatus::Ready, stood.revision, 2)
@@ -111,7 +111,7 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
     let (store, door, lost) = lost_its_lead_at(0, &ask(ranks(), Mode::Add));
     let lost = lost.expect_err("the lead was lost at the second rank");
     assert_eq!(lost.code(), Code::Unavailable);
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     let first = store.by_key(&format!("{URL}@0")).expect("the first rank");
     assert_eq!(
         (first.status, store.epoch(), store.all_rows().1.len()),
@@ -127,7 +127,7 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
         .register(&operator(), under(TERM), &again)
         .expect_err("its term ended");
     assert_eq!(ended.code(), Code::Unavailable);
-    assert_eq!(store.get(first.id).as_ref(), Some(&first));
+    assert_eq!(store.row(first.id).as_ref(), Some(&first));
     let told = door
         .register(&operator(), under(TERM + 2), &again)
         .expect("the same add");
@@ -148,7 +148,7 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
         assert_eq!(row.status, WorkerStatus::Ready, "{}", row.facts.key);
     }
     assert_eq!(
-        store.get(first.id).map(|row| row.revision),
+        store.row(first.id).map(|row| row.revision),
         Some(first.revision)
     );
 }
@@ -178,7 +178,7 @@ fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_i
     };
     let (ready, pending) = (Some(WorkerStatus::Ready), Some(WorkerStatus::Pending));
     assert_eq!((status(0), status(1), store.epoch()), (ready, pending, 3));
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     let whole = door
         .register(&operator(), under(TERM + 2), &ask(ranks(), Mode::Add))
         .expect_err("the engine stands whole");
@@ -200,7 +200,7 @@ fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_i
     );
     assert_eq!((status(0), status(1), store.epoch()), (ready, ready, 4));
     assert_eq!(
-        store.get(waiting.id).map(|row| row.revision),
+        store.row(waiting.id).map(|row| row.revision),
         Some(waiting.revision)
     );
 }

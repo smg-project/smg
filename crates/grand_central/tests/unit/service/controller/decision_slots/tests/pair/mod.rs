@@ -113,7 +113,7 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     let (prefill, decode) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
     let id = |count: u64| 1 << 32 | count;
     let on_file = |bed: &Bed, lease: u64| {
-        let store: &dyn LeasesStore = bed.store.as_ref();
+        let store: &MemoryStore = bed.store.as_ref();
         let sides = store.sides(GATEWAY, LeaseId(lease)).expect("on file");
         (sides.record.decode, sides.decode.map(|side| side.state))
     };
@@ -302,7 +302,7 @@ async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_p
         assert_eq!(picked(&answer), worker, "{phase:?}");
         let lease = id(u64::from(n));
         assert_eq!(sides_of(&answer), [(lease, proto::Side::Single, 0)]);
-        let store: &dyn LeasesStore = bed.store.as_ref();
+        let store: &MemoryStore = bed.store.as_ref();
         let filed = store.sides(GATEWAY, LeaseId(lease)).expect("on file");
         let no_decode = filed.record.decode.is_none() && filed.decode.is_none();
         assert_eq!(

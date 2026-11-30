@@ -126,7 +126,7 @@ pub trait Journal: Send + Sync {
     /// A generation applied under no term takes no place: a standby joins a
     /// history at a term's start, so the store tells the standing number
     /// again behind each term it takes
-    /// ([`crate::store::LeasesStore::set_term`]). That one is told under
+    /// ([`crate::store::MemoryStore::set_term`]). That one is told under
     /// the term's rise, not under the membership lock: an apply that
     /// publishes between the read of the standing number and its telling
     /// leaves the older number behind the newer one. The older entry is

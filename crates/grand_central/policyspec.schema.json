@@ -1485,7 +1485,7 @@
           ]
         },
         "prompt_tokens": {
-          "description": "The request's prompt token count, as a closed range.",
+          "description": "The request's prompt size, as a closed range: the count of its\ntoken ids, and for a request of text alone its text's bytes over\nfour.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_uint32"
@@ -1748,7 +1748,7 @@
           "$ref": "#/$defs/RulePlaced"
         },
         "sides": {
-          "description": "The sides of a pair the rule covers: `prefill` or `decode`, or both,\neach named once. Left out, the rule covers both sides. Stated under\nthe `pd-pair` plan alone.\n\nA side the rule does not name is its profile's alone. The rule reads,\nclaims and writes no pin of that side's session. A side whose picker\nleaves the placement to the rule is not left out. A gateway leaves a\nrole out of its sticky override where the role's policy keeps a\nrouting key's handling to itself, as its `manual` and its\n`consistent_hashing` do.",
+          "description": "The sides of a pair the rule covers: `prefill` or `decode`, or both,\neach named once. Left out, the rule covers both sides. Stated under\nthe `pd-pair` plan, and under `epd` for the plan's pair.\n\nA side the rule does not name is its profile's alone. The rule reads,\nclaims and writes no pin of that side's session. A side whose picker\nleaves the placement to the rule is not left out. A gateway leaves a\nrole out of its sticky override where the role's policy keeps a\nrouting key's handling to itself, as its `manual` and its\n`consistent_hashing` do.",
           "type": [
             "array",
             "null"

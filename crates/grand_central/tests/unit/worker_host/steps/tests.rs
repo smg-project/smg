@@ -28,10 +28,7 @@ use wfaas::{
 
 use super::*;
 use crate::{
-    store::{
-        MemoryStore, Overload, ProviderKeyError, Registrant, WorkerFacts, WorkerStatus,
-        WorkersStore,
-    },
+    store::{MemoryStore, Overload, ProviderKeyError, Registrant, WorkerFacts, WorkerStatus},
     worker_host::{
         facts,
         membership_writer::tests::{HolderDoor, StoreDoor},
@@ -235,7 +232,7 @@ impl Fixture {
     /// The write that keeps: its holder keeps, in the keeper
     /// [`Self::keeping`] built that holder with.
     fn write_keeping(&self) -> WriteWorkersToStore<Members> {
-        let store: Arc<dyn WorkersStore> = self.store.clone();
+        let store: Arc<MemoryStore> = self.store.clone();
         WriteWorkersToStore {
             keeping: Some(store),
             ..self.write()
@@ -834,7 +831,7 @@ async fn a_keeping_write_at_an_address_in_flight_fails_and_is_tried_again() {
 #[test]
 fn the_line_that_keeps_is_not_built_over_a_holder_with_no_keeper() {
     let f = Fixture::new();
-    let store: Arc<dyn WorkersStore> = f.store.clone();
+    let store: Arc<MemoryStore> = f.store.clone();
     let line = |objects: Objects<Members>| {
         registration_into_store_keeping_credentials::<Host>(
             f.host.registration_settings(),
@@ -1022,7 +1019,7 @@ async fn a_guarded_keeping_write_is_refused_once_another_object_stands() {
     assert_eq!(f.store.epoch(), epoch, "the door was not asked");
     assert_eq!(held_key(&f, URL).as_deref(), Some("key-b"));
     let kept = facts(stale[0].as_ref(), None);
-    assert_eq!(f.objects.lay_again(&*f.store, &kept), 0);
+    assert_eq!(f.objects.lay_again(&f.store, &kept), 0);
 
     let mut cx = f.registration(WorkerJobAsker::Api, stale);
     cx.data.registration_mode = WorkerRegistrationMode::ReplaceById {
@@ -1043,7 +1040,7 @@ async fn a_guarded_keeping_write_is_refused_once_another_object_stands() {
 #[test]
 fn the_line_that_keeps_orders_its_steps_as_the_plain_line() {
     let (f, _) = Fixture::keeping();
-    let store: Arc<dyn WorkersStore> = f.store.clone();
+    let store: Arc<MemoryStore> = f.store.clone();
     let plain = registration_into_store::<Host>(
         f.host.registration_settings(),
         RegistrationGates::default(),

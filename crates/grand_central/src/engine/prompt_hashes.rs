@@ -153,7 +153,8 @@ impl PromptHashes {
 
     /// What [`Self::under_document`] states of a prompt beside its list,
     /// with no block hashed: for a request whose list is hashed where it is
-    /// read ([`Self::whole`]). Of token ids that is their count. Of a text
+    /// read ([`Self::whole`]), and for one whose list no stage reads, which
+    /// is hashed nowhere. Of token ids that is their count. Of a text
     /// it is the length in bytes, and the length in characters where a
     /// stage of the document reads a request's size.
     #[cfg(feature = "in-process")]

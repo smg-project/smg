@@ -48,6 +48,7 @@ use super::{
     membership_writer::{MembershipWriteOutcome, MembershipWriteRefused, RowRevision},
     object::{builder, dial_address, external, status, takes_default, thresholds, unchecked},
     remainder::RowRemainder,
+    steps::DISCOVERY,
 };
 #[cfg(feature = "in-process")]
 use crate::{
@@ -60,7 +61,7 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{MemoryStore, Reachability, WorkerFacts, WorkerRow, WorkersStore},
+    store::{MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
 };
 
 mod host_count;
@@ -312,6 +313,10 @@ pub struct Objects<G> {
     /// What the host keeps for its workers, by the address they dial and
     /// the row a registration wrote.
     credentials: Option<Arc<Credentials>>,
+    /// The one credential the host's own discovery stamps on the workers
+    /// it finds, where the host handed one
+    /// ([`Self::with_found_credential`]).
+    found: Option<String>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
     /// The overload thresholds an object built from an engine's row states
@@ -412,6 +417,7 @@ impl<G: Generation> Objects<G> {
             registry,
             connector: None,
             credentials: None,
+            found: None,
             host_local_unchecked: false,
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
@@ -483,6 +489,47 @@ impl<G: Generation> Objects<G> {
         self.credentials.is_some()
     }
 
+    /// Hand the object of each row the host's own discovery made
+    /// ([`DISCOVERY`]) `credential`, when it is built: the one key such a
+    /// host calls every worker it finds with. It is the host's own, read
+    /// at its start, and no row, log or watch holds it. So a replica that
+    /// did not register a found row builds that row's object with the key
+    /// all the same, where it was started with the same one: a standby
+    /// that applies its leader's rows, and the replica that takes the
+    /// lead behind it.
+    ///
+    /// A row of any other maker takes none of it. A credential the keeper
+    /// holds for a row stands over it ([`Self::with_credentials`]). An
+    /// object takes it at its build: one that stands keeps what it was
+    /// built with.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands it")
+    )]
+    #[must_use]
+    pub(crate) fn with_found_credential(mut self, credential: String) -> Self {
+        self.found = Some(credential);
+        self
+    }
+
+    /// The credential the object of the row `id` takes at `address`, the
+    /// one it dials, where `maker` made the row: what the keeper holds for
+    /// the row there, else the host's found credential for a row its own
+    /// discovery made.
+    fn credential_of(&self, address: &str, id: WorkerId, maker: &Registrant) -> Option<String> {
+        let kept = self
+            .credentials
+            .as_ref()
+            .and_then(|credentials| credentials.of(address, id));
+        if kept.is_some() {
+            return kept;
+        }
+        match maker {
+            Registrant::Provider(by) if by.provider() == DISCOVERY => self.found.clone(),
+            Registrant::Provider(_) | Registrant::Control => None,
+        }
+    }
+
     /// Hand the holder the KV tables its rows' lanes are made in. The
     /// holder states each row to them where it states the row's facts, and
     /// retires the row's lane where the row leaves: a lane stands exactly
@@ -519,11 +566,11 @@ impl<G: Generation> Objects<G> {
     /// Return how many objects were laid again: none where no keeper was
     /// handed in, where no row dials the address, or where each object
     /// there holds what its row takes.
-    pub fn lay_again<S: WorkersStore + ?Sized>(&self, store: &S, facts: &WorkerFacts) -> usize {
+    pub fn lay_again(&self, store: &MemoryStore, facts: &WorkerFacts) -> usize {
         let _turn = self.turn.lock();
-        let Some(credentials) = &self.credentials else {
+        if self.credentials.is_none() {
             return 0;
-        };
+        }
         self.forget_left(self.keeper_clock());
         let address = dial_address(facts);
         let stale: Vec<WorkerId> = {
@@ -531,9 +578,10 @@ impl<G: Generation> Objects<G> {
             held.rows
                 .values()
                 .filter(|laid| {
+                    let remainder = &laid.remainder;
                     engine_of(laid.object.as_ref()) == address
-                        && credentials
-                            .of(address, laid.remainder.standing.row)
+                        && self
+                            .credential_of(address, remainder.standing.row, &remainder.maker)
                             .as_ref()
                             != laid.object.api_key()
                 })
@@ -669,9 +717,9 @@ impl<G: Generation> Objects<G> {
     /// ahead of `write` ([`RegistrationInFlight`]), and its caller tries
     /// again. A registration that states no worker keeps nothing and
     /// writes all the same, and so does one over a holder with no keeper.
-    pub(super) fn register_keeping<S: WorkersStore + ?Sized>(
+    pub(super) fn register_keeping(
         &self,
-        store: &S,
+        store: &MemoryStore,
         stated: Option<(&WorkerFacts, Option<String>)>,
         (url, over): (&str, Option<&Arc<dyn Worker>>),
         write: impl FnOnce() -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>,
@@ -900,7 +948,7 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
-    fn reconcile<S: WorkersStore + ?Sized>(&self, store: &S, rows: &[WorkerRow]) {
+    fn reconcile(&self, store: &MemoryStore, rows: &[WorkerRow]) {
         let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
         let gone: Vec<WorkerId> = self
             .held
@@ -997,7 +1045,7 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Lay `row`'s object: one built from the row.
-    fn lay<S: WorkersStore + ?Sized>(&self, store: &S, row: &WorkerRow) {
+    fn lay(&self, store: &MemoryStore, row: &WorkerRow) {
         self.put(store, row, self.build(row));
     }
 
@@ -1047,11 +1095,7 @@ impl<G: Generation> Objects<G> {
         if let Some(connector) = &self.connector {
             worker = worker.engine_connector(Arc::clone(connector));
         }
-        if let Some(credential) = self
-            .credentials
-            .as_ref()
-            .and_then(|credentials| credentials.of(dial_address(&row.facts), row.id))
-        {
+        if let Some(credential) = self.credential_of(dial_address(&row.facts), row.id, &row.maker) {
             worker = worker.api_key(credential);
         }
         Arc::new(worker.build())
@@ -1069,7 +1113,7 @@ impl<G: Generation> Objects<G> {
     /// again under another address lays its rows in order: the first's
     /// object ends, and the last stands until a later row of the cut takes
     /// its address.
-    fn put<S: WorkersStore + ?Sized>(&self, store: &S, row: &WorkerRow, object: Arc<dyn Worker>) {
+    fn put(&self, store: &MemoryStore, row: &WorkerRow, object: Arc<dyn Worker>) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);

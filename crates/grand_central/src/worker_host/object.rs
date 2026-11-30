@@ -1,15 +1,15 @@
 //! The worker object a row makes: the module's one table, as code.
 
-use std::sync::Arc;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    model_card::ModelCard,
     worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
     },
+    workflow::build_model_card,
 };
 
 use crate::{
@@ -58,7 +58,22 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         demand_facts: _,
     } = &row.facts;
     let mut spec = WorkerSpec::new(key.clone());
-    spec.models = models.iter().map(ModelCard::new).collect::<Vec<_>>().into();
+    spec.labels = labels
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    // Each card as a registration builds one, by the worker crate's own
+    // conversion: from the row's labels. A row holds no card of an
+    // operator's and no alias.
+    let no_alias = HashMap::new();
+    let cards = {
+        let labels = card_labels(&spec.labels, models.len());
+        models
+            .iter()
+            .map(|model| build_model_card(model, &spec, &labels, &no_alias))
+            .collect::<Vec<_>>()
+    };
+    spec.models = cards.into();
     spec.worker_type = match role {
         Role::Single => WorkerType::Regular,
         Role::Prefill => WorkerType::Prefill,
@@ -67,10 +82,6 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
     };
     spec.connection_mode = wire(*wire_modes);
     spec.runtime_type = engine_kind.parse().unwrap_or_default();
-    spec.labels = labels
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
     spec.kv_block_size = kv_block_size.and_then(|size| usize::try_from(size).ok());
     spec.bootstrap_port = *bootstrap_port;
     let address = dial_address(&row.facts);
@@ -88,6 +99,36 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
     <BasicWorkerBuilder>::from_spec(spec)
         .health_config(checks(health, *drain_settle_secs))
         .status(status(row.status))
+}
+
+/// The most class labels the cards of one row hold together: the bytes a
+/// row's bound gives one label's value, so no label map a row states
+/// outright can pass it.
+const CLASS_LABELS_A_ROW: u64 = 4_096;
+
+/// The labels a row's cards are built from: the row's own, with
+/// `num_labels` only where it reads as the worker crate's conversion reads
+/// it and asks for at most [`CLASS_LABELS_A_ROW`] class labels over the
+/// row's `cards` cards together. That conversion writes a label map of
+/// that many entries on each card and holds the count to no bound, and a
+/// row's bound holds a value's bytes, not what the value counts. A row
+/// past the bound gets cards with no label map; the object's own labels
+/// stay the row's. The guard goes when that conversion bounds the count
+/// itself.
+fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMap<String, String>> {
+    let Some(count) = labels.get("num_labels") else {
+        return Cow::Borrowed(labels);
+    };
+    let cards = u64::try_from(cards).unwrap_or(u64::MAX);
+    let within = count
+        .parse::<u32>()
+        .is_ok_and(|asked| u64::from(asked).saturating_mul(cards) <= CLASS_LABELS_A_ROW);
+    if within {
+        return Cow::Borrowed(labels);
+    }
+    let mut held = labels.clone();
+    held.remove("num_labels");
+    Cow::Owned(held)
 }
 
 /// [`builder`] with the checks off, whatever the row's policy says: what

@@ -1,0 +1,67 @@
+//! The cases of a request placed under a document one of whose bindings
+//! matches by a fact of the request: the call makes the request, and the
+//! binding the request resolves to decides it and names its kept record.
+
+use super::*;
+use crate::engine::framework::InTheWay;
+
+/// Prompts of eight tokens or more under `long`, every other request
+/// under `short`, with every decision kept as a sample.
+fn by_size() -> &'static InProcess {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "profiles":{
+          "long":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
+          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+          {"match":{"model":"*"},"profile":"short"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    hosted(engine_of(&document))
+}
+
+/// A request is placed by the binding its prompt's size names: by its
+/// count of token ids, and by its text's bytes over four where it states
+/// text alone. A request that states no prompt has the size zero. The
+/// second binding's profile would be picked alone under a document that
+/// states no request field: here the call makes each request, and its
+/// place says so. The record kept of a decision names the binding the
+/// request resolved to.
+#[test]
+fn a_request_is_placed_by_the_binding_its_prompt_size_names() {
+    let engine = by_size();
+    assert_eq!(
+        engine.spec().place_for(MODEL, Phase::Single),
+        Place::NotAlone {
+            profile: "long",
+            in_the_way: InTheWay::RequestMatch
+        }
+    );
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let placed_by = |prompt: Prompt<'_>, id: &str| {
+        let request = PlaceRequest {
+            prompt,
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let profile = engine.place(&request).expect("a placement").profile;
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        (profile, record.binding)
+    };
+    let tokens = |tokens| Prompt {
+        tokens: Some(tokens),
+        ..Prompt::NONE
+    };
+    let text = |text| Prompt {
+        text: Some(text),
+        ..Prompt::NONE
+    };
+    assert_eq!(placed_by(tokens(&[7; 7]), "seven"), ("short", Some(1)));
+    assert_eq!(placed_by(tokens(&[7; 8]), "eight"), ("long", Some(0)));
+    let (under, at) = ("x".repeat(31), "x".repeat(32));
+    assert_eq!(placed_by(text(&under), "text-31"), ("short", Some(1)));
+    assert_eq!(placed_by(text(&at), "text-32"), ("long", Some(0)));
+    assert_eq!(placed_by(Prompt::NONE, "none"), ("short", Some(1)));
+}

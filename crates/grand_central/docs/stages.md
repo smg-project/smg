@@ -163,7 +163,7 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 
 - The scorer spills to the least booked worker when both spread thresholds are crossed.
 - At a phase other than prefill every worker ties.
-- The standalone validator refuses this stage, because it requires lifecycle reports.
+- The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 
 | Parameter | Default | Bound |
 |---|---|---|
@@ -310,6 +310,8 @@ Under those two sources another single text request can be decided inside the st
 ### `best` with a sample
 
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
+- A scorer works on a draw when it scores each drawn row from that row alone. These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`. So do `prefix-affinity` and `warmup-slice` while the KV gate is off. The scores are normalized over the drawn rows.
+- A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 - It runs at 16 or more rows and more than twice the sample size.
 - It makes at most twice the sample size in draws, to keep up to the sample size in distinct usable rows.
 - The named lists join the draw.

@@ -9,7 +9,7 @@ use smg_grand_central::{
     stages::StageRegistry,
     store::{
         identity, MembershipChange, MemoryStore, Position, Registrant, StaleGeneration,
-        WorkerFacts, WorkerRow, WorkerStatus, WorkersStore,
+        WorkerFacts, WorkerRow, WorkerStatus,
     },
 };
 

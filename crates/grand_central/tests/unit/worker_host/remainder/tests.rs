@@ -343,7 +343,7 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
         read_back(&store, &objects, &format!("{status:?}"));
     }
 
-    let revision = store.get(id).expect("the row").revision;
+    let revision = store.row(id).expect("the row").revision;
     let patch = WorkerPatch {
         labels: Some(BTreeMap::from([("tier".to_owned(), "gold".to_owned())])),
         priority: Some(3),
@@ -371,7 +371,7 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
     assert_eq!(objects.object(id), None);
 
     let object = objects.object(next).expect("the row's object");
-    let revision = store.get(next).expect("the row").revision;
+    let revision = store.row(next).expect("the row").revision;
     objects.remove(&store, next, revision).expect("a removal");
     assert_eq!(read_back(&store, &objects, "a removal"), 1);
     assert_eq!(objects.row_of(&object), None);

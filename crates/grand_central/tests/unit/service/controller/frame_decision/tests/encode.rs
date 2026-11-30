@@ -36,7 +36,7 @@ use crate::{
         proto,
     },
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
-    store::{GatewayId, HealthSink, LeaseState, LeasesStore, LookOutcome, MemoryStore},
+    store::{GatewayId, LeaseState, LookOutcome, MemoryStore},
     tracking::lease::Side,
     worker_host::{Members, Objects},
 };
@@ -380,7 +380,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
     let d = member(&store, &objects, "d0", Role::Decode, PUSHING);
     let e = member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let leased = |n: u8, later: bool| {
         let mut frame = encode_frame(n, 1);
@@ -406,7 +406,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     // What the leases on file book on each worker, as its object counts it.
     let booked = || {
         [p, d, e].map(|id| {
-            let row = store.get(id).expect("the row");
+            let row = store.row(id).expect("the row");
             let object = objects.registry().get_by_url(&row.facts.key);
             object.expect("its object").load()
         })
@@ -421,7 +421,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
 
     let (prefill, decode) = leased(2, true);
     assert_eq!(decode, None, "the decode comes later");
-    let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+    let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
     let chosen = sides.decode.map(|side| (side.state, side.target));
     assert_eq!(chosen, Some((LeaseState::Chosen, d)));
     assert_eq!(booked(), [2, 1, 0], "a chosen side books nothing");
@@ -457,11 +457,11 @@ fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_bindin
 
 /// A picker that leaves the placement to an assignment runs on the pair's
 /// two sides of the encode plan, where the binding names no sessions rule.
-/// It does so in a controller whose catalog holds no stage that needs the
-/// lifecycle's calls. Each side then takes the worker that holds the fewest
-/// requests, by the leases on file, and an item goes to its encoder beside
-/// the pair. A sessions rule that tells its stages runs under that plan in
-/// such a build too, each side by its own session.
+/// It does so in a controller, whose catalog says its leases are on file.
+/// Each side then takes the worker that holds the fewest requests, by those
+/// leases, and an item goes to its encoder beside the pair. A sessions rule
+/// that tells its stages runs under that plan in such a build too, each
+/// side by its own session.
 ///
 /// The gateway's manual policy always keeps its table, so it has no twin of
 /// a binding with no rule. Its nearest answer is for a request that states
@@ -482,7 +482,7 @@ fn a_picker_by_assignment_places_an_encode_requests_pair_under_no_rule() {
     let prefills = members(Role::Prefill, ["p0", "p1", "p2"]);
     let decodes = members(Role::Decode, ["d0", "d1", "d2"]);
     let e = member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     // The second prefill and the third decode hold no lease.
     let held = [prefills[0], prefills[0], prefills[2]];
@@ -629,7 +629,7 @@ fn an_encode_request_any_of_whose_sides_may_refuse_by_reports_applies_what_waits
         let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
         member(&store, &objects, "d0", Role::Decode, PUSHING);
         member(&store, &objects, "e0", Role::Encode, PUSHING);
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let mut watch = a_frame_under_the_second_files_watch(&store, p);
         // The first file's decision, its place lent.
         let _acting = DecisionSlot::new(0).enter();

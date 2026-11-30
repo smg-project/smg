@@ -73,7 +73,7 @@ use crate::{
         },
         replication::{Log, NotLeading},
     },
-    store::{LeasesStore, MemoryStore},
+    store::MemoryStore,
 };
 
 /// How many times a planned stop writes the release before it leaves the

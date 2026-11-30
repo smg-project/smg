@@ -48,7 +48,7 @@ use crate::{
         proto::{self, busy::Reason, grand_central_server::GrandCentral},
     },
     stages::registry::StageRegistry,
-    store::{LeasesStore, Position, WorkersStore},
+    store::{MemoryStore, Position},
     tracking::lease::{LeaseId, ReleaseReason},
 };
 
@@ -56,6 +56,7 @@ mod admission;
 mod explain;
 mod policy_spec;
 mod snapshots;
+mod step_down;
 
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
@@ -264,7 +265,7 @@ async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
     let ids = ["w0", "w1", "w2"].map(register);
     assert_eq!(named(), BTreeSet::from(ids));
     let leave = |id: WorkerId, drain: bool| {
-        let row = store.get(id).expect("the row stands");
+        let row = store.row(id).expect("the row stands");
         let request = proto::DeregisterWorkerRequest {
             worker_id: id.0,
             revision: row.revision,
@@ -358,7 +359,7 @@ async fn a_leader_at_its_terms_mark_leaves_and_decides_on_under_the_next_term() 
     assert_eq!(picks.iter().collect::<BTreeSet<_>>().len(), picks.len());
     // A lease of the term before stays on file, and its frame is taken.
     let last = LeaseId(*old.last().expect("a pick under the first term"));
-    let leases: &dyn LeasesStore = store.as_ref();
+    let leases: &MemoryStore = store.as_ref();
     assert!(leases.get(bed::GATEWAY, last).is_some());
     assert!(leases.released(bed::GATEWAY, last, None, ReleaseReason::ClientGone));
 
@@ -1019,6 +1020,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         | Call::PatchWorker
         | Call::DeregisterWorker
         | Call::Explain
+        | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),
         Call::WatchWorkers => Some((Code::Unavailable, super::NOT_SYNCED)),
         Call::GetSnapshot => Some((Code::Unavailable, super::STANDBY_SNAPSHOT)),
