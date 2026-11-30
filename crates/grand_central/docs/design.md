@@ -3670,9 +3670,9 @@ request ──> route (HTTP or gRPC, any family)
 
   References that carry per-item hints go to the encoders that apply them. For such a request the stage states that every other encoder hands to nobody, in a second set of columns a generation keeps.
 
-  The ring the items are lent is the one the classic encode policy reads for the generation the lists are read from. That is the generation's own once it is filled, and the kept one until then. The request states one rule of its route: a decode states its runtime. The classic lines hold each worker of the pair to an encoder's runtime, and the encode pass holds the prefill alone to it. A decode that states none is stated to take no images, so the pass prefers none the route refuses.
+  The ring the items are lent is the one the classic encode policy reads for the generation the lists are read from. That is the generation's own once it is filled, and the kept one until then. The request states the first of its route's two rules: a decode states its runtime. The classic lines hold each worker of the pair to an encoder's runtime, and the encode pass holds the prefill alone to it. A decode that states none is stated to take no images, so the pass prefers none the route refuses.
 
-  Where the prefill's side of the pair runs consistent hashing, a request with an item that names its worker is held by the engine's own count. A count that takes no prefill holds nothing, and the request is placed as one that names none (section 8.2). The count asks the route's one rule of each worker it counts. Classic counts among the workers that an encoder it may use serves.
+  Where the prefill's side of the pair runs consistent hashing, a request with an item that names its worker is held by the engine's own count. A count that takes no prefill holds nothing, and the request is placed as one that names none (section 8.2). The count asks the route's two rules of each worker it counts. Classic counts among the workers that an encoder it may use serves.
 
   So a number can reach another worker under the engine than under classic, reach nobody under one of the two alone, or reach a worker the encode pass refuses. The engine's first ask then places nobody where classic places the request, or places it where classic refuses it. Behind such a miss the number is counted once more, as classic counts it (below).
 

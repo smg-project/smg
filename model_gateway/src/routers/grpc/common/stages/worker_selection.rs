@@ -2996,9 +2996,10 @@ impl WorkerSelectionStage {
     /// still names the settings' one.
     ///
     /// Three misses are the placement's own to answer
-    /// ([`placement::pair_and_encoders_by_engine`]). Prefills all at the
-    /// admission limit answer as a pair's do, and the route waits. A policy
-    /// spec that binds the model no plan with an encode side is the
+    /// ([`placement::pair_and_encoders_by_engine`]), and one test names
+    /// them ([`placement_answers`]). Prefills all at the admission limit
+    /// answer as a pair's do, and the route waits. A policy spec that binds
+    /// the model no plan with an encode side is the
     /// engine's word on the spec and no state of the fleet: the request is
     /// refused with the 501 of an unbound plan
     /// ([`placement::no_plan_bound`]), which no classic line answers. The
@@ -3106,17 +3107,8 @@ impl WorkerSelectionStage {
         };
         match ask(&ruled) {
             Ok(placed) => Ok(placed),
-            // The placement's own three answers: the wait at the prefills'
-            // limit, and the spec's verdict and a decision the engine
-            // refused, which no pool explains.
-            Err(failure)
-                if matches!(
-                    failure.verdict,
-                    PlacementFailure::PrefillAtCapacity
-                        | PlacementFailure::NoPlanBound(_)
-                        | PlacementFailure::DecisionFailed(_)
-                ) =>
-            {
+            // The placement's own three answers are the request's.
+            Err(failure) if placement_answers(&failure) => {
                 Err(EpdSelectionFailure::Placement(failure))
             }
             Err(_) => self.encode_selection_over(
@@ -3148,15 +3140,17 @@ impl WorkerSelectionStage {
     /// encoder. They name the gap as they name it for a classic request.
     /// Where they name none, the engine is asked the request once more with
     /// their filter of the pair in the place of the arm's two rules, and
-    /// what it places is the answer. The spec's verdict and a decision the
-    /// engine refused are that ask's answer too, as they are the first's.
-    /// Any other failure of it is dropped, and they ask for the pair alone,
-    /// as they ask for a classic request's ahead of its encoders: the
-    /// engine places that pair, by one more call
-    /// ([`placement::select_pair`]). A failure of the pair is said again by
-    /// that call, under the same filter, and it is the answer. A pair that
-    /// is placed is let go, which the engine hears as a release. The answer
-    /// is then no role's own: the stage judges each role.
+    /// what it places is the answer. The placement's own answers are that
+    /// ask's too, as they are the first's ([`placement_answers`]), but for
+    /// the wait at the prefills' limit: that wait is a fact of the lists,
+    /// and the pair alone says it again. Any other failure of the ask is
+    /// dropped, and they ask for the pair alone, as they ask for a classic
+    /// request's ahead of its encoders: the engine places that pair, by one
+    /// more call ([`placement::select_pair`]). A failure of the pair is
+    /// said again by that call, under the same filter, and it is the
+    /// answer. A pair that is placed is let go, which the engine hears as a
+    /// release. The answer is then no role's own: the stage judges each
+    /// role.
     ///
     /// Inlined by force into its two callers, where `again` is a constant:
     /// a classic request's lines hold no test of it.
@@ -3397,20 +3391,15 @@ impl WorkerSelectionStage {
         if let Some(ask) = again {
             match ask(&eligible) {
                 Ok(placed) => return Ok(placed),
-                // The spec's verdict and a decision the engine refused are
-                // this ask's answer as they are the first's: no pool
-                // explains them, and the pair alone, asked below, is no
-                // encode request and would not say them again.
-                Err(failure)
-                    if matches!(
-                        failure.verdict,
-                        PlacementFailure::NoPlanBound(_) | PlacementFailure::DecisionFailed(_)
-                    ) =>
-                {
+                // The placement's own answers are this ask's as they are
+                // the first's, but for the wait at the prefills' limit. No
+                // pool explains the other two, and the pair alone, asked
+                // below, is no encode request and would not say them again.
+                Err(failure) if placement_answers(&failure) && !failure.is_at_capacity() => {
                     return Err(EpdSelectionFailure::Placement(failure));
                 }
-                // Any other failure is dropped: the pair alone says it
-                // again, under the same filter.
+                // Any other failure is dropped, that wait among them: the
+                // pair alone says it again, under the same filter.
                 Err(_) => {}
             }
         }
@@ -3779,6 +3768,23 @@ fn one_key(item_hashes: &[Vec<u8>]) -> Vec<u8> {
         hash.update(item);
     }
     hash.finalize().as_bytes().to_vec()
+}
+
+/// Whether a miss of Grand Central's ask of an encode request with items is
+/// the placement's own to answer
+/// ([`placement::pair_and_encoders_by_engine`]): the wait at the prefills'
+/// limit, and the spec's verdict and a decision the engine refused, which
+/// no pool explains. The arm's first ask hands on each of the three
+/// ([`WorkerSelectionStage::encode_by_engine`]). The ask made again behind
+/// a miss hands on the two that no pool explains
+/// ([`WorkerSelectionStage::encode_selection_over`]).
+fn placement_answers(failure: &PairFailure) -> bool {
+    matches!(
+        failure.verdict,
+        PlacementFailure::PrefillAtCapacity
+            | PlacementFailure::NoPlanBound(_)
+            | PlacementFailure::DecisionFailed(_)
+    )
 }
 
 /// The first rule of the encode route that Grand Central is stated for a
@@ -7276,7 +7282,7 @@ mod tests {
     /// no runtime. A request with an item is refused there 503
     /// `ec_incompatible_pair` under both. With one more decode, of the
     /// encoder's runtime, both place the request on that one at every
-    /// call. Grand Central is stated the one rule for it
+    /// call. Grand Central is stated the route's first rule for it
     /// ([`states_runtime`]): its encode pass alone takes the decode that
     /// states none.
     #[tokio::test]
@@ -7479,9 +7485,9 @@ mod tests {
     /// of its pool, and the decode at that place among its partners.
     ///
     /// The fleet is one where the two counts agree. The engine asks the
-    /// route's one rule of each worker it counts ([`states_runtime`]), and
-    /// the classic lines count among the workers an available encoder
-    /// serves.
+    /// route's two rules of each worker it counts ([`states_runtime`],
+    /// [`prepared_decode_is_served`]), and the classic lines count among
+    /// the workers an available encoder serves.
     #[test]
     fn an_item_request_that_names_its_worker_goes_to_that_pair_under_both() {
         let model = "epd-named";
@@ -7635,7 +7641,7 @@ mod tests {
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
     }
 
-    /// The route's one rule holds for a request that carries an item and
+    /// The route's first rule holds for a request that carries an item and
     /// names its worker ([`states_runtime`]). Where the one decode states no
     /// runtime, the request takes nobody under either, and is refused: 503
     /// `no_available_workers`. With the rule left out for such a request
