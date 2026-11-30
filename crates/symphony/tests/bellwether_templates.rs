@@ -1622,6 +1622,126 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     }
 }
 
+/// One call of `get_weather` for each registry table with one tag a call whose layout says what
+/// its template writes between two calls, the Qwen3 tables aside: the table's name, that text,
+/// and the call as the acceptor above reads its tag. That is the call as the tag writes it but
+/// for `glm` and `iquest`, whose tags write the arguments in the `glm_xml` style where the
+/// acceptor reads a schema's leaf as one JSON value.
+const ONE_CALL_OF: &[(&str, &str, &str)] = &[
+    (
+        "qwen2.5",
+        "\n",
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    ),
+    (
+        "qwen3_tagged_direct",
+        "",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</tool_call>",
+    ),
+    (
+        "seed_oss",
+        "\n",
+        "<seed:tool_call>\n<function=get_weather>\n<parameter=city>Paris</parameter>\n</function>\n</seed:tool_call>",
+    ),
+    (
+        "ling",
+        "\n",
+        "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+    ),
+    (
+        "iquest",
+        "",
+        "<iquest_tool_call>get_weather{\"city\": \"Paris\"}</iquest_tool_call>",
+    ),
+    ("mistral_v13", "", "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"),
+    (
+        "minicpm5",
+        "\n",
+        "<function name=\"get_weather\"><param name=\"city\">Paris</param></function>",
+    ),
+    (
+        "dots3",
+        "\n",
+        "<dots_function_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">\nParis\n</parameter>\n</invoke>\n</dots_function_call>",
+    ),
+    (
+        "gemma4",
+        "",
+        "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+    ),
+    (
+        "function_gemma",
+        "",
+        "<start_function_call>call:get_weather{city:<escape>Paris<escape>}<end_function_call>",
+    ),
+    ("glm", "", "<tool_call>get_weather{\"city\": \"Paris\"}</tool_call>"),
+    (
+        "glm4",
+        "\n",
+        "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+    ),
+    (
+        "longcat",
+        "\n",
+        "<longcat_tool_call>get_weather\n<longcat_arg_key>city</longcat_arg_key>\n<longcat_arg_value>Paris</longcat_arg_value>\n</longcat_tool_call>",
+    ),
+];
+
+/// Each of those tables, by the acceptor above: its layout says the text of the list between two
+/// calls, and the tag of a required turn that may hold several calls takes one call, two with
+/// that text between them, and no words after a call.
+#[test]
+fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    for (name, between, call) in ONE_CALL_OF {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == *name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let says = format
+            .layout()
+            .and_then(|layout| layout.between_calls.as_deref());
+        if says != Some(*between) {
+            wrong.push(format!(
+                "{name}: its layout says {says:?} between two calls, the list {between:?}"
+            ));
+        }
+        let required = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no tag"));
+        for (text, taken, what) in [
+            (call.to_string(), true, "one call"),
+            (format!("{call}{between}{call}"), true, "two calls"),
+            (format!("{call}{between}Done."), false, "words after a call"),
+        ] {
+            if accepts(&required, &text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn every_layout_here_fits_its_table() {
     let Some((word, space)) = classes() else {
