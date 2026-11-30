@@ -21,7 +21,7 @@ use serde_json::json;
 
 use super::{
     decision_slots::DecideStats,
-    metrics::{LoadTotals, Metrics},
+    metrics::{LoadTotals, Metrics, Scraped},
     readiness::Readiness,
     PROTOCOL_PACKAGE,
 };
@@ -111,8 +111,10 @@ async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
             || admin.readiness.sample(),
             &(admin.loads)(),
             &admin.decides,
-            || admin.store.stats(),
-            || (admin.outside)(),
+            || Scraped {
+                store: admin.store.stats(),
+                outside: (admin.outside)(),
+            },
         ),
     )
         .into_response()

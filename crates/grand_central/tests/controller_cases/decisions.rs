@@ -309,7 +309,6 @@ async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
         // The add of a worker whose policy turns its probes off: the call's
         // connect signal readies it. No call asks for a build: the served
         // loop pays it.
-        let builds = store.membership_builds();
         let request = RegisterWorkerRequest {
             spec: Some(WorkerSpec {
                 url: "http://w.fleet:8000".to_owned(),
@@ -381,7 +380,6 @@ async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
                 break;
             }
         }
-        assert_eq!(store.membership_builds(), builds + 1);
 
         stop.send(()).expect("the serve is listening for the stop");
     };

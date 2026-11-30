@@ -43,7 +43,7 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
         memory::seam, DecodeSide, GatewayId, Hand, LeaseRecord, LeaseState, MemoryStore,
-        PickRecord, Registrant, WorkerFacts,
+        PickRecord, WorkerFacts,
     },
     tracking::{
         lease::{
@@ -1492,27 +1492,6 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
     assert_eq!(sends(&standing, left), 0);
     assert_eq!(sends(&standing, prefill), 0, "no prefill was sent");
     assert_eq!(sends(&first, stays), 0, "the generation that left");
-}
-
-/// A dispatch on a worker whose object stands is counted while the
-/// store's world lists the worker not yet: a registration's object
-/// stands from its write, and the world lists the worker at the build
-/// its publication window ends with. The decision that sent the
-/// request read the worker objects, and so does its count.
-#[test]
-fn a_dispatch_inside_a_registrations_window_is_counted() {
-    let store = Arc::new(MemoryStore::new());
-    let objects = holder(&store);
-    tells(&store, &objects);
-    let t0 = Instant::now();
-    let count = counting(&store, 1);
-    let written = objects.upsert(&store, stated("late"), Registrant::Control);
-    let joined = written.expect("the store takes the write").id();
-    issued_on(&store, 1, 1, joined, t0);
-    let waits = store.unlisted(joined);
-    assert!(waits, "the world lists the worker inside its window");
-    dispatched(&store, &Hand::new(A), &a_dispatched(1), t0).expect("the frame reads");
-    assert_eq!(sends(&count, joined), 1);
 }
 
 /// An apply hands the standing generation's sends to the generation it

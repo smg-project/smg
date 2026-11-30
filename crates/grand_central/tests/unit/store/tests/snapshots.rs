@@ -243,7 +243,6 @@ fn a_watch_snapshot_publishes_the_cut_at_once_and_tells_the_members_once() {
     cut.epoch += 2;
     let epoch = cut.epoch;
     store.upsert(facts("http://owed:1", 1));
-    assert!(store.publish_due().is_some(), "a build is owed");
     heard.lock().expect("the stage heard").clear();
     let before = store.snapshot();
     assert!(store.watch_from(cut));
@@ -252,8 +251,6 @@ fn a_watch_snapshot_publishes_the_cut_at_once_and_tells_the_members_once() {
         "a world of the cut stands at once"
     );
     assert_eq!(store.epoch(), epoch);
-    assert_eq!(store.publish_due(), None);
-    assert_eq!(store.filed_members(), 0);
     let (_, rows) = store.all_rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, id);

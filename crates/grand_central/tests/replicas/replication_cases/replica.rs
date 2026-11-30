@@ -537,11 +537,10 @@ async fn a_followed_row_reaches_the_published_world_of_a_standby() {
         // hold.
         let row = replica.workers.read_row_under("http://a:8000");
         let cut = replica.workers.checkpoint(&replica.store).rows;
-        let on_file = row.is_some_and(|row| {
+        row.is_some_and(|row| {
             cut.iter()
                 .any(|told| told.id == row.id && told.facts.key == "http://a:8000")
-        });
-        on_file && replica.store.publish_due().is_none()
+        })
     };
     assert!(!published(&standby), "no row is written yet");
 

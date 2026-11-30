@@ -153,7 +153,7 @@ fn store_of(fleet: &[WorkerFacts]) -> MemoryStore {
         let ids: Vec<_> = pool
             .map(|facts| identity(&facts.key, facts.incarnation))
             .collect();
-        filled::filled(&store, &ids, model);
+        filled::filled(&ids, model);
     }
     store
 }

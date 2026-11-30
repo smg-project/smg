@@ -4126,11 +4126,13 @@ remainder is the copy that stays.
 
 Step 4 below takes the table of records apart. It has ended the
 second copy of the facts **[built]**. The records themselves end later, with the published copy, whose
-membership build reads them.
+list of members is written from them.
 The published copy holds no row of a record, and a status change makes no
 publication. A gateway's vetoes stand in it once a gateway, by worker id **[built]**: it holds
-no pool by model and role, and a veto waits for no membership build. Its membership build ends
-when a pick's booking reads the worker objects: a later step **[planned]**.
+no pool by model and role. Its membership build is ended **[built]**: a join's write puts its
+worker's id into the list of members, and a leave's takes it out with the worker's vetoes, each in
+the world that write publishes. A join and a leave are in force when the write answers. No window
+holds a write back, and no call publishes, wakes or waits.
 
 **What stands beside an object [built].** `RowRemainder` (`worker_host/remainder.rs`) holds
 what a registration stated and the worker object does not hold as stated. The code that keeps
@@ -4294,7 +4296,7 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    its id are deleted with that cut. A host reads a record, and cuts a first copy, off the code
    that keeps the objects. A host that keeps none reads no record of the store. Last come the
    store's reads of the record before a write. The
-   records themselves stay for the published copy's membership build, and go with that copy.
+   records themselves stay for the published copy's list of members, and go with that copy.
 
    The task is deleted
    **[built]**: the calls a record is written by are public, a host of the worker objects

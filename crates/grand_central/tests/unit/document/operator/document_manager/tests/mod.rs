@@ -86,167 +86,19 @@ fn generations() -> (Arc<MemoryStore>, DocumentManager) {
     )
 }
 
-/// The door builds a generation with its document's lists: a document
-/// of engine families alone, applied through it, lists the member that
-/// joins after.
+/// The door builds a generation with its document's lists: under a
+/// document of engine families alone, applied through it, the standing
+/// world's lists hold the family named and leave another outside. They
+/// name no zone, so no zone is outside them.
 #[test]
-fn a_document_applied_through_the_door_lists_the_member_that_joins() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
+fn a_document_applied_through_the_door_stands_with_its_lists() {
     let (store, generations) = generations();
     let document = format!("{RANDOM}view:\n  engines: [alpha]\n");
     yaml(&generations, document).expect("a valid document");
-    let join = |key: &str, engine: &str| {
-        store.upsert(WorkerFacts {
-            key: key.to_owned(),
-            engine: key.to_owned(),
-            incarnation: 1,
-            engine_kind: engine.to_owned(),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-        // The members are read under the lists at the build the join
-        // owes.
-    };
-    join("http://a:8000", "alpha");
-    assert_eq!(store.outside_lists(), OutsideLists::default());
-    join("http://b:8000", "beta");
-    let outside = OutsideLists {
-        engines: 1,
-        zones: 0,
-    };
-    assert_eq!(store.outside_lists(), outside);
-}
-
-/// A generation whose lists differ from the standing one's has the standing
-/// members read again under them at its apply. The count of members outside
-/// the lists is the new generation's at once: no membership write and no
-/// build come between the apply and the read.
-#[test]
-fn an_apply_of_other_lists_counts_the_standing_members_under_them() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
-    let (store, generations) = generations();
-    let listing = |engines: &str| {
-        let document = format!("{RANDOM}view:\n  engines: [{engines}]\n");
-        yaml(&generations, document).expect("a valid document");
-        store.outside_lists().engines
-    };
-    assert_eq!(listing("alpha"), 0, "no member stands yet");
-    for (key, engine) in [("http://a:8000", "alpha"), ("http://b:8000", "beta")] {
-        store.upsert(WorkerFacts {
-            key: key.to_owned(),
-            engine: key.to_owned(),
-            incarnation: 1,
-            engine_kind: engine.to_owned(),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-    }
-    let one = OutsideLists {
-        engines: 1,
-        zones: 0,
-    };
-    assert_eq!(store.outside_lists(), one);
-    // The next list takes the second member in, and the one after leaves
-    // both out.
-    assert_eq!(listing("alpha, beta"), 0);
-    assert_eq!(listing("gamma"), 2);
-}
-
-/// A member's reading under the lists is carried while its record stands
-/// at the revision it was read at, and made again once a write moved it. A
-/// member that registers again under a family and a zone the lists do not
-/// name is counted outside both at the next build, and inside again under
-/// listed ones.
-#[test]
-fn a_member_written_again_is_read_again_under_the_lists() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
-    let (store, generations) = generations();
-    let document = format!("{RANDOM}view:\n  engines: [alpha]\n  zones: [east]\n");
-    yaml(&generations, document).expect("a valid document");
-    let written_under = |family: &str, zone: &str| {
-        store.upsert(WorkerFacts {
-            key: "http://a:8000".to_owned(),
-            engine: "http://a:8000".to_owned(),
-            incarnation: 1,
-            engine_kind: family.to_owned(),
-            zone: Some(zone.to_owned()),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-        store.outside_lists()
-    };
-    let (inside, outside) = (
-        OutsideLists::default(),
-        OutsideLists {
-            engines: 1,
-            zones: 1,
-        },
-    );
-    assert_eq!(written_under("alpha", "east"), inside);
-    assert_eq!(written_under("beta", "west"), outside);
-    assert_eq!(written_under("alpha", "east"), inside);
-}
-
-/// Lists of label selectors alone leave no member outside them, and the
-/// store reads no member under them. The lists that follow count every
-/// standing member all the same, at their apply and at the build behind a
-/// join: a list of families counts by family, a list of zones by zone.
-#[test]
-fn lists_of_labels_alone_leave_no_member_outside_and_the_next_lists_count_every_member() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
-    let (store, generations) = generations();
-    let view = |lists: &str| {
-        let document = format!("{RANDOM}view:\n  {lists}\n");
-        yaml(&generations, document).expect("a valid document");
-        store.outside_lists()
-    };
-    let join = |key: &str| {
-        store.upsert(WorkerFacts {
-            key: key.to_owned(),
-            engine: key.to_owned(),
-            incarnation: 1,
-            engine_kind: "beta".to_owned(),
-            zone: Some("west".to_owned()),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-        store.outside_lists()
-    };
-    let outside = |engines: u32, zones: u32| OutsideLists { engines, zones };
-    assert_eq!(view("labels: [tier]"), outside(0, 0));
-    assert_eq!(join("http://a:8000"), outside(0, 0));
-    assert_eq!(join("http://b:8000"), outside(0, 0));
-    // The store keeps no member's read under the selectors alone: the
-    // lists pass ran at neither build.
-    assert_eq!(store.listed_members(), 0);
-    // A list of families counts both members at its apply, and the member
-    // that joins behind it at its build.
-    assert_eq!(view("engines: [alpha]"), outside(2, 0));
-    // Under such a list the store keeps a read for each member: the
-    // apply's two, then the build's third.
-    assert_eq!(store.listed_members(), 2);
-    assert_eq!(join("http://c:8000"), outside(3, 0));
-    assert_eq!(store.listed_members(), 3);
-    // The selectors alone again: none is outside, at the apply and at a
-    // build.
-    assert_eq!(view("labels: [tier]"), outside(0, 0));
-    // The apply let go of the three reads and read no member.
-    assert_eq!(store.listed_members(), 0);
-    assert_eq!(join("http://d:8000"), outside(0, 0));
-    // The build behind the join kept none either.
-    assert_eq!(store.listed_members(), 0);
-    // A list of zones counts the four at its apply and the fifth at its
-    // build.
-    assert_eq!(view("zones: [east]"), outside(0, 4));
-    assert_eq!(join("http://e:8000"), outside(0, 5));
+    let outside =
+        |family: &str| store.deciding(|world| world.spec().lists().outside(family, Some("west")));
+    assert_eq!(outside("alpha"), (false, false));
+    assert_eq!(outside("beta"), (true, false));
 }
 
 /// The writer that applies mints the number: a document with no line

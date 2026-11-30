@@ -139,7 +139,7 @@ fn pool_on(n: usize, log: Option<Log>) -> Pool {
         })
         .collect();
     landed(&store, epoch);
-    filled::filled(&store, &ids, MODEL);
+    filled::filled(&ids, MODEL);
     Pool { store, log, ids }
 }
 

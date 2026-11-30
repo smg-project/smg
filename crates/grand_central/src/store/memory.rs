@@ -216,9 +216,8 @@ impl MemoryStore {
     /// restore's locks are let go. `false`, with nothing changed, where the
     /// journal refuses the place ([`Journal::restart`]).
     ///
-    /// The membership is built from the cut's rows at once, whatever the
-    /// publication window, and no build is left owed: a decision after the
-    /// restore reads its rows.
+    /// The world's members are laid from the cut's rows at once: a
+    /// decision after the restore reads its rows.
     ///
     /// A replica that restores holds no lease. What stands on file was
     /// filed while this replica led and is another history's by now: its
@@ -368,11 +367,10 @@ impl MemoryStore {
     /// applier and a watcher also lay the row at the next event that tells
     /// it and that the store takes.
     ///
-    /// The membership build follows as at the leader's own write: a join, a
-    /// refresh and a patch leave their build owed, which the replica's loop
-    /// pays at the window's end where nothing paid it before, and a leave
-    /// pays its own before it is told: a removal, a replaced incarnation, a
-    /// registration that takes its worker off a model.
+    /// The world follows as at the leader's own write: a join lists its
+    /// member and a leave takes it out, each in the world its write
+    /// publishes and ahead of its word to the engine. A refresh and a patch
+    /// publish nothing.
     ///
     /// The change is applied only where it fits the tables: the epoch is
     /// the next one, a new row's id is free and a registration's key too,
@@ -1925,10 +1923,9 @@ impl MemoryStore {
     /// veto the all-vetoed rule lifts as its last resort, says so through
     /// the noted door, with no hold. A veto for a worker without a row
     /// (never registered, or
-    /// removed) writes nothing; the clear needs no such guard. A veto on a
-    /// worker that no published world lists yet is published as any other:
-    /// a decision can pick such a worker, inside its registration window,
-    /// and the world this write leaves carries the veto. A gateway
+    /// removed) writes nothing; the clear needs no such guard. A worker
+    /// with a row is a member of the world that stands, so the world this
+    /// write leaves carries the veto on one of its members. A gateway
     /// gone past its grace period takes its vetoes with it
     /// ([`Self::drop_gateways`]).
     /// The controller's presence table alone writes a gateway's vetoes,

@@ -258,6 +258,23 @@ struct DecideCounters {
     outlasted: Counter,
 }
 
+/// What one scrape reads of the store: its counts, and the members outside
+/// the standing generation's lists, `engines` then `zones`, as the holder
+/// of the rows counts them at the scrape. The store's counts alone state
+/// no member outside a list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Scraped {
+    pub(crate) store: StoreStats,
+    pub(crate) outside: [u32; 2],
+}
+
+impl From<StoreStats> for Scraped {
+    fn from(store: StoreStats) -> Self {
+        let outside = [0; 2];
+        Self { store, outside }
+    }
+}
+
 impl Metrics {
     /// A recorder with the series registered and the start time set.
     ///
@@ -503,13 +520,12 @@ impl Metrics {
     /// decide call's and the store's read, and the render, with no other
     /// scrape between the sample and the render. Two scrapes across a change
     /// of role each render one state, their own.
-    pub(crate) fn render<S: Into<Sample>>(
+    pub(crate) fn render<S: Into<Sample>, C: Into<Scraped>>(
         &self,
         sample: impl FnOnce() -> S,
         loads: &LoadTotals,
         decides: &DecideStats,
-        store: impl FnOnce() -> StoreStats,
-        outside: impl FnOnce() -> [u32; 2],
+        store: impl FnOnce() -> C,
     ) -> String {
         let _one = self.scrape.lock();
         let sample = sample().into();
@@ -526,7 +542,7 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
         }
         self.observe_decides(decides);
-        self.observe_store(store(), outside());
+        self.observe_store(store().into());
         self.handle.render()
     }
 
@@ -562,9 +578,14 @@ impl Metrics {
 
     /// Sets the store's series from one read of its counts, the lifecycle
     /// calls that panicked and the panics its engine held, by kind, and
-    /// the members outside a list from `outside`, the holder's count of
-    /// its rows at this scrape: `engines`, then `zones`.
-    fn observe_store(&self, counts: StoreStats, outside: [u32; 2]) {
+    /// the members outside a list as the scrape counted them.
+    fn observe_store(
+        &self,
+        Scraped {
+            store: counts,
+            outside,
+        }: Scraped,
+    ) {
         for (gauge, count) in self.outside.iter().zip(outside) {
             gauge.set(f64::from(count));
         }

@@ -67,7 +67,7 @@ fn populated() -> (MemoryStore, Vec<WorkerId>) {
         WORKERS,
         "a registration did not land"
     );
-    filled::filled(&store, &ids, "m");
+    filled::filled(&ids, "m");
     (store, ids)
 }
 

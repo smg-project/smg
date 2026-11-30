@@ -251,42 +251,6 @@ async fn a_decode_calls_frame_counts_the_decodes_its_wires_take_and_its_cut_hash
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
 }
 
-/// A decode call can pick a decode the store's world does not list yet,
-/// as a single request's decision can pick such a worker: the worker
-/// objects follow a registration as its write lands. The side's issue
-/// books the worker's count all the same, by the slot the registration
-/// filed.
-#[tokio::test]
-async fn a_decode_calls_pick_inside_its_workers_registration_window_books_its_count() {
-    let (mut bed, _, prefill) = later_bed();
-    let (id, [chosen, other], _) = held(&mut bed).await;
-    // One more decode, written ready and never published: the build
-    // that lists it is still owed. A lease filed on the other
-    // decode leaves the new one alone with nothing in flight.
-    let key = String::from("http://late:8000");
-    let facts = WorkerFacts {
-        key: key.clone(),
-        engine: key,
-        incarnation: 1,
-        role: Role::Decode,
-        models: vec![MODEL.to_owned()],
-        dp_size: 1,
-        max_running: Some(4),
-        ..WorkerFacts::default()
-    };
-    let late = rewritten(&bed, facts);
-    let row = bed.store.row(late).expect("the row");
-    bed.reads
-        .objects
-        .connect_row(&bed.store, late, row.revision);
-    assert!(bed.store.unlisted(late), "no world lists the worker yet");
-    file(&bed.store, 1, other, bed.script.taken);
-    let answer = bed.ask(call(1, id)).await;
-    assert_eq!(pair_of(&answer).0[0], (prefill.0, Some(late.0)));
-    assert_eq!(decode_on_file(&bed, id), (LeaseState::ISSUED, late));
-    assert_eq!(booked(&bed, [prefill, chosen, other, late]), [2, 1, 1, 1]);
-}
-
 /// A decode call whose pick is no member of the store issues nothing:
 /// `Busy` with no reason, counted, and the side stands chosen on the
 /// decode its first pick named. The call's own pick is the other decode,

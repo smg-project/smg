@@ -256,7 +256,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
         let serves = |row: &&WorkerRow| row.facts.role == role && row.facts.models.contains(&first);
         let ids: Vec<_> = on_file.iter().filter(serves).map(|row| row.id).collect();
         assert_eq!(ids.len(), shape.members as usize, "the {role:?} members");
-        filled::filled(store, &ids, &first);
+        filled::filled(&ids, &first);
     }
     // Asked for the build alone: the monitor's first poll finds the client.
     for member in objects.registry().get_all() {
