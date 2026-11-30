@@ -7,7 +7,7 @@
 //! resolves, as [`has_room_of`] does for `has-room` and [`picker_of`] for a
 //! picker.
 
-use std::sync::Arc;
+use std::{cmp::Ordering, sync::Arc};
 
 use super::{
     above_zero, at_least_one, at_or_above_zero, named_term, unit_interval, At, Deferred, Named,
@@ -79,6 +79,12 @@ fn check_stage(stage: &ScoreStage, at: &At) -> Result<(), SpecError> {
             at.number(
                 "decay",
                 p.decay,
+                at_or_above_zero,
+                "a finite number at or above zero",
+            )?;
+            at.number(
+                "temperature",
+                p.temperature,
                 at_or_above_zero,
                 "a finite number at or above zero",
             )?;
@@ -224,7 +230,8 @@ enum Resolved<T> {
 
 /// What a prefix depth breaks against the view that carries a request's
 /// block hashes: `under` when it holds no whole block of the view's block
-/// size, `over` when a request carries no block that deep.
+/// size, `over` when a request carries no block that deep
+/// ([`ViewSpec::compare_depth`]).
 fn depth_edge(
     depth: u32,
     gates: Gates,
@@ -232,10 +239,10 @@ fn depth_edge(
     under: &'static str,
     over: &'static str,
 ) -> Option<&'static str> {
-    match depth / gates.block_size {
-        0 => Some(under),
-        blocks if blocks > view.max_block_hashes => Some(over),
-        _ => None,
+    match view.compare_depth(depth, gates.block_size) {
+        Ordering::Less => Some(under),
+        Ordering::Greater => Some(over),
+        Ordering::Equal => None,
     }
 }
 
@@ -356,10 +363,14 @@ fn scorer_of(
                 prefix_margin_tokens: own.prefix_margin_tokens,
                 ..gates
             };
-            Resolved::Built(with_load_report_age_limit(
-                PrefixAffinity::new(p, gates),
-                max_age,
-            ))
+            // A temperature above zero builds the stage that draws among
+            // the holders. Without one the stage is the one it was: its
+            // passes hold nothing of the draw.
+            Resolved::Built(if p.temperature.is_some_and(|t| t > 0.0) {
+                with_load_report_age_limit(PrefixAffinity::tempered(p, gates), max_age)
+            } else {
+                with_load_report_age_limit(PrefixAffinity::new(p, gates), max_age)
+            })
         }
         ScoreStage::KvPressure(_) => built_scorer(KvPressure),
         ScoreStage::WarmupSlice(p) => Resolved::Built(with_load_report_age_limit(
@@ -1066,23 +1077,7 @@ pub(super) fn check_profile(
             }
         }
     }
-    // The classic policy tempers the overlap alone, among the workers that
-    // hold a request's prefix, and the load settles the rest. The picker
-    // tempers the combined score over every row: beside a stage that
-    // scores the holders its draw sends a request to a worker that holds
-    // nothing of it. The draw among the holders is not in this build, so a
-    // temperature above zero is not either where the profile scores by
-    // prefix affinity: it holds a spill gate there.
-    let among_holders = spill_gate.is_some()
-        && matches!(
-            &p.pick,
-            PickSpec::Params(PickStage::BestWithTemperature(t)) if t.temperature > 0.0
-        );
     let picker = match picker_of(&p.pick, name, &at, from, settings, &mut sent)? {
-        Resolved::Built(_) if among_holders => {
-            deferred.note(at.field("pick"), "the best-with-temperature picker");
-            None
-        }
         Resolved::Built(picker) => Some(picker),
         Resolved::NotInBuild(what) => {
             deferred.note(at.field("pick"), what);

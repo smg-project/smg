@@ -462,8 +462,17 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             // The rows are filled with no read of a worker object where
             // the three lists are wholly available and the host states no
-            // veto beside any.
-            let live = live.rested_where(spec.engine(), |word| {
+            // veto beside any. A request the encode side lays no pass for
+            // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
+            // no stage of the encode profile, and is asked the pair's word.
+            // The engine asks which only where a binding answers. The word
+            // the lists were asked under is kept for the encoders, which
+            // are written behind the host's admission.
+            let laid = || items.lays_a_pass(facts.media.holds_pixels());
+            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let mut asked_under = 0;
+            let live = live.rested_where(stands, |word| {
+                asked_under = word;
                 pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
@@ -485,6 +494,16 @@ impl EncodeLists<'_> {
             };
             let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
+            // The host's admission was asked between the word's read and
+            // this write: where a published state moved meanwhile, the
+            // encoders are read whole.
+            let moved;
+            let encode_live = if encode_live.stands_still(asked_under) {
+                encode_live
+            } else {
+                moved = encode_live.read_whole();
+                &moved
+            };
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             // An encoder's limit of running requests, as its registration
             // states it: the worker object's own, read in place where the

@@ -3,7 +3,7 @@
 //!
 //! One invariant: **a decision reads one publication.** A world is
 //! everything the store published together: the gateways' standing
-//! vetoes, each member's slot in the store's counts and the generation
+//! vetoes, a controller's list of every member's id, and the generation
 //! they were published under ([`StoreSnapshot::spec`]). One load hands a
 //! decision all of it, so the vetoes it reads and the engine with its
 //! number are of one publication, never the vetoes of one and the engine of
@@ -12,7 +12,8 @@
 //!
 //! **A world holds no row of a worker.** A decision reads a worker's facts
 //! and its status on its worker object. A world names a worker by its id
-//! alone: in a veto, and beside its slot.
+//! alone: in a veto, and in the list of members a controller's decision
+//! tests its pick against.
 //!
 //! **A membership write owes its build.** A registration, its refresh and
 //! a patch write their row and leave one membership build owed. The store's
@@ -20,13 +21,14 @@
 //! storm of joins builds once a window, and an asker pays it at
 //! once ([`MemoryStore::publish_now`](crate::store::MemoryStore::publish_now)).
 //! A removal and a replaced incarnation pay the build before they answer:
-//! the worker that left holds no slot and no veto from there on, and a
-//! storm of removals builds once a removal. So does a registration that
-//! takes its worker off a model.
+//! the worker that left is listed no more and holds no veto from there on,
+//! and a storm of removals builds once a removal. So does a registration
+//! that takes its worker off a model.
 //!
-//! What a membership build derives (each member's slot) is built once and
-//! shared by every world until the next membership build. Between two
-//! membership builds a publication derives nothing: it is one small object.
+//! What a membership build derives (a controller's list of the members'
+//! ids) is built once and shared by every world until the next membership
+//! build. Between two membership builds a publication derives nothing: it
+//! is one small object.
 //!
 //! **The store derives no pair class.** A model's pair classes are derived
 //! by whoever holds its worker objects, from what its prefills and decodes
@@ -73,7 +75,6 @@ use crate::{
         workers::{WorkerFacts, WorkerRow},
         GatewayId, StaleGeneration,
     },
-    tracking::in_flight::{InFlightCounts, WorkerSlot},
 };
 
 #[cfg(test)]
@@ -89,15 +90,6 @@ pub const PUBLISH_WINDOW: Duration = Duration::from_millis(20);
 /// Microseconds from `origin` to `at`, saturating at both ends.
 pub(super) fn micros(origin: Instant, at: Instant) -> u64 {
     u64::try_from(at.saturating_duration_since(origin).as_micros()).unwrap_or(u64::MAX)
-}
-
-/// What one membership build derives: each member's slot. Built once per
-/// membership build and shared by every world published until the next.
-#[derive(Default)]
-struct Derived {
-    /// Every member the build read, by id, each with its slot in the
-    /// counts ([`StoreSnapshot::booked_of`]).
-    slots: Box<[(WorkerId, WorkerSlot)]>,
 }
 
 /// A veto's two ends as the writer keeps them, with no kind. The veto masks
@@ -509,7 +501,12 @@ pub struct OutsideLists {
 /// changes once published.
 pub struct StoreSnapshot {
     origin: Instant,
-    derived: Arc<Derived>,
+    /// Every member the last membership build read, by id and in id
+    /// order: one that serves a model, and one that offers none
+    /// ([`Self::lists`]). Built once a membership build and shared by
+    /// every world published until the next.
+    #[cfg(feature = "controller")]
+    members: Arc<[WorkerId]>,
     /// The standing vetoes, a run a gateway, sorted by gateway: empty
     /// while no veto stands in the store.
     vetoes: Arc<[GatewayRun]>,
@@ -575,15 +572,14 @@ impl StoreSnapshot {
         micros(self.origin, at)
     }
 
-    /// The slot of worker `id`'s count, where the worker was a member
-    /// when this world's membership was built: in a pool, or in none
-    /// where it offers no model. `None` for a worker that was no member
-    /// then. One binary search of the members by id, whatever the pools:
-    /// a lease written outside a decision reads it too.
-    pub(crate) fn booked_of(&self, id: WorkerId) -> Option<WorkerSlot> {
-        let slots = &self.derived.slots;
-        let at = slots.binary_search_by_key(&id, |&(of, _)| of).ok()?;
-        slots.get(at).map(|&(_, slot)| slot)
+    /// Whether worker `id` was a member when this world's membership was
+    /// built: one that serves a model, or one that offers none. One binary
+    /// search of the members by id. It is the test of a decision's pick: a
+    /// worker this world does not list is asked of the store
+    /// ([`MemoryStore::lists`](crate::store::MemoryStore::lists)).
+    #[cfg(feature = "controller")]
+    pub(crate) fn lists(&self, id: WorkerId) -> bool {
+        self.members.binary_search(&id).is_ok()
     }
 
     /// `gateway`'s standing vetoes, lent for one decision and read by
@@ -677,21 +673,21 @@ pub(super) fn left_models(old: WorkerFacts, new: &WorkerFacts) -> Vec<String> {
 pub(super) struct Writer {
     window: Duration,
     origin: Instant,
-    derived: Arc<Derived>,
+    /// The members' ids as the last membership build listed them: every
+    /// world carries them until the next ([`StoreSnapshot::lists`]).
+    #[cfg(feature = "controller")]
+    members: Arc<[WorkerId]>,
     /// How many membership builds were made.
     builds: u64,
     /// Every replaced world a reader still held when the cell let it go
     /// ([`Self::replaced`]), until a publication finds no reader holding it
     /// and lets it go. The cell holds the standing world and the writer
     /// each of these, so a decision that drops the last reader's hold
-    /// frees nothing: not the world, its vetoes, its derived tables nor its
-    /// generation.
+    /// frees nothing: not the world, its vetoes, its list of members nor
+    /// its generation.
     worlds: Vec<Arc<StoreSnapshot>>,
     /// How many worlds the writer published.
     publications: u64,
-    /// The store's counts of the leases on file: the one table of the
-    /// store's life, which the leases' file writes and a world lends.
-    counts: Arc<InFlightCounts>,
     vetoes: Arc<Vetoes>,
     /// The vetoes as the world carries them: a run a gateway, sorted by
     /// gateway, built again at each write that changes a list.
@@ -740,11 +736,11 @@ impl Writer {
         Self {
             window,
             origin,
-            derived: Arc::default(),
+            #[cfg(feature = "controller")]
+            members: Arc::default(),
             builds: 0,
             worlds: Vec::new(),
             publications: 0,
-            counts: Arc::default(),
             vetoes: Arc::default(),
             runs: Arc::default(),
             spec: Arc::new(Applied::unbound(origin)),
@@ -758,18 +754,13 @@ impl Writer {
         }
     }
 
-    /// The store's counts of the leases on file, for the leases' file to
-    /// write.
-    pub(super) fn counts(&self) -> Arc<InFlightCounts> {
-        Arc::clone(&self.counts)
-    }
-
     /// A world of everything published so far: one small object. Nothing
     /// derived is built here.
     pub(super) fn world(&self) -> Arc<StoreSnapshot> {
         Arc::new(StoreSnapshot {
             origin: self.origin,
-            derived: Arc::clone(&self.derived),
+            #[cfg(feature = "controller")]
+            members: Arc::clone(&self.members),
             vetoes: Arc::clone(&self.runs),
             spec: Arc::clone(&self.spec),
             #[cfg(feature = "controller")]
@@ -816,7 +807,7 @@ impl Writer {
     pub(super) fn apply<'a>(
         &mut self,
         spec: AppliedSpec,
-        members: impl Iterator<Item = (&'a WorkerRow, WorkerSlot)>,
+        members: impl Iterator<Item = &'a WorkerRow>,
     ) -> Result<(Arc<StoreSnapshot>, Option<Arc<Applied>>), StaleGeneration> {
         let relisted = spec.lists() != self.spec.lists();
         let next = Arc::new(self.spec.next(spec)?);
@@ -832,7 +823,7 @@ impl Writer {
     /// build reads the members written since the last and carries every
     /// other's ([`Writer::relist`]). Lists that name no engine family and
     /// no zone leave no member outside: no member is read under them.
-    fn list<'a>(&mut self, members: impl Iterator<Item = (&'a WorkerRow, WorkerSlot)>) {
+    fn list<'a>(&mut self, members: impl Iterator<Item = &'a WorkerRow>) {
         let Self {
             spec,
             outside,
@@ -846,7 +837,7 @@ impl Writer {
         if !lists.names_a_family_or_zone() {
             return;
         }
-        for (member, ..) in members {
+        for member in members {
             let read = Held::read(lists, member, *runtime_name);
             outside.engines += u32::from(read.engine_outside);
             outside.zones += u32::from(read.zone_outside);
@@ -876,7 +867,7 @@ impl Writer {
     /// them. Under such lists the pass ends at its first test: nothing was
     /// read under them, and the apply that brought them cleared what stood
     /// ([`Self::list`]).
-    fn relist(&mut self, members: &[(WorkerId, &WorkerRow, WorkerSlot)]) {
+    fn relist(&mut self, members: &[(WorkerId, &WorkerRow)]) {
         let lists = self.spec.lists();
         if !lists.names_a_family_or_zone() {
             return;
@@ -886,7 +877,7 @@ impl Writer {
         incoming.clear();
         let mut from = 0;
         let mut outside = OutsideLists::default();
-        for &(_, member, _) in members {
+        for &(_, member) in members {
             while outgoing.get(from).is_some_and(|held| held.id < member.id) {
                 from += 1;
             }
@@ -904,24 +895,21 @@ impl Writer {
     }
 
     /// Read the membership `members` and publish it through the one door:
-    /// each member's slot, and the vetoes less those of a worker that
-    /// left. Whether a member stands
-    /// outside the standing generation's lists is read where its row's
-    /// revision moved since it was last read, and carried where it stands
-    /// ([`Self::relist`]).
+    /// a controller's list of the members' ids, and the vetoes less those
+    /// of a worker that left. Whether a member stands outside the standing
+    /// generation's lists is read where its row's revision moved since it
+    /// was last read, and carried where it stands ([`Self::relist`]).
     pub(super) fn rebuild<'a>(
         &mut self,
-        members: impl Iterator<Item = (&'a WorkerRow, WorkerSlot)>,
+        members: impl Iterator<Item = &'a WorkerRow>,
     ) -> Arc<StoreSnapshot> {
         // A build takes in every membership write: none stays owed.
         self.owed = None;
         self.builds += 1;
         // The members in id order, by this write's one sort, each id beside
-        // its row and the slot its write gave it: an id is one member, so
-        // the slots and the ids are pushed in order.
-        let mut members: Vec<(WorkerId, &'a WorkerRow, WorkerSlot)> = members
-            .map(|(member, slot)| (member.id, member, slot))
-            .collect();
+        // its row: an id is one member, so the ids are pushed in order.
+        let mut members: Vec<(WorkerId, &'a WorkerRow)> =
+            members.map(|member| (member.id, member)).collect();
         members.sort_unstable_by_key(|&(id, ..)| id);
         // What the members read under the standing generation's lists, in a
         // walk of its own: the walk below holds no line of it. A generation
@@ -931,16 +919,17 @@ impl Writer {
         if !self.spec.lists().is_empty() {
             self.relist(&members);
         }
-        // Every member's id and slot, in the id order of this write's one
-        // sort.
-        let slots: Box<[(WorkerId, WorkerSlot)]> =
-            members.iter().map(|&(id, _, slot)| (id, slot)).collect();
-        debug_assert!(slots.is_sorted_by(|a, b| a.0 < b.0));
-        self.derived = Arc::new(Derived { slots });
+        // Every member's id, in the id order of this write's one sort: one
+        // that serves a model, and one that offers none.
+        #[cfg(feature = "controller")]
+        {
+            self.members = members.iter().map(|&(id, _)| id).collect();
+            debug_assert!(self.members.is_sorted_by(|a, b| a < b));
+        }
         // A worker's vetoes leave with it, in this write's own hold: no
-        // publication shows a veto on a worker that left. The members' ids
-        // are read by the vetoes alone: a membership build with no veto
-        // standing does not collect them.
+        // publication shows a veto on a worker that left. The vetoes read
+        // the members' ids off a list of their own: a membership build with
+        // no veto standing collects none for them.
         if !self.vetoes.by_gateway.is_empty() {
             let ids: Vec<WorkerId> = members.iter().map(|&(id, ..)| id).collect();
             if let Some(vetoes) = self.vetoes.of_members(&ids) {
@@ -1047,7 +1036,7 @@ impl Writer {
     pub(super) fn build_owed<'a>(
         &mut self,
         at: Option<Instant>,
-        members: impl Iterator<Item = (&'a WorkerRow, WorkerSlot)>,
+        members: impl Iterator<Item = &'a WorkerRow>,
     ) -> Option<Arc<StoreSnapshot>> {
         self.owed.take()?;
         if let Some(at) = at {

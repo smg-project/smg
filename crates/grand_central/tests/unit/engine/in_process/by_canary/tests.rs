@@ -1,0 +1,584 @@
+//! The cases of a binding's canary in a gateway's own process: each made
+//! through the engine's own entry, over a list of worker objects. A
+//! canary profile decides a share of its binding's requests, and its
+//! decision serves its request.
+//!
+//! The classic router asks the one policy of a request's model
+//! (`select_pass`, model_gateway/src/routers/common/placement.rs) and
+//! keeps no second policy for a share of its requests. So every answer
+//! here is the engine's own.
+
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use smg_worker::identity::basic::Worker;
+
+use super::super::{
+    single::tests::{answered, decided, pool, request, Asks, MODEL},
+    with_shadow::tests::{Heard, Rule, Takes},
+};
+use crate::{
+    document::spec::{AppliedSpec, Assignment, PolicySpec, SpecError},
+    engine::{
+        decision::Decision,
+        decision_engine::{Decided, Decides, DecisionEngine, Request},
+        framework::{AloneAsks, InTheWay, Picker, Place},
+        in_process::{
+            lists::PublishedList,
+            overlap::{CacheIndex, CacheIndexes},
+            InProcess,
+        },
+        prompt_hashes::HashSeeds,
+        view::{Identity, Phase},
+    },
+    stages::registry::StageRegistry,
+    store::GatewayId,
+    tracking::{
+        lease::{Outcome, Side, TransportClass},
+        DecisionGuard,
+    },
+    Draw,
+};
+
+/// The place of the binding's own profile among the document's, which
+/// orders its profiles by name.
+const LIVE: u16 = 0;
+/// The place of the canary's profile.
+const NEXT: u16 = 1;
+
+/// A document of one binding of every model. Its own profile, `live`,
+/// takes turns over the healthy workers. Its canary's, `next`, sends to the
+/// worker with the fewest requests in flight, for `percent` in a hundred.
+/// `rest` is written into the binding beside them.
+fn document(percent: u8, rest: &str) -> PolicySpec {
+    let text = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "view": {{ "headers": ["x-session-id"] }},
+          "profiles": {{
+            "live": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" }},
+            "next": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-requests"], "pick": "best" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "*" }}, "profile": "live",
+               "canary": {{ "profile": "next", "percent": {percent} }}{rest} }}
+          ]
+        }}"#
+    );
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+    document.generation = 1;
+    document
+}
+
+/// The engine of [`document`].
+fn engine(percent: u8, rest: &str) -> InProcess {
+    let spec = AppliedSpec::validate(&document(percent, rest));
+    InProcess::new(spec.expect("the document validates"))
+}
+
+/// Four workers, the first three with five requests in flight each: the
+/// canary's profile sends to the fourth at every seed, and the binding's
+/// own turns through all four.
+fn list() -> Arc<[Arc<dyn Worker>]> {
+    let list = pool(4);
+    for worker in &list[..3] {
+        (0..5).for_each(|_| worker.increment_load());
+    }
+    list
+}
+
+/// The idle worker's place in [`list`].
+const IDLE: u32 = 3;
+
+/// A first attempt that states its seed and, where `key` names one, its
+/// session key.
+fn stated<'a>(seed: u64, key: Option<&'a str>) -> Request<'a> {
+    let mut request = request();
+    request.facts.seed = seed;
+    request.facts.session_key = key.map_or(Identity::NONE, Identity::plain);
+    request
+}
+
+/// The whole decision of `request` over `members`.
+fn whole(engine: &InProcess, members: &PublishedList, request: Request<'_>) -> Decision {
+    decided(engine, &Asks::of(request, Some(members))).decision
+}
+
+/// The first target of a decision's pick, by its place in the list.
+fn first(decision: &Decision) -> u32 {
+    let pick = decision.pick().expect("a pick");
+    pick.targets.first().expect("a target").position
+}
+
+/// The rule of the draw, written out: the first value of the canary's
+/// stream of `opened`, in a hundred, stands under the share.
+fn drawn(opened: u64, percent: u8) -> bool {
+    Draw::for_stage(opened, "canary").next_u64() % 100 < u64::from(percent)
+}
+
+/// A request that carries no key is the canary's by its seed: the canary's
+/// profile decides the seeds the draw takes, and the binding's own decides
+/// every other. About a fifth of a thousand seeds fall to a share of
+/// twenty, and a seed decided again falls on the side it fell on.
+#[test]
+fn a_canary_decides_the_seeds_its_draw_takes() {
+    let engine = engine(20, "");
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let (mut taken, mut turned) = (0, [0_u32; 4]);
+    for seed in 0..1_000 {
+        let decision = whole(&engine, &members, stated(seed, None));
+        let canary = drawn(seed, 20);
+        let under = if canary { NEXT } else { LIVE };
+        assert_eq!(decision.trace().made_under(), Some(under), "seed {seed}");
+        assert_eq!(decision.trace().seed, seed);
+        if canary {
+            // The canary's stages decided: the idle worker, by a whole
+            // pass that counted its survivors.
+            assert_eq!(first(&decision), IDLE, "seed {seed}");
+            assert!(!decision.trace().drew_first(), "seed {seed}");
+            taken += 1;
+        } else {
+            // The binding's own stages decided: the list's turn.
+            assert!(decision.trace().drew_first(), "seed {seed}");
+            turned[first(&decision) as usize] += 1;
+        }
+        let again = whole(&engine, &members, stated(seed, None));
+        assert_eq!(again.trace().made_under(), Some(under), "seed {seed} again");
+        if !canary {
+            turned[first(&again) as usize] += 1;
+        }
+    }
+    assert!(
+        (150..=250).contains(&taken),
+        "{taken} of 1000 at a share of 20"
+    );
+    assert!(turned.iter().all(|&turns| turns > 0), "{turned:?}");
+}
+
+/// A request that carries a session key is the canary's by its key, at
+/// every seed: a session stays on one side. The share is of the keys.
+#[test]
+fn a_session_key_stays_on_one_side_at_every_seed() {
+    let engine = engine(20, "");
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut taken = 0;
+    for session in 0..400 {
+        let key = format!("session-{session}");
+        let canary = drawn(Identity::plain(&key).hash, 20);
+        let under = if canary { NEXT } else { LIVE };
+        for seed in 0..5 {
+            let decision = whole(&engine, &members, stated(seed, Some(&key)));
+            assert_eq!(
+                decision.trace().made_under(),
+                Some(under),
+                "{key} seed {seed}"
+            );
+        }
+        taken += u32::from(canary);
+    }
+    assert!(
+        (50..=110).contains(&taken),
+        "{taken} of 400 keys at a share of 20"
+    );
+}
+
+/// A raised share only moves keys and seeds to the canary: what a share of
+/// ten takes, a share of thirty takes too.
+#[test]
+fn a_raised_share_keeps_what_the_canary_decided() {
+    let (small, large) = (engine(10, ""), engine(30, ""));
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let under = |engine: &InProcess, seed: u64, key: Option<&str>| {
+        whole(engine, &members, stated(seed, key))
+            .trace()
+            .made_under()
+    };
+    let (mut before, mut after) = (0, 0);
+    for seed in 0..500 {
+        let key = format!("session-{seed}");
+        for key in [None, Some(key.as_str())] {
+            let (at_ten, at_thirty) = (under(&small, seed, key), under(&large, seed, key));
+            assert!(
+                at_ten != Some(NEXT) || at_thirty == Some(NEXT),
+                "seed {seed} {key:?}"
+            );
+            before += u32::from(at_ten == Some(NEXT));
+            after += u32::from(at_thirty == Some(NEXT));
+        }
+    }
+    assert!(before < after, "{before} at ten, {after} at thirty");
+}
+
+/// A share of a hundred is every request, and no request of a binding
+/// that names a canary is answered a place picked alone: a pick reads no
+/// fact of a request, and the draw reads one.
+#[test]
+fn a_canary_binding_takes_the_whole_decision_for_every_request() {
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let all = engine(100, "");
+    for seed in 0..50 {
+        let decision = whole(&all, &members, stated(seed, None));
+        assert_eq!(decision.trace().made_under(), Some(NEXT));
+        assert_eq!(first(&decision), IDLE);
+    }
+    let few = AppliedSpec::validate(&document(1, "")).expect("the document validates");
+    let place = few.engine().place_for(MODEL, Phase::Single);
+    assert!(
+        matches!(
+            place,
+            Place::NotAlone {
+                profile: "live",
+                in_the_way: InTheWay::Canary
+            }
+        ),
+        "{place:?}"
+    );
+    let few = InProcess::new(few);
+    for seed in 0..50 {
+        let asks = Asks::of(stated(seed, None), Some(&members));
+        assert!(
+            matches!(answered(&few, &asks), Decided::Whole(..)),
+            "seed {seed}"
+        );
+    }
+    // Under no canary the same profile's place is one pick of its picker.
+    let mut plain = document(1, "");
+    plain.bindings[0].canary = None;
+    let plain = AppliedSpec::validate(&plain).expect("the document validates");
+    assert!(matches!(
+        plain.engine().place_for(MODEL, Phase::Single),
+        Place::Alone(_)
+    ));
+    let plain = InProcess::new(plain);
+    let asks = Asks::of(stated(7, None), Some(&members));
+    assert!(matches!(answered(&plain, &asks), Decided::Alone(_)));
+}
+
+/// A canary's decision is a live one: its lease is issued, for the worker
+/// its profile picked, and the binding's sessions rule stands for it. A
+/// key the canary placed goes back to its worker while the pin stands,
+/// also once that worker is the busiest: the canary's whole decision
+/// follows the pin as the binding's own does.
+#[test]
+fn a_canarys_decision_is_issued_and_its_key_is_pinned() {
+    let rule = r#", "sessions": { "sticky_header": "x-session-id" }"#;
+    let engine = engine(50, rule);
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    // One key on each side of the draw.
+    let key_on = |canary: bool| {
+        let keys = (0..).map(|at| format!("session-{at}"));
+        let mut keys = keys.filter(|key| drawn(Identity::plain(key).hash, 50) == canary);
+        keys.next().expect("a key on that side")
+    };
+    // One request under `key`, sent to its first target and served there:
+    // the profile it was decided under and the place it went to.
+    let sent = |key: &str, seed: u64| {
+        let asks = Asks::of(stated(seed, Some(key)), Some(&members));
+        let now = Instant::now();
+        let mut guard =
+            DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now).expect("a decision");
+        let under = guard.decision().trace().made_under();
+        let target = guard.take(0).expect("the first target");
+        guard.dispatched(now);
+        guard.completed(
+            &Outcome {
+                side: Side::Single,
+                served: target.id,
+                status: 200,
+                class: TransportClass::Ok,
+                ttft_micros: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                duration_micros: 0,
+            },
+            now,
+        );
+        (under, target.position)
+    };
+    let (canary, live) = (key_on(true), key_on(false));
+    assert_eq!(sent(&canary, 1), (Some(NEXT), IDLE));
+    let (under, pinned) = sent(&live, 1);
+    assert_eq!(under, Some(LIVE));
+    // The idle worker turns the busiest: a new key of the canary's leaves
+    // it, and the pinned key stays.
+    (0..50).for_each(|_| list[IDLE as usize].increment_load());
+    for seed in 2..8 {
+        assert_eq!(sent(&canary, seed), (Some(NEXT), IDLE), "seed {seed}");
+        assert_eq!(sent(&live, seed), (Some(LIVE), pinned), "seed {seed}");
+    }
+    let fresh = (0..)
+        .map(|at| format!("later-{at}"))
+        .find(|key| drawn(Identity::plain(key).hash, 50))
+        .expect("a key of the canary's");
+    let (under, place) = sent(&fresh, 9);
+    assert_eq!(under, Some(NEXT));
+    assert_ne!(place, IDLE, "the canary's profile reads the load");
+}
+
+/// A canary profile that reads no affinity column, behind a profile that
+/// is handed affinity rows, decides without them: the rows would turn a
+/// sampling picker's pick to a draw. The binding's own profile is handed
+/// the rows at each decision it makes.
+#[test]
+fn a_canary_that_reads_no_affinity_decides_without_the_bindings_named_rows() {
+    // What the two pickers count: the decisions that asked the binding's
+    // own and those that handed it named rows, then the canary's two.
+    let counts: [Arc<AtomicU64>; 4] = Default::default();
+    let heard = Heard::default();
+    let mut stages = StageRegistry::builtin();
+    for (at, name) in [(0, "takes-live"), (2, "takes-next")] {
+        let (asked, named) = (Arc::clone(&counts[at]), Arc::clone(&counts[at + 1]));
+        let heard = Arc::clone(&heard);
+        let added = stages.picker(name, move || -> Box<dyn Picker> {
+            Box::new(Takes {
+                name,
+                rule: Rule::Place(0),
+                asked: Arc::clone(&asked),
+                named: Arc::clone(&named),
+                heard: Arc::clone(&heard),
+            })
+        });
+        added.expect("a free name");
+    }
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let own = document.profiles.get_mut("cache_aware");
+    own.expect("the preset's profile").pick = "takes-live".into();
+    let random = PolicySpec::preset("random").expect("a built-in preset");
+    let mut next = random.profiles.into_values().next().expect("its profile");
+    next.pick = "takes-next".into();
+    document.profiles.insert("next".into(), next);
+    let canary = serde_json::json!({ "profile": "next", "percent": 50 });
+    document.bindings[0].canary = serde_json::from_value(canary).ok();
+    document.generation = 1;
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = InProcess::new(spec.expect("the document validates"));
+
+    let members = PublishedList::new(pool(4));
+    let tokens: Vec<u32> = (0..1_024).collect();
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let mut taken = 0;
+    for seed in 0..64 {
+        let mut asked = stated(seed, None);
+        hashes.write_to(&mut asked.facts);
+        let decision = whole(&engine, &members, asked);
+        let under = decision.trace().made_under();
+        assert_eq!(under == Some(NEXT), drawn(seed, 50), "seed {seed}");
+        taken += u64::from(under == Some(NEXT));
+    }
+    assert!((1..64).contains(&taken), "{taken} of 64 at a share of 50");
+    let load = |count: &Arc<AtomicU64>| count.load(Ordering::Relaxed);
+    let [live, live_named, next, next_named] = counts.each_ref().map(load);
+    assert_eq!((live, next), (64 - taken, taken));
+    assert_eq!(live_named, live, "the binding's own profile reads its rows");
+    assert_eq!(next_named, 0, "the canary's profile is handed no named row");
+}
+
+/// Under a sessions rule whose assignment `random` decides a request with
+/// no key by one pick, a canary takes that road away too: one pick reads
+/// no fact of a request, and a canary is drawn by one.
+#[test]
+fn a_canary_takes_the_one_pick_of_a_request_with_no_key_away() {
+    let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+    document.generation = 1;
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the stock rule").assignment = Assignment::Random;
+    let alone = |document: &PolicySpec| {
+        let spec = AppliedSpec::validate(document).expect("the document validates");
+        spec.engine().alone_for(MODEL, Phase::Single)
+    };
+    assert!(matches!(alone(&document), Some((_, AloneAsks::SessionKey))));
+    let twin = document.profiles.values().next().expect("its profile");
+    let twin = twin.clone();
+    document.profiles.insert("next".into(), twin);
+    let canary = serde_json::json!({ "profile": "next", "percent": 5 });
+    document.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(alone(&document).is_none());
+}
+
+/// A host that hands no index of cache events and lends no tree. It counts
+/// how often a list's table asked it for an index: once a read.
+#[derive(Default)]
+struct NoIndex(AtomicU64);
+
+impl CacheIndexes for NoIndex {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+}
+
+/// A canary's decision is dated as the binding's own is, ahead of the
+/// lookup that names a request the workers that hold its prompt. The
+/// lookup reads its list's table by that instant: a table stands for its
+/// second, and the first canary decision past it reads the list again. A
+/// lookup dated at no instant would keep its first table for good.
+#[test]
+fn a_canarys_lookup_reads_its_lists_table_again_a_second_later() {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let twin = document.profiles["cache_aware"].clone();
+    document.profiles.insert("next".into(), twin);
+    let canary = serde_json::json!({ "profile": "next", "percent": 100 });
+    document.bindings[0].canary = serde_json::from_value(canary).ok();
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let host = Arc::new(NoIndex::default());
+    let indexes = Arc::clone(&host) as Arc<dyn CacheIndexes>;
+    engine.affinity().set_indexes(indexes);
+
+    let members = PublishedList::new(pool(4));
+    let tokens: Vec<u32> = (0..1_024).collect();
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let began = Instant::now();
+    // The list's reads once the canary decided a request `later`.
+    let reads_at = |later: Duration| {
+        let mut asked = stated(7, None);
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks::of(asked, Some(&members));
+        let answer = engine.decide_under(GatewayId::LOCAL, &asks, began + later);
+        let (decided, _) = answer
+            .expect("an answer")
+            .whole()
+            .expect("a whole decision");
+        assert_eq!(decided.decision.trace().made_under(), Some(NEXT));
+        host.0.load(Ordering::Relaxed)
+    };
+    assert_eq!(reads_at(Duration::ZERO), 1);
+    assert_eq!(reads_at(Duration::from_millis(900)), 1);
+    assert_eq!(reads_at(Duration::from_millis(1_900)), 2);
+}
+
+/// A kept decision names the profile that made it and that profile's
+/// stages: the canary's for a request the canary decided, the binding's
+/// own for every other.
+#[test]
+fn a_kept_canary_decisions_record_names_the_canary_profile_and_its_stages() {
+    let mut document = document(50, "");
+    document.explain.sample = 1;
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(spec);
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    // The names of a kept decision on one side of the draw.
+    let names = |canary: bool| {
+        let mut seeds = (0..).filter(|&seed| drawn(seed, 50) == canary);
+        let seed = seeds.next().expect("a seed on that side");
+        let decision = whole(&engine, &members, stated(seed, None));
+        let record = engine.explained(b"request").expect("the decision is kept");
+        assert_eq!(record.decision, decision);
+        let names = record.names(engine.spec().engine());
+        names.expect("the standing names")
+    };
+    let next = names(true);
+    assert_eq!(next.plan, "single");
+    assert_eq!(
+        (next.profile.as_str(), next.picker.as_str()),
+        ("next", "best")
+    );
+    assert_eq!(next.filters, ["healthy", "not-overloaded", "not-tried"]);
+    assert_eq!(next.scorers, ["least-requests"]);
+    let live = names(false);
+    assert_eq!(
+        (live.profile.as_str(), live.picker.as_str()),
+        ("live", "round-robin")
+    );
+    assert_eq!(live.filters, next.filters);
+    assert!(live.scorers.is_empty());
+}
+
+/// What this build does not decide is refused by the canary's own path:
+/// a canary whose profile would be named affinity rows of its own, and
+/// one that reads a hash ring its binding's profile reads none of.
+#[test]
+fn a_canary_its_profile_cannot_decide_for_is_refused_by_its_path() {
+    let refused = |live: &str, canary: &str| {
+        let mut document = PolicySpec::preset(live).expect("a built-in preset");
+        let other = PolicySpec::preset(canary).expect("a built-in preset");
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        let (name, profile) = other.profiles.into_iter().next().expect("its profile");
+        let binding = serde_json::json!({ "profile": name, "percent": 5 });
+        document.profiles.insert(name, profile);
+        document.bindings[0].canary = serde_json::from_value(binding).ok();
+        document.generation = 1;
+        match AppliedSpec::validate(&document) {
+            Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+            Ok(_) => None,
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    let path = || "bindings[0].canary.profile".to_owned();
+    assert_eq!(
+        refused("least_load", "cache_aware"),
+        Some((
+            path(),
+            "a canary profile that reads affinity rows of its own"
+        ))
+    );
+    assert_eq!(
+        refused("least_load", "consistent_hashing"),
+        Some((
+            path(),
+            "a canary profile that reads a hash ring by a place of its own"
+        ))
+    );
+    // A canary that reads less than its binding's profile decides: no
+    // affinity column, no ring.
+    assert_eq!(refused("cache_aware", "least_load"), None);
+    assert_eq!(refused("consistent_hashing", "least_load"), None);
+    assert_eq!(refused("round_robin", "power_of_two"), None);
+}
+
+/// The spec in force says what a canary binding's request reads. A request
+/// of such a binding may be decided by the canary's profile, so the engine
+/// answers for the binding with that profile's needs beside its own: for a
+/// model and a phase, for a phase, and in the binding's rows. Here the
+/// binding's own profile takes turns and reads no load, and the canary's is
+/// the `least_load` preset's, which reads every worker's. The same spec
+/// with the canary taken off its binding says its own profile's needs
+/// alone.
+#[test]
+fn the_spec_in_force_says_what_a_canarys_request_reads() {
+    let said = |document: &PolicySpec| {
+        let spec = AppliedSpec::validate(document).expect("the document validates");
+        let engine = spec.engine();
+        let rows = engine.needs_rows();
+        let row = rows.iter().find(|row| row.1 == Phase::Single);
+        let answers = [
+            engine.needs_for(MODEL, Phase::Single),
+            engine.needs_for_phase(Phase::Single),
+            row.map(|row| row.2).unwrap_or_default(),
+        ];
+        let needs = |at: u16| engine.profiles()[usize::from(at)].needs();
+        (answers, needs(LIVE), needs(NEXT))
+    };
+    let mut document = document(5, "");
+    let reads = PolicySpec::preset("least_load").expect("a built-in preset");
+    let reads = reads.profiles.into_values().next().expect("its profile");
+    document.profiles.insert("next".into(), reads);
+    let (answers, live, next) = said(&document);
+    let both = live.or(next);
+    assert!(next.loads && !live.loads, "{next:?} beside {live:?}");
+    assert_eq!(
+        answers, [both; 3],
+        "the canary's profile beside the binding's own"
+    );
+
+    document.bindings[0].canary = None;
+    let (answers, live, _) = said(&document);
+    assert_eq!(answers, [live; 3], "the binding's own profile alone");
+}

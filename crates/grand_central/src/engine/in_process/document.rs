@@ -48,7 +48,7 @@ use crate::{
             shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, SHADOW_ROWS},
             DecisionRecord, Samples,
         },
-        framework::{ShadowRows, Stood, SHADOWS},
+        framework::{ShadowRows, Stood, CANARIES, SHADOWS},
         sticky_sessions::SessionVerdict,
         view::{fingerprint, FixedFacts, WorkerId},
     },
@@ -128,9 +128,19 @@ pub(in crate::engine) struct InForce {
     /// decision under any other document reads no snapshot of the engine's.
     pub(super) reads_loads: bool,
     /// Whether a binding of the document names a shadow profile
-    /// ([`SHADOWS`]), read once, here. A whole decision of a single request
-    /// pays one test of it, and a place picked alone pays none.
+    /// ([`SHADOWS`]), read once, here. A pair's decision pays one test of
+    /// it.
     pub(super) any_shadow: bool,
+    /// Whether a binding of the document names a second profile: a shadow
+    /// or a canary ([`SHADOWS`], [`CANARIES`]), read once, here. A whole
+    /// decision of a single request pays one test of it, and a place
+    /// picked alone pays none. It is set too under a document one of whose
+    /// bindings matches by a fact of the request beside a profile that
+    /// reads who holds a prompt: a list then keeps, in a shadow word's
+    /// place, the word of a model whose requests are named their holders
+    /// by the request
+    /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at)).
+    pub(super) any_second: bool,
     /// Whether the document keeps a sample of its decisions: its
     /// `explain.sample` is not zero
     /// ([`Engine::explain_sample`](crate::engine::Engine::explain_sample)).
@@ -204,7 +214,10 @@ impl InForce {
         let hears = spec.engine().hears();
         let hears_beside_table = spec.engine().hears_beside_table();
         let needs = spec.needs();
-        let any_shadow = spec.engine().seat_flags() & SHADOWS != 0;
+        let seat_flags = spec.engine().seat_flags();
+        let any_shadow = seat_flags & SHADOWS != 0;
+        let any_second = seat_flags & (SHADOWS | CANARIES) != 0
+            || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
         Self {
             hears,
@@ -215,6 +228,7 @@ impl InForce {
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
+            any_second,
             samples,
             kept: Mutex::default(),
             spec,

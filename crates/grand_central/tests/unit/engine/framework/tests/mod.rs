@@ -26,6 +26,8 @@ use crate::{
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
+#[cfg(feature = "in-process")]
+mod binding_rest;
 mod class_tables;
 mod columns_and_named_rows;
 mod decode_again;

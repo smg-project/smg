@@ -12,7 +12,7 @@ use smg_worker::{
     workflow::build_model_card,
 };
 
-use super::found::KV_CONNECTOR_LABEL;
+use super::found::{KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::view::{Role, WireModes},
     store::{HealthPolicy, Overload, WorkerFacts, WorkerRow, WorkerStatus},
@@ -20,18 +20,19 @@ use crate::{
 
 /// The worker object of `row`: every fact of the row a collector or the
 /// connector reads, each in the field the module's table names, and the
-/// row's status as the object's first. It is built with no connector and no
-/// credential: neither is a row's fact.
+/// row's status as the object's first. It is built with no connector, no
+/// credential and no alias of a host's: none is a row's fact.
 ///
 /// The facts are taken apart with no rest pattern, so a fact added to the
 /// row does not build until this function and the table name it.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
-    Arc::new(builder(row).build())
+    Arc::new(builder(row, &HashMap::new()).build())
 }
 
-/// [`object`] before its build. The holder can give it the host's connector
-/// and credential.
-pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
+/// [`object`] before its build, each card with the aliases of `aliases` that
+/// name its model: an alias to its model, the host's own. The holder can
+/// give it the host's connector and credential.
+pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let WorkerFacts {
         key,
         engine: _,
@@ -63,28 +64,32 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    // A row holds its worker's KV connector as a label, where the reading
-    // of a worker wrote it. One that names a connector leaves the labels
-    // for the object's own field, as a registration takes it: a host's
-    // dispatch reads the field. An empty one names none. A registration
-    // drops it. Here it stays a label, so the reading of the object states
-    // every label of the row again.
-    if spec
-        .labels
-        .get(KV_CONNECTOR_LABEL)
-        .is_some_and(|connector| !connector.is_empty())
-    {
-        spec.kv_connector = spec.labels.remove(KV_CONNECTOR_LABEL);
+    // A row holds its worker's KV connector and its KV transfer engine id
+    // as labels, where the reading of a worker wrote them. One that names
+    // something leaves the labels for the object's own field, as a
+    // registration takes it: a host's dispatch reads the fields. An empty
+    // one names nothing. A registration drops it. Here it stays a label,
+    // so the reading of the object states every label of the row again.
+    for (label, field) in [
+        (KV_CONNECTOR_LABEL, &mut spec.kv_connector),
+        (KV_ENGINE_ID_LABEL, &mut spec.kv_engine_id),
+    ] {
+        if spec
+            .labels
+            .get(label)
+            .is_some_and(|named| !named.is_empty())
+        {
+            *field = spec.labels.remove(label);
+        }
     }
     // Each card as a registration builds one, by the worker crate's own
-    // conversion: from the row's labels. A row holds no card of an
-    // operator's and no alias.
-    let no_alias = HashMap::new();
+    // conversion: from the row's labels, with the host's aliases for its
+    // model. A row holds no card of an operator's and no alias.
     let cards = {
         let labels = card_labels(&spec.labels, models.len());
         models
             .iter()
-            .map(|model| build_model_card(model, &spec, &labels, &no_alias))
+            .map(|model| build_model_card(model, &spec, &labels, aliases))
             .collect::<Vec<_>>()
     };
     spec.models = cards.into();
@@ -147,9 +152,9 @@ fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMa
 
 /// [`builder`] with the checks off, whatever the row's policy says: what
 /// the holder builds from for a row its host cannot dial.
-pub(super) fn unchecked(row: &WorkerRow) -> BasicWorkerBuilder {
+pub(super) fn unchecked(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let facts = &row.facts;
-    builder(row).health_config(HealthCheckConfig {
+    builder(row, aliases).health_config(HealthCheckConfig {
         disable_health_check: true,
         ..checks(&facts.health, facts.drain_settle_secs)
     })

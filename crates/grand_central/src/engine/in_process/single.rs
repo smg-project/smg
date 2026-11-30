@@ -306,9 +306,28 @@ pub(super) fn noted(
 /// caller of [`decide`] states the form where it is written, so [`decide`]
 /// holds no test of it. One form runs the binding's live profile alone
 /// ([`WithoutShadow`]): one call of [`records::decide`] and nothing else.
-/// The other runs the binding's shadow profile behind it
-/// ([`super::with_shadow`]).
+/// Another runs the binding's shadow profile behind it
+/// ([`super::with_shadow`]). A third runs the binding's canary profile in
+/// the live profile's place ([`super::by_canary`]). A fourth is the first
+/// for a request whose model's requests are named their holders by the
+/// request ([`ByRequest`]).
 pub(super) trait WholeDecision {
+    /// Whether a keyed request is answered by the rows its key names
+    /// where they answer, ahead of this decision ([`keys::decide`]). Those
+    /// rows say what the binding's own profile would, so the canary's form
+    /// answers for its key itself. A constant of the form: no decision
+    /// tests it.
+    const KEYED: bool = true;
+
+    /// Whether the request is named who holds its prompt, where a binding
+    /// of its phase reads them. Every form says so of its type but one,
+    /// which says its request's own word ([`ByRequest`]): a form that
+    /// names every request holds no test of this.
+    #[inline(always)]
+    fn names_holders(&self) -> bool {
+        true
+    }
+
     /// The engine's whole decision over `records`, the records of
     /// `workers`, for the request `facts` state. It is run by reference:
     /// the lookup that names a request's holders takes a decision it may
@@ -324,10 +343,46 @@ pub(super) trait WholeDecision {
     ) -> Decision;
 }
 
+/// [`WholeDecision::KEYED`] of `whole`'s form. Its caller's test of it is
+/// of a constant, and compiles to nothing under a form that is keyed.
+const fn keyed_first<W: WholeDecision>(_: &W) -> bool {
+    W::KEYED
+}
+
 /// The whole decision by the live profile alone.
 pub(super) struct WithoutShadow;
 
 impl WholeDecision for WithoutShadow {
+    #[inline(always)]
+    fn decide(
+        &mut self,
+        engine: &Engine,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Decision {
+        records::decide(engine, records, workers, live, facts, cx)
+    }
+}
+
+/// The whole decision by the live profile alone, of a request whose
+/// model's requests are named their holders by the request
+/// ([`Engine::names_by_request`]): under a document a binding of which
+/// matches by a fact of the request, the model's bindings name more
+/// profiles than one, and one of them reads who holds a prompt. The value
+/// says whether the profile that decides this request is that one
+/// ([`Engine::names_holders`]). A request another profile decides takes
+/// the whole pass, and nothing is kept of where its prompt went.
+pub(super) struct ByRequest(pub(super) bool);
+
+impl WholeDecision for ByRequest {
+    #[inline(always)]
+    fn names_holders(&self) -> bool {
+        self.0
+    }
+
     #[inline(always)]
     fn decide(
         &mut self,
@@ -514,7 +569,15 @@ fn by_facts<const RETRY: bool>(
     // named that target alone: nobody reads the best rows of its trace, and
     // the call sends to its first target or gives the decision up. The
     // keyed entry asks that of `late` where a ring's walk is reached.
-    match keys::decide(engine, records, workers, live, facts, cx, late) {
+    let keyed = if keyed_first(&whole) {
+        keys::decide(engine, records, workers, live, facts, cx, late)
+    } else {
+        // The keyed entry dates the decision. A form that passes it by is
+        // dated here: the lookup below reads its list by that instant.
+        facts.now_micros = live.now_micros();
+        None
+    };
+    match keyed {
         // A pin its rule keeps from the profile: no holder is named for it
         // and nothing is kept of where its prompt went.
         Some(keyed) if !lease_events::stages_hear(&keyed, Side::Single) => keyed,
@@ -527,17 +590,20 @@ fn by_facts<const RETRY: bool>(
         // asked here. The lookup below asks the same first, but its call
         // lays its arguments ahead of that, the holders' test among them,
         // and a decision that reads none of them is not to pay for them.
-        // The lookup's own check of the phase's needs is kept here.
-        None if !engine.needs_for_phase(facts.phase).affinity => {
+        // The lookup's own check of the phase's needs is kept here. A
+        // request that is named no holder takes the whole pass too: its
+        // form says so, and a form that names every request holds no
+        // test of it.
+        None if !whole.names_holders() || !engine.needs_for_phase(facts.phase).affinity => {
             debug_assert!(
-                !engine.needs_for(facts.model, facts.phase).affinity,
+                !whole.names_holders() || !engine.needs_for(facts.model, facts.phase).affinity,
                 "a phase's needs hold the needs of each of its decisions"
             );
             whole.decide(engine, records, workers, live, facts, cx)
         }
         // A profile whose stages read who holds the prompt is named its
-        // rows from the gateway's own data, at the decision's instant the
-        // keyed entry wrote, and its pick can be recorded behind it. Under
+        // rows from the gateway's own data, at the decision's instant
+        // written above, and its pick can be recorded behind it. Under
         // a tree index the prefix of a pick that is named its rows by no
         // tree is recorded nowhere.
         None => overlap::decide_hashed(

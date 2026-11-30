@@ -827,3 +827,112 @@ fn an_epd_models_prefill_is_answered_for_its_decode_profile_on_a_lent_ring() {
     assert_eq!(depths(epd(prefixed, plain)), [Some(256), None]);
     assert_eq!(depths(epd(plain, plain)), [None, None]);
 }
+
+/// A size a document names beside a prefix ring moves no place on a ring
+/// its caller lends: the lender is asked where the request's heads stand,
+/// and a head holds no block. The settings of a prefix ring beside another
+/// family's `cache_aware` say one document under blocks of 8, 32 or 64,
+/// and under each a request goes where it goes under the same settings at
+/// blocks of 16, decision for decision: a single request under a main ring
+/// beside a pair that names the size, and both sides of a pair of rings
+/// under a main policy that names it. The prompts are token ids shorter
+/// than a block of each size, between two blocks, at the ring's depth and
+/// past it, and a text.
+#[test]
+fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
+    use crate::document::{ModeSettings, PolicySettings, RoutingSettings};
+
+    let sized = |blocks: usize| {
+        let mut policy = PolicySettings::of_label("cache_aware").expect("the policy");
+        if let PolicySettings::CacheAware { block_size, .. } = &mut policy {
+            *block_size = blocks;
+        }
+        policy
+    };
+    // A pair gateway of one router. The ring is the main policy's beside
+    // sides that name the size, or the two sides' beside a main policy
+    // that names it.
+    let engine = |blocks: usize, main_ring: bool| {
+        let ring = PolicySettings::of_label("prefix_hash").expect("the ring's policy");
+        let (main, sides) = if main_ring {
+            (ring, sized(blocks))
+        } else {
+            (sized(blocks), ring)
+        };
+        let settings = RoutingSettings {
+            policy: main,
+            mode: ModeSettings::PrefillDecode {
+                prefill_policy: Some(sides.clone()),
+                decode_policy: Some(sides),
+            },
+            ..RoutingSettings::default()
+        };
+        let document = settings.policy_document();
+        let document = document.expect("the settings' document");
+        assert_eq!(document.bindings.len(), 2, "blocks of {blocks}");
+        hosted(engine_of(&document))
+    };
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let order = [6, 1, 4, 0, 7, 2, 5, 3];
+    let ring = Lent(order.iter().map(|&at| list[at].url().to_owned()).collect());
+    let all: Vec<u32> = (0..8).collect();
+    let classes = PartnerClasses::number(8, (0..8).map(|_| &all[..]));
+    let at = |worker: &Arc<dyn Worker>| {
+        let place = list.iter().position(|listed| Arc::ptr_eq(listed, worker));
+        place.expect("a worker of the list")
+    };
+    let ids: Vec<u32> = (500..1000).collect();
+    let text: String = (0..300).map(|at| format!("{at:04}")).collect();
+    let mut prompts: Vec<(Option<&[u32]>, Option<&str>)> = [5, 20, 50, 100, 256, 500]
+        .map(|tokens| (Some(&ids[..tokens]), None))
+        .to_vec();
+    prompts.push((None, Some(text.as_str())));
+    // The worker each prompt goes to as a single request.
+    let singles = |blocks: usize| -> Vec<usize> {
+        let engine = engine(blocks, true);
+        let placed = |&(tokens, text): &(Option<&[u32]>, Option<&str>)| {
+            let request = PlaceRequest {
+                prompt: Prompt {
+                    tokens,
+                    text,
+                    ..Prompt::NONE
+                },
+                ring: Some(&ring),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            at(&engine.place(&request).expect("a placement").worker)
+        };
+        prompts.iter().map(placed).collect()
+    };
+    // The prefill and the decode each prompt goes to as a pair.
+    let pairs = |blocks: usize| -> Vec<(usize, usize)> {
+        let engine = engine(blocks, false);
+        let placed = |&(tokens, text): &(Option<&[u32]>, Option<&str>)| {
+            let request = PlaceRequest {
+                prompt: Prompt {
+                    tokens,
+                    text,
+                    ..Prompt::NONE
+                },
+                ring: Some(&ring),
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair_of(&members, &classes)))
+            };
+            let placement = engine.place(&request).expect("a placement");
+            let decode = placement.decode.as_ref().expect("a pair's decode");
+            (at(&placement.worker), at(decode))
+        };
+        prompts.iter().map(placed).collect()
+    };
+    let (own_singles, own_pairs) = (singles(16), pairs(16));
+    // The ring places them: the prompts do not all go to one worker.
+    let first = own_singles[0];
+    assert!(
+        own_singles.iter().any(|&worker| worker != first),
+        "{own_singles:?}"
+    );
+    for blocks in [8, 32, 64] {
+        assert_eq!(singles(blocks), own_singles, "blocks of {blocks}");
+        assert_eq!(pairs(blocks), own_pairs, "blocks of {blocks}");
+    }
+}

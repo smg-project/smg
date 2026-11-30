@@ -90,11 +90,10 @@ fn a_decode_of_the_hosts_own_pick_is_asked_nothing_again() {
     assert!(Arc::ptr_eq(&placed.into_guarded_worker(), &picked));
 }
 
-/// Several readers share one request's end. The first failure takes the
-/// handle, and a good end takes it for the last reader alone. Over an
-/// empty handle each of them takes an empty one.
+/// Several readers share one request's end. Over an empty handle each of
+/// them takes an empty one, a failed reader and a good one alike.
 #[test]
-fn the_readers_of_one_end_take_it_once() {
+fn the_readers_of_an_empty_end_take_an_empty_one() {
     let shared = SharedEnd::among(RequestEnd::default());
     let (first, second) = (shared.reader(), shared.reader());
     assert!(first.take(false).is_empty());

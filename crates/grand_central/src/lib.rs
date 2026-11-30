@@ -103,7 +103,9 @@
 //!   `engine::Asked::place`): a single request, a pair or an encode
 //!   request asked over the host's link and placed on the host's own
 //!   worker objects, and decided by the host's own engine where the
-//!   controller gives no answer.
+//!   controller gives no answer. A pair's decode asked again behind its
+//!   prefill stands in the same two halves
+//!   (`tracking::Placement::decode_asked`, then `decode_placed`).
 //! - Behind the same feature, the watcher (`watcher`): a gateway's copy of
 //!   the controller's workers. It takes the watch's events in their order
 //!   into a [`store::MemoryStore`] of its own, through the holder of the
@@ -222,13 +224,18 @@ pub mod worker_host;
 ///   unit is the engine: the seed of the stream that draws between equal
 ///   rows of the engine taken;
 /// - the seed under the `warmup-slice` scorer's mask: that scorer's draws;
+/// - the seed under the `prefix-affinity` scorer's mask and a worker's id:
+///   one value a holder, where that scorer draws among the holders under a
+///   temperature;
 /// - the seed under the alternates' mask: the order of equal counts among
 ///   the workers the count-first picker passed over;
 /// - the first value of the seed's stream: the seed a pair plan hands its
 ///   decode side, whose stages derive their streams from it as above;
 /// - the seed under the two naming masks: where a decision's rows are named
 ///   and a list is cut at the profile's sample, the holders' draw and the
-///   warming rows' draw.
+///   warming rows' draw;
+/// - the seed under the canary's mask: whether a binding's canary decides
+///   a request that carries no session key.
 #[derive(Clone, Copy, Debug)]
 pub struct Draw(u64);
 

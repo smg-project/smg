@@ -45,7 +45,8 @@ impl InProcess {
         held: &mut DecisionGuard<&'static Self>,
         request: &PlaceRequest<'_>,
     ) -> Result<Arc<dyn Worker>, Unplaced> {
-        // A guard over a link asks no decode later: none is placed here.
+        // The engine's own call places no decode of a guard over a link:
+        // that decode is asked again over the link.
         let Some(&engine) = held.door() else {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));

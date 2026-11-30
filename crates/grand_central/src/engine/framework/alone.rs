@@ -48,7 +48,7 @@ pub enum Place<'a> {
         /// The profile's name.
         profile: &'a str,
         /// What asks more: the first such stage of the profile, else the
-        /// binding's sessions rule or its shadow.
+        /// binding's sessions rule, its shadow or its canary.
         in_the_way: InTheWay,
     },
 }
@@ -65,15 +65,15 @@ pub struct NotAlone<'a> {
     /// The profile the binding resolves the phase to.
     pub profile: &'a str,
     /// What asks more: the first such stage of the profile, else the
-    /// binding's sessions rule or its shadow.
+    /// binding's sessions rule, its shadow or its canary.
     pub in_the_way: InTheWay,
 }
 
 /// What stands between a place and a pick its profile's picker makes alone:
 /// a stage of the profile, by the stage's name, or what the binding that
 /// names the place states beside its profile: a sessions rule, a shadow, a
-/// fact of the request in its `match`. The list grows with what a binding
-/// can state.
+/// canary, a fact of the request in its `match`. The list grows with what
+/// a binding can state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InTheWay {
@@ -99,9 +99,13 @@ pub enum InTheWay {
     /// that decision's records, and one pick would make none.
     Shadow,
     /// The binding's `match` states a fact of the request beside the model
-    /// and the phase, as `prompt_tokens` does: which binding takes a
-    /// request is read off the request, and one pick reads none.
+    /// and the phase, as `prompt_tokens` and `tenant` do: which binding
+    /// takes a request is read off the request, and one pick reads none.
     RequestMatch,
+    /// The binding's canary: a share of its requests is decided by a
+    /// second profile, drawn by a fact of the request, and one pick reads
+    /// no fact of one.
+    Canary,
 }
 
 impl fmt::Display for InTheWay {
@@ -114,6 +118,7 @@ impl fmt::Display for InTheWay {
             Self::Sessions => f.write_str("the binding's sessions rule"),
             Self::Shadow => f.write_str("the binding's shadow"),
             Self::RequestMatch => f.write_str("the binding's match on a fact of the request"),
+            Self::Canary => f.write_str("the binding's canary"),
         }
     }
 }
@@ -193,10 +198,11 @@ impl Engine {
     /// scorers says that, and the answer names the first that does not.
     ///
     /// The binding is asked too, behind the profile's stages. A sessions
-    /// rule pins a keyed request ahead of the profile, and a shadow profile
-    /// runs beside a whole decision: one pick would do neither, so a place
-    /// under either is not picked so, and the answer names which
-    /// ([`InTheWay::Sessions`], [`InTheWay::Shadow`]).
+    /// rule pins a keyed request ahead of the profile, a shadow profile
+    /// runs beside a whole decision, and a canary profile decides the
+    /// requests a fact of each draws: one pick would do none of the three,
+    /// so a place under one is not picked so, and the answer names which
+    /// ([`InTheWay::Sessions`], [`InTheWay::Shadow`], [`InTheWay::Canary`]).
     ///
     /// A place whose first binding states a fact of the request in its
     /// `match` is not picked so either: the requests of the place are
@@ -406,7 +412,11 @@ impl Engine {
             };
             // A fact of the request the binding's `match` reads is fed too.
             let asked = self.asked_needs_at(place.at);
-            own.is_some_and(|own| own.or(shadow).or(asked).within(fed))
+            // A canary's profile decides a share of the place's requests
+            // in that pass, over the same records.
+            let canary = self.canary_at(place.at);
+            let needs = |own: &Needs| self.with_canary_needs(canary, own.or(shadow).or(asked));
+            own.is_some_and(|own| needs(own).within(fed))
         };
         self.bindings.iter().all(single) && self.places().all(decided)
     }
@@ -414,8 +424,8 @@ impl Engine {
     /// What stands between `place` and one pick of its profile's picker:
     /// the first stage of the profile that asks more
     /// ([`Self::stage_in_the_way`]), else the binding's sessions rule, else
-    /// its shadow, else a fact of the request in its `match`. `None` where
-    /// nothing does. [`Self::place_for`] and
+    /// its shadow, else its canary, else a fact of the request in its
+    /// `match`. `None` where nothing does. [`Self::place_for`] and
     /// [`Self::not_alone`] answer by it. A place one pick decides for a
     /// request with no key alone ([`OnePick::NoKey`],
     /// [`OnePick::NoRingKey`]) is not picked so by a caller of theirs,
@@ -439,8 +449,8 @@ impl Engine {
     ///
     /// Nothing stands in the way of a place whose profile's stages ask no
     /// more than one pick of its picker ([`Self::stage_in_the_way`]) under
-    /// a binding that states no sessions rule, no shadow and no fact of
-    /// the request in its `match` ([`Self::asks_at`]). A profile
+    /// a binding that states no sessions rule, no shadow, no canary and no
+    /// fact of the request in its `match` ([`Self::asks_at`]). A profile
     /// whose picker leaves the placement to its binding's sessions rule
     /// asks more of every request by that picker. Where nothing else of it
     /// does and the rule's assignment is `random`
@@ -480,6 +490,9 @@ impl Engine {
         if self.shadowed(place) {
             return OnePick::No(InTheWay::Shadow);
         }
+        if self.canary_at(place.at).is_some() {
+            return OnePick::No(InTheWay::Canary);
+        }
         if self.asks_at(place.at) {
             OnePick::No(InTheWay::RequestMatch)
         } else {
@@ -489,11 +502,12 @@ impl Engine {
 
     /// Whether the binding of `place` hands a request with no key to a
     /// sessions rule's assignment `random` and asks nothing beside it: the
-    /// single plan, a rule of that assignment, and no shadow. Under
-    /// `min_load` and `min_group` the assignment reads every row the
+    /// single plan, a rule of that assignment, no shadow and no canary.
+    /// Under `min_load` and `min_group` the assignment reads every row the
     /// filters keep, under `delegate` and under no rule such a picker's
-    /// request is placed as under `min_load`, and a shadow runs beside a
-    /// whole decision: one pick does none of these. No rule of this build
+    /// request is placed as under `min_load`, a shadow runs beside a whole
+    /// decision, and a canary decides the requests a fact of each draws:
+    /// one pick does none of these. No rule of this build
     /// issues a session id to a request that states none
     /// (`issue_session_id` is refused by name): under a rule that did, such
     /// a request would be the rule's.
@@ -503,14 +517,16 @@ impl Engine {
             .sessions
             .as_ref()
             .is_some_and(|rule| rule.assignment == Assignment::Random);
-        binding.plan == Plan::Single && random && !self.shadowed(place)
+        let second = self.shadowed(place) || self.canary_at(place.at).is_some();
+        binding.plan == Plan::Single && random && !second
     }
 
     /// Whether the binding of `place` leaves a request with no key to the
     /// profile's stages and asks nothing beside them: the single plan, no
-    /// sessions rule and no shadow. A sessions rule places such a request
-    /// by its assignment, and a shadow runs beside a whole decision: one
-    /// pick does neither. The profile is the one the validator marked as
+    /// sessions rule, no shadow and no canary. A sessions rule places such
+    /// a request by its assignment, a shadow runs beside a whole decision,
+    /// and a canary decides the requests a fact of each draws: one pick
+    /// does none of these. The profile is the one the validator marked as
     /// the ring's alone, and a scope a stage of it opens is opened by a
     /// whole decision: a profile that holds one is not picked so.
     fn keyed_by_its_ring_alone(&self, place: Named<'_>) -> bool {
@@ -523,6 +539,7 @@ impl Engine {
             && binding.sessions.is_none()
             && !scoped
             && !self.shadowed(place)
+            && self.canary_at(place.at).is_none()
     }
 
     /// Whether a decision of `place` asks its binding's shadow: a single's

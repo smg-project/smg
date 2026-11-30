@@ -266,7 +266,7 @@ async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
 /// `Busy` with no reason, under a count of its own, and nothing goes on
 /// file. The row of each of the three members is taken out around the
 /// holder, so every object a decision is lent stands where neither the
-/// standing world nor the store's table names a slot of its count. A
+/// standing world nor the store's table lists its worker. A
 /// keyed pick is refused alike: its lease would count for its key. A
 /// store that stands under a later term than the fence showed answers
 /// for its term first, as it answers a member's pick: "not leader", and
@@ -295,10 +295,10 @@ async fn a_pick_that_is_no_member_of_the_store_gets_no_lease_and_leaves_as_busy(
 }
 
 /// A removal the store refuses moves nothing a decision reads: the row
-/// and the slot of its count stand, and the worker's next pick gets its
-/// lease as before, under no count. Each member's row moved in the store
-/// around the holder, so the holder's removal names a revision the store
-/// holds no more.
+/// stands and the store lists its worker, and the worker's next pick gets
+/// its lease as before, under no count. Each member's row moved in the
+/// store around the holder, so the holder's removal names a revision the
+/// store holds no more.
 #[tokio::test]
 async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
     let mut bed = leading([]);
@@ -415,8 +415,7 @@ async fn a_pick_inside_its_workers_registration_window_books_its_count() {
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);
-    let listed = bed.store.snapshot().booked_of(late);
-    assert_eq!(listed, None, "no world lists the worker yet");
+    assert!(bed.store.unlisted(late), "no world lists the worker yet");
     for request in 1..=2u8 {
         let answer = bed.ask(frame_for(LATE, request, u64::from(request))).await;
         assert_eq!(picked(&answer), late);

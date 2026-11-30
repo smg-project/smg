@@ -36,6 +36,7 @@ mod leaves;
 mod placement_map;
 mod places;
 mod record;
+mod request_match;
 mod standing;
 mod stated;
 mod string_tree;
@@ -4266,6 +4267,59 @@ fn a_record_named_ahead_is_not_named_again_behind_the_index() {
     // One holder of the record and one of the index, under a sample of
     // three: the room left is not filled by the record a second time.
     assert_eq!(bed.holders(&asked, NOW), [(0, 4, 0), (1, 0, 4)]);
+}
+
+/// Under a temperature the prefix stage weighs every holder of the request,
+/// as the classic policy reads each holder under a selection temperature.
+/// The stage then answers no row by row, so its profile takes no sample:
+/// over a pool with more holders than the preset's sixteen the index names
+/// every one of them, the shallower ones too. With no temperature the
+/// preset's sample stands, and the sixteen deepest are named.
+#[test]
+fn under_a_temperature_every_holder_is_named_past_the_presets_sample() {
+    use crate::document::spec::ScoreSpec;
+
+    let cache_aware = |temperature: Option<f32>| {
+        let mut document = PolicySpec::preset("cache_aware").expect("the preset");
+        document.generation = 1;
+        let profile = document
+            .profiles
+            .get_mut("cache_aware")
+            .expect("the profile");
+        for stage in &mut profile.score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                prefix.temperature = temperature;
+            }
+        }
+        AppliedSpec::validate(&document).expect("the document validates")
+    };
+    let asked = prompt(1_000, 8);
+    let hashes = hashes_of(&asked);
+    // Twenty workers hold the whole prompt and twenty its first half.
+    let named = |spec: AppliedSpec| {
+        let (affinity, _, index) = hosted(true);
+        let index = index.expect("the index");
+        for row in 0..40 {
+            let held = if row < 20 { 8 } else { 4 };
+            store(&index, row, &hashes[..held]);
+        }
+        Bed::new(affinity, spec, 40).holders(&asked, NOW)
+    };
+    let depths = |holders: &[(u32, u32, u32)]| {
+        let of = |depth| holders.iter().filter(|holder| holder.1 == depth).count();
+        (of(8), of(4))
+    };
+
+    let plain = cache_aware(None);
+    assert_eq!(plain.engine().sample_for(MODEL, Phase::Single), 16);
+    assert_eq!(plain.engine().affinity_rows_cap(MODEL, Phase::Single), 16);
+    assert_eq!(depths(&named(plain)), (16, 0));
+
+    let tempered = cache_aware(Some(1.0));
+    assert_eq!(tempered.engine().sample_for(MODEL, Phase::Single), 0);
+    let cap = tempered.engine().affinity_rows_cap(MODEL, Phase::Single);
+    assert_eq!(cap, u32::MAX, "no sample: every holder is named");
+    assert_eq!(depths(&named(tempered)), (20, 20));
 }
 
 /// A naming is made once a decision, ahead of its filters. The holders the

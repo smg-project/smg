@@ -42,6 +42,7 @@ use crate::{
 };
 
 mod prepared_input;
+mod rested;
 mod signals;
 
 /// A host's reads of its own admission, as two tests of a place: whether
@@ -3817,4 +3818,44 @@ fn an_encode_profiles_stage_is_asked_what_it_needs_at_the_build_alone() {
         );
     }
     assert_eq!(host.engine.faults(), 0);
+}
+
+/// Under a document of three sides whose encode side scores, a pair with
+/// no item rests its two lists and an encode request of the same model
+/// does not: two words over the same two lists
+/// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
+/// Nothing a decision wrote at rest stands for the next one. An encode
+/// request decided on the same thread behind such a pair reads every
+/// worker object, and its rows carry the counts.
+#[test]
+fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
+    let side = "round_robin";
+    let document = PolicySpec::epd_presets("power_of_two", side, side);
+    let document = document.expect("the presets");
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let host = Host::under(spec, 2, 2, 2);
+    // What a worker object alone knows: a request in flight a list.
+    for list in 0..3 {
+        host.worker(list, 0).increment_load();
+    }
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    let mut placed = EncodePlaced::new();
+    // The requests in flight the thread's last decision wrote into its
+    // rows, a list: none where no worker object was read.
+    let counts_read = || {
+        BUFFERS.with_borrow(|buffers| {
+            let read = |rows: &[Candidate]| rows.iter().map(|row| row.in_flight).sum::<u32>();
+            let [prefills, decodes] = &buffers.rows;
+            [read(prefills), read(decodes), read(&buffers.encoders)]
+        })
+    };
+    for _ in 0..2 {
+        let (_, prefill, encoders) = host.decide(said, &[], None, &mut placed);
+        assert!(prefill.is_some() && encoders.is_empty(), "a pair, no item");
+        assert_eq!(counts_read()[..2], [0, 0], "the pair's rows rest");
+        let (_, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
+        assert!(prefill.is_some() && encoders.len() == 1, "an item placed");
+        assert_eq!(counts_read(), [1, 1, 1], "every object is read");
+    }
 }

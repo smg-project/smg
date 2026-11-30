@@ -125,7 +125,7 @@ impl<G: Generation> Objects<G> {
                 }
                 let landed = store.follow_landed(at, epoch, change, told, left.as_mut());
                 if landed {
-                    self.put(store, &row, built);
+                    self.put(&row, built);
                 }
                 if next_life {
                     self.leaving.fetch_sub(1, Release);
@@ -209,8 +209,7 @@ impl<G: Generation> Objects<G> {
     /// holder lays the cut's own rows, copied ahead of that entry, which
     /// takes the cut whole: a cut the store refuses is copied too. The
     /// pass uses one thing of the table, a row's status where the row
-    /// stands at its object's revision, and hands the store each row's
-    /// count. Each row is held
+    /// stands at its object's revision. Each row is held
     /// against the object that stands for it ([`Self::reconcile`]), and
     /// the registry takes new objects in the rows' order.
     fn laid_whole(
@@ -228,7 +227,7 @@ impl<G: Generation> Objects<G> {
             self.leaving.fetch_sub(1, Release);
             return false;
         }
-        self.reconcile(store, &rows);
+        self.reconcile(&rows);
         self.leaving.fetch_sub(1, Release);
         // A cut's statuses are told ones, as a status event's is.
         for row in rows {

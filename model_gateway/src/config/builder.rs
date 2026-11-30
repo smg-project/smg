@@ -98,6 +98,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Put the gateway under the Grand Central controller whose gateway
+    /// listener stands at this address, as `host:port`.
+    pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self
@@ -540,6 +547,11 @@ impl RouterConfigBuilder {
 
     pub fn tenant_rate_limit_config(mut self, path: Option<String>) -> Self {
         self.config.tenant_rate_limit_config = path;
+        self
+    }
+
+    pub fn tenant_token_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.config.tenant_token_metrics_enabled = enabled;
         self
     }
 

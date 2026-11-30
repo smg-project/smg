@@ -702,6 +702,15 @@
           "format": "float",
           "minimum": 0.0
         },
+        "temperature": {
+          "description": "The temperature of the draw among the workers that hold a part of\nthe request's prefix; at or above zero (default 0, off). A holder\nweighs `exp((held - deepest) / (spread * temperature))` by the\nblocks it holds: the spread is the deepest match less the\nshallowest. The holder drawn names the match that leads.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "minimum": 0.0
+        },
         "source": {
           "description": "Where placements come from (default `merged`).",
           "anyOf": [
@@ -1251,7 +1260,7 @@
       "type": "object",
       "properties": {
         "temperature": {
-          "description": "The temperature of the draw by score. A row weighs\n`exp((score - best) / (spread * temperature))`: the spread is the\nbest combined score less the lowest. At or above zero; 0 picks as\nthe `best` picker does. Above zero it is refused beside a\n`prefix-affinity` scorer: that draw is not in this build.",
+          "description": "The temperature of the draw by score. A row weighs\n`exp((score - best) / (spread * temperature))`: the spread is the\nbest combined score less the lowest. At or above zero; 0 picks as\nthe `best` picker does. The draw covers every row: a\n`prefix-affinity` scorer's own `temperature` draws among the\nworkers that hold the request's prefix.",
           "type": "number",
           "format": "float",
           "minimum": 0.0
@@ -1408,7 +1417,7 @@
           ]
         },
         "canary": {
-          "description": "A second profile deciding a share of the requests.",
+          "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a shadow's are only counted.",
           "anyOf": [
             {
               "$ref": "#/$defs/CanarySpec"
@@ -1551,7 +1560,8 @@
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "uniqueItems": true
         }
       },
       "additionalProperties": false,
@@ -1832,7 +1842,7 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile recorded on the lease. Exactly one of `percent`,\n`tenants` and `header` chooses the share.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\na `percent` of a binding of one profile, and refuses every other\ncanary by its path.",
       "type": "object",
       "properties": {
         "profile": {
@@ -1840,7 +1850,7 @@
           "type": "string"
         },
         "percent": {
-          "description": "A share of requests, 0 to 100.",
+          "description": "A share in a hundred, 1 to 100: of the binding's routing keys, and\nof its requests that carry none. A key's requests all fall on one\nside while the share stands.",
           "type": [
             "integer",
             "null"

@@ -82,16 +82,19 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 
 ## What is not built yet
 
-- A client that asks a served controller for a pair's later decode or for its decode call. The controller serves both. The crate's own client states neither yet.
+- A later decode stated by a guard asked over a link (`DecisionGuard::asked`). Such a guard's frame drops the word, and its controller issues both sides.
 - A choice by the media a worker can process, outside `epd`. No built-in filter reads it.
-- A binding that matches on a tenant, a priority, a header or labels. The fields are in the schema. A document that sets one is refused. An empty `labels` list sets none.
-- A binding that matches on a prompt size (`match.prompt_tokens`), beside six things. A document that states the field is refused where a binding of it states a plan of several sides, a sessions rule, a routing key, a shadow or `override: allowed`. It is refused too where a profile of it holds a stage that reads who holds a prompt, or a hash ring: `prefix-affinity`, `warmup-slice` or `consistent-hash`. Each refusal names the path of what stands beside the field.
+- A binding that matches on labels (`match.labels`). The field is in the schema. A document that sets it is refused. An empty list sets nothing.
+- A binding that matches on a fact of the request, beside eight things. The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`. A document that states one is refused where a binding of it states a plan of several sides, a sessions rule, a routing key, a shadow, `override: allowed` or a canary. It is refused too where a profile of it reads a hash ring (`consistent-hash`). Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`), and a second one is refused. Each refusal names the path of what stands beside the field.
+- A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) in an SMG gateway or the stock controller. The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`. Neither shipped host says so yet, and each refuses the field by its path.
 - A pair's shadows at an encode request's first decision, beside a side its sessions rule or its picker's assignment places and through a served controller, and plugin stages in a shadow profile. An encode request that names a worker and is answered as a pair is shadowed as a pair.
-- `canary` and `admission` on a binding, and `issue_session_id` in a sessions rule.
+- `admission` on a binding, and `issue_session_id` in a sessions rule.
 - A request that names its profile (`override: allowed`) through an SMG gateway or the stock controller. Neither hands the engine a name yet, and each refuses a document that writes the word. A host that links the library hands one with `InProcess::place_overriding`.
 - `override: allowed` under `pd-pair` and `epd`. One name says no side of a pair, and a document that writes the word there is refused.
+- A `canary` by `tenants` or by `header`, under `pd-pair` or `epd`, beside a `shadow` on its binding, in a document that matches on a fact of the request, or through the stock controller. A `canary` by `percent` on a `single` binding is decided in a host's own process.
+- A canary profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage.
 - A sessions rule under `pd-pair` or `epd` that states `rule_placed: untold`, through the stock controller. Its file of leases keeps no word of a pair's side. In a host's own process a rule runs on both sides of a pair under either plan, or on the one side `sides` names.
-- The `best-with-temperature` picker beside a `prefix-affinity` scorer, and three settings of `prefix-affinity`: `decay`, `accounting_ttl_ms` and `spill.uncached_credit`. The gateway's `--selection-temperature` writes that picker beside that scorer, so the flag is still refused.
+- Three settings of `prefix-affinity`: `decay`, `accounting_ttl_ms` and `spill.uncached_credit`.
 - The record of sent prefixes on a standby. A standby starts with an empty record.
 - A word to a watcher whose standby is cut off from its leader. A watch at a standby stays open and says nothing while that standby gets no frame of its leader. A watcher cannot tell that silence from no change: it reads `synced` in the `Leader` answer of the replica it watches.
 - The wire's `prompt_text`. A controller does not hash a foreign host's text yet. It answers such a request `Busy`, as before.
@@ -103,10 +106,9 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A probe schedule kept across a change of leader. A new leader probes at once each worker that has no verdict on that replica, and each other worker after its own interval.
 - A driver for the leader's own doubt of a worker. The store takes no such write, and a standalone controller's decision reads a worker's stalled bit on the worker's own object and in the asking gateway's vetoes. The object's bit is written by the worker crate's liveness check, which runs with its load monitor: a replica runs that monitor while it leads. A host says a veto of either kind over its link with `Link::veto`. No SMG gateway says one yet.
 - A plugin named in the document. The format has no field for one.
-- Seven of the nine slices of the snapshot call, `GetSnapshot`. The stock controller serves the worker rows and the spec's status. It refuses a request for any other slice by the slice's name, and a request that names no slice asks for all nine. It also refuses a request for identifiers in clear.
+- Four of the nine slices of the snapshot call, `GetSnapshot`. The stock controller serves the worker rows, their health, their load reports, the leases in flight and the spec's status. It refuses a request for any other slice by the slice's name, and a request that names no slice asks for all nine. It also refuses a request for identifiers in clear. A health row's `probe_failures` and `since_ms` read zero: the stock controller tells neither.
 - The audit mode of the apply call.
 - `StepDown` to a named successor. The election hands the lease to no named replica, and the call answers a name as not served.
 - Flags for the timing of a discovery registration, and a found worker's cache-event word written again at an apply.
-- A client identity and a private CA for the dial of a found worker.
-- A registration that ends ahead of its dial where another maker holds the worker's row.
+- TLS on a gRPC worker's channel. The channel is clear text, so the client identity and the private CAs of a controller's start reach its HTTP workers alone.
 - A gateway that asks a standalone controller for its decisions.

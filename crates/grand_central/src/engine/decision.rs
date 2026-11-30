@@ -1294,9 +1294,9 @@ pub(crate) const ADMITS: &str = "admits";
 pub(crate) const BUDGET: &str = "budget";
 
 /// What a shed reads under at a gateway that asks a controller, where the
-/// name the controller answered under is no stage of a demand: the
-/// client's door keeps a demand's stage by its name and reads every other
-/// name as this one.
+/// name the controller answered under is no stage of a demand and neither
+/// [`BINDING`] nor [`TARGET_WORKER`]: the client's door keeps those by
+/// name and reads every other name as this one.
 pub(crate) const CONTROLLER: &str = "controller";
 
 /// Every name the engine refuses under by itself: its own words in a

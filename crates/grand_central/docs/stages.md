@@ -86,7 +86,7 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 | `least-requests` | Requests in flight. | The lowest count. |
 | `fewest-sessions` | Each worker's count of active sessions. | The fewest keys with requests in flight. |
 | `session-affinity` | The request's pin from the host. | The pinned worker: it scores 1 and the others 0. |
-| `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight and an optional gate on active KV usage. | The deepest holders that meet its spill and pressure rules. |
+| `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight and an optional gate on active KV usage. Under a temperature, the request's seed. | The deepest holders that meet its spill and pressure rules. Under a temperature, the holders of a match drawn by depth. |
 | `kv-pressure` | Nothing of its own: its score is flat. | No worker. It sets the gate that `prefix-affinity` and `warmup-slice` read. |
 | `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth and requests in flight. | Young or thin workers, for a share of the misses. Some single requests warm nobody: see [below](#warmup-slice). |
 | `bucket` | The prefill prompt's size and the tokens booked on each worker. | The owner of the prompt's size range, or a usable owner near it. |
@@ -121,9 +121,22 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 - The validator refuses a positive `decay`, a positive `accounting_ttl_ms` and `spill.uncached_credit: true`.
 
+Under a `temperature` above zero the stage draws which match leads, among the workers that hold a part of the prefix:
+
+- A holder weighs `exp((held - deepest) / (spread * temperature))`. `held` is the depth the stage ranks the holder by. `spread` is the deepest match less the shallowest.
+- So a deepest holder weighs 1 and a shallowest `exp(-1 / temperature)`. A worker that holds nothing is never drawn.
+- The holder drawn names its match. Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
+- Holders of one match are one group, so nothing is drawn. Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
+- The draw reads the request's seed and the holder's id, so a decision replays.
+- The draw weighs every holder. A profile whose `prefix-affinity` draws takes no sample and reads its whole pool, as the classic policy reads each holder under a temperature.
+- Once `decay` is built, `held` is the decayed match.
+
+The classic `cache_aware` policy draws by the same rule under `--selection-temperature`, and the gateway's settings write that flag here. The classic policy draws from a generator of its thread, so its picks do not replay.
+
 | Parameter | Default | Bound or values |
 |---|---|---|
 | `threshold` | 0.3 | 0 to 1. |
+| `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
@@ -307,11 +320,11 @@ Under those two sources another single text request can be decided inside the st
 - So the best worker weighs 1 and the lowest `exp(-1 / temperature)`. A lower temperature favors the best worker more.
 - The pick is drawn by weight from the request's seed, so a decision replays. Each alternate is drawn the same way among the workers left.
 - At `temperature: 0` the picker is `best`: the same targets for the same seed. One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). Under this picker that veto stands for the key.
-- Over a pool that no stage orders, `best` takes a single draw and names no alternate. This picker does not: at zero it still draws by the request's seed and names its alternates.
+- Where one pick decides a single request's place ([design, section 5.6](design.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate. This picker does not: at zero it still draws by the request's seed and names its alternates.
 - Where every score lies within the profile's tie band, the workers weigh alike. Elsewhere the band is not read: above zero, two workers that `best` ties are told apart by their scores.
-- Beside a `prefix-affinity` scorer the validator refuses a temperature above zero. The gateway's `--selection-temperature` writes that profile, so the flag is still refused.
+- Beside a `prefix-affinity` scorer the draw still covers every worker, one that holds none of the prefix among them. That scorer's own `temperature` draws among the holders alone.
 
-The classic `cache_aware` policy weighs by the same formula. It tempers the overlap alone, among the workers that hold the request's prefix, and load then settles the group it drew. This picker tempers the combined score over every worker the filters keep, so load is drawn too. Beside `prefix-affinity` it would send some requests to a worker that holds none of their prefix. So that profile waits for the draw among the holders.
+The classic `cache_aware` policy weighs by the same formula. It tempers the overlap alone, among the workers that hold the request's prefix, and load then settles the group it drew. This picker tempers the combined score over every worker the filters keep, so load is drawn too. The gateway's `--selection-temperature` is therefore written on [`prefix-affinity`](#prefix-affinity), not here.
 
 ### `round-robin`
 
@@ -323,6 +336,7 @@ The classic `cache_aware` policy weighs by the same formula. It tempers the over
 
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
 - A scorer works on a draw when it scores each drawn row from that row alone. These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`. So do `prefix-affinity` and `warmup-slice` while the KV gate is off. The scores are normalized over the drawn rows.
+- Under a `temperature` above zero `prefix-affinity` does not work on a draw: its draw weighs every holder.
 - A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 - It runs at 16 or more rows and more than twice the sample size.
 - It makes at most twice the sample size in draws, to keep up to the sample size in distinct usable rows.

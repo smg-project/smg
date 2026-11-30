@@ -473,6 +473,182 @@ fn http_workers_are_exempt_from_tokenizer_gate() {
     assert!(snapshot.tokenizers_ready);
 }
 
+/// A gateway under a controller (`--grand-central-address`): the tokenizers
+/// of the workers its controller tells it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod a_followed_worker {
+    use std::collections::BTreeMap;
+
+    use smg_grand_central::{
+        engine::{Role, WireModes},
+        service::controller::{Controller, Scope, State},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+    use smg_worker::test_support::RefusedAddress;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::{
+        app_context::{worker_follower_tests::controller_config, AppContext},
+        workflow::{
+            tokenizer_registration::test_support::tokenizer_dir,
+            worker_events::spawn_worker_event_reactions, JobQueue, JobQueueConfig, WorkflowEngines,
+        },
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// The `/readiness` answer of `state`: its status and its body.
+    async fn answer(state: &ProbeState) -> (StatusCode, serde_json::Value) {
+        let response = state.readiness_response();
+        (response.status(), json_of(response).await)
+    }
+
+    /// A gRPC worker the controller tells runs no registration workflow
+    /// here: the task on the registry's events submits its model's tokenizer
+    /// job, from the row's labels. Readiness holds the gateway at its
+    /// tokenizer rule until that load, and is ready behind it. An HTTP
+    /// worker the controller tells gets no tokenizer, as one registered here
+    /// gets none. Once the controller removes the gRPC worker, its model's
+    /// tokenizer leaves with it.
+    #[tokio::test]
+    async fn a_followed_grpc_workers_tokenizer_loads_and_readiness_turns_ready() {
+        const MODEL: &str = "followed-model";
+        const PLAIN_MODEL: &str = "followed-plain-model";
+        let mut controller = Controller::bind(controller_config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("a listener of the configuration");
+        let address = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("the gateway's listener");
+        let mut leads = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serve = controller.serve(async {
+            let _ = stopped.await;
+        });
+        // Nothing dials either worker: its row states no probe.
+        let (unserved, plain) = (RefusedAddress::reserve(), RefusedAddress::reserve());
+        let url = format!("grpc://{}", unserved.addr());
+        let plain_url = format!("http://{}", plain.addr());
+        let tokenizer = tokenizer_dir();
+        let source = tokenizer.path().to_str().expect("a UTF-8 path");
+        // A worker the controller alone is told, made ready there as a
+        // registration makes one. Its row names a tokenizer.
+        let tell = |url: &str, model: &str, wire_modes: WireModes| {
+            let stated = WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes,
+                models: vec![model.to_owned()],
+                dp_size: 1,
+                labels: BTreeMap::from([("tokenizer_path".to_owned(), source.to_owned())]),
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(&store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(&store, id, revision);
+            id
+        };
+        let followed = async {
+            assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+            // The start under an address: the context with its follower,
+            // then the job queue, the workflow engines and the task on the
+            // registry's events.
+            let config = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some(address.to_string()),
+                ..RouterConfig::default()
+            };
+            let app = AppContext::from_config(config, 60, None, None)
+                .await
+                .expect("the gateway starts");
+            let app = Arc::new(app);
+            app.worker_job_queue
+                .set(JobQueue::new(
+                    JobQueueConfig::default(),
+                    Arc::downgrade(&app),
+                ))
+                .ok();
+            app.workflow_engines
+                .set(WorkflowEngines::new(&app.router_config))
+                .ok();
+            spawn_worker_event_reactions(&app);
+            let state = ProbeState::new(app.inflight_tracker.clone());
+
+            // The HTTP worker first: the task reads its event ahead of the
+            // gRPC worker's.
+            tell(&plain_url, PLAIN_MODEL, WireModes::HTTP);
+            let id = tell(&url, MODEL, WireModes::GRPC);
+            let healthy = || {
+                let workers = app.worker_registry.get_all();
+                workers.iter().filter(|worker| worker.is_healthy()).count()
+            };
+            tokio::time::timeout(WAIT, async {
+                while healthy() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("both workers the controller told are followed");
+
+            let ready = tokio::time::timeout(WAIT, async {
+                loop {
+                    state.recompute_with(
+                        &app.worker_registry,
+                        &app.router_config,
+                        |model| app.tokenizer_registry.get(model).is_some(),
+                        MmProcessingMode::Auto,
+                    );
+                    if answer(&state).await.0 == StatusCode::OK {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            let (status, body) = answer(&state).await;
+            assert!(ready.is_ok(), "readiness stays at {status}: {body}");
+            let grpc = app.worker_registry.get_by_url(&url);
+            let grpc = grpc.expect("the gRPC worker is followed");
+            assert!(grpc.connection_mode().uses_grpc_pipeline());
+            assert!(app.tokenizer_registry.contains(MODEL));
+            assert!(
+                !app.tokenizer_registry.contains(PLAIN_MODEL),
+                "an HTTP worker's model gets no tokenizer here"
+            );
+
+            // The controller removes the gRPC worker: its model's tokenizer
+            // leaves with its last worker, as a removal here releases one.
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder
+                .remove(&store, id, revision)
+                .expect("the controller's store takes the removal");
+            tokio::time::timeout(WAIT, async {
+                while app.tokenizer_registry.contains(MODEL) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the tokenizer leaves with the worker");
+            stop.send(()).expect("the controller serves");
+        };
+        let (served, ()) = tokio::join!(serve, followed);
+        served.expect("the controller stops");
+    }
+}
+
 #[test]
 fn recompute_resolves_tokenizers_through_registry() {
     let state = probe_state();

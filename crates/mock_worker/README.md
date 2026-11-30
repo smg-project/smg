@@ -108,7 +108,9 @@ item, no empty endpoint, a count list for each modality with items and no
 other, each naming every encoder and summing to the modality's count, and an
 item for every encoder); a decode worker one whose layout is missing,
 names another request, or carries another version or binding than its
-control; either one whose control carries no binding or a binding that is
+control; either one whose control or layout is larger than the byte bound of
+the client crate's `Limits` (`RESOURCE_EXHAUSTED`, as the engine answers),
+whose control carries no binding or a binding that is
 not whole (the client crate's `validate_binding`: both request names, a
 bootstrap with a host, a port and a room, the wire's layout contract, a
 processor contract and a model revision), is of another version than the

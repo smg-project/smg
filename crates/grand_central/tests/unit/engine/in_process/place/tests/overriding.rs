@@ -493,10 +493,38 @@ fn a_spec_that_matches_by_a_prompts_size_refuses_the_word() {
             validated(&bindings).err(),
             Some(SpecError::NotInBuild {
                 path: path.to_owned(),
-                what: "a profile a request names in a document that matches by a prompt's size",
+                what:
+                    "a profile a request names in a document that matches by a fact of the request",
             }),
             "{bindings}"
         );
     }
     assert!(validated(allowed).is_ok());
+}
+
+/// A request that names another profile is not the canary's to draw. Here
+/// the binding's canary takes every request its own profile would decide:
+/// a plain one, and one that names the binding's own profile, which names
+/// none. A request that names `turns` takes a turn of its rotation each
+/// time, as under a binding that writes no canary.
+#[test]
+fn a_named_request_is_not_drawn_by_its_bindings_canary() {
+    let canary = r#""canary": { "profile": "shade", "percent": 100 }"#;
+    let allowed = engine(&format!(
+        r#"{{ "profile": "first", "override": "allowed", {canary} }}"#
+    ));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let mut named = Vec::new();
+    for turn in 0..8 {
+        let (_, plain) = went(&list, allowed.place(&request));
+        assert_eq!(plain, "shade", "turn {turn}: the canary takes a plain one");
+        let (_, own) = went(&list, allowed.place_overriding(&request, b"first"));
+        assert_eq!(own, "shade", "turn {turn}: and one that names no other");
+        let (at, label) = went(&list, allowed.place_overriding(&request, b"turns"));
+        assert_eq!(label, "turns", "turn {turn}: the named profile decides");
+        named.push(at);
+    }
+    assert!(rotates(&named), "{named:?}: the named profile takes turns");
 }

@@ -25,8 +25,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
-use super::stream_failure::{
-    mark_head_success_recorded, note_sent, RelaySource, SentTail, UpstreamCut,
+use super::{
+    stream_failure::{mark_head_success_recorded, note_sent, RelaySource, SentTail, UpstreamCut},
+    usage::StreamUsageObserver,
 };
 use crate::routers::common::{
     placement::RequestEnd,
@@ -129,6 +130,8 @@ pub(crate) struct Relay {
     pub(crate) headers: HeaderMap,
     /// How each chunk is read before it is sent.
     pub(crate) mode: ChunkMode,
+    /// Optional per-tenant usage observer for successful SSE responses.
+    pub(crate) usage: Option<StreamUsageObserver>,
 }
 
 /// Relay `stream` to the client as the response's body. A closed breaker
@@ -148,6 +151,7 @@ where
         end,
         mut headers,
         mut mode,
+        usage,
     } = relay;
     // The relay may change an SSE body's length: re-chunking re-slices it,
     // a decode-side hook re-encodes it, and a cut after a successful head
@@ -201,6 +205,7 @@ where
         drop(end);
         RequestEnd::default()
     };
+    let mut usage = if good_head { usage } else { None };
 
     // The relay runs under the request's span, so a failure after
     // the head went out is logged with the request's id.
@@ -229,6 +234,7 @@ where
             // The success a closed breaker is owed at the stream's end,
             // unless the worker cuts the stream: the cut is then its sample.
             let mut owes_success = sampled_at_end;
+            let mut ended_cleanly = false;
             loop {
                 tokio::select! {
                     chunk = stream.next() => {
@@ -240,6 +246,11 @@ where
                             // h2 DATA frame toward the client.
                             Some(Ok(bytes)) if bytes.is_empty() => {}
                             Some(Ok(bytes)) => {
+                                if upstream_sse {
+                                    if let Some(observer) = usage.as_mut() {
+                                        observer.feed(&bytes);
+                                    }
+                                }
                                 let (bytes, last) = match &mut mode {
                                     ChunkMode::Plain => (bytes, false),
                                     ChunkMode::Rechunk(rechunker) => (rechunker.feed(bytes), false),
@@ -263,6 +274,7 @@ where
                                     if last {
                                         end.report(status.as_u16(), || true);
                                     }
+                                    ended_cleanly = last && !mode.stopped();
                                     break;
                                 }
                             }
@@ -309,10 +321,10 @@ where
                             }
                             None => {
                                 let tail = mode.finish();
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(tail)).await;
-                                }
+                                let tail_sent =
+                                    tail.is_empty() || tx.send(Ok(tail)).await.is_ok();
                                 end.report(status.as_u16(), || true);
+                                ended_cleanly = tail_sent && !mode.stopped();
                                 break;
                             }
                         }
@@ -334,6 +346,13 @@ where
                     // closing the upstream connection and letting the
                     // engine abort generation.
                     () = &mut client_gone => break,
+                }
+            }
+            if let Some(observer) = usage {
+                if ended_cleanly {
+                    observer.finish_clean();
+                } else {
+                    observer.finish_interrupted();
                 }
             }
             // The closed breaker's one sample of a stream the worker did

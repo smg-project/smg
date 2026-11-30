@@ -112,7 +112,10 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 A host built with `worker-host` can keep a worker object for each membership row.
 
 - Make the holder with `Objects::new(registry)`.
+- A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
+- A host that files leases over the holder gives the store the holder's reader of counts once: `store.counted_by(move |row| objects.count_of(row))`. The call answers whether the store kept the reader: the first one stays.
+- A lease then counts on its worker's object from its booking to its end. With no reader, a lease books no count.
 - A row registered by a decided change around the holder (`MemoryStore::follow`) stands apart from the holder. The holder's registration of its key is refused until a snapshot is laid whole.
 - A standby and a `Watcher` also lay such a row at the next event that tells it and that the store takes.
 - The worker object's status is the one that counts. A status told the store the same way does nothing to the object.
@@ -228,7 +231,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 | `PrefillNotHeld` | Its prefill does not stand dispatched. |
 | `DecodeStands` | Its chosen side has already been issued or dispatched, or its gateway ended it, or it took as many calls as one lease takes. |
 
-A guard answers the same four from its own note of the pair. A guard over a link asks its controller nothing and is refused: such a guard sends no decode call.
+A guard answers the same four from its own note of the pair. Over a link the guard's own call asks its controller nothing and is refused. A placement made by a controller's answer asks that decode again over the link in two halves: `Placement::decode_asked`, then `decode_placed`.
 
 ## Signals a decision can read
 

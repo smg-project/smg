@@ -1,6 +1,6 @@
 # Run the service
 
-Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process and does not call it. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
+Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list and still decides by itself. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
 The [README](../README.md#as-a-standalone-service) has the short start. [Embed the engine](embedding.md) covers a host that decides in its own process.
 
@@ -155,9 +155,10 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
 | `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. |
 | `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | The key the controller calls discovered workers with, or a file that holds it alone: see [the worker key](#the-worker-key). |
+| `--client-cert-path`, `--client-key-path`, `--ca-cert-paths` | none | A client certificate, its key and CA certificates, as PEM files, for the dial of discovered workers: see [the client identity](#the-client-identity). |
 | `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | Kubernetes: the label selectors of encode, prefill and decode pods. Under any provider they select the roles too. |
 
-- The check interval is refused with no provider. So is a key flag.
+- The check interval is refused with no provider. So is a key flag, and so is a flag of the client identity.
 - The file and Consul providers refuse a record outside the selected roles. Slurm refuses job names that do not fit them.
 
 ### Kubernetes
@@ -223,6 +224,19 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - Start every replica with the same key. A standby builds the object of each found worker's row with the key its own start gave. So the replica that takes the lead calls those workers with it at once, and registers none again.
 - A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls. While such a replica leads, the load polls of those workers fail and no new one is registered.
 
+### The client identity
+
+- `--client-cert-path` and `--client-key-path` name a client certificate and its key, as PEM files. They come together: one alone is refused.
+- `--ca-cert-paths` names CA certificates, as PEM files. It takes several paths, and the flag repeats.
+- The files are read once, at the start, and only when a provider is selected. A flag of them with no provider is refused.
+- A file that cannot be read and an empty one are refused at the start, under the flag that names the file, with its path. No PEM prints.
+- A CA file is held to its kind there. One that holds no certificate, or a certificate that does not read, is refused under `--ca-cert-paths` with its path.
+- A certificate and a key that make no identity are refused at the start, under `--client-cert-path`.
+- The controller dials every worker its discovery finds over HTTP with them. It presents the certificate, and it verifies the worker's certificate against the CAs beside the roots of the host's trust store.
+- A registration's dials carry them, and so do the health probes and the load polls behind it. A gRPC worker's channel is clear text and takes neither. A worker that a `RegisterWorker` call registered is dialed without them.
+- Start every replica with the same files, as with the worker key. A standby builds the object of each found worker's row with a client that holds what its own start gave.
+- A replica started without them dials found workers without them. A worker that requires mTLS refuses those dials: while such a replica leads, the probes of those workers fail and no new one is registered.
+
 ### What a pass writes
 
 - A registration runs a gateway's registration steps on the worker. It then writes the worker's row as provider `discovery`, under the term the replica leads.
@@ -237,10 +251,11 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 
 ### What a pass does not register
 
-- The controller dials a found worker with no client identity and no CA of its own, and no flag sets either.
-- A worker that requires mTLS is never registered: every probe of it fails. So does every probe of a worker under a private CA that the host's trust store does not hold.
+- A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
+- So does every probe of a worker under a private CA that no `--ca-cert-paths` file and no root of the host's trust store holds.
 - A worker whose row another maker holds is not the provider's. A `RegisterWorker` call's row is one such.
-- Where a source lists that worker too, a pass can ask its registration again. Such a registration writes nothing: the row stays its maker's.
+- Where a source lists that worker too, a pass can ask its registration again. Such a registration ends ahead of its dial: the worker gets no call of it, and the row stays its maker's.
+- A source that lists an address with no scheme meets such a row under either wire. A worker that changed its wire is then not registered until that maker's row is removed.
 
 ### Roles
 
@@ -253,6 +268,16 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 ## A gateway that calls the service
 
 A gateway you host can call the standalone service. Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`. The crate's clients need the `client` feature, which implies `controller`.
+
+**The stock gateway.**
+
+- `--grand-central-address HOST:PORT` puts the SMG gateway under the service. It needs `--grand-central on`.
+- The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
+- It asks for no decision and reports no request yet. Its own engine decides over the followed list.
+- Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
+- A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+- It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
+- Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
 
 **The reference client.**
 
@@ -285,7 +310,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES` and `SLICE_SPEC`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
@@ -350,6 +375,17 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 **`GetSnapshot`.** Name the slices explicitly. Empty requests ask for all nine and are refused. The spec slice includes retained generations with a store.
 
+- The health and the loads slices tell of the workers the worker rows name, under the same limit.
+- One page's bytes bound a worker's row, its health and its sample together, so every slice asked ends at the same worker.
+- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it. Its `probe_failures` and `since_ms` read zero: this build tells neither.
+- A load sample is the worker's last report, its ranks summed, aged at the call. A worker with no report has no sample.
+- The leases slice tells each side in flight, issued or dispatched: one row for a single's lease, two rows of one id for a pair's.
+- The lease rows come the longest on file first, and a cut keeps those: `limit` rows, and 3,000 rows or 1 MiB whatever is asked. With models named, they are the sides on the workers that serve one.
+- A lease row names its gateway by its subject, or by `fingerprint` and sixteen hex digits where the gateway holds no session. It names its request by the fingerprint of its id.
+- Reading the leases makes each deciding thread wait one pass over its own file of leases: under a millisecond as measured. Ask the slice as an operator does, and never on a timer.
+- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set. It is the same part at each call, so a call does not see the rest.
+- The health, the loads and the leases are the leader's own state since it took the lead, and none of the log's.
+
 **`StepDown`.**
 
 - The leader releases its lease and takes none for one lease duration. A replica alone over its lease takes it again at its next step.
@@ -409,6 +445,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - A request built for the door states no budget with 0, so set one before you ask. The handle answers a zero budget `DecisionUnavailable::Late` before anything is sent.
 - A request that states a hard demand (`Constraints::demands`) states it on its frame, over a session on protocol 2.
 - Behind the budget's test, a request that states one over a session on protocol 1 is answered `DecisionUnavailable::Unsent` before it is sent.
+- So is a request that names a decode call's lease (`DecideRequest.decode_of`), by `decode_of`. A controller on protocol 1 may predate the word.
 - The separate `budget` is how long the link waits for the answer.
 - The handle counts the time to dispatch and the lease's dispatch span from `now`.
 
@@ -432,7 +469,8 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - Linked targets carry worker ids and ranks.
 - Candidate positions stay with the controller.
-- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`. Any other stage reads `controller`.
+- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`. Any other stage reads `controller`, but for the engine's two own names.
+- A shed keeps the engine's two own names too: `binding`, for a request that no binding takes, and `target-worker`, for a request whose named worker cannot take it.
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 - The caller handles an unanswered request.
 
@@ -470,8 +508,41 @@ let placement = asked.place(&request)?;
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
-- A pair is asked for both its sides at once, so the placement's decode never stands chosen.
+- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. Its decode then stands chosen, and the controller books it at its send.
+- Its decode call stands in two halves too. The next section has it.
 - An `Asked` that is dropped unplaced releases the answer's lease.
+
+## Asking a pair's decode again under a controller
+
+A pair whose decode stands chosen can ask the controller for its decode behind the prefill's answer. The call stands in two halves around the wait, on a `Placement` and on a pair's decode `PlacementSide`:
+
+```rust
+let asked = placement.decode_asked(&objects, &request, wait).await;
+// The request is not `Send`: state it again behind the await.
+placement.decode_placed(asked, &request)?;
+```
+
+**The first half.**
+
+- It reads the call's turn as `decode_again` does, and sends a frame that names the pair's lease.
+- The future holds the frame and the link. It holds nothing of the request and no lock of the pair.
+- Until the second half, `decode_chosen` answers `false` and a second first half is refused. A send of the decode there says nothing, and the second half then refuses the call.
+- For a placement the host's own engine made, it asks nothing. The second half is then `decode_again`.
+- A placement a controller's answer made has these two halves alone. `decode_again` refuses it by name, where `decode_chosen` answers `true` too.
+- A session on protocol 1 is sent no decode call. The link reads the protocol of the session that takes the frame, as it queues it.
+
+**The second half.**
+
+- It takes the answer's first decode that names the prefill that was sent and stands in the request's decode list.
+- That decode must be ready, pass the route's own rule and pair with the prefill by the host's own word.
+- The placement's `decode` is then that worker, and its send books it.
+
+**With no decode taken.** The placement keeps the first decision's decode, and the host sends it.
+
+- The frame did not leave, the controller refused the call, or its decision placed nobody. The decode then stands chosen again, and its send books it.
+- The frame left and no answer was read, or none of the answer's decodes holds. The side is then given up: the send says nothing, and the controller counts no request on that worker.
+- A `DecodeAsked` that is dropped unplaced gives the side up the same way. Another placement refuses it by name, and it is then dropped.
+- The order is `decode_again`'s, for the two halves together. On a pair's sides, a prefill's end still waits for the decode side's send, for a side given up too. One that comes behind that send is said when it comes.
 
 ## Following a controller's workers
 

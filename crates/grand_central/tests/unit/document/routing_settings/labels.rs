@@ -99,10 +99,10 @@ fn a_label_adds_no_binding_where_no_single_request_is_bound() {
     // What a label's binding would cost the document is checked only
     // where the binding is written: a ring another block size refuses
     // beside a single binding is passed over where there is none.
-    let blocks = round_robin_pairs_under(cache_aware_over(32));
+    let blocks = round_robin_pairs_under(cache_aware_over(48));
     assert!(matches!(
         with_labels(&blocks, &[("m", "prefix_hash")]),
-        Err(RoutingSettingsError::Label { reason, .. }) if reason.starts_with("block_size = 16 and 32: ")
+        Err(RoutingSettingsError::Label { reason, .. }) if reason.starts_with("block_size = 16 and 48: ")
     ));
     let unbound = RoutingSettings {
         connection_mode: ConnectionModeSetting::Grpc,
@@ -170,8 +170,8 @@ fn a_parting_of_the_presets_is_no_labels_refusal() {
 /// refused as two sides of the settings are, by the builder's own
 /// sentence. The settings' document keeps its families: the refusal is
 /// the label's, and no family is left out for it. A prefix ring keeps
-/// the blocks of its own document, and the builder holds one list of
-/// cache boundaries for the document.
+/// the depth its key ends at, which blocks of 48 would cut short, and
+/// the builder holds one list of cache boundaries for the document.
 ///
 /// A label's ring is held to the document's block size in a gateway of
 /// many routers too, where the settings' own document stands as it
@@ -180,13 +180,13 @@ fn a_parting_of_the_presets_is_no_labels_refusal() {
 /// with no label named.
 #[test]
 fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
-    let blocks = config(cache_aware_over(32));
+    let blocks = config(cache_aware_over(48));
     assert_eq!(
             with_labels(&blocks, &[("m", "prefix_hash")]),
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 32: a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own"
+                "block_size = 16 and 48: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
             )),
         );
     let fleet = many_routers(config(cache_aware_over(512)));
@@ -197,7 +197,7 @@ fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
             Err(label_error(
                 "m",
                 "prefix_hash",
-                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own"
+                "block_size = 16 and 512: a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries"
             )),
         );
     assert_eq!(

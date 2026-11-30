@@ -743,6 +743,16 @@ struct RoutingArgs {
     )]
     grand_central: String,
 
+    /// Put this gateway under a Grand Central controller: the address of
+    /// the controller's gateway listener. The controller supplies the
+    /// workers. The gateway follows its worker list, and registers,
+    /// discovers and health-checks no worker of its own and polls no load.
+    /// Its own engine places each request over that list. Needs
+    /// --grand-central on and Linux or macOS, and is refused beside worker
+    /// URLs, a discovery provider or a mesh
+    #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
+    grand_central_address: Option<String>,
+
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
     /// setting, the overload switch and shed flag, the warm-up and pairing
@@ -1256,6 +1266,13 @@ struct ServingArgs {
     /// Custom buckets for Prometheus duration metrics
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
+
+    /// Report worker-reported token usage by authenticated tenant on HTTP
+    /// workers (`smg_tenant_tokens_total` and
+    /// `smg_tenant_token_usage_outcomes_total`). Only configured
+    /// `tenant_api_keys` tenants are labelled.
+    #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
+    tenant_token_metrics_enabled: bool,
 
     // ==================== Profiling ====================
     /// Directory where `POST /heap_profile` (an admin route) writes a jemalloc
@@ -2351,8 +2368,9 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 8] = [
+    const BESIDE_A_DOCUMENT: [&str; 9] = [
         "grand_central",
+        "grand_central_address",
         "policy_spec",
         "print_policy_spec",
         "dp_aware",
@@ -4938,6 +4956,17 @@ mod tests {
             text.contains("peer") && text.contains("forwarded_for"),
             "the refusal names the unknown field and the known ones: {text}"
         );
+    }
+
+    #[test]
+    fn tenant_token_metrics_enabled_defaults_false_and_flows_to_router_config() {
+        let default_cfg = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!default_cfg.tenant_token_metrics_enabled);
+
+        let enabled_cfg = cli_args_from(&["--tenant-token-metrics-enabled"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert!(enabled_cfg.tenant_token_metrics_enabled);
     }
 
     #[test]

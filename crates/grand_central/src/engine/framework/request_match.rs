@@ -1,9 +1,10 @@
 //! A binding that asks more of a request than its model and its phase.
 //!
-//! A document's binding may state a fact of the request in its `match`
-//! beside the model and the phase: the prompt's size (`prompt_tokens`).
-//! Such a binding takes the requests every field of it holds for, and the
-//! first binding in the document's order that takes a request decides it.
+//! A document's binding may state facts of the request in its `match`
+//! beside the model and the phase: the prompt's size (`prompt_tokens`), the
+//! tenant, the priority band and a header. Such a binding takes the
+//! requests every field of it holds for, and the first binding in the
+//! document's order that takes a request decides it.
 //!
 //! The engine of a document that states such a field holds a table with
 //! no place in it ([`ByModel::asking`]). Every lookup of that engine misses
@@ -29,16 +30,84 @@ use super::{
 };
 use crate::{
     document::spec::Needs,
-    engine::view::{Phase, RequestFacts},
+    engine::view::{fingerprint, Identity, Phase, RequestFacts},
 };
 
 /// What a binding asks of a request beside its model and its phase: the
 /// request fields of a document's `match`. A field left out asks nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RequestMatch {
     /// The closed range the prompt's size lies in (`match.prompt_tokens`):
     /// its least size and its greatest.
     pub(crate) prompt_size: Option<(u32, u32)>,
+    /// The tenant the request is of (`match.tenant`).
+    pub(crate) tenant: Option<Tenant>,
+    /// The closed range the request's priority band lies in
+    /// (`match.priority`): its least band and its greatest.
+    pub(crate) priority: Option<(i32, i32)>,
+    /// The header the request carries (`match.header`).
+    pub(crate) header: Option<HeaderAsked>,
+}
+
+/// A tenant a binding names: its id as the document writes it, with the
+/// id's fingerprint. A request states its tenant by the fingerprint, and
+/// by the text too where its host holds the text ([`Identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tenant {
+    hash: u64,
+    id: Box<str>,
+}
+
+impl Tenant {
+    /// The tenant of the id `id`, as a document's `match.tenant` writes it.
+    pub(crate) fn of(id: &str) -> Self {
+        Self {
+            hash: fingerprint(id.as_bytes()),
+            id: id.into(),
+        }
+    }
+
+    /// Whether `stated` is this tenant: by its fingerprint, and by its
+    /// text where the request holds the text. A request that states no
+    /// tenant is of none: a fingerprint is never the absent key's zero.
+    pub(super) fn is(&self, stated: Identity<'_>) -> bool {
+        stated.hash == self.hash && stated.plain.is_none_or(|plain| *plain == *self.id)
+    }
+}
+
+/// A header a binding asks of a request: the header's place in the
+/// document's `view.headers`, as a request's facts name it, and the values
+/// that match. No value asks the header's presence alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderAsked {
+    /// The header's place in the view's list.
+    at: u8,
+    /// The values that match, each compared byte for byte.
+    values: Box<[Box<str>]>,
+}
+
+impl HeaderAsked {
+    /// The header at the place `at` of the view's list, with the `values`
+    /// a document's `match.header` names.
+    pub(crate) fn of(at: u8, values: &[String]) -> Self {
+        let values = values.iter().map(|value| Box::<str>::from(value.as_str()));
+        Self {
+            at,
+            values: values.collect(),
+        }
+    }
+
+    /// Whether the request of `facts` carries the header, with one of the
+    /// values where the binding names any. A request's facts hold a header
+    /// whose value is text, and no other.
+    pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
+        let mut carried = facts.headers.iter();
+        carried
+            .find(|header| header.name == self.at)
+            .is_some_and(|header| {
+                self.values.is_empty() || self.values.iter().any(|value| **value == *header.value)
+            })
+    }
 }
 
 impl RequestMatch {
@@ -46,23 +115,32 @@ impl RequestMatch {
     /// model and phase is its own.
     pub(crate) const fn asks_nothing(&self) -> bool {
         self.prompt_size.is_none()
+            && self.tenant.is_none()
+            && self.priority.is_none()
+            && self.header.is_none()
     }
 
     /// Whether every field holds for the request of `facts`. The prompt's
     /// size is the one every stage reads ([`RequestFacts::prompt_size`]):
     /// the count of token ids, else the text's bytes over four.
     fn holds(&self, facts: &RequestFacts<'_>) -> bool {
-        self.prompt_size
-            .is_none_or(|(least, most)| (least..=most).contains(&facts.prompt_size()))
+        let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
+        let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);
+        let (tenant, header) = (self.tenant.as_ref(), self.header.as_ref());
+        self.prompt_size.is_none_or(sized)
+            && self.priority.is_none_or(banded)
+            && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
+            && header.is_none_or(|header| header.carried_by(facts))
     }
 
-    /// What a host feeds a request so that the fields can be asked of it.
+    /// What a host feeds a request so that the fields can be asked of it:
+    /// the prompt's size and the headers of the view. A request states its
+    /// tenant and its priority band whatever the document reads.
     const fn needs(&self) -> Needs {
-        if self.prompt_size.is_some() {
-            Needs::NONE.with_prompt_size()
-        } else {
-            Needs::NONE
-        }
+        let mut needs = Needs::NONE;
+        needs.prompt_size = self.prompt_size.is_some();
+        needs.headers = self.header.is_some();
+        needs
     }
 }
 
@@ -318,6 +396,73 @@ impl Engine {
         reads
     }
 
+    /// The place the holders' questions asked of a model alone answer for,
+    /// where no one binding takes the model's every request
+    /// ([`Self::holders`]'s miss): the first of the bindings a request of
+    /// `model` can take at `phase` whose profile reads who holds a prompt.
+    /// The validator leaves a document that matches by a request one such
+    /// profile, so the answer is that profile whichever binding names it
+    /// first. `None` where none of them reads holders, under a document
+    /// that states no request field, and for a model no binding names.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_holders(
+        &self,
+        model: &str,
+        phase: Phase,
+    ) -> Option<(&Entry, u16, &Profile)> {
+        let by_model = self.by_model.as_deref()?;
+        if by_model.asked.is_empty() {
+            return None;
+        }
+        for (at, entry) in self.bindings.iter().enumerate() {
+            if !entry.binding.matches_as(&entry.glob, model, phase) {
+                continue;
+            }
+            if let Some(index) = profile_index(&entry.binding, phase) {
+                let needs = self.profile_needs.get(usize::from(index));
+                if needs.is_some_and(|needs| needs.affinity) {
+                    return Some((entry, index, self.profiles.get(usize::from(index))?));
+                }
+            }
+            if by_model.asks(at).is_none() {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Whether the request of `facts` is named who holds its prompt, under
+    /// a document a binding of which matches by a fact of the request: a
+    /// binding of the request's phase reads the holders, and the profile
+    /// the request resolves to reads them by its own stages
+    /// ([`Self::profile_reads_affinity`] by a request). A model's requests
+    /// are decided by more profiles than one there, and a host keeps one
+    /// table of holders a list: a request another profile decides is named
+    /// no holder, and nothing is kept of where its prompt went. `false`
+    /// where no binding takes the request.
+    ///
+    /// A host asks it of a request whose list keeps the word of such a
+    /// model ([`Self::BY_REQUEST`]), ahead of the lookup that names
+    /// holders, and that lookup's own entry asks it for a caller that
+    /// brings its whole decision. Cold and out of line: a request under a
+    /// document that states no request field never comes here.
+    #[cfg_attr(
+        not(any(test, feature = "in-process")),
+        expect(
+            dead_code,
+            reason = "the engine over worker lists asks it of a request whose list keeps the word of such a model"
+        )
+    )]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn names_holders(&self, facts: &RequestFacts<'_>) -> bool {
+        self.phase_needs[slot(facts.phase)].affinity
+            && self
+                .resolve_of(facts, facts.phase)
+                .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
+    }
+
     /// The binding that names `model` and `phase` first, with its place,
     /// where it asks a request field: the place no pick alone decides
     /// ([`Self::place_for`]'s miss). `None` under a document that states no
@@ -329,6 +474,37 @@ impl Engine {
         let at = first(&self.bindings, model, phase)?;
         by_model.asks(at)?;
         self.bindings.get(at)
+    }
+
+    /// The word of a list whose model's requests are named their holders
+    /// by the request ([`Self::list_word_at`]), in its shadow word's
+    /// place: no binding stands at its position, and it names no shadow.
+    #[cfg(feature = "in-process")]
+    pub(crate) const BY_REQUEST: (u32, super::ShadowRows) = (u32::MAX, super::ShadowRows::Unnamed);
+
+    /// [`Self::list_word_at`] where the lookup of the model alone misses:
+    /// [`Self::BY_REQUEST`] for a model whose requests are named their
+    /// holders by the request, and `None` for any other, a model no
+    /// binding names among them.
+    ///
+    /// Cold and out of line: a model one binding takes whole never comes
+    /// here.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_word(&self, model: &str, phase: Phase) -> Option<(u32, super::ShadowRows)> {
+        self.names_by_request(model, phase)
+            .then_some(Self::BY_REQUEST)
+    }
+
+    /// Whether a binding of the document asks a fact of the request
+    /// ([`Self::match_requests`]): a request's binding is then found by
+    /// the request, and what a host keeps of a model's binding for a list
+    /// is no request's own.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn matches_requests(&self) -> bool {
+        let by_model = self.by_model.as_deref();
+        by_model.is_some_and(|table| !table.asked.is_empty())
     }
 
     /// Whether the binding at `at` asks a request field

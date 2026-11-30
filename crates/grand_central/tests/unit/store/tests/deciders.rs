@@ -32,17 +32,17 @@ fn a_lease_is_told_issued_before_any_holder_ends_it() {
     ) {
         told_across(store, found.record.lease.id, Some(said));
     }
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     store.tell_through(ended);
-    let (t0, world) = (Instant::now(), store.snapshot());
+    let t0 = Instant::now();
     let issue = |at: Instant, parked: &dyn Fn()| {
         let record = LeaseRecord {
             dispatch_deadline: t0 + Duration::from_millis(1),
             ..booking(GatewayId(1), 0, a, at)
         };
-        let issued = store.issue_decided(record, world.booked_of(a), |lease| {
+        let issued = store.issue_decided(record, |lease| {
             told_across(&store, lease.id, None);
             parked();
         });
@@ -96,7 +96,7 @@ fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
         let mut names = NAMES.lock().expect("no case fails under it");
         names.push((found.record.lease.id, by));
     }
-    let store = Arc::new(MemoryStore::new().with_decision_slots(3));
+    let store = Arc::new(hosted(MemoryStore::new()).with_decision_slots(3));
     assert_eq!(store.decision_slots(), 3);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
@@ -105,7 +105,7 @@ fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
     let issue = |decider: u8| {
         let _acting = DecisionSlot::new(decider).enter();
         let record = booking(gateway, 0, a, now);
-        let lease = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+        let lease = store.issue_decided(record, |_| ());
         lease.expect("minted under the store's term").id
     };
     let (second, third) = (issue(1), issue(2));
@@ -124,7 +124,7 @@ fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
         scope.spawn(move || {
             let _acting = DecisionSlot::new(2).enter();
             let record = booking(gateway, 0, a, now);
-            let issued = store.issue_decided(record, store.snapshot().booked_of(a), |_| {
+            let issued = store.issue_decided(record, |_| {
                 reached.send(()).expect("the case hears the issue");
                 word.recv_timeout(PATIENCE)
                     .expect("the case lets the issuer go");
@@ -159,7 +159,7 @@ fn a_decider_issues_into_its_own_file_and_a_leases_id_names_it() {
 fn a_restore_leaves_a_working_deciders_leases_to_its_next_take() {
     let now = Instant::now();
     let (store, a, ids) = handed_bed(2, now);
-    let leader = MemoryStore::new();
+    let leader = hosted(MemoryStore::new());
     assert_eq!(ready(&leader, "http://a:1"), a);
     let cut = leader.checkpoint();
     let (began, working) = mpsc::sync_channel(1);
@@ -265,7 +265,7 @@ fn a_decider_takes_up_its_work_behind_a_hand_that_tells_at_its_file() {
                 .expect("the case lets the teller go");
         }
     }
-    let store = Arc::new(MemoryStore::new().with_decision_slots(2));
+    let store = Arc::new(hosted(MemoryStore::new()).with_decision_slots(2));
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     store.tell_through(parks);
@@ -274,7 +274,7 @@ fn a_decider_takes_up_its_work_behind_a_hand_that_tells_at_its_file() {
     let lease = {
         let _acting = DecisionSlot::new(1).enter();
         let record = booking(gateway, 0, a, now);
-        let lease = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+        let lease = store.issue_decided(record, |_| ());
         lease.expect("minted under the store's term").id
     };
     let (reached, parked) = mpsc::sync_channel(1);
@@ -379,7 +379,7 @@ fn the_sweep_ends_a_resting_files_due_leases_under_its_deciders_name() {
         let mut names = NAMES.lock().expect("no case fails under it");
         names.push((found.record.lease.id, by));
     }
-    let store = Arc::new(MemoryStore::new().with_decision_slots(2));
+    let store = Arc::new(hosted(MemoryStore::new()).with_decision_slots(2));
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     store.tell_through(named);
@@ -387,7 +387,7 @@ fn the_sweep_ends_a_resting_files_due_leases_under_its_deciders_name() {
     let issue = |decider: u8| {
         let _acting = DecisionSlot::new(decider).enter();
         let record = booking(gateway, 0, a, now);
-        let lease = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+        let lease = store.issue_decided(record, |_| ());
         lease.expect("minted under the store's term").id
     };
     let (first, second) = (issue(0), issue(1));
@@ -436,14 +436,14 @@ fn the_sweep_ends_a_resting_files_due_leases_under_its_deciders_name() {
 /// its live count, its restore and its end reach every file.
 #[test]
 fn a_gateways_doors_reach_its_leases_in_every_file() {
-    let store = MemoryStore::new().with_decision_slots(3);
+    let store = hosted(MemoryStore::new()).with_decision_slots(3);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     let (ours, theirs, now) = (GatewayId(1), GatewayId(2), Instant::now());
     let issue = |decider: u8, gateway| {
         let _acting = DecisionSlot::new(decider).enter();
         let record = booking(gateway, 0, a, now);
-        let lease = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+        let lease = store.issue_decided(record, |_| ());
         lease.expect("minted under the store's term").id
     };
     let leases = [issue(0, ours), issue(1, ours), issue(2, ours)];
@@ -470,13 +470,13 @@ fn a_gateways_doors_reach_its_leases_in_every_file() {
 /// followed term. A start told again, or an older term's, raises nothing.
 #[test]
 fn a_followed_terms_start_raises_every_file_and_starts_the_blocks_under_it() {
-    let standby = MemoryStore::new().with_decision_slots(2);
+    let standby = hosted(MemoryStore::new()).with_decision_slots(2);
     let term: &MemoryStore = &standby;
     term.set_term(3);
     let (gateway, now) = (GatewayId(1), Instant::now());
     let issue = |decider: u8, under: u64| {
         let _acting = DecisionSlot::new(decider).enter();
-        standby.issue_decided(lease(gateway, 0, under, now), None, |_| ())
+        standby.issue_decided(lease(gateway, 0, under, now), |_| ())
     };
     issue(1, 3).expect("minted under the term the standby stood at");
     standby.follow_term(Position { seq: 1, term: 7 });
@@ -505,7 +505,7 @@ fn a_lease_of_the_term_before_is_found_in_its_file_behind_a_rise() {
         let mut names = NAMES.lock().expect("no case fails under it");
         names.push((found.record.lease.id, by));
     }
-    let store = MemoryStore::new().with_decision_slots(3);
+    let store = hosted(MemoryStore::new()).with_decision_slots(3);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     store.tell_through(named);
@@ -516,7 +516,7 @@ fn a_lease_of_the_term_before_is_found_in_its_file_behind_a_rise() {
             target: a,
             ..lease(gateway, 0, term, now)
         };
-        let lease = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+        let lease = store.issue_decided(record, |_| ());
         lease.expect("minted under the store's term").id
     };
     // The third decider claims the first block of term 1, the second
@@ -543,7 +543,7 @@ fn a_lease_of_the_term_before_is_found_in_its_file_behind_a_rise() {
 /// counted, and a call that returns ends the streak.
 #[test]
 fn a_streak_of_lifecycle_faults_says_its_first_alone() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     assert!(store.call_faulted());
     assert!(!store.call_faulted());
     store.call_returned();
@@ -562,7 +562,7 @@ fn a_streak_of_lifecycle_faults_says_its_first_alone() {
 fn a_door_files_no_id_whose_file_a_claim_would_name_anew() {
     let (gateway, now) = (GatewayId(1), Instant::now());
     let by_hand = |term: u64, counter: u64| lease(gateway, term << 32 | counter, term.min(3), now);
-    let store = MemoryStore::new().with_decision_slots(2);
+    let store = hosted(MemoryStore::new()).with_decision_slots(2);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 3);
     let doors: &MemoryStore = &store;
@@ -581,7 +581,7 @@ fn a_door_files_no_id_whose_file_a_claim_would_name_anew() {
             target: a,
             ..lease(gateway, 0, 3, now)
         };
-        let issued = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+        let issued = store.issue_decided(record, |_| ());
         issued.expect("minted under the store's term").id
     };
     assert_eq!(minted, LeaseId(3 << 32 | 1));
@@ -592,7 +592,7 @@ fn a_door_files_no_id_whose_file_a_claim_would_name_anew() {
     assert_eq!(doors.get(gateway, LeaseId(3 << 32 | 9)), None);
     assert_eq!(doors.live(gateway), 1);
     // One file: every id names it.
-    let one = MemoryStore::new();
+    let one = hosted(MemoryStore::new());
     MemoryStore::set_term(&one, 3);
     assert_eq!(MemoryStore::issue(&one, by_hand(3, 9)), Ok(()));
     assert_eq!(MemoryStore::restore(&one, gateway, &[by_hand(4, 9)]), 1);
@@ -606,10 +606,10 @@ fn a_door_files_no_id_whose_file_a_claim_would_name_anew() {
 #[test]
 fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
     let (gateway, now) = (GatewayId(1), Instant::now());
-    let store = MemoryStore::new().with_decision_slots(2);
+    let store = hosted(MemoryStore::new()).with_decision_slots(2);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 3);
-    let (store, booked) = (&store, store.snapshot().booked_of(a));
+    let store = &store;
     let record = LeaseRecord {
         target: a,
         ..lease(gateway, 0, 3, now)
@@ -624,7 +624,7 @@ fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
         // turn, in its issue's tell.
         scope.spawn(move || {
             let _acting = DecisionSlot::new(0).enter();
-            let issued = store.issue_decided(record, booked, |_| {
+            let issued = store.issue_decided(record, |_| {
                 reached.send(()).expect("the case hears the tell");
                 word.recv().expect("the case lets the issuer go");
             });
@@ -636,7 +636,7 @@ fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
         std::thread::sleep(Duration::from_millis(200));
         // The second decider claims the second block, the id's.
         let _acting = DecisionSlot::new(1).enter();
-        let second = store.issue_decided(record, booked, |_| ());
+        let second = store.issue_decided(record, |_| ());
         go.send(()).expect("the issuer holds the other end");
         let filed = door.join().expect("the door returns");
         (second.map(|lease| lease.id), filed)
@@ -653,7 +653,7 @@ fn a_door_that_waited_behind_a_claim_files_its_id_where_the_claim_named_it() {
 fn the_doors_file_every_id_once_the_term_is_past_31_bits() {
     let (gateway, now) = (GatewayId(1), Instant::now());
     let by_hand = |term: u64, counter: u64| lease(gateway, term << 32 | counter, term, now);
-    let store = MemoryStore::new().with_decision_slots(2);
+    let store = hosted(MemoryStore::new()).with_decision_slots(2);
     MemoryStore::set_term(&store, 4);
     let doors: &MemoryStore = &store;
     let (unclaimed, never) = (by_hand(4, 9), by_hand(10, 5 << 20 | 1));
@@ -674,14 +674,14 @@ fn the_doors_file_every_id_once_the_term_is_past_31_bits() {
 /// of deciders hands a term over at its first leases.
 #[test]
 fn the_first_leases_of_the_most_deciders_are_far_below_the_terms_mark() {
-    let store = MemoryStore::new().with_decision_slots(256);
+    let store = hosted(MemoryStore::new()).with_decision_slots(256);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     let (gateway, now) = (GatewayId(1), Instant::now());
     let first = |decider: u8| {
         let _acting = DecisionSlot::new(decider).enter();
         let record = booking(gateway, 0, a, now);
-        let lease = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+        let lease = store.issue_decided(record, |_| ());
         lease.expect("minted under the store's term").id.0 & 0xffff_ffff
     };
     let counters: Vec<u64> = (0..=u8::MAX).map(first).collect();
@@ -701,7 +701,7 @@ fn the_files_laid_for_deciders_keep_the_word_and_the_fault_count() {
     fn counted(_: &MemoryStore, _: &StoreSnapshot, _: &Sides, _: Said, _: Option<DecisionSlot>) {
         HEARD.fetch_add(1, SeqCst);
     }
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     store.tell_through(counted);
     assert!(store.call_faulted());
     let store = store.with_decision_slots(2);
@@ -710,7 +710,7 @@ fn the_files_laid_for_deciders_keep_the_word_and_the_fault_count() {
     MemoryStore::set_term(&store, 1);
     let (gateway, now) = (GatewayId(1), Instant::now());
     let record = booking(gateway, 0, a, now);
-    let lease = store.issue_decided(record, store.snapshot().booked_of(a), |_| ());
+    let lease = store.issue_decided(record, |_| ());
     let lease = lease.expect("minted under the store's term").id;
     store.hand(&Hand::new(gateway), lease, GONE);
     assert_eq!(HEARD.load(SeqCst), 1, "told through the word given before");
@@ -721,7 +721,7 @@ fn the_files_laid_for_deciders_keep_the_word_and_the_fault_count() {
 #[test]
 #[should_panic(expected = "a store's files are laid before a lease is filed")]
 fn a_store_with_a_lease_on_file_is_not_laid_for_deciders() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let filed = MemoryStore::issue(&store, lease(GatewayId(1), 1, 0, Instant::now()));
     filed.expect("a lease");
     drop(store.with_decision_slots(2));
@@ -732,15 +732,15 @@ fn a_store_with_a_lease_on_file_is_not_laid_for_deciders() {
 #[test]
 #[should_panic(expected = "a store's files are laid before a lease is filed")]
 fn a_store_with_a_lease_on_a_later_file_is_not_laid_again() {
-    let store = MemoryStore::new().with_decision_slots(4);
+    let store = hosted(MemoryStore::new()).with_decision_slots(4);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     {
         // A thread that acts as the fourth decider files on the fourth
         // file: the first file stays empty.
-        let (_acting, world) = (DecisionSlot::new(3).enter(), store.snapshot());
+        let _acting = DecisionSlot::new(3).enter();
         let record = booking(GatewayId(1), 0, a, Instant::now());
-        let issued = store.issue_decided(record, world.booked_of(a), |_| ());
+        let issued = store.issue_decided(record, |_| ());
         issued.expect("minted under the store's term");
     }
     drop(store.with_decision_slots(8));

@@ -151,10 +151,11 @@ whole interval of the row's clock, counted from the row's first request, before 
 it. No row places a request where a booking's age stands within a second under the window's length, so the system
 clock's own microseconds between two steps decide nothing.
 
-The rows of `cache_aware.json` are sequence rows and two drawn rows. A row names the matcher its requests reach
+The rows of `cache_aware.json` are sequence rows and five drawn rows. A row names the matcher its requests reach
 (`matcher`): the tree of text (`text`), the tree of token ids (`tokens`) or the index of the blocks the workers
 report (`events`). It names the policy's configuration in the gateway's own spelling (`config`): the match
-threshold, the two parts of the count gate, the block size and the two KV gates. Each worker has the requests the
+threshold, the two parts of the count gate, the block size, the two KV gates and, where a row sets one, the
+selection temperature. Each worker has the requests the
 router holds on it, a state (`free`, `over` or `down`, as on the all-vetoed sheet) and its load report where it has
 one, as on the power-of-two sheet. A step is a pick (its `prompt`, and the workers an earlier attempt `tried`), the
 end of an earlier pick's request (`complete`, by the pick's number among the row's picks), new loads, new states,
@@ -172,6 +173,8 @@ whole blocks, and a text's characters one by one. A row under the index is repla
 the blocks each worker stored. The replay builds a row's profile from the crate's `cache_aware` preset.
 It sets on the preset each number of the row's configuration that differs from the gateway's command line
 default, and a tree row names its source. So a row recorded under those defaults asks the preset as it is named.
+A row's selection temperature is set on the preset's `prefix-affinity` stage, where the gateway's settings
+write it.
 The sheet records none of these yet: the hash index, a cache namespace, a pool over 32 workers, the trees'
 eviction, a prompt that ends inside a block, a worker that leaves, and the warm-up slice with its diversion (every
 worker of a row is as young as the row, and no index holds a thousand blocks).
@@ -194,6 +197,12 @@ refused placement of the pair adds the `role` it names and `why`). Without `fano
 request's items as one key, a hash of them, so such an answer has one key however many items the request has. Under
 `consistent_hashing` a key's encoder is the owner the gateway's ring gives it among the encoders offered; another
 ring gives the same key another of them.
+
+Three rows of `encode_pair.json` run under the sticky routing-key override. Such a row states the sticky map's
+`assignment`, and a request of it the routing key its header carries (`key`). A request may state the requests the
+router holds on each prefill and on each decode from that request on (`loads`): a row turns the loads between two
+requests of a key, so a kept pair is told from a pair picked again. The sticky map places each side of the pair
+under the key and no encoder: an item is placed by its own key, whatever key its request carries.
 
 A `handoff` is `push`, `rendezvous` or `prepared_input`. A row states what this crate's encode rule reads of each.
 Under the third, an encoder and a prefill worker have their `contract`: the one text the gateway states for the
@@ -412,7 +421,7 @@ directory. The sha256 is of the file as committed.
 | `prefix_hash.json` | prefix hash: a key from a prompt's prefix, from a routing key and from nothing; the load bound and where a passed key goes; how deep the key reads; the boundaries a prompt is keyed at and the hand-down between their workers | `d92647556e91a3601ef647f12ae5784df2080dc3` | 47: 31 sequence, 16 drawn | `7f64bde829f86aed7615d46a82332eaa4cd55b0cdbf1fff59ef1163b59679296` | `classic_prefix_hash_rows.rs` |
 | `all_vetoed.json` | every policy, over a pool whose every usable worker is over its overload thresholds or doubted by the liveness tracker; a routing key under consistent hashing whose own worker is over them or doubted; a pool behind open circuit breakers | `342e02185362a5f7fc3b1c2faff76e15233b3ae2` | 104: 98 sequence, 6 drawn | `c0d252e295e893e49490172a4a8db218d3800c9c4e684481653261670e015e9f` | `classic_all_vetoed_rows.rs` |
 | `pair_index.json` | the prefill and decode pair index, on both pair wires under each pairing mode | `64ff5a437b5007af5079f0492b46f4e5a712b66f` | 23 pair rows | `383783a8a28bdc3d0753111fbb84df4be2713fe332b448938b9cb75f44dec694` | `classic_pair_rows.rs` |
-| `encode_pair.json` | a request with encode items: the pair, the encoders offered and each item's encoder | `34d16e297798f0c08fee632191abecb64893122f` | 63: 63 sequence, 0 drawn | `ef3073e05e22fa1be216336a522ba9388881f826e82e7cf44f9f84d3b9477f4d` | `classic_encode_pair_rows.rs` |
+| `encode_pair.json` | a request with encode items: the pair, the encoders offered and each item's encoder | `ac4b6ec576dd12a6ee36f8a3f09285d0d926c52f` | 66: 66 sequence, 0 drawn | `9f483192aadf323755bdfd3185488ffd675c39bbd277d4972ca79977c1ca2d68` | `classic_encode_pair_rows.rs` |
 | `pair_select.json` | the placement of a prefill and decode pair: each side under its policy, a side over its overload thresholds or doubted whole, a decode's rooms, the prefill admission's bound, the least-loaded default's own rules, a role with no worker | `4ba2a6431357be5411a2383cdc4916b41471d722` | 40: 23 sequence, 17 drawn | `bd8426316ae7337ede82b5a931c1d00cd9dee1aca22c528278f32b2671846eb8` | `classic_pair_select_rows.rs` |
 | `pair_bound.json` | the placement of a pair behind the prefill admission's bound: every prefill at its bound with no decode ready, the prefill at its bound with the only open partner, a decode pool over its thresholds or doubted on every worker, with shedding on and off, a prefill with room and an open partner | `7526c6664e4916620fad715f204d35968568e3ee` | 8: 8 sequence, 0 drawn | `a0af115d810052da2c48dc44fdb4bb5961a6c8e24dfb189f5cbdf0714d7ed426` | `classic_pair_bound_rows.rs` |
 | `pair_runtime.json` | the placement of a pair on the wire that carries one runtime's request: a pair on one known runtime beside workers of none, its prefill at the admission's bound, not ready or over its thresholds, its decode not ready, a decode pool and a prefill pool over their thresholds on every worker, two known runtimes, a prefill with no partner on its runtime | `adf621bcfd7c1a7921435a008a58fc297eff6747` | 10: 10 sequence, 0 drawn | `4519479db78be320591b87ff32e7bf8b161c3a23aae6b1d17155641ea0b42e9b` | `classic_pair_runtime_rows.rs` |
@@ -427,7 +436,7 @@ directory. The sha256 is of the file as committed.
 | `media_refs.json` | media by reference and pixel media: the workers that process references, the pipeline a plan pins, the workers that apply per-item hints, the vision encoder, and each refusal where a demand leaves nobody | `4b858cc724bf9ded3b911a4b39c83db0229b78ec` | 12 demand rows | `2ee017f01ab252b600bc7d4b2d43762aa47703cbbf2d55bf16e20163572c6c92` | `classic_hard_demand_rows.rs` |
 | `context_window.json` | the context window: the input and the completion budget each against the window, a scoring position, an unknown window, the widest window a refusal names | `a4935a5acd15151641b1988e234016a95fd172da` | 8 demand rows | `bf49bf479afab2621fa118ea07c35ff21cbbd0b06dcb499fa1d1318bd60e0f62` | `classic_hard_demand_rows.rs` |
 | `constraint_decider.json` | the constraint's decider on a retry: the workers that decide a constraint as the first attempt's worker did, and the pool's answer where none is left | `a4935a5acd15151641b1988e234016a95fd172da` | 5 demand rows | `5008922d28db1276f4a202de44b24935b8f10fe8d3581a0e9483d597358493c0` | `classic_hard_demand_rows.rs` |
-| `cache_aware.json` | cache aware in single placement, under each of its three matchers: a holder kept, the count gate and its spill, its factor under the command line's defaults, a margin under its floor, a miss, a match at the threshold, a holder tried or not usable, the two KV gates, a request that ends, the blocks a worker stores and removes | `bfe189b332349c44cf7e3b6e1102a9b5a2699d9d` | 28: 26 sequence, 2 drawn | `f13a642dc9252e0328f8092b3ff322a03f270d918311c3b5c5dd29979ab8f085` | `classic_cache_aware_rows.rs` |
+| `cache_aware.json` | cache aware in single placement, under each of its three matchers: a holder kept, the count gate and its spill, its factor under the command line's defaults, a margin under its floor, a miss, a match at the threshold, a holder tried or not usable, the two KV gates, a request that ends, the blocks a worker stores and removes, a selection temperature over holders of one depth and of several | `94aa3cae609300d3ae9dc2039884b2fad77c1240` | 38: 33 sequence, 5 drawn | `83bd11575601748cc55fbbcd966786073fdd09e871c87096bebaad26fa9538c4` | `classic_cache_aware_rows.rs` |
 | `sticky_override.json` | the routing-key override over a policy that reads no key: a pin under the cap and under its model, a key seen first under the map's modes and under `delegate`, each pin order after a failover, and at the cap a pin that follows, a pick on the pinned worker again, a pick on a worker at the cap, every worker at the cap, no other worker routable | `26f90083091e4dd791420febd88beda3bef3faac` | 18: 14 sequence, 4 drawn | `d74b5e3c8a31b4f1c8cd55cef5629acad0659658c830d937f94b056e9580562b` | `classic_sticky_override_rows.rs` |
 
 ## Recording
@@ -529,11 +538,15 @@ fails once the reason no longer holds.
 - `power_of_two.json`: none. All 44 rows replay.
 - `all_vetoed.json`: none. All 104 rows replay.
 - `pair_index.json`: none. All 23 rows replay.
-- `encode_pair.json`: all 63 rows replay. In the nineteen that place items by consistent hashing a key's encoder
+- `encode_pair.json`: all 66 rows replay. In the twenty that place items by consistent hashing a key's encoder
   is not held to the recorded one on the engine's own ring: two rings place no key alike. There the replay holds
-  each key to the encoders it was offered and equal keys to one encoder. Each of the nineteen replays a second
+  each key to the encoders it was offered and equal keys to one encoder. Each of the twenty replays a second
   time on a lent ring, and there every key is held to its recorded encoder. Ten of them are of the
   `prepared_input` form, and their lent ring is the gateway's own, as the row records it.
+
+  The three rows under the sticky routing-key override replay through the one call of a host in process, under
+  the document a gateway's routing settings give for the row: the pair pick for pick, a kept pair past the
+  loads that would move it.
 - `pair_select.json`: none. All 40 rows replay, a refusal by its reason and its role. The pair's decision judges
   one list for its refusal, as the gateway's selection does.
 
@@ -587,7 +600,7 @@ fails once the reason no longer holds.
   no key and is placed as one with nothing to hash, on the fewest requests
   (`a-ten-token-prompt-keeps-its-key-s-worker-over-the-fewest-requests`). The other 45 rows replay.
 - `bucket.json`: none. All 19 rows replay.
-- `cache_aware.json`: none. All 28 rows replay.
+- `cache_aware.json`: none. All 38 rows replay.
 - `sticky_override.json`: none. All 18 rows replay.
 - `minimum_tokens.json`: none through the load monitor's rank cache. All 18 rows replay there, rank for rank.
   A row records the rank the load monitor's rank cache gives a request

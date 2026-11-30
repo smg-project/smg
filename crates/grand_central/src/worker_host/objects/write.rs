@@ -17,24 +17,23 @@
 //!
 //! The store is told first, and the registry is written behind its yes.
 //! A row's object is built ahead of the store's word and put behind it:
-//! the store's write files the member's count slot, which a lease books
-//! the moment a decision picks the worker off the registry. A removal's
-//! object leaves the registry behind the store's word too, as the old
-//! object of a key's next life does. A build cannot fail, so the store is
-//! never told a change whose object was not built.
+//! the store's write files the member, and a lease is filed on a member
+//! alone, the moment a decision picks the worker off the registry. A
+//! removal's object leaves the registry behind the store's word too, as
+//! the old object of a key's next life does. A build cannot fail, so the
+//! store is never told a change whose object was not built.
 //!
 //! So an object that leaves outlives its row for a moment. The moment
 //! opens inside the store's write, where the row leaves the table. The
-//! same write then has the row's count give up the leases it held, and
-//! pays the removal's own build: the world it publishes holds the worker
-//! in no pool, and no veto of a gateway on it. The moment lasts until
-//! the registry's removal makes a ready worker not ready, which it does
-//! under the worker's own lock and ahead of taking the object out. A
-//! status call can hold that lock. In the moment the worker stands in the
-//! lists a decision is lent, in the status its object states. Behind the
-//! count's step the object counts no lease that stands on it, so a rule
-//! that places by the fewest requests reads none on it. A list lent ahead
-//! of the object's end holds the worker.
+//! same write pays the removal's own build: the world it publishes does
+//! not list the worker, and holds no veto of a gateway on it. The moment
+//! lasts until the registry's removal makes a ready worker not ready,
+//! which it does under the worker's own lock and ahead of taking the
+//! object out. A status call can hold that lock. In the moment the worker
+//! stands in the lists a decision is lent, in the status its object
+//! states. The object counts each lease that stands on it until that
+//! lease ends, so a rule that places by the fewest requests reads them on
+//! it. A list lent ahead of the object's end holds the worker.
 //!
 //! The holder counts the removal from ahead of the store's write to the
 //! object's end ([`Objects::leaving`]). It counts a key's next life and a
@@ -43,14 +42,14 @@
 //! world. Where it reads a write, it takes no worker of a list that is no
 //! member of the store. So under the world the removal published it
 //! names the leaving worker on no target. A decision under a world that
-//! lists the worker takes it under that world's vetoes, finds its slot
-//! there, and is filed as any member's is. What that lease files on the
-//! worker is on no host's count. A decision that reads no count, as a
-//! host's own does over the lists it is lent, can pick the worker in the
-//! moment.
+//! lists the worker takes it under that world's vetoes and is filed as
+//! any member's is. Its lease steps the object's count while the holder
+//! holds the object, and no count behind the object's end. A decision
+//! that reads no count, as a host's own does over the lists it is lent,
+//! can pick the worker in the moment.
 //!
 //! A controller's decision files no lease for a side it issues on a
-//! worker that neither its world nor the store's lookup names a slot for
+//! worker that neither its world nor the store's lookup lists
 //! ([`crate::store::LeaseRefused::NoMember`]). Where nothing else ended
 //! the decision, its request leaves as `Busy` with no reason.
 //!
@@ -91,10 +90,12 @@
 //! A patch tells the store the whole row read back from the object, and
 //! the store writes it whole. It is the table's row with the patch laid
 //! on it while an object states what its row stated: what an object does not
-//! hold as stated is kept beside it, and nothing in a controller sets a
-//! fact of an object behind its build, as a gateway's refresh of a
-//! worker's models does in a gateway. A change that sets one writes the
-//! table at the row's next patch.
+//! hold as stated is kept beside it. One thing in a controller sets a
+//! fact of an object behind its build: its health loop reads the engine's
+//! KV transfer id again, and the health adapter has the table written
+//! ahead of the probe's status ([`Objects::tell_engine_id`]). A gateway's
+//! refresh of a worker's models sets one in a gateway. Any other change
+//! that sets one writes the table at the row's next patch.
 //!
 //! A status is the object's word ([`mod@super::status`]). A row changed in
 //! place keeps the status its table holds, and the holder tells the store
@@ -104,7 +105,7 @@
 
 use std::{sync::atomic::Ordering::Release, time::Instant};
 
-use smg_worker::registry::Generation;
+use smg_worker::registry::{Generation, WorkerId as ObjectId};
 
 use super::{leave_whole, Objects};
 use crate::{
@@ -182,11 +183,73 @@ impl<G: Generation> Objects<G> {
         term: Option<u64>,
     ) -> Option<MembershipChange> {
         let _turn = self.turn.lock();
+        self.patch_in_turn(store, id, patch, revision, term)
+    }
+
+    /// [`Self::patch_under`] inside the holder's turn, which its caller
+    /// holds.
+    fn patch_in_turn(
+        &self,
+        store: &MemoryStore,
+        id: WorkerId,
+        patch: WorkerPatch,
+        revision: u64,
+        term: Option<u64>,
+    ) -> Option<MembershipChange> {
         let mut row = self.guarded(id, revision)?;
         patch.laid_on(&mut row.facts);
         row.revision += 1;
         let change = MembershipChange::Relabelled { id };
         self.lay_decided(store, change, &row, Some(revision), None, term)
+    }
+
+    /// Write the row of the object under `object` again where the KV
+    /// transfer engine id in force on the object is not the one it was
+    /// built with: a health loop read the id again of the engine, behind
+    /// its probe of the object at `revision`, the object's own. The row
+    /// read back from the object states the id in force among its labels,
+    /// so a patch that changes nothing writes it, under `term`, and lays an
+    /// object built with it in the standing one's place.
+    ///
+    /// The revision of the object the probe's outcome is judged over: the
+    /// one asked of where the id stands, and the laid object's where the
+    /// row was written. The write and the read of the object it laid are
+    /// one turn of the holder, so the revision names no other writer's
+    /// object. So the store's log tells a row's id ahead of the status the
+    /// same probe gives.
+    ///
+    /// `None` where the outcome is a stale one: another object stands
+    /// under the id by now, or the id moved and the store did not take the
+    /// write. The next probe that passes asks again. `None` too where the
+    /// id moved on an object the holder did not lay, as a host's own
+    /// registered worker: no row is its to write, and no object built of a
+    /// row takes its place.
+    pub(crate) fn tell_engine_id(
+        &self,
+        store: &MemoryStore,
+        object: &ObjectId,
+        revision: u64,
+        term: u64,
+    ) -> Option<u64> {
+        let worker = self.registry.get(object)?;
+        if worker.revision() != revision {
+            return None;
+        }
+        let in_force = worker.kv_engine_id().filter(|id| !id.is_empty());
+        if in_force.is_none() || in_force == worker.metadata().spec.kv_engine_id {
+            return Some(revision);
+        }
+        let _turn = self.turn.lock();
+        let standing = self.standing_of(object, &worker)?;
+        let unchanged = WorkerPatch::default();
+        self.patch_in_turn(
+            store,
+            standing.row,
+            unchanged,
+            standing.revision,
+            Some(term),
+        )?;
+        self.registry.get(object).map(|laid| laid.revision())
     }
 
     /// Remove the row `id` where its object was built at `revision`.
@@ -254,7 +317,7 @@ impl<G: Generation> Objects<G> {
         }
         let told = store.follow_objects(change, Some(row.clone()), seen, left, term);
         if told {
-            self.put(store, row, built);
+            self.put(row, built);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);

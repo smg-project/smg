@@ -378,8 +378,9 @@ fn the_plain_ring_alone_leaves_a_request_with_no_key_to_one_pick() {
 
 /// One pick decides a request with no key under that one shape of profile
 /// alone, at a place that asks nothing beside it. A sessions rule places
-/// such a request by its assignment, and a shadow runs beside a whole
-/// decision. A profile that leaves a health test out is no one pick's. The
+/// such a request by its assignment, a shadow runs beside a whole
+/// decision, and a canary decides a share of the requests. A profile that
+/// leaves a health test out is no one pick's. The
 /// prefix form keys a request by its prompt, a bounded load passes an
 /// owner over by every row's count, a second scorer orders the rows, and
 /// another picker than the one that takes the best score does not follow
@@ -414,6 +415,14 @@ fn no_other_place_of_a_ring_is_one_picks() {
     ruled.bindings[0].sessions = rule;
     let mut drawn = preset("consistent_hashing");
     ring_of(&mut drawn).pick = "random".into();
+    // A canary's profile decides a share of the binding's requests, each
+    // drawn by a fact one pick does not read.
+    let mut canaried = preset("consistent_hashing");
+    let next = profile_of("least_load");
+    canaried.profiles.insert("next".into(), next);
+    let canary = serde_json::json!({ "profile": "next", "percent": 5 });
+    canaried.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
     let places = [
         ("a sessions rule", ruled, scorer),
         (
@@ -421,6 +430,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
             shadowed_by("consistent_hashing", "random"),
             scorer,
         ),
+        ("a canary", canaried, scorer),
         (
             "a health test left out",
             unfiltered,

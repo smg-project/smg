@@ -52,6 +52,7 @@
 //! ([`overlap`]).
 
 mod budget;
+mod by_canary;
 mod document;
 pub(super) mod encode;
 mod keys;
@@ -108,8 +109,8 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord,
-        ShadowRows,
+        release, AloneAsks, AloneProfile, Canary, Engine, Issuing, NotAlone, Picker, Place,
+        PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -307,6 +308,15 @@ type ShadowWord = (u32, ShadowRows);
 /// the short path asks a request's maker ahead of that pick.
 type AloneWord = (AloneProfile, AloneAsks);
 
+/// The document's word of the second profile a binding names.
+#[derive(Clone, Copy, Debug)]
+enum Second {
+    /// The binding names no canary: its shadow's word, where it names one.
+    Shadow(Option<ShadowWord>),
+    /// The binding's canary. A binding that names one names no shadow.
+    Canary(Canary),
+}
+
 /// One pool of one model as the engine keeps it: the gateway's shared list
 /// of worker objects and the pool's own word.
 ///
@@ -344,8 +354,10 @@ pub(crate) struct PoolMembers {
     /// decides of that model's single place ([`Self::alone`]).
     alone: OnceLock<(Box<str>, Option<AloneWord>)>,
     /// The model of the list's first whole decision under a document that
-    /// names a shadow, and the document's word of that model's shadow
-    /// ([`Self::shadow`]).
+    /// names a shadow or a canary, whose binding names no canary, and the
+    /// document's word of that model's shadow ([`Self::second`]). The word
+    /// of a model whose requests are named their holders by the request
+    /// stands in its place.
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     /// What a decision whose stages read affinity keeps of the list
     /// ([`Self::affinity`]): read at the list's first such decision, and by
@@ -420,7 +432,7 @@ impl PoolMembers {
     /// this list, and what the short path asks the request's maker ahead
     /// of that pick ([`Engine::alone_for`]). The pick is every such
     /// request's under a binding that states no sessions rule and names no
-    /// shadow ([`Place::Alone`]). It is a request's with no key under a
+    /// shadow and no canary ([`Place::Alone`]). It is a request's with no key under a
     /// sessions rule whose assignment makes that pick, and under a hash
     /// ring keyed by a key's own text, which ranks no row for it. `None`
     /// where the place's decision asks more than one pick. Found once a
@@ -437,22 +449,47 @@ impl PoolMembers {
         }
     }
 
-    /// What the document says of the shadow of a request of `model` that
-    /// stands alone at `phase` ([`ShadowWord`]): `None` under a binding
-    /// that names no shadow. A single request's word is found once a list,
-    /// as [`Self::alone`] is: a request of the list's model pays no second
-    /// read of its binding. A binding matches by phase, so a request of
-    /// another phase asks the document each time.
-    fn shadow(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> Option<ShadowWord> {
-        let find = || spec.engine().shadow_for(model, phase);
+    /// What the document says of the second profile of a request of
+    /// `model` that stands alone at `phase` ([`Second`]): its binding's
+    /// shadow word, or its canary. A single request's word is found once
+    /// a list where its binding names no canary, as [`Self::alone`] is: a
+    /// request of the list's model pays no second read of its binding. A
+    /// binding matches by phase, so a request of another phase asks the
+    /// document each time.
+    ///
+    /// The list keeps no word of a binding that names a canary: such a
+    /// request asks the document each time. So a word that stands says
+    /// "no canary" by standing, and a request under a document that names
+    /// none runs what it ran before a binding could name one.
+    ///
+    /// Under a document a binding of which matches by a fact of the
+    /// request, the word of a model whose requests are named their holders
+    /// by the request stands in a shadow's place
+    /// ([`Engine::list_word_at`]): each request of it then asks its own
+    /// word where a shadowed one is decided ([`with_shadow::decide`]).
+    fn second(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> Second {
+        let find = || {
+            let engine = spec.engine();
+            let at = engine.binding_position(model, phase);
+            match at.and_then(|at| engine.canary_at(at)) {
+                Some(canary) => Second::Canary(canary),
+                None => Second::Shadow(engine.list_word_at(at, model, phase)),
+            }
+        };
         if phase != Phase::Single {
             return find();
         }
-        let (named, shadow) = self.shadow.get_or_init(|| (model.into(), find()));
-        if **named == *model {
-            *shadow
-        } else {
-            find()
+        match self.shadow.get() {
+            Some((named, shadow)) if **named == *model => Second::Shadow(*shadow),
+            Some(_) => find(),
+            None => {
+                let found = find();
+                if let Second::Shadow(shadow) = found {
+                    // Another thread's word of the same list is the same.
+                    let _ = self.shadow.set((model.into(), shadow));
+                }
+                found
+            }
         }
     }
 }
@@ -1301,9 +1338,11 @@ impl Loaded<'_, '_> {
     ///
     /// Under a binding that names a shadow, the shadow profile decides
     /// behind the live one ([`with_shadow::decide`]). What it said is
-    /// written into `said`, for the caller to count behind its issue. A
-    /// document that names no shadow pays one test: its path holds nothing
-    /// else of a shadow.
+    /// written into `said`, for the caller to count behind its issue.
+    /// Under a binding that names a canary, the canary's profile decides
+    /// the requests its draw takes ([`by_canary::decide`]). A document
+    /// that names neither pays one test: its path holds nothing else of
+    /// a shadow or a canary.
     ///
     /// A request whose profile reads a named signal is decided with its
     /// list's signal cells in its facts, made of that one snapshot
@@ -1360,15 +1399,26 @@ impl Loaded<'_, '_> {
         now: Instant,
         said: &mut Option<Shadowed>,
     ) -> super::decision::Decision {
-        // Under a document that names a shadow the list's word says
-        // whether this binding does.
-        if self.document.any_shadow {
+        // Under a document that names a shadow or a canary the list's word
+        // says whether this binding does. So it says which model's requests
+        // are named their holders by the request, under a document that
+        // matches by one.
+        if self.document.any_second {
             let (model, phase) = (request.facts.model, request.facts.phase);
-            if let Some(binding) = members.shadow(&self.document.spec, model, phase) {
-                let (decision, shadow) =
-                    with_shadow::decide(self, request, members, maker, late, loads, now, binding);
-                *said = shadow;
-                return decision;
+            match members.second(&self.document.spec, model, phase) {
+                Second::Shadow(Some(binding)) => {
+                    let (decision, shadow) = with_shadow::decide(
+                        self, request, members, maker, late, loads, now, binding,
+                    );
+                    *said = shadow;
+                    return decision;
+                }
+                // The canary decides the requests its draw takes, and the
+                // binding's own profile every other, as under no canary.
+                Second::Canary(canary) if canary.takes(&request.facts) => {
+                    return by_canary::decide(self, request, members, maker, late, loads, now);
+                }
+                Second::Shadow(None) | Second::Canary(_) => {}
             }
         }
         single::decide(

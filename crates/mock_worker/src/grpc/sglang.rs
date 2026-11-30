@@ -21,7 +21,8 @@ use sg::{
 use smg_grpc_client::{
     common_proto as common, sglang_encoder_proto as enc,
     sglang_managed::{
-        proto as epd, validate_binding, validate_encode_plan, validate_prepared_request, VERSION,
+        proto as epd, validate_binding, validate_encode_plan, validate_prepared_request, Limits,
+        VERSION,
     },
     sglang_proto as sg,
 };
@@ -642,12 +643,13 @@ enum Prepared {
 /// prefill side exported: one with no layout, or with a layout that names
 /// another decode request or carries another version or binding than its
 /// control, is refused. A worker with a role refuses a layout that comes
-/// with no control, and reads a control in its engine's order: a binding
-/// that is missing or not whole (the client crate's `validate_binding`) is
-/// refused first, then another version than the wire's, then a request the
-/// road does not carry, then a timeout of zero; a prefill worker then holds
-/// the control's encode plan to the client crate's `validate_encode_plan`,
-/// as the engine does.
+/// with no control, and reads a control in its engine's order: a control or
+/// a layout above the byte bound of the client crate's `Limits` is refused
+/// first, then a binding that is missing or not whole (the client crate's
+/// `validate_binding`), then another version than the wire's, then a request
+/// the road does not carry, then a timeout of zero; a prefill worker then
+/// holds the control's encode plan to the client crate's
+/// `validate_encode_plan`, as the engine does.
 /// Ahead of that rule it refuses a control that counts media and names no
 /// single endpoint, also where the control lists its encoders: the engine
 /// reads the single endpoint only where no list stands, so the mock refuses
@@ -672,6 +674,15 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
             "mock-worker: a worker with no role takes no prepared input",
         ));
     };
+    let limits = Limits::default();
+    if req.prepared_control.len() > limits.manifest_bytes
+        || req.prepared_input.len() > limits.manifest_bytes
+    {
+        return Err(Status::resource_exhausted(
+            "mock-worker: a prepared control or layout is larger than the engine takes: prepared \
+             metadata exceeds byte limit",
+        ));
+    }
     let control = epd::PrefillStart::decode(req.prepared_control.as_slice()).map_err(|e| {
         Status::invalid_argument(format!(
             "mock-worker: a prepared control that does not decode: {e}"
@@ -2442,6 +2453,64 @@ mod tests {
             ),
             "the request with none of them is taken"
         );
+    }
+
+    /// A worker with a role holds a prepared control and a layout to the
+    /// byte bound of the client crate's `Limits` ahead of any read of them,
+    /// as its engine: on either side a control or a layout one byte above
+    /// the bound is refused as exhausted in the engine's words behind the
+    /// mock's prefix, and one at the bound draws the refusal that follows.
+    #[test]
+    fn a_worker_with_a_role_refuses_a_control_or_a_layout_above_the_byte_bound() {
+        let bound = Limits::default().manifest_bytes;
+        let mut whole = request("sw-e13-p", &[1, 9, 9, 2], false);
+        whole.prepared_control = prepared_control("sw-e13");
+        let sized = |control: Option<usize>, layout: Option<usize>| {
+            let mut req = whole.clone();
+            if let Some(bytes) = control {
+                req.prepared_control = vec![0; bytes];
+            }
+            if let Some(bytes) = layout {
+                req.prepared_input = vec![0; bytes];
+            }
+            req
+        };
+        let above = [
+            ("a control above the bound", sized(Some(bound + 1), None)),
+            ("a layout above the bound", sized(None, Some(bound + 1))),
+        ];
+        let at = [
+            ("a control at the bound", sized(Some(bound), None)),
+            ("a layout at the bound", sized(None, Some(bound))),
+        ];
+        for role in [Role::Prefill, Role::Decode] {
+            for (what, req) in &above {
+                let status = prepared(Some(role), req)
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?}, {what}: refused, not taken"));
+                assert_eq!(
+                    status.code(),
+                    Code::ResourceExhausted,
+                    "{role:?}, {what}: {status:?}"
+                );
+                assert_eq!(
+                    status.message(),
+                    "mock-worker: a prepared control or layout is larger than the engine takes: \
+                     prepared metadata exceeds byte limit",
+                    "{role:?}, {what}"
+                );
+            }
+            for (what, req) in &at {
+                let status = prepared(Some(role), req)
+                    .err()
+                    .unwrap_or_else(|| panic!("{role:?}, {what}: zero bytes are not taken"));
+                assert_ne!(
+                    status.code(),
+                    Code::ResourceExhausted,
+                    "{role:?}, {what}: {status:?}"
+                );
+            }
+        }
     }
 
     /// A worker reads a prepared control ahead of the request's media

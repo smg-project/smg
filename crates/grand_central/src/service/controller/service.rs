@@ -580,11 +580,19 @@ impl Shared {
     ) -> Result<proto::Snapshot, Status> {
         let shared = Arc::clone(self);
         let take = move || {
+            let loads = Arc::clone(&shared.loads.borrow());
+            let held = snapshot::Held {
+                objects: &shared.objects,
+                store: &shared.store,
+                loads: &loads,
+                gateways: &shared.gateways,
+            };
             snapshot::taken(
                 &asked,
                 term,
                 &shared.controller_id,
                 || snapshot::read(&asked, &shared.readers, (&shared.objects, &shared.store)),
+                &held,
                 &shared.generations,
                 Instant::now(),
             )

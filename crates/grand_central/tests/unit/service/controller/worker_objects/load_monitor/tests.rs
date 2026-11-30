@@ -15,7 +15,7 @@ use tokio::{task::JoinSet, time};
 use super::*;
 use crate::{
     engine::view::WireModes,
-    service::controller::{frame_loads::FrameLoads, Config},
+    service::controller::{frame_loads::FrameLoads, worker_objects::FoundDial, Config},
     store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
 };
 
@@ -216,7 +216,7 @@ impl Replica {
             Arc::clone(&store),
             dials,
             overload,
-            None,
+            FoundDial::default(),
         ));
         let monitor = LoadMonitor::new(&workers, EVERY);
         let loads = monitor.loads();

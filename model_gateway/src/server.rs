@@ -87,7 +87,7 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, ParserChoice, RouterConfig,
+        validate_mesh_listener_port, ConfigError, ParserChoice, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -2388,6 +2388,27 @@ fn start_line_policy(config: &RouterConfig) -> String {
     }
 }
 
+/// The refusal of what stands beside a controller's address and writes the
+/// worker registry too: the discovery's runtime settings, or the mesh. It
+/// reads as the validator's refusals of the address do: the field, its
+/// value and the reason, which names the flags to remove. `None` for a
+/// gateway under no controller, and for one that brings neither.
+fn beside_a_controller(config: &ServerConfig) -> Option<ConfigError> {
+    let address = config.router_config.grand_central_address.as_ref()?;
+    let flags = if config.service_discovery_config.is_some() {
+        "--service-discovery and --discovery-provider"
+    } else if config.mesh_server_config.is_some() {
+        "--enable-mesh"
+    } else {
+        return None;
+    };
+    Some(ConfigError::invalid_value(
+        "grand_central_address",
+        address,
+        format!("the controller supplies the workers: remove {flags}"),
+    ))
+}
+
 /// Start the gateway listeners and drain them within the configured shutdown budget.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     Box::pin(startup_with(config, Extensions::default())).await
@@ -2409,6 +2430,15 @@ pub async fn startup_with(
     // of construction path — a bypassed empty/duplicate tenant key would
     // otherwise silently reach `AuthConfig`.
     config.router_config.validate()?;
+    // A gateway under a controller follows the controller's worker list, and
+    // nothing else writes its registry. The discovery's runtime settings and
+    // the mesh, which shares each gateway's workers with its peers, stand
+    // beside the router configuration, out of the validator's sight: refused
+    // here, the one place the CLI, the Python binding and a library caller
+    // all pass.
+    if let Some(refused) = beside_a_controller(&config) {
+        return Err(refused.into());
+    }
     // The mesh listener's port against the others: the mesh configuration is
     // not part of `RouterConfig`, so the validator cannot see it, and this is
     // the one place the CLI, the Python binding and a library caller all pass.
@@ -2658,27 +2688,40 @@ pub async fn startup_with(
     // workers that wait on the connect signal) and skips it otherwise. ZMQ
     // workers are promoted only by the connect signal, so pass the configured
     // transport up front: config workers register in the background after this
-    // point, so the registry cannot yet reveal them.
-    let _worker_manager = WorkerManager::maybe_start(
-        app_context.worker_registry.clone(),
-        WorkerManagerConfig {
-            default_check_interval_secs: config.router_config.health_check.check_interval_secs,
-            remove_unhealthy: config.router_config.unhealthy_removal_scope(),
-        },
-        app_context
-            .worker_job_queue
-            .get()
-            .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
-        !config.router_config.health_check.disable_health_check,
-        config.router_config.connection_mode == ConnectionMode::Zmq,
-    );
+    // point, so the registry cannot yet reveal them. A gateway under a
+    // controller starts no loop: the controller probes the workers, and its
+    // worker list tells each worker's status.
+    let under_controller = app_context.follows_controller();
+    let _worker_manager = (!under_controller)
+        .then(|| {
+            WorkerManager::maybe_start(
+                app_context.worker_registry.clone(),
+                WorkerManagerConfig {
+                    default_check_interval_secs: config
+                        .router_config
+                        .health_check
+                        .check_interval_secs,
+                    remove_unhealthy: config.router_config.unhealthy_removal_scope(),
+                },
+                app_context
+                    .worker_job_queue
+                    .get()
+                    .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
+                !config.router_config.health_check.disable_health_check,
+                config.router_config.connection_mode == ConnectionMode::Zmq,
+            )
+        })
+        .flatten();
 
     // WorkerMonitor subscribes to registry events. Starting its event
     // loop here (after the synchronous worker population in
     // Gateway::from_config above) means the bootstrap reconcile
     // captures every worker that exists at this point and the event
-    // task picks up everything registered afterwards.
-    if let Some(ref worker_monitor) = app_context.worker_monitor {
+    // task picks up everything registered afterwards. A gateway under a
+    // controller polls no load: the workers' reports go to the controller
+    // alone, and its own engine decides without them.
+    let worker_monitor = app_context.worker_monitor.as_ref();
+    if let Some(worker_monitor) = worker_monitor.filter(|_| !under_controller) {
         worker_monitor.start_event_loop();
         debug!("Started WorkerMonitor event loop");
     }
@@ -3998,8 +4041,8 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::HeaderName::from_static("tracestate"),
             ])
             // The request id under both of its names, the echoed trace
-            // context, and the document routes' ETag and revision, readable
-            // by browser clients.
+            // context, the document routes' ETag and revision, and the code
+            // of a gateway error, readable by browser clients.
             .expose_headers([
                 http::header::HeaderName::from_static("x-request-id"),
                 http::header::HeaderName::from_static("request-id"),
@@ -4007,11 +4050,16 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::HeaderName::from_static("tracestate"),
                 http::header::ETAG,
                 rate_limit_document::REVISION_HEADER,
+                http::header::HeaderName::from_static("x-smg-error-code"),
             ])
     };
 
     Some(cors.max_age(Duration::from_secs(3600)))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/server/beside_a_controller_tests.rs"]
+mod beside_a_controller_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5813,6 +5861,48 @@ mod tests {
                 "{header} is not exposed"
             );
         }
+    }
+
+    /// A browser client under a named origin can read the code of a gateway
+    /// error: the answer carries it in the `X-SMG-Error-Code` header, and
+    /// the listed policy exposes that header.
+    #[tokio::test]
+    async fn configured_cors_exposes_the_error_code() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let code_header = route_error::HEADER_X_SMG_ERROR_CODE;
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|| async { route_error::model_not_found("absent") }),
+            )
+            .layer(
+                create_cors_layer(vec!["https://client.example".into()])
+                    .expect("a configured origin list attaches the layer"),
+            );
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("origin", "https://client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[code_header], "model_not_found");
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        assert!(
+            exposed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case(code_header)),
+            "{code_header} is not exposed: {exposed}"
+        );
     }
 
     #[tokio::test]

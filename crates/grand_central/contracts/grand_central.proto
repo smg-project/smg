@@ -1092,13 +1092,25 @@ message RegisterWorkerRequest {
 // written: a URL, a runtime or a model id that holds a blank or a control
 // character is INVALID_ARGUMENT. Over a standing row (MODE_REPLACE,
 // MODE_UPSERT) the labels and the health policy are the registration's,
-// whole; any other field left unset or empty keeps the row's value, and an
-// overload, a signals, a demand facts or an encode offer block that is
-// present replaces the row's. A URL's first registration names its wire and
-// its role:
+// whole, but for one label (`kv_engine_id`, below); any other field left
+// unset or empty keeps the row's value, and an overload, a signals, a demand
+// facts or an encode offer block that is present replaces the row's. A URL's
+// first registration names its wire and its role:
 // INVALID_ARGUMENT by the field it leaves unset. A wire or a role that
 // states a number this contract does not name is INVALID_ARGUMENT at every
 // registration.
+//
+// The label `kv_engine_id` holds the id of the worker's KV transfer engine.
+// A registration may state it, and the controller's health loop writes the
+// one it reads of the engine. A registration that stays in the row's
+// incarnation and states no such label keeps the row's, and that silence is
+// no change of its facts: a MODE_UPSERT of equal facts or made in place, and
+// the same MODE_ADD of ranks called again. One that states the label writes
+// it, an empty value too: an empty one names no id, so a registrant takes
+// the id off by stating the label empty. A registration that starts another
+// incarnation takes its labels whole: a MODE_REPLACE, and a MODE_UPSERT that
+// starts one. A row that the kept label could carry past a bound below takes
+// the registration's labels as stated.
 //
 // Bounds, each INVALID_ARGUMENT by its field: a URL at most 2,048 bytes; a
 // runtime, a zone and a model id at most 256 bytes each; at most 128 labels,
@@ -1239,7 +1251,8 @@ message SnapshotRequest {
   bool plain_identifiers = 3;
   // Rows per slice at most; 0 sets no limit. A slice's rows are bounded by
   // the bytes of a page as well, whatever is asked. `truncated` says when
-  // either bound left a row out.
+  // either bound left a row out. The leases keep a bound of their own
+  // (LeaseRow).
   uint32 limit = 4;
 }
 
@@ -1262,6 +1275,9 @@ message Snapshot {
   repeated PluginState plugins = 11;
   KvIndexSummary kv_index = 12;
   repeated GatewayRow gateways = 13;
+  // A bound left a row out of a slice, or a file of leases was not read
+  // whole (LeaseRow): one flag for the answer. A caller who must know
+  // which slice was cut asks that slice alone.
   bool truncated = 14;
   // The log position the snapshot is consistent with; non-zero only on a
   // complete, unredacted snapshot, zero on a partial or redacted one.
@@ -1280,21 +1296,30 @@ message Snapshot {
   uint64 membership_epoch = 19;
 }
 
-// What the controller holds of a worker's health.
+// What the controller holds of a worker's health. A worker row with no
+// health row beside it: the worker left while the snapshot was taken.
 message HealthRow {
   fixed64 worker_id = 1;
+  // HealthFlag bits, the plugin view's layout, as a decision reads the
+  // worker at the snapshot.
   uint32 health = 2;
+  // Zero: the controller tells no count of a worker's failed probes.
   uint32 probe_failures = 3;
   // Gateways with a standing veto on the worker.
   uint32 vetoing_gateways = 4;
   // Zero: the controller keeps no count of a gateway's Completed reports.
   uint32 reporting_ok = 5;
+  // Zero: the controller keeps no instant at which a worker's health began.
   uint32 since_ms = 6;
 }
 
+// A worker's last load report, as a decision's row states it. A worker with
+// no report has no sample.
 message LoadSample {
   fixed64 worker_id = 1;
+  // Zero: one sample a worker, the ranks of its report summed.
   uint32 dp_rank = 2;
+  // `report_age_ms` is the report's age at the snapshot.
   LoadRow load = 3;
   // Whether the report counts resident tokens: the row's 0 is both "none"
   // and "not counted". The host's own reading, in no plugin's view.
@@ -1310,12 +1335,36 @@ message SessionRow {
   string model = 5;
 }
 
+// A side in flight of a lease the controller holds: issued or dispatched.
+// A single's lease is one row, and a pair's is two rows of one id. A side
+// that is chosen, completed or released books nothing and is not told.
+// The rows come the longest on file first, then by gateway and by lease
+// id, and a cut keeps those: `limit` rows, and 3,000 rows or half a
+// page's bytes whatever is asked. With `models`, the sides on the workers
+// that serve one: a worker that serves two models tells its leases under
+// either. The leader's own state: no entry of the log carries a lease.
+// A call makes each deciding thread wait one bounded pass over its own
+// file of leases: an operator's call, not a poll. The pass reads a file
+// as far as 4,096 sides, a pair counted as two. A longer file is read
+// that far, the same part at each call: the call does not see the rest,
+// and `truncated` is set.
 message LeaseRow {
+  // The side's lease. `dispatch_ttl_ms` is what is left of its dispatch
+  // deadline at the snapshot, and zero on a dispatched side.
   Lease lease = 1;
+  // The gateway's verified subject, where it holds a session or its grace
+  // period. Else `fingerprint`, a blank and the sixteen hex digits of the
+  // subject's fingerprint: no gateway's name holds a blank. Never empty.
   string gateway_id = 2;
+  // The eight bytes of the request id's fingerprint, the most significant
+  // first: the controller keeps no request id in clear.
   bytes request_id = 3;
+  // The worker the side books, and the rank it books there.
   fixed64 worker_id = 4;
   uint32 dp_rank = 5;
+  // Since the side's lease was issued: a pair's decode side counts from
+  // the instant its prefill side does. The field's largest value for a
+  // longer age.
   uint32 age_ms = 6;
   bool dispatched = 7;
 }

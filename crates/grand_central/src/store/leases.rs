@@ -3,10 +3,6 @@
 
 use std::{mem, time::Instant};
 
-/// The table of counts the leases on file book and a member's place in
-/// it, named here for the store's files that write it: their home is the
-/// counts' own module.
-pub(super) use crate::tracking::in_flight::{HostCount, InFlightCounts, WorkerSlot};
 use crate::{
     engine::{
         decision::{
@@ -659,9 +655,9 @@ pub enum LeaseRefused {
     /// file refuses none by it: there every id names that file.
     Unclaimed,
     /// A side the decision issues is no member of the store: the
-    /// decision's world names no slot of that side's worker's count, and
-    /// neither does the store's slower lookup, in its table of joined
-    /// members and in its standing world. A controller's issuer answers
+    /// decision's world does not list that side's worker, and neither
+    /// does the store's slower lookup, in its table of joined members
+    /// and in its standing world. A controller's issuer answers
     /// so with nothing filed and no id minted. A single's pick and either
     /// side of a pair that is issued are answered so where the store
     /// stands under the decision's term, and a decode call's pick where

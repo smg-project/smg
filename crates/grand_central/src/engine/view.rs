@@ -810,7 +810,7 @@ pub struct Candidate {
     ///
     /// The in-process front reads it off the worker object at every
     /// decision, but for a pair's or an encode request's rows filled with
-    /// no read of the object, under a document no stage of which reads this
+    /// no read of the object, under a binding nothing of which reads this
     /// count. It is the object's own counter, which a host raises where it
     /// makes the worker's load guard and lowers where the guard is
     /// dropped. A guard can be made ahead of its send. The decode of a
@@ -1204,7 +1204,10 @@ pub struct RequestFacts<'a> {
     /// on an event-fed request, the configured one on a tree-fed request;
     /// `0` reads the view's. Under the text kind it is the window's size in
     /// bytes, and a text request always states it: the wire refuses one
-    /// that carries hashes and states none. Last on the wire (the
+    /// that carries hashes and states none. A request the engine's own
+    /// placing call makes under a document no stage of which declares the
+    /// request's hashes or reads what the workers hold of it states `0`, of
+    /// either kind: no block of it is counted. Last on the wire (the
     /// numbering follows the record's order).
     pub block_size: u32,
     /// The length of the request's text in characters, where the request
@@ -1536,10 +1539,14 @@ pub struct Constraints<'a> {
     /// not: its host says so here.
     pub overload_lifted: bool,
     /// This pair's decode is sent after its prefill has run. Default: false.
-    /// A door in process reads it. A link does not carry it yet: it sends
-    /// the field as false, the controller issues both sides at the first
-    /// ask, and a decode call over the link answers that the side was not
-    /// chosen.
+    /// A door in process reads it. Over a link the placing call's frame
+    /// carries it, over a session of protocol 2 or later
+    /// (`InProcess::place_asked`): the controller issues the prefill alone.
+    /// A handle asked over a link sends the field as false, and the
+    /// controller issues both sides at the first ask. The decode is asked
+    /// again over the link in two halves (`Placement::decode_asked`, then
+    /// `decode_placed`): the engine's own call on a linked handle answers
+    /// that the side was not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that

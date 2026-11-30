@@ -28,6 +28,10 @@ pub(crate) type Member = (MembershipChange, Option<WorkerRow>, Option<WorkerRow>
 /// status it left, the one it took and the models it serves.
 pub(crate) type Status = (WorkerId, WorkerStatus, WorkerStatus, Arc<[String]>);
 
+/// One event of a journal as a follower is handed it: the change, and
+/// the row a membership write left.
+pub(crate) type Heard = (MembershipChange, Option<WorkerRow>);
+
 /// One word of a journal: a membership write or a status write.
 #[derive(Clone)]
 enum Word {
@@ -224,6 +228,32 @@ impl Replica {
         self.objects.upsert(&self.store, facts, Registrant::Control)
     }
 
+    /// The replica's store and holder shared, as a health adapter holds
+    /// them, and a reading of each event its journal was told: in the
+    /// order it was told and as a follower is handed one, a membership
+    /// write with the row it left and a status write with none.
+    pub(crate) fn shared(
+        self,
+    ) -> (
+        Arc<MemoryStore>,
+        Arc<Objects<Members>>,
+        impl Fn() -> Vec<Heard>,
+    ) {
+        let told = self.told;
+        let heard = move || -> Vec<Heard> {
+            let words = told.0.lock();
+            let events = words.iter().map(|word| match word {
+                Word::Member(member) => (member.0, member.1.clone()),
+                Word::Status(status) => {
+                    let &(id, from, to, _) = status;
+                    (MembershipChange::StatusChanged { id, from, to }, None)
+                }
+            });
+            events.collect()
+        };
+        (Arc::new(self.store), Arc::new(self.objects), heard)
+    }
+
     /// The last membership write as the journal was told it: a status
     /// write is another word ([`Self::statuses`]).
     pub(crate) fn last(&self) -> Member {
@@ -329,7 +359,7 @@ pub(crate) fn facts(incarnation: u64, tier: &str) -> WorkerFacts {
 pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemoryStore) {
     let _turn = objects.turn.lock();
     let (_, rows) = store.all_rows();
-    objects.reconcile(store, &rows);
+    objects.reconcile(&rows);
 }
 
 /// The cases' road to a store's table writes what the holder's write

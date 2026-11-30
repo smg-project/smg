@@ -6,7 +6,8 @@
 //! written on the object, and the holder tells the store ([`mod@status`],
 //! which says the lock order once). A host can
 //! also ask it to build each object with the
-//! thresholds its own load monitor judges overload by. A door reads the row
+//! thresholds its own load monitor judges overload by, and each card with
+//! the host's own names for its model. A door reads the row
 //! that stands off it ([`mod@read`]).
 
 #[cfg(feature = "in-process")]
@@ -25,13 +26,15 @@ use std::{
 };
 
 use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use smg_worker::{
-    connection::engine::EngineConnector,
+    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
     identity::basic::Worker,
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
-    worker::WorkerStatus as ObjectStatus,
+    worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
+use tracing::warn;
 
 #[cfg(feature = "in-process")]
 use super::found::pairing_descriptor;
@@ -61,6 +64,7 @@ use crate::{
 use crate::{
     engine::{framework::contained, view::WorkerId},
     store::{MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
+    tracking::HostCount,
 };
 
 mod host_count;
@@ -69,14 +73,21 @@ mod standby;
 mod status;
 mod write;
 
-/// A row and the object that stands for it: two pointers, so a copy
-/// names the same remainder and the same object.
+/// A row and the object that stands for it: three pointers, so a copy
+/// names the same remainder, the same object and the same count.
 #[derive(Clone)]
 struct Laid {
     /// What of the row the object does not hold as stated, with the row's
     /// id and the revision the object was built from.
     remainder: Arc<RowRemainder>,
     object: Arc<dyn Worker>,
+    /// The handle of the count a lease on the row's worker steps: what a
+    /// store's reader is answered for the row ([`Objects::count_of`]). It
+    /// is the object's own count, made once where the object is laid
+    /// ([`host_count::of`]). An object laid in another's place answers
+    /// the standing object's until the registry's write returned
+    /// ([`Objects::put`]).
+    count: Arc<dyn HostCount>,
 }
 
 /// What stands, both ways.
@@ -89,8 +100,9 @@ struct Held {
     /// one lookup: the ranks' readers, a cut's compare, the lists' reader
     /// and the host count. A read of a whole row (`Objects::row`), a
     /// status copy and a standby's kept instant still go by the object's
-    /// id, in two lookups.
-    objects: HashMap<WorkerId, (ObjectId, Laid)>,
+    /// id, in two lookups. Hashed as the store's table of rows is: a
+    /// lease's booking reads it ([`Objects::count_of`]).
+    objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     /// An object's row, by the object's id in the registry.
     rows: HashMap<ObjectId, Laid>,
     /// The rows of each engine's ranks, by the address they dial: what
@@ -302,8 +314,16 @@ pub struct Objects<G> {
     /// it finds, where the host handed one
     /// ([`Self::with_found_credential`]).
     found: Option<String>,
+    /// The HTTP clients the object of a worker the host's own discovery
+    /// found dials with, where the host handed them
+    /// ([`Self::with_found_http_clients`]).
+    found_clients: Option<Arc<WorkerHttpClientCache>>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
+    /// The host's own names for models, an alias to its model, where the
+    /// host handed them ([`Self::with_model_aliases`]). A card built from
+    /// a row carries the ones that name its model.
+    model_aliases: HashMap<String, String>,
     /// The overload thresholds an object built from an engine's row states
     /// for each signal its row names none for, where the host asked for
     /// objects with thresholds ([`Self::with_overload_thresholds`]). An
@@ -319,11 +339,18 @@ pub struct Objects<G> {
     /// whole, a door's read, a first copy and the overload switch.
     ///
     /// The order of the locks, said here once: a door's turn or a document
-    /// door's lock, then this one, then an object's mutation lock, then
-    /// the store's membership lock. Nothing that holds this one takes a
-    /// door's turn or a document door's lock, and no lock of the store is
-    /// held over a write of the registry.
+    /// door's lock, then this one, then a turn of the leases' files, then
+    /// an object's mutation lock, then the store's membership lock.
+    /// Nothing that holds this one takes a door's turn or a document
+    /// door's lock, and no lock of the store is held over a write of the
+    /// registry.
     turn: Mutex<()>,
+    /// The entries, behind a lock that is a leaf of that order. It is
+    /// held for a read or a write of the entries alone: under the turn,
+    /// under an object's mutation lock, and under a turn of the leases'
+    /// files, where the store asks one entry ([`Self::lists_rank`],
+    /// [`Self::count_of`]). Under it nothing is taken. Every write of it
+    /// is made under the turn.
     held: RwLock<Held>,
     /// How many writes of the holder stand between the store's word that
     /// takes a row out and the end of that row's object ([`Self::leaving`]).
@@ -387,6 +414,24 @@ impl<G> Objects<G> {
         self.overload_defaults = Some(defaults);
         self
     }
+
+    /// Build each object's cards with the host's own names for their
+    /// models. `aliases` maps an alias to its model, and a card carries
+    /// each alias that names its model, as a registration on this host
+    /// adds one. The registry then answers a lookup under the alias with
+    /// the model's workers. An alias of a model no row names reaches no
+    /// card.
+    ///
+    /// For a host that follows a controller's worker list and names models
+    /// itself. The names are that host's configuration: no row states one.
+    /// The map is handed once and stands for the holder's life.
+    ///
+    /// Without it a card built from a row carries no alias.
+    #[must_use]
+    pub fn with_model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
+        self.model_aliases = aliases;
+        self
+    }
 }
 
 impl<G: Generation> Objects<G> {
@@ -398,7 +443,9 @@ impl<G: Generation> Objects<G> {
             registry,
             connector: None,
             found: None,
+            found_clients: None,
             host_local_unchecked: false,
+            model_aliases: HashMap::new(),
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
             turn: Mutex::new(()),
@@ -464,14 +511,24 @@ impl<G: Generation> Objects<G> {
         self
     }
 
-    /// The credential the object of a row takes, where `maker` made the
-    /// row: the host's found credential for a row its own discovery made,
-    /// and none for a row of any other maker.
-    fn credential_of(&self, maker: &Registrant) -> Option<String> {
-        match maker {
-            Registrant::Provider(by) if by.provider() == DISCOVERY => self.found.clone(),
-            Registrant::Provider(_) | Registrant::Control => None,
-        }
+    /// Hand the object of each row the host's own discovery made
+    /// ([`DISCOVERY`]) its HTTP client from `clients`, when it is built:
+    /// one that presents the host's client identity and trusts its private
+    /// CAs. They are the host's own, read at its start, as its found
+    /// credential is ([`Self::with_found_credential`]). So a replica that
+    /// did not register a found row dials that row's worker with them all
+    /// the same, where it was started with the same files.
+    ///
+    /// A row of any other maker keeps the worker crate's own client. An
+    /// object takes its client at its build: one that stands keeps it.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands them")
+    )]
+    #[must_use]
+    pub(crate) fn with_found_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
+        self.found_clients = Some(clients);
+        self
     }
 
     /// Hand the holder the KV tables its rows' lanes are made in. The
@@ -562,7 +619,7 @@ impl<G: Generation> Objects<G> {
         // Each row as the holder holds it: a row the holder has not read
         // is built under the word where a cut laid whole lays it.
         for row in changed.into_iter().filter_map(|id| self.row(id)) {
-            self.lay(store, &row);
+            self.lay(&row);
             // What lays an object in another's place settles the two.
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
@@ -720,7 +777,7 @@ impl<G: Generation> Objects<G> {
     /// before the answer returns, so nothing is asked of the object under
     /// it.
     #[cfg_attr(
-        not(any(test, feature = "controller")),
+        not(feature = "controller"),
         expect(dead_code, reason = "a controller's word to its engine asks it")
     )]
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
@@ -748,7 +805,7 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
-    fn reconcile(&self, store: &MemoryStore, rows: &[WorkerRow]) {
+    fn reconcile(&self, rows: &[WorkerRow]) {
         let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
         let gone: Vec<WorkerId> = self
             .held
@@ -766,11 +823,8 @@ impl<G: Generation> Objects<G> {
                 if self.remade(row) {
                     self.restate(row);
                 }
-                // The store may have given the row a new place in its
-                // counts, which holds no count yet: a lay hands its own.
-                self.counted(store, row.id);
             } else {
-                self.lay(store, row);
+                self.lay(row);
             }
         }
     }
@@ -845,8 +899,8 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Lay `row`'s object: one built from the row.
-    fn lay(&self, store: &MemoryStore, row: &WorkerRow) {
-        self.put(store, row, self.build(row));
+    fn lay(&self, row: &WorkerRow) {
+        self.put(row, self.build(row));
     }
 
     /// State the entry of the object that stands for `row` again, from the
@@ -854,16 +908,19 @@ impl<G: Generation> Objects<G> {
     /// row's facts and revision to be the ones its object states
     /// ([`Self::stands`]), so nothing a generation's lists, pair classes or
     /// encode columns are derived from moves here, and the registry is not
-    /// written.
+    /// written. The object stays, and its count with it.
     fn restate(&self, row: &WorkerRow) {
         let held = &mut *self.held.write();
         let standing = held.objects.get(&row.id);
-        let standing = standing.map(|(id, laid)| (id.clone(), Arc::clone(&laid.object)));
-        let Some((id, object)) = standing else {
+        let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
             return;
         };
         let remainder = Arc::new(RowRemainder::of(row));
-        held.replace(row.id, Some((id, Laid { remainder, object })));
+        let laid = Laid {
+            remainder,
+            ..standing
+        };
+        held.replace(row.id, Some((id, laid)));
         held.state(row);
     }
 
@@ -874,9 +931,9 @@ impl<G: Generation> Objects<G> {
         // host asked for it: nothing here can dial its worker.
         let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
         let mut worker = if reached {
-            builder(row)
+            builder(row, &self.model_aliases)
         } else {
-            unchecked(row)
+            unchecked(row, &self.model_aliases)
         };
         // The thresholds the host's own monitor judges the object by: the
         // row's own, each over the host's default for its signal. An
@@ -895,8 +952,25 @@ impl<G: Generation> Objects<G> {
         if let Some(connector) = &self.connector {
             worker = worker.engine_connector(Arc::clone(connector));
         }
-        if let Some(credential) = self.credential_of(&row.maker) {
-            worker = worker.api_key(credential);
+        // What the host handed the holder for the rows its own discovery
+        // made: its found credential, and the clients such a worker is
+        // dialed with. A row of any other maker takes neither. A row
+        // states no pool and no HTTP version of its own.
+        if matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY) {
+            if let Some(credential) = &self.found {
+                worker = worker.api_key(credential.clone());
+            }
+            if let Some(clients) = &self.found_clients {
+                match clients.get(&HttpPoolConfig::default(), false) {
+                    Ok(client) => worker = worker.http_client(client),
+                    Err(reason) => warn!(
+                        worker = ?row.id,
+                        reason,
+                        "the HTTP client of a found worker was not built: its object dials with \
+                         the worker crate's own"
+                    ),
+                }
+            }
         }
         Arc::new(worker.build())
     }
@@ -913,7 +987,21 @@ impl<G: Generation> Objects<G> {
     /// again under another address lays its rows in order: the first's
     /// object ends, and the last stands until a later row of the cut takes
     /// its address.
-    fn put(&self, store: &MemoryStore, row: &WorkerRow, object: Arc<dyn Worker>) {
+    ///
+    /// The entry keeps the handle of the object's count beside it
+    /// ([`host_count::of`]). An object laid in another's place counts on a
+    /// running state of its own until the registry's write hands it the
+    /// standing object's: a lease booked on it ahead of that write would
+    /// lose its step there. So the entry answers the standing object's
+    /// count until that write returned, and the object's own behind it.
+    /// The standing object is the one the holder laid, or one another
+    /// writer left under the URL: the registry names that one. An object
+    /// under a new id answers its own at once. Where the registry's write
+    /// unwinds, the entry keeps the standing object's count. Where the
+    /// registry says it did not hand the running state on (its warning
+    /// line), a lease booked between the two writes stays on the standing
+    /// object's count for its life.
+    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
@@ -928,26 +1016,43 @@ impl<G: Generation> Objects<G> {
         if self.object(row.id).is_some_and(|own| own != id) {
             self.end(row.id);
         }
+        let laid = Laid {
+            remainder: Arc::new(RowRemainder::of(row)),
+            object: Arc::clone(&object),
+            count: host_count::of(&object),
+        };
+        // An object another writer left under the URL: the holder holds no
+        // entry for it, and the registry's write replaces it all the same.
+        // The registry is asked for it ahead of the entries' lock.
+        let left = if self.standing(&id).is_some() {
+            None
+        } else {
+            self.registry.get(&id).as_ref().map(host_count::of)
+        };
         let standing = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its
             // standing object dials.
             entries.state(row);
-            let laid = Laid {
-                remainder: Arc::new(RowRemainder::of(row)),
+            // The object the registry's write replaces is the one that
+            // stands under the id: its count answers until that write.
+            let count = entries.rows.get(&id).map(|standing| &standing.count);
+            let first = Laid {
+                remainder: Arc::clone(&laid.remainder),
                 object: Arc::clone(&object),
+                count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
             };
-            let standing = entries.replace(row.id, Some((id, laid)));
-            standing.map(|standing| standing.object)
+            entries.replace(row.id, Some((id.clone(), first)))
         };
         self.registry.register_or_replace(Arc::clone(&object));
-        if let Some(standing) = standing {
-            self.release_verdict(&standing, &object);
+        if let Some(standing) = &standing {
+            self.release_verdict(&standing.object, &object);
         }
-        // Behind the registry's write: an object laid in another's place
-        // takes the standing object's running state there, and with it the
-        // leases the store counted on that object.
-        self.counted(store, row.id);
+        if standing.is_some() || left.is_some() {
+            // Behind the registry's write the object counts on the running
+            // state it took there: the entry answers its own count.
+            self.held.write().replace(row.id, Some((id, laid)));
+        }
     }
 
     /// Release the overload verdict `laid` took over from `standing`, the

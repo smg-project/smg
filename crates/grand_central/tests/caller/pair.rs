@@ -427,8 +427,9 @@ pub(crate) fn in_turn(
 ///
 /// The gateway makes no ask for a decode booked with its prefill either: the
 /// test of `decode_chosen` in `ByEngine::decode_again`
-/// (`model_gateway/src/routers/common/placement.rs`). Its case is
-/// `a_decode_booked_with_its_prefill_answers_the_ask_as_the_first_decode_standing`.
+/// (`crates/grand_central/src/tracking/placed.rs`). The gateway's case is
+/// `a_decode_booked_with_its_prefill_answers_the_ask_as_the_first_decode_standing`
+/// (`model_gateway/src/routers/common/placement.rs`).
 ///
 /// A pair the classic policies picked is sent the decode its one selection
 /// named, and no decode is picked again: `DecodeBehindPrefill`
@@ -507,7 +508,7 @@ fn a_decode_asked_again_is_picked_as_the_decodes_stand_behind_the_prefills_answe
 /// the request would move.
 ///
 /// The gateway states the same word behind the guard it makes ahead of the
-/// decode's send. `ByEngine::decode_again` sets `counted_on_decode`
+/// decode's send. The ask of its `decode_again` sets `counted_on_decode`
 /// (`model_gateway/src/routers/common/placement.rs`), over
 /// `LoadGuards::behind_prefill` (`model_gateway/src/routers/grpc/context.rs`).
 #[test]

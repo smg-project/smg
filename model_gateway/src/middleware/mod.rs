@@ -56,8 +56,8 @@ pub use token_bucket::TokenBucket;
 pub use wasm::wasm_middleware;
 
 pub use crate::tenant::{
-    resolve_admin_target_tenant_id, resolve_admin_target_tenant_key, DataPlaneCaller,
-    RouteRequestMeta, TenantIdentity, TenantKey, TenantResolutionError,
+    resolve_admin_target_tenant_id, resolve_admin_target_tenant_key, AuthenticatedTenantId,
+    DataPlaneCaller, RouteRequestMeta, TenantIdentity, TenantKey, TenantResolutionError,
 };
 
 /// `Retry-After` seconds on overload sheds: sheds must signal back-off; 408

@@ -17,6 +17,7 @@
 //! schema; the field documentation of its types is its descriptions.
 
 use std::{
+    cmp::Ordering,
     collections::{btree_map, BTreeMap},
     fmt,
     marker::PhantomData,
@@ -521,6 +522,19 @@ impl Default for ViewSpec {
 }
 
 impl ViewSpec {
+    /// Compares a prefix depth of `depth` tokens with the block hashes a
+    /// request carries into this view, each over `block_size` tokens:
+    /// `Less` where the depth holds no whole block, `Greater` where a
+    /// request carries no block that deep, and `Equal` between the two,
+    /// where a key ends with the depth's last whole block.
+    pub(in crate::document) fn compare_depth(&self, depth: u32, block_size: u32) -> Ordering {
+        match depth.checked_div(block_size) {
+            None | Some(0) => Ordering::Less,
+            Some(blocks) if blocks > self.max_block_hashes => Ordering::Greater,
+            Some(_) => Ordering::Equal,
+        }
+    }
+
     /// Whether this view and `other` are equal but for their header lists.
     /// Two equal views are such a pair.
     #[cfg(feature = "in-process")]
@@ -822,6 +836,7 @@ pub struct HeaderMatch {
     pub name: String,
     /// The values that match; empty matches the header's presence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
     pub values: Vec<String>,
 }
 
@@ -1243,15 +1258,19 @@ pub struct KeySourceSpec {
 }
 
 /// A second profile deciding a share of the binding's requests, the
-/// deciding profile recorded on the lease. Exactly one of `percent`,
-/// `tenants` and `header` chooses the share.
+/// deciding profile named in the decision's trace. Exactly one of
+/// `percent`, `tenants` and `header` chooses the share. This build decides
+/// a `percent` of a binding of one profile, and refuses every other
+/// canary by its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CanarySpec {
     /// The profile deciding the canary's share.
     pub profile: String,
-    /// A share of requests, 0 to 100.
+    /// A share in a hundred, 1 to 100: of the binding's routing keys, and
+    /// of its requests that carry none. A key's requests all fall on one
+    /// side while the share stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 100))]
     pub percent: Option<u8>,
@@ -1421,7 +1440,8 @@ pub struct BindingSpec {
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow: Option<ShadowSpec>,
-    /// A second profile deciding a share of the requests.
+    /// A second profile deciding a share of the requests. Its decisions
+    /// serve their requests, where a shadow's are only counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default

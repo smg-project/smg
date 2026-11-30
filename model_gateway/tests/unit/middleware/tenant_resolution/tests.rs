@@ -32,13 +32,34 @@ async fn request_meta_prefers_authenticated_data_plane_identity() {
     let mut request = Request::builder().uri("/").body(Body::empty()).unwrap();
     request
         .extensions_mut()
-        .insert(DataPlaneCaller::new(TenantKey::from("auth:b3c2")));
+        .insert(DataPlaneCaller::with_named_tenant(
+            TenantKey::from("auth:team-red"),
+            Arc::from("team-red"),
+        ));
     request
         .extensions_mut()
         .insert(ConnectInfo("127.0.0.1:8080".parse::<SocketAddr>().unwrap()));
 
     let request_meta = resolve_route_request_meta(&state, &request).expect("a tenant resolves");
-    assert_eq!(request_meta.tenant_key().as_str(), "auth:b3c2");
+    assert_eq!(request_meta.tenant_key().as_str(), "auth:team-red");
+    assert_eq!(
+        request_meta
+            .extension::<AuthenticatedTenantId>()
+            .map(AuthenticatedTenantId::as_str),
+        Some("team-red")
+    );
+}
+
+#[tokio::test]
+async fn request_meta_omits_named_tenant_id_for_shared_key_and_unauthenticated_callers() {
+    let state = resolution_state();
+    let mut shared_req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    shared_req
+        .extensions_mut()
+        .insert(DataPlaneCaller::new(TenantKey::from("auth:b3c2")));
+    let shared_meta = resolve_route_request_meta(&state, &shared_req).expect("a tenant resolves");
+    assert_eq!(shared_meta.tenant_key().as_str(), "auth:b3c2");
+    assert_eq!(shared_meta.extension::<AuthenticatedTenantId>(), None);
 }
 
 /// The lean layer does what the `from_fn` form did: the route sees the

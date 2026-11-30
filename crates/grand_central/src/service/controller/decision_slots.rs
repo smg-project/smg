@@ -59,9 +59,9 @@
 //! decider counts its own answers and takes its ring's lock only to keep
 //! a sample. A reader takes the lock for one scan.
 //!
-//! A lease is what the next decisions read. The store counts the leases on
-//! file by the worker each books, and steps the count of the worker's
-//! object with each booking and freeing ([`crate::tracking::HostCount`]):
+//! A lease is what the next decisions read. The store steps the count of
+//! a worker's object where a lease books the worker and where it frees it
+//! ([`crate::tracking::HostCount`]):
 //! a decision over worker lists reads a worker's requests in flight there.
 //! A decision is made over what the decisions before it
 //! left on file. Each decider issues into a file of leases of its own,
@@ -165,8 +165,8 @@
 //! carried no prefix would be another request's), a request that gets no
 //! pick while a replica's start document waits for its first lead, a pick
 //! the store mints no lease for, its term's ids being spent, and a pick
-//! that is no member of the store: its lookup names no slot of the
-//! worker's count. A pick with no lease is no answer. A text is said
+//! that is no member of the store: its lookup does not list the
+//! worker. A pick with no lease is no answer. A text is said
 //! right after the fence and before the budget is read, so the count
 //! holds every text a leader took.
 //!
@@ -347,7 +347,7 @@ pub(crate) struct DecideStats {
     /// no reason: a pick with no lease is no answer.
     pub(crate) unleased: AtomicU64,
     /// Picks of a worker that is no member of the store, whose lookup
-    /// names no slot of the worker's count ([`LeaseRefused::NoMember`]):
+    /// does not list the worker ([`LeaseRefused::NoMember`]):
     /// a single's, a pair's side that is issued, a decode call's. Each
     /// gets no lease and leaves as `Busy` with no reason. One whose
     /// decision lost its term or its request's budget by its decider's

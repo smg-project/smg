@@ -76,6 +76,7 @@ macro_rules! over_the_table {
     };
 }
 
+mod engine_id;
 mod expectations;
 mod lives;
 mod ranks;
