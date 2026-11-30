@@ -164,14 +164,28 @@ fn counted_since(ports: [u16; 3], before: [[u64; 2]; 3]) -> [[u64; 2]; 3] {
 /// One non-streaming chat turn of `content` through `router`: the status
 /// and the body.
 async fn chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, Value) {
+    chat_naming(router, content, None).await
+}
+
+/// One non-streaming chat turn of `content` through `router`, naming
+/// `adapter` as its LoRA adapter where one is given: the status and the
+/// body.
+async fn chat_naming(
+    router: &dyn RouterTrait,
+    content: Value,
+    adapter: Option<&str>,
+) -> (http::StatusCode, Value) {
     let tenant = TenantRequestMeta::new(TenantKey::new("pd-prepared-input-test-tenant"));
-    let request = serde_json::from_value(json!({
+    let mut request = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": content}],
         "max_completion_tokens": 8,
         "stream": false,
-    }))
-    .expect("a chat request");
+    });
+    if let Some(adapter) = adapter {
+        request["lora_path"] = json!(adapter);
+    }
+    let request = serde_json::from_value(request).expect("a chat request");
     let response = router
         .route_chat(None, &tenant, Arc::new(request), MODEL)
         .await;
@@ -190,7 +204,9 @@ async fn chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, Va
 /// request: the prefill worker answered the layout first and the decode
 /// worker took it, or the turn had been refused. The gateway runs with its
 /// media processing mode unset: it hands the image's reference on because
-/// the encode worker reports that it processes references itself.
+/// the encode worker reports that it processes references itself. A turn
+/// with an image that names a LoRA adapter is refused before any worker is
+/// asked: a prepared request holds no adapter.
 #[tokio::test]
 async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
     // The prefill worker's bootstrap port, bound ahead of every worker and
@@ -336,5 +352,30 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         [[0, 1], [2, 0], [2, 0]],
         "the image is one encode request of the encode worker, and the turn one more request \
          of the prefill and of the decode worker"
+    );
+
+    let (status, body) = chat_naming(
+        router.as_ref(),
+        json!([
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ]),
+        Some("adapter"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        http::StatusCode::BAD_REQUEST,
+        "a turn with an image and a LoRA adapter: {body}"
+    );
+    assert_eq!(
+        body["error"]["code"], "sglang_epd_capability",
+        "a turn with an image and a LoRA adapter: {body}"
+    );
+    assert_eq!(
+        counted_since(ports, before),
+        [[0, 1], [2, 0], [2, 0]],
+        "a prepared request holds no LoRA adapter: the turn is refused before the encode, the \
+         prefill or the decode worker is asked"
     );
 }

@@ -1194,4 +1194,66 @@ mod prepared_input_plan {
             }
         }
     }
+
+    /// A chat with media that names a LoRA adapter is refused by the plan,
+    /// before an encoder works: a prepared request holds no adapter, and the
+    /// engine would refuse it behind the encode. A blank name is left to the
+    /// wire builder, more than one sample stays planned, and so does a
+    /// messages request, whose wire request carries no adapter.
+    #[test]
+    fn a_chat_with_media_and_a_lora_adapter_is_refused_before_an_encoder_works() {
+        let chat = |extra: serde_json::Value| {
+            let mut request = serde_json::json!({
+                "model": "qwen3-vl",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+                ]}]
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                request[key.as_str()] = value.clone();
+            }
+            prepare_chat_json(request)
+        };
+
+        let refused = chat(serde_json::json!({"lora_path": "adapter"}))
+            .err()
+            .unwrap();
+        let PreparedInputError::Capability(status) = &refused else {
+            panic!("a capability refusal, got {refused:?}");
+        };
+        assert_eq!(
+            status.message(),
+            "prepared-input does not support a LoRA adapter"
+        );
+        let response = refused.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            extract_error_code_from_response(&response),
+            "sglang_epd_capability"
+        );
+
+        for served in [
+            serde_json::json!({}),
+            serde_json::json!({"lora_path": ""}),
+            serde_json::json!({"lora_path": " "}),
+            serde_json::json!({"n": 2}),
+        ] {
+            assert!(
+                chat(served.clone()).unwrap().is_some(),
+                "{served} stays planned"
+            );
+        }
+        let messages = prepare_messages_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "max_tokens": 32,
+            "lora_path": "adapter",
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQ=="}}
+            ]}]
+        }));
+        assert!(
+            messages.unwrap().is_some(),
+            "a messages request stays planned"
+        );
+    }
 }
