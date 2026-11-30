@@ -39,7 +39,7 @@ use smg_grand_central::{
         worker_follower::WorkerFollowerSettings,
     },
     store::{token, HealthPolicy, MemoryStore, Registrant, WorkerFacts},
-    worker_host::{self, Members, Objects},
+    worker_host::{self, Objects},
 };
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker, WorkerType},
@@ -1362,30 +1362,6 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
     served.expect("the controller stops clean");
 }
 
-/// Tells the controller a worker at `url` that serves [`MODEL`], made ready
-/// there as a registration makes one.
-fn tell_worker(holder: &Objects<Members>, store: &Arc<MemoryStore>, url: &str) {
-    let stated = WorkerFacts {
-        key: url.to_owned(),
-        engine: url.to_owned(),
-        incarnation: 1,
-        role: Role::Single,
-        models: vec![MODEL.to_owned()],
-        dp_size: 1,
-        health: HealthPolicy {
-            probes: false,
-            ..HealthPolicy::default()
-        },
-        ..WorkerFacts::default()
-    };
-    let id = holder
-        .upsert(store, stated, Registrant::Control)
-        .expect("the controller's store takes the row")
-        .id();
-    let revision = holder.read_row(id).expect("the row stands").revision;
-    holder.connect_row(store, id, revision);
-}
-
 /// A gateway under the controller at `address`, started and following the
 /// one worker the controller was told at `url`, with its session standing.
 async fn gateway_following(address: SocketAddr, url: &str) -> Arc<AppContext> {
@@ -1521,7 +1497,7 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let (url, sent) = counting_worker().await;
-        tell_worker(&holder, &store, &url);
+        tell(&store, &holder, &url, Role::Single, MODEL);
         let app = gateway_following(address, &url).await;
         let router = Router::new(&app).await.expect("the HTTP router");
 
@@ -1613,7 +1589,7 @@ async fn the_controllers_worker_leads(kind: Sent) {
         let own_number = in_force(&alone).0;
 
         let (told_url, told) = counting_worker().await;
-        tell_worker(&holder, &store, &told_url);
+        tell(&store, &holder, &told_url, Role::Single, MODEL);
         // No body is kept for a retry, so a request with a length streams.
         let settings = RouterConfig {
             max_buffered_request_bytes: 0,
@@ -1841,7 +1817,7 @@ async fn a_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_her
     let (address, mut readiness, store, holder) = told.await.expect("the controller is bound");
     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
     let (url, sent) = counting_worker().await;
-    tell_worker(&holder, &store, &url);
+    tell(&store, &holder, &url, Role::Single, MODEL);
     let app = gateway_following(address, &url).await;
     let router = Router::new(&app).await.expect("the HTTP router");
     the_controller_places(&app).await;
