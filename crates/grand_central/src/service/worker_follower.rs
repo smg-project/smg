@@ -37,12 +37,16 @@ use tokio::{
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 use tracing::warn;
 
+use super::client::PushReader;
 use crate::{
+    document::spec::{AppliedSpec, PolicySpec},
+    engine::InProcess,
     service::{
         client::{Client, Error, Link, ANSWER_WAIT, KEEPALIVE},
         watcher::{WatchStreamEnd, Watcher},
     },
-    store::MemoryStore,
+    stages::StageRegistry,
+    store::{MemoryStore, StaleGeneration},
     worker_host::Objects,
 };
 
@@ -321,7 +325,9 @@ impl WorkerFollower {
 
 /// A host's side of its controller, whole: one task that keeps the host's
 /// one [`Link`] dialed and, on that link's channel, a store as the
-/// controller's watch tells it.
+/// controller's watch tells it. Where its host starts one, the keeper
+/// keeps the reader of the documents the controller pushes over that link
+/// too ([`Self::read_pushes`]).
 ///
 /// The controller holds one session under a gateway's name. A host under a
 /// keeper starts no [`WorkerFollower`], whose client says a hello of its
@@ -332,6 +338,9 @@ pub struct LinkKeeper {
     stop: oneshot::Sender<()>,
     /// Whether a first snapshot was taken and its owner called after it.
     first_snapshot: watch::Receiver<bool>,
+    /// The reader of the link's pushes, where its host started one
+    /// ([`Self::read_pushes`]).
+    reader: Option<PushReader>,
 }
 
 impl LinkKeeper {
@@ -364,7 +373,42 @@ impl LinkKeeper {
             task,
             stop,
             first_snapshot,
+            reader: None,
         }
+    }
+
+    /// Starts the reader of the documents the controller pushes over the
+    /// keeper's link. Each push takes the pass
+    /// [`apply_pushes`](crate::service::client::apply_pushes) states, over
+    /// `catalog` and `denied_headers`, and `put` puts a document the pass
+    /// takes in force on `engine`, the host's own, as that call's `put`
+    /// does. The keeper owns the reader's life, so its host writes no
+    /// thread: the reader is polled on a blocking thread of the runtime,
+    /// off the threads that serve requests.
+    ///
+    /// [`Self::stop`] ends the reader ahead of the keeper's task and waits
+    /// for it: for one push at the most, with its pass and its apply. A
+    /// keeper dropped unstopped ends both with no wait, and a runtime's
+    /// end is not held: the reader's thread is told there too. A reader
+    /// that ends by itself, as where `put` panics, says so in one error
+    /// line and is not started again: the document in force then stays.
+    ///
+    /// One reader a link: a second call starts none, drops its `put`
+    /// unused and says so in one warning. The call spawns, so it is made
+    /// inside a Tokio runtime, as [`Self::start`] is.
+    pub fn read_pushes(
+        &mut self,
+        engine: &'static InProcess,
+        catalog: StageRegistry,
+        denied_headers: Vec<String>,
+        put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
+    ) {
+        if self.reader.is_some() {
+            warn!("The link's keeper reads its pushes already: a second reader is not started");
+            return;
+        }
+        let reader = PushReader::start(self.link.clone(), engine, catalog, denied_headers, put);
+        self.reader = Some(reader);
     }
 
     /// The host's link: the one the keeper dials, there from the start. Its
@@ -389,10 +433,15 @@ impl LinkKeeper {
         *self.first_snapshot.borrow()
     }
 
-    /// Ends the task and waits for it. A session that stands is dialed no
-    /// more, and ends with the link's last clone: a request in flight
-    /// still says its end.
+    /// Ends the reader of the pushes first, where its host started one,
+    /// and waits for it ([`Self::read_pushes`]): the answer to a push it
+    /// holds rides a session the task still keeps. Then ends the task and
+    /// waits for it. A session that stands is dialed no more, and ends
+    /// with the link's last clone: a request in flight still says its end.
     pub async fn stop(self) {
+        if let Some(reader) = self.reader {
+            reader.stop().await;
+        }
         let _ = self.stop.send(());
         if let Err(error) = self.task.await {
             warn!(%error, "Link keeper task ended");

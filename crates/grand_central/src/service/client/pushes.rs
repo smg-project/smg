@@ -9,7 +9,8 @@
 //! document to put in force, and answers the controller
 //! ([`Link::spec_ack`]).
 
-use tracing::{info, warn};
+use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
+use tracing::{error, info, warn};
 
 use super::Link;
 use crate::{
@@ -33,7 +34,9 @@ use crate::{
 /// threads free of that polls the future on a blocking thread of its
 /// runtime, raced there against the host's own shutdown signal: a
 /// blocking task cannot be aborted, and a runtime's drop waits for every
-/// one to end.
+/// one to end. A host under a link's keeper writes none of that: the
+/// keeper starts such a reader, stops it and waits for it
+/// ([`LinkKeeper::read_pushes`](crate::service::worker_follower::LinkKeeper::read_pushes)).
 ///
 /// Each push takes the pass every source's document takes: the size bound,
 /// the form, the digest, then the validator over `catalog`, the stages the
@@ -120,6 +123,76 @@ fn taken(
     };
     put(document, spec)?;
     Ok(true)
+}
+
+/// A reader of a link's pushes on a blocking thread of its runtime: what a
+/// link's keeper starts, stops and waits for
+/// ([`LinkKeeper::read_pushes`](crate::service::worker_follower::LinkKeeper::read_pushes)).
+/// Dropped unstopped, it ends without the wait [`Self::stop`] makes.
+pub(crate) struct PushReader {
+    /// Ends the reader where it is dropped.
+    stop: oneshot::Sender<()>,
+    /// Ends once the reader's thread has ended.
+    read: JoinHandle<()>,
+}
+
+impl PushReader {
+    /// Starts [`apply_pushes`] over `link`, polled on a blocking thread of
+    /// the runtime the call is made in, so no other thread of that runtime
+    /// waits for a pass.
+    ///
+    /// A blocking thread cannot be aborted, and a runtime's end waits for
+    /// each one. So the reader is raced there against a signal that fires
+    /// where the answered reader is stopped or dropped, and where the
+    /// runtime drops the task that holds the signal's other end. A reader
+    /// that ends by itself says so in one error line and is not started
+    /// again: the document in force then stays.
+    pub(crate) fn start(
+        link: Link,
+        engine: &'static InProcess,
+        catalog: StageRegistry,
+        denied_headers: Vec<String>,
+        put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
+    ) -> Self {
+        let runtime = Handle::current();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (alive, gone) = oneshot::channel::<()>();
+        let polling = runtime.clone();
+        let mut thread = runtime.spawn_blocking(move || {
+            let denied: Vec<&str> = denied_headers.iter().map(String::as_str).collect();
+            let pushes = apply_pushes(&link, engine, &catalog, &denied, put);
+            polling.block_on(async {
+                tokio::select! {
+                    () = pushes => {}
+                    _ = gone => {}
+                }
+            });
+        });
+        let read = runtime.spawn(async move {
+            tokio::select! {
+                // The owner's word, or its drop: the reader's thread is
+                // told, and this task ends once that thread has.
+                _ = stopped => {
+                    drop(alive);
+                    let _ = thread.await;
+                }
+                end = &mut thread => error!(
+                    ?end,
+                    "the reader of the controller's policy specs ended; the spec in force stays"
+                ),
+            }
+        });
+        Self { stop, read }
+    }
+
+    /// Ends the reader and waits for its thread: for one push at the most,
+    /// with its pass and its apply.
+    pub(crate) async fn stop(self) {
+        drop(self.stop);
+        if let Err(error) = self.read.await {
+            warn!(%error, "the reader of the controller's policy specs did not end clean");
+        }
+    }
 }
 
 #[cfg(test)]
