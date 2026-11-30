@@ -467,6 +467,14 @@ pub(super) fn written_with<'a>(
         }
         bound.push((sides.len(), std::mem::take(&mut shared.bound)));
     }
+    // A ring whose depth holds no block of the default size has no key in
+    // that size. Where no policy of the document names a size, the
+    // settings name the one such rings count in, ahead of every label: a
+    // label that names another size is refused by its name, as a second
+    // size is.
+    if shared.block_size.is_none() {
+        shared.block_size = size_of_short_rings(&shared, &document.view, &bound);
+    }
     // A pair mode of one router binds its single request for one side
     // route, a token count: that binding leaves the pairs' keys where they
     // were. Many routers serve each family as a fleet of its own, and keep
@@ -541,6 +549,51 @@ pub(super) fn written_with<'a>(
         binding.overload.clone_from(&overload);
     }
     Ok(document)
+}
+
+/// The block size the settings name for the view where no policy of the
+/// document names one and a prefix ring's depth holds no block of the
+/// default size. A policy the document does not write names none for it.
+/// Such a ring has no key in that size: its key ends with the last whole
+/// block at or under its depth, so the document's own check refuses its
+/// stage ([`ViewSpec::compare_depth`]). The gateway's own policy keys a
+/// prompt by that many tokens all the same. The settings then name the
+/// largest size that every ring's depth and every cache boundary of the
+/// document ends on a whole block of, their greatest common divisor: each
+/// key ends at its whole depth. They name it only where the check takes
+/// each of those depths in it, so a request carries no more blocks than
+/// the view's bound, whatever the size. Otherwise they name none, and none
+/// where every ring holds a block of the default size: the document stands
+/// as it stood, and the check answers for it as it did.
+fn size_of_short_rings(
+    shared: &Shared<'_>,
+    view: &ViewSpec,
+    bound: &[(usize, Bound)],
+) -> Option<usize> {
+    let silent = Gates::default().block_size;
+    let rings = || {
+        let sides = bound.iter();
+        sides.flat_map(|(_, binding)| binding.rings.iter().copied())
+    };
+    if rings().all(|depth| view.compare_depth(depth, silent) != Ordering::Less) {
+        return None;
+    }
+    let boundaries = shared.boundaries.unwrap_or_default();
+    let boundaries = boundaries.iter().map(|&at| u32::try_from(at).ok());
+    let depths: Vec<u32> = rings().map(Some).chain(boundaries).collect::<Option<_>>()?;
+    let size = depths.iter().copied().fold(0, common_divisor);
+    let held = |&depth: &u32| view.compare_depth(depth, size) == Ordering::Equal;
+    let size = depths.iter().all(held).then_some(size)?;
+    usize::try_from(size).ok()
+}
+
+/// The greatest common divisor of two counts: the other one where one of
+/// them is zero.
+fn common_divisor(left: u32, right: u32) -> u32 {
+    match left.checked_rem(right) {
+        Some(rest) => common_divisor(right, rest),
+        None => left,
+    }
 }
 
 /// A prefix ring keeps the depths its key ends at, in a gateway of one

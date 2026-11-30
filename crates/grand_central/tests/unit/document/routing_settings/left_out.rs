@@ -40,20 +40,27 @@ fn unsaid() -> PolicySettings {
     unsaid
 }
 
-/// A prefix ring of fifteen tokens. It holds no whole block, so the
-/// controller's check refuses its profile.
-fn shallow() -> PolicySettings {
+/// A prefix ring of `tokens` tokens.
+fn ring_of(tokens: usize) -> PolicySettings {
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
     } = &mut ring
     {
-        *prefix_token_count = 15;
+        *prefix_token_count = tokens;
     }
     ring
 }
 
-/// The field the check refuses a shallow main ring by.
+/// A prefix ring of 4,112 tokens: 257 blocks of the default size, one more
+/// than a request carries, so the controller's check refuses its profile.
+/// A ring of fewer tokens than one block is no such ring: the settings
+/// name its size.
+fn uncarried() -> PolicySettings {
+    ring_of(4112)
+}
+
+/// The field the check refuses a main ring by.
 const RING: &str = "profiles.prefix_hash.score[0].consistent-hash.prefix_tokens";
 
 /// Every stock policy at its flags' defaults, in each mode, over each
@@ -161,27 +168,56 @@ fn many_routers_say_once_the_refusal_two_plans_share() {
 
     // The check's refusal, under both plans: the override places the
     // main ring, so the plan of two families is checked too.
-    let mut kept = hashed(shallow());
+    let mut kept = hashed(uncarried());
     kept.routing_key_override.enabled = true;
     assert_eq!(kept.policy_document(), pair_alone(&kept));
     assert_eq!(read_all(&kept), [record(&both, RING)]);
 
     // With the override off the plan of two families is not checked and
     // stands: the single family is bound, and the encode family is not.
-    let unchecked = many_routers(round_robin_pairs_under(shallow()));
+    let unchecked = many_routers(round_robin_pairs_under(uncarried()));
     assert_eq!(read_all(&unchecked), [record(&[PlanName::Epd], RING)]);
 
     // A regular configuration under the override keeps its own plan of
     // single requests: the pairs are the two families' to leave out.
     // The check names the first profile it refuses, and such a pair runs
     // the main ring on both sides.
-    let mut regular = many_routers(config(shallow()));
+    let mut regular = many_routers(config(uncarried()));
     regular.routing_key_override.enabled = true;
     let own = regular.policy_document().expect("the regular document");
     assert_eq!(own.bindings.len(), 1);
     let decode_ring = RING.replace("prefix_hash", "decode");
     let pairs = [PlanName::Epd, PlanName::PdPair];
     assert_eq!(read_all(&regular), [record(&pairs, &decode_ring)]);
+}
+
+/// The encode mode of many routers under a `cache_aware` main policy, its
+/// pair's sides prefix rings of eight tokens. The main policy holds the
+/// view to its own block size, a ring of eight tokens holds no block of
+/// it, and the check refuses the document of both families. The mode's
+/// own plan stands: no policy of it names a size, so the settings name the
+/// rings' and the gateway starts. The single family is left out, with the
+/// check's refusal of the first ring it met.
+#[test]
+fn a_short_ring_beside_cache_aware_leaves_single_requests_out() {
+    let settings = many_routers(RoutingSettings {
+        mode: ModeSettings::EncodePrefillDecode {
+            encode_policy: None,
+            prefill_policy: Some(ring_of(8)),
+            decode_policy: Some(ring_of(8)),
+        },
+        ..config(at_flag_defaults("cache_aware"))
+    });
+    let document = settings.policy_document().expect("the mode's document");
+    assert_eq!(document.view.block_size, Some(8));
+    assert_eq!(validated(&document).err(), None);
+    let records = left(&settings);
+    let single: &[PlanName] = &[PlanName::Single];
+    let decode_ring = RING.replace("prefix_hash", "decode");
+    assert_eq!(
+        records.iter().map(read).collect::<Vec<_>>(),
+        [(single, Some(decode_ring.as_str()))]
+    );
 }
 
 /// A family stands under the last plan passed over that binds it. No
