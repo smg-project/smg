@@ -9,8 +9,10 @@
 //! path, and one thing more of it (`Engine::alone_for`, under the
 //! `in-process` feature): a place whose profile leaves the placement to a
 //! sessions rule of assignment `random` is decided by one pick too, for a
-//! request that states no key of the rule. That answer is the engine's
-//! own: a caller that asks [`Engine::place_for`] is answered as before.
+//! request that states no key of the rule, and so is a place whose one
+//! scorer is the hash ring keyed by a key's own text, for a request that
+//! states no key the ring places by. That answer is the engine's own: a
+//! caller that asks [`Engine::place_for`] is answered as before.
 
 use std::fmt;
 
@@ -126,8 +128,31 @@ enum OnePick {
     /// placement to that rule, stands in the way of every other request,
     /// and of a caller that asks for picks of a picker alone.
     NoKey(InTheWay),
+    /// A request that states no key a hash ring places by: no key of a
+    /// session and no client's value. The profile's one scorer, the ring
+    /// keyed by a key's own text, ranks no row for such a request, and
+    /// its picker draws among the rows the filters keep. The scorer stands
+    /// in the way of every other request, and of a caller that asks for
+    /// picks of a picker alone.
+    NoRingKey(InTheWay),
     /// No request: what stands in the way.
     No(InTheWay),
+}
+
+/// What the short path asks a request's maker ahead of the one pick that
+/// decides a place ([`Engine::alone_for`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AloneAsks {
+    /// Nothing: the pick is every request's, and the profile's picker's.
+    Nothing,
+    /// Whether the request states a key of the place's sessions rule: the
+    /// pick is a request's that states none.
+    SessionKey,
+    /// Whether the request states a key a hash ring places by, a
+    /// session's or else a client's: the pick is a request's that states
+    /// neither.
+    RingKey,
 }
 
 /// One place a binding names: the binding with its position in the
@@ -224,34 +249,40 @@ impl Engine {
     /// What one pick decides of the place of `model` and `phase`, by the
     /// test [`Self::place_for`] answers by ([`Self::one_pick`]), for the
     /// short path of an engine in a gateway's own process: the place's
-    /// profile, and whether the pick is a request's with no key alone.
-    /// `None` where the place's decision asks more than one pick of every
-    /// request.
+    /// profile, and what that path asks a request's maker ahead of the
+    /// pick ([`AloneAsks`]). `None` where the place's decision asks more
+    /// than one pick of every request.
     ///
     /// That path asks one thing more than a caller of [`Self::place_for`]
-    /// can: whether a request states a key of its place's sessions rule.
-    /// So it is answered the place of a rule whose assignment `random`
-    /// decides a request with no key by one pick too, with the word
-    /// `true`: the pick is that assignment's picker's draws
-    /// ([`Self::random_assignment`]), which places such a request on the
-    /// full path too, and a request that states a key stays the rule's.
-    /// With `false` the pick is the profile's picker's, for every request
-    /// the short path takes ([`Place::Alone`]).
+    /// can: whether a request states a key. So it is answered two places
+    /// more. One is the place of a sessions rule whose assignment `random`
+    /// decides a request with no key ([`AloneAsks::SessionKey`]): a
+    /// request that states a key stays the rule's. The other is the place
+    /// of a hash ring keyed by a key's own text, which ranks no row for a
+    /// request that states no key it places by ([`AloneAsks::RingKey`]): a
+    /// request that states one stays the ring's. At both the pick is the
+    /// `random` picker's draws ([`Self::random_assignment`]): the full
+    /// path draws such a request a worker among the ones its filters keep
+    /// too. With [`AloneAsks::Nothing`] the pick is the profile's
+    /// picker's, for every request the short path takes
+    /// ([`Place::Alone`]).
     #[cfg(feature = "in-process")]
-    pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, bool)> {
+    pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, AloneAsks)> {
         let place = self.named(model, phase).ok()?;
         let profile = AloneProfile(place.index);
         match self.one_pick(place) {
-            OnePick::Every => Some((profile, false)),
-            OnePick::NoKey(_) => Some((profile, true)),
+            OnePick::Every => Some((profile, AloneAsks::Nothing)),
+            OnePick::NoKey(_) => Some((profile, AloneAsks::SessionKey)),
+            OnePick::NoRingKey(_) => Some((profile, AloneAsks::RingKey)),
             OnePick::No(_) => None,
         }
     }
 
     /// The picker of the assignment `random`: a sessions rule of that
     /// assignment places a request by its pick ([`Self::place`]), and the
-    /// one pick of a request with no key at a place of such a rule is its
-    /// draws ([`Self::alone_for`]).
+    /// one pick of a request with no key is its draws, at a place of such
+    /// a rule and at a place of a hash ring keyed by a key's own text
+    /// ([`Self::alone_for`]).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn random_assignment(&self) -> &dyn super::Picker {
@@ -386,16 +417,19 @@ impl Engine {
     /// its shadow, else a fact of the request in its `match`. `None` where
     /// nothing does. [`Self::place_for`] and
     /// [`Self::not_alone`] answer by it. A place one pick decides for a
-    /// request with no key alone ([`OnePick::NoKey`]) is not picked so by
-    /// a caller of theirs, which cannot say whether a request states one:
-    /// the picker that leaves the placement to the rule is named.
+    /// request with no key alone ([`OnePick::NoKey`],
+    /// [`OnePick::NoRingKey`]) is not picked so by a caller of theirs,
+    /// which cannot say whether a request states one: the picker that
+    /// leaves the placement to the rule is named, or the ring's scorer.
     ///
     /// A stage is named ahead of the binding, so a place that named a
     /// stage before the binding was asked names the same stage.
     fn in_the_way(&self, place: Named<'_>) -> Option<InTheWay> {
         match self.one_pick(place) {
             OnePick::Every => None,
-            OnePick::NoKey(in_the_way) | OnePick::No(in_the_way) => Some(in_the_way),
+            OnePick::NoKey(in_the_way)
+            | OnePick::NoRingKey(in_the_way)
+            | OnePick::No(in_the_way) => Some(in_the_way),
         }
     }
 
@@ -414,15 +448,27 @@ impl Engine {
     /// rule is still one pick's: the rule pins nothing for it, and its
     /// assignment draws a worker among the ones the filters keep, which
     /// are the filters one pick holds.
+    ///
+    /// A profile whose one scorer is the hash ring keyed by a key's own
+    /// text, under the picker that takes the best score, asks more of
+    /// every request by that scorer. The validator marks that one shape
+    /// ([`Self::places_by_key`]). Where nothing else of the place asks
+    /// more ([`Self::keyed_by_its_ring_alone`]), a request that states no
+    /// key the ring places by is one pick's too: the ring ranks no row
+    /// for it, and the picker draws a worker among the ones the filters
+    /// keep.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
+            let marks = self.marks.get(usize::from(place.index));
             let by_assignment = matches!(stage, InTheWay::Picker(_))
-                && self
-                    .marks
-                    .get(usize::from(place.index))
-                    .is_some_and(|marks| marks.0 == Marks::BY_ASSIGNMENT);
-            return if by_assignment && self.assigned_at_random(place) {
-                OnePick::NoKey(stage)
+                && marks.is_some_and(|marks| marks.0 == Marks::BY_ASSIGNMENT);
+            if by_assignment && self.assigned_at_random(place) {
+                return OnePick::NoKey(stage);
+            }
+            let by_ring =
+                matches!(stage, InTheWay::Scorer(_)) && marks.is_some_and(|marks| marks.keyed());
+            return if by_ring && self.keyed_by_its_ring_alone(place) {
+                OnePick::NoRingKey(stage)
             } else {
                 OnePick::No(stage)
             };
@@ -458,6 +504,25 @@ impl Engine {
             .as_ref()
             .is_some_and(|rule| rule.assignment == Assignment::Random);
         binding.plan == Plan::Single && random && !self.shadowed(place)
+    }
+
+    /// Whether the binding of `place` leaves a request with no key to the
+    /// profile's stages and asks nothing beside them: the single plan, no
+    /// sessions rule and no shadow. A sessions rule places such a request
+    /// by its assignment, and a shadow runs beside a whole decision: one
+    /// pick does neither. The profile is the one the validator marked as
+    /// the ring's alone, and a scope a stage of it opens is opened by a
+    /// whole decision: a profile that holds one is not picked so.
+    fn keyed_by_its_ring_alone(&self, place: Named<'_>) -> bool {
+        let binding = place.binding;
+        let scoped = self
+            .marks
+            .get(usize::from(place.index))
+            .is_none_or(|marks| marks.scoped());
+        binding.plan == Plan::Single
+            && binding.sessions.is_none()
+            && !scoped
+            && !self.shadowed(place)
     }
 
     /// Whether a decision of `place` asks its binding's shadow: a single's

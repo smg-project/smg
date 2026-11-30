@@ -127,6 +127,22 @@ impl<'a> DerivedKeys<'a> {
             ring_position,
         }
     }
+
+    /// The keys of a request that carries no routing key, by `client`,
+    /// its client's value as [`KeySources::client`] answered it: none for
+    /// a request that carries neither. `place` is asked where that
+    /// value's text stands on the ring the request's caller lends, and is
+    /// not asked for a request with no such value.
+    pub(crate) fn of_client(
+        client: Option<&'a str>,
+        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
+    ) -> Self {
+        Self {
+            session: None,
+            client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
+            ring_position: client.and_then(|value| place(value, None)),
+        }
+    }
 }
 
 impl KeySources {
@@ -282,8 +298,12 @@ impl KeySources {
     }
 
     /// The value [`Self::derive_client`] takes the client's key of, where
-    /// it can be handed: visible ASCII, and so text.
-    fn client<'a>(&self, header: &impl Fn(&str) -> Option<&'a [u8]>) -> Option<&'a str> {
+    /// it can be handed: visible ASCII, and so text. A maker that is
+    /// asked ahead of its request's making whether the request states a
+    /// client's value asks it here, and keeps what it was answered for
+    /// that making ([`DerivedKeys::of_client`]): the one rule says the
+    /// value both times.
+    pub(crate) fn client<'a>(&self, header: &impl Fn(&str) -> Option<&'a [u8]>) -> Option<&'a str> {
         let mut clients = self.sources.iter().filter(|source| source.client);
         text(clients.find_map(|source| header(source.header?))?)
     }
@@ -360,14 +380,7 @@ impl KeySources {
     ) -> DerivedKeys<'a> {
         match session {
             Some((key, text)) => DerivedKeys::keyed(key, place(text, Some(key.source))),
-            None => {
-                let client = self.client(&header);
-                DerivedKeys {
-                    session: None,
-                    client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
-                    ring_position: client.and_then(|value| place(value, None)),
-                }
-            }
+            None => DerivedKeys::of_client(self.client(&header), place),
         }
     }
 }

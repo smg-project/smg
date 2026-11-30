@@ -80,6 +80,8 @@ mod profiles;
 mod request_match;
 mod vetoed;
 
+#[cfg(feature = "in-process")]
+pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};

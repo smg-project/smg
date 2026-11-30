@@ -20,7 +20,13 @@
 //! for it. There the request's maker is asked one word ahead of the pick,
 //! with the document: whether the request states a key
 //! ([`RequestMaker::states_session_key`]). A request that states one, and
-//! one whose maker does not say, is made and decided as before. The pick
+//! one whose maker does not say, is made and decided as before. A place
+//! whose one scorer is the hash ring keyed by a key's own text is decided
+//! so as well, for a request that states no key the ring places by: the
+//! ring ranks no row for it, and its picker draws a worker for it. There
+//! the maker is asked that word and, behind a request that states no
+//! session's key, one more: whether it states a client's value
+//! ([`RequestMaker::states_client_key`]). The pick
 //! is the `random` picker's draws of the calling thread's own over the
 //! list ([`Loaded::pick_assigned`]): a draw that lands on a worker that is
 //! not eligible is made again, and draws that all do leave the request to
@@ -87,7 +93,7 @@ use crate::{
         decision::{Decision, Shed, ShedReason, Trace, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{Engine, RowTest},
+        framework::{AloneAsks, Engine, RowTest},
         lease_events,
         records::{self, PoolRecords},
         sticky_sessions::SessionVerdict,
@@ -161,10 +167,15 @@ pub(super) use crate::engine::decision::PLACES;
 /// decides a request with no key ([`Engine::alone_for`]) it is the draws
 /// of that assignment ([`Loaded::pick_assigned`]), for a request whose maker
 /// says it states no key of the rule
-/// ([`RequestMaker::states_session_key`]): the maker is asked there and
-/// nowhere else, with the document, and a request that states a key is
-/// made and decided by its rule, as before. Draws that all land on
-/// workers that are not eligible answer `None` too.
+/// ([`RequestMaker::states_session_key`]): a request that states a key is
+/// made and decided by its rule, as before. At a place whose hash ring
+/// ranks no row for a request with no key it is the same draws, for a
+/// request whose maker says it states no session's key and then no
+/// client's value ([`RequestMaker::states_client_key`]): a request that
+/// states either is made and placed by the ring, as before. The maker is
+/// asked at those two kinds of place and nowhere else, with the document.
+/// Draws that all land on workers that are not eligible answer `None`
+/// too.
 ///
 /// Where the rule finds no eligible worker, the turn a rotation took of the
 /// list is handed back, under a profile whose whole decision draws the
@@ -193,17 +204,25 @@ pub(super) fn alone(
         return None;
     }
     let spec = &own.document.spec;
-    let (profile, no_key_alone) = members.alone(spec, maker.model())?;
+    let (profile, asks) = members.alone(spec, maker.model())?;
     let eligible = |state: RoutingState| state.eligible();
-    let position = if no_key_alone {
+    let position = match asks {
+        AloneAsks::Nothing => own.pick_ahead(profile, members, eligible)?,
         // The rule's assignment decides a request with no key, and the
         // rule itself one that states a key: the maker says which this is.
-        if maker.states_session_key(spec) {
-            return None;
+        // The ring ranks no row for a request that states no key it
+        // places by, a session's or else a client's: the client's value is
+        // asked for behind a request that states no session's key.
+        //
+        // Both places end in one call of the draws. Two calls of them
+        // stand out of line, 19 instructions a pick.
+        AloneAsks::SessionKey | AloneAsks::RingKey => {
+            let by_client = asks == AloneAsks::RingKey;
+            if maker.states_session_key(spec) || (by_client && maker.states_client_key(spec)) {
+                return None;
+            }
+            own.pick_assigned(members, eligible)?
         }
-        own.pick_assigned(members, eligible)?
-    } else {
-        own.pick_ahead(profile, members, eligible)?
     };
     Some(AlonePick {
         place: u32::try_from(position).ok()?,

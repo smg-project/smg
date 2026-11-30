@@ -355,3 +355,35 @@ fn the_keys_behind_a_handed_routing_key_read_its_sources_no_second_time() {
         assert_eq!((behind, reads.get()), (whole, read), "{rid:?}");
     }
 }
+
+/// The keys behind a client's value that is handed are the keys one read
+/// of the sources derives for a request with no routing key. The value
+/// handed is the one the client's key is taken of: the first client source
+/// the request carries, and none where that value is empty or no visible
+/// text, with no source read behind it.
+#[test]
+fn the_keys_of_a_handed_clients_value_are_the_keys_one_read_derives() {
+    let sources = sources(
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"header":"x-forwarded-for","client":true},{"header":"cookie","client":true}]}"#,
+    );
+    let stands = |text: &str, _: Option<KeySource<'_>>| Some(fingerprint(text.as_bytes()));
+    let both: [(&str, &[u8]); 2] = [("cookie", b"session=abc"), ("x-forwarded-for", b"10.0.0.1")];
+    let empty: [(&str, &[u8]); 2] = [("cookie", b"session=abc"), ("x-forwarded-for", b"")];
+    let hidden: [(&str, &[u8]); 1] = [("x-forwarded-for", &[0xFF, 0xFE])];
+    let requests = [
+        (&both[..], Some("10.0.0.1")),
+        (&both[..1], Some("session=abc")),
+        (&empty[..], None),
+        (&hidden[..], None),
+        (&[][..], None),
+    ];
+    for (headers, value) in requests {
+        let header = request(headers);
+        let client = sources.client(&header);
+        assert_eq!(client, value);
+        let whole = sources.derive_keys_by(request(headers), None, stands);
+        assert_eq!(DerivedKeys::of_client(client, stands), whole);
+        assert_eq!(whole.client_key, sources.derive_client(request(headers)));
+        assert_eq!(whole.client_key != 0, value.is_some());
+    }
+}

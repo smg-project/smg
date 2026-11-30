@@ -136,12 +136,15 @@ pub trait RequestMaker {
     /// An engine that decides over its host's lists asks this ahead of
     /// [`RequestMaker::make`], with the document, for a plain single
     /// request of a place whose sessions rule's assignment decides a
-    /// request with no key by one pick, and nowhere else. A request that
-    /// states no key is then decided by that pick where the pick finds its
-    /// worker, with none made, as a plain request of a place one pick of a
-    /// picker decides is: a pick that finds none leaves the request to its
-    /// whole decision, which makes it. One that states a key, and one whose
-    /// maker does not say, is made and decided as before.
+    /// request with no key by one pick. It asks it of a place whose one
+    /// scorer is the hash ring keyed by a key's own text too
+    /// ([`RequestMaker::states_client_key`]), and nowhere else. A request
+    /// that states no key is then decided by that pick where the pick
+    /// finds its worker, with none made, as a plain request of a place one
+    /// pick of a picker decides is: a pick that finds none leaves the
+    /// request to its whole decision, which makes it. One that states a
+    /// key, and one whose maker does not say, is made and decided as
+    /// before.
     ///
     /// The answer is the making's own. A maker that reads the key of the
     /// document's sources answers by the rule that derives it
@@ -149,6 +152,34 @@ pub trait RequestMaker {
     /// request answered `false` here and made with a key would have
     /// stepped past its pin.
     fn states_session_key(&self, spec: &AppliedSpec) -> bool {
+        let _ = spec;
+        true
+    }
+
+    /// Whether the request states a client's value, as the request made
+    /// would state it
+    /// ([`RequestFacts::client_key`](super::view::RequestFacts::client_key)):
+    /// what a hash ring places a request by where it states no session's
+    /// key. `true` from a maker that does not say: its request may state
+    /// one.
+    ///
+    /// An engine that decides over its host's lists asks this ahead of
+    /// [`RequestMaker::make`], with the document, for a plain single
+    /// request of a place whose one scorer is the hash ring keyed by a
+    /// key's own text, behind a [`RequestMaker::states_session_key`] that
+    /// said the request states none, and nowhere else. The ring ranks no
+    /// row for a request that states neither, and its picker draws such a
+    /// request a worker among the ones the filters keep. So that request
+    /// is decided by one pick where the pick finds its worker, with none
+    /// made. One that states either value, and one whose maker does not
+    /// say, is made and placed by the ring as before.
+    ///
+    /// The answer is the making's own. A maker that reads the value of the
+    /// document's sources answers by the rule that derives it
+    /// ([`KeySources::derive_client`](crate::document::KeySources::derive_client)):
+    /// a request answered `false` here and made with a client's key would
+    /// have left the worker the ring places it on.
+    fn states_client_key(&self, spec: &AppliedSpec) -> bool {
         let _ = spec;
         true
     }
@@ -361,6 +392,11 @@ impl RequestMaker for Request<'_> {
     // The request is made: its facts state the key or none.
     fn states_session_key(&self, _: &AppliedSpec) -> bool {
         !self.facts.session_key.is_none()
+    }
+
+    // And its client's key or none.
+    fn states_client_key(&self, _: &AppliedSpec) -> bool {
+        self.facts.client_key != 0
     }
 
     fn prompt_chars(&self) -> u32 {

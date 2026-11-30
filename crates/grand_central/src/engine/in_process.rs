@@ -108,7 +108,8 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord, ShadowRows,
+        release, AloneAsks, AloneProfile, Engine, Issuing, NotAlone, Picker, Place, PoolWord,
+        ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -302,9 +303,9 @@ impl LendsLists for Request<'_> {}
 type ShadowWord = (u32, ShadowRows);
 
 /// The document's word of the single place of a list's model
-/// ([`Engine::alone_for`]): the profile one pick decides it by, and whether
-/// that pick is a request's with no key alone.
-type AloneWord = (AloneProfile, bool);
+/// ([`Engine::alone_for`]): the profile one pick decides it by, and what
+/// the short path asks a request's maker ahead of that pick.
+type AloneWord = (AloneProfile, AloneAsks);
 
 /// One pool of one model as the engine keeps it: the gateway's shared list
 /// of worker objects and the pool's own word.
@@ -416,14 +417,16 @@ impl PoolMembers {
     }
 
     /// The profile one pick decides a single request of `model` by over
-    /// this list, and whether that pick is a request's with no key alone
-    /// ([`Engine::alone_for`]). The pick is every such request's under a
-    /// binding that states no sessions rule and names no shadow
-    /// ([`Place::Alone`]), and a request's with no key under a sessions
-    /// rule whose assignment makes that pick. `None` where the place's
-    /// decision asks more than one pick. Found once a list, for the model
-    /// of its first request: a gateway's list is one model's. Another
-    /// model's request is answered by the document at its call.
+    /// this list, and what the short path asks the request's maker ahead
+    /// of that pick ([`Engine::alone_for`]). The pick is every such
+    /// request's under a binding that states no sessions rule and names no
+    /// shadow ([`Place::Alone`]). It is a request's with no key under a
+    /// sessions rule whose assignment makes that pick, and under a hash
+    /// ring keyed by a key's own text, which ranks no row for it. `None`
+    /// where the place's decision asks more than one pick. Found once a
+    /// list, for the model of its first request: a gateway's list is one
+    /// model's. Another model's request is answered by the document at its
+    /// call.
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
         let find = || spec.engine().alone_for(model, Phase::Single);
         let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
@@ -922,8 +925,9 @@ impl Loaded<'_, '_> {
     }
 
     /// The draws of the assignment `random` over `members`, ahead of a
-    /// whole decision: the short path of a request with no key at a place
-    /// whose sessions rule's assignment decides it ([`single::alone`]). The
+    /// whole decision: the short path of a request with no key, at a place
+    /// whose sessions rule's assignment decides it and at a place whose
+    /// hash ring ranks no row for it ([`single::alone`]). The
     /// draws are the `random` picker's own, of the calling thread's
     /// sequence ([`Picker::pick_alone`]): a place of the list, drawn again
     /// while its worker's read does not pass `admits`, as many draws as the
