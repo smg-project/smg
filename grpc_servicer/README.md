@@ -43,7 +43,7 @@ SGLang with `pyzmq>=25.0.0` and `msgspec>=0.18.0`).
 Use `thinking_token_budget` or `custom_params.thinking_budget` on
 `POST /v1/chat/completions` to limit reasoning within a generated answer.
 Zero is an explicit budget. Reasoning mode and the total output token limit
-are controlled separately. For every backend, SMG reads `thinking_token_budget`
+are controlled separately. When SMG decodes the request, it reads `thinking_token_budget`
 first, in either JSON key order. It reads the nested field only when the
 top-level value is missing or null. An invalid effective budget returns HTTP 400.
 
@@ -58,9 +58,12 @@ top-level value is missing or null. An invalid effective budget returns HTTP 400
 **HTTP workers.** SGLang reads `custom_params.thinking_budget`. vLLM and
 TensorRT-LLM read `thinking_token_budget`. SMG uses its typed chat request
 path to send the selected worker its native field and preserve other
-`custom_params` entries. It buffers the full chat request body before
-contacting the worker. Clients can still stream the response with
-`stream: true`. For unknown runtimes and external providers, SMG keeps
+`custom_params` entries. It reads plain JSON and single-gzip uploads before
+contacting the worker. On a regular HTTP route eligible for streaming the
+request body, other content codings such as Brotli pass through with their
+original bytes and `Content-Encoding`. Use the worker's native budget field
+in that case. Clients can still stream the response with `stream: true`.
+For decoded requests to unknown runtimes and external providers, SMG keeps
 a single budget under the name the client used. If the client sends both
 names with a non-null top-level value, SMG sends that value under both
 names. A request with only null budget values uses the worker default.

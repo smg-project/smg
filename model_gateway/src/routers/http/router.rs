@@ -11,7 +11,10 @@ use std::{
 use axum::{
     body::{to_bytes, Body},
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{
+        header::{CONTENT_ENCODING, CONTENT_TYPE},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
     response::{IntoResponse, Response},
     Json,
 };
@@ -1913,6 +1916,10 @@ impl Router {
             .post(&endpoint_url)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(reqwest::Body::wrap_stream(capped));
+        // The worker receives the original bytes, including any content coding.
+        for coding in headers.get_all(CONTENT_ENCODING) {
+            request_builder = request_builder.header(CONTENT_ENCODING, coding);
+        }
         request_builder = header_utils::apply_forwarded_request_headers(
             request_builder,
             Some(headers),
@@ -3055,9 +3062,11 @@ where
                 return Either::Left(self.inner.call(req));
             }
         };
-        // Either spelling of the thinking budget can appear in the last frame.
-        // Let the typed chat handler validate the winner before contacting a worker.
-        if route == "/v1/chat/completions" {
+        // A plain chat can carry a budget in its last frame. The streaming path
+        // already hands gzip to the extractor and forwards other codings unchanged.
+        if route == "/v1/chat/completions"
+            && openai_protocol::validated::undecodable_content_encoding(&req).is_none()
+        {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, "chat_validation");
             return Either::Left(self.inner.call(req));
         }
