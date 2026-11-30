@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{found::facts, object::row_status, objects::RowRevision};
+use super::{found::facts, membership_writer::RowRevision, object::row_status};
 use crate::{
     engine::{demands::DemandFacts, view::WireModes},
     store::{
@@ -35,14 +35,14 @@ use crate::{
 /// | `engine_kind` | the runtime the worker crate reads the name as | a name that crate does not know, and a known name as it was written |
 /// | `health` | its checks in whole seconds, off where its host cannot dial the worker | a part of a second, and the policy of a row built with its checks off |
 /// | `overload` | the thresholds its host's monitor judges by, the row's own over the host's defaults, its own alone for an external row or while the host's document switches the defaults off, or none | which of them the row stated |
-/// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none |
+/// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none with no word of the row |
 ///
 /// Ten are not carried to the object: the incarnation, and the facts a
-/// decision or a collector reads of the row alone. Three of them have a
+/// decision or a collector reads of the row alone. Four of them have a
 /// place of the object's own that no row fills: its priority is unsigned,
-/// it derives its pairing facts at its build, and it reads its admission
-/// window off a label. The row's id and revision, who made it and when
-/// stand here too.
+/// it derives its pairing facts at its build, it reads its admission
+/// window off a label, and its cards state context windows of their own.
+/// The row's id and revision, who made it and when stand here too.
 ///
 /// It stays inside the crate: its readers are the crate's own, and a fact
 /// leaves it when the object gets a field that holds the fact as stated.

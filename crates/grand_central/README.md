@@ -33,7 +33,7 @@ A profile runs three steps over the workers that serve the request's model.
 2. **Score.** Each scorer rates the workers that are left from 0 to 1. Above, `least-requests` rates the worker with the fewest requests in flight highest.
 3. **Pick.** One picker chooses from the scores. A pick names the chosen worker and up to three alternates, best first.
 
-A decision that finds no worker is a *shed*: a refusal that names its reason and a stage or constraint. As a rule it names the one that stopped the decision; a pair's shed can name another. By default a single profile first tries again with the overload veto lifted, then with liveness doubts lifted. See [Decisions and refusals](REFERENCE.md#decisions-and-refusals).
+A decision that finds no worker is a *shed*: a refusal that names its reason and a stage or constraint. As a rule it names the one that stopped the decision; a pair's shed can name another. By default a single profile first tries again with the overload veto lifted, then with liveness doubts lifted. See [Decisions and refusals](docs/guarantees.md#decisions-and-refusals).
 
 A profile can weigh one scorer over another:
 
@@ -75,9 +75,9 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 | `least-requests` | The fewest requests in flight. | None |
 | `fewest-sessions` | The fewest sessions with a request in flight. | None |
 | `session-affinity` | The worker the request's session is pinned to. | None |
-| `prefix-affinity` | The deepest holders of the prompt's prefix, within its spill and pressure rules. | `threshold`, `source`, `spill` |
+| `prefix-affinity` | The deepest holders of the prompt's prefix, within its spill and pressure rules. Under `temperature`, holders drawn by depth. | `threshold`, `temperature`, `source`, `spill` |
 | `kv-pressure` | No worker. It sets the KV pressure limits that the affinity stages read. | `spread`, `ceiling` |
-| `warmup-slice` | Young or thin-cache workers, for a share of the cache misses. A single request warms nobody while the model's index holds no block. | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
+| `warmup-slice` | Young or thin-cache workers, for a share of the cache misses. Some single requests warm nobody: see [`warmup-slice`](docs/stages.md#warmup-slice). | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | The worker that owns the prompt's size range, at prefill. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |
 | `consistent-hash` | The routing key's owner on a hash ring, then its successors. | `prefix_tokens`, `bounded_load` |
 | `resident-work` | The least resident work. | `request_tokens` |
@@ -97,7 +97,7 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 | `power-of-two-count-first` | Of two random workers, the one with fewer requests in flight. | None. Needs a scorer. |
 | `passthrough` | The first worker in the host's order. | None |
 | `manual` | The worker that the binding's session rule assigns or pins. | None. Takes no scorer. |
-| `best-with-temperature` | Nothing yet. The name is reserved and the validator refuses it. | `temperature` |
+| `best-with-temperature` | A worker drawn by score under a temperature, with the request's seed. At 0 it picks as `best`. | `temperature` |
 <!-- pickers: end -->
 
 ## Run it
@@ -136,7 +136,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - Ask for a worker with `Session` and `Decide` on the gateway listener.
 - The service checks a changed policy spec before it replaces the running one.
 
-[The controller's wire test](tests/controller.rs) shows registration and the decision stream end to end. The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
+[The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end. The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
 
 ## Presets
 
@@ -153,17 +153,17 @@ A *preset* is a complete policy spec under a name. `PolicySpec::preset("least_lo
 | `prefix_hash` | Places by the routing key, else by the prompt's prefix. |
 | `manual` | Places a routing key at random once, then keeps it there. |
 | `cache_aware` | Blends cache warm-up, prefix reuse and least load. |
-| `bucket` | Groups prefill prompts by size. The standalone service refuses it. |
+| `bucket` | Groups prefill prompts by size. |
 
-Each preset has one profile, the same three filters and a binding for every model. The reference shows [each preset's spec](REFERENCE.md#presets).
+Each preset has one profile, the same three filters and a binding for every model. [Presets](docs/presets.md) shows each preset's spec.
 
 ## Extend it
 
 A host can add stages of its own in three ways:
 
-- **A Rust stage.** Implement `Filter`, `Scorer` or `Picker` and register it in the host's stage catalog. See [Register a Rust stage](REFERENCE.md#register-a-rust-stage) and the [example program](../../examples/grand-central).
-- **A WebAssembly component.** Compile a component for the `smg:policy` package and load it in the host. See [Load a WebAssembly component](REFERENCE.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit).
-- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](REFERENCE.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto).
+- **A Rust stage.** Implement `Filter`, `Scorer` or `Picker` and register it in the host's stage catalog. See [Register a Rust stage](docs/extending.md#register-a-rust-stage) and the [example program](../../examples/grand-central).
+- **A WebAssembly component.** Compile a component for the `smg:policy` package and load it in the host. See [Load a WebAssembly component](docs/extending.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit).
+- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto).
 
 ## Reference
 
@@ -171,22 +171,25 @@ A host can add stages of its own in three ways:
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
-- [Overload](docs/policy-spec.md#overload), [sessions](docs/policy-spec.md#sessions), [a request's key](docs/policy-spec.md#the-requests-key), [shadows](docs/policy-spec.md#a-shadow-profile) and [reserved fields](docs/policy-spec.md#reserved-fields)
+- [Overload](docs/policy-spec.md#overload), [sessions](docs/policy-spec.md#sessions), [a request's key](docs/policy-spec.md#the-requests-key), [shadows](docs/policy-spec.md#a-shadow-profile), [canaries](docs/policy-spec.md#a-canary-profile) and [reserved fields](docs/policy-spec.md#reserved-fields)
 - [Signals a decision can read](docs/embedding.md#signals-a-decision-can-read)
-- [Decisions and refusals](REFERENCE.md#decisions-and-refusals) and [updating a policy spec](REFERENCE.md#updating-a-document)
-- [Explain and metrics](REFERENCE.md#explain-and-metrics)
+- [Decisions and refusals](docs/guarantees.md#decisions-and-refusals) and [updating a policy spec](docs/guarantees.md#updating-a-spec)
+- [Explain and metrics](docs/metrics.md)
 - [Worker discovery](docs/service.md#worker-discovery) for the standalone service
-- [Cost and regression gates](REFERENCE.md#cost-and-regression-gates)
+- [Benchmarks and regression gates](docs/benchmarks.md)
 - [The design document](docs/design.md)
 
 ## Not built yet
 
 - An SMG gateway that asks a standalone service for its decisions.
-- A binding that matches on a tenant, a priority, a header, a prompt size or labels.
-- `canary`, `override: allowed` and `admission` on a binding.
+- A binding that matches on labels.
+- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed` or a canary.
+- Such a match beside a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
+- A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
+- `admission` on a binding.
+- `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
+- A `canary` beyond a share of a `single` binding's requests: by tenants or a header, on a pair, or in the standalone service.
+- A `canary` beside a shadow on its binding, or in a spec that matches on a prompt size, a header, a tenant or a priority.
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
-- The `bucket` scorer in the standalone service. The library runs it.
-- The `best-with-temperature` picker.
-- Worker discovery in the stock image.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

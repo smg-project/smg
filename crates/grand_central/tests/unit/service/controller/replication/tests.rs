@@ -22,10 +22,7 @@ use crate::{
         replication,
     },
     stages::registry,
-    store::{
-        LeadWord, LeasesStore, MembershipChange, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
-        WorkersStore,
-    },
+    store::{LeadWord, MembershipChange, Registrant, WorkerFacts, WorkerRow, WorkerStatus},
     worker_host::tests::stand,
 };
 
@@ -181,6 +178,7 @@ impl Leader {
             standby: STANDBY.to_owned(),
             restore: Restore::No,
             restored: None,
+            said: Arc::default(),
         }
     }
 
@@ -484,6 +482,43 @@ fn a_hello_above_the_leaders_term_says_its_term_to_the_election() {
     let far = term + FLOOR_BELIEVED + 1;
     assert_eq!(joins(&says(held, far)), refusal(far));
     assert!(said.terms().is_empty());
+}
+
+/// A hello at the last believed term, the leader's term and the whole
+/// believed range above it, is refused in the same words and says its term
+/// to the election: the range holds its last term. It is the first hello to
+/// say that term here: a floor as high as one said already is not said
+/// again.
+#[test]
+fn a_hello_at_the_last_believed_term_says_its_term_to_the_election() {
+    let leader = Leader::leading();
+    leader.writes(2);
+    let replication = leader.replication();
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+    let held = leader.log.head();
+    let term = leader.term;
+    let last = term + FLOOR_BELIEVED;
+    let hello = proto::ReplicaHello {
+        replica_id: STANDBY.to_owned(),
+        last_applied_seq: held.seq,
+        term_seen: last,
+        max_backlog: 0,
+        last_applied_term: held.term,
+    };
+    let refused = replication
+        .joins(&floors, term, STANDBY, &hello, leader.at)
+        .map(|_| ())
+        .map_err(|status| (status.code(), status.message().to_owned()));
+    assert_eq!(
+        refused,
+        Err((
+            Code::FailedPrecondition,
+            format!("the standby has seen term {last}, above this replica's {term}"),
+        ))
+    );
+    assert_eq!(said.terms(), [last]);
 }
 
 /// The word reaches the election's thread: a leader shown a hello above
@@ -1803,7 +1838,7 @@ fn a_status_entry_names_the_models_its_row_served_at_the_write() {
     let id = leader.writes(0);
     stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
     // The row's models change in place, and its object moves again.
-    let stood = WorkersStore::get(leader.store.as_ref(), id).expect("the row");
+    let stood = leader.store.row(id).expect("the row");
     let mut wider = stood.facts;
     wider.models.push("n".to_owned());
     assert_eq!(leader.registers(wider), id, "a change in place");
@@ -1823,4 +1858,147 @@ fn a_status_entry_names_the_models_its_row_served_at_the_write() {
         (WorkerStatus::NotReady, vec![m, n]),
     ];
     assert_eq!(statuses.collect::<Vec<_>>(), told);
+}
+
+/// A wait no case of these runs out by itself.
+const FIVE_SECONDS: Duration = Duration::from_secs(5);
+
+/// The wait of a `StepDown` is met by the standby of a stream that stands
+/// and said it holds the head: by a hello at a place the log held, or by
+/// an acknowledgement. A place sent and not acknowledged meets nothing,
+/// and neither does a standby that said so and left.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let replication = leader.replication();
+    let (term, wait, at_once) = (leader.term, Duration::from_millis(200), Duration::ZERO);
+    // No stream stands: the wait runs its whole length.
+    let begun = tokio::time::Instant::now();
+    assert!(!replication.synced_standby(term, wait).await);
+    assert_eq!(begun.elapsed(), wait);
+
+    // A standby that joins at the start is sent the log, and has said
+    // nothing of it yet.
+    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let head = leader.log.head();
+    assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
+    assert_eq!(feed.place, head);
+    assert!(!replication.synced_standby(term, wait).await);
+    // Its acknowledgement of the head meets the wait at once.
+    feed.ack(head.seq);
+    let begun = tokio::time::Instant::now();
+    assert!(replication.synced_standby(term, wait).await);
+    assert_eq!(begun.elapsed(), Duration::ZERO);
+    // A standby that said so and left is no standby here.
+    drop(feed);
+    assert!(!replication.synced_standby(term, wait).await);
+
+    // A hello at the head, a place the log holds, is that standby's word.
+    let feed = Feed::join(&replication, STANDBY, leader.term, head, 0, leader.at);
+    assert!(replication.synced_standby(term, at_once).await);
+    drop(feed);
+
+    // A standby the log does not continue is restored. The snapshot sent
+    // is not its word: its acknowledgement of the snapshot's place is.
+    let lost = past_the_head(&leader);
+    let mut feed = Feed::join(&replication, STANDBY, leader.term, lost, 0, leader.at);
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
+    let rows = batch(feed.look(leader.at));
+    assert!(rows.snapshot.is_some_and(|part| part.last));
+    assert_eq!((feed.place, feed.acked), (head, head.seq));
+    assert!(!replication.synced_standby(term, at_once).await);
+    feed.ack(head.seq);
+    assert!(replication.synced_standby(term, at_once).await);
+}
+
+/// The wait reads the head once, at its start: a write of the wait's own
+/// time is not waited for.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_synced_standby_reads_the_head_once() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let replication = leader.replication();
+    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let head = leader.log.head();
+    assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
+    let mut waiting = JoinSet::new();
+    waiting.spawn({
+        let (replication, term, wait) = (replication.clone(), leader.term, FIVE_SECONDS);
+        async move { replication.synced_standby(term, wait).await }
+    });
+    // The wait began and read the head: a write lands behind it.
+    tokio::task::yield_now().await;
+    Journal::generation(&*leader.log, None, 9);
+    assert!(leader.log.head().seq > head.seq);
+    feed.ack(head.seq);
+    let met = waiting.join_next().await.expect("the wait's task");
+    assert!(met.expect("the wait"));
+}
+
+/// A log no standby can follow waits for none.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_synced_standby_is_over_at_once_where_no_standby_can_follow() {
+    let leader = Leader::over(journaled_from(&LeasePlace::Process, 0));
+    leader.store.set_term(leader.term);
+    let begun = tokio::time::Instant::now();
+    let (replication, term) = (leader.replication(), leader.term);
+    assert!(!replication.synced_standby(term, FIVE_SECONDS).await);
+    assert_eq!(begun.elapsed(), Duration::ZERO);
+}
+
+/// A stream that no poll has ended outlives its replica's lead. The log is
+/// restored at a lower place under a later leader, and leads again from
+/// there: the place that stream's standby acknowledged under the earlier
+/// term meets no wait of the later one.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_synced_standby_reads_no_stream_of_an_earlier_term() {
+    let leader = Leader::leading();
+    leader.writes(3);
+    let replication = leader.replication();
+    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let old = leader.log.head();
+    assert_eq!(batch(feed.look(leader.at)).head_seq, old.seq);
+    feed.ack(old.seq);
+    let at_once = Duration::ZERO;
+    assert!(replication.synced_standby(leader.term, at_once).await);
+
+    // A later leader's snapshot stands at a lower place, and this replica
+    // takes the term after it: its head is under the old stream's mark.
+    let restored = Position {
+        seq: 2,
+        term: leader.term + 1,
+    };
+    leader.log.restart(restored).expect("a later term's place");
+    leader.store.set_term(leader.term + 2);
+    let head = leader.log.head();
+    assert_eq!(head.term, leader.term + 2);
+    assert!(
+        head.seq < old.seq,
+        "{head:?} under the old stream's {old:?}"
+    );
+    assert!(!replication.synced_standby(head.term, at_once).await);
+    drop(feed);
+}
+
+/// The wait ends with the lead: a replica whose fence no longer says it
+/// leads the term has nothing to hand over, and holds no call to the
+/// wait's bound.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_synced_standby_ends_unmet_where_the_lead_is_over() {
+    let mut leader = Leader::leading();
+    let replication = leader.replication();
+    let begun = tokio::time::Instant::now();
+    let mut waiting = JoinSet::new();
+    waiting.spawn({
+        let (replication, term, wait) = (replication.clone(), leader.term, FIVE_SECONDS);
+        async move { replication.synced_standby(term, wait).await }
+    });
+    // The wait took its first look, and sleeps to its next.
+    tokio::task::yield_now().await;
+    let released = leader.elector.step_down(None, Instant::now());
+    assert!(released.expect("the release"));
+    let met = waiting.join_next().await.expect("the wait's task");
+    assert!(!met.expect("the wait"));
+    assert!(begun.elapsed() <= IDLE, "{:?}", begun.elapsed());
 }

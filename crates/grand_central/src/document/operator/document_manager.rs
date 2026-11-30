@@ -186,6 +186,18 @@ pub(crate) enum Line {
     /// None: the document is a rollback's and runs under the next number,
     /// whatever its bytes write. The standing document again is no change.
     Rollback,
+    /// None: the document is a controller's push to a host that runs an
+    /// engine of its own, and runs under that engine's next number,
+    /// whatever its bytes write: a controller's number starts again with
+    /// its process. The standing document again is no change.
+    #[cfg_attr(
+        not(feature = "client"),
+        expect(
+            dead_code,
+            reason = "Only a host under a controller reads a pushed document."
+        )
+    )]
+    Pushed,
     /// None: the document is a record's and runs under the number the
     /// record states, whatever its bytes write: a spec store's file by its
     /// name, a leader's generation by its event. A record above the
@@ -214,12 +226,24 @@ fn digested(document: &[u8], format: Format) -> Result<(PolicySpec, Digest), Spe
 /// read as its source reads one (`rule`). Nothing is applied, nothing held
 /// and no lock taken.
 fn check(
+    validator: (Validate, &StageRegistry, &[&str]),
+    standing: (u64, Option<Digest>),
+    document: &[u8],
+    format: Format,
+    rule: Line,
+) -> Result<Checked, SpecRejected> {
+    check_keeping(validator, standing, document, format, rule).map(|(checked, _)| checked)
+}
+
+/// [`check`], with the document as read beside what the pass found, under
+/// the number the pass gave it: for a caller that hands the document on.
+fn check_keeping(
     (validate, catalog, denied_headers): (Validate, &StageRegistry, &[&str]),
     (standing, standing_digest): (u64, Option<Digest>),
     document: &[u8],
     format: Format,
     rule: Line,
-) -> Result<Checked, SpecRejected> {
+) -> Result<(Checked, PolicySpec), SpecRejected> {
     let (mut spec, digest) = digested(document, format)?;
     let minted = standing.saturating_add(1);
     let line = match rule {
@@ -228,7 +252,7 @@ fn check(
             spec.generation = number;
             0
         }
-        Line::Rollback => {
+        Line::Rollback | Line::Pushed => {
             spec.generation = minted;
             0
         }
@@ -259,11 +283,12 @@ fn check(
     if !recorded_above && (line == 0 || line == standing) {
         if standing_digest == Some(digest) {
             // The standing generation's document again, or in another form.
-            return Ok(Checked {
+            let again = Checked {
                 digest,
                 line,
                 next: None,
-            });
+            };
+            return Ok((again, spec));
         }
         if let (true, Some(standing_digest)) = (line != 0, standing_digest) {
             return Err(SpecRejected::ChangedUnderItsLine {
@@ -273,11 +298,12 @@ fn check(
             });
         }
     }
-    Ok(Checked {
+    let checked = Checked {
         digest,
         line,
         next: Some(next),
-    })
+    };
+    Ok((checked, spec))
 }
 
 /// The rule of the store's entry in its own words: a number at or under
@@ -368,6 +394,30 @@ pub fn dry_run_against(
     dry_run_with(standing, expected, |stands| {
         holding(|| check(validator, stands, document, format, Line::Claim))
     })
+}
+
+/// The pass of a document its controller pushed to a host that runs a
+/// document and keeps no store for it, as [`dry_run_against`] names that
+/// host's generation, stages and denied header names. The document runs
+/// under the next number of the host's own ([`Line::Pushed`]), and one
+/// whose digest is the standing one's is no change. The pass runs with its
+/// fault held. Nothing is applied, held or counted. It answers the
+/// generation the document validated into, none where it is the standing
+/// document again, and the document as read under its number.
+#[cfg(feature = "client")]
+pub(crate) fn pushed_against(
+    standing: &AppliedSpec,
+    stages: &StageRegistry,
+    denied_headers: &[&str],
+    document: &[u8],
+    format: Format,
+) -> Result<(Option<AppliedSpec>, PolicySpec), SpecRejected> {
+    let validator: (Validate, &StageRegistry, &[&str]) =
+        (AppliedSpec::validate_digested, stages, denied_headers);
+    let stands = (standing.generation(), standing.digest());
+    let (checked, read) =
+        holding(|| check_keeping(validator, stands, document, format, Line::Pushed))?;
+    Ok((checked.next, read))
 }
 
 /// A source with no further admission uses the store's own publication.
@@ -634,8 +684,8 @@ impl DocumentManager {
     /// The whole step holds the apply lock, as an apply does. A spec store
     /// bound here refuses the source as a second one. Then `admit` runs the
     /// caller's pass against the generation that stands. Where it admits
-    /// and no generation stands, the store is marked as awaiting its
-    /// document.
+    /// and no generation stands, the store keeps its unbound start, under
+    /// which a controller makes no decision.
     #[cfg(feature = "controller")]
     pub(crate) fn admit_deferred(
         &self,
@@ -645,14 +695,7 @@ impl DocumentManager {
         if applying.is_some() {
             return Err(SpecRejected::SecondSource);
         }
-        let standing = self.standing();
-        admit(standing)?;
-        // Until the document lands a request is no decision: the unbound
-        // start says so, where the start of a store with no source sheds
-        // by the binding.
-        if standing.0 == 0 {
-            self.store.snapshot().spec().mark_document_awaited();
-        }
+        admit(self.standing())?;
         drop(applying);
         Ok(())
     }

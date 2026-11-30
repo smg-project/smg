@@ -12,7 +12,7 @@ use crate::{
     engine::{
         decision::{
             Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, MAX_TARGETS, TRACE_TOP,
+            Trace, BINDING, CONTROLLER, MAX_TARGETS, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -111,7 +111,8 @@ pub(crate) fn request(
             subset_hint: constraints.subset_hint,
         }),
         again: false,
-        // No link asks its decode later: the controller issues both sides.
+        // A frame made here alone asks both sides at once. The placing call
+        // states a later decode over it, where its request does.
         decode_later: false,
         decode_of: None,
         // An encode request's frame states its items ([`encode_request`]).
@@ -239,15 +240,19 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
 /// The stage a shed keeps off the wire. A demand's stage stays by its
 /// name, as the door in process names it, since a host answers by it: a
 /// window that holds too little is the request's fault and none of the
-/// pool's. Any other stage is named by the controller's own document, and
-/// reads `controller`. `wires` and `vision` also name the controller's own
-/// shed of a gateway's reach and of an encode request's media, as they do
-/// in process: a frame that states no demand reads them by name too.
+/// pool's. So does the name the engine declines a request under where no
+/// binding takes it ([`BINDING`]): a host answers that no retry changes
+/// it, and no stage of a document bears the name. Any other stage is
+/// named by the controller's own document, and reads `controller`. `wires`
+/// and `vision` also name the controller's own shed of a gateway's reach
+/// and of an encode request's media, as they do in process: a frame that
+/// states no demand reads them by name too.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
         .map(UnmetDemand::stage)
+        .chain([BINDING])
         .find(|kept| *kept == stage)
-        .unwrap_or("controller")
+        .unwrap_or(CONTROLLER)
 }
 
 /// The demand a host answers for behind `demand`, and none behind the
@@ -264,10 +269,34 @@ const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
     }
 }
 
+/// What the frame an answer is read for asked of a pair's decode. The
+/// leases a pick carries follow from it, so the answer is read with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asks {
+    /// Both sides at once: a pair's pick carries its two leases.
+    Whole,
+    /// The decode later (`DecideRequest.decode_later`): a pair's pick may
+    /// carry the prefill's lease alone, and its decode then stands chosen.
+    /// A controller that predates the word issues both sides.
+    Later,
+    /// The decode side of the lease under this id
+    /// (`DecideRequest.decode_of`): a pick carries that side's one lease.
+    DecodeOf(u64),
+}
+
 /// The controller's decision as the door's own record, told at `now`.
 /// A pair gives the handle a prefill and a decode to report, under the
 /// one id and dispatch span the door keeps in its prefill lease.
-pub(crate) fn decided(told: &proto::Decision, now: Instant) -> Result<DecideOutcome, Unread> {
+///
+/// The answer is read for a frame that asked `asks` of its pair's decode,
+/// with whether that decode stands chosen: the pick came under the
+/// prefill's lease alone. A pick under any other count of leases than its
+/// frame asked for cannot be read.
+pub(crate) fn decided_asking(
+    told: &proto::Decision,
+    now: Instant,
+    asks: Asks,
+) -> Result<(DecideOutcome, bool), Unread> {
     let trace = told
         .trace
         .as_ref()
@@ -299,17 +328,18 @@ pub(crate) fn decided(told: &proto::Decision, now: Instant) -> Result<DecideOutc
             trace,
         }),
     };
-    let lease = match decision.pick() {
-        Some(pick) => pick_lease(&told.leases, &pick.targets, now)?,
-        None if told.leases.is_empty() => None,
+    let (lease, later) = match decision.pick() {
+        Some(pick) => pick_lease(&told.leases, &pick.targets, now, asks)?,
+        None if told.leases.is_empty() => (None, false),
         None => return Err(unread("leases", "only a pick carries a lease")),
     };
     // A controller's file of leases holds the decode side whole.
-    Ok(DecideOutcome {
+    let decided = DecideOutcome {
         decision,
         lease,
         decode_session: Session::NONE,
-    })
+    };
+    Ok((decided, later))
 }
 
 /// Where an encode request's answer puts its items, read onto `placed`,
@@ -402,20 +432,38 @@ fn targets(told: &[proto::Target]) -> Result<Targets, Unread> {
     Ok(targets)
 }
 
-/// Checks the leases a pick carries before keeping its own side's record.
+/// Checks the leases a pick carries before keeping its own side's record,
+/// with whether a pair's decode stands chosen. A decode call's pick keeps
+/// the decode side's record, which comes under the id the call named.
 fn pick_lease(
     told: &[proto::Lease],
     targets: &Targets,
     now: Instant,
-) -> Result<Option<Leased>, Unread> {
+    asks: Asks,
+) -> Result<(Option<Leased>, bool), Unread> {
     let paired = targets.first().is_some_and(|target| target.pair.is_some());
     if targets.iter().any(|target| target.pair.is_some() != paired) {
         return Err(unread("pick.targets.pair", "mixed single and pair targets"));
     }
+    let first = !matches!(asks, Asks::DecodeOf(_));
     match (paired, told) {
-        (false, []) => Ok(None),
-        (false, [single]) => leased(single, Side::Single, targets, now).map(Some),
-        (true, [prefill, decode]) => {
+        (false, []) if first => Ok((None, false)),
+        (false, [single]) if first => {
+            let single = leased(single, Side::Single, targets, now)?;
+            Ok((Some(single), false))
+        }
+        (true, [prefill]) if asks == Asks::Later => {
+            let prefill = leased(prefill, Side::Prefill, targets, now)?;
+            Ok((Some(prefill), true))
+        }
+        (true, [decode]) if !first => {
+            let decode = leased(decode, Side::Decode, targets, now)?;
+            if asks != Asks::DecodeOf(decode.lease.id.0) {
+                return Err(unread("leases.id", "not the lease the call named"));
+            }
+            Ok((Some(decode), false))
+        }
+        (true, [prefill, decode]) if first => {
             let prefill = leased(prefill, Side::Prefill, targets, now)?;
             let decode = leased(decode, Side::Decode, targets, now)?;
             if prefill.lease.id != decode.lease.id {
@@ -427,7 +475,7 @@ fn pick_lease(
                     "pair sides must share a deadline",
                 ));
             }
-            Ok(Some(prefill))
+            Ok((Some(prefill), false))
         }
         _ => Err(unread("leases", "wrong number of leases for the pick")),
     }

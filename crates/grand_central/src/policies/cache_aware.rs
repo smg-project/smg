@@ -34,18 +34,18 @@ use crate::{
         ProfileSpec, ScoreStage, WarmupSliceParams,
     },
     engine::{
+        affinity_feed::{Feed, Walk},
         decision::Overlap,
         framework::{ScoreFront, ScoreSpread, Scorer, TieBand},
         prefix_pass::{keep_prefix_pass, take_prefix_pass, withdraw_prefix_pass, PrefixStageId},
         view::{
             blocks_within, mean_in_flight, units_within, AffinityFacts, AffinityRows, Candidate,
-            Feed, HashKind, LoadRow, Phase, RequestFacts, TreeMatch, Walk, WorkerId,
-            TEXT_BYTES_PER_TOKEN,
+            HashKind, LoadRow, Phase, RequestFacts, TreeMatch, WorkerId, TEXT_BYTES_PER_TOKEN,
         },
         warm_up::WarmUpRule,
     },
     policies::standard_filters,
-    stages::{lifecycle::Lifecycle, scorers::ReadsLoad},
+    stages::{lifecycle::Lifecycle, pickers::tempered_key, scorers::ReadsLoad},
     tracking::lease::Membership,
     Draw,
 };
@@ -455,6 +455,30 @@ fn neutral(out: &mut [f32]) -> TieBand {
     TieBand(0.0)
 }
 
+/// The prefix stage's scores over a pool none of whose rows stands over
+/// the spill gate, from what the first pass of [`PrefixAffinity::rank`]
+/// left in the slots: the ceiling for a row whose slot holds the match
+/// `best`, bit for bit, and the half for every other row. `best` is the
+/// match that takes the ceiling: the deepest, or the one a tempered stage
+/// drew, under which a holder of a deeper match scores the half. A match
+/// of zero is nobody's, whatever the slots hold: every row scores the
+/// half. Returns the count of the rows written the ceiling. No row is read:
+/// the pass walks the slots alone, every slot it is handed, so its caller
+/// hands it one slot a kept row.
+fn under_gate(out: &mut [f32], best: u32) -> u32 {
+    if best == 0 {
+        out.fill(0.5);
+        return 0;
+    }
+    let mut ceilings = 0u32;
+    for o in out.iter_mut() {
+        let deepest = o.to_bits() == best;
+        ceilings += u32::from(deepest);
+        *o = if deepest { 1.0 } else { 0.5 };
+    }
+    ceilings
+}
+
 // ---------------------------------------------------------------- prefix affinity
 
 /// The holders of the request's prefix first. A candidate's match is its
@@ -472,25 +496,107 @@ fn neutral(out: &mut [f32]) -> TieBand {
 /// rows' blocks: the share is the match's size over the request's in the
 /// tree's unit, nothing rounded to a block, and every row named holds the
 /// match alike, though it is under one block.
+///
+/// Under a temperature (`TEMPERED`) the match that takes the ceiling is
+/// drawn among the holders, as the classic policy draws under a selection
+/// temperature: a holder weighs `exp((held - deepest) / (spread *
+/// temperature))`, `spread` being the deepest match less the shallowest,
+/// and the holder drawn names the match. `held` is the match the stage
+/// ranks a holder by, in blocks: the decayed match once the decay is
+/// built, as the classic policy's effective score is. Every holder of the
+/// match drawn scores as the deepest holders do with no temperature, and
+/// the profile's load scorer orders among them. Holders of one match are
+/// one group, and the rows a tree's match named hold one match: nothing
+/// is drawn among them, nor where nobody holds anything, nor under the
+/// fleet KV gate. The draw weighs every holder of the request, as the
+/// classic policy reads each holder under its temperature: a stage that
+/// draws answers no row by row ([`Scorer::row_wise`]), so its profile
+/// takes no sample, the pool is read whole, and no draw's rows reach the
+/// stage. A stage with no temperature holds none of this: its passes are
+/// the ones it had.
 #[derive(Debug)]
-pub struct PrefixAffinity {
+pub struct PrefixAffinity<const TEMPERED: bool = false> {
     threshold: f32,
     source: AffinitySource,
     gates: Gates,
     /// The stage's own number, by which what its pass measured is told from
     /// another stage's.
     id: PrefixStageId,
+    /// The temperature of the holders' draw: read under `TEMPERED` alone.
+    temperature: f32,
 }
 
 impl PrefixAffinity {
-    /// The stage from its parameters and its profile's gates.
+    /// The stage from its parameters and its profile's gates. It draws
+    /// nothing: the deepest holders take its ceiling, whatever temperature
+    /// the parameters write ([`PrefixAffinity::tempered`]).
     pub fn new(params: &PrefixAffinityParams, gates: Gates) -> Self {
+        Self::built(params, gates)
+    }
+}
+
+impl PrefixAffinity<true> {
+    /// The stage that draws which holders take its ceiling, by the
+    /// temperature its parameters write. With none written, or none above
+    /// zero, it draws nothing.
+    pub fn tempered(params: &PrefixAffinityParams, gates: Gates) -> Self {
+        Self::built(params, gates)
+    }
+}
+
+/// The odd number a holder's id is multiplied by where a tempered stage
+/// opens the holder's own stream: ids that lie close together open streams
+/// that lie apart.
+const ID_SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
+
+impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
+    fn built(params: &PrefixAffinityParams, gates: Gates) -> Self {
         Self {
             threshold: params.threshold.unwrap_or(DEFAULT_THRESHOLD),
             source: params.source.unwrap_or_default(),
             gates,
             id: PrefixStageId::next(),
+            temperature: params.temperature.unwrap_or(0.0).max(0.0),
         }
+    }
+
+    /// The match that takes the ceiling under the stage's temperature.
+    /// `out` holds each kept row's match, bit for bit. `low` and `best`
+    /// are the shallowest and the deepest match above zero, and they
+    /// differ. Each holder is keyed by its match's term and one value of a
+    /// stream of its own, the stage's stream of the seed under the
+    /// holder's id ([`tempered_key`]): the holder of the highest key names
+    /// the match. A holder's value turns on no order the rows are asked
+    /// in.
+    #[inline(never)]
+    fn drawn(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &[f32],
+        low: u32,
+        best: u32,
+    ) -> u32 {
+        if self.temperature <= 0.0 {
+            return best;
+        }
+        let scale = (f64::from(best - low) * f64::from(self.temperature)).recip();
+        let stream = Draw::for_stage(facts.seed, "prefix-affinity").state();
+        let mut drawn = (f64::NEG_INFINITY, best);
+        for (o, &i) in out.iter().zip(kept) {
+            let matched = o.to_bits();
+            if matched == 0 {
+                continue;
+            }
+            let term = (f64::from(matched) - f64::from(best)) * scale;
+            let own = candidates[i as usize].id.0.wrapping_mul(ID_SPREAD);
+            let key = tempered_key(term, Draw::new(stream ^ own).next_u64());
+            if key > drawn.0 {
+                drawn = (key, matched);
+            }
+        }
+        drawn.1
     }
 
     /// Whether a held prefix is priced for this request: the document
@@ -536,18 +642,28 @@ impl PrefixAffinity {
         index.max(predicted)
     }
 
-    /// The stage's scores over what its two passes read of the kept rows.
-    /// `feed` says whether anybody holds anything and carries the drawn
-    /// rows' mean where the engine set one. `reads` hands the first pass
-    /// its reader: a column's is a read by index, and the rows a host
-    /// named are walked beside the kept rows. A row's entry is read once:
-    /// its match rides the row's score slot to the pass that scores, so
-    /// `out` holds a slot for every kept row. One body a feed, the
-    /// feed chosen where the body is entered. The rows of a draw are
-    /// scored by [`Self::rank_drawn`]. The count of the rows written the
-    /// ceiling comes back beside the band: the entry that says the stage's
-    /// word reads it ([`Scorer::score_front`]), and an entry that does not
-    /// carries no count.
+    /// The stage's scores over the kept rows. `feed` says whether anybody
+    /// holds anything and carries the drawn rows' mean where the engine
+    /// set one. `reads` hands the first pass its reader: a column's is a
+    /// read by index, and the rows a host named are walked beside the kept
+    /// rows. A row's entry is read once: its match rides the row's score
+    /// slot to the pass that scores, so `out` holds a slot for every kept
+    /// row. The first pass reads each row's count in flight beside its
+    /// entry: the sum is the mean's, as [`mean_in_flight`] takes it, and
+    /// the largest count is tested against the spill gate at no held
+    /// prefix, whose margin is the smallest a row is held to. Where it is
+    /// not over that gate no row is over its own, and the pool is scored
+    /// from its slots alone ([`under_gate`]). Every other pool reads its
+    /// rows' counts again: among them a pool whose most loaded row holds
+    /// the deepest prefix and stands under its own wider gate. Under a
+    /// temperature the match drawn ([`Self::drawn`]) stands for the deepest
+    /// in both: it is drawn ahead of the gate's test. One body a
+    /// feed, the feed chosen where the body is entered. The rows of a draw
+    /// are scored by [`Self::rank_drawn`].
+    /// The count of the rows written the ceiling comes back beside the
+    /// band: the entry that says the stage's word reads it
+    /// ([`Scorer::score_front`]), and an entry that does not carries no
+    /// count.
     #[inline(always)]
     fn rank<R: FnMut(u32) -> AffinityFacts>(
         &self,
@@ -560,21 +676,51 @@ impl PrefixAffinity {
     ) -> (TieBand, u32) {
         debug_assert_eq!(out.len(), kept.len(), "one score slot a kept row");
         let whole = self.gates.whole(facts);
-        let holds = !feed.is_empty();
-        // Nobody holding anything, the deepest match is zero without a
-        // pass; any other feed answers for every kept row.
+        // The kept rows' counts in flight: their sum and the largest.
+        let (mut in_flight, mut most) = (0u64, 0u32);
+        let mut count = |row: u32| {
+            let load = facts.in_flight(&candidates[row as usize]);
+            in_flight += u64::from(load);
+            most = most.max(load);
+        };
         let mut best = 0;
-        if holds {
-            // Each row's entry is read once: its match rides the row's
-            // score slot, bit for bit, to the pass that scores.
+        // The shallowest match above zero: read where the stage draws.
+        let mut low = u32::MAX;
+        if feed.is_empty() {
+            // Nobody holding anything, the deepest match is zero and no
+            // entry is read.
+            for &i in kept {
+                count(i);
+            }
+        } else {
+            // Any other feed answers for every kept row. Each row's entry
+            // is read once: its match rides the row's score slot, bit for
+            // bit, to the pass that scores.
             let mut entry = reads();
             for (o, &i) in out.iter_mut().zip(kept) {
                 let matched = self.matched(entry(i), whole);
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
+                if TEMPERED && matched > 0 {
+                    low = low.min(matched);
+                }
+                count(i);
             }
         }
-        let avg = spill_mean(feed.drawn_mean(), facts, candidates, kept);
+        // Holders of two matches or more: the one that takes the ceiling
+        // is drawn, and what follows reads it as the deepest: the price of
+        // the held prefix, and each way the pool is scored.
+        if TEMPERED && low < best {
+            best = self.drawn(facts, candidates, kept, out, low, best);
+        }
+        // The mean of the kept rows, zero over none, where no draw set one.
+        let avg = feed.drawn_mean().unwrap_or_else(|| {
+            if kept.is_empty() {
+                0.0
+            } else {
+                in_flight as f32 / kept.len() as f32
+            }
+        });
         // A decode worker prefills nothing again: its held prefix is not
         // priced.
         let held = if self.priced(facts) {
@@ -583,6 +729,13 @@ impl PrefixAffinity {
         } else {
             0.0
         };
+        // Both bounds of the gate are tests of a row's count alone, and a
+        // held prefix only widens the margin ([`Gates::margin`]): where the
+        // most loaded row is not over the gate at no held prefix, no row
+        // is over it at any.
+        if !self.gates.over(most as f32, avg, 0.0) {
+            return (TieBand(0.0), under_gate(out, best));
+        }
         let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
@@ -611,7 +764,10 @@ impl PrefixAffinity {
     /// taken once and both tested, and the score is chosen by a table. A
     /// pool read whole keeps [`Self::rank`]: its rows come in the host's
     /// order decision after decision, its tests are predicted, and this
-    /// body costs it more instructions a row.
+    /// body costs it more instructions a row. Out of line, apart from
+    /// [`Self::rank_named`]: in one function with the passes of a pool
+    /// read whole, a pass behind a draw costs more instructions.
+    #[inline(never)]
     fn rank_drawn(
         &self,
         facts: &RequestFacts<'_>,
@@ -657,11 +813,22 @@ impl PrefixAffinity {
     /// rounded to a block, as the classic policy tests a tree's match.
     /// Where it is not followed nobody holds anything. The pass that scores
     /// and the word of the pick both read here.
+    ///
+    /// A match its maker says is priced by its whole count
+    /// ([`TreeMatch::counted`]) is priced so: a head a placement map holds,
+    /// which the classic policy prices by its boundary's tokens. Such a
+    /// count is in tokens whatever the request's hash kind, so nothing
+    /// converts it.
     fn followed(&self, tree: TreeMatch, kind: HashKind) -> (u32, f32) {
         if self.source == AffinitySource::Index || !tree.clears(self.threshold) {
             return (0, 0.0);
         }
-        (tree.matched, self.gates.tokens_in_tree(tree.matched, kind))
+        let price = if tree.counted {
+            tree.matched as f32
+        } else {
+            self.gates.tokens_in_tree(tree.matched, kind)
+        };
+        (tree.matched, price)
     }
 
     /// The stage's scores over the rows a lent tree's match named, as the
@@ -705,12 +872,12 @@ impl PrefixAffinity {
         TieBand(0.0)
     }
 
-    /// The stage's scores over the rows a host named: a holder reads its
-    /// depth. The first pass walks the holders beside the kept rows where
-    /// the pool is read whole; behind a draw each row is searched once
-    /// ([`Self::rank_drawn`]). The rows of a lent tree's match do not come
-    /// here: their one caller hands them to [`Self::rank_tree`]. Out of
-    /// line: see [`Scorer::score`] of this stage.
+    /// The stage's scores over the rows a host named, the pool read whole:
+    /// a holder reads its depth, and the first pass walks the holders
+    /// beside the kept rows. The rows behind a draw and the rows of a lent
+    /// tree's match do not come here: their one caller hands them to
+    /// [`Self::rank_drawn`] and to [`Self::rank_tree`]. Out of line: see
+    /// [`Scorer::score`] of this stage.
     #[inline(never)]
     fn rank_named(
         &self,
@@ -720,11 +887,6 @@ impl PrefixAffinity {
         out: &mut [f32],
         named: AffinityRows<'_>,
     ) -> TieBand {
-        if named.drawn() {
-            // Behind a draw the rows stand in the draw's order: each is
-            // read by a search, once, and no cursor is kept.
-            return self.rank_drawn(facts, candidates, kept, out, named);
-        }
         self.rank(facts, candidates, kept, out, Feed::Named(named), || {
             let mut walk = named.walk();
             move |i: u32| walk.entry(i)
@@ -733,9 +895,9 @@ impl PrefixAffinity {
     }
 }
 
-impl Lifecycle for PrefixAffinity {}
+impl<const TEMPERED: bool> Lifecycle for PrefixAffinity<TEMPERED> {}
 
-impl Scorer for PrefixAffinity {
+impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     fn name(&self) -> &'static str {
         "prefix-affinity"
     }
@@ -752,9 +914,13 @@ impl Scorer for PrefixAffinity {
     }
 
     /// Row by row, unless the fleet's KV gate is configured: that gate
-    /// reads every row.
+    /// reads every row. Nor where the stage draws under a temperature: the
+    /// draw weighs every holder of the request, as the classic policy
+    /// reads each holder under its selection temperature, and a sample's
+    /// rows name the deepest holders alone. The profile of such a stage
+    /// takes no sample, and its pool is read whole.
     fn row_wise(&self) -> bool {
-        !self.gates.kv_configured()
+        !self.gates.kv_configured() && !(TEMPERED && self.temperature > 0.0)
     }
 
     /// A holder of the deepest match, a row under the gate, a row over it.
@@ -859,7 +1025,7 @@ impl Scorer for PrefixAffinity {
     }
 }
 
-impl ReadsLoad for PrefixAffinity {
+impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
     /// The pass counts the rows it writes the ceiling. Under the fleet's
     /// KV gate every row stands alike. The rows a host named say nothing.
     fn score_front_with(
@@ -918,8 +1084,11 @@ impl ReadsLoad for PrefixAffinity {
         if let Some(named) = facts.named_alone() {
             // The rows of a lent tree's match are scored by the match's
             // own two numbers, any other naming by what each row holds.
+            // Behind a draw the rows stand in the draw's order: each is
+            // read by a search, once, and no cursor is kept.
             return match named.tree {
                 Some(tree) => self.rank_tree(facts, candidates, kept, out, named, tree),
+                None if named.drawn() => self.rank_drawn(facts, candidates, kept, out, named),
                 None => self.rank_named(facts, candidates, kept, out, named),
             };
         }

@@ -69,7 +69,10 @@ impl Reading {
     ///
     /// The response is scanned for calls when the request declares tools or
     /// the model's provider reads calls without any (a tool the conversation
-    /// established comes back as a call), as the gateway decides it.
+    /// established comes back as a call), as the gateway decides it for a
+    /// table that reads calls only with a tool declared
+    /// (`Format::reads_calls_without_tools` answers `false`), which every
+    /// table selected here is.
     pub(crate) fn of(
         model: &str,
         tools: Option<&[Tool]>,

@@ -1,0 +1,795 @@
+//! One call for one request of a host that runs under a controller: the
+//! controller is asked over the host's link
+//! ([`InProcess::place_asked`]), and the request is placed on the host's
+//! own worker object ([`Asked::place`]). Where the controller gives no
+//! answer, the host's engine decides the request itself
+//! ([`InProcess::place`]).
+//!
+//! The call stands in two halves around its one wait. A [`PlaceRequest`]
+//! is not [`Send`], and a host's handler is: its caller states the request
+//! once for each half, between two awaits, and keeps nothing of it across
+//! the wait.
+//!
+//! - The first half makes the request under the document in force, as
+//!   [`InProcess::place`] makes it, and writes the frame of its ask. The
+//!   future it answers holds the frame and nothing of the request, sends
+//!   it, and waits for the answer no longer than its caller says.
+//! - The second half reads the answer against the request stated again,
+//!   over its lists as they stand now. A target names its worker by the id
+//!   of the worker's record, and the holder of the host's worker objects
+//!   knows the object that stands for it ([`Objects::object`]). The first
+//!   target whose object stands in the request's list, is ready, and is
+//!   admitted by the route's own rule ([`PlaceRequest::admits`]) is taken.
+//!   A pair's target holds where both its workers do, each in its own
+//!   list, and where the host's own word of the pair lets it through
+//!   ([`opens`]). An encode request's items go to the encoders the answer
+//!   names beside its pair, each the host's own object in its encoder
+//!   list ([`encoders_hold`]). The placement holds the answer's lease:
+//!   what its host says of the request goes to the controller over the
+//!   link.
+//!
+//! **One ask a call.** Where none of the answer's targets can be sent to,
+//! the answer's lease is given up as a commit that failed and the host's
+//! engine decides. A second ask would be a second wait, and no frame
+//! states the route's rule: the rule is asked of the answer's targets, here.
+//!
+//! **What the host decides itself.** A request the controller gave no
+//! answer for, whatever the cause, and one none of whose targets holds. A
+//! controller's shed and its queue are the request's answer.
+
+use std::{
+    fmt,
+    future::Future,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use smg_worker::{identity::basic::Worker, registry::Generation};
+
+use super::{picked, ready, sendable, target, Made, PlaceRequest, Unplaced};
+use crate::{
+    engine::{
+        decision::{Decision, Pick, Target},
+        decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
+        framework::{EncodeItems, EncodePlaced},
+        in_process::{
+            encode::EncodeLists, lists::LentList, pair::PairLists, InProcess, WorkerLists,
+        },
+        records::worker_id,
+        view::{fingerprint, WorkerId},
+    },
+    service::{
+        client::{reads_demands, wire, Link},
+        controller::MAX_REQUEST_ID,
+        proto,
+    },
+    tracking::{
+        decision_guard::DecodeAnswer,
+        lease::{LeaseId, ReleaseReason, Said, Side},
+        DecisionGuard, Encoders, Placement,
+    },
+    worker_host::Objects,
+};
+
+/// The number the next ask of a request that states no id goes under.
+static MINTED: AtomicU64 = AtomicU64::new(0);
+
+/// A controller's answer to one request, waited for and not yet placed
+/// ([`InProcess::place_asked`]).
+///
+/// Its holder places the request by it between two awaits
+/// ([`Self::place`]), which takes the value whole: an answer is neither
+/// copied nor cloned. One dropped unplaced gives the answer's lease up, as
+/// a guard dropped with a report owed does ([`DecisionGuard`]).
+#[must_use = "an answer is placed by `Asked::place`: one dropped gives its lease up"]
+pub struct Asked<'k, G> {
+    /// The host's engine: it decides the request where the answer places
+    /// none.
+    engine: &'static InProcess,
+    /// The holder of the host's worker objects, by their records' ids.
+    objects: &'k Objects<G>,
+    /// The controller's decision, held. None where the controller gave no
+    /// answer, and for a request that was not asked.
+    answer: Option<Box<DecisionGuard<&'static InProcess>>>,
+    /// Where the answer puts an encode request's items, as the frame said
+    /// it beside the decision: read against the items of the request
+    /// stated again ([`encoders_hold`]).
+    beside: Option<proto::EncodePlaced>,
+}
+
+impl<G> fmt::Debug for Asked<'_, G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Asked")
+            .field("answer", &self.answer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InProcess {
+    /// Asks the controller behind `link` to decide one request, for a host
+    /// that runs under a controller: the first half of that host's one
+    /// call for a request, and [`Asked::place`] is the second.
+    ///
+    /// The request is made here, before the call returns, under the
+    /// document in force, as [`Self::place`] makes it: its keys derived
+    /// and its prompt's blocks hashed. Its frame states, beside the facts
+    /// a decision reads:
+    ///
+    /// - the id the ask goes under: the request's own id, else its
+    ///   `explain_id`, else the value of the header its
+    ///   `explain_id_header` names, else a number this call counts. An id
+    ///   longer than a frame carries goes as its fingerprint, never cut;
+    /// - `wait` as the time the controller has to decide. The request's
+    ///   own budget ([`PlaceRequest::budget_micros`]) is its engine's, and
+    ///   is not read here;
+    /// - the workers the request's failed attempts were sent to
+    ///   ([`PlaceRequest::tried`]), each by the id of its record: the one
+    ///   `objects` holds for the worker of that id in the request's list,
+    ///   or in either of a pair's two;
+    /// - the number the request names its worker by, under a document
+    ///   whose binding names a target source. An encode request's frame
+    ///   states its items, and no number.
+    ///
+    /// The future this call answers holds the frame and nothing of
+    /// `request`: it is [`Send`] where the request is not. It sends the
+    /// frame over `link` and waits for the answer, `wait` at most.
+    ///
+    /// A single request, a pair's and an encode request's are asked. A
+    /// pair is asked at its prefill. Where its request asks its decode
+    /// again ([`PlaceRequest::decode_again`]) under a document that picks
+    /// the decode behind the prefill, its frame states the later decode
+    /// over a session of protocol 2 or later: the controller issues the
+    /// prefill's side alone, and the placement's decode stands chosen
+    /// ([`Placement::decode_chosen`]). Its host asks that decode again
+    /// behind the prefill's answer, in two halves
+    /// ([`Placement::decode_asked`]), or sends it, and its send books it.
+    /// Any other pair is asked for both its sides at once. An encode request is its
+    /// pair's one ask, with its items; three lists with no item are asked
+    /// as their pair. A request over no list is not asked, nor one that
+    /// states items over other lists than an encode request's three, nor
+    /// an encode request with items that names its worker, which the
+    /// host's engine holds to that worker: the future answers at once, and
+    /// the host's engine answers them ([`Asked::place`]). Neither is a
+    /// request while no session stands on the link, one whose `wait` is
+    /// zero, or one whose hard demand the session's protocol does not
+    /// state: nothing of such a request is sent.
+    ///
+    /// While no session stands on the link, nothing of the request is made
+    /// here either, and the future answers at once: a host whose
+    /// controller is away makes each request once, in its own engine's
+    /// call. So it is for a `wait` of zero, and for a hard demand the
+    /// session's protocol does not state. A session that ends just behind
+    /// that read costs one request one making more: its ask is answered as
+    /// ended, and the host's engine makes it again. One that starts just
+    /// behind it leaves that request to the host's engine. Neither changes
+    /// how an answer is read.
+    ///
+    /// The route's own rule ([`PlaceRequest::admits`]), the request's ring
+    /// and its prompt's entry in a lent tree cross in no frame. Neither
+    /// does what a pair's host states beside its lists ([`PairLists`]):
+    /// the places a side may take, the host's standing vetoes, its pair
+    /// classes and its admission. Nor what an encode request's host states
+    /// beside its encoders ([`EncodeLists`]): their places, the host's
+    /// vetoes, and what its encode side reads of each.
+    pub fn place_asked<'k, G: Generation>(
+        &'static self,
+        link: &'k Link,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        wait: Duration,
+    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
+        // The handle counts its lease's span from the instant the ask
+        // leaves: read here, for a request that is asked and for no other.
+        let ask = frame(self, link, objects, request, wait, None);
+        let ask = ask.map(|frame| (frame, Instant::now()));
+        async move {
+            let mut beside = None;
+            let answer = match ask {
+                Some((frame, now)) => {
+                    // Where an encode request's items go is kept as told:
+                    // it is read against the items stated again.
+                    let held = DecisionGuard::answered(link, frame, now, wait, |told, _| {
+                        beside = told.cloned();
+                        Ok(())
+                    });
+                    // Why there is no answer changes nothing: the host's
+                    // engine decides the request.
+                    held.await.ok().map(Box::new)
+                }
+                None => None,
+            };
+            Asked {
+                engine: self,
+                objects,
+                answer,
+                beside,
+            }
+        }
+    }
+}
+
+/// The frame `request` is asked by over `link`, with the block hashes left
+/// out of it ([`wire::request`]), and none for a request that is not asked
+/// ([`InProcess::place_asked`]). The request is made once, under the
+/// document in force, with every block its document reads hashed here: a
+/// controller reads no tree its asker lends.
+fn frame<G: Generation>(
+    engine: &'static InProcess,
+    link: &Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    wait: Duration,
+    decode_of: Option<LeaseId>,
+) -> Option<(proto::DecideRequest, usize)> {
+    let lists = match &request.lists {
+        WorkerLists::Single(list) => [Some(*list), None, None],
+        WorkerLists::Pair(pair) => [Some(pair.prefill), Some(pair.decode), None],
+        WorkerLists::Encode(three) => {
+            let pair = three.pair;
+            [Some(pair.prefill), Some(pair.decode), Some(three.encoders)]
+        }
+        WorkerLists::None => return None,
+    };
+    // Items over other lists than an encode request's three are the
+    // engine's own call's to decline. A decode call is a pair's: it states
+    // no item, whatever its request. Its word is older than protocol 2, and
+    // a controller of protocol 1 may predate it: the call is asked over a
+    // session of protocol 2 or a later one. The link holds that for the
+    // session that takes the frame, under its lock (`Link::ask`): the read
+    // here spares the making of a frame that would not leave.
+    let declined = match decode_of {
+        Some(_) => lists[1].is_none() || !reads_demands(link.welcome().protocol),
+        None => request.encode.is_some() && lists[2].is_none(),
+    };
+    // A wait past the field's range is the longest the field states.
+    let budget_micros = u32::try_from(wait.as_micros()).unwrap_or(u32::MAX);
+    // Ahead of the making: a request that is not asked is made once, in
+    // its own engine's call. What the handle refuses of a request is known
+    // of the wait and of the request's demands, before anything is made.
+    let link_takes = || {
+        let demands = request.demands;
+        DecisionGuard::<&'static InProcess>::sendable_stating(link, budget_micros, demands)
+    };
+    if declined || !link.stands() || link_takes().is_err() {
+        return None;
+    }
+    let digest: [u8; 8];
+    let document = engine.in_force();
+    let spec = &engine.under(&document).document.spec;
+    // Whether a binding names a target source was decided when the
+    // document was applied: under one that names none, no header is read.
+    let named = spec
+        .names_target()
+        .then(|| target::number(spec, request))
+        .flatten();
+    // No frame of an encode request states the number: the host's engine
+    // holds the pair of one that names its worker to that worker.
+    let items = request.encode.filter(|_| decode_of.is_none());
+    if named.is_some() && items.is_some() {
+        return None;
+    }
+    let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
+    let made = Made {
+        budget_micros,
+        ..Made::new(engine, request, &[])
+    };
+    let mut stated = made.make(spec);
+    stated.facts.tried = &rows;
+    let id = if stated.id.is_empty() {
+        made.explain_id()
+    } else {
+        stated.id
+    };
+    stated.id = match id.len() {
+        0 => {
+            digest = MINTED.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+            &digest
+        }
+        1..=MAX_REQUEST_ID => id,
+        _ => {
+            digest = fingerprint(id).to_be_bytes();
+            &digest
+        }
+    };
+    let (mut asked, left_out) = match items {
+        Some(items) => wire::encode_request(&stated, items),
+        None => wire::request(&stated, named),
+    };
+    match decode_of {
+        // A decode call names its lease, and states no later decode.
+        Some(lease) => asked.decode_of = Some(lease.0),
+        // The two words of a later decode are older than protocol 2, and a
+        // controller of protocol 1 may predate them: a pair asks its decode
+        // later where a demand is stated, over protocol 2 or a later one.
+        // The welcome is read behind the request's own word: a frame that
+        // states no later decode takes no lock of the link for it.
+        None => {
+            asked.decode_later =
+                stated.constraints.decode_later && reads_demands(link.welcome().protocol);
+        }
+    }
+    Some((asked, left_out))
+}
+
+/// The workers of `lists` among `tried`, each by the id of its record as
+/// `objects` holds it, once: a single request's one list, a pair's two,
+/// or an encode request's three.
+/// A request's host names a tried worker by the fingerprint of its address
+/// ([`Placement::id`], [`Placement::decode_id`]), and a controller by its
+/// record. A tried worker that left the lists, or whose record the holder
+/// does not know, is stated by nothing: the controller holds no such row
+/// either. Nothing is read for a first attempt.
+fn tried_rows<'l, G: Generation>(
+    objects: &Objects<G>,
+    lists: impl Iterator<Item = LentList<'l>>,
+    tried: &[WorkerId],
+) -> Vec<WorkerId> {
+    let mut rows = Vec::new();
+    if tried.is_empty() {
+        return rows;
+    }
+    let registry = objects.registry();
+    let row_of = |worker: &Arc<dyn Worker>| {
+        let object = registry.get_id_by_url(worker.url())?;
+        Some(objects.standing(&object)?.row)
+    };
+    let was_tried = |worker: &&Arc<dyn Worker>| tried.contains(&worker_id(worker.as_ref()));
+    for list in lists {
+        for row in list.workers.iter().filter(was_tried).filter_map(row_of) {
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+
+/// A target taken: its place in the pick, the host's own object of its
+/// worker, and of a pair's decode.
+type Taken = (usize, Arc<dyn Worker>, Option<Arc<dyn Worker>>);
+
+/// The first target of `pick` that `request` can be sent to, best first,
+/// with the host's own object of its worker: the object `objects` holds
+/// for the target's record, where it stands in `list`, is ready, and is
+/// admitted by the route's own rule ([`sendable`]). The rule is asked of a
+/// worker of the list that is ready, and of no other. A target whose
+/// record the holder was not told, or whose object the list does not hold,
+/// is passed over, and so is one that names a pair: the request is single.
+fn holds<G: Generation>(
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+    pick: &Pick,
+) -> Option<Taken> {
+    let registry = objects.registry();
+    pick.targets.iter().enumerate().find_map(|(index, target)| {
+        if target.pair.is_some() {
+            return None;
+        }
+        let object = registry.get(&objects.object(target.id)?)?;
+        let listed = list.workers.iter().any(|held| Arc::ptr_eq(held, &object));
+        (listed && sendable(request, object.as_ref())).then_some((index, object, None))
+    })
+}
+
+/// [`holds`] for a pair over `lists`: the first target of `pick` both of
+/// whose workers `request` can be sent to, best first. The host's own
+/// object of the target's prefill stands in the prefill list and that of
+/// its decode in the decode list, the host's own word lets the pair
+/// through at those two places ([`opens`]), and each worker is ready and
+/// admitted by the route's own rule, which is asked of both workers of
+/// such a target and of no other. A target that names no decode is passed
+/// over: the request is a pair's. The target is answered with its
+/// prefill's place in the prefill list.
+fn pair_holds<G: Generation>(
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    pick: &Pick,
+) -> Option<(Taken, usize)> {
+    let registry = objects.registry();
+    let side = |row: WorkerId, list: LentList<'_>| {
+        let object = registry.get(&objects.object(row)?)?;
+        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
+        let place = list.workers.iter().position(stands)?;
+        Some((object, place))
+    };
+    pick.targets.iter().enumerate().find_map(|(index, target)| {
+        let (prefill, at) = side(target.id, lists.prefill)?;
+        let (decode, decode_at) = side(target.pair?.decode_id, lists.decode)?;
+        let sends = opens(lists, at, decode_at, false)
+            && sendable(request, prefill.as_ref())
+            && sendable(request, decode.as_ref());
+        sends.then_some(((index, prefill, Some(decode)), at))
+    })
+}
+
+/// [`pair_holds`] for an encode request over its three `lists`: the first
+/// target of its pair that holds, and each item's encoder beside it
+/// ([`encoders_hold`]), which hands to that target's prefill. Three lists
+/// with no item stated are their pair, and name no encoder. `told` is the
+/// answer's decision and where it puts the items.
+fn encode_holds<G: Generation>(
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    lists: &EncodeLists<'_>,
+    told: (&Decision, Option<&proto::EncodePlaced>),
+    pick: &Pick,
+) -> Option<(Taken, Encoders)> {
+    let (taken, prefill) = pair_holds(objects, request, &lists.pair, pick)?;
+    let encoders = match request.encode {
+        Some(items) => encoders_hold(objects, lists, told, &items, prefill)?,
+        None => Encoders::default(),
+    };
+    Some((taken, encoders))
+}
+
+/// Whether the host's own word lets a pair go to the prefill at place
+/// `prefill` and the decode at place `decode` of `lists`: what a pair's
+/// host states beside its lists, which a decision of its own engine reads
+/// and no frame carries. Each place is one its side may take, where the
+/// host holds the side to a part of its list; no standing veto of the
+/// host masks either; the host's classes pair the two; and its admission
+/// has a prefill's capacity and a decode's room there, each asked once.
+/// `behind` says the prefill was sent already, for a decode asked behind
+/// its answer: the decode's own tests are made, and the classes pair it
+/// with that prefill.
+///
+/// A veto its own engine's rule would lift holds here: the host's engine
+/// decides such a pair itself, behind an answer none of whose targets
+/// holds.
+fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> bool {
+    let among = |stated: &[u32], place: usize| {
+        u32::try_from(place).is_ok_and(|place| stated.binary_search(&place).is_ok())
+    };
+    let taken = |places: Option<&[u32]>, place| places.is_none_or(|places| among(places, place));
+    // A prefill that was sent is asked nothing more, behind its answer.
+    let prefill_open =
+        || taken(lists.prefill_places, prefill) && !among(lists.prefill_stalled, prefill);
+    (behind || prefill_open())
+        && taken(lists.decode_places, decode)
+        && !among(lists.decode_stalled, decode)
+        && lists.classes.pairs(prefill, decode)
+        && (behind || lists.admission.has_capacity(prefill))
+        && lists.admission.has_room(decode)
+}
+
+/// Each item's encoder as the answer names it beside its pick, in the
+/// keys' order, where every one of them can be sent to: `None` otherwise,
+/// and no target of such an answer is taken, as none is behind an encoder
+/// the host's own engine cannot send to. `told` is read against `items`,
+/// the items of the request stated again ([`wire::placed`]): an answer
+/// whose encoders are not one where it says so, else one a key, places
+/// nothing.
+///
+/// An encoder holds where the host's own object of its record stands in
+/// the encoder list of `lists` and is ready, at a place the request may
+/// take and no standing veto of the host masks, and where the host's own
+/// word of it takes the items ([`EncodeLists::facts`]): it hands to the
+/// prefill at place `prefill`, processes the items' references itself
+/// where they are references, and pushes where the answer puts the items
+/// as one. What the host states beside its encoders crosses in no frame.
+/// The route's own rule is asked of no encoder.
+fn encoders_hold<G: Generation>(
+    objects: &Objects<G>,
+    lists: &EncodeLists<'_>,
+    (decision, told): (&Decision, Option<&proto::EncodePlaced>),
+    items: &EncodeItems<'_>,
+    prefill: usize,
+) -> Option<Encoders> {
+    let mut placed = EncodePlaced::new();
+    wire::placed(told, decision, items, &mut placed).ok()?;
+    let among = |stated: &[u32], place: usize| {
+        u32::try_from(place).is_ok_and(|place| stated.binary_search(&place).is_ok())
+    };
+    let registry = objects.registry();
+    // The class the prefill names: no encoder hands to one of class 0.
+    let class = lists.prefill_classes.get(prefill).copied();
+    let class = class.filter(|&class| class != 0);
+    let one = placed.one();
+    // What the host's encode side reads of the encoder at a place: it hands
+    // to the prefill's class, processes the items' references itself where
+    // they are references, and pushes where the items go as one.
+    let takes = |place: usize| {
+        lists.facts.get(place).is_some_and(|of| {
+            let pushes = of.handoff == crate::store::EncodeHandoff::Push;
+            class == Some(of.class) && (!items.references || of.references) && (!one || pushes)
+        })
+    };
+    let mut workers = Vec::with_capacity(placed.encoders().len());
+    for encoder in placed.encoders() {
+        let object = registry.get(&objects.object(encoder.id)?)?;
+        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
+        let place = lists.encoders.workers.iter().position(stands)?;
+        let open = lists
+            .encoders_places
+            .is_none_or(|places| among(places, place))
+            && !among(lists.encoders_stalled, place)
+            && takes(place)
+            && ready(object.as_ref());
+        if !open {
+            return None;
+        }
+        workers.push(object);
+    }
+    // An answer that placed no item names no encoder.
+    if workers.is_empty() {
+        return Some(Encoders::default());
+    }
+    Some(Encoders::named(workers, one))
+}
+
+impl<G: Generation> Asked<'_, G> {
+    /// Places the request the controller was asked about: the second half
+    /// of the call [`InProcess::place_asked`] began. `request` is the
+    /// request stated again, over its lists as they stand now, and
+    /// everything of the answer is read against it: a list that moved
+    /// across the wait yields no worker outside it.
+    ///
+    /// The first target of the answer that holds is taken, best first: the
+    /// host's own object of the target's record stands in the request's
+    /// list, is ready, and is admitted by the route's own rule
+    /// ([`PlaceRequest::admits`]), which is asked of such a worker and of no
+    /// other. A pair's target holds where both its workers do, each in its
+    /// own list, and where what its host states beside the lists lets the
+    /// pair through: the places a side may take, the host's standing
+    /// vetoes, its pair classes, and its admission, asked of those two
+    /// places. The placement names the pair's decode
+    /// ([`Placement::decode`]), and [`Placement::decode_profile`] is
+    /// `controller` too. An encode request's placement names each item's
+    /// encoder as the answer puts it ([`Placement::encoders`]), the host's
+    /// own object of its record in the encoder list: every encoder must be
+    /// ready, stand at a place the request may take and no veto of the
+    /// host masks, and take the items by the host's own word of it: hand
+    /// to the pair's prefill, process references itself where the items
+    /// are references, and push where they go as one. Behind an encoder
+    /// that does not hold no target is taken.
+    /// The placement holds the answer's lease, and its dispatch
+    /// names the target taken: what its host says of the request
+    /// ([`Placement::sent`], [`Placement::ended`], a side's own words) goes
+    /// to the controller over the link, and each side's end is the
+    /// controller's to hear. [`Placement::id`] is the host's own id of the
+    /// worker, which a next attempt states as tried.
+    /// [`Placement::profile`] is `controller`: no profile of the host's
+    /// own document picked. [`Placement::routing_key`] is derived under
+    /// the host's document in force at this call, and
+    /// [`Placement::overlap`] states nothing.
+    ///
+    /// The host's engine decides the request itself ([`InProcess::place`]),
+    /// under its own document over the same lists, in two cases and no
+    /// other: the controller gave no answer, or none of the answer's
+    /// targets holds. In the second the answer's lease is given up first,
+    /// as a commit that failed. A placement the engine made so says
+    /// nothing to the controller.
+    ///
+    /// A route's rule that panics passes its panic to the caller, and the
+    /// answer's lease is given up at the unwinding, as abandoned.
+    ///
+    /// # Errors
+    ///
+    /// [`Unplaced`]: the controller's shed, under its reason, or its queue,
+    /// which are the request's answer; or what [`InProcess::place`] answers
+    /// where the host's engine decided.
+    pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        let Self {
+            engine,
+            objects,
+            answer,
+            beside,
+        } = self;
+        let Some(mut held) = answer else {
+            return engine.place(request);
+        };
+        let no_item = |taken| (taken, Encoders::default());
+        let taken = match (picked(held.decision()), &request.lists) {
+            (Err(unplaced), _) => return Err(unplaced),
+            (Ok(pick), WorkerLists::Single(list)) => {
+                holds(objects, request, *list, pick).map(no_item)
+            }
+            (Ok(pick), WorkerLists::Pair(lists)) => {
+                let pair = pair_holds(objects, request, lists, pick);
+                pair.map(|(taken, _)| no_item(taken))
+            }
+            (Ok(pick), WorkerLists::Encode(lists)) => {
+                let told = (held.decision(), beside.as_ref());
+                encode_holds(objects, request, lists, told, pick)
+            }
+            (Ok(_), WorkerLists::None) => None,
+        };
+        let Some(((index, worker, decode), encoders)) = taken else {
+            if held.owes() {
+                held.released(ReleaseReason::CommitFailed, Instant::now());
+            }
+            return engine.place(request);
+        };
+        held.hosted_by(engine);
+        let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
+            return engine.place(request);
+        };
+        placement.encoders = encoders;
+        let document = engine.in_force();
+        let spec = &engine.under(&document).document.spec;
+        let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
+        placement.routing_key = keys.session.and_then(|derived| derived.key.plain);
+        Ok(placement)
+    }
+}
+
+/// A controller's answer to a pair's decode call, waited for and not yet
+/// placed ([`Placement::decode_asked`],
+/// [`PlacementSide::decode_asked`](crate::tracking::PlacementSide::decode_asked)).
+///
+/// Its holder places the decode by it between two awaits
+/// ([`Placement::decode_placed`]), which takes the value whole: an answer
+/// is neither copied nor cloned. One dropped unplaced releases by name what
+/// its answer issued and leaves the decode side given up: the first
+/// decision's decode is then sent with no word said of it. An answer is
+/// its own placement's: another placement refuses it by name, and it is
+/// then dropped unplaced.
+#[must_use = "a decode call's answer is placed by `decode_placed`: one dropped gives the side up"]
+pub struct DecodeAsked<'k, G> {
+    /// The holder of the host's worker objects, by their records' ids.
+    objects: &'k Objects<G>,
+    /// The link the call goes over and the lease it names. None where
+    /// nothing is asked: of a placement the host's own engine made, and of
+    /// a call out of turn.
+    over: Option<(Link, LeaseId)>,
+    /// The call's frame and the instant it was written at, until it is
+    /// sent, and the wait its answer is given.
+    ask: Option<((proto::DecideRequest, usize), Instant)>,
+    wait: Duration,
+    /// What the call was answered. A frame that was not written did not
+    /// leave.
+    answer: Option<DecodeAnswer>,
+    /// The name a call out of turn was refused by, with nothing sent.
+    refused: Option<DecodeRefused>,
+}
+
+impl<G> fmt::Debug for DecodeAsked<'_, G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodeAsked")
+            .field("refused", &self.refused)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G> Drop for DecodeAsked<'_, G> {
+    /// A pick nobody placed: the side its call issued is released by name.
+    fn drop(&mut self) {
+        if let (Some(DecodeAnswer::Picked(_)), Some((link, lease))) = (&self.answer, &self.over) {
+            let released = Said::Released(Some(Side::Decode), ReleaseReason::Abandoned);
+            link.queue_frame(wire::frame(*lease, Side::Decode, released));
+        }
+    }
+}
+
+impl<'k, G: Generation> DecodeAsked<'k, G> {
+    /// A call refused by name, with nothing asked.
+    pub(crate) fn refused(objects: &'k Objects<G>, refused: Option<DecodeRefused>) -> Self {
+        Self {
+            objects,
+            over: None,
+            ask: None,
+            wait: Duration::ZERO,
+            answer: None,
+            refused,
+        }
+    }
+
+    /// The first half of the call of the placement whose guard is `held`,
+    /// for `request` stated again, made under the placement's lock. A
+    /// placement the host's own engine made asks nothing: its second half
+    /// is the engine's own call. One a controller's answer made has its
+    /// turn read ([`DecisionGuard::decode_call`]), and its frame written
+    /// as its first ask's was, under the lease the call names and with no
+    /// item.
+    pub(crate) fn of(
+        held: Option<&mut DecisionGuard<&'static InProcess>>,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        wait: Duration,
+    ) -> Self {
+        let Some(held) = held.filter(|held| held.door().is_none()) else {
+            return Self::refused(objects, None);
+        };
+        let (engine, link, lease) = match held.decode_call() {
+            Ok(call) => call,
+            Err(refused) => return Self::refused(objects, Some(refused)),
+        };
+        let ask = frame(engine, &link, objects, request, wait, Some(lease));
+        Self {
+            objects,
+            over: Some((link, lease)),
+            answer: ask.is_none().then_some(DecodeAnswer::Kept(None)),
+            ask: ask.map(|frame| (frame, Instant::now())),
+            wait,
+            refused: None,
+        }
+    }
+
+    /// The call's wait: its frame sent over its link, and its answer read.
+    /// The future holds the frame and the link, and no lock of the pair.
+    pub(crate) async fn answered(mut self) -> Self {
+        if let (Some((link, lease)), Some((frame, now))) = (&self.over, self.ask.take()) {
+            let answer = DecodeAnswer::of(link, frame, *lease, now, self.wait);
+            self.answer = Some(answer.await);
+        }
+        self
+    }
+}
+
+/// The host's own object of the decode `target` names, where the request
+/// can be sent to it behind `prefill`, the prefill that was sent: the
+/// object stands in the decode list of `lists`, the host's own word pairs
+/// it with that prefill's place ([`opens`]), and it is ready and admitted
+/// by the route's own rule ([`sendable`]).
+fn decode_holds<G: Generation>(
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    prefill: &Arc<dyn Worker>,
+    target: &Target,
+) -> Option<Arc<dyn Worker>> {
+    let decode = objects.object(target.pair?.decode_id)?;
+    let decode = objects.registry().get(&decode)?;
+    let place = |list: LentList<'_>, worker: &Arc<dyn Worker>| {
+        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, worker);
+        list.workers.iter().position(stands)
+    };
+    let (prefill, at) = (
+        place(lists.prefill, prefill)?,
+        place(lists.decode, &decode)?,
+    );
+    (opens(lists, prefill, at, true) && sendable(request, decode.as_ref())).then_some(decode)
+}
+
+impl<G: Generation> DecodeAsked<'_, G> {
+    /// The second half of a pair's decode call, on `placement`
+    /// ([`Placement::decode_placed`]): the decode the request now goes to.
+    pub(crate) fn placed(
+        mut self,
+        placement: &mut Placement<'_>,
+        request: &PlaceRequest<'_>,
+    ) -> Result<Arc<dyn Worker>, Unplaced> {
+        let refused = |refused| Unplaced::Refused(DecisionRefused::Decode(refused));
+        let Some(answer) = self.answer.take() else {
+            return match self.refused {
+                Some(out_of_turn) => Err(refused(out_of_turn)),
+                None => placement.decode_taken(request).map(Arc::clone),
+            };
+        };
+        let objects = self.objects;
+        let (worker, decode, held) = placement.decode_parts();
+        // An answer is its own placement's: its call named the lease this
+        // guard holds. A pick no guard takes, or one of another placement's
+        // call, is released at this value's drop.
+        let named = self.over.as_ref().map(|(_, lease)| *lease);
+        let Some(held) = held.filter(|held| held.lease().map(|own| own.lease.id) == named) else {
+            self.answer = Some(answer);
+            return Err(refused(DecodeRefused::NoLease));
+        };
+        let lists = match &request.lists {
+            WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
+                Some(lists)
+            }
+            WorkerLists::None | WorkerLists::Single(_) => None,
+        };
+        // A controller's own word that it placed nobody: its shed or queue.
+        let unpicked = match &answer {
+            DecodeAnswer::Kept(Some(decision)) => picked(decision).err(),
+            _ => None,
+        };
+        let mut taken = None;
+        let placed = held.decode_answered(answer, Instant::now(), |target| {
+            taken = lists.and_then(|lists| decode_holds(objects, request, lists, worker, target));
+            taken.is_some()
+        });
+        match (placed.map_err(refused)?, taken) {
+            (true, Some(taken)) => Ok(Arc::clone(decode.insert(taken))),
+            _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),
+        }
+    }
+}

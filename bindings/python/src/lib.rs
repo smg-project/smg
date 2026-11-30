@@ -558,6 +558,7 @@ struct Router {
     control_plane_api_keys_file: Option<String>,
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
+    debug_headers: bool,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
     decode_min_ready_workers: Option<usize>,
@@ -728,6 +729,7 @@ struct Router {
     tenant_header_name: String,
     tenant_rate_limit_config: Option<String>,
     tenant_rate_limit_enabled: bool,
+    tenant_token_metrics_enabled: bool,
     tokenizer_cache_enable_l0: bool,
     tokenizer_cache_enable_l1: bool,
     tokenizer_cache_l0_max_entries: usize,
@@ -1403,10 +1405,13 @@ impl Router {
         };
 
         // `backend` normally only steers the routing mode. Over ZMQ an engine
-        // backend additionally pins the startup workers' runtime. HTTP/gRPC,
-        // and ZMQ without a backend, keep auto-detection (None). Mirrors
+        // backend additionally pins the startup workers' runtime. Explicit SGLang
+        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
+        // and ZMQ without a backend keep auto-detection (None). Mirrors
         // `to_router_config` in model_gateway/src/cli/configure.rs.
-        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq) {
+        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
+            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
+        {
             self.backend
                 .as_ref()
                 .and_then(BackendType::startup_worker_runtime)
@@ -1467,6 +1472,7 @@ impl Router {
             .priority_scheduler_tenant_metric_top_n(self.priority_scheduler_tenant_metric_top_n)
             .tenant_rate_limit_enabled(self.tenant_rate_limit_enabled)
             .tenant_rate_limit_config(self.tenant_rate_limit_config.clone())
+            .tenant_token_metrics_enabled(self.tenant_token_metrics_enabled)
             .prefill_max_inflight_requests_per_worker(self.prefill_max_inflight_requests_per_worker)
             .prefill_queue_size(self.prefill_queue_size)
             .prefill_queue_timeout_secs(self.prefill_queue_timeout_secs)
@@ -1581,6 +1587,7 @@ impl Router {
             .rdma_slot_ttl_s(self.rdma_slot_ttl_s)
             .log_mm_timing(self.log_mm_timing)
             .access_log_fields(access_log_fields)
+            .debug_headers(self.debug_headers)
             .routing_key_override(config::RoutingKeyOverrideConfig {
                 enabled: self.routing_key_override,
                 eviction_interval_secs: self.eviction_interval_secs,
@@ -1653,6 +1660,7 @@ impl Router {
         control_plane_api_keys_file = None,
         control_plane_auth = None,
         cors_allowed_origins = vec![],
+        debug_headers = false,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
         decode_min_ready_workers = None,
@@ -1814,6 +1822,7 @@ impl Router {
         tenant_header_name = String::from("x-smg-tenant-id"),
         tenant_rate_limit_config = None,
         tenant_rate_limit_enabled = false,
+        tenant_token_metrics_enabled = false,
         tokenizer_cache_enable_l0 = false,
         tokenizer_cache_enable_l1 = false,
         tokenizer_cache_l0_max_entries = 10000,
@@ -1884,6 +1893,7 @@ impl Router {
         control_plane_api_keys_file: Option<String>,
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
+        debug_headers: bool,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
         decode_min_ready_workers: Option<usize>,
@@ -2045,6 +2055,7 @@ impl Router {
         tenant_header_name: String,
         tenant_rate_limit_config: Option<String>,
         tenant_rate_limit_enabled: bool,
+        tenant_token_metrics_enabled: bool,
         tokenizer_cache_enable_l0: bool,
         tokenizer_cache_enable_l1: bool,
         tokenizer_cache_l0_max_entries: usize,
@@ -2128,7 +2139,12 @@ impl Router {
             all_urls.extend(decode_urls.clone());
         }
 
-        let connection_mode = Self::determine_connection_mode(&all_urls);
+        let connection_mode = if epd_disaggregation && matches!(backend, Some(BackendType::Sglang))
+        {
+            ConnectionMode::Grpc
+        } else {
+            Self::determine_connection_mode(&all_urls)
+        };
 
         Ok(Router {
             worker_urls,
@@ -2166,6 +2182,7 @@ impl Router {
             control_plane_api_keys_file,
             control_plane_auth,
             cors_allowed_origins,
+            debug_headers,
             decode_expected_workers,
             decode_min_ready_percent,
             decode_min_ready_workers,
@@ -2327,6 +2344,7 @@ impl Router {
             tenant_header_name,
             tenant_rate_limit_config,
             tenant_rate_limit_enabled,
+            tenant_token_metrics_enabled,
             tokenizer_cache_enable_l0,
             tokenizer_cache_enable_l1,
             tokenizer_cache_l0_max_entries,

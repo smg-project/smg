@@ -1,12 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "PolicySpec",
-  "description": "The policy specification, version `smg.policy/v1`: what the host builds\ninto the view, the per-model index settings, the signals its stages\nread, the profiles with their stages, the plans' rules and the ordered\nbindings. An unknown field at any level is refused by name.",
+  "description": "The policy specification, version `smg.policy/v1`: what the host builds\ninto the view, the per-model index settings, the signals its stages\nread, the profiles with their stages, the plans' rules and the ordered\nbindings. An unknown field at any level is refused by name. The JSON\nschema generated from these types does not hold every rule of\nvalidation: a binding can pass the schema while it names a profile the\ndocument never declares, so a document the schema admits can still be\nrefused.",
   "type": "object",
   "properties": {
     "apiVersion": {
       "description": "`smg.policy/v1`.",
-      "type": "string"
+      "type": "string",
+      "const": "smg.policy/v1"
     },
     "generation": {
       "description": "The document's generation: written by the operator, or by the apply\nthat persisted it.",
@@ -24,6 +25,9 @@
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/IndexSpec"
+      },
+      "propertyNames": {
+        "pattern": "^(\\*[^*]*|[^*]+\\*?)$"
       }
     },
     "signals": {
@@ -38,11 +42,13 @@
       }
     },
     "profiles": {
-      "description": "The profiles by name, each of at least one character.",
+      "description": "From 1 to 65535 profiles by name, each name of at least one character.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/ProfileSpec"
       },
+      "minProperties": 1,
+      "maxProperties": 65535,
       "propertyNames": {
         "minLength": 1
       }
@@ -78,10 +84,12 @@
           "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header a\nbinding's `sessions`, `canary` or `match.header` names must be listed\nhere. At most 256: a view names a header by its position in one byte.",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
           },
           "maxItems": 256,
-          "default": []
+          "default": [],
+          "uniqueItems": true
         },
         "block_size": {
           "description": "The token block size the host hashes prefixes by when no engine has\npublished one; absent, the host's own default. The block size of\nrecord learned from an engine's events wins at run time.",
@@ -93,12 +101,12 @@
           "minimum": 1
         },
         "boundaries": {
-          "description": "Ascending token positions the hash index and the prefix-hash ring\nkey on; empty for none. A hash index needs at least one.",
+          "description": "Ascending token positions, each above zero, that the hash index and\nthe prefix-hash ring key on; empty for none. A hash index needs at\nleast one.",
           "type": "array",
           "items": {
             "type": "integer",
             "format": "uint32",
-            "minimum": 0
+            "minimum": 1
           },
           "default": []
         },
@@ -124,25 +132,31 @@
           "description": "The worker labels a stage may read, each a selector of one label\nkey: `key` (the worker carries the label, whatever its value) or\n`key=value` (it carries the label with that value), split at the\nfirst `=`. A worker's row holds one bit for each selector it meets,\nin this order. At most 64; empty for none.",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[^=]+(=[\\s\\S]+)?$"
           },
-          "maxItems": 64
+          "maxItems": 64,
+          "uniqueItems": true
         },
         "zones": {
           "description": "The zones a stage may tell apart. A worker's row names its zone by\nits position in this list, from 1; a worker with no zone reads 0,\nand so does one whose zone this list does not name. At most 256;\nempty for none, where every row reads 0.",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
-          "maxItems": 256
+          "maxItems": 256,
+          "uniqueItems": true
         },
         "engines": {
-          "description": "The engine families a stage may tell apart, spelled as a worker's\nregistration spells its own. A worker's row names its family by its\nposition in this list, from 1; a worker whose family this list does\nnot name reads 0. At most 64; empty for none, where every row reads\n0.",
+          "description": "The engine families a stage may tell apart, each named as the host\nnames a worker's family. A host that keeps worker objects names a\nfamily as the worker crate names the worker's runtime, in whatever\nspelling it registered. A worker's row names its family by its\nposition in this list, from 1; a worker whose family this list does\nnot name reads 0. At most 64; empty for none, where every row reads\n0.",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
-          "maxItems": 64
+          "maxItems": 64,
+          "uniqueItems": true
         }
       },
       "additionalProperties": false
@@ -156,21 +170,21 @@
           "default": "tree"
         },
         "ttl_s": {
-          "description": "How long a hash-index placement stays routable, in seconds.",
+          "description": "How long a placement of the classic hash index stays routable, in\nseconds. The in-process engine reads a placement map its host lends\nby it: a holder touched longer ago is not named. Its own record\ndoes not read it: no placement of the record expires.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,
           "default": 180
         },
         "max_size": {
-          "description": "The size bound of a tree index: on a text host its characters plus\n1024 for each node a worker stands on, tokens otherwise.\nThe crate's engine reads it for a pool whose profile reads sent\nprefixes: the model's record is bound to `max_size` over the block\nsize placements, never under one, one a block a worker was sent. A\nlowered bound is met by sweeps, at the record's next writes and at\nthe engine's upkeep.",
+          "description": "The size bound of a tree index, summed over the workers: on a text\nhost the characters of the nodes each worker stands on plus 1024 for\neach such node, otherwise the tokens each worker holds, so a prefix\nthat several workers hold counts once for each of them.\nThe crate's engine reads it for a pool whose profile reads sent\nprefixes: the model's record is bound to `max_size` over the block\nsize placements, never under one. A placement is a block a worker\nwas sent, and under a hash index a boundary a worker was sent. A\nlowered bound is met by sweeps, at the record's next writes and at\nthe engine's upkeep.",
           "type": "integer",
           "format": "uint64",
           "minimum": 1,
           "default": 67108864
         },
         "sweep_s": {
-          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a\ntree under such an entry is held to no size. The engine's record\nkeeps its bound at any cadence.",
+          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a\ntree under such an entry is held to no size. The engine's record\nkeeps its bound at any cadence. Under a hash index each sweep takes\nthe placements past `ttl_s` out of the gateway's map, and with no\nsweep the map is held to no size.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,
@@ -188,7 +202,7 @@
           "const": "tree"
         },
         {
-          "description": "A placement map keyed by the request's head at `view.boundaries`,\neach placement living `ttl_s`.",
+          "description": "The record of sent prefixes keyed by the request's head at\n`view.boundaries` alone, as the classic hash index keys it. The\ncrate's engine keys the record at the last whole block under each\nboundary that holds one, where the request carries a block hash\nfor each block under the boundary. A request that carries\nfewer block hashes than the first such boundary has whole\nblocks, or one hashed by its text, has no key: the record\nnames no worker for it and takes no placement for it. A\nboundary of more whole blocks than `view.max_block_hashes`\nkeys nothing either, for a request that carries no more\nhashes than that. A holder's depth is its boundary's, so a\n`prefix-affinity` stage counts it only where that share of the\nrequest clears the stage's `threshold`. The settings of the classic\nhash index translate to a threshold of zero, which counts a holder\nat any boundary; a document written by hand writes `threshold: 0`\nfor the same. No placement of the engine's record expires: the\nindex's `max_size` bounds the record instead.\n\nA host of the in-process engine may lend its own placement map for\na model in the record's place. A single request whose host names\nits token ids is then decided inside that map: by the ids\nthemselves at every boundary the prompt reaches, each holder living\n`ttl_s`. The record is not read there.",
           "type": "string",
           "const": "hash"
         }
@@ -688,6 +702,15 @@
           "format": "float",
           "minimum": 0.0
         },
+        "temperature": {
+          "description": "The temperature of the draw among the workers that hold a part of\nthe request's prefix; at or above zero (default 0, off). A holder\nweighs `exp((held - deepest) / (spread * temperature))` by the\nblocks it holds: the spread is the deepest match less the\nshallowest. The holder drawn names the match that leads.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "minimum": 0.0
+        },
         "source": {
           "description": "Where placements come from (default `merged`).",
           "anyOf": [
@@ -736,7 +759,7 @@
           "const": "predictor"
         },
         {
-          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. A request\nhashed by its text reads the prefixes sent to every worker: cache\nevents are token blocks. A single request of token ids under a\nmodel whose index holds a block is read from the index alone.",
+          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map can be named by that map alone. Of the\nothers, a request hashed by its text can read the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block can be read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.\nUnder an index of the kind `tree`, the in-process engine reads its\nown record of sent prefixes for a single request only where the\nrequest's profile is handed a whole column. Where it names any\nother single request its rows, it names sent prefixes only from a\ntree its host lends, by the entry the host names for the request:\nwith no tree lent, or no entry named, it names none.",
           "type": "string",
           "const": "merged"
         }
@@ -816,7 +839,7 @@
       "additionalProperties": false
     },
     "WarmupSliceParams": {
-      "description": "The warm-up slice: the share of misses offered to workers whose index is\nstill thin. A single request warms nobody while the model's index of\ncache events holds no block.",
+      "description": "The warm-up slice: the share of misses offered to workers whose index is\nstill thin. The in-process engine names a single request no warming\nworker while the model's index of cache events holds no block, nor\nunder an index of the kind `tree` where `prefix-affinity` reads sent\nprefixes alone and no stage reads the index's holders. A profile that\nis handed a whole column is ruled by its column in both cases, and a\nhost that names a request's rows itself is read as it names them.",
       "type": "object",
       "properties": {
         "weight": {
@@ -1237,7 +1260,7 @@
       "type": "object",
       "properties": {
         "temperature": {
-          "description": "The softmax temperature over the combined scores; at or above zero,\n0 picks the best.",
+          "description": "The temperature of the draw by score. A row weighs\n`exp((score - best) / (spread * temperature))`: the spread is the\nbest combined score less the lowest. At or above zero; 0 picks as\nthe `best` picker does. The draw covers every row: a\n`prefix-affinity` scorer's own `temperature` draws among the\nworkers that hold the request's prefix.",
           "type": "number",
           "format": "float",
           "minimum": 0.0
@@ -1394,7 +1417,7 @@
           ]
         },
         "canary": {
-          "description": "A second profile deciding a share of the requests.",
+          "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a shadow's are only counted.",
           "anyOf": [
             {
               "$ref": "#/$defs/CanarySpec"
@@ -1405,7 +1428,7 @@
           ]
         },
         "override": {
-          "description": "Whether a request may name its profile (default `locked`).",
+          "description": "Whether a request may name the profile that decides it (default\n`locked`). `allowed` is the `single` plan's.",
           "$ref": "#/$defs/Override"
         },
         "admission": {
@@ -1429,7 +1452,8 @@
         "model": {
           "description": "The model id after aliasing: an exact id, `prefix*`, `*suffix` or\n`*`.",
           "type": "string",
-          "default": "*"
+          "default": "*",
+          "pattern": "^(\\*[^*]*|[^*]+\\*?)$"
         },
         "phase": {
           "description": "The phases the binding covers; empty covers every phase. A plan with\nseveral sides names every side's phase or none.",
@@ -1444,7 +1468,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "minLength": 1
         },
         "priority": {
           "description": "The priority band the request carries, as a closed range.",
@@ -1469,7 +1494,7 @@
           ]
         },
         "prompt_tokens": {
-          "description": "The request's prompt token count, as a closed range.",
+          "description": "The request's prompt size, as a closed range: the count of its\ntoken ids, and for a request of text alone its text's bytes over\nfour.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_uint32"
@@ -1484,7 +1509,8 @@
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "uniqueItems": true
         }
       },
       "additionalProperties": false
@@ -1526,14 +1552,16 @@
       "properties": {
         "name": {
           "description": "The header's name, lowercase, listed in `view.headers`.",
-          "type": "string"
+          "type": "string",
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
         },
         "values": {
           "description": "The values that match; empty matches the header's presence.",
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "uniqueItems": true
         }
       },
       "additionalProperties": false,
@@ -1578,7 +1606,7 @@
           "const": "pd-pair"
         },
         {
-          "description": "The pair, then the encode profile over the encoders of the chosen\nprefill's class, once per encode item or once for the items taken\nas one; all three sides named. A request with items that no encoder\nis open to is refused ahead of the pair.",
+          "description": "The pair, then the encode profile over the encoders of the chosen\nprefill's class, once per encode item or once for the items taken\nas one; all three sides named. A request with items that no encoder\nis open to is refused ahead of the pair. The pair of a request with\nitems is picked among the prefills whose class holds an open encoder\nthat takes its media. A decode without the vision a request asks of\nit is no candidate of the pair either.",
           "type": "string",
           "const": "epd"
         }
@@ -1620,7 +1648,8 @@
             "$ref": "#/$defs/KeySourceSpec"
           },
           "minItems": 1,
-          "maxItems": 13
+          "maxItems": 13,
+          "uniqueItems": true
         },
         "strip_lineage": {
           "description": "Take the turn and retry suffixes off a key, so every turn of a\nconversation shares one (`conv_t2_r1` keys as `conv`); default\nfalse.",
@@ -1641,7 +1670,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
         },
         "rid": {
           "description": "The request's own id, the `rid` of its body: `true` names it. Under\na ring's prefix form (`prefix_tokens`) its key names the session\nalone: a sessions rule pins it, and the ring places the request by\nits prompt. The plain ring places by it, and so does a controller's\nprefix ring where its host's frame does not say the id handed it.",
@@ -1662,7 +1692,7 @@
           "type": "boolean"
         },
         "target": {
-          "description": "A source that names the one worker the request goes to, and hands\nno key. The header's value is a number that counts, from 0 and in\nthe order of the request's list of workers, the workers that can\ntake the request when it arrives: so a number names another worker\nwhile one ahead of it is down. A request that carries it goes to\nthat worker and to no other. Where the value is no number, or\nfewer workers can take the request, it is shed under\n`target-worker`. Where no worker at all can take it, it is placed\nas a request that names none and carries no key. A header that is\nabsent, empty or not text names no worker. One entry a block,\nbeside the eight and never without one of them: a header alone,\nso `rid`, `max_bytes` and `client` are refused beside it. It is\nread for a request a program places in process: a single request,\nand a pair under the `pd-pair` plan, on each side whose profile\nscores by `consistent-hash` with no `prefix_tokens`. A pair's\nprefill is counted among the prefills that have a decode to pair\nwith. Its decode is counted among the partners of its prefill: the\none the request names, or the one the prefill's own profile picks.\nA request under the `epd` plan is not read for it. Default false.",
+          "description": "A source that names the one worker the request goes to, and hands\nno key. The header's value is a number that counts, from 0 and in\nthe order of the request's list of workers, the workers that can\ntake the request when it arrives: so a number names another worker\nwhile one ahead of it is down. A request that carries it goes to\nthat worker and to no other. Where the value is no number, or\nfewer workers can take the request, it is shed under\n`target-worker`. Where no worker at all can take it, it is placed\nas a request that names none: a single request then carries no\nkey, and a pair keeps its own. A header that is absent, empty or\nnot text names no worker. One entry a block,\nbeside the eight and never without one of them: a header alone,\nso `rid`, `max_bytes` and `client` are refused beside it. It is\nread for a request a program places in process: a single request,\nand a pair under the `pd-pair` plan, on each side whose profile\nscores by `consistent-hash` with no `prefix_tokens`. A pair's\nprefill is counted among the prefills that have a decode to pair\nwith. Its decode is counted among the partners of its prefill: the\none the request names, or the one the prefill's own profile picks.\nA request under the `epd` plan names the workers of its pair so,\non each side that scores so, and no encoder. Where its decode's\nside alone scores so, such a request is shed under `target-worker`\nwhere it carries an item or needs a decode that takes images.\nDefault false.",
           "type": "boolean"
         }
       },
@@ -1674,14 +1704,17 @@
       "properties": {
         "sticky_header": {
           "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where the binding names its key's sources under\n`routing_key`: a binding names them once.",
-          "type": "string"
+          "type": "string",
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]*$"
         },
         "headers": {
           "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `routing_key` too.",
           "type": "array",
           "items": {
-            "type": "string"
-          }
+            "type": "string",
+            "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
+          },
+          "uniqueItems": true
         },
         "ttl_s": {
           "description": "How long an idle key stays pinned, in seconds, before the rule's\nnext sweep forgets it; above zero (default 14400), `4294967295` for\never.",
@@ -1721,8 +1754,25 @@
           "default": "original"
         },
         "rule_placed": {
-          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nneither the engine's record of sent prefixes nor a lent tree\ntakes its prompt. The session table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files for a single request, and tells such a request\noff its file by it all the same. Its file keeps no word of a pair's\nside: a controller takes `told` alone under the `pd-pair` plan.",
+          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nnothing takes its prompt: not the engine's record of sent\nprefixes, not a lent tree, not a lent placement map. The\nsession table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files for a single request, and tells such a request\noff its file by it all the same. Its file keeps no word of a pair's\nside: a controller takes `told` alone under the `pd-pair` plan.",
           "$ref": "#/$defs/RulePlaced"
+        },
+        "sides": {
+          "description": "The sides of a pair the rule covers: `prefill` or `decode`, or both,\neach named once. Left out, the rule covers both sides. Stated under\nthe `pd-pair` plan, and under `epd` for the plan's pair.\n\nA side the rule does not name is its profile's alone. The rule reads,\nclaims and writes no pin of that side's session. A side whose picker\nleaves the placement to the rule is not left out. A gateway leaves a\nrole out of its sticky override where the role's policy keeps a\nrouting key's handling to itself, as its `manual` and its\n`consistent_hashing` do.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "prefill",
+              "decode"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true
         }
       },
       "additionalProperties": false
@@ -1792,7 +1842,7 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile recorded on the lease. Exactly one of `percent`,\n`tenants` and `header` chooses the share.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\na `percent` of a binding of one profile, and refuses every other\ncanary by its path.",
       "type": "object",
       "properties": {
         "profile": {
@@ -1800,7 +1850,7 @@
           "type": "string"
         },
         "percent": {
-          "description": "A share of requests, 0 to 100.",
+          "description": "A share in a hundred, 1 to 100: of the binding's routing keys, and\nof its requests that carry none. A key's requests all fall on one\nside while the share stands.",
           "type": [
             "integer",
             "null"
@@ -1814,7 +1864,8 @@
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "uniqueItems": true
         },
         "header": {
           "description": "A request header that selects the canary.",
@@ -1834,15 +1885,15 @@
       ]
     },
     "Override": {
-      "description": "Whether a request may name its profile through the override header.",
+      "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",
       "oneOf": [
         {
-          "description": "The override header is honoured.",
+          "description": "A request that names a profile of the document is decided by it.\nUnder the `single` plan alone.",
           "type": "string",
           "const": "allowed"
         },
         {
-          "description": "The override header is ignored.",
+          "description": "The binding's profile decides every request: a name is ignored.",
           "type": "string",
           "const": "locked"
         }
@@ -1864,7 +1915,7 @@
       "type": "object",
       "properties": {
         "sample": {
-          "description": "Each decider of a controller, and each calling thread in a host's\nown process, keeps every Nth pick or shed it counts. The count\nstarts over under a new generation, and in a controller under a new\nlead. Zero keeps none. In a host's own process a request is counted\nonly where an id names it.",
+          "description": "Each decider of a controller, and each calling thread in a host's\nown process, keeps every Nth pick or shed it counts. The count\nstarts over under a new generation, and in a controller under a new\nlead. In a host's own process it also starts over under another\nengine, by the document's number. Zero keeps none. In a host's own\nprocess a request is counted only where an id names it.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,

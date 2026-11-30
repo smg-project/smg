@@ -392,7 +392,10 @@ pub enum ShedReason {
 /// decision that drew first ([`Trace::drew_first`]) asked the filters about
 /// the rows it drew alone and holds no count of the pool: [`Survivors::get`]
 /// answers `None` there, never a zero, and a reader prints the word, not a
-/// number. The default is a count of zero.
+/// number. A pair decided by each side's draw is no such decision: its draw
+/// is asked only where the whole pass keeps every row, and it writes the
+/// count that pass writes, the size of its prefill list. The default is a
+/// count of zero.
 ///
 /// The count and its absence are one word of the record, written by one
 /// store as the bare count was: a trace that says whether it counted is the
@@ -549,7 +552,10 @@ impl Trace {
     /// is of the rows drawn. A decision by the rows its key names carries
     /// the mark with no draw, a pin followed or a ring walked
     /// ([`Engine::decide_keyed`](crate::engine::Engine::decide_keyed)): no
-    /// pass ran for it either, and `top` is of the rows it hands out.
+    /// pass ran for it either, and `top` is of the rows it hands out. A
+    /// pair decided by each side's draw does not carry it: that draw stands
+    /// for a pass that keeps every row, and the trace holds the count that
+    /// pass writes.
     pub const fn drew_first(&self) -> bool {
         self.survivors.get().is_none()
     }
@@ -619,7 +625,9 @@ pub enum OverlapSource {
 /// statement, so nothing is stated of the decode. A decision given no rows
 /// states nothing. Neither does a pair's decode decided again, an encode
 /// request's pair, or a pick the binding's sessions rule keeps from the
-/// profile.
+/// profile. A single request decided inside a placement map its host
+/// lends under a hash index states no share, as the classic policy
+/// observes no match ratio under that index.
 /// [`Engine::decide`](crate::engine::Engine::decide) itself states nothing.
 ///
 /// A request decided inside a tree its host lends is given the rows the
@@ -677,9 +685,9 @@ impl Overlap {
     /// index where `indexed` and else from the predictor, with a margin's
     /// word. Whoever states blocks ends here: a prefix stage's own word
     /// ([`Scorer::said`](crate::engine::Scorer::said)) and the engine over
-    /// worker lists ([`Self::held`]), so the two name one source for one
-    /// count. The counts are halved where every statement ends
-    /// ([`Self::halved`]).
+    /// worker lists (`Self::held`, a method of the `in-process` feature),
+    /// so the two name one source for one count. The counts are halved
+    /// where every statement ends ([`Self::halved`]).
     pub(crate) fn of(blocks: u32, indexed: bool, request_blocks: u32, margin_held: bool) -> Self {
         let source = if blocks == 0 {
             OverlapSource::None
@@ -749,10 +757,11 @@ impl Overlap {
 /// (`lease_events::stages_hear`): by the front in a gateway's own process,
 /// and by a controller where it files the pick's lease. Under `untold` no
 /// stage hears the issue or the dispatch of such a single request, the
-/// record of sent prompts takes no entry behind it and a lent tree
-/// stores no prompt for it, as a gateway's sticky map keeps a request it
-/// places from the gateway's policy. Under `told`, the default, the stages
-/// hear both and where the prompt went is kept as behind any pick. The
+/// record of sent prompts takes no entry behind it, and a lent tree or
+/// placement map stores no prompt for it, as a gateway's sticky map keeps
+/// a request it places from the gateway's policy. Under `told`, the
+/// default, each of the two is heard by the stages that name it, and
+/// where the prompt went is kept as behind any pick. The
 /// session table hears the dispatch under either. Each side of a pair is
 /// placed by a decision of its own and states its own word: the pick the
 /// prefill side's, and its pairs the decode side's
@@ -935,10 +944,26 @@ pub struct Shed {
     /// parts from it too where a pair stands only among the workers the
     /// demand left out.
     /// The decode side too where the prefill was picked and the decode's
-    /// run refused. A decode decided again names the decode side, and the
-    /// prefill side where the held prefill left its list. A pair whose
+    /// run refused. A decode decided again names the decode side where
+    /// its own run refused, and the prefill side where the held prefill
+    /// left its list. A pair whose
     /// named worker's number reaches nobody (`target-worker`) names the
-    /// side it reaches nobody on, the prefills' first. A call's shed as
+    /// side it reaches nobody on, the prefills' first. A pair whose named
+    /// workers cannot be sent to after all names the decode side where a
+    /// pair of the call's last decision lost its decode alone, and the
+    /// prefill side otherwise: that selection asks the prefill first.
+    /// A pair held to its named prefill alone, whose route's rule is
+    /// asked then and takes no worker of a list, names that list's
+    /// side: the call ends on the rule's refusal. It names the prefill
+    /// side where the rule refuses the named prefill, whatever the rule
+    /// would say of the decodes: no decode is asked behind it. That
+    /// selection judges every prefill it can pair. There it can place
+    /// the pair on another prefill, by its fallback over a veto too.
+    /// Where another prefill is open and none left pairs with an open
+    /// decode, it refuses for the decode's role, unless that fallback
+    /// finds a pair.
+    /// An encode request the pass is laid for names none there. A
+    /// call's shed as
     /// saturated that stands behind a route's rule names the side of the
     /// list that selection judges among the rule's workers: the prefill
     /// side where none of the rule's prefills can take the request,
@@ -953,7 +978,8 @@ pub struct Shed {
     /// encoders or an item, for the pairs they serve, for the decodes
     /// that take its images, for a list's places), for a call's shed
     /// with no endpoint that stands
-    /// behind a route's rule, whose lists the rule narrowed, and for a
+    /// behind a route's rule, whose lists the rule narrowed (a pair held
+    /// to its named prefill alone apart, as above), and for a
     /// refusal that came over a link: the protocol's message has no field
     /// for it. A shed made where no prefill of the lists pairs with any
     /// decode keeps its side under a route's rule: the rule is not asked
@@ -1089,13 +1115,6 @@ pub(crate) const WIRES: &str = "wires";
 
 /// The stage a decision is shed under when its gateway hints a subset of 0
 /// of a pool that has rows: a decision over no candidates, as it asked.
-#[cfg_attr(
-    not(feature = "in-process"),
-    expect(
-        dead_code,
-        reason = "the deciders that shed under it are built under `in-process`"
-    )
-)]
 pub(crate) const SUBSET_HINT: &str = "subset-hint";
 
 /// The stage a request is answered under for the places it is held to
@@ -1115,8 +1134,218 @@ pub(crate) const PLACES: &str = "places";
 /// a controller's served decision. A pair's decision is shed under it
 /// where the number its decode side states reaches no row
 /// ([`Constraints::target_worker`](crate::engine::view::Constraints::target_worker)),
-/// and declined under it where the number stands beside no places.
-pub(crate) const TARGET_WORKER: &str = "target-worker";
+/// and declined under it where the number stands beside no places. A
+/// caller that reads the name answers a shed under it as a decline,
+/// whatever its reason.
+pub const TARGET_WORKER: &str = "target-worker";
+
+/// The name a request is declined under ([`ShedReason::PolicyDeclined`])
+/// where the spec in force binds no plan of the request's kind for its
+/// model. A caller that reads the name may answer that no retry changes
+/// it.
+pub const BINDING: &str = "binding";
+
+/// The name a request that names its profile is declined under
+/// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
+/// and the name is of no profile that binding could name. The call that
+/// takes a name says it (`InProcess::place_overriding`). A caller that
+/// reads the name may answer that no retry changes it.
+pub const PROFILE_OVERRIDE: &str = "profile-override";
+
+/// Whether `name` is one of the engine's own refusal words: a name the
+/// engine sheds or declines under that no stock stage bears. The registry
+/// takes a host's stage of such a name, and no document can name that
+/// stage, so a host asks this of a name before it ships a stage. The public
+/// [`BINDING`], [`TARGET_WORKER`] and [`PROFILE_OVERRIDE`] are among the
+/// words. A stock stage's name is none of them: the registry itself refuses
+/// a host's stage under one. The name is matched whole and by case. A later
+/// release may keep more names.
+#[must_use]
+pub fn refuses_under(name: &str) -> bool {
+    KEPT.contains(&name)
+}
+
+/// The stage a pool is shed under when none of its rows takes the pixels
+/// its request holds, an image or a video: the `epd` plan's vision rule
+/// sheds under it, and so does a request's vision demand
+/// ([`UnmetDemand::Vision`](crate::engine::demands::UnmetDemand::Vision)).
+pub(crate) const VISION: &str = "vision";
+
+/// The stage a pool is shed under when none of its rows processes media by
+/// reference
+/// ([`UnmetDemand::References`](crate::engine::demands::UnmetDemand::References)).
+pub(crate) const REFERENCES: &str = "references";
+
+/// The stage a pool is shed under when its rows that process media by
+/// reference all run the other pipeline than the request names
+/// ([`UnmetDemand::Pipeline`](crate::engine::demands::UnmetDemand::Pipeline)).
+pub(crate) const PIPELINE: &str = "pipeline";
+
+/// The stage a pool is shed under when each of its rows states a context
+/// window that holds less than the request needs
+/// ([`UnmetDemand::Window`](crate::engine::demands::UnmetDemand::Window)).
+pub(crate) const CONTEXT_WINDOW: &str = "context-window";
+
+/// The stage a pool is shed under when none of its rows decides a
+/// constraint as the request's was decided
+/// ([`UnmetDemand::Decoding`](crate::engine::demands::UnmetDemand::Decoding)).
+pub(crate) const DECODING: &str = "decoding";
+
+impl crate::engine::UnmetDemand {
+    /// The stage a pool this demand left nobody is shed under. A runtime is
+    /// the rest of a request's wire, and is shed as its gateway's wires
+    /// are. Vision is shed under the word of the `epd` plan's vision rule.
+    /// An encode request's encoders are shed under none of these: the
+    /// encode pass keeps their part of a demand in its one test of an
+    /// encoder, and names what they lack in its own order.
+    #[must_use]
+    pub const fn stage(self) -> &'static str {
+        match self {
+            Self::Runtime => WIRES,
+            Self::Vision => VISION,
+            Self::References => REFERENCES,
+            Self::Pipeline => PIPELINE,
+            Self::Window => CONTEXT_WINDOW,
+            Self::Decoding => DECODING,
+        }
+    }
+}
+
+/// The stage a decision names when it is refused for its affinity column:
+/// what a host counts its sheds under.
+pub(crate) const AFFINITY_COLUMN: &str = "affinity-column";
+
+/// The stage a decision names when a profile that shows its rows to a
+/// plugin was handed rows that carry a mask beside them.
+pub(crate) const WRITTEN_ROWS: &str = "written-rows";
+
+/// The crate's word, in a shed's `emptied_by`, for a pool no stage emptied.
+pub(crate) const NO_STAGE: &str = "none";
+
+/// The stage a pair is shed under where no row of a side is of a class
+/// that pairs with the other side's: a picked prefill no decode pairs with.
+pub(crate) const PARTNERS: &str = "partners";
+
+/// The stage a pair's decision names where the workers left pair with
+/// nobody that stands: a prefill side narrowed to the classes with an open
+/// partner that keeps no row (the framework's `filter`), prefills that
+/// stand and pair with no decode, and a shed with no endpoint whose worker
+/// with room pairs with nobody (the framework's `Half::refused_room`).
+pub(crate) const PARTNERED: &str = "partnered";
+
+/// The stage a decode asked again is shed under where the prefill its call
+/// holds left the lists.
+pub(crate) const PREFILL_GONE: &str = "prefill-gone";
+
+/// The stage named when no encoder is open for the request though one that
+/// takes it is registered, or when none is registered at all: a retry may
+/// find one. Where the overload veto left none open under a binding that
+/// sheds, the veto's own stage, `not-overloaded`, is named in its stead.
+pub(crate) const ENCODERS: &str = "encoders";
+
+/// The stage named when the request holds pixels, an image or a video, and
+/// none of the registered encoders that would take it otherwise takes
+/// images. A demand for vision the request states is the same test.
+pub(crate) const ENCODE_VISION: &str = "encode-vision";
+
+/// The stage named when no registered encoder hands to a prefill of a pair:
+/// a pushing encoder states no role, or no prefill states its end.
+pub(crate) const EC_COMPATIBLE: &str = "ec-compatible";
+
+/// The stage named when no registered encoder takes the request's media,
+/// by the request's own facts or by the media a demand of it names.
+pub(crate) const ENCODE_MEDIA: &str = "encode-media";
+
+/// The stage named when the decode must take images and no decode of a pair
+/// an encoder serves does.
+pub(crate) const DECODE_VISION: &str = "decode-vision";
+
+/// The stage named when a column of the encode pool is not one entry a row.
+pub(crate) const ENCODE_COLUMN: &str = "encode-column";
+
+/// The stage named when a request with items meets an encode profile that
+/// shows its rows to a plugin: no scope is opened over the encoders offered
+/// to a key.
+pub(crate) const ENCODE_SCOPE: &str = "encode-scope";
+
+/// What a request that states the later decode is declined under where its
+/// decode is held to the ones that take images, by its demand or by
+/// references beside an image or a video: a decode asked again takes no
+/// items, so nothing there holds it to a decode that takes images. So is
+/// one that leaves a part of its hard demand to its encoders: a decode
+/// asked again would hold the decode to the whole.
+pub(crate) const DECODE_LATER: &str = "decode-later";
+
+/// What a request that carries encode items over other lists than an
+/// encode request's three is declined under: no list of it holds an encoder.
+/// A request of several items that no encoder takes but ones of a prepared
+/// input is declined under it too: the encode pass places one item of that
+/// form.
+pub(crate) const ENCODE_ITEMS: &str = "encode-items";
+
+/// What a request is shed under where its route's rule takes no worker of
+/// its list: the rule's own name on a request (`PlaceRequest::admits`). A
+/// pair's first decision's shed as saturated is the answer in its place
+/// where that shed stands.
+pub(crate) const ADMITS: &str = "admits";
+
+/// What a request is shed under where its call's earlier decisions left
+/// none of its budget (`PlaceRequest::budget_micros`).
+pub(crate) const BUDGET: &str = "budget";
+
+/// What a shed reads under at a gateway that asks a controller, where the
+/// name the controller answered under is no stage of a demand and is not
+/// [`BINDING`]: the client's door keeps those by name and reads every
+/// other name as this one.
+pub(crate) const CONTROLLER: &str = "controller";
+
+/// Every name the engine refuses under by itself: its own words in a
+/// shed's `emptied_by`, beside the names of the stages. Each place that
+/// refuses under one reads its constant here. The registry takes a host's
+/// stage of such a name, and the validator refuses a document that names
+/// it, and at the name it answers
+/// [`SpecError::BadStage`](crate::document::SpecError::BadStage): no
+/// document runs a stage registered under one. The validator holds a
+/// stage to its registered name at every build, so no stage it takes
+/// answers such a name then. A stage can still bear one in ways the
+/// validator does not see. Two are known: a profile a host builds in
+/// code, and a stage that answers one name where the registry or the
+/// validator asks it and another behind that: where the engine is built,
+/// where a profile is kept, or at a decision. A host asks
+/// [`refuses_under`] of a name before it ships a stage. Under
+/// [`CONTROLLER`] the client's door also reads a stage of the
+/// controller's own document.
+pub(crate) const KEPT: [&str; 29] = [
+    WIRES,
+    SUBSET_HINT,
+    PLACES,
+    TARGET_WORKER,
+    BINDING,
+    PROFILE_OVERRIDE,
+    VISION,
+    REFERENCES,
+    PIPELINE,
+    CONTEXT_WINDOW,
+    DECODING,
+    AFFINITY_COLUMN,
+    WRITTEN_ROWS,
+    NO_STAGE,
+    PARTNERS,
+    PARTNERED,
+    PREFILL_GONE,
+    ENCODERS,
+    ENCODE_VISION,
+    EC_COMPATIBLE,
+    ENCODE_MEDIA,
+    DECODE_VISION,
+    ENCODE_COLUMN,
+    ENCODE_SCOPE,
+    DECODE_LATER,
+    ENCODE_ITEMS,
+    ADMITS,
+    BUDGET,
+    CONTROLLER,
+];
 
 /// A shed the deciders say in the engine's place, in the shape of the
 /// engine's own.

@@ -154,6 +154,7 @@ fn a_mask_is_numbered_with_the_encoders_offered() {
     filters.retain(|filter| filter.name() != "healthy");
     filters.push(Box::new(MaskedSoftly));
     engine.marks[encode] = framework::Marks::of(&engine.profiles[encode], engine.orders[encode]);
+    refold(&mut engine);
     // The first encoder is of another class: the two offered stand at 0 and
     // 1, the first of them masked and the second the fuller.
     let mut bed = Bed::new();
@@ -187,6 +188,7 @@ fn a_mask_over_every_encoder_offered_is_read_as_it_is_handed() {
     let filters = &mut own(&mut engine.profiles[encode]).filters;
     filters.retain(|filter| filter.name() != "healthy");
     engine.marks[encode] = framework::Marks::of(&engine.profiles[encode], engine.orders[encode]);
+    refold(&mut engine);
     let mut bed = Bed::new();
     bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 0)];
     bed.facts = vec![pushing(1), pushing(1)];
@@ -242,6 +244,7 @@ fn the_held_rows_of_a_mask_are_numbered_with_it() {
         engine.marks[profile] =
             framework::Marks::of(&engine.profiles[profile], engine.orders[profile]);
     }
+    refold(&mut engine);
     let open = Constraints::default();
     let (masked, held) = (
         masking(&[1]),

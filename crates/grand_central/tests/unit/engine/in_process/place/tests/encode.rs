@@ -1,7 +1,10 @@
 //! The cases of a request with an encode request's three lists.
 
+mod limit;
+mod named;
 mod rows;
 mod ruled;
+mod sessions;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -11,6 +14,7 @@ use super::{
 };
 use crate::{
     engine::{decision_engine::DecodeRefused, EncoderFacts},
+    store::EncodeHandoff,
     tracking::lease::TransportClass,
 };
 
@@ -88,10 +92,10 @@ fn keeping() -> PolicySpec {
 }
 
 /// An engine under `document`, and what its stages heard of each lease.
-/// One more profile, which no binding names, picks by [`InOrder`]: every
-/// profile's stages hear every lease, so that picker hears each word once
-/// and picks for no request. The encode side's [`ByItem`] is at hand under
-/// its name.
+/// One more profile, which no binding names, picks by [`InOrder`]: a
+/// lease's word goes to the stages of every profile that name it, so that
+/// picker hears each word once and picks for no request. The encode
+/// side's [`ByItem`] is at hand under its name.
 fn hearing(mut document: PolicySpec) -> (&'static InProcess, Heard) {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -124,7 +128,7 @@ type Said<'a> = (&'a [EncoderFacts], &'a [u32]);
 /// What an encoder of the one encode class states: no push, no references.
 const PLAIN: EncoderFacts = EncoderFacts {
     class: 1,
-    pushes: false,
+    handoff: EncodeHandoff::Rendezvous,
     references: false,
 };
 
@@ -262,7 +266,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     }
     // The one encoder pushes, takes references and hands to the prefill.
     let pushes = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         references: true,
         ..PLAIN
     }];
@@ -484,7 +488,7 @@ fn items_handed_as_one_are_placed_on_one_encoder_and_the_placement_says_so() {
         ..EncodeItems::default()
     };
     let pushing = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         ..PLAIN
     }; 2];
     let request = asking(three.lists((&pushing, &[1])), items);
@@ -961,12 +965,13 @@ fn three_lists_with_no_item_are_placed_as_their_pair() {
     assert_eq!(*heard.lock(), [issued(prefill)]);
 }
 
-/// Prefills that are all at their caller's admission limit answer the word
-/// on which the caller waits for room, as a pair's do, and nothing is
-/// issued. A decision that panics is refused and costs its request alone:
-/// the next request over the same lists is placed. So is one placed while
-/// this thread's list of encoders is lent, as a stage places a request from
-/// inside a decision: it takes a list of its own.
+/// Prefills that all stand but for their caller's admission limit, each
+/// beside an open partner, answer the word on which the caller waits for
+/// room, as a pair's do, and nothing is issued. A decision that panics is
+/// refused and costs its request alone: the next request over the same
+/// lists is placed. So is one placed while this thread's list of encoders
+/// is lent, as a stage places a request from inside a decision: it takes a
+/// list of its own.
 ///
 /// The classic router answers the same way where a prefill at its limit
 /// has a partner that can be sent to

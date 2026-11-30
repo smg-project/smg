@@ -418,6 +418,30 @@ fn a_pool_of_one_engine_hands_its_least_rank_and_its_next_and_draws_no_engine() 
     );
 }
 
+/// The trace of a pick over one engine names the two rows handed out, best
+/// first, each at its own score: the scores stand in the order of the rows
+/// kept, and a row handed out is read at its place among them.
+#[test]
+fn the_trace_of_a_pick_over_one_engine_scores_each_row_handed_at_its_place() {
+    let engine = engine_with(Box::new(PowerOfTwo));
+    let (mut rows, listed, ends) = pool_of(&[8], 3);
+    for (row, in_flight) in rows.iter_mut().zip([5, 3, 9, 1, 7, 2, 8, 6]) {
+        row.health.healthy = true;
+        row.in_flight = in_flight;
+    }
+    rows[3].health.healthy = false;
+    let decision = decide(&engine, 11, &rows, Engines::new(0, &listed, &ends));
+    let pick = decision.pick().expect("a pick");
+    assert_eq!(positions(&pick.targets), [5, 1], "the rows handed out");
+    // The rows kept are all but the fourth: the row of the fewest requests
+    // stands fifth among them, and the next stands second.
+    let trace = pick.trace;
+    assert_eq!(
+        trace.top[..usize::from(trace.top_len)],
+        [(rows[5].id, level(&rows[5])), (rows[1].id, level(&rows[1]))],
+    );
+}
+
 #[test]
 fn the_alternate_of_a_pick_by_engines_is_another_engines_row() {
     let engine = engine_with(Box::new(PowerOfTwo));

@@ -7,17 +7,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use prost::Message as _;
+use prost::{encoding::message, Message as _};
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::LoadSnapshot,
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+};
 use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, in_turn, served, taken, Readers, Rows, SnapshotQuery, WorkerRowsQuery, SLICES,
+    asked, in_turn, served, taken, Held, Readers, Rows, SnapshotQuery, WorkerRowsQuery, SLICES,
     SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
     document::operator::snapshot::without_userinfo,
+    engine::view::WorkerId,
     service::{
         controller::{
             election::LeasePlace,
@@ -29,13 +35,15 @@ use crate::{
         proto::{self, snapshot_request::Slice},
     },
     stages::registry::StageRegistry,
-    store::{MemoryStore, Registrant, StoreCheckpoint, WorkerFacts, WorkerRow},
+    store::{GatewayId, MemoryStore, Registrant, StoreCheckpoint, WorkerFacts, WorkerRow},
     worker_host::{Members, Objects},
 };
 
 /// The rows slice alone: every model, no limit.
 const ROWS: SnapshotQuery = SnapshotQuery {
     workers: true,
+    health: false,
+    loads: false,
     spec: false,
     rows: WorkerRowsQuery {
         models: Vec::new(),
@@ -49,7 +57,23 @@ fn rows(cut: &[WorkerRow], asked: &SnapshotQuery, now: Instant) -> (Vec<proto::W
         at: Default::default(),
         epoch: 0,
     });
-    super::rows(&asked.rows, Rows::Shared(cut), now)
+    paged(&asked.rows, Rows::Shared(cut), now)
+}
+
+/// The worker rows `asked` selects out of `read`, the rows slice alone,
+/// beside a holder with no object and a monitor with no report.
+fn paged(asked: &WorkerRowsQuery, read: Rows, now: Instant) -> (Vec<proto::WorkerRow>, bool) {
+    let asked = SnapshotQuery {
+        rows: WorkerRowsQuery {
+            models: asked.models.clone(),
+            limit: asked.limit,
+        },
+        ..ROWS
+    };
+    let (objects, store, loads) = (holder(), MemoryStore::new(), no_report());
+    let held = held(&objects, &store, &loads);
+    let (workers, _, _, truncated) = super::rows(&asked, read, &held, now);
+    (workers, truncated)
 }
 
 /// A request for `slices`.
@@ -97,6 +121,24 @@ fn readers() -> Arc<Readers> {
     Arc::new(Readers::of(feed, 8, SNAPSHOTS_WAITING))
 }
 
+/// The load monitor's reports where it holds none.
+fn no_report() -> Arc<LoadSnapshot> {
+    LoadSnapshot::from_loads_for_test(Vec::new())
+}
+
+/// What a take reads beside the rows.
+fn held<'a>(
+    objects: &'a Objects<Members>,
+    store: &'a MemoryStore,
+    loads: &'a LoadSnapshot,
+) -> Held<'a> {
+    Held {
+        objects,
+        store,
+        loads,
+    }
+}
+
 /// The address of row `n`.
 fn url(n: usize) -> String {
     format!("grpc://10.0.0.{n}:8000")
@@ -124,11 +166,11 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
 
 /// A slice this build does not serve is refused by its name, alone or
 /// beside a served one. A request that names no slice asks for every
-/// one, and is refused by the names of the seven not served.
+/// one, and is refused by the names of the five not served.
 #[test]
 fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let unserved: Vec<Slice> = SLICES.into_iter().filter(|slice| !served(*slice)).collect();
-    assert_eq!(unserved.len(), 7);
+    assert_eq!(unserved.len(), 5);
     for slice in unserved {
         for request in [naming(&[slice]), naming(&[Slice::Workers, slice])] {
             let refused = asked(request).expect_err("refused");
@@ -136,24 +178,24 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
             assert_eq!(
                 refused.message(),
                 format!(
-                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_SPEC",
+                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC",
                     slice.as_str_name()
                 )
             );
         }
     }
     // Two of them, in the contract's order whatever the request's.
-    let two = asked(naming(&[Slice::Loads, Slice::Spec, Slice::Health])).expect_err("refused");
+    let two = asked(naming(&[Slice::Leases, Slice::Spec, Slice::Sessions])).expect_err("refused");
     assert_eq!(
-            two.message(),
-            "slices: this build does not serve SLICE_HEALTH, SLICE_LOADS: it serves SLICE_WORKERS, SLICE_SPEC"
-        );
+        two.message(),
+        "slices: this build does not serve SLICE_SESSIONS, SLICE_LEASES: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC"
+    );
     let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
     assert_eq!(every.code(), Code::Unimplemented);
     assert_eq!(
-            every.message(),
-            "slices: none named is every slice, and this build does not serve SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_PLUGINS, SLICE_KV_INDEX, SLICE_GATEWAYS: it serves SLICE_WORKERS, SLICE_SPEC"
-        );
+        every.message(),
+        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_LEASES, SLICE_PLUGINS, SLICE_KV_INDEX, SLICE_GATEWAYS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC"
+    );
 }
 
 /// A number that names no slice is the caller's error, by the field:
@@ -177,12 +219,12 @@ fn a_number_that_names_no_slice_is_refused_by_the_field() {
     }
 }
 
-/// The two served slices are asked alone or together, in any order, a
+/// The four served slices are asked alone or together, in any order, a
 /// slice named twice as once. A limit of 0 is no limit.
 #[test]
 fn the_served_slices_are_asked_alone_or_together() {
     let both = asked(naming(&[Slice::Spec, Slice::Workers, Slice::Spec])).expect("served");
-    assert!(both.workers && both.spec);
+    assert!(both.workers && both.spec && !both.health && !both.loads);
     assert_eq!(both.rows.limit, usize::MAX);
     assert!(both.rows.models.is_empty());
 
@@ -200,6 +242,11 @@ fn the_served_slices_are_asked_alone_or_together() {
 
     let status = asked(naming(&[Slice::Spec])).expect("served");
     assert!(!status.workers && status.spec);
+
+    let health = asked(naming(&[Slice::Health])).expect("served");
+    assert!(health.health && !health.loads && !health.workers && !health.spec);
+    let loads = asked(naming(&[Slice::Loads, Slice::Health, Slice::Loads])).expect("served");
+    assert!(loads.health && loads.loads && !loads.workers && !loads.spec);
 }
 
 /// Identifiers in clear are refused by name: this build holds no role,
@@ -212,12 +259,12 @@ fn identifiers_in_clear_are_refused_by_name() {
     };
     let refused = asked(request).expect_err("refused");
     assert_eq!(
-            (refused.code(), refused.message()),
-            (
-                Code::Unimplemented,
-                "plain_identifiers: identifiers in clear are an admin's to ask, and this build holds no role"
-            )
-        );
+        (refused.code(), refused.message()),
+        (
+            Code::Unimplemented,
+            "plain_identifiers: identifiers in clear are an admin's to ask, and this build holds no role"
+        )
+    );
 }
 
 /// The models of a snapshot hold a watch's bounds: the count, then each
@@ -265,7 +312,7 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
     };
     let refused = asked(request.clone()).expect_err("refused");
     assert_eq!(refused.message(), "slices: 11 names no slice");
-    request.slices = vec![Slice::Health.into()];
+    request.slices = vec![Slice::Leases.into()];
     let refused = asked(request.clone()).expect_err("refused");
     assert!(refused.message().starts_with("slices: "), "{refused:?}");
     request.slices = vec![Slice::Workers.into()];
@@ -425,7 +472,7 @@ fn rows_past_a_pages_bytes_are_left_out_and_said() {
         limit: 3,
     };
     let (read, serving) = objects.rows_serving(&store, &asked.models, asked.limit);
-    let (page, truncated) = super::rows(&asked, Rows::Told(read, serving), Instant::now());
+    let (page, truncated) = paged(&asked, Rows::Told(read, serving), Instant::now());
     assert_eq!((page.len(), truncated), (1, true));
     assert!(page[0].url.starts_with("grpc://0."));
 }
@@ -509,7 +556,7 @@ fn the_rows_read_for_one_call_are_the_cuts_rows() {
                 objects.rows_serving(&store, &asked.rows.models, asked.rows.limit);
             assert!(read.len() <= limit, "models {models:?}, limit {limit}");
             assert_eq!(
-                super::rows(&asked.rows, Rows::Told(read, serving), now),
+                paged(&asked.rows, Rows::Told(read, serving), now),
                 rows(&cut.rows, &asked, now),
                 "models {models:?}, limit {limit}"
             );
@@ -525,12 +572,14 @@ fn a_controller_with_no_spec_source_serves_its_rows_and_refuses_the_spec_slice()
     let store = Arc::new(MemoryStore::new());
     let id = register(&store, &url(5), "model-a");
     let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let (objects, loads) = (holder(), no_report());
     let take = |asked: &SnapshotQuery| {
         taken(
             asked,
             3,
             "controller-0",
             || Rows::Shared(Arc::new(store.checkpoint())),
+            &held(&objects, &store, &loads),
             &generations,
             Instant::now(),
         )
@@ -596,11 +645,13 @@ fn the_header_names_the_generation_the_spec_slice_tells() {
         spec: true,
         ..ROWS
     };
+    let (objects, loads) = (holder(), no_report());
     let answer = taken(
         &status,
         1,
         "controller-0",
         || -> Rows { panic!("no row is asked: no row is read") },
+        &held(&objects, &store, &loads),
         &generations,
         Instant::now(),
     )
@@ -853,11 +904,7 @@ async fn the_last_call_out_is_the_one_that_leaves_no_call_let_in() {
 }
 
 #[test]
-fn plain_snapshot_rows_map_to_the_previous_wire_rows() {
-    use crate::document::operator::snapshot::{
-        worker_rows_page, Rows as ReadRows, WorkerRowsQuery,
-    };
-
+fn a_snapshots_rows_are_the_previous_wire_rows() {
     let (store, objects) = (MemoryStore::new(), holder());
     for (key, model) in [
         ("grpc://user:secret@host-a:8000", "a"),
@@ -877,23 +924,15 @@ fn plain_snapshot_rows_map_to_the_previous_wire_rows() {
             };
             let (rows, serving) = objects.rows_serving(&store, &models, limit);
             let expected = legacy_rows(&cut.rows, &models, limit, now);
-            for read in [
-                ReadRows::Shared(Arc::clone(&cut)),
-                ReadRows::Told(rows, serving),
-            ] {
-                let found = worker_rows_page(&asked, read, now);
-                let mapped: Vec<_> = found
-                    .rows
-                    .iter()
-                    .map(|row| super::wire::snapshot_row(row, now))
-                    .collect();
-                assert_eq!((mapped, found.truncated), expected, "{models:?}, {limit}");
+            for read in [Rows::Shared(Arc::clone(&cut)), Rows::Told(rows, serving)] {
+                let found = paged(&asked, read, now);
+                assert_eq!(found, expected, "{models:?}, {limit}");
             }
         }
     }
 }
 
-// The wire page that preceded the plain operator rows.
+// The wire page as a snapshot filled it before the rows' shared paging.
 fn legacy_rows(
     cut: &[WorkerRow],
     models: &[String],
@@ -921,4 +960,302 @@ fn legacy_rows(
     });
     let truncated = rows.len() < serving().count();
     (rows, truncated)
+}
+
+/// A row under `key` that serves `model`, written through `objects` and
+/// ready: its id and its worker object.
+fn ready(
+    objects: &Objects<Members>,
+    store: &MemoryStore,
+    key: &str,
+    model: &str,
+) -> (WorkerId, Arc<dyn Worker>) {
+    let written = objects.upsert(store, stated(key, model), Registrant::Control);
+    let id = written.expect("the store takes the write").id();
+    objects.connect_row(store, id, 1);
+    let object = objects.registry().get_by_url(key);
+    (id, object.expect("an object"))
+}
+
+/// The load monitor's report of the worker at `url`, sampled at
+/// `sampled_at`: the queue, the running requests and the window of each of
+/// its ranks.
+fn report(
+    url: &str,
+    ranks: &[(i32, i32, i32)],
+    sampled_at: Instant,
+) -> (String, WorkerLoadResponse) {
+    let rank = |&(queued, running, window): &(i32, i32, i32)| SchedulerLoadSnapshot {
+        num_waiting_reqs: queued,
+        num_running_reqs: running,
+        max_running_requests: window,
+        ..SchedulerLoadSnapshot::default()
+    };
+    let report = WorkerLoadResponse {
+        dp_rank_count: i32::try_from(ranks.len()).expect("a few ranks"),
+        loads: ranks.iter().map(rank).collect(),
+        sampled_at: Some(sampled_at),
+        ..WorkerLoadResponse::default()
+    };
+    (url.to_owned(), report)
+}
+
+/// The slices of the workers that serve `model-a`, `limit` rows a slice:
+/// the rows, their health and their loads.
+fn three(limit: usize) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: true,
+        health: true,
+        loads: true,
+        spec: false,
+        rows: WorkerRowsQuery {
+            models: vec!["model-a".to_owned()],
+            limit,
+        },
+    }
+}
+
+/// The ids an answer's three slices of rows name, a slice each.
+fn named(answer: &proto::Snapshot) -> [Vec<u64>; 3] {
+    [
+        answer.workers.iter().map(|row| row.id).collect(),
+        answer.health.iter().map(|row| row.worker_id).collect(),
+        answer.loads.iter().map(|row| row.worker_id).collect(),
+    ]
+}
+
+/// The health slice tells what a decision reads of each worker object at
+/// the take, in the contract's bits, and the gateways whose veto stands on
+/// the worker at the take: a veto past its instant is not counted. The
+/// rows come in the worker rows' order. `probe_failures`, `reporting_ok`
+/// and `since_ms` read zero. The slices that are not asked stay empty.
+#[test]
+fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let (plain, _) = ready(&objects, &store, &url(1), "model-a");
+    let (loaded, object) = ready(&objects, &store, &url(2), "model-a");
+    assert!(object.set_overloaded(true), "the verdict is new");
+    // Registered and not ready yet.
+    let written = objects.upsert(&store, stated(&url(3), "model-a"), Registrant::Control);
+    let waiting = written.expect("the store takes the write").id();
+    let now = Instant::now();
+    for gateway in [GatewayId(1), GatewayId(2)] {
+        store.gateway_veto(gateway, plain, Some(now + Duration::from_secs(60)));
+    }
+    store.gateway_veto(GatewayId(1), loaded, Some(now + Duration::from_secs(1)));
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let loads = no_report();
+    let asked = SnapshotQuery {
+        workers: false,
+        health: true,
+        ..ROWS
+    };
+    let answer = taken(
+        &asked,
+        3,
+        "controller-0",
+        || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+        &held(&objects, &store, &loads),
+        &generations,
+        now + Duration::from_secs(2),
+    )
+    .expect("the health");
+    let healthy = proto::HealthFlag::Healthy as u32;
+    let overloaded = proto::HealthFlag::Overloaded as u32;
+    let told: Vec<(u64, u32, u32)> = answer
+        .health
+        .iter()
+        .map(|row| (row.worker_id, row.health, row.vetoing_gateways))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (plain.0, healthy, 2),
+            (loaded.0, healthy | overloaded, 0),
+            (waiting.0, 0, 0)
+        ]
+    );
+    for row in &answer.health {
+        assert_eq!(
+            (row.probe_failures, row.reporting_ok, row.since_ms),
+            (0, 0, 0)
+        );
+    }
+    assert!(answer.workers.is_empty() && answer.loads.is_empty() && !answer.truncated);
+}
+
+/// The loads slice tells each worker's report as a decision's record
+/// states it, aged at the take: one sample a worker under no rank, the
+/// ranks of its report summed. A worker the load monitor holds no report
+/// of has no sample.
+#[test]
+fn the_loads_slice_tells_each_workers_report_aged_at_the_take() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let (reporting, _) = ready(&objects, &store, &url(1), "model-a");
+    ready(&objects, &store, &url(2), "model-a");
+    let sampled_at = Instant::now();
+    let two_ranks = report(&url(1), &[(3, 2, 8), (1, 4, 8)], sampled_at);
+    let loads = LoadSnapshot::from_loads_for_test(vec![two_ranks]);
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let asked = SnapshotQuery {
+        workers: false,
+        loads: true,
+        ..ROWS
+    };
+    let answer = taken(
+        &asked,
+        3,
+        "controller-0",
+        || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+        &held(&objects, &store, &loads),
+        &generations,
+        sampled_at + Duration::from_millis(250),
+    )
+    .expect("the loads");
+    let [sample] = answer.loads.as_slice() else {
+        panic!("one sample: {:?}", answer.loads);
+    };
+    let load = sample.load.as_ref().expect("the report's row");
+    assert_eq!(
+        (sample.worker_id, sample.dp_rank, sample.resident_counted),
+        (reporting.0, 0, false)
+    );
+    assert_eq!(
+        (
+            load.queued,
+            load.running,
+            load.max_running,
+            load.report_age_ms
+        ),
+        (4, 6, 16, 250)
+    );
+    assert_eq!(load.source, proto::SignalSource::Poll as i32);
+    assert!(answer.workers.is_empty() && answer.health.is_empty() && !answer.truncated);
+}
+
+/// The health and the loads name the workers the worker rows name: the
+/// models asked, the rows' order and the limit a slice, by either road of
+/// the read. A limit that leaves a worker out is said, and no limit names
+/// every worker of the model.
+#[test]
+fn the_health_and_the_loads_name_the_workers_the_rows_name() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let (first, _) = ready(&objects, &store, &url(1), "model-a");
+    ready(&objects, &store, &url(2), "model-b");
+    let (second, _) = ready(&objects, &store, &url(3), "model-a");
+    let (third, _) = ready(&objects, &store, &url(4), "model-a");
+    let now = Instant::now();
+    let reports = (1..=4).map(|n| report(&url(n), &[(0, 1, 8)], now));
+    let loads = LoadSnapshot::from_loads_for_test(reports.collect());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let take = |asked: &SnapshotQuery, shared: bool| {
+        let read = || {
+            if shared {
+                return Rows::Shared(Arc::new(objects.checkpoint(&store)));
+            }
+            let (rows, serving) =
+                objects.rows_serving(&store, &asked.rows.models, asked.rows.limit);
+            Rows::Told(rows, serving)
+        };
+        let held = held(&objects, &store, &loads);
+        taken(asked, 3, "controller-0", read, &held, &generations, now).expect("the slices")
+    };
+    for shared in [true, false] {
+        let answer = take(&three(2), shared);
+        let two = vec![first.0, second.0];
+        assert_eq!(named(&answer), [two.clone(), two.clone(), two], "{shared}");
+        assert!(answer.truncated, "the model's third worker is left out");
+
+        let answer = take(&three(usize::MAX), shared);
+        let every = vec![first.0, second.0, third.0];
+        assert_eq!(named(&answer), [every.clone(), every.clone(), every]);
+        assert!(!answer.truncated, "{shared}");
+    }
+}
+
+/// A row whose worker object left since the rows were read is in neither
+/// slice. The worker rows are the read's, and still name it.
+#[test]
+fn a_row_whose_object_left_since_the_read_is_in_neither_slice() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let (stays, _) = ready(&objects, &store, &url(1), "model-a");
+    let (leaves, _) = ready(&objects, &store, &url(2), "model-a");
+    let now = Instant::now();
+    let reports = (1..=2).map(|n| report(&url(n), &[(0, 1, 8)], now));
+    let loads = LoadSnapshot::from_loads_for_test(reports.collect());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let cut = Arc::new(objects.checkpoint(&store));
+    objects
+        .remove(&store, leaves, 1)
+        .expect("the store takes the removal");
+    let answer = taken(
+        &three(usize::MAX),
+        3,
+        "controller-0",
+        || Rows::Shared(cut),
+        &held(&objects, &store, &loads),
+        &generations,
+        now,
+    )
+    .expect("the slices");
+    assert_eq!(
+        named(&answer),
+        [vec![stays.0, leaves.0], vec![stays.0], vec![stays.0]]
+    );
+    assert!(!answer.truncated);
+}
+
+/// One page's bytes bound a worker's parts together. Two worker rows that
+/// fill a page to within a health row's bytes are both told where the rows
+/// are asked alone. Asked with their health and their loads, the second
+/// worker's parts pass the page: it is cut from every slice at once, and
+/// the mark says so. The answer of the three slices stays under the frame
+/// a stock client reads.
+#[test]
+fn a_pages_bytes_cut_every_slice_at_one_worker() {
+    const FRAME: usize = 4 * 1024 * 1024;
+
+    // Every take reads at an instant ahead of each row's admission, so a
+    // row tells no age and weighs the same at each take.
+    let at = Instant::now();
+    let wide = |n: usize, len: usize| format!("grpc://{n}.{}:8000", "u".repeat(len));
+    // What one such row weighs in an answer, ready: its address three times.
+    let weighed = |len: usize| {
+        let (store, objects) = (MemoryStore::new(), holder());
+        ready(&objects, &store, &wide(0, len), "model-a");
+        let (told, _) = rows(&objects.checkpoint(&store).rows, &ROWS, at);
+        message::encoded_len(4, &told[0])
+    };
+    let first = PAGE_BYTES / 6 - 100;
+    let len = first + (PAGE_BYTES / 2 - weighed(first)) / 3;
+    let two = 2 * weighed(len);
+    assert!(two <= PAGE_BYTES && PAGE_BYTES - two < 6, "{two}");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let ids: Vec<u64> = (0..3)
+        .map(|n| ready(&objects, &store, &wide(n, len), "model-a").0 .0)
+        .collect();
+    let reports = (0..3).map(|n| report(&wide(n, len), &[(0, 1, 8)], at));
+    let loads = LoadSnapshot::from_loads_for_test(reports.collect());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let take = |asked: &SnapshotQuery| {
+        let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
+        let held = held(&objects, &store, &loads);
+        taken(asked, 3, "controller-0", read, &held, &generations, at).expect("the slices")
+    };
+
+    let alone = take(&ROWS);
+    assert_eq!(named(&alone), [ids[..2].to_vec(), Vec::new(), Vec::new()]);
+    assert!(alone.truncated, "the third row passes the page");
+
+    let every = take(&three(usize::MAX));
+    let one = ids[..1].to_vec();
+    assert_eq!(named(&every), [one.clone(), one.clone(), one]);
+    assert!(every.truncated, "the second worker's parts pass the page");
+    assert!(every.encoded_len() < FRAME, "{}", every.encoded_len());
 }

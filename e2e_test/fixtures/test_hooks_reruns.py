@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from fixtures import hooks
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 
 pytest_plugins = ["pytester"]
 

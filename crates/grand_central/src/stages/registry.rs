@@ -3,13 +3,19 @@
 //! document names a stage; the validator resolves every name here, once,
 //! when the document becomes an engine. No decision reads the catalog.
 //!
-//! One namespace covers the three kinds. A built-in whose parameters are a
+//! One namespace covers the three kinds. The engine keeps the names it
+//! refuses under: a host's stage is taken under one of them, and the
+//! validator refuses a document that names it. At the name it answers
+//! [`SpecError::BadStage`]. A built-in whose parameters are a
 //! struct of the spec (every scorer, the `best-with-temperature` picker) is
 //! held by name and built by the validator from what the document wrote.
 //! A factory that takes no parameters builds a stage at registration to
 //! check its name and again for each use during validation. A factory that
 //! takes parameters builds during validation from each entry that names it.
-//! Each validated policy owns its stages.
+//! Where one of those builds answers another name than the stage is
+//! registered under, the validator refuses the document. Under a name the
+//! engine refuses under neither builds during validation. Each validated
+//! policy owns its stages.
 //!
 //! A stage in code is the host's own binary, trusted as a built-in is: no
 //! sandbox and no budget. A policy that must change without a rebuild is a
@@ -29,7 +35,10 @@ use serde_json::{Map, Value};
 
 use crate::{
     document::spec::{Needs, SpecError, SCORERS},
-    engine::framework::{Filter, Picker, Scorer},
+    engine::{
+        decision::KEPT,
+        framework::{Filter, Picker, Scorer},
+    },
     load::{
         load_report_reader::LoadReportReader,
         signals::{column_named, SignalColumn},
@@ -49,7 +58,8 @@ use crate::{
 };
 
 /// Builds one stage: once at its registration, then once for each place a
-/// document names it in each engine.
+/// document names it in each engine. Under a name the engine refuses under
+/// ([`KEPT`]) no place of a document builds it.
 type Factory<T> = Box<dyn Fn() -> Box<T> + Send + Sync>;
 
 type ScorerFactory =
@@ -81,6 +91,14 @@ pub(crate) enum Found<T: ?Sized, F = Infallible> {
     Built(Box<T>),
     /// The factory the validator calls with the parameters.
     With(F),
+    /// A host's stage under a name the engine refuses under ([`KEPT`]):
+    /// the validator refuses the document that names it, and the lookup
+    /// runs no factory for it.
+    Kept,
+    /// A plain factory's stage that answers another name than the one it
+    /// is held under, with the name it answered: the lookup drops the
+    /// stage, and the validator refuses the document that names it.
+    Misnamed(&'static str),
 }
 
 /// The parameters and profile state available to a stage's factory.
@@ -161,9 +179,10 @@ impl StageBuild<'_> {
     /// Reads the parameters into `T`. A bare name supplies an empty map.
     /// The validator removes a scorer's `weight`, so it appears in
     /// neither `T`'s input nor [`Self::written`]; a filter's map and a
-    /// picker's are handed whole. Derive
+    /// picker's are handed whole. Put
     /// `#[serde(deny_unknown_fields)]` on `T`: otherwise a misspelled
-    /// parameter is ignored and its default runs.
+    /// parameter is ignored, a field with a default takes it, and a
+    /// required field is reported missing.
     pub fn params<T: DeserializeOwned>(&self) -> Result<T, StageError> {
         serde_json::from_value(Value::Object(self.written.clone())).map_err(StageError::from)
     }
@@ -216,10 +235,11 @@ pub(crate) struct SentSlot {
     /// The count the profile's stages read, from the first ask on.
     pub(crate) asked: Option<Arc<DispatchCredit>>,
     /// The count of an earlier profile of the document under the same
-    /// `sent_ttl_ms` and `sent_report_delay_ms`. The engine records a send
-    /// in every count, so two counts under one pair of settings would hold
-    /// the same sends, and the one whose profile decides no request would
-    /// keep them: only a decision's read lets a send go.
+    /// `sent_ttl_ms` and `sent_report_delay_ms`. The engine tells every
+    /// count each send it counts, so two counts under one pair of settings
+    /// would be told the same sends. A report or a time limit ends a send
+    /// only at a read, and a profile that decides no request would give a
+    /// count of its own no read from its decisions.
     pub(crate) shared: Option<Arc<DispatchCredit>>,
 }
 
@@ -334,7 +354,7 @@ pub enum StageRegistryError {
     #[error("stage name {name:?} is already a {held}'s")]
     Held { name: &'static str, held: StageKind },
     /// The stage answers another name than the one it is registered under:
-    /// a document, a shed's reason and the stage itself say one name.
+    /// a document, a shed's reason and the stage itself are to say one name.
     #[error("the {kind} registered as {name:?} answers the name {answers:?}")]
     Misnamed {
         kind: StageKind,
@@ -347,6 +367,19 @@ pub enum StageRegistryError {
 /// build's; a host adds its own under new names and hands the catalog to
 /// the validator ([`crate::document::PolicySpec::validate_in`]).
 ///
+/// A host's stage is taken under a name the engine refuses requests under
+/// by itself, such as [`BINDING`](crate::engine::BINDING) or
+/// [`TARGET_WORKER`](crate::engine::TARGET_WORKER), and validation refuses
+/// a document that names it: at the name it answers
+/// [`SpecError::BadStage`]. A host asks
+/// [`refuses_under`](crate::engine::refuses_under) of a name before it
+/// ships a stage under it.
+///
+/// A stage answers the name it is registered under at every build. A
+/// registration asks a factory that takes no parameter once. Validation
+/// refuses a document that names a stage whose build answers another
+/// name.
+///
 /// A running engine keeps a profile's stages from one document to the next
 /// (`InProcess::apply`) only where both were validated over the stock
 /// table, or over one table of the host's own as it stood at both
@@ -356,10 +389,21 @@ pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
     pickers: Vec<(&'static str, PickerBuild)>,
-    /// Whether the host makes the lifecycle's calls: a stage that needs
-    /// them ([`crate::stages::Lifecycle::needs_lifecycle`]) is in no other
-    /// build.
+    /// Whether the host states each request's tenant
+    /// ([`Self::stating_tenants`]).
+    states_tenants: bool,
+    /// Whether the host states each request's priority band
+    /// ([`Self::stating_priorities`]).
+    states_priorities: bool,
+    /// Whether the host makes the lifecycle's calls by the decision in its
+    /// own hand. The standalone controller does not: it tells a lease's
+    /// words off a file of leases, at its gateways' word. Such a file
+    /// keeps no word of a pair's side, so a sessions rule that keeps a
+    /// pair's side from its profile is in no build of that host.
     lifecycle: bool,
+    /// Whether the host hands the engine the profile a request names
+    /// (`Self::naming_profiles`, in a build with the `in-process` feature).
+    names_profiles: bool,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
     /// adds. Two tables under one number build the same stage under each
@@ -406,9 +450,58 @@ impl StageRegistry {
                 ("manual", of(|| Box::new(Manual))),
                 ("best-with-temperature", Build::Typed),
             ],
+            states_tenants: false,
+            states_priorities: false,
             lifecycle: true,
+            names_profiles: false,
             own: 0,
         }
+    }
+
+    /// The catalog of a host that states each request's tenant. The host
+    /// owes one thing for the word: the tenant its own check of the caller
+    /// resolved for a request stands in the request it hands the engine
+    /// (`PlaceRequest::tenant`, or [`RequestFacts::tenant`] where the host
+    /// makes the facts itself).
+    ///
+    /// The validator takes a binding that states `match.tenant` over this
+    /// catalog. Over any other it refuses the field as not in this build:
+    /// under a host that states no tenant such a binding would take no
+    /// request.
+    ///
+    /// [`RequestFacts::tenant`]: crate::engine::RequestFacts::tenant
+    #[must_use]
+    pub fn stating_tenants(mut self) -> Self {
+        self.states_tenants = true;
+        self
+    }
+
+    /// Whether the host states each request's tenant.
+    pub(crate) fn states_tenants(&self) -> bool {
+        self.states_tenants
+    }
+
+    /// The catalog of a host that states each request's priority band. The
+    /// host owes one thing for the word: a request's band stands in the
+    /// request it hands the engine (`PlaceRequest::priority`, or
+    /// [`RequestFacts::priority`] where the host makes the facts itself).
+    /// A request of no class is in band zero.
+    ///
+    /// The validator takes a binding that states `match.priority` over
+    /// this catalog. Over any other it refuses the field as not in this
+    /// build: under a host that states no band every request is in band
+    /// zero.
+    ///
+    /// [`RequestFacts::priority`]: crate::engine::RequestFacts::priority
+    #[must_use]
+    pub fn stating_priorities(mut self) -> Self {
+        self.states_priorities = true;
+        self
+    }
+
+    /// Whether the host states each request's priority band.
+    pub(crate) fn states_priorities(&self) -> bool {
+        self.states_priorities
     }
 
     /// The table with one more stage of a host's own: under a number of
@@ -418,23 +511,50 @@ impl StageRegistry {
         self
     }
 
-    /// The catalog of a host that makes some lifecycle calls only: the
-    /// validator refuses a stage that needs them, by name, as not in this
-    /// build.
+    /// The catalog of a host that tells a lease's words off a file of
+    /// leases, as the standalone controller does: the validator refuses a
+    /// sessions rule that keeps a pair's side from its profile, by the
+    /// field's name. A stage that needs the lifecycle's calls is in its
+    /// build, as in any host's.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn without_lifecycle(mut self) -> Self {
         self.lifecycle = false;
         self
     }
 
-    /// Whether the host makes the lifecycle's calls.
+    /// Whether the host makes the lifecycle's calls by the decision in its
+    /// own hand, and not off a file of leases.
     pub(crate) fn makes_lifecycle_calls(&self) -> bool {
         self.lifecycle
+    }
+
+    /// The catalog of a host that hands the engine the profile a request
+    /// names. The host owes one thing for the word: it places a request
+    /// that names a profile with `InProcess::place_overriding`, and hands
+    /// that call the name.
+    ///
+    /// The validator takes a binding that says `override: allowed` over
+    /// this catalog. Over any other it refuses the word as not in this
+    /// build, so no host takes a word it does not keep. A build without
+    /// the `in-process` feature has no call that takes a name, and no
+    /// catalog that says so.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn naming_profiles(mut self) -> Self {
+        self.names_profiles = true;
+        self
+    }
+
+    /// Whether the host hands the engine the profile a request names.
+    pub(crate) fn names_profiles(&self) -> bool {
+        self.names_profiles
     }
 
     /// Adds a filter under `name`: a document names it as it names a
     /// built-in. It takes no parameter: a map written under its name is
     /// refused. Refused when the name is held or is not the filter's own.
+    /// Validation refuses a document that names it where a later build
+    /// answers another name.
     /// Built with no context, the filter resolves no signal: validation
     /// refuses one whose needs set `signal_cells`
     /// ([`Self::filter_with`] resolves one).
@@ -458,6 +578,9 @@ impl StageRegistry {
     /// The factory runs once for each place the document names the filter
     /// at every validation, including a start, an apply, and a dry run.
     /// It must have no effect outside the filter it returns.
+    ///
+    /// Under a name the engine refuses requests under the factory runs at
+    /// no place: validation refuses a document that names the filter.
     pub fn filter_with<F>(
         &mut self,
         name: &'static str,
@@ -475,9 +598,10 @@ impl StageRegistry {
 
     /// Adds a scorer under `name`; a document gives it a weight, `{ name:
     /// { weight } }`, or names it bare at weight one. Refused when the name
-    /// is held or is not the scorer's own. Built with no context, the
-    /// scorer resolves no signal: validation refuses one whose needs set
-    /// `signal_cells` ([`Self::scorer_with`] resolves one).
+    /// is held or is not the scorer's own. Validation refuses a document
+    /// that names it where a later build answers another name. Built with
+    /// no context, the scorer resolves no signal: validation refuses one
+    /// whose needs set `signal_cells` ([`Self::scorer_with`] resolves one).
     pub fn scorer<F>(
         &mut self,
         name: &'static str,
@@ -498,6 +622,9 @@ impl StageRegistry {
     /// The factory runs once for each place the document names the scorer
     /// at every validation, including a start, an apply, and a dry run.
     /// It must have no effect outside the scorer it returns.
+    ///
+    /// Under a name the engine refuses requests under the factory runs at
+    /// no place: validation refuses a document that names the scorer.
     pub fn scorer_with<F>(
         &mut self,
         name: &'static str,
@@ -515,9 +642,10 @@ impl StageRegistry {
 
     /// Adds a picker under `name`. It takes no parameter: a map written
     /// under its name is refused. Refused when the name is held or is not
-    /// the picker's own. Built with no context, the picker resolves no
-    /// signal: validation refuses one whose needs set `signal_cells`
-    /// ([`Self::picker_with`] resolves one).
+    /// the picker's own. Validation refuses a document that names it where
+    /// a later build answers another name. Built with no context, the
+    /// picker resolves no signal: validation refuses one whose needs set
+    /// `signal_cells` ([`Self::picker_with`] resolves one).
     pub fn picker<F>(
         &mut self,
         name: &'static str,
@@ -539,6 +667,9 @@ impl StageRegistry {
     /// The factory runs once for each profile that names the picker at
     /// every validation, including a start, an apply, and a dry run. It
     /// must have no effect outside the picker it returns.
+    ///
+    /// Under a name the engine refuses requests under the factory runs for
+    /// no profile: validation refuses a document that names the picker.
     pub fn picker_with<F>(
         &mut self,
         name: &'static str,
@@ -608,44 +739,65 @@ impl StageRegistry {
 
     /// The filter a document names, or how the validator builds it.
     pub(crate) fn find_filter(&self, name: &str) -> Option<Found<dyn Filter, &FilterFactory>> {
-        find(&self.filters, name, Box::as_ref)
+        find(&self.filters, name, Filter::name, Box::as_ref)
     }
 
     /// The scorer a document names, or how the validator builds it.
     pub(crate) fn find_scorer(&self, name: &str) -> Option<Found<dyn Scorer, &ScorerFactory>> {
-        find(&self.scorers, name, Box::as_ref)
+        find(&self.scorers, name, Scorer::name, Box::as_ref)
     }
 
     /// The picker a document names, or how the validator builds it.
     pub(crate) fn find_picker(&self, name: &str) -> Option<Found<dyn Picker, &PickerFactory>> {
-        find(&self.pickers, name, Box::as_ref)
+        find(&self.pickers, name, Picker::name, Box::as_ref)
     }
 }
 
+/// What `held`, the stages of one kind, holds under `name`: the one lookup
+/// behind the three kinds. A name the engine refuses under ([`KEPT`]) that
+/// a stage of the kind holds answers [`Found::Kept`], ahead of any build:
+/// no factory runs for it. One that no stage of the kind holds answers
+/// `None`, as any other name does. A plain factory's stage is asked its
+/// name (`answers`) at every build, as a registration asks it once: one
+/// that answers another name than the one it is held under is dropped
+/// here ([`Found::Misnamed`]).
 fn find<'a, T: ?Sized, B, F>(
     held: &'a [(&'static str, Build<T, B>)],
     name: &str,
+    answers: impl FnOnce(&T) -> &'static str,
     factory_ref: impl FnOnce(&'a B) -> F,
 ) -> Option<Found<T, F>> {
-    held.iter()
-        .find(|(held, _)| *held == name)
-        .map(|(_, build)| match build {
-            Build::Typed => Found::Typed,
-            Build::Factory(factory) => Found::Built(factory()),
-            Build::With(factory) => Found::With(factory_ref(factory)),
-        })
+    let (under, build) = held.iter().find(|(held, _)| *held == name)?;
+    if KEPT.contains(&name) {
+        return Some(Found::Kept);
+    }
+    Some(match build {
+        Build::Typed => Found::Typed,
+        Build::Factory(factory) => {
+            let stage = factory();
+            match answers(&stage) {
+                said if said == *under => Found::Built(stage),
+                said => Found::Misnamed(said),
+            }
+        }
+        Build::With(factory) => Found::With(factory_ref(factory)),
+    })
 }
 
-/// The names by kind, the host's one fact, whether it makes the
-/// lifecycle's calls, and the table's number; a factory has nothing to
-/// print.
+/// The names by kind, what the host says of itself, and the table's number.
+/// The host says whether it states a request's tenant and its priority
+/// band, whether it makes the lifecycle's calls and whether it hands the
+/// engine a profile's name. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
             .field("filters", &self.filters().collect::<Vec<_>>())
             .field("scorers", &self.scorers().collect::<Vec<_>>())
             .field("pickers", &self.pickers().collect::<Vec<_>>())
+            .field("states_tenants", &self.states_tenants)
+            .field("states_priorities", &self.states_priorities)
             .field("lifecycle", &self.lifecycle)
+            .field("names_profiles", &self.names_profiles)
             .field("own", &self.own)
             .finish()
     }

@@ -17,11 +17,10 @@ use parking_lot::Mutex;
 use super::{Entry, Event, Log, LogPositionLost};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
-    engine::view::{Role, WorkerId},
+    engine::view::WorkerId,
     store::{
-        identity, GatewayId, HealthSink, Journal, LeasesStore, MembershipChange, MemoryStore,
-        OutsideLists, Position, StoreCheckpoint, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
-        WorkersStore,
+        identity, GatewayId, Journal, MembershipChange, MemoryStore, OutsideLists, Position,
+        StoreCheckpoint, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
 };
 
@@ -78,7 +77,7 @@ fn all(log: &Log) -> Vec<Entry> {
 }
 
 fn revision(store: &MemoryStore, id: WorkerId) -> u64 {
-    WorkersStore::get(store, id).expect("the row").revision
+    store.row(id).expect("the row").revision
 }
 
 /// A membership event's change, the row it left in the table and its
@@ -139,7 +138,7 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
         ..facts(KEY, 1)
     });
     store.set_term(5);
-    let replaced = WorkersStore::get(&store, a).expect("the row");
+    let replaced = store.row(a).expect("the row");
     let b = store.upsert(facts(KEY, 2)).id();
     // A status write: one the row holds already tells nothing.
     for status in [
@@ -149,7 +148,7 @@ fn every_journaled_entry_tells_one_event_in_the_stores_order() {
     ] {
         store.set_status(b, status, revision(&store, b));
     }
-    let found = WorkersStore::get(&store, b).expect("the row");
+    let found = store.row(b).expect("the row");
     store.remove(b, found.revision);
 
     let entries = all(&log);
@@ -729,16 +728,15 @@ fn later() -> Instant {
     Instant::now() + Duration::from_secs(READS.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
-/// The workers on file that the store's world names as members at `at`,
-/// by id: each holds a slot there. A world holds no row of a worker, and
-/// the rows of record are compared whole by the checkpoint.
+/// The workers on file that a world of the store lists at `at`, by id:
+/// none of them waits for a membership build. A world holds no row of a
+/// worker, and the rows of record are compared whole by the checkpoint.
 fn pool(store: &MemoryStore, at: Instant) -> Vec<WorkerId> {
     store.publish(at);
-    let world = store.snapshot();
     let on_file = store.checkpoint().rows;
     let mut ids: Vec<WorkerId> = on_file.iter().map(|row| row.id).collect();
     ids.sort_unstable();
-    ids.retain(|&id| world.booked_of(id).is_some());
+    ids.retain(|&id| !store.unlisted(id));
     ids
 }
 
@@ -762,7 +760,7 @@ fn a_standby_that_follows_holds_the_leaders_tables_and_its_log() {
     rounds(&leader, &lives, 40);
     reads(&leader);
     let wide = leader.upsert(facts("http://wide:8000", 1)).id();
-    let revision = WorkersStore::get(&leader, wide).expect("the row").revision;
+    let revision = leader.row(wide).expect("the row").revision;
     leader.set_status(wide, WorkerStatus::Ready, revision);
     reads(&leader);
     // A width change, which the stream tells as a relabel.
@@ -987,14 +985,13 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
         let at = later();
         store.publish(at);
         let world = store.snapshot();
-        let mut standing = world
-            .gateway_vetoes("m", Role::Single, ASKER)
-            .standing_at(at);
-        standing.any(|veto| veto.id == kept && veto.held)
+        let listed = [(kept, 0)];
+        let mut standing = world.gateway_vetoes(ASKER).standing_among(&listed, at);
+        standing.any(|veto| veto.held)
     };
     assert!(held(&store));
     assert!(store.restore_from(leader.checkpoint()));
-    assert!(WorkersStore::get(&store, gone).is_none());
+    assert!(store.row(gone).is_none());
     assert!(!store.vetoed(ASKER, kept, now), "the veto in the table");
     assert!(!held(&store), "the veto in the world");
     // And the key that left is free: its next registration is a first one.
@@ -1093,7 +1090,7 @@ fn a_change_that_does_not_fit_the_tables_is_not_applied_and_takes_no_place() {
     for entry in &all(&led) {
         follows(&standby, &followed, entry);
     }
-    let held = WorkersStore::get(&standby, a).expect("the row");
+    let held = standby.row(a).expect("the row");
     let b = identity("http://b:8000", 1);
     let other = WorkerRow {
         id: b,
@@ -1296,7 +1293,7 @@ fn a_followed_row_keeps_the_instant_it_was_admitted_at() {
         Some(relabelled),
     );
     assert!(adopting.landed());
-    let held = WorkersStore::get(&standby, id).expect("the row");
+    let held = standby.row(id).expect("the row");
     assert_eq!((held.revision, held.admitted_at), (2, row.admitted_at));
 }
 
@@ -1336,7 +1333,7 @@ fn a_followed_row_keeps_the_maker_its_leader_wrote() {
         Some(relabelled),
     );
     assert!(adopting.landed());
-    let held = WorkersStore::get(&standby, id).expect("the row");
+    let held = standby.row(id).expect("the row");
     assert_eq!((held.revision, held.maker), (2, found));
 }
 

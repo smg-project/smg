@@ -6,8 +6,16 @@ use smg_worker::{runtime::StallReason, test_support::ready_worker};
 use super::*;
 use crate::{
     document::spec::{Needs, PolicySpec},
-    engine::{framework::InTheWay, list_cell::PublishedList},
+    engine::{framework::InTheWay, in_process::lists::PublishedList},
 };
+
+impl InProcess {
+    /// How many values of a list the engine made so far, for a case that
+    /// counts the fills of a cell.
+    pub(super) fn values_made(&self) -> u64 {
+        self.epochs.load(Ordering::Relaxed)
+    }
+}
 
 const MODEL: &str = "model-a";
 
@@ -136,16 +144,18 @@ fn a_place_is_found_by_its_model_and_phase() {
 }
 
 /// The places one pick decides: the picker places by itself, no stage
-/// scores, and the filters are the two tests of a worker's health.
-/// Round robin's preset is one, random's and passthrough's. No other preset
-/// is one, and each names its own profile and the stage of it that asks more.
+/// orders the rows, and the filters are the two tests of a worker's health.
+/// Round robin's preset is one, random's and passthrough's. So is
+/// `bucket`'s: its scorer orders a prefill's rows alone, and its picker
+/// draws among rows that tie. No other preset is one, and each names its
+/// own profile and the stage of it that asks more.
 #[test]
 fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
-    for name in ["round_robin", "random", "passthrough"] {
+    for name in ["round_robin", "random", "passthrough", "bucket"] {
         let engine = preset(name);
         let document = engine.spec();
         let place = document.place_for(MODEL, Phase::Single);
-        assert!(matches!(place, Place::Alone(_)), "{place:?}");
+        assert!(matches!(place, Place::Alone(_)), "{name}: {place:?}");
     }
     for name in [
         "power_of_two",
@@ -154,7 +164,6 @@ fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
         "prefix_hash",
         "manual",
         "cache_aware",
-        "bucket",
     ] {
         let engine = preset(name);
         let document = engine.spec();
@@ -331,6 +340,28 @@ fn a_pick_turns_the_pools_own_rotation() {
     }
 }
 
+/// A pick over a pool no worker of which passes keeps the turn it took:
+/// its caller holds its own rule for such a pool, and no whole decision of
+/// the engine draws the pool's turn behind it. So the pool's word moves
+/// by that one turn, and the pick behind it lands one worker further than
+/// the turn that kept nobody.
+#[test]
+fn a_pick_that_keeps_nobody_keeps_its_turn() {
+    let engine = preset("round_robin");
+    let profile = alone(&engine);
+    let members = PublishedList::new(pool(4));
+    let pick = |admits: fn(RoutingState) -> bool| {
+        engine.pick(&engine.spec(), profile, members.lent(), admits)
+    };
+    let first = pick(RoutingState::eligible).expect("a worker");
+    let word = &engine.members_of(members.lent()).rotation.0;
+    let before = word.load(Ordering::Relaxed);
+    assert_eq!(pick(|_| false), None, "no worker passes");
+    let turns = word.load(Ordering::Relaxed) - before;
+    assert_eq!(turns, 1, "the turn of the pick, and no other");
+    assert_eq!(pick(RoutingState::eligible), Some((first + 2) % 4));
+}
+
 /// The `random` preset's pick is one draw of its picker over the pool:
 /// every ready worker takes a near even share and a worker that is not
 /// ready takes none, by the pool's own draws and by a pass over a list
@@ -395,6 +426,32 @@ fn a_pick_runs_under_the_handle_its_profile_was_asked_of() {
     }
 }
 
+/// A profile asked of one document and picked under another: where that
+/// document holds no profile at the position, a pick names no worker, by
+/// the pool's own turn and by a pass over a list alike.
+#[test]
+fn a_pick_under_a_document_with_no_profile_at_its_position_names_no_worker() {
+    let mut wide = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let spare = wide.profiles["round_robin"].clone();
+    wide.profiles.insert("a_spare".to_owned(), spare);
+    let wide = engine_of(&wide);
+    // The spare stands first in the document's order: the model's profile
+    // is the second of two.
+    let profile = alone(&wide);
+    assert_eq!(profile, AloneProfile(1));
+    let list = pool(4);
+    let own = wide.pick_among(&wide.spec(), profile, &list, RoutingState::eligible);
+    assert!(own.is_some(), "its own document picks");
+
+    let engine = preset("round_robin");
+    let handle = engine.spec();
+    let members = PublishedList::new(Arc::clone(&list));
+    let turn = engine.pick(&handle, profile, members.lent(), RoutingState::eligible);
+    assert_eq!(turn, None);
+    let pass = engine.pick_among(&handle, profile, &list, RoutingState::eligible);
+    assert_eq!(pass, None);
+}
+
 /// The rotation is the pool's own word: two pools of one engine turn a
 /// rotation each, and a turn of one moves no turn of the other.
 #[test]
@@ -441,7 +498,8 @@ fn each_pool_turns_its_own_word() {
 /// (`model_gateway/src/policies/round_robin.rs:151-153`, `:164-167`):
 /// the turn is not handed to the list's next worker. Its own case of
 /// four workers holds the shares
-/// (`model_gateway/src/policies/round_robin.rs:430-441`).
+/// (`a_refused_row_falls_to_the_admitted_set_and_the_spread_stays_even` in
+/// `model_gateway/tests/unit/policies/round_robin/tests.rs`).
 #[test]
 fn a_pick_keeps_exact_shares_past_workers_not_ready() {
     let engine = preset("round_robin");
@@ -659,7 +717,9 @@ fn a_request_is_made_from_the_document_its_decision_is_made_under() {
             self.generation.set(Some(spec.generation()));
             self.asks.make(spec)
         }
+    }
 
+    impl LendsLists for ReadsDocument<'_> {
         fn workers(&self) -> WorkerLists<'_> {
             self.asks.workers()
         }

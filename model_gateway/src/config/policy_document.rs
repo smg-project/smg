@@ -47,10 +47,10 @@ impl RouterConfig {
     /// The policy document this configuration says, or the first of its
     /// settings that no document says.
     ///
-    /// A pure function of the configuration. The document is not validated
-    /// here, the encode mode of many routers apart: the controller
-    /// validates a document where it is applied, and names there a stage
-    /// its build does not run yet.
+    /// A pure function of the configuration. The controller validates a
+    /// document where it is applied, and names there a stage its build
+    /// does not run yet. What the settings check ahead of that is said at
+    /// [`RoutingSettings::policy_document`].
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
         self.routing_settings().policy_document()
     }
@@ -478,7 +478,7 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 #[cfg(test)]
 mod tests {
     use smg_grand_central::{
-        document::PRESETS,
+        document::{PlanName, PRESETS},
         engine::{Candidate, Constraints, Filter, RequestFacts},
     };
 
@@ -693,10 +693,11 @@ mod tests {
     }
 
     /// The settings' document with labels: each label's model is placed by
-    /// the profile of the policy its label names, right ahead of every
-    /// model's binding, and every other model by the settings' own. With no
-    /// label it is the settings' document. A refused label answers its
-    /// reason, the caller having named its model and policy, and no spec.
+    /// a profile of its own, named for the policy its label names, right
+    /// ahead of every model's binding. Every other model is placed by the
+    /// settings' own. With no label it is the settings' document. A refused
+    /// label answers its reason, the caller having named its model and
+    /// policy, and no spec.
     #[test]
     fn a_label_places_its_model_by_the_profile_of_its_policy() {
         let labels = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
@@ -719,7 +720,8 @@ mod tests {
             let (_, profile) = checked.engine().profile_for(model, Phase::Single)?;
             Some(profile.name.as_str())
         };
-        assert_eq!(placing("llama"), Some("cache_aware"));
+        let own = RoutingSettings::label_profile("cache_aware", "llama");
+        assert_eq!(placing("llama"), Some(own.as_str()));
         assert_eq!(placing("qwen"), Some("round_robin"));
 
         let refused = settings
@@ -774,11 +776,10 @@ mod tests {
 
     /// A binding's `overload` block that says `enabled` and `shed`.
     fn block(enabled: bool, shed: bool) -> OverloadSpec {
-        OverloadSpec {
-            enabled,
-            shed_when_all_vetoed: shed,
-            ..OverloadSpec::default()
-        }
+        let mut overload = OverloadSpec::default();
+        overload.enabled = enabled;
+        overload.shed_when_all_vetoed = shed;
+        overload
     }
 
     /// The stock document with one binding for each of `blocks`, under that
@@ -1463,6 +1464,65 @@ mod tests {
         }
     }
 
+    /// A gateway starts with the manual policy on one side of its pair,
+    /// as it starts with Grand Central off: its own routing builds a
+    /// policy for each side (`PolicyRegistry::set_side_policy`). The
+    /// validator takes the configuration, the settings say a document
+    /// whose manual rule names that side, and the gateway hosts it. It
+    /// does in the pair mode and in the mode with an encode side, as one
+    /// router and as one of many.
+    #[test]
+    fn a_gateway_starts_with_the_manual_policy_on_one_side_of_its_pair() {
+        use crate::config::validation::ConfigValidator;
+        let manual = || Some(at_flag_defaults("manual"));
+        let other = || Some(PolicyConfig::RoundRobin);
+        for (side, prefill_policy, decode_policy) in [
+            ("prefill", manual(), other()),
+            ("decode", other(), manual()),
+        ] {
+            let modes = [
+                RoutingMode::PrefillDecode {
+                    prefill_urls: Vec::new(),
+                    decode_urls: Vec::new(),
+                    prefill_policy: prefill_policy.clone(),
+                    decode_policy: decode_policy.clone(),
+                },
+                RoutingMode::EncodePrefillDecode {
+                    encode_urls: Vec::new(),
+                    prefill_urls: Vec::new(),
+                    decode_urls: Vec::new(),
+                    encode_policy: None,
+                    prefill_policy,
+                    decode_policy,
+                },
+            ];
+            for mode in modes {
+                for enable_igw in [false, true] {
+                    let config = RouterConfig {
+                        enable_igw,
+                        grand_central: true,
+                        policy: PolicyConfig::RoundRobin,
+                        ..config_of(mode.clone())
+                    };
+                    let row = format!(
+                        "manual on the {side} side, {}, enable_igw = {enable_igw}",
+                        config.mode_type()
+                    );
+                    let checked = ConfigValidator::validate(&config);
+                    assert!(checked.is_ok(), "{row}: {:?}", checked.err());
+                    let document = config.policy_document_in_force();
+                    assert!(document.is_ok(), "{row}: {:?}", document.as_ref().err());
+                    let document = document.expect("the settings' document");
+                    let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
+                    assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
+                    let rule = document.bindings[0].sessions.as_ref();
+                    let sides = rule.and_then(|rule| rule.sides.clone());
+                    assert_eq!(sides, Some(vec![side.to_owned()]), "{row}");
+                }
+            }
+        }
+    }
+
     /// A gateway of many routers in the encode mode starts under a main
     /// policy the controller's check refuses: a prefix ring the view carries
     /// no block for, or a cache-aware setting the build does not run. The
@@ -1512,7 +1572,7 @@ mod tests {
             (
                 "a selection temperature",
                 cached("selection_temperature"),
-                1,
+                2,
             ),
             (
                 "an accounting time",
@@ -1545,6 +1605,101 @@ mod tests {
             assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
             assert_eq!(document.bindings.len(), bindings, "{row}");
         }
+    }
+
+    /// A gateway of many routers starts under the sticky routing-key
+    /// override. Its routers share one sticky map (`create_igw_routers` in
+    /// `routers/factory.rs`), which pins a key a role at a time. So under
+    /// every policy the override places, the validator takes the
+    /// configuration, the settings say the binding of three sides ahead
+    /// of the binding of every other request, each with the override's
+    /// rule, and the gateway hosts that document. A regular configuration
+    /// says it as a pair configuration does. A pair under `bucket` stays
+    /// the validator's own refusal. The mode with an encode side says its
+    /// own three sides with the rule, and the gateway hosts that document
+    /// too: the rule places the pair's two sides and no item.
+    #[test]
+    fn a_gateway_of_many_routers_starts_under_the_sticky_override() {
+        use crate::config::validation::ConfigValidator;
+        let overridden = |policy: PolicyConfig, mode: RoutingMode| RouterConfig {
+            enable_igw: true,
+            grand_central: true,
+            policy,
+            routing_key_override: RoutingKeyOverrideConfig {
+                enabled: true,
+                ..RoutingKeyOverrideConfig::default()
+            },
+            ..config_of(mode)
+        };
+        let regular = || RoutingMode::Regular {
+            worker_urls: Vec::new(),
+        };
+        let pair = || RoutingMode::PrefillDecode {
+            prefill_urls: Vec::new(),
+            decode_urls: Vec::new(),
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        for name in [
+            "random",
+            "round_robin",
+            "power_of_two",
+            "least_load",
+            "passthrough",
+            "bucket",
+            "cache_aware",
+            "prefix_hash",
+        ] {
+            for (kind, mode) in [("regular", regular()), ("pair", pair())] {
+                let row = format!("{name}, {kind}");
+                let config = overridden(at_flag_defaults(name), mode);
+                let checked = ConfigValidator::validate(&config);
+                // The validator takes no bucket on a decode side, with
+                // the override or without it.
+                if (name, kind) == ("bucket", "pair") {
+                    assert!(checked.is_err(), "{row}");
+                    continue;
+                }
+                assert!(checked.is_ok(), "{row}: {:?}", checked.err());
+                let document = config
+                    .policy_document_in_force()
+                    .expect("the settings' document");
+                let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
+                assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
+                // The first binding is the one of three sides: a document
+                // of the pair's plan and a single request's holds two
+                // rules too.
+                assert_eq!(document.bindings[0].plan, Some(PlanName::Epd), "{row}");
+                let rules: Vec<bool> = document
+                    .bindings
+                    .iter()
+                    .map(|binding| binding.sessions.is_some())
+                    .collect();
+                assert_eq!(rules, [true, true], "{row}");
+            }
+        }
+        let encode = overridden(
+            PolicyConfig::RoundRobin,
+            RoutingMode::EncodePrefillDecode {
+                encode_urls: Vec::new(),
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+        );
+        let document = encode
+            .policy_document_in_force()
+            .expect("the encode mode's document");
+        let hosted = encode.hosted_policy(&document, &StageRegistry::builtin());
+        assert!(hosted.is_ok(), "the encode mode: {:?}", hosted.err());
+        let rules: Vec<bool> = document
+            .bindings
+            .iter()
+            .map(|binding| binding.sessions.is_some())
+            .collect();
+        assert_eq!(rules, [true, true], "the encode mode");
     }
 
     /// The gateway keeps its tenant header to itself: a document that reads

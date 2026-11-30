@@ -42,13 +42,21 @@ use crate::{
     tenant::{authenticated_tenant_key_from_sha256, DataPlaneCaller, TenantIdentity, TenantKey},
 };
 
+/// Entry in [`AuthConfig`]'s lookup table: the canonical tenant key plus the
+/// configured tenant ID when the key came from `tenant_api_keys`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthKeyEntry {
+    tenant_key: TenantKey,
+    named_tenant_id: Option<Arc<str>>,
+}
+
 /// The configured keys by hash, built at start and swapped whole by a
 /// reload of the key files. The map is shared: the clone axum takes of the
 /// middleware's state on every request is a reference count, whatever the
 /// number of keys, and a request takes the map once.
 #[derive(Clone)]
 pub struct AuthConfig {
-    keys: Arc<ArcSwap<HashMap<[u8; 32], TenantKey>>>,
+    keys: Arc<ArcSwap<HashMap<[u8; 32], AuthKeyEntry>>>,
 }
 
 impl AuthConfig {
@@ -77,18 +85,28 @@ impl AuthConfig {
     pub(crate) fn key_map(
         api_key: Option<String>,
         tenant_api_keys: &[TenantApiKeyEntry],
-    ) -> HashMap<[u8; 32], TenantKey> {
+    ) -> HashMap<[u8; 32], AuthKeyEntry> {
         let mut keys = HashMap::with_capacity(tenant_api_keys.len() + 1);
 
         if let Some(key) = api_key {
             let key_hash = hash_key(&key);
-            keys.insert(key_hash, authenticated_tenant_key_from_sha256(key_hash));
+            keys.insert(
+                key_hash,
+                AuthKeyEntry {
+                    tenant_key: authenticated_tenant_key_from_sha256(key_hash),
+                    named_tenant_id: None,
+                },
+            );
         }
 
         for entry in tenant_api_keys {
+            let tenant_id: Arc<str> = entry.tenant_id.as_str().into();
             keys.insert(
                 hash_key(&entry.key),
-                TenantIdentity::Authenticated(entry.tenant_id.as_str().into()).into_key(),
+                AuthKeyEntry {
+                    tenant_key: TenantIdentity::Authenticated(Arc::clone(&tenant_id)).into_key(),
+                    named_tenant_id: Some(tenant_id),
+                },
             );
         }
 
@@ -99,8 +117,8 @@ impl AuthConfig {
     /// took the previous map finishes under it.
     pub(crate) fn replace(
         &self,
-        keys: HashMap<[u8; 32], TenantKey>,
-    ) -> Arc<HashMap<[u8; 32], TenantKey>> {
+        keys: HashMap<[u8; 32], AuthKeyEntry>,
+    ) -> Arc<HashMap<[u8; 32], AuthKeyEntry>> {
         self.keys.swap(Arc::new(keys))
     }
 
@@ -169,9 +187,9 @@ pub async fn auth_middleware(
             .and_then(bearer_token)
             .map(hash_key);
 
-        let tenant_key = token_hash.as_ref().and_then(|hash| keys.get(hash));
+        let entry = token_hash.as_ref().and_then(|hash| keys.get(hash));
 
-        let Some(tenant_key) = tenant_key else {
+        let Some(entry) = entry else {
             return unauthorized(token_hash.is_some());
         };
 
@@ -184,9 +202,13 @@ pub async fn auth_middleware(
             record.key_id(hash);
         }
 
-        request
-            .extensions_mut()
-            .insert(DataPlaneCaller::new(tenant_key.clone()));
+        let caller = match entry.named_tenant_id.as_ref() {
+            Some(tenant_id) => {
+                DataPlaneCaller::with_named_tenant(entry.tenant_key.clone(), Arc::clone(tenant_id))
+            }
+            None => DataPlaneCaller::new(entry.tenant_key.clone()),
+        };
+        request.extensions_mut().insert(caller);
         // The gateway's key is spent: it identifies the caller and nothing
         // else, and it must not travel on as an upstream's credential; a
         // gateway key presented a second time under a provider's own header

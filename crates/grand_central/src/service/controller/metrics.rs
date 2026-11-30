@@ -54,10 +54,15 @@ pub const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_lag_sec
 pub const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
-/// `suppressed`; a suppressed one made no call), each counted once per
-/// worker and poll interval, for a worker on a connection. A worker is one
-/// rank of its engine: the count is one an engine and interval but for an
-/// engine of several ranks.
+/// `suppressed`; a suppressed one made no call): one for each worker on a
+/// connection, each time the arbitration decides for it. That can be more
+/// or less than once a poll interval. Each group of workers (a model, a
+/// worker type and a connection mode) has a loop. A loop can decide for a
+/// worker at a beat, when a worker of the same engine joins between two
+/// beats, and when a fetch of that engine ends late. It decides for no
+/// worker while a fetch of its own to the worker's engine is open. Each
+/// rank that is a worker of its own counts, and a worker that serves two
+/// models counts in both groups.
 pub const LOAD_POLLS_TOTAL: &str = "smg_grand_central_load_polls_total";
 /// Load polls over a connection that produced no report, by `reason`.
 pub const LOAD_POLL_FAILURES_TOTAL: &str = "smg_grand_central_load_poll_failures_total";
@@ -86,9 +91,13 @@ pub const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// Decide requests this build had no decision for, by `cause` (`fault`,
 /// `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`,
-/// `document_awaited`): the `Busy` answers with no reason, each under what
-/// took its decision. `document_awaited` is a new leader's moment: the
-/// start's document of a replica under a shared lease had not landed yet.
+/// `document_awaited`, `no_member`): the `Busy` answers with no reason,
+/// each under what took its decision. `document_awaited` is a request
+/// under no document: the controller holds none, or the start's document
+/// of a replica under a shared lease has not landed yet. Its gateway
+/// decides such a request. `no_member` is a side issued on a worker that is no
+/// member of the store: neither the decision's world nor the store's own
+/// lookup lists it, and the side got no lease.
 pub const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 /// Decide requests that carried more block hashes than their generation
 /// reads of them: decided over the first ones, the rest hashed for nothing.
@@ -135,7 +144,7 @@ pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_tot
 /// each page takes the kinds and the description from the engine's
 /// constants ([`POLICY_FAULT_KINDS`], [`POLICY_FAULTS_HELP`]). The name
 /// stays a literal here, as every series this module declares (the
-/// reference's guard reads them), and a case holds it to the engine's. It
+/// metrics page's guard reads them), and a case holds it to the engine's. It
 /// never starts again at a new document.
 ///
 /// On a controller `upkeep` is a run of the upkeep at the presence sweep's
@@ -238,8 +247,8 @@ struct DecideCounters {
     /// In the order of [`DecideStats::BUSY`].
     busy: [Counter; 9],
     /// `fault`, `pair_side`, `prompt_text`, `decider_gone`,
-    /// `lease_ids_spent`, `document_awaited`.
-    no_decision: [Counter; 6],
+    /// `lease_ids_spent`, `document_awaited`, `no_member`.
+    no_decision: [Counter; 7],
     hashes_cut: Counter,
     /// `queue_full`, `stream_gone`.
     dropped: [Counter; 2],
@@ -287,7 +296,7 @@ impl Metrics {
         recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLLS_TOTAL),
             None,
-            "Load polls by the arbitration's decision (poll, fallback, suppressed), one per worker on a connection and poll interval".into(),
+            "Load polls by the arbitration's decision (poll, fallback, suppressed), one for each worker on a connection each time the arbitration decides for it".into(),
         );
         recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLL_FAILURES_TOTAL),
@@ -406,6 +415,7 @@ impl Metrics {
                 "decider_gone",
                 "lease_ids_spent",
                 "document_awaited",
+                "no_member",
             ]
             .map(|cause| counter(DECIDE_NO_DECISION_TOTAL, "cause", cause)),
             hashes_cut: recorder
@@ -532,6 +542,7 @@ impl Metrics {
             &counts.gone,
             &counts.unleased,
             &counts.awaited,
+            &counts.no_member,
         ];
         for (counter, count) in self.decides.no_decision.iter().zip(causes) {
             counter.absolute(read(count));

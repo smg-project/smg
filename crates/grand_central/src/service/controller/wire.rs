@@ -53,6 +53,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::gateways::SpecAnswer;
 use crate::{
     document::{
         operator::{Document, NeedsRow, Status},
@@ -448,7 +449,9 @@ impl Checked {
 
     /// The request's hard demands as the frame states them
     /// (`DecideRequest.demands`). The count of a frame that names its
-    /// worker reads them: a worker they leave out takes no number.
+    /// worker reads them: a worker they leave out takes no number. A pair
+    /// that reads the number on neither side runs no count, and its
+    /// decision holds them as every frame's does.
     pub(crate) const fn demands(&self) -> Demands {
         self.demands
     }
@@ -922,17 +925,13 @@ pub(super) fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// Where a controller's lease id holds the term that minted it: the bits
-/// from this one up, over the term's counter.
-const MINTED_UNDER: u32 = 32;
-
 /// A lease this controller minted, as the wire carries it under the term
 /// that minted it, with `left`: what is left, where it is sent, of the time
 /// its gateway has to name the dispatch. The term is the one in the id's
-/// own bits ([`MINTED_UNDER`]): a decode call answered under a later term
-/// names a lease an earlier one minted. The decide call issues one kind of
-/// lease, a credit: on a single request's target, or on each side of a
-/// pair under one id.
+/// own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered under a
+/// later term names a lease an earlier one minted. The decide call issues
+/// one kind of lease, a credit: on a single request's target, or on each
+/// side of a pair under one id.
 fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     let side = match lease.side {
         Side::Single => proto::Side::Single,
@@ -948,7 +947,7 @@ fn lease(lease: &Lease, left: Duration) -> proto::Lease {
         generation: lease.generation,
         session_key: lease.session.get(),
         tokens: lease.tokens,
-        term: lease.id.0 >> MINTED_UNDER,
+        term: lease.id.0 >> LeaseId::MINTED_UNDER,
         dispatch_ttl_ms: millis(left),
         origin: proto::LeaseOrigin::Controller.into(),
     }
@@ -1064,24 +1063,43 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
     }
 }
 
+/// A gateway's answer to a pushed policy spec as the spec read call lists
+/// it: the gateway by its subject, and the answer as its session kept it.
+pub(super) fn ack_row((gateway_id, answer): (String, SpecAnswer)) -> proto::GatewayAckRow {
+    proto::GatewayAckRow {
+        gateway_id,
+        generation: answer.generation,
+        accepted: answer.accepted,
+        error: answer.error,
+    }
+}
+
+/// The source's document as a push carries it, to a gateway's session and
+/// in a standby's event: the source's bytes in the form it wrote them,
+/// under the door's number and digest. No needs are told.
+pub(super) fn spec_push(document: Document) -> proto::SpecPush {
+    proto::SpecPush {
+        generation: document.generation,
+        digest: document.digest.to_string(),
+        document: document.document,
+        format: document.format.as_str().to_owned(),
+        needs: None,
+    }
+}
+
 /// The source's document and its status as a standby is sent them.
 pub(super) fn generation_event(document: Document) -> proto::GenerationEvent {
-    let digest = document.digest.to_string();
+    let applied = unix_micros(document.applied);
+    let push = spec_push(document);
     proto::GenerationEvent {
         status: Some(proto::SpecStatus {
-            generation: document.generation,
-            digest: digest.clone(),
-            applied_unix_micros: unix_micros(document.applied),
+            generation: push.generation,
+            digest: push.digest.clone(),
+            applied_unix_micros: applied,
             mode: proto::ApplyMode::Enforce.into(),
             ..proto::SpecStatus::default()
         }),
-        document: Some(proto::SpecPush {
-            generation: document.generation,
-            digest,
-            document: document.document,
-            format: document.format.as_str().to_owned(),
-            needs: None,
-        }),
+        document: Some(push),
     }
 }
 

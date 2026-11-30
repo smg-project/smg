@@ -707,3 +707,30 @@ fn the_field_set_holds_what_was_selected() {
         assert!(!AccessLogFields::NONE.contains(field), "{field}");
     }
 }
+
+/// The gateway removes the routed worker's header outside the access log
+/// ([`debug_headers`]): the client sees it only under `--debug-headers`, and
+/// a record with the `worker` field names the worker either way.
+#[tokio::test]
+async fn the_record_names_the_worker_whether_or_not_the_client_sees_it() {
+    for enabled in [false, true] {
+        let capture = Capture::default();
+        let _subscriber = test_subscriber(json_subscriber(&capture));
+        let response = app(AccessLogFields::all(), None)
+            .layer(tower::util::MapResponseLayer::new(debug_headers(enabled)))
+            .oneshot(request("/v1/chat/completions"))
+            .await
+            .expect("response");
+        assert_eq!(
+            response.headers().contains_key("x-smg-routed-worker-id"),
+            enabled,
+            "debug headers {enabled}"
+        );
+        let _ = response.into_body().collect().await.expect("body");
+
+        let lines = access_lines(&capture);
+        let (message, span) = lines.last().expect("the finish line");
+        assert_eq!(message, "finished processing request");
+        assert_eq!(span["worker"], WORKER, "debug headers {enabled}");
+    }
+}

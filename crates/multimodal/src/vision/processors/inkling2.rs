@@ -1,8 +1,9 @@
 //! Inkling2 native still-image preprocessing, without training-only virtual resizing.
 //!
 //! Features retain separate F32 divide/subtract/divide normalization; a
-//! bfloat16 or float16 wire narrows each level of it in the processor's own
-//! per-byte table, any other destination in the common wire conversion. Grid
+//! float wire whose dtype is known before preprocessing takes each level of
+//! it from the processor's own per-byte table (narrowed for bfloat16 and
+//! float16), any other destination in the common wire conversion. Grid
 //! cells are pixel-major RGB patches with two identical temporal slices; every
 //! cell produces one language-model token.
 
@@ -381,35 +382,48 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
         )
     }
 
-    /// The two narrow float dtypes are written in one pass into a buffer of
-    /// the pool: a byte maps to the bytes of its level on the wire, so neither
-    /// the float tensor nor the pass that narrows it is made.
+    /// The float dtypes are written in one pass into a buffer of the pool: a
+    /// byte maps to the bytes of its level on the wire, so neither the float
+    /// tensor nor the pass that writes it out is made. A `float32` wire holds
+    /// the levels of the float tensor themselves, each as its four bytes.
+    /// `None` for a byte wire (the pipeline emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        let narrow: fn(f32) -> u16 = match dtype {
-            EncoderDtype::BFloat16 => f32_to_bf16_bits,
-            EncoderDtype::Float16 => f32_to_f16_bits,
-            EncoderDtype::Float32 | EncoderDtype::Uint8 => return None,
-        };
         // Mean and std in byte units: a byte's level is this norm's in both
-        // narrow dtypes, and not in float32.
+        // narrow dtypes, and not in float32, where the norm approximates the
+        // levels the wire holds.
         let norm = PixelNorm {
             scale: 1.0,
             offset: MEAN.map(|mean| mean * 255.0),
             divisor: STD.map(|std| std * 255.0),
             channel_block: 1,
         };
+        let take = |elements: usize| buffer_pool::take_empty(elements).map_err(refused);
+        let finish = |wire: Vec<u8>, total: usize| {
+            EncoderInput::wire(wire, dtype, vec![total, 2, 40, 40, 3], norm)
+                .map_err(TransformError::ShapeError)
+        };
+        let narrow: fn(f32) -> u16 = match dtype {
+            EncoderDtype::BFloat16 => f32_to_bf16_bits,
+            EncoderDtype::Float16 => f32_to_f16_bits,
+            EncoderDtype::Float32 => {
+                return Some(Self::batch(
+                    images,
+                    take,
+                    |raw, channel| Self::normalized(raw, channel).to_le_bytes(),
+                    finish,
+                ));
+            }
+            EncoderDtype::Uint8 => return None,
+        };
         Some(Self::batch(
             images,
-            |elements| buffer_pool::take_empty(elements).map_err(refused),
+            take,
             |raw, channel| narrow(Self::normalized(raw, channel)).to_le_bytes(),
-            |wire, total| {
-                EncoderInput::wire(wire, dtype, vec![total, 2, 40, 40, 3], norm)
-                    .map_err(TransformError::ShapeError)
-            },
+            finish,
         ))
     }
 
@@ -765,7 +779,40 @@ mod tests {
             );
         }
         assert!(processor
-            .preprocess_wire(&images, EncoderDtype::Float32)
+            .preprocess_wire(&images, EncoderDtype::Uint8)
             .is_none());
+    }
+
+    #[test]
+    fn inkling2_float32_wire_is_the_float_tensor_written_out() {
+        let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
+        // Both walks (RGB and RGBA), each image with padded cells.
+        let images = [&pixels(83, 121, false), &pixels(57, 80, true)];
+        let two_pass = processor.preprocess(&images).unwrap();
+        let wire = processor
+            .preprocess_wire(&images, EncoderDtype::Float32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+        assert_eq!(
+            integers(&wire, "vision_grid_thw"),
+            integers(&two_pass, "vision_grid_thw")
+        );
+        assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+        // A wire, so no float tensor was made on the way.
+        assert!(matches!(
+            wire.encoder_input,
+            EncoderInput::Wire {
+                dtype: EncoderDtype::Float32,
+                ..
+            }
+        ));
+        assert!(
+            wire.encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap()
+                == two_pass.encoder_input.write_as(EncoderDtype::Float32),
+            "float32: the wire differs from the float tensor's bytes"
+        );
     }
 }

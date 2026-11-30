@@ -31,7 +31,7 @@ mod tests {
             config::tests::valid, decision_slots::tests as bed, readiness::State,
             worker_objects::WorkerObjects, Controller,
         },
-        store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkerStatus, WorkersStore},
+        store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkerStatus},
         worker_host::{
             tests::HolderDoor, KvFeed, KvTables, Members, MembershipWriter as _, Objects,
             Precondition,
@@ -104,7 +104,7 @@ mod tests {
         }
 
         fn remove(&self, row: RowId) -> bool {
-            let Some(standing) = self.store.get(row) else {
+            let Some(standing) = self.store.row(row) else {
                 return false;
             };
             let (store, objects) = (&self.store, &self.objects);
@@ -562,7 +562,7 @@ mod tests {
             let ready = |facts: WorkerFacts| {
                 let written = objects.upsert(&store, facts, Registrant::Control);
                 let id = written.expect("the store took the registration").id();
-                let revision = store.get(id).expect("the row").revision;
+                let revision = store.row(id).expect("the row").revision;
                 objects.connect_row(&store, id, revision);
                 id
             };
@@ -722,7 +722,7 @@ mod tests {
             .expect("the replica takes the lead");
             let written = objects.upsert(&store, row, Registrant::Control);
             let id = written.expect("the store took the registration").id();
-            let revision = store.get(id).expect("the row").revision;
+            let revision = store.row(id).expect("the row").revision;
             objects.connect_row(&store, id, revision);
             store.publish_now();
 

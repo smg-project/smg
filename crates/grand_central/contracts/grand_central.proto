@@ -687,7 +687,8 @@ message WatchWorkersRequest {
   // lease is not shared and where a shared lease's record was lost, and the
   // draw keeps a position of another run outside the positions this run
   // holds, under its first or ahead of its head, but for a chance of 4,097
-  // in 2^48 a resume.
+  // in 2^48 a resume; of 8,193 at a standby, which also holds the stream
+  // for a position among the 4,096 after its head.
   // membership_epoch moves only on a membership change and is no resume point.
   uint64 resume_seq = 2;
   // INVALID_ARGUMENT, by this field's name, where the controller tells no
@@ -941,10 +942,10 @@ message PairingDescriptor {
 }
 
 // A worker's end of the encode handoff, with its two EC roles: the form its
-// registration states and, under a push, the connector the role is stated
-// on. A pairing descriptor's connector is the pair's, and no part of this.
-// A host derives from the offers of its workers which encoders hand an item
-// to which prefills.
+// registration states, under a push the connector the role is stated on,
+// and under a prepared input the contract. A pairing descriptor's connector
+// is the pair's, and no part of this. A host derives from the offers of its
+// workers which encoders hand an item to which prefills.
 message EncodeOffer {
   // Unspecified is no end, as a registration that names no form reads.
   EncodeHandoff handoff = 1;
@@ -959,6 +960,11 @@ message EncodeOffer {
   string connector = 4;
   // The worker, an encoder, processes an item's references itself.
   bool references = 5;
+  // The contract the worker states for a prepared input: any text its host
+  // composes, compared whole and never parsed, under the connector's rules.
+  // It is read under a prepared input alone, where a worker that states
+  // none hands to nobody. Empty, or blank in a registration, states none.
+  string contract = 6;
 }
 
 // How an encoder hands an encoded item to a prefill.
@@ -968,6 +974,11 @@ enum EncodeHandoff {
   ENCODE_HANDOFF_PUSH = 1;
   // The encoder and the prefill meet at a rendezvous.
   ENCODE_HANDOFF_RENDEZVOUS = 2;
+  // The encoder hands the prefill a prepared input, under one contract. A
+  // build that does not know this word refuses a registration or a told
+  // row that states it: every controller and standby is upgraded before a
+  // worker states it.
+  ENCODE_HANDOFF_PREPARED_INPUT = 3;
 }
 
 // Per-worker overrides over the spec's defaults; unset means the spec's value.
@@ -1269,21 +1280,30 @@ message Snapshot {
   uint64 membership_epoch = 19;
 }
 
-// What the controller holds of a worker's health.
+// What the controller holds of a worker's health. A worker row with no
+// health row beside it: the worker left while the snapshot was taken.
 message HealthRow {
   fixed64 worker_id = 1;
+  // HealthFlag bits, the plugin view's layout, as a decision reads the
+  // worker at the snapshot.
   uint32 health = 2;
+  // Zero: the controller tells no count of a worker's failed probes.
   uint32 probe_failures = 3;
   // Gateways with a standing veto on the worker.
   uint32 vetoing_gateways = 4;
   // Zero: the controller keeps no count of a gateway's Completed reports.
   uint32 reporting_ok = 5;
+  // Zero: the controller keeps no instant at which a worker's health began.
   uint32 since_ms = 6;
 }
 
+// A worker's last load report, as a decision's row states it. A worker with
+// no report has no sample.
 message LoadSample {
   fixed64 worker_id = 1;
+  // Zero: one sample a worker, the ranks of its report summed.
   uint32 dp_rank = 2;
+  // `report_age_ms` is the report's age at the snapshot.
   LoadRow load = 3;
   // Whether the report counts resident tokens: the row's 0 is both "none"
   // and "not counted". The host's own reading, in no plugin's view.
@@ -1514,27 +1534,67 @@ message GroupLeader {
 }
 
 message StepDownRequest {
+  // A named successor is not served by this build: UNIMPLEMENTED.
   string successor = 1;
   // Bounded wait for a synced successor; then the lease is released anyway.
+  // The wait is met by one standby that holds the leader's head as the call
+  // read it at its start. 30,000 at most: INVALID_ARGUMENT, by this field's
+  // name, above it.
   uint32 wait_ms = 2;
 }
 
+// WatchRegime: the leader tells the overload word of each model and zone at
+// an interval. The stream ends ABORTED where the replica no longer leads the
+// term its open read. A principal holds four streams at a replica:
+// RESOURCE_EXHAUSTED past them.
 message RegimeRequest {
+  // The models to tell of: 128 at most, each a model id, named once. Empty
+  // for every model that holds a worker. A model named here that holds no
+  // worker is told too: one frame an interval, of no zone, every number
+  // zero, the word SATURATED. A refusal is INVALID_ARGUMENT by this field's
+  // name.
   repeated string models = 1;
+  // The interval a tick's frames leave at. 0 takes the load monitor's
+  // interval, and a shorter one is raised to it: the reports move no faster.
+  // 60,000 at most: INVALID_ARGUMENT, by this field's name, above it. The
+  // first frames leave at the open. A tick that falls due while the reader
+  // has not taken the last one's frames is skipped.
   uint32 interval_ms = 2;
 }
 
-// For autoscalers: per model group and zone.
+// For autoscalers: one frame a tick for each model and zone that holds a
+// worker, by model and then by zone. Every number is over the pair's counted
+// workers, of every role: the ones that pass the test a decision makes of a
+// worker before the overload veto (ready, no open breaker, no liveness
+// veto). A worker with no load report yet is counted and adds to no sum of
+// the reports. Each sum stops at its field's width.
 message Regime {
+  // The model's id: one lease covers every model, and no group stands. A
+  // worker is told under each model its registration states, once. One that
+  // states none is told under its `model_id` label, or under `unknown`.
   string model_group = 1;
+  // The zone the workers' registrations state; empty where they state none.
   string zone = 2;
+  // The overload verdicts that stand over the counted workers. NONE: the
+  // overload veto refuses none of them. PARTIAL: some and not all.
+  // SATURATED: every one, or the pair holds no counted worker; a decision
+  // then sheds or lifts the veto. No window and no queue is read for it.
   OverloadRegime regime = 3;
+  // The queued requests the counted workers' reports state.
   uint32 queued = 4;
+  // The requests this controller decided onto the counted workers that have
+  // not ended: its own count, not the engines' running requests.
   uint32 in_flight = 5;
+  // The median age of the counted workers' reports; of an even count, the
+  // lower of the two in the middle. 0 where none has a report.
   uint32 median_report_age_ms = 6;
-  // Free capacity as a fraction of the healthy capacity, 0 to 1.
+  // Free capacity as a fraction of the healthy capacity, 0 to 1: the free
+  // places over the admission windows, of the counted workers whose report
+  // states a window. 0 where none states one: capacity unknown, not full.
   float headroom = 7;
+  // The counted workers.
   uint32 healthy_workers = 8;
+  // The standing generation, as GetSnapshot states it.
   uint64 generation = 9;
 }
 
@@ -1586,18 +1646,21 @@ message ReplicationBatch {
   // current term: a catch-up batch splits at a term boundary, so a standby
   // records each position under its write term.
   uint64 term = 2;
-  // No events and no part of a snapshot: the leader's heartbeat, one a
-  // second on an idle stream. `first_seq` is then the position after the
-  // leader's head and `term` the head's: a standby that applied
-  // `first_seq - 1` stands at the head.
+  // No events, no part of a snapshot and no `resync_required`: the leader's
+  // heartbeat, one a second on an idle stream. `first_seq` is then the
+  // position after the leader's head and `term` the head's: a standby that
+  // applied `first_seq - 1` stands at the head.
   repeated ReplicationEvent events = 3;
   // The standby's backlog was cut, or its `last_applied_seq` is not held
   // under `last_applied_term`: the leader's snapshot follows on this stream
-  // in parts (`snapshot`), then the log from the snapshot's place. A standby
-  // that re-syncs ends its open WatchWorkers tails with SnapshotRequired:
-  // their positions came from the log it dropped.
+  // in parts (`snapshot`), then the log from the snapshot's place. The batch
+  // that says `resync_required` carries no event and no part: a standby
+  // refuses either beside it. A standby that re-syncs ends its open
+  // WatchWorkers tails with SnapshotRequired: their positions came from the
+  // log it dropped.
   bool resync_required = 4;
-  // One part of the leader's snapshot; the batch carries no event.
+  // One part of the leader's snapshot; the batch carries no event and does
+  // not say `resync_required`: a standby refuses a part beside either.
   // `first_seq` is then the position after the snapshot's place and `term`
   // the place's, the same on every part: a standby restored from the
   // snapshot stands at `first_seq - 1`, and the next batch of events starts
@@ -1637,7 +1700,8 @@ message ReplicationSnapshot {
   repeated LoadSample loads = 5;
   // The generation that stands at the leader when the part is sent, with its
   // document, on the snapshot's first part: at the snapshot's place or
-  // after it, never before. Unset where the leader holds no document. A
+  // after it, never before. Unset where the leader holds no document. No
+  // later part states one, and a standby refuses a part that does. A
   // standby restored from the snapshot runs the document under this number;
   // the event of the same generation, where it follows, changes nothing.
   GenerationEvent generation = 6;

@@ -26,7 +26,7 @@ use crate::{
     },
     service::proto,
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
-    store::{GatewayId, HealthSink, LeasesStore, MemoryStore},
+    store::{GatewayId, MemoryStore},
     worker_host::{Members, Objects},
 };
 
@@ -48,7 +48,7 @@ fn store_under(name: &str) -> Arc<MemoryStore> {
     store
         .apply(preset(name, 1))
         .expect("above the unbound start");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     store
 }
 

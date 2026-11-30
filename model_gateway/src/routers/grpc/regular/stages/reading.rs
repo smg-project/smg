@@ -130,6 +130,7 @@ pub(crate) fn prepare(
     // start at request building.
     let labels = together(ctx, model, ModelLabels::clone);
     let names = ctx.components.parser_resolver.names_of(Names {
+        table: labels.table,
         tool: labels.tool_parser,
         reasoning: labels.reasoning_parser,
     });
@@ -300,8 +301,13 @@ fn forced_call_schema(
 /// answers.
 fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels) -> T) -> T {
     let read = |workers: &[Arc<dyn Worker>]| {
-        let Names { tool, reasoning } = utils::ParserResolver::card_names_among(workers, model);
+        let Names {
+            tool,
+            reasoning,
+            table,
+        } = utils::ParserResolver::card_names_among(workers, model);
         ModelLabels {
+            table,
             tool_parser: tool,
             reasoning_parser: reasoning,
             grammar_start: symphony::grammar_start_of(workers),
@@ -473,6 +479,7 @@ pub(crate) fn decide(
                 parser,
                 labels: names.labels.clone(),
                 flags: names.flags.clone(),
+                by_alias: ctx.components.parser_resolver.by_alias(),
                 request,
                 reasoning_open,
                 thought_closed,
@@ -856,6 +863,68 @@ mod tests {
         );
     }
 
+    /// A model whose card marks a table (`symphony::formats::table_for_card`) is read by that
+    /// table on a chat request and on a Messages request alike, by each fact of the card alone
+    /// and whatever parser name the card carries beside it.
+    #[test]
+    fn the_table_the_cards_mark_reads_a_chat_and_a_messages_request_whatever_names_stand() {
+        fn read(ctx: &mut RequestContext, asks: Asks<'_>) -> Option<String> {
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            decide(ctx, asks, &[], PROMPT, Ok(symphony::Prepared::None), |_| {
+                panic!("the policy is requested: no auto tag")
+            })
+            .map_err(|response| response.status())
+            .expect("nothing refused")
+            .assignment
+            .map(|assignment| assignment.format.name().to_string())
+        }
+        for card in [
+            ModelCard::new(SERVED).with_architectures(vec!["GptOssForCausalLM".to_string()]),
+            ModelCard::new(SERVED).with_hf_model_type("gpt_oss"),
+            ModelCard::new(SERVED)
+                .with_hf_model_type("gpt_oss")
+                .with_tool_parser("kimi_k2"),
+            ModelCard::new(SERVED)
+                .with_hf_model_type("gpt_oss")
+                .with_reasoning_parser("qwen3"),
+        ] {
+            let components = pool_of(card, &[]);
+            let chat: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(
+                    json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]}),
+                )
+                .expect("chat request"),
+            );
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            assert_eq!(
+                read(&mut ctx, Asks::Chat(&chat)).as_deref(),
+                Some("gpt_oss")
+            );
+            let messages: Arc<CreateMessageRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": SERVED, "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .expect("messages request"),
+            );
+            let mut ctx = RequestContext::for_messages_carrying_its_tools(
+                Arc::clone(&messages),
+                None,
+                SERVED.into(),
+                components,
+            );
+            assert_eq!(
+                read(&mut ctx, Asks::for_messages(&messages, false)).as_deref(),
+                Some("gpt_oss")
+            );
+        }
+    }
+
     /// A chat request and a Messages request that ask the same of the table decide the same,
     /// through the one function: the registry's table reads both (the state records Symphony
     /// for the header), replaying the same part of the prompt, and nothing constrains either.
@@ -908,6 +977,7 @@ mod tests {
         );
         let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, MODEL.into(), components());
         ctx.state.parser_names = Some(Names {
+            table: None,
             tool: Some("kimi_k2".to_string()),
             reasoning: None,
         });
@@ -946,6 +1016,7 @@ mod tests {
         );
         // The kept decision stands in place of a fourth one over the same names.
         let kimi = Names {
+            table: None,
             tool: Some("kimi_k2".to_string()),
             reasoning: None,
         };
@@ -1712,6 +1783,7 @@ mod tests {
                 .expect("kept under the request's spelling")
         };
         let inkling = Names {
+            table: None,
             tool: None,
             reasoning: Some("inkling".to_string()),
         };
@@ -1719,6 +1791,7 @@ mod tests {
         assert_eq!(
             kept(),
             ModelLabels {
+                table: None,
                 tool_parser: None,
                 reasoning_parser: Some("inkling".to_string()),
                 grammar_start: ::symphony::grammar::GrammarStart::FirstToken,
@@ -1746,11 +1819,85 @@ mod tests {
         assert_eq!(
             kept(),
             ModelLabels {
+                table: None,
                 tool_parser: joined.tool,
                 reasoning_parser: joined.reasoning,
                 grammar_start: ::symphony::grammar::GrammarStart::Either,
                 vocabulary: utils::TagVocabulary::Current,
             }
         );
+    }
+
+    /// The table the cards mark rides the same road: a marked worker that joins the model is
+    /// read by the request after it, which leaves the mark on the snapshot; the next request
+    /// reads it there and hands it on beside the names; and the mark leaves with the worker.
+    #[test]
+    fn preparation_keeps_the_table_the_cards_mark_until_the_membership_changes() {
+        let components = pool("inkling", Some("first_token"));
+        let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(
+                json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .expect("chat request"),
+        );
+        let table = || {
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &[],
+                THINKING,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused")
+            .names
+            .table
+        };
+        // What the snapshot a request draws now holds, read by nobody here.
+        let kept = || {
+            components
+                .worker_registry
+                .model_routing_snapshot(SERVED)
+                .expect("a served model")
+                .labels(SERVED, |_| {
+                    panic!("preparation kept nothing on the snapshot")
+                })
+                .cloned()
+                .expect("kept under the request's spelling")
+                .table
+        };
+        let marked = Some(::symphony::formats::Table::GptOss);
+        assert_eq!(table(), None);
+        assert_eq!(kept(), None);
+
+        let joining = BasicWorkerBuilder::new("grpc://engine-2:50051")
+            .model(ModelCard::new(SERVED).with_hf_model_type("gpt_oss"))
+            .worker_type(WorkerType::Regular);
+        components
+            .worker_registry
+            .register(Arc::new(joining.build()));
+        assert_eq!(
+            table(),
+            marked,
+            "the request after the join walks the workers"
+        );
+        assert_eq!(kept(), marked);
+        assert_eq!(table(), marked, "the next request reads the kept mark");
+
+        components
+            .worker_registry
+            .remove_by_url("grpc://engine-2:50051");
+        assert_eq!(table(), None, "the mark leaves with the worker");
+        assert_eq!(kept(), None);
     }
 }

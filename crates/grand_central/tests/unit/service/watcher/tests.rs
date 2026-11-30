@@ -15,8 +15,8 @@ use crate::{
         replication::Log,
     },
     store::{
-        GatewayId, LeaseRecord, LeaseState, LeasesStore, MembershipChange, MemoryStore, PickRecord,
-        Position, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus, WorkersStore,
+        GatewayId, LeaseRecord, LeaseState, MembershipChange, MemoryStore, PickRecord, Position,
+        WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
     tracking::lease::{Lease, LeaseId},
     worker_host::{Members, Objects},
@@ -51,7 +51,7 @@ impl Told {
     }
 
     fn row(&self, id: WorkerId) -> WorkerRow {
-        WorkersStore::get(&self.store, id).expect("the row")
+        self.store.row(id).expect("the row")
     }
 
     /// The watch's event for the write the store just took. `before` is
@@ -77,7 +77,7 @@ impl Told {
                 worker_wire::status_changed(id, from, to)
             }
         };
-        worker_wire::event(event, self.seq, WorkersStore::epoch(&self.store), TERM)
+        worker_wire::event(event, self.seq, MemoryStore::epoch(&self.store), TERM)
     }
 
     /// The snapshot of the store as it stands, `rows` a page.
@@ -105,7 +105,7 @@ impl Told {
 /// What two stores must agree on: the epoch, and each row's id, facts,
 /// status and revision. An admission instant crosses as an age.
 fn held(store: &MemoryStore) -> (u64, Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)>) {
-    let (epoch, mut rows) = WorkersStore::all_rows(store);
+    let (epoch, mut rows) = store.all_rows();
     rows.sort_by_key(|row| row.id.0);
     let rows = rows
         .into_iter()
@@ -126,7 +126,7 @@ fn over(store: Arc<MemoryStore>) -> Watcher<Members> {
 /// follows the store here: the watcher's own writes laid them.
 #[track_caller]
 fn laid(watcher: &Watcher<Members>) {
-    let (_, mut rows) = WorkersStore::all_rows(&**watcher.store());
+    let (_, mut rows) = watcher.store().all_rows();
     rows.sort_by_key(|row| row.id.0);
     let objects = watcher.objects();
     let read = |row: &WorkerRow| {
@@ -199,7 +199,7 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     // A generation's needs write no row, and their place is taken.
     told.seq += 2;
     let needs = Event::Needs(proto::NeedsSummary::default());
-    let needs = worker_wire::event(needs, told.seq, WorkersStore::epoch(&told.store), TERM);
+    let needs = worker_wire::event(needs, told.seq, MemoryStore::epoch(&told.store), TERM);
     assert_eq!(watcher.take(&needs, now), Ok(()));
     assert_eq!(held(watcher.store()), held(&told.store));
 
@@ -253,7 +253,7 @@ fn a_lease_filed_between_watch_snapshots_stays_on_file() {
     let id = told.store.upsert(facts("grpc://10.0.0.1:8000", 1)).id();
     let mut watcher = watching(&told, 8);
     let store = Arc::clone(watcher.store());
-    let leases: &dyn LeasesStore = &*store;
+    let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = LeaseId(1);
     leases
@@ -354,7 +354,7 @@ fn the_controllers_word_and_an_event_out_of_its_order_lose_the_place() {
     let ranks = worker_wire::event(
         Event::Ranks(proto::RankRows::default()),
         told.seq + 1,
-        WorkersStore::epoch(&told.store),
+        MemoryStore::epoch(&told.store),
         TERM,
     );
     assert_eq!(
@@ -519,7 +519,7 @@ fn a_place_not_past_the_last_and_an_epoch_held_already_lose_the_place() {
     lost(&mut watcher, &event, WatchPositionLost::Order);
 
     let (told, mut watcher, _) = followed();
-    let epoch = WorkersStore::epoch(&told.store);
+    let epoch = MemoryStore::epoch(&told.store);
     let needs = Event::Needs(proto::NeedsSummary::default());
     let needs = worker_wire::event(needs, told.seq - 1, epoch, TERM);
     lost(&mut watcher, &needs, WatchPositionLost::Order);

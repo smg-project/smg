@@ -16,7 +16,7 @@ use crate::{
     service::replication::{Event, Log},
     store::{
         identity, HealthPolicy, Journal, LeadWord, MembershipChange, Registrant, WorkerFacts,
-        WorkerStatus, WorkersStore,
+        WorkerStatus,
     },
     worker_host::Members,
 };

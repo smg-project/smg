@@ -114,7 +114,7 @@
 //!
 //! The election thread's loop is short: [`Elector::tick`] every renew period,
 //! the returned [`TickOutcome`] logged, the term handed to the store
-//! (`LeasesStore::set_term`) on `Acquired`, [`Elector::release`] on a planned
+//! (`MemoryStore::set_term`) on `Acquired`, [`Elector::release`] on a planned
 //! stop, [`Elector::step_down`] on a word to leave. A backend call blocks
 //! that thread alone; the shard threads read the fence's snapshot, never the
 //! backend. The identity is `controller-id@host:port`, dialable without a
@@ -661,7 +661,8 @@ impl Elector {
     }
 
     /// The highest term this run saw in a record or was told: its next take
-    /// is above it, and the standing names no holder under a lower one.
+    /// is above it, or at it where a write this run attempted is found landed,
+    /// and the standing names no holder under a lower one.
     pub fn highest_term(&self) -> u64 {
         self.highest_term
     }
@@ -788,7 +789,8 @@ impl Elector {
 
     /// Leave on a word from outside the election: a planned hand-over
     /// (`None`), or a term `above` that a caller says it saw. The term is
-    /// counted among the terms this run saw, so its next take is above it;
+    /// counted among the terms this run saw, so its next take is above it,
+    /// or at it, where a write this run attempted under it is found landed;
     /// a term said must leave one to take, so one whose next is not below
     /// [`TERM_CEILING`] is the term error, before it is counted. A term said
     /// while a take is in doubt, an attempt that reported an error and may

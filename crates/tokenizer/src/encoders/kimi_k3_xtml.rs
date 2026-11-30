@@ -45,7 +45,7 @@ pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
         developer_messages_as_system, ChatTemplateContentFormat, ChatTemplateParams,
-        ThinkingKeyName, ThinkingToggle,
+        SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
     traits::RendererCapabilities,
 };
@@ -222,6 +222,14 @@ pub fn resolve_thinking(
         .or(thinking)
         .unwrap_or(true)
 }
+
+/// The role rewrite [`render_xtml`] runs before it writes the prompt, for
+/// the order the prompt holds the request messages in (see
+/// [`crate::chat_template::rendered_message_order`]).
+pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
+    root: false,
+    developer: true,
+};
 
 fn render_xtml(
     model: KimiXtml,

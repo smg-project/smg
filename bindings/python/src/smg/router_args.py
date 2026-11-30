@@ -410,6 +410,8 @@ class RouterArgs:
     control_plane_api_keys_file: str | None = None
     control_plane_audit_enabled: bool = False
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
+    # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
+    debug_headers: bool = False
     decode_expected_workers: int | None = None
     decode_min_ready_percent: int | None = None
     decode_min_ready_workers: int | None = None
@@ -525,8 +527,8 @@ class RouterArgs:
     max_background_responses: int = 1024
     # Most bytes the router may buffer for a request it holds only to keep
     # it retryable; larger eligible requests stream and forfeit router retries.
-    # Also bounds transcription audio held for one pre-response resend; 0
-    # disables both kinds of buffering
+    # Also bounds transcription audio held for one pre-response resend and for
+    # the retries on another worker; 0 disables both kinds of buffering
     max_buffered_request_bytes: int = 1048576
     # Standing-concurrency cap (-1 to disable); permits span the full response
     max_concurrent_requests: int = -1
@@ -733,6 +735,8 @@ class RouterArgs:
     # Per-tenant token/request rate limiting
     tenant_rate_limit_config: str | None = None
     tenant_rate_limit_enabled: bool = False
+    # Opt-in per-tenant token usage Prometheus metrics for HTTP workers
+    tenant_token_metrics_enabled: bool = False
     # Tokenizer cache configuration
     tokenizer_cache_enable_l0: bool = False
     tokenizer_cache_enable_l1: bool = False
@@ -950,10 +954,11 @@ class RouterArgs:
                 "Idle timeout in seconds for pooled upstream connections. Must"
                 " stay below the backend HTTP server's keep-alive timeout (vLLM"
                 " and SGLang default to 5). 0 keeps idle connections forever."
-                " While a nonzero value is below the load monitor interval, an"
-                " idle HTTP worker is connected anew for every load poll; where"
-                " the server's keep-alive can be raised above that interval, a"
-                " value between the two keeps the connection."
+                " While a nonzero value is below the interval the load monitor"
+                " polls a worker at (the router's, unless a worker of its group"
+                " sets its own), an idle HTTP worker is connected anew for every"
+                " load poll; where the server's keep-alive can be raised above"
+                " that interval, a value between the two keeps the connection."
                 " Defaults to 3."
             ),
         )
@@ -1026,11 +1031,16 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}grand-central",
+            # The option's name before #8451, kept as a second spelling.
+            f"--{prefix}policy-controller",
             choices=["on", "off"],
             default=RouterArgs.grand_central,
             help=(
                 "Choose off for the classic routing policies or on for Grand Central."
                 " With on, the routing options keep their meaning through a policy document."
+                f" Under a provider backend alone (such as --{prefix}backend openai, without"
+                f" --{prefix}enable-igw) the gateway places by no routing policy: on without a"
+                " policy document moves nothing there, and the start says so once."
             ),
         )
         routing_group.add_argument(
@@ -1039,10 +1049,13 @@ class RouterArgs:
             default=RouterArgs.policy_spec,
             help=(
                 "Run a policy document with Grand Central."
-                " The document replaces the routing options: one that is not at its"
-                " default is refused beside it by name. The two overload thresholds"
-                " stand beside it: the gateway builds its workers with them, unless"
-                " the document switches its overload block off."
+                " The document replaces the routing options. A policy name, a policy's"
+                " own setting, the overload switch and shed flag, the warm-up and"
+                f" pairing settings, --{prefix}routing-key-override,"
+                f" --{prefix}grouped-dp-sticky and --{prefix}dp-minimum-tokens-scheduler"
+                " are each refused beside it by name where not at the default. The two"
+                " overload thresholds stand beside it: the gateway builds its workers"
+                " with them, unless the document switches its overload block off."
             ),
         )
         routing_group.add_argument(
@@ -1159,9 +1172,10 @@ class RouterArgs:
                 " transfer protocol. lenient refuses only a known difference in runtime,"
                 " transport or KV layout (unknown components and engine versions pair"
                 " with anything); strict also refuses unknown components and version"
-                " differences; off compares nothing of it. On the gRPC wire two known"
-                " runtimes never pair, in any mode: its requests are in the runtime's"
-                " own message type"
+                " differences; off compares nothing of it, except prepared-input"
+                " (sglang_prepared_key) compatibility so managed and unmanaged workers"
+                " never mix. On the gRPC wire two known runtimes never pair, in any"
+                " mode: its requests are in the runtime's own message type"
             ),
         )
         routing_group.add_argument(
@@ -1560,8 +1574,9 @@ class RouterArgs:
                 " the worker as the client sent it: JSON validation defers to"
                 " the worker, and the provider profile's request normalization"
                 " is skipped. This also bounds the transcription audio held"
-                " for one resend after a pre-response connection failure; 0"
-                " disables both kinds of buffering"
+                " for one resend after a pre-response connection failure and"
+                " for the retries that take a failed transcription to another"
+                " worker; 0 disables both kinds of buffering"
             ),
         )
         routing_group.add_argument(
@@ -1804,7 +1819,7 @@ class RouterArgs:
             choices=["inline", "shm", "auto", "rdma"],
             default=RouterArgs.multimodal_tensor_transport,
             help="Multimodal tensor transport: inline (default), shm, auto, or rdma "
-            "(NIXL lane; needs mm-rdma build and --rdma-listen-ip)",
+            f"(NIXL lane; needs mm-rdma build and --{prefix}rdma-listen-ip)",
         )
         parser.add_argument(
             f"--{prefix}multimodal-shm-min-bytes",
@@ -1846,7 +1861,11 @@ class RouterArgs:
                 " router), router (always the gateway), worker (the engine, except"
                 " that a request whose items carry per-item hints"
                 " (max_long_side_pixel, fps) is preprocessed by the gateway, which"
-                " applies them; models without worker expansion are rejected unless"
+                " applies them, unless every media-processing worker of the model"
+                " applies them itself (mm_item_hints) and the request sets no image"
+                " detail, carries no audio and is not pinned to SGLang (a LoRA"
+                " adapter, scoring); models without worker"
+                " expansion are rejected unless"
                 " every media-processing worker runs the gateway's own pipeline,"
                 " mm_processor=smg)."
                 " Falls back to SMG_MM_PROCESSING, then auto"
@@ -1867,7 +1886,7 @@ class RouterArgs:
             default=RouterArgs.mm_pixel_rdma,
             help=(
                 "Serve cached pixels over RDMA instead of inline bytes (the legacy"
-                " switch; --multimodal-tensor-transport rdma is the first-class one)."
+                f" switch; --{prefix}multimodal-tensor-transport rdma is the first-class one)."
                 " Falls back to SMG_MM_PIXEL_RDMA"
             ),
         )
@@ -1986,6 +2005,18 @@ class RouterArgs:
                 " space- or comma-separated (e.g. client_addr worker response_bytes, or"
                 " client_addr,worker as the Rust CLI takes it). Without this flag the record"
                 " keeps the fields it has always had."
+            ),
+        )
+        logging_group.add_argument(
+            f"--{prefix}debug-headers",
+            action="store_true",
+            default=RouterArgs.debug_headers,
+            help=(
+                "Send the response headers that describe how a request was served: the worker"
+                " it went to (x-smg-routed-worker-id) and the parser that read the answer"
+                " (x-smg-parser). Off by default: the worker's header is its address, which a"
+                " client outside the deployment should not see. The access log records the"
+                " worker either way under --access-log-fields worker."
             ),
         )
 
@@ -2213,7 +2244,12 @@ class RouterArgs:
                 " Format: <alias>=<canonical>. Repeat for multiple aliases."
                 " Matching is case-sensitive. A vendor-named alias (kimi-*,"
                 " minimax-*, ...) also gives the served model that vendor's"
-                " contract profile under both names."
+                " contract profile under both names. An alias that is the name"
+                " of a checkpoint Symphony lists gives the served model that"
+                " checkpoint's table, where the served name is not listed, the"
+                " legacy parsers detect no parser by it and no parser name is"
+                " set for the model; of several such aliases the first in"
+                " sorted order gives its table."
             ),
         )
         # Prometheus configuration
@@ -2239,6 +2275,17 @@ class RouterArgs:
             nargs="+",
             action="extend",
             help="Buckets for Prometheus duration metrics",
+        )
+        prometheus_group.add_argument(
+            f"--{prefix}tenant-token-metrics-enabled",
+            action="store_true",
+            default=False,
+            help=(
+                "Report worker-reported token usage by authenticated tenant on HTTP"
+                " workers (smg_tenant_tokens_total and"
+                " smg_tenant_token_usage_outcomes_total). Only configured"
+                " tenant_api_keys tenants are labelled."
+            ),
         )
         profiling_group.add_argument(
             f"--{prefix}jemalloc-prof-dir",

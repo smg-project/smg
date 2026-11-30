@@ -61,9 +61,9 @@ fn the_record_is_one_json_line_and_the_side_files_sit_beside_it() {
     );
     let text = fs::read_to_string(&path).expect("the file");
     assert_eq!(
-            text,
-            "{\"holder\":\"a@host:1\",\"term\":1,\"acquired_at_micros\":1,\"renewed_at_micros\":5,\"duration_ms\":3000}\n"
-        );
+        text,
+        "{\"holder\":\"a@host:1\",\"term\":1,\"acquired_at_micros\":1,\"renewed_at_micros\":5,\"duration_ms\":3000}\n"
+    );
     assert!(
         dir.path().join("policy.lease.lock").exists(),
         "the lock file"

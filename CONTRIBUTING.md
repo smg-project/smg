@@ -163,10 +163,10 @@ edits, so upstream syncs stay conflict-free.
 | `SMG_RUNNER_AMD_GPU_1` | `1-gpu-mi300x` | AMD row of the 1-GPU chat e2e job (off unless `SMG_RUN_AMD_LEGS` is `true`) |
 | `SMG_RUNNER_GPU_2` | `2-gpu-h100` | 2-GPU e2e jobs |
 | `SMG_RUNNER_GPU_4` | `4-gpu-h100` | 4-GPU e2e and benchmark jobs |
-| `SMG_RUNNER_AMD_GPU_4` | `4-gpu-mi300x` | AMD weekly and opt-in PR benchmarks (require `SMG_RUN_AMD_LEGS=true`) |
+| `SMG_RUNNER_AMD_GPU_4` | `4-gpu-mi300x` | AMD benchmarks, started by hand alone (require `SMG_RUN_AMD_LEGS=true`) |
 | `SMG_RUNNER_AMD_GPU_8` | `8-gpu-mi300x` | AMD BFCL and nightly PD runner; automatic AMD selection requires `SMG_RUN_AMD_LEGS=true` |
 | `SMG_RUN_AMD_BFCL` | `false` | Required for every AMD BFCL selection, including explicit dispatch; keep off until shared-host admission and owned teardown are qualified |
-| `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD PR performance measurements; also requires `SMG_RUN_AMD_LEGS=true` and `SMG_RUN_AMD_ON_PRS=true`. Keep off until the native environment, performance budget and shared-host admission are qualified |
+| `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD performance measurements of `PR Test (SMG)`; also requires `SMG_RUN_AMD_LEGS=true` and a manual run that asks for the [model benchmarks](#benchmark-workflows). Keep off until the native environment, performance budget and shared-host admission are qualified |
 
 GitHub-hosted labels (`ubuntu-latest`, `macos-latest`) are left as-is — every
 fork already has those.
@@ -216,6 +216,17 @@ if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
 They stay off in a fork until you set `SMG_RUN_BENCHMARKS` to `true`. Only
 `benchmark-radix-tree` runs on the self-hosted CPU pool, so it also needs
 `SMG_RUNNER_CPU`; the other four are on `ubuntu-latest` and need nothing else.
+
+The model benchmarks never start by themselves: no push, pull request, label or
+schedule runs them. In `PR Test (SMG)` (`.github/workflows/pr-test-rust.yml`)
+the advisory `benchmarks` job and its AMD sibling `benchmarks-amd` run only in
+a manual run of the workflow that sets its `benchmarks` input (the Actions tab,
+or `gh workflow run pr-test-rust.yml --ref <branch> -f benchmarks=true`),
+whatever the commit changed: a manual run takes neither the docs-only nor the
+version-only shortcut. A manual run has a concurrency group of its own: no
+push to the branch cancels it. `Nightly Benchmark (AMD)`
+(`.github/workflows/nightly-benchmark-amd.yml`) has no schedule either: start
+it from the Actions tab or with `gh workflow run nightly-benchmark-amd.yml`.
 
 A pull request's bench binary is gated against the base's by `scripts/bench_gate.py`,
 with the thresholds of `.github/bench-gates/*.toml`. A gated bench binary's sources, the

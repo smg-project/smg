@@ -72,7 +72,7 @@ use tracing::{info, warn};
 use crate::{
     engine::view::WorkerId,
     service::{elector::Fence, proto::gateway_veto::Kind},
-    store::{GatewayId, HealthSink, LeasesStore, MemoryStore, VetoWrite, WorkersStore},
+    store::{GatewayId, MemoryStore, VetoWrite},
 };
 
 /// A worker's ends, one a kind's number: most hold one or two.
@@ -105,6 +105,24 @@ pub(crate) const KINDS_MAX: usize = 8;
 /// `Hello` lists whole. A frame is held to it, so every state a session
 /// reaches is one its next `Hello` can carry.
 pub(crate) const VETOES_MAX: usize = 4_096;
+
+/// How many bytes of a gateway's reason the table keeps of an answer that
+/// refused a pushed policy spec: a peer's text takes no more of the
+/// controller's memory.
+pub(crate) const ANSWER_ERROR_MAX: usize = 256;
+
+/// A gateway's answer to a policy spec its session pushed, as its `SpecAck`
+/// states it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SpecAnswer {
+    /// The generation the answer names.
+    pub(crate) generation: u64,
+    /// Whether the gateway's own engine took the document.
+    pub(crate) accepted: bool,
+    /// The gateway's reason where it refused, [`ANSWER_ERROR_MAX`] bytes
+    /// of it at most.
+    pub(crate) error: String,
+}
 
 /// Whether a list holds more than [`KINDS_MAX`] kinds for one worker: a
 /// `Hello` that lists so is refused whole, before anything is applied.
@@ -208,6 +226,9 @@ struct Row {
     /// ends past their instants ([`Row::prune`]) sets it to the earliest
     /// end left. `None` only while the note holds no end.
     next_end: Option<Instant>,
+    /// The last answer the gateway's standing session gave to a pushed
+    /// policy spec: `None` from each `Welcome` until the first.
+    answered: Option<SpecAnswer>,
     /// This row's entry in [`Table::deadlines`].
     deadline: Option<Instant>,
     /// The membership epoch at the note's last walk for rows that left
@@ -286,6 +307,12 @@ impl SessionPlace {
         self.superseded.told.load(Ordering::Acquire)
     }
 
+    /// The grace period of the table this seat stands in: the session's
+    /// `Welcome` tells it in whole milliseconds.
+    pub(crate) fn grace(&self) -> Duration {
+        self.gateways.grace()
+    }
+
     /// One kind's veto on `worker` set until `until`, or lifted, at `now`:
     /// the other kinds' ends stand, and the store shows the latest of them
     /// with the hold among them ([`hold_of`]).
@@ -298,6 +325,14 @@ impl SessionPlace {
     ) -> Vetoed {
         self.gateways
             .veto(self.gateway, self.session, worker, kind, until, now)
+    }
+
+    /// Keeps the gateway's answer to a pushed policy spec with its row,
+    /// while this session is the gateway's standing one, and says whether
+    /// the row's answer changed. A replaced session's answer is not kept,
+    /// and an answer the row holds already changes nothing.
+    pub(crate) fn answered(&self, answer: SpecAnswer) -> bool {
+        self.gateways.answer(self.gateway, self.session, answer)
     }
 
     /// The gateway's standing vetoes as its `Hello` lists them, whole: a
@@ -474,6 +509,7 @@ impl Gateways {
             vetoes: FxHashMap::default(),
             held: 0,
             next_end: None,
+            answered: None,
             deadline: None,
             left_at: None,
             ended: watch::channel(()).0,
@@ -488,6 +524,9 @@ impl Gateways {
         }
         row.session = session;
         row.gone = None;
+        // The new session is pushed the policy spec anew and answers for
+        // itself: nothing the session before it said stands.
+        row.answered = None;
         row.superseded = Arc::new(Replaced::default());
         let superseded = Arc::clone(&row.superseded);
         let deadline = self.deadline(row, now);
@@ -500,8 +539,9 @@ impl Gateways {
         })
     }
 
-    /// The gateway's presence at `now` for a decide stream's open: `None`
-    /// when it is not present. No decision asks: a stream's open and end do.
+    /// The gateway's presence at `now` for a decide stream: `None` when it
+    /// is not present. No decision asks: a stream does where it is placed
+    /// under a term, at its open or at a request's receipt.
     pub(crate) fn presence(&self, gateway: GatewayId, now: Instant) -> Option<Presence> {
         let mut table = self.table.lock();
         self.observe(&mut table, self.fence.leader_term(now), now);
@@ -556,7 +596,7 @@ impl Gateways {
 
     /// The sweep's task: a pass every tenth of the grace period until
     /// `stop`, on no stream's path. The leases' due ends ride it too
-    /// ([`LeasesStore::expire`]): a file of leases whose decider waits for
+    /// ([`MemoryStore::expire`]): a file of leases whose decider waits for
     /// a job issues nothing, so nothing else would end its due leases. So
     /// does the upkeep of the engine that decides under the store's
     /// standing document: that engine runs no task of its own.
@@ -574,7 +614,7 @@ impl Gateways {
                     // So do the leases past their dispatch deadline in
                     // a file whose decider waits for a job: one at work
                     // ends its own file's at its issues.
-                    drop(LeasesStore::expire(&*self.store, now));
+                    drop(self.store.expire(now));
                     // So does the upkeep of the standing document's engine,
                     // which that engine's own task runs in a gateway's
                     // process: a session key past its end leaves its
@@ -651,7 +691,7 @@ impl Gateways {
                         // the store is asked once an epoch, and a frame
                         // refused again under it asks nothing. The prune
                         // above walks the note only past its earliest end.
-                        let epoch = WorkersStore::epoch(&*self.store);
+                        let epoch = self.store.epoch();
                         if row.left_at != Some(epoch) {
                             row.left(&self.store, gateway, now);
                             row.left_at = Some(epoch);
@@ -699,6 +739,38 @@ impl Gateways {
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
         vetoed
+    }
+
+    /// An answer of the session `session` of `gateway` to a pushed policy
+    /// spec, under the table's lock: kept with the row where that session
+    /// stands. Whether the row's answer changed: not where the session
+    /// does not stand, and not where the row held the same answer.
+    fn answer(&self, gateway: GatewayId, session: u64, answer: SpecAnswer) -> bool {
+        let mut table = self.table.lock();
+        let Some(row) = Self::standing(&mut table, gateway, session) else {
+            return false;
+        };
+        let changed = row.answered.as_ref() != Some(&answer);
+        if changed {
+            row.answered = Some(answer);
+        }
+        changed
+    }
+
+    /// Each present gateway's last answer to a pushed policy spec, by its
+    /// subject and in the subjects' order: the gateways whose session
+    /// stands and gave one. A gateway that answered nothing has no place
+    /// in it, and neither has one whose last session ended. The table's
+    /// ceiling of rows bounds it.
+    pub(crate) fn answers(&self) -> Vec<(String, SpecAnswer)> {
+        let table = self.table.lock();
+        let standing = table.rows.values().filter(|row| row.gone.is_none());
+        let mut answers: Vec<(String, SpecAnswer)> = standing
+            .filter_map(|row| Some((row.subject.clone(), row.answered.clone()?)))
+            .collect();
+        drop(table);
+        answers.sort_unstable_by(|one, other| one.0.cmp(&other.0));
+        answers
     }
 
     /// A `Hello`'s list for the session `session` of `gateway`, under the
@@ -809,7 +881,9 @@ impl Gateways {
     /// The end of presences, under the table's lock: what the store holds
     /// for each gateway (its lease records and its vetoes) is let go
     /// through the store's one door for a gone gateway, in one write for
-    /// them all, then the rows go and their decide streams are told.
+    /// them all, then the rows go and their decide streams are told. Each
+    /// lease's stages hear its release there, as the stream rule's grace
+    /// ended it.
     fn end(&self, gone: Vec<(GatewayId, Row)>) {
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
         let leases = self.store.drop_gateways(&gateways);

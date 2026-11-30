@@ -135,8 +135,8 @@ fn by_the_pass(decision: &Decision) -> Option<u32> {
 /// rows, for a request with no key: no target stands outside the
 /// places, and the presets that place a request by its pool alone place
 /// every one. A preset with its filters folds them into one test of a row,
-/// asked in one pass (`keep_folded`): that pass steps aside for a request
-/// held to places, and the staged pass decides.
+/// asked in one pass (`keep_folded`) behind its lead (`leads`): the lead
+/// sends a request held to places to the staged pass, which decides.
 fn no_preset_hands_a_target_outside_the_places(rows: u32) {
     let places = [2, 5];
     let by_pool = [
@@ -577,6 +577,7 @@ fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() 
             sweep_micros: 10_000_000,
             recovery,
             rule_placed: RulePlaced::Told,
+            sides: Default::default(),
         };
         let profile = bare("random", vec![], Box::new(Random));
         let binding = Binding {

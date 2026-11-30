@@ -34,11 +34,30 @@
 //! its every decode over its thresholds under a binding that sheds such a
 //! list: each request is then shed as saturated. `--refused outage` takes
 //! its every decode out of service under such a binding: each request is
-//! then shed with no endpoint. `--shadow twin` names a
+//! then shed with no endpoint. `--no-room N` leaves the last `N` decodes of
+//! a pair's cell with no room at their host's gate: each pair then goes to
+//! a decode that has one. `--live-gates 1` has a pair's host read each
+//! place's worker at every answer of its gate. `--shadow twin` names a
 //! copy of the cell's profile as its binding's shadow, so each decision is
 //! followed by its shadow profile's. `--shadow other` names that shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
-//! under a document that names one. `--runtimes N` has the host state a
+//! under a document that names one. `--canary N` names a copy of the
+//! cell's profile as its binding's canary, for `N` in a hundred of the
+//! cell's requests: no request of the cell is then answered by one pick.
+//! `--other-models N` states `N` other
+//! models ahead of the cell's own, each bound to a copy of the cell's
+//! profile under a name of its own: the document then holds `N` more
+//! profiles, as one that gives each model a profile does. No request
+//! names one of them: the cell's own binding, of every model, stands
+//! behind them. Each one's id is as long as the cell's own, up to
+//! 100,000 of them: a lookup that compares two ids reads their letters.
+//! A cell the engine picks alone for finds its binding once a list: a
+//! timed decision that keeps that pick looks no binding up. A call that
+//! decides again looks one up, as under `--entry place_held` where the
+//! rule refuses the first pick.
+//! A single request's cell alone takes the switch, and a run under an
+//! `N` over 0 says `N` on its row.
+//! `--runtimes N` has the host state a
 //! fact of each worker beside its object: the number of one of `N` runtimes
 //! by the worker's place, as a gateway that dials several runtimes states
 //! it; `0`, the default, states nothing. The two cells named `on_runtime`
@@ -94,6 +113,8 @@ mod conversations;
 mod counting_alloc;
 #[path = "in_process/encode.rs"]
 mod encode;
+#[path = "in_process/handed.rs"]
+mod handed;
 #[path = "in_process/indexed.rs"]
 mod indexed;
 #[path = "in_process/pair.rs"]
@@ -126,9 +147,9 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
-        Constraints, Decided, FixedFacts, Identity, InProcess, Phase, Plain, PromptEntry,
+        Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
         PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
     },
     policies::{
@@ -265,11 +286,11 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
-    // The cache-aware preset over one prompt at every turn, under a host
-    // that lends no tree. Asked by the one call (`--entry place`), a turn
-    // is named its worker by the engine's record of sent prefixes. Under
-    // `--entry place_text` the prompt is stated as text, hashed by its
-    // windows and read from the same record.
+    // The cache-aware preset over one prompt at every turn, under a tree
+    // index and a host that lends no tree and keeps no index. A turn is
+    // named no holder, asked by the one call (`--entry place`) or with its
+    // prompt stated as text (`--entry place_text`): the preset's other
+    // stages decide it.
     Cell {
         name: "cache_aware_one_prompt",
         document: || preset("cache_aware"),
@@ -284,9 +305,12 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The cache-aware preset under a hash index and a host that lends no
+    // tree and no placement map: a turn is named its worker by the
+    // engine's record of sent prefixes, and its pick is written there.
     Cell {
         name: "cache_aware_recorded",
-        document: || preset("cache_aware"),
+        document: || keyed_by_block("cache_aware"),
         caller: Some(conversations::caller),
         fits: conversations::fits,
         words: conversations::words,
@@ -369,9 +393,27 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // An encode request with items that demands vision: its encoders alone
+    // are held to the demand, and neither side of its pair is.
+    Cell {
+        name: "encode_vision_round_robin",
+        document: || encode::of("round_robin"),
+        request: encode::seeing,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "least_load",
         document: || preset("least_load"),
+        ..Cell::PLAIN
+    },
+    // The hash ring's pair document with a request that carries no key
+    // and bounds its completion: a pair's decodes alone are held to that
+    // demand. `--entry place_named` counts the pair's numbers under it.
+    Cell {
+        name: "pair_consistent_hashing_bounded",
+        document: || pair::of("consistent_hashing"),
+        request: pair::bounded,
         ..Cell::PLAIN
     },
     // The hash ring's pair document with a request that carries no key:
@@ -424,6 +466,18 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "pair_power_of_two",
+        document: || pair::of("power_of_two"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "pair_power_of_two_requests",
+        document: pair_two_by_requests,
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "pair_round_robin",
         document: || pair::of("round_robin"),
         request: pair::request,
@@ -444,6 +498,15 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // A pair of a session that comes back, under the rule a gateway's
+    // routing settings write for the sticky override: the rule places both
+    // sides and keeps the pair from their profiles.
+    Cell {
+        name: "pair_sessions",
+        document: pair::kept,
+        request: pair::returning,
+        ..Cell::PLAIN
+    },
     // A pair under a sessions rule whose decode is asked for once its
     // session's key has ended. Each turn's session is new, so the call
     // claims its decode and dates that claim by the pair's lease.
@@ -452,6 +515,15 @@ const CELLS: &[Cell] = &[
         document: pair::sessions,
         request: pair::session_later,
         words: pair::call_claims,
+        ..Cell::PLAIN
+    },
+    // The pair of `pair_sessions` under the document of three sides: what
+    // the rule's pair pays for a side it does not use, counted against that
+    // cell, the same two sides and the same rule under the pair plan.
+    Cell {
+        name: "pair_sessions_three_sided",
+        document: pair::kept_three_sided,
+        request: pair::returning,
         ..Cell::PLAIN
     },
     Cell {
@@ -468,6 +540,20 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "power_of_two",
         document: || preset("power_of_two"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "power_of_two_requests",
+        document: two_by_requests,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "prefix_affinity_requests",
+        document: affinity_by_requests,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
         ..Cell::PLAIN
     },
     Cell {
@@ -521,6 +607,20 @@ fn preset(name: &str) -> PolicySpec {
     PolicySpec::preset(name).expect("a preset's name")
 }
 
+/// The preset `name` under a hash index whose view holds a boundary at
+/// every block, as deep as a request carries hashes. The engine's record
+/// of sent prefixes then holds a request by one key a block, the keys a
+/// tree index's record holds, and a decision that is named its rows can
+/// read and write it. Under a tree index such a decision reads no record.
+fn keyed_by_block(name: &str) -> PolicySpec {
+    let mut document = preset(name);
+    let applied = AppliedSpec::validate(&document).expect("a preset validates");
+    let (block, deepest) = (applied.block_size(), document.view.max_block_hashes);
+    document.view.boundaries = (1..=deepest).map(|blocks| blocks * block).collect();
+    document.index.entry("*".into()).or_default().kind = IndexKind::Hash;
+    document
+}
+
 /// The pair document of a round-robin prefill beside the hash ring's
 /// decode: the decode's side alone reads a request's target source.
 fn ring_decode() -> PolicySpec {
@@ -535,6 +635,44 @@ fn resident_work() -> PolicySpec {
         request_tokens: 2_048,
     };
     PolicySpec::power_of_two(metric).expect("a form of the preset")
+}
+
+/// The `power_of_two_requests` cell's document, one an operator writes: the
+/// `power_of_two` preset's profile with `least-requests` as its one scorer.
+/// The picker's two draws are compared by their requests in flight.
+fn two_by_requests() -> PolicySpec {
+    let mut document = preset("power_of_two");
+    let profile = document.profiles.get_mut("power_of_two");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec!["least-requests".into()];
+    document
+}
+
+/// The `pair_power_of_two_requests` cell's document: the pair of that
+/// profile, `least-requests` as the one scorer of each side.
+fn pair_two_by_requests() -> PolicySpec {
+    let mut document = pair::of("power_of_two");
+    for profile in document.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+    }
+    document
+}
+
+/// The `prefix_affinity_requests` cell's document, one an operator writes:
+/// the `cache_aware` preset's profile with two scorers, its
+/// `prefix-affinity` and `least-requests`, under the preset's picker,
+/// `best` over a sample of 16. The cell's callers are the `cache_aware`
+/// cell's.
+fn affinity_by_requests() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let affinity = r#"{"prefix-affinity":{"weight":4}}"#;
+    profile.score = vec![
+        serde_json::from_str(affinity).expect("a scorer"),
+        "least-requests".into(),
+    ];
+    document
 }
 
 /// The `sent_cost` cell's document: the `least_load` preset costed by its
@@ -557,7 +695,8 @@ fn sent_cost() -> PolicySpec {
 /// `untold` for the sticky override's rule: a pinned request is kept from
 /// the profile, and its prompt is handed to no record. Under `told`, the
 /// rule's default, a pinned request is the profile's own: it is named its
-/// prompt's holders, and its prompt is handed to the record for its worker.
+/// prompt's holders, and its prompt is written for its worker where the
+/// profile's own decisions write theirs.
 fn sessions_over(name: &str, kept: RulePlaced) -> PolicySpec {
     let mut document = preset("manual");
     document.profiles = preset(name).profiles;
@@ -604,11 +743,7 @@ fn plain(seed: u64) -> Request<'static> {
     facts.phase = Phase::Single;
     facts.prompt_tokens = 1_024;
     facts.seed = seed;
-    Request {
-        id: b"bench",
-        facts,
-        constraints: Constraints::default(),
-    }
+    Request::of(b"bench", facts)
 }
 
 /// A request held to a runtime, as a request pinned to a wire states it:
@@ -732,6 +867,9 @@ enum Shadowed {
 /// One run, as the switches state it.
 struct Run {
     callers: usize,
+    /// How many in a hundred of the cell's requests a copy of the cell's
+    /// profile decides, as its binding's canary; `0` names none.
+    canary: u64,
     cell: Cell,
     /// The KiB a caller walks before each timed decision; `0` walks none.
     cold_kb: usize,
@@ -740,6 +878,15 @@ struct Run {
     engines: u64,
     /// The entry asked for a request: the bench's `place` file reads it.
     entry: String,
+    /// Whether the host of a pair's cell reads each place's worker at every
+    /// answer of its gate: the bench's `pair` file reads it.
+    live_gates: bool,
+    /// How many decodes at the end of a pair's cell have no room at their
+    /// host's gate: the bench's `pair` file reads it.
+    no_room: usize,
+    /// How many other models the document states, each bound to a copy of
+    /// the cell's profile under a name of its own.
+    other_models: usize,
     overloaded: bool,
     publish_ms: u64,
     /// What refuses every pair of a pair's cell: the bench's `pair` file
@@ -759,11 +906,15 @@ const COLD_KB_MOST: u64 = 1 << 20;
 fn run() -> Run {
     let mut run = Run {
         callers: 1,
+        canary: 0,
         cell: Cell::named("round_robin"),
         cold_kb: 0,
         decisions: 1_000_000,
         engines: 1,
         entry: "decide_at".to_owned(),
+        live_gates: false,
+        no_room: 0,
+        other_models: 0,
         overloaded: false,
         publish_ms: 0,
         refused: pair::Refused::No,
@@ -781,6 +932,7 @@ fn run() -> Run {
         let number = || value.parse::<u64>().expect("a number");
         match switch.as_str() {
             "--callers" => run.callers = number() as usize,
+            "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
             "--cold-kb" => {
                 // Here, where the size is read: the bytes of a greater one
@@ -792,6 +944,9 @@ fn run() -> Run {
             "--decisions" => run.decisions = number(),
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
+            "--live-gates" => run.live_gates = number() != 0,
+            "--no-room" => run.no_room = number() as usize,
+            "--other-models" => run.other_models = number() as usize,
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
             "--publish-ms" => run.publish_ms = number(),
@@ -874,12 +1029,14 @@ impl RequestMaker for Stated<'_> {
         self.host.plain
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        WorkerLists::Single(self.host.list.lent())
-    }
-
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.prompt?.token_key(page)
+    }
+}
+
+impl LendsLists for Stated<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Single(self.host.list.lent())
     }
 }
 
@@ -1022,12 +1179,16 @@ fn warm_stack() {
 fn main() {
     let run = run();
     // A pair's cell hands two lists and an encode request's three: such a
-    // run is its file's. A pair's cell alone runs refused.
+    // run is its file's. A pair's cell alone runs refused or short of a
+    // room.
     if pair::runs(&run) {
         return;
     }
-    let open = run.refused == pair::Refused::No;
-    assert!(open, "a pair's cell alone runs refused");
+    let open = run.refused == pair::Refused::No && run.no_room == 0 && !run.live_gates;
+    assert!(
+        open,
+        "a pair's cell alone runs refused, short of a room or with live gates"
+    );
     if encode::runs(&run) {
         return;
     }
@@ -1077,6 +1238,34 @@ fn main() {
             document.bindings[0].shadow = named;
         }
     }
+    if run.canary != 0 {
+        // A copy of the profile the cell's binding names, as its canary.
+        let live = document.bindings[0].profile.clone();
+        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        document.profiles.insert("twin".to_owned(), twin);
+        let canary = format!(r#"{{"profile":"twin","percent":{}}}"#, run.canary);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
+    }
+    if run.other_models != 0 {
+        // The cell's own binding stands behind the one a shadow of another
+        // model put ahead of it. Each other model takes a copy of it and of
+        // the profile it names, ahead of the cell's.
+        let own = document.bindings[usize::from(run.shadow == Shadowed::Other)].clone();
+        let live = own.profile.as_ref().expect("a binding of one profile");
+        let profile = document.profiles[live].clone();
+        let others = (0..run.other_models).map(|at| {
+            // An id as long as the cell's own, up to 100,000 of them: a
+            // lookup that compares the two ids reads their letters.
+            let name = format!("other-{at:05}");
+            document.profiles.insert(name.clone(), profile.clone());
+            let mut other = own.clone();
+            name.clone_into(&mut other.matcher.model);
+            other.profile = Some(name);
+            other
+        });
+        let others: Vec<_> = others.collect();
+        document.bindings.splice(0..0, others);
+    }
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
@@ -1125,9 +1314,16 @@ fn main() {
             });
             return;
         }
+        if handed::stated(&run) {
+            measure(&run, &host, upkeep, publish, converted, |_| {
+                ask(beside);
+                place::one::<true>(&host, rule, ring)
+            });
+            return;
+        }
         measure(&run, &host, upkeep, publish, converted, |_| {
             ask(beside);
-            place::one(&host, rule, ring)
+            place::one::<false>(&host, rule, ring)
         });
         return;
     }
@@ -1268,6 +1464,11 @@ fn measure(
     // A run that walked says so on its row: its times hold the walk.
     if run.cold_kb > 0 {
         print!(" cold_kb={}", run.cold_kb);
+    }
+    // A run beside other models says so too: its times are of the
+    // document that holds them.
+    if run.other_models > 0 {
+        print!(" other_models={}", run.other_models);
     }
     // The words a file of its own adds, then the cell's, and the line's end.
     print!("{}", place::word());

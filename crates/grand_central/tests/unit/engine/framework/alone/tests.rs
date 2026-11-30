@@ -125,6 +125,67 @@ fn a_stage_is_named_ahead_of_the_binding() {
     }
 }
 
+/// A scorer stands in the way of one pick at every place but a single
+/// request's, where it says it orders no row of such a request. `bucket`
+/// orders a prefill's rows alone. So its preset's place is one pick's for
+/// a single request, and at its prefill place the scorer orders. At a
+/// decode's and at an encode request's place the scorer says it orders
+/// nothing and stands in the way all the same: its word is taken at a
+/// single request's place alone. Both sides of a pair under it say so too.
+#[test]
+fn a_scorer_that_orders_nothing_is_out_of_the_way_at_a_single_requests_place_alone() {
+    let in_the_way = InTheWay::Scorer("bucket");
+    let engine = engine_of(&preset("bucket"));
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        let place = engine.place_for(MODEL, phase);
+        if phase == Phase::Single {
+            assert!(matches!(place, Place::Alone(_)), "{place:?}");
+            continue;
+        }
+        let profile = "bucket";
+        let named = Place::NotAlone {
+            profile,
+            in_the_way,
+        };
+        assert_eq!(place, named, "{phase:?}");
+    }
+    let pair = PolicySpec::pair_presets("bucket", "bucket").expect("the pair presets");
+    let engine = engine_of(&pair);
+    for (phase, profile) in [(Phase::Prefill, "prefill"), (Phase::Decode, "decode")] {
+        let named = Place::NotAlone {
+            profile,
+            in_the_way,
+        };
+        assert_eq!(engine.place_for(MODEL, phase), named, "{phase:?}");
+    }
+}
+
+/// Every scorer of a profile is asked, not its first alone. A place is one
+/// pick's where none of them orders its rows: `bucket`'s profile, and the
+/// same profile with no scorer, whose picker draws among rows that all
+/// tie. Beside a scorer that orders, the answer names that scorer,
+/// ahead of `bucket` in the profile or behind it.
+#[test]
+fn the_first_scorer_that_orders_is_named_wherever_it_stands() {
+    let with = |edit: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = preset("bucket");
+        let profile = document.profiles.get_mut("bucket");
+        edit(profile.expect("the preset's profile"));
+        engine_of(&document)
+    };
+    let unscored = with(&|profile| profile.score.clear());
+    let place = unscored.place_for(MODEL, Phase::Single);
+    assert!(matches!(place, Place::Alone(_)), "{place:?}");
+    for at in [0, 1] {
+        let engine = with(&|profile| profile.score.insert(at, "least-load".into()));
+        let named = Place::NotAlone {
+            profile: "bucket",
+            in_the_way: InTheWay::Scorer("least-load"),
+        };
+        assert_eq!(engine.place_for(MODEL, Phase::Single), named, "at {at}");
+    }
+}
+
 /// A pair's binding names a shadow a side. The place of the side that
 /// names one is not one pick's, and the other side's place says what
 /// it says with no shadow named.
@@ -173,4 +234,221 @@ fn a_shadows_needs_are_held_to_what_a_host_feeds() {
 
     let engine = engine_of(&shadowed_by("round_robin", "random"));
     assert!(engine.single_and_fed(nothing));
+}
+
+/// What the short path of an engine in a gateway's own process is answered
+/// of the model's single place under `document`: the place's profile, and
+/// what that path asks a request's maker ahead of the place's one pick.
+#[cfg(feature = "in-process")]
+fn short_path(document: &PolicySpec) -> Option<(AloneProfile, AloneAsks)> {
+    engine_of(document).alone_for(MODEL, Phase::Single)
+}
+
+/// The `manual` preset with `assignment` as its rule's.
+#[cfg(feature = "in-process")]
+fn manual_under(assignment: Assignment) -> PolicySpec {
+    let mut document = preset("manual");
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the preset's rule").assignment = assignment;
+    document
+}
+
+/// A profile whose picker leaves the placement to its binding's sessions
+/// rule is one pick's for a request that states no key of the rule, where
+/// the rule's assignment is `random`: the short path of an engine in a
+/// gateway's own process is answered so, with the place's profile by its
+/// position in the document. A caller that asks for picks of a picker
+/// alone cannot say whether a request states a key: both of its answers
+/// name the picker, as they did. A place nothing stands in the way of is
+/// every request's one pick.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
+    // A spare profile ahead of the bound one: the bound is the second.
+    let mut document = preset("manual");
+    document
+        .profiles
+        .insert("a_spare".into(), profile_of("random"));
+    let engine = engine_of(&document);
+    let (profile, in_the_way) = ("manual", InTheWay::Picker("manual"));
+    let place = engine.place_for(MODEL, Phase::Single);
+    assert_eq!(
+        place,
+        Place::NotAlone {
+            profile,
+            in_the_way
+        }
+    );
+    let named = engine
+        .not_alone()
+        .map(|place| (place.phase, place.in_the_way));
+    assert_eq!(named, Some((Phase::Single, in_the_way)));
+    let asked = Some((AloneProfile(1), AloneAsks::SessionKey));
+    assert_eq!(short_path(&document), asked);
+
+    for every in ["round_robin", "random", "passthrough", "bucket"] {
+        let alone = short_path(&preset(every));
+        let nothing = Some((AloneProfile(0), AloneAsks::Nothing));
+        assert_eq!(alone, nothing, "{every}");
+    }
+}
+
+/// One pick decides a request with no key under the assignment `random`
+/// alone. Under `min_load` and `min_group` the assignment reads every row
+/// the filters keep, and under `delegate` and under a binding that states
+/// no rule such a picker's profile reads them too. A shadow runs beside a
+/// whole decision, a profile that leaves a health test out is no one
+/// pick's, and a picker that decides alone stays behind a rule that pins a
+/// keyed request. The short path is answered no place under any of these,
+/// and a caller is named what stands in the way of each as before.
+#[cfg(feature = "in-process")]
+#[test]
+fn no_other_place_under_a_sessions_rule_is_one_picks() {
+    let picker = InTheWay::Picker("manual");
+    let mut unruled = preset("manual");
+    unruled.bindings[0].sessions = None;
+    let mut unfiltered = preset("manual");
+    let profile = unfiltered.profiles.get_mut("manual");
+    profile.expect("the preset's profile").filter.remove(1);
+    let places = [
+        ("min_load", manual_under(Assignment::MinLoad), picker),
+        ("min_group", manual_under(Assignment::MinGroup), picker),
+        ("delegate", manual_under(Assignment::Delegate), picker),
+        ("no rule", unruled, picker),
+        ("a shadow", shadowed_by("manual", "random"), picker),
+        (
+            "a health test left out",
+            unfiltered,
+            InTheWay::NoFilter("not-overloaded"),
+        ),
+        (
+            "round robin's rule",
+            ruled("round_robin"),
+            InTheWay::Sessions,
+        ),
+        ("random's rule", ruled("random"), InTheWay::Sessions),
+    ];
+    for (what, document, in_the_way) in &places {
+        assert_eq!(short_path(document), None, "{what}");
+        let engine = engine_of(document);
+        let place = engine.place_for(MODEL, Phase::Single);
+        let named = match place {
+            Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+            _ => None,
+        };
+        assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
+    }
+}
+
+/// The profile of the `consistent_hashing` preset in `document`.
+#[cfg(feature = "in-process")]
+fn ring_of(document: &mut PolicySpec) -> &mut ProfileSpec {
+    let profile = document.profiles.get_mut("consistent_hashing");
+    profile.expect("the preset's profile")
+}
+
+/// A profile whose one scorer is the hash ring keyed by a key's own text,
+/// under the picker that takes the best score, is one pick's for a request
+/// that states no key the ring places by: the ring ranks no row for it.
+/// The short path of an engine in a gateway's own process is answered so,
+/// with the word that it asks for both of a request's keys. A caller that
+/// asks for picks of a picker alone cannot say whether a request states a
+/// key: both of its answers name the scorer, as they did.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_plain_ring_alone_leaves_a_request_with_no_key_to_one_pick() {
+    let document = preset("consistent_hashing");
+    let engine = engine_of(&document);
+    let in_the_way = InTheWay::Scorer("consistent-hash");
+    let place = engine.place_for(MODEL, Phase::Single);
+    assert_eq!(
+        place,
+        Place::NotAlone {
+            profile: "consistent_hashing",
+            in_the_way
+        }
+    );
+    let named = engine
+        .not_alone()
+        .map(|place| (place.phase, place.in_the_way));
+    assert_eq!(named, Some((Phase::Single, in_the_way)));
+    let asked = Some((AloneProfile(0), AloneAsks::RingKey));
+    assert_eq!(short_path(&document), asked);
+}
+
+/// One pick decides a request with no key under that one shape of profile
+/// alone, at a place that asks nothing beside it. A sessions rule places
+/// such a request by its assignment, a shadow runs beside a whole
+/// decision, and a canary decides a share of the requests. A profile that
+/// leaves a health test out is no one pick's. The
+/// prefix form keys a request by its prompt, a bounded load passes an
+/// owner over by every row's count, a second scorer orders the rows, and
+/// another picker than the one that takes the best score does not follow
+/// the ring. The short path is answered no place under any of these, and
+/// a caller is named what stands in the way of each as before.
+#[cfg(feature = "in-process")]
+#[test]
+fn no_other_place_of_a_ring_is_one_picks() {
+    use crate::document::spec::{BoundedLoadParams, ConsistentHashParams, ScoreStage};
+
+    let scorer = InTheWay::Scorer("consistent-hash");
+    let mut unfiltered = preset("consistent_hashing");
+    ring_of(&mut unfiltered).filter.remove(1);
+    let mut bounded = preset("consistent_hashing");
+    let rule = ConsistentHashParams {
+        bounded_load: Some(BoundedLoadParams::default()),
+        ..ConsistentHashParams::default()
+    };
+    ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
+    let mut second = preset("consistent_hashing");
+    ring_of(&mut second).score.push("least-load".into());
+    // A rule beside a `routing_key` block takes its key from the block's
+    // sources and names no header of its own.
+    let mut ruled = preset("consistent_hashing");
+    let rule = preset("manual").bindings.into_iter().next();
+    let mut rule = rule.and_then(|binding| binding.sessions);
+    if let Some(rule) = rule.as_mut() {
+        rule.sticky_header = String::new();
+        rule.headers = Vec::new();
+    }
+    assert!(rule.is_some(), "the preset's rule");
+    ruled.bindings[0].sessions = rule;
+    let mut drawn = preset("consistent_hashing");
+    ring_of(&mut drawn).pick = "random".into();
+    // A canary's profile decides a share of the binding's requests, each
+    // drawn by a fact one pick does not read.
+    let mut canaried = preset("consistent_hashing");
+    let next = profile_of("least_load");
+    canaried.profiles.insert("next".into(), next);
+    let canary = serde_json::json!({ "profile": "next", "percent": 5 });
+    canaried.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
+    let places = [
+        ("a sessions rule", ruled, scorer),
+        (
+            "a shadow",
+            shadowed_by("consistent_hashing", "random"),
+            scorer,
+        ),
+        ("a canary", canaried, scorer),
+        (
+            "a health test left out",
+            unfiltered,
+            InTheWay::NoFilter("not-overloaded"),
+        ),
+        ("the prefix form", preset("prefix_hash"), scorer),
+        ("a bounded load", bounded, scorer),
+        ("a second scorer", second, scorer),
+        ("another picker", drawn, scorer),
+    ];
+    for (what, document, in_the_way) in &places {
+        assert_eq!(short_path(document), None, "{what}");
+        let engine = engine_of(document);
+        let place = engine.place_for(MODEL, Phase::Single);
+        let named = match place {
+            Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+            _ => None,
+        };
+        assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
+    }
 }

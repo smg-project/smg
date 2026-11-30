@@ -3,8 +3,10 @@
 //!
 //! The engine of a gateway's own process answers a request in two shapes
 //! ([`Decided`](crate::engine::Decided)): a place of which nothing is owed,
-//! or a whole decision, whose pick is leased where a stage of the document
-//! takes a word of a request, and always for a pair. A [`Placement`] is the
+//! or a whole decision, whose pick is leased where the document takes a word
+//! of a lease (by a stage, a count of sends or its session table), where a
+//! pair's request states a later decode, and always for an encode request.
+//! A [`Placement`] is the
 //! one value for both. It names the worker the request goes to, and a
 //! pair's decode worker, as the host's own worker objects. Where the pick
 //! is leased it holds the lease behind a [`DecisionGuard`], and its host
@@ -15,7 +17,9 @@
 //! **Who makes one.** The host contract has one call for a request, which
 //! answers a placement ([`InProcess::place`], the design's section 8.2).
 //! No host makes one itself. The call places a single request, a pair
-//! over its two lists and an encode request over its three today.
+//! over its two lists and an encode request over its three today. A host
+//! under a controller makes one of the controller's answer by the same
+//! call's two halves (`Asked::place`, under the feature `client`).
 //!
 //! **A decode decided again.** A pair whose first decision booked its
 //! prefill alone names a decode that stands chosen
@@ -41,13 +45,22 @@
 //! taken later. With no lease it takes a worker's id from the worker when
 //! asked: a request that is never asked again pays nothing for it.
 
+#[cfg(feature = "client")]
+use std::{future::Future, time::Duration};
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
+#[cfg(feature = "client")]
+use smg_worker::registry::Generation;
 
 use super::{
     decision_guard::DecisionGuard,
     lease::{EventKind, Outcome, Side},
+};
+#[cfg(feature = "client")]
+use crate::{
+    engine::{decision::CONTROLLER, DecodeAsked},
+    worker_host::Objects,
 };
 use crate::{
     engine::{
@@ -59,6 +72,14 @@ use crate::{
     },
     store::GatewayId,
 };
+
+/// [`Placement::decode_parts`].
+#[cfg(feature = "client")]
+pub(crate) type DecodeParts<'p> = (
+    &'p Arc<dyn Worker>,
+    &'p mut Option<Arc<dyn Worker>>,
+    Option<&'p mut DecisionGuard<&'static InProcess>>,
+);
 
 /// The encoders of an encode request's items, as the host's own worker
 /// objects. Nothing is owed of an encoder: the placement's lease is the
@@ -119,6 +140,48 @@ fn release(named: Box<Named>) {
     drop(named);
 }
 
+/// The lease a placement holds: its guard, behind one pointer.
+///
+/// A guard holds the whole decision, and a placement goes on by value from
+/// the call that decides to the side its host keeps. A guard held in line
+/// is copied whole at each of those steps. The value is one pointer wide,
+/// and a placement that holds no lease allocates nothing for it.
+#[derive(Debug)]
+pub(super) struct Held(Option<Box<DecisionGuard<&'static InProcess>>>);
+
+impl Held {
+    /// The guard, where a lease is held.
+    #[inline]
+    pub(super) fn guard(&self) -> Option<&DecisionGuard<&'static InProcess>> {
+        self.0.as_deref()
+    }
+
+    /// The guard, to say a word of the request through it.
+    #[inline]
+    pub(super) fn guard_mut(&mut self) -> Option<&mut DecisionGuard<&'static InProcess>> {
+        self.0.as_deref_mut()
+    }
+}
+
+impl Drop for Held {
+    /// One test where no lease is held, which is the end of a placement of
+    /// which nothing is owed: a guard is let go out of line.
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take() {
+            let_go(guard);
+        }
+    }
+}
+
+/// Lets a placement's guard go: the guard says what it says at its drop.
+/// It stands out of line, so that the end of a placement that holds no
+/// lease holds one test and no call.
+#[inline(never)]
+fn let_go(guard: Box<DecisionGuard<&'static InProcess>>) {
+    drop(guard);
+}
+
 /// One placed request, kept by its host until the request ends.
 ///
 /// `'a` is the life of what the request lends: the text its routing key
@@ -142,12 +205,13 @@ pub struct Placement<'a> {
     /// host's in-flight counters. `None` where none was derived. Neither
     /// constructor derives one: the call that places the request writes it.
     pub routing_key: Option<&'a str>,
-    /// The profile whose picker picked, by its label: the profile's name as
-    /// the document writes it, as a string that lives as long as the
-    /// process. What a host counts the decision under. The call that
-    /// decided writes it, so it names the profile of the document that
-    /// decided, whatever document is in force later. The empty label for a
-    /// decision made ahead of every profile.
+    /// The profile whose picker picked, by its label: a labelled model's
+    /// policy, and for any other profile its name as the document writes
+    /// it. A string that lives as long as the process: what a host counts
+    /// the decision under. The call that decided writes it, so it names
+    /// the profile of the document that decided, whatever document is in
+    /// force later. The empty label for a decision made ahead of every
+    /// profile.
     pub profile: &'static str,
     /// The label of the profile that picks a pair's decode side: the
     /// binding's decode profile, and its one profile where it names no
@@ -170,10 +234,12 @@ pub struct Placement<'a> {
     /// So too for a place of which nothing is owed, and for a single request
     /// that goes to a later target of its pick.
     pub overlap: Overlap,
-    /// The pick's lease: a pair's always, a single request's where a stage
-    /// of the document takes a word of a request. `None` for an answer of
-    /// which nothing is owed.
-    pub(super) held: Option<DecisionGuard<&'static InProcess>>,
+    /// The pick's lease, where the pick has one: an encode request's
+    /// always, a pair's and a single request's where the document takes a
+    /// word of a lease (by a stage, a count of sends or its session
+    /// table), and a pair's too where its request states a later decode.
+    /// It holds no guard for an answer of which nothing is owed.
+    pub(super) held: Held,
 }
 
 impl Placement<'_> {
@@ -194,7 +260,7 @@ impl Placement<'_> {
             profile,
             decode_profile: None,
             overlap: Overlap::NONE,
-            held: None,
+            held: Held(None),
         }
     }
 
@@ -243,12 +309,16 @@ impl Placement<'_> {
             _ => Overlap::NONE,
         };
         // Held ahead of every refusal below: a lease ends at this guard's
-        // drop where the placement is not made.
+        // drop where the placement is not made, and the guard allocated is
+        // freed there. The walk that places a request is refused nothing
+        // here: it hands an index it read off the pick.
         let leased = decided.lease.is_some();
-        let mut held = leased
-            .then(|| DecisionGuard::holding(engine.object, GatewayId::LOCAL, decided, later, now));
+        let mut held = Held(leased.then(|| {
+            let (door, gateway) = (engine.object, GatewayId::LOCAL);
+            Box::new(DecisionGuard::holding(door, gateway, decided, later, now))
+        }));
         let (profile, target) = (profile?, target?);
-        if let Some(held) = &mut held {
+        if let Some(held) = held.guard_mut() {
             // Stated here, in the call that decided: a word of the lease
             // goes to the stages that stood at its issue, whatever document
             // is in force when the placement is split.
@@ -272,6 +342,52 @@ impl Placement<'_> {
         })
     }
 
+    /// The placement of a controller's decision, which `held` holds over
+    /// the host's link, with the target at `index` of its pick taken, best
+    /// first: `worker` is the host's own object of that target's worker,
+    /// and `decode` that of a pair's decode.
+    /// The call that asks a controller for a request makes it
+    /// ([`Asked::place`](crate::engine::Asked::place)).
+    ///
+    /// A lease the answer carries is held from here, and its dispatch
+    /// names `index` ([`DecisionGuard::take`]). Each side's end is the
+    /// controller's to hear, so a side its host keeps reports its outcome
+    /// ([`Placement::sides`]). A pick with no lease owes nothing: its
+    /// guard goes here and says nothing.
+    ///
+    /// The profile is `controller`, and a pair's decode profile too: the
+    /// trace's number is a position in the controller's document, and the
+    /// host's own may be another. The placement states no overlap: an
+    /// answer carries none.
+    ///
+    /// `None` where the decision picked no target at `index`. A lease the
+    /// answer carried is then given up as a guard gives one up at its
+    /// drop.
+    #[cfg(feature = "client")]
+    #[must_use]
+    pub(crate) fn linked(
+        held: Box<DecisionGuard<&'static InProcess>>,
+        index: usize,
+        worker: Arc<dyn Worker>,
+        decode: Option<Arc<dyn Worker>>,
+    ) -> Option<Self> {
+        let mut held = Held(held.lease().is_some().then_some(held));
+        if let Some(held) = held.guard_mut() {
+            held.set_takes_end(true);
+            held.take(index)?;
+        }
+        Some(Self {
+            worker,
+            decode_profile: decode.is_some().then_some(CONTROLLER),
+            decode,
+            encoders: Encoders::default(),
+            routing_key: None,
+            profile: CONTROLLER,
+            overlap: Overlap::NONE,
+            held,
+        })
+    }
+
     /// The placement without what it borrowed of its request, the routing
     /// key: a value that owns all it holds, which the request keeps to its
     /// end, across threads and past the request's own text. Its host reads
@@ -291,20 +407,30 @@ impl Placement<'_> {
     }
 
     /// The id of the worker the request goes to, for the workers a next
-    /// attempt states as tried.
+    /// attempt states as tried: the host's own id of it. A controller's
+    /// target names its worker by its record's id, which the lease's words
+    /// state and no host's list does: a placement a controller decided
+    /// answers its worker's id here, as one with no lease does.
     #[must_use]
     pub fn id(&self) -> WorkerId {
-        match &self.held {
+        match self.held.guard() {
+            #[cfg(feature = "client")]
+            Some(held) if held.door().is_none() => worker_id(self.worker.as_ref()),
             Some(held) => held.target().id,
             None => worker_id(self.worker.as_ref()),
         }
     }
 
-    /// The id of a pair's decode worker. `None` for a single request.
+    /// The id of a pair's decode worker: the host's own id of it, as
+    /// [`Self::id`] answers the prefill's. `None` for a single request.
     #[must_use]
     pub fn decode_id(&self) -> Option<WorkerId> {
         let decode = self.decode.as_deref()?;
-        let pair = self.held.as_ref().and_then(|held| held.target().pair);
+        let held = self.held.guard();
+        // A controller's target names its decode by its record's id.
+        #[cfg(feature = "client")]
+        let held = held.filter(|held| held.door().is_some());
+        let pair = held.and_then(|held| held.target().pair);
         Some(pair.map_or_else(|| worker_id(decode), |pair| pair.decode_id))
     }
 
@@ -315,7 +441,7 @@ impl Placement<'_> {
     /// before the request ends, and not whether a placement stands.
     #[must_use]
     pub fn owes_events(&self) -> bool {
-        self.held.as_ref().is_some_and(DecisionGuard::owes)
+        self.held.guard().is_some_and(DecisionGuard::owes)
     }
 
     /// Whether the pair's decode stands chosen, as the lease's guard says
@@ -327,9 +453,18 @@ impl Placement<'_> {
     /// the prefill's end. A host asks it ahead of [`Self::decode_again`]:
     /// where it answers `false` that call is refused by name with no
     /// decision made, so the host states no request again.
+    ///
+    /// A placement a controller's answer made reads the same. Its decode
+    /// stands chosen where the answer came under the prefill's lease alone:
+    /// nothing is booked for it until its send, so the order of
+    /// [`Self::decode_again`] holds for it too. A host under a controller
+    /// asks this ahead of the call's two halves (`decode_asked`, then
+    /// `decode_placed`), and reads `false` between them. The two halves
+    /// are that placement's call: [`Self::decode_again`] refuses it by
+    /// name ([`DecodeRefused::NotChosen`]) where this answers `true`.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
-        self.held.as_ref().is_some_and(DecisionGuard::decode_chosen)
+        self.held.guard().is_some_and(DecisionGuard::decode_chosen)
     }
 
     /// Decides a pair's decode again, behind its prefill's answer, for a
@@ -386,7 +521,9 @@ impl Placement<'_> {
     /// - [`Unplaced::Refused`] with [`DecisionRefused::Decode`]: the call
     ///   came out of turn, and no decision was made. The guard refuses by
     ///   name, in this order ([`DecisionGuard::decide_decode`]). A single
-    ///   request has no decode side ([`DecodeRefused::NotChosen`]). A pair
+    ///   request has no decode side ([`DecodeRefused::NotChosen`]), and a
+    ///   pair that holds no lease is answered the same, whatever of it
+    ///   ended: its decode was booked with its prefill. A pair
     ///   neither of whose sides is owed anything is gone: both ended, or
     ///   the prefill's end was said with the decode still chosen
     ///   ([`DecodeRefused::NoLease`]). A decode side that ended beside a
@@ -405,17 +542,106 @@ impl Placement<'_> {
     /// [`Self::decode_again`], answering the decode it took as the placement
     /// holds it: a pair's decode side copies that handle for its host, and
     /// the public call copies none.
-    pub(super) fn decode_taken(
+    pub(crate) fn decode_taken(
         &mut self,
         request: &PlaceRequest<'_>,
     ) -> Result<&Arc<dyn Worker>, Unplaced> {
-        // An answer of which nothing is owed is a single request's.
-        let Some(held) = &mut self.held else {
+        // An answer of which nothing is owed: a single request's, or a
+        // pair's that holds no lease.
+        let Some(held) = self.held.guard_mut() else {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
         let decode = InProcess::decode_placed(held, request)?;
         Ok(self.decode.insert(decode))
+    }
+
+    /// Asks the controller for the pair's decode again, behind its
+    /// prefill's answer: the first half of [`Self::decode_again`] for a
+    /// host that runs under a controller, and [`Self::decode_placed`] is
+    /// the second. One road for a host: for a placement its own engine
+    /// made this half asks nothing, and the second half is
+    /// [`Self::decode_again`].
+    ///
+    /// For a placement a controller's answer made
+    /// ([`InProcess::place_asked`]), whose decode stands chosen
+    /// ([`Self::decode_chosen`]): the call's turn is read as
+    /// [`Self::decode_again`] reads it, `request` is made again as its
+    /// first ask made it, and its frame names the lease, states `wait` as
+    /// the controller's time and no item. The future holds the frame and
+    /// the link, and nothing of `request`: it is [`Send`], and no lock of a
+    /// pair crosses its wait. A wait of zero, a link no session stands on
+    /// and a session of protocol 1, which may predate the call's word, send
+    /// nothing. The link reads the protocol of the session that takes the
+    /// frame, under the lock it queues the frame under.
+    ///
+    /// From this half to the second the decode stands chosen for nobody:
+    /// [`Self::decode_chosen`] answers `false`, a second first half is
+    /// refused by name, and a send of the decode says nothing and ends the
+    /// call. Such a send says the first decision's decode went out: the
+    /// second half behind it gives back what the answer issued and refuses
+    /// the call ([`DecodeRefused::DecodeStands`]), as
+    /// [`Self::decode_again`] refuses one behind the decode's send.
+    #[cfg(feature = "client")]
+    pub fn decode_asked<'k, G: Generation>(
+        &mut self,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        wait: Duration,
+    ) -> impl Future<Output = DecodeAsked<'k, G>> + Send + use<'k, G> {
+        DecodeAsked::of(self.held.guard_mut(), objects, request, wait).answered()
+    }
+
+    /// What a decode call's second half reads and writes of the placement:
+    /// the prefill that was sent, the decode's room, and the guard.
+    #[cfg(feature = "client")]
+    pub(crate) fn decode_parts(&mut self) -> DecodeParts<'_> {
+        (&self.worker, &mut self.decode, self.held.guard_mut())
+    }
+
+    /// Places the pair's decode by the answer [`Self::decode_asked`]
+    /// waited for: the second half. `request` is the request stated again,
+    /// over its lists as they stand now. The first decode of the answer
+    /// that holds is taken: it names the prefill that was sent, the host's
+    /// own object of its record stands in the request's decode list, the
+    /// host's own word pairs it with that prefill, and it is ready and
+    /// passes the route's own rule. [`Self::decode`] is then that worker,
+    /// and its send books it.
+    ///
+    /// With no decode taken, [`Self::decode`] stays the first decision's,
+    /// and its host sends it:
+    ///
+    /// - The frame did not leave, the controller refused the call, or its
+    ///   decision placed nobody: the decode stands chosen again on both
+    ///   ends, and its send books it.
+    /// - The frame left and no answer was read, or none of the answer's
+    ///   decodes holds: the side is given up, and what the answer issued
+    ///   is released by name. The send says nothing, and the controller
+    ///   counts no request on that worker. [`Self::decode_chosen`] answers
+    ///   `false` from here, and a second first half is refused.
+    ///
+    /// **The order** is [`Self::decode_again`]'s, for the two halves
+    /// together: both stand between the prefill's send and its end. Where
+    /// no decode was taken, the send of the first decision's decode is
+    /// said before the prefill's end, for a side given up too.
+    ///
+    /// # Errors
+    ///
+    /// Why no decode was taken. [`Unplaced::Shed`] and [`Unplaced::Queued`]
+    /// are the controller's own. [`Unplaced::NoWorkers`]: any other call
+    /// in turn that took no decode. [`Unplaced::Refused`] with
+    /// [`DecisionRefused::Decode`]: the call was out of turn at one of its
+    /// halves, as [`Self::decode_again`] names it. An answer of another
+    /// placement's call is refused too ([`DecodeRefused::NoLease`]), and
+    /// is then one dropped unplaced. For a placement the host's own engine
+    /// made, what [`Self::decode_again`] answers.
+    #[cfg(feature = "client")]
+    pub fn decode_placed<G: Generation>(
+        &mut self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+    ) -> Result<(), Unplaced> {
+        asked.placed(self, request).map(|_| ())
     }
 
     /// One side of the request went out: its dispatch, said once
@@ -431,7 +657,7 @@ impl Placement<'_> {
     /// stops on a decode's send said behind the end of both sides of a
     /// pair that asked its decode later.
     pub fn sent(&mut self, side: Side) {
-        let Some(held) = &mut self.held else {
+        let Some(held) = self.held.guard_mut() else {
             return;
         };
         let pair = held.target().pair.is_some();
@@ -474,7 +700,7 @@ impl Placement<'_> {
     /// in-process engine reads no instant of a word, so `at` reaches a
     /// stage through that span alone.
     pub(super) fn reported(&mut self, side: Side, outcome: Outcome, at: Instant) {
-        let Some(held) = &self.held else {
+        let Some(held) = self.held.guard() else {
             return;
         };
         let outcome = Outcome {
@@ -488,7 +714,7 @@ impl Placement<'_> {
     /// [`Self::reported`] by it. The clock is asked for `at` where the end
     /// is said, and not for an end that says nothing.
     fn end(&mut self, side: Side, outcome: Outcome, at: impl FnOnce() -> Instant) {
-        let Some(held) = &mut self.held else {
+        let Some(held) = self.held.guard_mut() else {
             return;
         };
         let target = *held.target();

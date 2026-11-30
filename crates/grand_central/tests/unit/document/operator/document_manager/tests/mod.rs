@@ -693,9 +693,9 @@ fn the_stores_entry_is_called_under_the_documents_lock() {
 }
 
 /// The validator's word comes before the digest's. A `kind` line is in
-/// no digest and the validator refuses it: the standing document with
-/// one added is refused by name, under no line and under the standing
-/// one, and where no bytes are held yet these are not kept.
+/// no digest and one with a value is refused: the standing document with
+/// `kind: PolicySpec` added is refused by name, under no line and under
+/// the standing one, and where no bytes are held yet these are not kept.
 #[test]
 fn a_document_the_validator_refuses_is_refused_though_its_digest_stands() {
     let kind = || SpecRejected::Invalid(SpecError::Kind("PolicySpec".to_owned()));
@@ -958,34 +958,44 @@ impl crate::engine::Scorer for Kept {
     }
 }
 
-/// A dry run answers a stage in need of the lifecycle's calls as an
-/// apply does: refused by the stage's field, as not in this build.
+/// A dry run answers by the host's own catalog, as an apply does. In the
+/// build of a host whose leases are on file both refuse a sessions rule
+/// that keeps a pair's side from its profile, by that field. Both take a
+/// stage in need of the lifecycle's calls, under one number.
 #[test]
-fn a_dry_run_refuses_a_stage_in_need_of_the_lifecycle_as_an_apply_does() {
+fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let mut stages = StageRegistry::builtin();
     stages
         .scorer("kept", || Box::new(Kept))
         .expect("a free name");
     let store = Arc::new(MemoryStore::new());
-    let generations = DocumentManager::new(store, Arc::new(stages.without_lifecycle()), Vec::new());
-    let document =
-        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n"
-            .to_vec();
+    let on_file = Arc::new(stages.without_lifecycle());
+    let generations = DocumentManager::new(store, on_file, Vec::new());
+    let untold: &[u8] = b"apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n      rule_placed: untold\n";
     let refused = generations
-        .dry_run("", &document, Format::Yaml)
+        .dry_run("", untold, Format::Yaml)
         .expect("no guard")
         .would_run
         .expect_err("refused");
     assert_eq!(
         refused.field_path(),
-        "profiles.default.score[0].kept",
+        "bindings[0].sessions.rule_placed",
         "{refused}"
     );
-    assert!(
-        refused.to_string().contains("is not in this build"),
-        "{refused}"
+    assert_eq!(yaml(&generations, untold), Err(refused));
+    let kept: &[u8] =
+        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n";
+    let would = generations
+        .dry_run("", kept, Format::Yaml)
+        .expect("no guard")
+        .would_run;
+    let number = would
+        .map(|(number, _)| number)
+        .expect("every host makes the calls");
+    assert_eq!(
+        yaml(&generations, kept),
+        Ok(ApplyOutcome::Generation(number))
     );
-    assert_eq!(yaml(&generations, document), Err(refused));
 }
 
 /// A dry run refuses what an apply would, by the same name: a changed
@@ -1165,6 +1175,132 @@ fn a_publication_that_waits_keeps_the_document_counts_and_log_as_they_were() {
     assert_eq!(door.document(0), Ok(stood));
     assert_eq!(door.apply_counts(), applied(1, 0));
     assert!(lines.0.lock().is_empty());
+}
+
+/// What the door promises of an apply's two notices. The pass is told
+/// behind the first admission check and ahead of the second, before the
+/// apply publishes: the apply holds the apply lock then, and not the
+/// document lock. The standing number is told behind the second check
+/// and behind the publication, while the apply holds both locks: the
+/// notice is handed the published number and the document's digest. The
+/// standing document applied again publishes nothing, and is told the
+/// same way with the number the apply read at its start. A document that
+/// does not pass is told as no pass and has no standing number. A
+/// publication that does not land has none either. An admission check
+/// that answers ends the apply where it stands: the first ahead of both
+/// notices, the second behind the pass's alone.
+#[test]
+fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
+    use std::cell::{Cell, RefCell};
+
+    let (store, door) = generations();
+    let admissions = Cell::new(0);
+    let lands = Cell::new(true);
+    let told = RefCell::new(Vec::new());
+    // What a notice finds where it runs: whether the apply lock and the
+    // document lock are held, the admission checks asked so far, and the
+    // store's number. A standing notice adds the number it was handed,
+    // and whether the digest it was handed is the store's.
+    let found = |notice, handed: Option<(u64, Digest)>| {
+        let locks = (
+            door.applying.try_lock().is_none(),
+            door.held.try_lock().is_none(),
+        );
+        let (number, stands) = standing(&store);
+        let handed = handed.map(|(handed, digest)| (handed, Some(digest) == stands));
+        told.borrow_mut()
+            .push((notice, locks, admissions.get(), number, handed));
+    };
+    // An apply whose admission check answers at its `waits`-th asking,
+    // and admits at every asking where that is 0. Its publication lands
+    // where `lands` says so.
+    let apply = |document: &str, waits: u32| {
+        admissions.set(0);
+        door.apply_notifying(
+            document.into(),
+            Format::Yaml,
+            |number| {
+                admissions.set(admissions.get() + 1);
+                (admissions.get() == waits).then_some(ApplyOutcome::Waits(number))
+            },
+            |published, spec| {
+                if lands.get() {
+                    publish_local(published, spec)
+                } else {
+                    Ok(false)
+                }
+            },
+            |passed| found(if passed.is_some() { "pass" } else { "no pass" }, None),
+            |number, digest| found("standing", Some((number, digest))),
+        )
+    };
+
+    assert_eq!(apply(LEAST_LOAD, 0), Ok(ApplyOutcome::Generation(1)));
+    let first = [
+        ("pass", (true, false), 1, 0, None),
+        ("standing", (true, true), 2, 1, Some((1, true))),
+    ];
+    assert_eq!(told.take(), first);
+    assert_eq!(apply(LEAST_LOAD, 0), Ok(ApplyOutcome::Unchanged(1)));
+    let again = [
+        ("pass", (true, false), 1, 1, None),
+        ("standing", (true, true), 2, 1, Some((1, true))),
+    ];
+    assert_eq!(told.take(), again);
+
+    assert!(apply("{ no policy", 0).is_err());
+    assert_eq!(told.take(), [("no pass", (true, false), 1, 1, None)]);
+    assert_eq!(apply(RANDOM, 1), Ok(ApplyOutcome::Waits(1)));
+    assert!(told.take().is_empty(), "the first check answered");
+    assert_eq!(apply(RANDOM, 2), Ok(ApplyOutcome::Waits(1)));
+    assert_eq!(told.take(), [("pass", (true, false), 1, 1, None)]);
+    lands.set(false);
+    assert_eq!(apply(RANDOM, 0), Ok(ApplyOutcome::Waits(1)));
+    assert_eq!(told.take(), [("pass", (true, false), 1, 1, None)]);
+    assert_eq!(
+        standing(&store).0,
+        1,
+        "none of the last three applies entered"
+    );
+    assert!(
+        door.applying.try_lock().is_some(),
+        "the apply lock is let go"
+    );
+}
+
+/// A followed generation enters through the turn that holds the apply
+/// lock from ahead of its pass. Its entry publishes the generation and
+/// then tells its number once, while the turn holds the apply lock and
+/// the entry the document lock. The turn's end lets the apply lock go.
+#[cfg(feature = "controller")]
+#[test]
+fn a_followed_generations_entry_tells_its_number_under_both_locks() {
+    use std::cell::RefCell;
+
+    let (store, door) = generations();
+    let turn = door.follower_turn();
+    let checked = door.pass((0, None), RANDOM.as_bytes(), Format::Yaml, Line::Record(3));
+    let Checked { digest, next, .. } = checked.expect("the document passes");
+    let kept = Held {
+        generation: 3,
+        digest,
+        document: RANDOM.into(),
+        format: Format::Yaml,
+        applied: SystemTime::now(),
+    };
+    let told = RefCell::new(Vec::new());
+    let entered = turn.enter(None, next.expect("above none"), kept, |number, stands| {
+        let locks = (
+            door.applying.try_lock().is_none(),
+            door.held.try_lock().is_none(),
+        );
+        let seen = (number, stands == digest, locks, standing(&store).0);
+        told.borrow_mut().push(seen);
+    });
+    entered.expect("a number above the standing one enters");
+    assert_eq!(told.take(), [(3, true, (true, true), 3)]);
+    assert!(door.applying.try_lock().is_some(), "the turn is over");
+    assert_eq!(door.document(0).expect("held").document, RANDOM.as_bytes());
 }
 
 #[test]

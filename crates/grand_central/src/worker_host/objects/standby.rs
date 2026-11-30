@@ -14,12 +14,13 @@
 //! its object, as at a leader's write: the standby's own log is told from
 //! it. Where no object stands under the row's id, the store tells its own.
 //!
-//! The order is the one of a leader's write. The store is told between the
-//! build and the registry's write, and a removal's object leaves the
-//! registry before the store is told. An event the store does not take
-//! lays nothing: it does not fit the tables, and the applier stops its
-//! batch there. Where the store does not take a removal, the row is
-//! laid again as it was read back.
+//! The order is the one of a leader's write. The store is told first: a
+//! row's object is put in the registry behind the store's yes, and a
+//! removal's object leaves the registry behind it. An event the store does
+//! not take lays nothing: it does not fit the tables, and the applier
+//! stops its batch there. A removal the store does not take leaves its
+//! object as it stood. Where a step of a removal unwinds and the store
+//! holds the row no more, the object's end runs, as at a leader's write.
 //!
 //! The wire tells a row's age, not the instant it was admitted at. A row
 //! an event changes in place keeps the instant its entry holds, as the
@@ -28,13 +29,17 @@
 //! the store takes the snapshot, and the store keeps none there.
 //!
 //! A told status is the leader's word. A status event is handed to the
-//! store, and the holder lays the status on the object in the same turn.
+//! store by its own door ([`MemoryStore::status_followed`]), and the
+//! holder lays the status on the object in the same turn. A store that
+//! tells a journal is handed the models the row's object serves with it,
+//! so this replica's own log entry of the status names no model read
+//! from the table. A row with no object has the table's told.
 //! So are the statuses of a cut laid whole, each on its row's object. A
 //! told row lays its status too: an object laid in another's place takes
 //! the standing object's, and a probe of a term that ended can have moved
-//! that one ahead of the row's event. This is one of the two ways from a
-//! table's status to an object's where the objects lead. The other is a
-//! tell the store refuses ([`mod@super::status`]).
+//! that one ahead of the row's event. This is one of the two ways from
+//! a table's status to an object's where the objects lead. The other is
+//! a tell the store refuses ([`mod@super::status`]).
 //!
 //! A restore is the store's restore and the lay of the cut's own rows in
 //! one turn of the holder. No row of the table is read back to lay an
@@ -54,10 +59,15 @@
 //! turn under the lock of the document's door, which its applier holds
 //! from the generation's pass: nothing under the turn takes that door.
 
+use std::sync::{atomic::Ordering::Release, Arc};
+
 use smg_worker::registry::Generation;
 
-use super::Objects;
-use crate::store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow};
+use super::{leave_whole, status::served, Objects};
+use crate::{
+    engine::view::WorkerId,
+    store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
+};
 
 #[cfg_attr(
     not(any(test, feature = "controller")),
@@ -83,17 +93,14 @@ impl<G: Generation> Objects<G> {
     ) -> bool {
         let _turn = self.turn.lock();
         match (change, row) {
-            // The row is read back, the object leaves the registry, then
-            // the store is told and handed the row. A removal the store
-            // refuses lays the row again, as it was read back.
+            // The row is read back, the store is told and handed the row,
+            // and the object leaves the registry behind its yes. A removal
+            // the store refuses leaves the object as it stood. Where a step
+            // unwinds and the row is gone, the object's end runs.
             (MembershipChange::Removed { id }, None) => {
                 let mut left = self.row(id);
-                self.end(id);
-                let landed = store.follow_landed(at, epoch, change, None, left.as_mut());
-                if let (false, Some(row)) = (landed, &left) {
-                    self.lay(store, row);
-                }
-                landed
+                let told = || store.follow_landed(at, epoch, change, None, left.as_mut());
+                leave_whole(store, &self.leaving, id, told, || self.end(id))
             }
             (change, Some(mut row)) => {
                 if matches!(
@@ -110,23 +117,52 @@ impl<G: Generation> Objects<G> {
                 };
                 let built = self.build(&row);
                 let told = Some(row.clone());
+                // The write that takes the old life's row out is counted
+                // until the put has ended its object ([`Self::leaving`]).
+                let next_life = matches!(change, MembershipChange::Replaced { .. });
+                if next_life {
+                    self.leaving.fetch_add(1, Release);
+                }
                 let landed = store.follow_landed(at, epoch, change, told, left.as_mut());
                 if landed {
-                    self.put(store, &row, built);
+                    self.put(&row, built);
+                }
+                if next_life {
+                    self.leaving.fetch_sub(1, Release);
+                }
+                if landed {
                     // The row's status is the leader's word too.
                     self.copy_status(store, row.id);
                 }
                 landed
             }
             // A told status: the table takes it, and the object behind it.
-            (change, None) => {
-                let landed = store.follow_landed(at, epoch, change, None, None);
-                if let (true, MembershipChange::StatusChanged { id, .. }) = (landed, change) {
+            // A store that tells a journal is handed the models the row's
+            // object serves, read here in the holder's turn: the entry of
+            // this replica's own log names them and no row.
+            (MembershipChange::StatusChanged { id, from, to }, None) => {
+                let models = store.journals().then(|| self.served_by(id)).flatten();
+                let landed = store.status_followed(at, epoch, id, from, to, models);
+                if landed {
                     self.copy_status(store, id);
                 }
                 landed
             }
+            // A change that names a row and comes with none fits no table.
+            (change, None) => store.follow_landed(at, epoch, change, None, None),
         }
+    }
+
+    /// The models the object under the row `id` serves, as the one shared
+    /// list a status entry holds, and none where no object stands under
+    /// the id. The holder's turn is the hold that reads them: on a replica
+    /// that follows, the turn's holder alone lays an object. A second
+    /// writer of an object's cards is not held out by it: a controller has
+    /// none, and a gateway's watcher, which has one, reads no list here,
+    /// because its store tells no journal.
+    fn served_by(&self, id: WorkerId) -> Option<Arc<[String]>> {
+        let object = self.registry.get(&self.object(id)?)?;
+        Some(served(object.as_ref()))
     }
 
     /// `row` takes the instant its object's entry holds, where an object
@@ -171,11 +207,11 @@ impl<G: Generation> Objects<G> {
     /// One body for a cut the store takes whole, under the holder's turn
     /// its caller holds: `door` is the store's own entry for it. The
     /// holder lays the cut's own rows, copied ahead of that entry, which
-    /// takes the cut whole: a cut the store refuses is copied too. The one
-    /// read of the table left is each row's status. Each row is held
+    /// takes the cut whole: a cut the store refuses is copied too. The
+    /// pass uses one thing of the table, a row's status where the row
+    /// stands at its object's revision. Each row is held
     /// against the object that stands for it ([`Self::reconcile`]), and
-    /// the registry takes new objects in the rows' order. The keeper
-    /// forgets the rows that left behind the store's write.
+    /// the registry takes new objects in the rows' order.
     fn laid_whole(
         &self,
         store: &MemoryStore,
@@ -183,12 +219,16 @@ impl<G: Generation> Objects<G> {
         door: impl FnOnce(&MemoryStore, StoreCheckpoint) -> bool,
     ) -> bool {
         let rows = cut.rows.clone();
+        // The store's entry takes out each row the cut drops, and the pass
+        // over the cut's rows ends those rows' objects: the cut is counted
+        // from the one to the other ([`Self::leaving`]).
+        self.leaving.fetch_add(1, Release);
         if !door(store, cut) {
+            self.leaving.fetch_sub(1, Release);
             return false;
         }
-        let read = self.keeper_clock();
-        self.reconcile(store, &rows);
-        self.forget_left(read);
+        self.reconcile(&rows);
+        self.leaving.fetch_sub(1, Release);
         // A cut's statuses are told ones, as a status event's is.
         for row in rows {
             self.copy_status(store, row.id);

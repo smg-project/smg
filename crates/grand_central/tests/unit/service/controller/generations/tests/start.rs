@@ -9,7 +9,7 @@ use std::{
 
 use super::{
     super::Generations, applied, candidate_under, election, followed, generations,
-    generations_under, sent, stored, yaml, REPLICA_NOTICES,
+    generations_under, sent, stored, yaml,
 };
 use crate::{
     document::{
@@ -91,11 +91,6 @@ fn a_deferred_document_that_does_not_run_refuses_the_start() {
     let unrun = LEAST_LOAD.replace("healthy", "no-such-stage");
     door.defer(unrun.into_bytes(), Format::Yaml)
         .expect_err("a stage this build lacks");
-    // A refused start waits for no document: the store takes no mark.
-    assert!(
-        !store.snapshot().spec().awaits_document(),
-        "a refused start marked the store"
-    );
     // Nothing is kept for a take, and the door has no source.
     assert!(!door.bound());
     door.at_take();
@@ -132,11 +127,13 @@ fn a_replica_that_deferred_its_document_follows_a_leader_under_any_number() {
     );
 }
 
-/// A host can publish and serve its start's document without using
-/// the replica's source and standing notifications.
+/// A replica's source applies its document through the replica. The
+/// check its caller hands in is asked ahead of the pass and behind it,
+/// and the pass's notice runs between the two: at the second asking the
+/// document the source handed has passed and has not stood. It stands
+/// behind the apply.
 #[test]
-fn a_local_start_serves_its_document_without_notifying_a_replica() {
-    REPLICA_NOTICES.with(|notices| notices.set(Some(0)));
+fn a_sources_apply_tells_its_pass_between_its_callers_two_checks() {
     let (_, replica) = generations();
     let admissions = Cell::new(0);
     let applied = replica.apply_where(
@@ -145,17 +142,24 @@ fn a_local_start_serves_its_document_without_notifying_a_replica() {
         Format::Yaml,
         true,
         |_| {
-            assert_eq!(REPLICA_NOTICES.with(Cell::get), Some(admissions.get()));
+            assert_eq!(
+                replica.source_stood(),
+                admissions.get() == 0,
+                "nothing handed at the first asking, passed and not stood at the second"
+            );
             admissions.set(admissions.get() + 1);
             None
         },
     );
     assert_eq!(applied, Ok(ApplyOutcome::Generation(1)));
-    assert_eq!(
-        REPLICA_NOTICES.with(|notices| notices.replace(Some(0))),
-        Some(2)
-    );
+    assert_eq!(admissions.get(), 2, "asked ahead of the pass and behind it");
+    assert!(replica.source_stood(), "the source's document stands");
+}
 
+/// A host can publish and serve its start's document with no replica
+/// beside its door: the door applies it, holds it and answers it.
+#[test]
+fn a_local_start_serves_its_document_with_no_replica() {
     let door = DocumentManager::new(Arc::new(MemoryStore::new()), stock(), Vec::new());
     assert_eq!(
         door.apply(RANDOM.into(), Format::Yaml),
@@ -168,7 +172,6 @@ fn a_local_start_serves_its_document_without_notifying_a_replica() {
         (1, RANDOM.as_bytes())
     );
     assert_eq!((status.generation, status.digest), (1, Some(held.digest)));
-    assert_eq!(REPLICA_NOTICES.with(Cell::get), Some(0));
 }
 
 /// A start that defers its document passes it under the door's lock,
@@ -206,25 +209,27 @@ fn a_deferred_start_passes_its_document_under_the_doors_lock() {
     );
 }
 
-/// The unbound start waits for a document a start deferred, and for no
-/// other: a controller with no source and a replica alone that applied
-/// its file carry no mark. The mark ends at the first publication, by a
-/// take's road or by a followed generation's.
+/// A store runs the unbound start, which has no document, until its
+/// first publication and never behind it: with no source, with a start's
+/// document that waits for its replica's first lead, and until a followed
+/// generation stands. Every road of a publication leaves a document's
+/// digest: a file a replica alone applies, a take, and a generation that
+/// is followed. A controller makes no decision under the unbound start.
 #[test]
-fn the_unbound_start_awaits_a_deferred_document_alone() {
-    let awaits = |store: &MemoryStore| store.snapshot().spec().awaits_document();
+fn a_store_runs_the_unbound_start_until_its_first_publication() {
+    let unbound = |store: &MemoryStore| store.snapshot().spec().digest().is_none();
     let (store, alone) = generations();
-    assert!(!awaits(&store), "no source");
+    assert!(unbound(&store), "no source");
     yaml(&alone, RANDOM).expect("a valid document");
-    assert!(!awaits(&store), "a replica alone applied its file");
+    assert!(!unbound(&store), "a replica alone applied its file");
 
     let (store, door) = generations();
     door.defer(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
-    assert!(awaits(&store), "the start's document waits");
+    assert!(unbound(&store), "the start's document waits");
     door.at_take();
     assert_eq!(standing(&store).0, 1);
-    assert!(!awaits(&store), "it landed at the take");
+    assert!(!unbound(&store), "it landed at the take");
 
     let (_, leader) = generations();
     yaml(&leader, LEAST_LOAD).expect("a valid document");
@@ -232,16 +237,9 @@ fn the_unbound_start_awaits_a_deferred_document_alone() {
     standby
         .defer(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
-    assert!(awaits(&store));
+    assert!(unbound(&store));
     followed(&standby, &sent(&leader)).expect("above no generation");
-    assert!(!awaits(&store), "a followed generation stands");
-    // A start that passes its document behind a generation it followed
-    // marks nothing: a generation stands.
-    let (store, late) = generations();
-    followed(&late, &sent(&leader)).expect("above no generation");
-    late.defer(RANDOM.into(), Format::Yaml)
-        .expect("a valid document");
-    assert!(!awaits(&store), "no mark on a generation that stands");
+    assert!(!unbound(&store), "a followed generation stands");
 }
 
 /// The watch's sleep where the start's document waits: no longer than

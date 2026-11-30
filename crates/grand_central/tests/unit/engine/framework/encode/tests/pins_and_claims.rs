@@ -136,6 +136,7 @@ fn an_item_turned_away_behind_its_pair_takes_back_the_pairs_claims() {
     for profile in engine.profiles.iter_mut().map(own) {
         profile.filters.push(Box::new(RefusesTheKey));
     }
+    refold(&mut engine);
     // Two rows a side, the first the emptier. A request of two items: the
     // first is placed, and the second's stage turns the request away.
     let both = vec![Identity::hashed(11), Identity::hashed(12)];
@@ -228,6 +229,7 @@ fn an_item_turned_away_takes_back_the_claims_the_rules_assignment_made() {
     for profile in engine.profiles.iter_mut().map(own) {
         profile.filters.push(Box::new(RefusesTheKey));
     }
+    refold(&mut engine);
     // Two rows a side, the first the emptier. A request of two items: the
     // first is placed, and the second's stage turns the request away.
     let both = vec![Identity::hashed(11), Identity::hashed(12)];

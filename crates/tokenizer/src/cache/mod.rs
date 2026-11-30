@@ -552,6 +552,10 @@ impl Tokenizer for CachedTokenizer {
             .chat_template_content_format_for_request(has_tools)
     }
 
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        self.inner.rendered_message_order(roles, tools)
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.inner.thinking_toggle()
     }

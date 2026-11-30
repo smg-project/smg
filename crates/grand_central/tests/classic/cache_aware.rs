@@ -67,7 +67,8 @@ enum Matcher {
 }
 
 /// The classic policy's configuration, each field in the spelling of the
-/// gateway's configuration file.
+/// gateway's configuration file. A row states a selection temperature only
+/// where it sets one.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Config {
     cache_threshold: f32,
@@ -76,6 +77,8 @@ struct Config {
     block_size: u32,
     balance_token_usage_threshold: f32,
     overload_token_usage_threshold: f32,
+    #[serde(default)]
+    selection_temperature: f32,
 }
 
 /// What the router holds of a worker besides its requests and its report.
@@ -170,6 +173,7 @@ const NAMED: Config = Config {
     block_size: 16,
     balance_token_usage_threshold: 1.0,
     overload_token_usage_threshold: 1.0,
+    selection_temperature: 0.0,
 };
 
 /// Whether two numbers of a configuration are the same number as written.
@@ -220,6 +224,12 @@ impl Row {
                         "abs": config.balance_abs_threshold,
                         "rel": config.balance_rel_threshold
                     });
+                }
+                // The classic policy draws under its temperature among
+                // the holders: the stage's own number, as the gateway's
+                // settings write it.
+                if !same(config.selection_temperature, NAMED.selection_temperature) {
+                    affinity["temperature"] = config.selection_temperature.into();
                 }
             }
             // A stage at its defaults is stated by its bare name.
@@ -639,10 +649,11 @@ impl Recorded for Row {
 /// Rows copied from the recorded sheet: under the tree of token ids a holder
 /// kept, the count gate with its spill, a match at the threshold, the deepest
 /// holder tried and a KV gate; under the index the deepest holder and equal
-/// holders, the deepest holder tried, a removed block and a drawn pair of
-/// holders; under the tree of text a match at the threshold.
+/// holders, the deepest holder tried, a removed block, a drawn pair of
+/// holders and holders of two depths drawn under a temperature; under the
+/// tree of text a match at the threshold.
 pub const INLINE: &str = r#"{
-  "recorded_from": "bfe189b332349c44cf7e3b6e1102a9b5a2699d9d",
+  "recorded_from": "94aa3cae609300d3ae9dc2039884b2fad77c1240",
   "policy": "cache_aware",
   "rows": [
     {
@@ -800,7 +811,24 @@ pub const INLINE: &str = r#"{
         {"stored": {"worker": 1, "prompt": [[1000, 64]]}},
         {"pick": {"prompt": [[1000, 64]], "tried": []}}
       ],
-      "outcome": {"counts": {"draws": 6000, "counts": [3013, 2987, 0]}}
+      "outcome": {"counts": {"draws": 6000, "counts": [3003, 2997, 0]}}
+    },
+    {
+      "name": "events-at-a-temperature-of-0.3-holders-of-two-depths-are-drawn-by-depth",
+      "matcher": "events",
+      "config": {"cache_threshold": 0.3, "balance_abs_threshold": 64, "balance_rel_threshold": 1.5, "block_size": 16, "balance_token_usage_threshold": 1.0, "overload_token_usage_threshold": 1.0, "selection_temperature": 0.3},
+      "workers": [
+        {"in_flight": 3, "state": "free", "report": null},
+        {"in_flight": 1, "state": "free", "report": null},
+        {"in_flight": 0, "state": "free", "report": null},
+        {"in_flight": 0, "state": "free", "report": null}
+      ],
+      "steps": [
+        {"stored": {"worker": 0, "prompt": [[1000, 64]]}},
+        {"stored": {"worker": 1, "prompt": [[1000, 32]]}},
+        {"pick": {"prompt": [[1000, 64]], "tried": []}}
+      ],
+      "outcome": {"counts": {"draws": 6000, "counts": [5785, 215, 0, 0]}}
     },
     {
       "name": "text-a-match-at-the-threshold-is-a-miss",
@@ -846,7 +874,8 @@ fn a_row_at_the_command_lines_defaults_asks_the_preset_as_it_is_named() {
             && same(
                 config.overload_token_usage_threshold,
                 NAMED.overload_token_usage_threshold,
-            );
+            )
+            && same(config.selection_temperature, NAMED.selection_temperature);
         if !at_defaults {
             continue;
         }

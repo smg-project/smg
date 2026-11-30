@@ -61,7 +61,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::task::JoinError;
+use tokio::{sync::watch, task::JoinError};
 use tracing::{debug, warn};
 
 use super::{
@@ -216,6 +216,14 @@ pub(crate) struct Generations {
     /// again at a retry is refused from here: no second pass and no second
     /// warning.
     unfollowed: Mutex<Option<Unfollowable>>,
+    /// The number of the generation whose document the door told last:
+    /// the wake of a gateway's session, which pushes the document that
+    /// took force ([`Generations::entries`]). The door's hook tells it
+    /// behind each entry ([`Generations::stating`]), and a source's apply
+    /// tells it where the door comes to hold the bytes of a generation the
+    /// store runs already ([`tell_sessions`]). A door built with no hook
+    /// tells none behind an entry.
+    entered: watch::Sender<u64>,
 }
 
 impl Deref for Generations {
@@ -291,6 +299,23 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
     })
 }
 
+/// Tells the sessions that wait on the door's document the number of the
+/// generation whose bytes the door holds now, where it is not the number
+/// told last: a session wakes once a generation, whichever word comes
+/// first. The door's hook says it behind an entry. A source's apply says
+/// it under the lock of the bytes held: where an entry keeps them, and
+/// where a document the store runs already is shown to a door that held
+/// none of it. That replica's store took the generation by another road
+/// than its door, so a session it welcomed since was pushed nothing, and
+/// is pushed now.
+fn tell_sessions(entered: &watch::Sender<u64>, generation: u64) {
+    entered.send_if_modified(|told| {
+        let news = *told != generation;
+        *told = generation;
+        news
+    });
+}
+
 impl Generations {
     /// The door of a replica that keeps worker objects. Its pass refuses a
     /// document whose bindings differ on the overload switch
@@ -317,6 +342,10 @@ impl Generations {
     /// handed here and nowhere later: a door never changes the lease it
     /// stands under, and its file's start asks the door which start it is
     /// ([`Generations::start_with`]).
+    ///
+    /// The same hook tells each generation's number to the sessions that
+    /// wait on it ([`Generations::entries`]), ahead of the rows' word: a
+    /// panic there leaves the sessions told.
     pub(crate) fn stating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
@@ -324,8 +353,20 @@ impl Generations {
         fence: Option<Arc<Fence>>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
-        let entered = states_on(holder, fence.clone());
-        Self::over(door.telling(entered), fence)
+        let states = states_on(holder, fence.clone());
+        let entered = watch::Sender::new(0);
+        let told = entered.clone();
+        let hook: Entered = Box::new(move |store: &MemoryStore| {
+            tell_sessions(
+                &told,
+                store.with_snapshot(|world| world.spec().generation()),
+            );
+            states(store);
+        });
+        Self {
+            entered,
+            ..Self::over(door.telling(hook), fence)
+        }
     }
 
     fn over(door: DocumentManager, fence: Option<Arc<Fence>>) -> Self {
@@ -339,7 +380,19 @@ impl Generations {
             takes: AtomicU64::new(0),
             handed: Mutex::new(Handed::Stood),
             unfollowed: Mutex::new(None),
+            entered: watch::Sender::new(0),
         }
+    }
+
+    /// The generations that enter after this call, for a gateway's session:
+    /// the receiver changes behind each one, once its document is held
+    /// ([`DocumentManager::document`]). It changes too where the door comes
+    /// to hold the document of a generation the store ran already. A
+    /// session takes the receiver ahead of its read of the standing
+    /// document, so a generation that enters between the two is shown by
+    /// the read or told by the wake.
+    pub(crate) fn entries(&self) -> watch::Receiver<u64> {
+        self.entered.subscribe()
     }
 
     /// Applies `document`, as its source wrote it in `format`, read under
@@ -399,16 +452,18 @@ impl Generations {
             |store, spec| store.apply_admitted(spec, || self.leads(lead)),
             |passed| {
                 if news {
-                    // A case counts a replica's notices, and this step itself tells each one.
-                    #[cfg(test)]
-                    tests::count_replica_notice(self, false);
                     match passed {
                         Some((digest, line)) => self.sourced(digest, line),
                         None => *self.handed.lock() = Handed::Undigested,
                     }
                 }
             },
-            |generation, digest| self.stands(generation, digest),
+            |generation, digest| {
+                self.stands(generation, digest);
+                // The bytes of `generation` are held from here on, by an
+                // entry or by a document the store ran already.
+                tell_sessions(&self.entered, generation);
+            },
         )
     }
 
@@ -677,7 +732,8 @@ impl Generations {
     /// once the fence is open ([`Generations::nap`]). A replica that leads
     /// decides under no unbound generation all the same: until its first
     /// document lands a request is no decision, answered `Busy` with no
-    /// reason ([`AppliedSpec::mark_document_awaited`]).
+    /// reason, as under every unbound start (the deciders' count
+    /// `awaited`).
     ///
     /// Behind a generation the replica followed, nothing is applied: the
     /// start's bytes are as old as the start, and the watch reads the file
@@ -804,8 +860,6 @@ impl Generations {
     /// document that states its own number is that one under that number
     /// alone. The caller holds the lock of the bytes held.
     fn stands(&self, generation: u64, digest: Digest) {
-        #[cfg(test)]
-        tests::count_replica_notice(self, true);
         let mut handed = self.handed.lock();
         let stood = matches!(
             *handed,

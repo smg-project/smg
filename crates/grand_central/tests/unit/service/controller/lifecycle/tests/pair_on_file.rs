@@ -31,8 +31,10 @@ use crate::{
     },
     service::proto,
     stages::lifecycle::Lifecycle,
-    store::{DecodeSide, LeaseRecord, LeaseState, LeasesStore, PickRecord, Sides, StoreSnapshot},
-    tracking::lease::{Dispatch, Lease, LeaseId, LeaseKind, Outcome, ReleaseReason, Said, Side},
+    store::{DecodeSide, LeaseRecord, LeaseState, MemoryStore, PickRecord, Sides, StoreSnapshot},
+    tracking::lease::{
+        Dispatch, EventSet, Lease, LeaseId, LeaseKind, Outcome, ReleaseReason, Said, Side,
+    },
 };
 
 /// The prefill of every pair here, at its rank 1.
@@ -209,7 +211,7 @@ impl Bed {
             tokens: DECODE_TOKENS,
             target_index: 0,
         };
-        LeasesStore::issue_pair(&self.store, record, side).expect("the key is free");
+        MemoryStore::issue_pair(&self.store, record, side).expect("the key is free");
     }
 
     /// Hands the file `said` of the pair `id` as its gateway's frame.
@@ -345,6 +347,10 @@ impl Lifecycle for Books {
 
     fn on_released(&self, lease: &Lease, _: ReleaseReason) {
         self.add(lease.booked, -1);
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
     }
 }
 
@@ -609,7 +615,7 @@ fn a_pairs_lease_is_lent_as_it_stood_before_the_word() {
     let bed = Bed::new();
     bed.file_pair(1, LeaseState::ISSUED);
     let sides = |id: u64| -> Sides {
-        LeasesStore::sides(&bed.store, GATEWAY, LeaseId(id)).expect("a lease on file")
+        MemoryStore::sides(&bed.store, GATEWAY, LeaseId(id)).expect("a lease on file")
     };
     let lent = |found: Sides, said: Said| {
         let mut calls: Vec<Lent> = Vec::new();

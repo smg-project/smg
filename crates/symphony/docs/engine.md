@@ -44,7 +44,8 @@ What the engine decides for every format, and what it leaves open:
   a tagged or shaped call or the template's wrapping; in a call's arguments over the bytes of
   the call's JSON value alone: not a named call's header before its marker, not a list's text
   between calls, after its `]` or where a malformed list should be, not the surplus after an
-  object),
+  object; and over the same bytes of a JSON call that `Format::without_calls_as_written` hands
+  on),
   and a terminal that arrives inside one of the answer's strings takes no row, counts no marker
   out of place and is the answer's text, the terminals the table ignores and a tail the end
   would cut included; a model held to a JSON answer may spell a marker in a key or a value, in

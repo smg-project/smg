@@ -19,8 +19,9 @@
 //! ([`Event::Generation`]), and the store's take of a term, which is a
 //! position of its own ([`Event::Term`]). A standby journals that event too
 //! at the place of a load row an older leader tells it. Every other entry
-//! of the store stands on one list with what rebuilds it on a standby
-//! ([`ENTRIES`]): a gateway's own facts return in its hello, each replica
+//! of the store stands on one list with what rebuilds it on a standby,
+//! which a case of this module holds against the store's own file: a
+//! gateway's own facts return in its hello, each replica
 //! hears the engines' cache events itself, and a decision's writes (pins,
 //! lease ends) are not journaled yet. A generation's document is not the
 //! log's to hold: the door that applied it keeps the bytes, and the stream
@@ -46,11 +47,12 @@
 //! The stream that serves the log to a standby, the standby that follows
 //! it and the watch are later steps of the controller.
 
+#[cfg(test)]
+#[path = "../../../tests/unit/service/replication/entries.rs"]
 mod entries;
 mod log;
 #[cfg(test)]
 #[path = "../../../tests/unit/service/replication/tests.rs"]
 mod tests;
 
-pub use entries::{EntryReplication, ENTRIES};
 pub use log::{AdoptionGuard, Entry, Event, Log, LogPositionLost, NotLeading, ReadStamp};

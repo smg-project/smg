@@ -16,11 +16,10 @@ use crate::{
     engine::{
         decision::Decision,
         decision_slot::DecisionSlot,
-        framework::{release, Engine},
+        framework::{release, Issuing, Stood},
         lease_events::{self, Hearers},
         view::WorkerId,
     },
-    stages::lifecycle::Lifecycle,
     store::{MemoryStore, Sides, StoreSnapshot},
     tracking::lease::{Lease, Said},
 };
@@ -54,12 +53,15 @@ use crate::{
 /// The stages told are the ones of the lease's own generation, where that
 /// generation is in force. Under a later generation they are what that
 /// generation kept of the stages that stood at the issue ([`issuing`]): a
-/// stage built since never saw the issue and hears nothing of it. A lease
+/// stage built since never saw the issue and hears nothing of it, but by
+/// the part of it that hears on for what outlived a stage that stood, as
+/// a plugin outlives its stage. A lease
 /// of a generation above the one in force tells no stage: no stage of
 /// this replica booked it. A dispatch also enters the counts of sends of
 /// the generation in force, whichever generation issued the lease: a
 /// send is the host's, whatever document decided it
-/// ([`Engine::dispatched_sent`]). A count that does not know the rank
+/// ([`Engine::dispatched_sent`](crate::engine::Engine::dispatched_sent)).
+/// A count that does not know the rank
 /// the report names enters it only where `listed` says the worker
 /// stands at that rank. A served controller answers by its replica's
 /// worker objects, the lists its decisions read, so a late report
@@ -94,9 +96,10 @@ use crate::{
 /// applies.
 ///
 /// A stage's call that panics is held here, whoever applies: a decider
-/// inside a decision, as it takes up or leaves its work or behind the
-/// give-up of an answer its stream refused, a session, the gateways'
-/// sweep, a host's own thread. The lease's event stands on file as
+/// inside a decision, at the give-up of its own answer too, as it takes
+/// up or leaves its work or behind the give-up of an answer its stream
+/// refused, a session, the gateways' sweep, a host's own thread. The
+/// lease's event stands on file as
 /// applied and the fault is counted on the store
 /// ([`MemoryStore::lifecycle_faults`]). It costs no request its decision
 /// and ends no thread.
@@ -141,11 +144,13 @@ pub(crate) fn told(
 /// the store's engine's for every generation: the lease's claim was made
 /// in it. A stage the generation built new heard no issue of the lease
 /// and hears nothing of it, no dispatch, no end, and no issue of a side a
-/// call decides later. Nobody hears a lease of a generation above the
-/// world's. On one replica none is on file: a run loads its world behind
-/// every issue on its file, and the store's generations only rise.
+/// call decides later. One part of such a stage hears on: the part that
+/// forwards to what outlived a stage that stood. Nobody hears a lease of
+/// a generation above the world's. On one replica none is on file: a run
+/// loads its world behind every issue on its file, and the store's
+/// generations only rise.
 #[inline]
-pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<&'a Engine> {
+pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Stood<'a>> {
     world.front().hearing(lease.generation)
 }
 
@@ -194,7 +199,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// date a gateway gives a dispatch.
 pub(crate) fn issued_later(
     world: &StoreSnapshot,
-    engine: &Engine,
+    engine: Stood<'_>,
     lease: &Lease,
     decision: &Decision,
     at: Instant,
@@ -203,5 +208,5 @@ pub(crate) fn issued_later(
         issued_micros: world.micros(at),
         ..*lease
     };
-    engine.on_decision_issued(&issued, decision);
+    engine.decision_issued(&issued, decision);
 }

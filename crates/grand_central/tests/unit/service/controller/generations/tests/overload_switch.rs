@@ -24,7 +24,7 @@ use crate::{
     },
     engine::view::WorkerId,
     service::elector::Fence,
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus, WorkersStore},
+    store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
     worker_host::{Members, Objects},
 };
 
@@ -106,7 +106,7 @@ fn register(store: &MemoryStore, holder: &Objects<Members>, url: &str) -> Worker
 
 /// The status the table holds for `row`.
 fn told(store: &MemoryStore, row: WorkerId) -> WorkerStatus {
-    store.get(row).expect("the row").status
+    store.row(row).expect("the row").status
 }
 
 /// The object that stands under `url`.
@@ -240,7 +240,7 @@ fn a_followed_generation_states_its_overload_switch_on_the_holder() {
     let elector = election();
     let (store, holder, standby) = stating_under(Some(elector.fence()));
     let row = register(&store, &holder, a);
-    let revision = store.get(row).expect("the row").revision;
+    let revision = store.row(row).expect("the row").revision;
     holder.connect_row(&store, row, revision);
     assert_eq!(told(&store, row), WorkerStatus::Ready);
     let before = object(&holder, a);

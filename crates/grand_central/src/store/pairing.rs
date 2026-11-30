@@ -158,13 +158,17 @@ pub struct Member<'a> {
 /// with a compare a member.
 type Offer<'a> = (bool, Option<&'a str>, &'a PairingDescriptor);
 
-/// A runtime as an offer reads it: `None` when it is unknown, which a row
-/// writes as the empty string. Two unknown runtimes are compared so and
-/// never as strings: the C library's compare of two empty strings that
+/// A runtime as an offer reads it: `None` when it is unknown, which a
+/// member states as the empty string. Two unknown runtimes are compared so
+/// and never as strings: the C library's compare of two empty strings that
 /// hold no buffer takes a slow path (about 200 ns by a probe, where two
-/// strings of four bytes take 3). An engine kind is a kind's name, which
-/// a worker object's builder parses as written too, so it is read as
-/// written: a descriptor's free text is what the door normalizes.
+/// strings of four bytes take 3). A runtime's name is compared as it is
+/// handed and is never read: whoever makes a member hands the reading. A
+/// worker host hands the worker crate's reading of a row's engine kind:
+/// every spelling that crate knows of one runtime is one name there, its
+/// word for no runtime is the empty string, and a kind it does not know is
+/// the row's own text. A descriptor's free text is what the door
+/// normalizes.
 pub(crate) fn known(runtime: &str) -> Option<&str> {
     (!runtime.is_empty()).then_some(runtime)
 }
@@ -224,7 +228,8 @@ pub enum Mismatch {
     Unknown(&'static str),
 }
 
-/// The component in the words a refusal reports it.
+/// The component by name: the word a host reports for a pair the rule
+/// refuses.
 impl fmt::Display for Mismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -385,11 +390,11 @@ pub fn wire_mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -
     mismatch(prefill, decode, mode)
 }
 
-/// The group a worker pairs in, as a refusal names it: the operator's
-/// protocol, else `runtime/transport/layout`, with `?` for a transport or a
-/// layout the worker does not report and `unspecified` for an unknown
-/// runtime. The version is left out: it counts under strict alone, and a
-/// rolling upgrade would show two keys for workers that pair.
+/// The name of the group a worker pairs in: the operator's protocol, else
+/// `runtime/transport/layout`, with `?` for a transport or a layout the
+/// worker does not report and `unspecified` for an unknown runtime. The
+/// version is left out: it counts under strict alone, and a rolling upgrade
+/// would show two keys for workers that pair.
 pub fn key(member: &Member<'_>) -> String {
     let descriptor = member.descriptor;
     if let Some(protocol) = &descriptor.protocol {
@@ -412,17 +417,6 @@ pub fn key(member: &Member<'_>) -> String {
     )
 }
 
-/// Why no prefill on one side of [`runtime_specific`] can pair with any
-/// decode on it: each pool's distinct pairing keys and the components the
-/// two pools disagree on, each list sorted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Refusal {
-    pub prefill: Vec<String>,
-    pub decode: Vec<String>,
-    pub mismatches: Vec<String>,
-}
-
 /// The pair classes of one model's prefill and decode pools, which of them
 /// pair, and which of those first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,9 +436,6 @@ pub struct PairClasses {
     /// The first partners' lists one after another: the decode classes
     /// each prefill class is paired with first, ascending.
     first_listed: Box<[u32]>,
-    /// The refusal on each side of [`runtime_specific`]: the plain side
-    /// first.
-    refusals: [Option<Refusal>; 2],
 }
 
 impl PairClasses {
@@ -468,9 +459,6 @@ impl PairClasses {
     /// class, the decode classes it pairs with first: whole classes of its
     /// own list ([`FirstPartners::within`]). None is kept where every pair
     /// goes first and where none does: no pair then goes ahead of another.
-    /// Where both pools hold workers on one side of the wire's fact and no
-    /// pair is made there, that side's [`Refusal`] names the two pools'
-    /// keys and what they disagree on.
     pub fn derive(prefills: &[Member<'_>], decodes: &[Member<'_>], mode: Pairing) -> Self {
         Derivation::default().whole(prefills, decodes, mode)
     }
@@ -567,13 +555,6 @@ impl PairClasses {
             .map(|&(_, class)| self.list(class).len())
             .sum()
     }
-
-    /// Why no pair was made among the workers on `wires`' side of
-    /// [`runtime_specific`]; `None` when one was, and when a pool holds no
-    /// worker on that side.
-    pub fn refusal(&self, wires: WireModes) -> Option<&Refusal> {
-        self.refusals[usize::from(runtime_specific(wires))].as_ref()
-    }
 }
 
 /// The hash a [`Numbering`] is asked with.
@@ -651,8 +632,6 @@ struct Slot {
     /// facts spell the offer, and the offers are numbered as their first
     /// workers come.
     first: usize,
-    /// The offer's side of the wire's fact ([`runtime_specific`]).
-    specific: bool,
 }
 
 /// One pool's offers as a derivation keeps them.
@@ -687,10 +666,7 @@ impl Offered {
                     let next = self.slots.len() as u32;
                     let (slot, new) = numbering.number(hash(offer), next, same);
                     if new {
-                        self.slots.push(Slot {
-                            first: at,
-                            specific: offer.0,
-                        });
+                        self.slots.push(Slot { first: at });
                     }
                     before = Some((offer, slot));
                     slot
@@ -726,8 +702,6 @@ struct Work {
     /// The first partners, laid out as the table is.
     first_ends: Vec<u32>,
     first_listed: Vec<u32>,
-    /// What one side's refusal names, before it is sorted.
-    refused: Vec<Mismatch>,
 }
 
 /// What a row names: the thing at `at` (a decode offer, or a prefill class
@@ -778,13 +752,13 @@ impl Derivation {
             let judged = |beside: &Member<'a>| Verdict::of(&offer, beside, mode);
             row.extend(firsts.iter().map(judged));
         }
-        let refusals = self.class(prefills, decodes);
-        self.classes(prefills, decodes, refusals)
+        self.class();
+        self.classes(prefills, decodes)
     }
 
     /// Class the offers as they stand: each slot's class, the table and
-    /// the first partners into the working lists, and each side's refusal.
-    fn class(&mut self, prefills: &[Member<'_>], decodes: &[Member<'_>]) -> [Option<Refusal>; 2] {
+    /// the first partners into the working lists.
+    fn class(&mut self) {
         let Self {
             sides: [prefill, decode],
             verdicts,
@@ -800,7 +774,7 @@ impl Derivation {
             let paired = |(at, verdict): (u32, &Verdict)| match verdict {
                 Verdict::Pairs => Some(named(at, true)),
                 Verdict::Behind => Some(named(at, false)),
-                Verdict::Apart | Verdict::Refused(_) => None,
+                Verdict::Apart => None,
             };
             row.extend((0u32..).zip(verdicts).filter_map(paired));
         }
@@ -852,19 +826,11 @@ impl Derivation {
         debug_assert_eq!(table.validate(), Ok(()));
         let partners = FirstPartners::new(&work.first_ends, &work.first_listed);
         debug_assert_eq!(partners.within(&table), Ok(()));
-        let (pools, offered) = ([prefills, decodes], [&*prefill, &*decode]);
-        let mut on = |side| refusal(side, pools, offered, verdicts, &mut work.refused);
-        [on(false), on(true)]
     }
 
     /// The classes as they stand: each worker of the two pools with its
-    /// offer's class, beside the table, the first partners and `refusals`.
-    fn classes(
-        &self,
-        prefills: &[Member<'_>],
-        decodes: &[Member<'_>],
-        refusals: [Option<Refusal>; 2],
-    ) -> PairClasses {
+    /// offer's class, beside the table and the first partners.
+    fn classes(&self, prefills: &[Member<'_>], decodes: &[Member<'_>]) -> PairClasses {
         let work = &self.work;
         let classed = |offered: &Offered, classes: &[u32], pool: &[Member<'_>]| {
             let of = |(at, &slot): (usize, &u32)| (pool[at].id, classes[slot as usize]);
@@ -877,7 +843,6 @@ impl Derivation {
             listed: work.listed.as_slice().into(),
             first_ends: work.first_ends.as_slice().into(),
             first_listed: work.first_listed.as_slice().into(),
-            refusals,
         }
     }
 }
@@ -899,10 +864,10 @@ enum Verdict {
     /// and a model none of whose workers leaves its runtime unknown keeps
     /// no first partner at all.
     Behind,
-    /// The two stand on two sides of the wire's fact: no pair is drawn
-    /// across it, and nothing is compared.
+    /// The two make no pair: they stand on two sides of the wire's fact,
+    /// where no pair is drawn and nothing is compared, or the rule refuses
+    /// them on one side of it ([`wire_mismatch`]).
     Apart,
-    Refused(Mismatch),
 }
 
 impl Verdict {
@@ -916,63 +881,9 @@ impl Verdict {
         // where either runtime is unknown: none is compared a second time.
         let unknown = || prefill.known_runtime().is_none() || decode.known_runtime().is_none();
         match wire_mismatch(prefill, decode, mode) {
-            Some(mismatch) => Self::Refused(mismatch),
+            Some(_) => Self::Apart,
             None if specific && unknown() => Self::Behind,
             None => Self::Pairs,
         }
     }
-}
-
-/// The slots of `offered` on one `side` of the wire's fact.
-fn on_side(offered: &Offered, side: bool) -> impl Iterator<Item = u32> + '_ {
-    let there = move |&(_, slot): &(u32, &Slot)| slot.specific == side;
-    (0u32..).zip(&offered.slots).filter(there).map(|(at, _)| at)
-}
-
-/// Why the offers on one `side` of the wire's fact make no pair, each pool
-/// given with the offers kept of it and the rule's `verdicts` on them: each
-/// pool's distinct pairing keys there and the components the two pools
-/// disagree on, each list sorted. `None` when a pair is made there, and
-/// when a pool holds nobody on that side.
-fn refusal(
-    side: bool,
-    pools: [&[Member<'_>]; 2],
-    offered: [&Offered; 2],
-    verdicts: &[Vec<Verdict>],
-    refused: &mut Vec<Mismatch>,
-) -> Option<Refusal> {
-    let [prefill, decode] = offered;
-    if on_side(prefill, side).next().is_none() || on_side(decode, side).next().is_none() {
-        return None;
-    }
-    refused.clear();
-    for slot in on_side(prefill, side) {
-        for &verdict in &verdicts[slot as usize] {
-            match verdict {
-                Verdict::Pairs | Verdict::Behind => return None,
-                Verdict::Refused(mismatch) => refused.push(mismatch),
-                Verdict::Apart => {}
-            }
-        }
-    }
-    refused.sort_unstable();
-    refused.dedup();
-    let mut mismatches: Vec<String> = refused.iter().map(Mismatch::to_string).collect();
-    mismatches.sort_unstable();
-    let keys_of = |offered: &Offered, pool: &[Member<'_>]| {
-        keys(on_side(offered, side).map(|slot| offered.first(pool, slot)))
-    };
-    Some(Refusal {
-        prefill: keys_of(prefill, pools[0]),
-        decode: keys_of(decode, pools[1]),
-        mismatches,
-    })
-}
-
-/// The distinct pairing keys of some workers, sorted.
-fn keys<'a>(members: impl Iterator<Item = Member<'a>>) -> Vec<String> {
-    let mut keys: Vec<String> = members.map(|member| key(&member)).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    keys
 }

@@ -122,9 +122,10 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     assert!(status.workers.is_empty() && status.spec.is_some());
 }
 
-/// A replica that does not lead serves no snapshot: it refuses as it
-/// refuses a watch's open, with the `NotLeader` that names the holder,
-/// before it reads the request's fields.
+/// A replica that does not lead serves no snapshot: it refuses as a
+/// standby that is not synced refuses a watch's open, with the
+/// `NotLeader` that names the holder, before it reads the request's
+/// fields.
 #[tokio::test]
 async fn a_replica_that_does_not_lead_serves_no_snapshot() {
     use proto::snapshot_request::Slice;
@@ -138,7 +139,7 @@ async fn a_replica_that_does_not_lead_serves_no_snapshot() {
         let refused = control.get_snapshot(request).await.expect_err("refused");
         assert_eq!(
             (refused.code(), refused.message()),
-            (Code::Unavailable, super::super::FOLLOWS_NO_LOG)
+            (Code::Unavailable, super::super::STANDBY_SNAPSHOT)
         );
         let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
         let [detail] = details.details.as_slice() else {
@@ -168,15 +169,15 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
         "{}",
         refused.message()
     );
-    let health = control
-        .get_snapshot(snapshot(&[Slice::Workers, Slice::Health]))
+    let sessions = control
+        .get_snapshot(snapshot(&[Slice::Workers, Slice::Sessions]))
         .await
         .expect_err("refused");
     assert_eq!(
-        (health.code(), health.message()),
+        (sessions.code(), sessions.message()),
         (
             Code::Unimplemented,
-            "slices: this build does not serve SLICE_HEALTH: it serves SLICE_WORKERS, SLICE_SPEC"
+            "slices: this build does not serve SLICE_SESSIONS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC"
         )
     );
     let plain = proto::SnapshotRequest {
@@ -237,11 +238,11 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
         )
     );
     // A request refused by its field is refused by it, with no place.
-    let health = control
-        .get_snapshot(snapshot(&[Slice::Health]))
+    let sessions = control
+        .get_snapshot(snapshot(&[Slice::Sessions]))
         .await
         .expect_err("refused");
-    assert_eq!(health.code(), Code::Unimplemented);
+    assert_eq!(sessions.code(), Code::Unimplemented);
     // So is the spec slice of a controller with no spec source: the
     // source is read ahead of the turn.
     let spec = control
@@ -379,6 +380,11 @@ async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
 async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     use proto::snapshot_request::Slice;
 
+    use crate::{
+        document::operator::snapshot::Rows,
+        service::controller::snapshot::{asked, in_turn, read},
+    };
+
     let (_elector, _standing, control) = electing(true);
     let feed = control.shared.feed.clone();
     let models = ["model-a", "model-a", "model-a", "model-b"];
@@ -408,10 +414,31 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
             .into_inner();
         (answer.workers.len(), answer.truncated)
     };
+    // The road a lone call's rows come by: whether its take shares the
+    // feed's cut. The take runs in the route's own turn, so the call
+    // holds its place among the readers as a call through the route does.
+    let shares = async |limit, models: &[&str]| {
+        let query = asked(proto::SnapshotRequest {
+            slices: vec![i32::from(Slice::Workers)],
+            models: models.iter().copied().map(str::to_owned).collect(),
+            limit,
+            ..Default::default()
+        })
+        .expect("a request this build serves");
+        let shared = Arc::clone(&control.shared);
+        let take = move || read(&query, &shared.readers, (&shared.objects, &shared.store));
+        let rows = in_turn(&control.shared.readers, take)
+            .await
+            .expect("its turn");
+        matches!(rows, Rows::Shared(_))
+    };
     assert_eq!(told(1).await, (1, true));
-    assert_eq!(feed.cuts(), 0, "a lone call for one row copied every row");
+    assert!(
+        !shares(1, &[]).await,
+        "a lone call for one row copied every row"
+    );
     assert_eq!(told(0).await, (4, false));
-    assert_eq!(feed.cuts(), 1, "a call for every row takes the cut");
+    assert!(shares(0, &[]).await, "a call for every row takes the cut");
     assert!(feed.kept().is_none(), "no reader can share the cut");
 
     // A lone call for one model with no limit reads that model's rows
@@ -424,7 +451,10 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
         .expect("the rows")
         .into_inner();
     assert_eq!((answer.workers.len(), answer.truncated), (3, false));
-    assert_eq!(feed.cuts(), 1, "a lone call for its models took the cut");
+    assert!(
+        !shares(0, &["model-a"]).await,
+        "a lone call for its models took the cut"
+    );
 
     // Another call is let in beside it: the call for one row takes the
     // cut the two share, and the call behind it shares that one.
@@ -435,9 +465,12 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
         .place()
         .expect("a place is free");
     assert_eq!(told(1).await, (1, true));
-    assert_eq!(feed.cuts(), 2, "a call beside another takes their cut");
+    let theirs = feed.kept().expect("a call beside another takes their cut");
     assert_eq!(told(0).await, (4, false));
-    assert_eq!(feed.cuts(), 2, "one copy for the calls let in");
+    assert!(
+        Arc::ptr_eq(&theirs, &feed.kept().expect("still kept")),
+        "one copy for the calls let in"
+    );
     drop(beside);
 
     // A watch is open, and no cut stands at the log's head: the call
@@ -449,9 +482,12 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
         .watch_workers(from("gateway-a", proto::WatchWorkersRequest::default()))
         .await
         .expect("opened");
+    assert!(feed.kept().is_none(), "the watch's open took no cut");
     assert_eq!(told(1).await, (1, true));
-    assert_eq!(feed.cuts(), 3, "a call beside an open watch takes its cut");
-    assert!(feed.kept().is_some(), "kept for the watch");
+    assert!(
+        feed.kept().is_some(),
+        "a call beside an open watch takes its cut, kept for the watch"
+    );
     drop(watching);
 }
 
@@ -615,4 +651,70 @@ async fn a_snapshot_tells_a_rows_age_at_the_call() {
         (least..=most).contains(&age),
         "an age of {age} ms, outside {least} to {most} ms"
     );
+}
+
+/// The leader serves the health and the loads of the rows its door
+/// registered, each under its worker row's id. A worker made ready and
+/// under an overload verdict reads both bits, as a decision reads its
+/// object. The load monitor holds no report here: no sample is told.
+#[tokio::test]
+async fn the_leader_serves_the_health_and_the_loads_of_its_rows() {
+    use proto::snapshot_request::Slice;
+
+    use crate::engine::view::WorkerId;
+
+    let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
+    elector.lead_at(Instant::now());
+    service.shared.store.set_term(1);
+    let spec = proto::WorkerSpec {
+        url: "grpc://10.0.0.5:8000".to_owned(),
+        wire: proto::WireMode::Grpc as i32,
+        role: proto::Role::Single as i32,
+        models: vec!["model-a".to_owned()],
+        ..Default::default()
+    };
+    let request = proto::RegisterWorkerRequest {
+        spec: Some(spec),
+        ..Default::default()
+    };
+    service
+        .register_worker(from("operator-a", request))
+        .await
+        .expect("registered");
+    let slices = [Slice::Workers, Slice::Health, Slice::Loads];
+    let registered = service
+        .get_snapshot(snapshot(&slices))
+        .await
+        .expect("served")
+        .into_inner();
+    let [row] = registered.workers.as_slice() else {
+        panic!("one row: {:?}", registered.workers);
+    };
+    let [health] = registered.health.as_slice() else {
+        panic!("one health row: {:?}", registered.health);
+    };
+    assert_eq!(
+        (health.worker_id, health.health, health.vetoing_gateways),
+        (row.id, 0, 0),
+        "registered and not ready"
+    );
+    assert!(registered.loads.is_empty() && !registered.truncated);
+
+    let shared = &service.shared;
+    shared
+        .objects
+        .connect_row(&shared.store, WorkerId(row.id), row.revision);
+    let object = shared.objects.registry().get_by_url(&row.url);
+    assert!(object.expect("an object").set_overloaded(true));
+    let judged = service
+        .get_snapshot(snapshot(&[Slice::Health]))
+        .await
+        .expect("served")
+        .into_inner();
+    let [health] = judged.health.as_slice() else {
+        panic!("one health row: {:?}", judged.health);
+    };
+    let bits = proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32;
+    assert_eq!((health.worker_id, health.health), (row.id, bits));
+    assert!(judged.workers.is_empty() && judged.loads.is_empty());
 }

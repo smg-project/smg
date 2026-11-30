@@ -386,8 +386,8 @@ type ProbeFutures = FuturesUnordered<Pin<Box<dyn Future<Output = ProbeCompletion
 
 /// What the schedule does with a worker. Decided in one place,
 /// [`ProbeSlot::of`], for every writer of the schedule (the bootstrap and
-/// lag-recovery reconcile, the registration and replacement events, the
-/// connect signal, the due probes) and for the readers that ask whether a
+/// lag-recovery reconcile, the registration, replacement and status events,
+/// the connect signal, the due probes) and for the readers that ask whether a
 /// Failed worker is being removed (the connect signal, the loop after a
 /// probe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,8 +459,9 @@ impl ProbeSlot {
 
 /// Writes `worker_id`'s slot. A probed worker is due at once (`immediate`: a
 /// registration or replacement is probed without waiting an interval, so is
-/// a demoted worker a contact brings forward, and so is a worker the
-/// bootstrap finds without a verdict) or after its interval; any other slot
+/// a demoted worker a contact brings forward, a worker the bootstrap finds
+/// without a verdict, and one a status change puts back in a probed state
+/// with no deadline held) or after its interval; any other slot
 /// leaves the schedule. (A demoted worker's passing probe short of
 /// its success threshold brings the next read to a probe timeout away, or
 /// leaves an earlier deadline standing; that write is the health loop's own.)
@@ -554,9 +555,23 @@ async fn run_health_loop<G: Generation>(
             }
         }
 
-        let sleep_until = next_check.values().min().copied().unwrap_or_else(|| {
-            deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
-        });
+        // The loop sleeps until the earliest deadline its next pass can
+        // serve. A deadline at or behind the clock of this pass is served by
+        // a probe that ends, where its worker's probe is in flight or no
+        // slot is free, and that wakes the loop by its own branch. A sleep
+        // until such a deadline returns at once, and the loop turned without
+        // a wait for as long as the probe ran.
+        let slot_free = in_flight.len() < MAX_CONCURRENT_HEALTH_PROBES;
+        let sleep_until = next_check
+            .iter()
+            .filter(|(worker_id, deadline)| {
+                **deadline > now || (slot_free && !in_flight.contains(*worker_id))
+            })
+            .map(|(_, deadline)| *deadline)
+            .min()
+            .unwrap_or_else(|| {
+                deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
+            });
 
         tokio::select! {
             Some(completion) = probes.next(), if !probes.is_empty() => {
@@ -682,9 +697,10 @@ async fn run_health_loop<G: Generation>(
 }
 
 /// Keeps the schedule in step with the registry: a registered or replaced
-/// worker is probed at once, a removed one leaves the schedule, and a lagged
-/// subscription rebuilds it from a fresh snapshot. `Break` when the registry
-/// is gone and the loop has nothing left to serve.
+/// worker is probed at once, so is one whose status moves into a probed state
+/// while the schedule holds no deadline for it, a removed one leaves the
+/// schedule, and a lagged subscription rebuilds it from a fresh snapshot.
+/// `Break` when the registry is gone and the loop has nothing left to serve.
 fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
@@ -716,9 +732,32 @@ fn apply_registry_event<G: Generation>(
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
         }
-        Ok(WorkerEvent::StatusChanged { .. }) => {
-            // Self-published; nothing to do.
+        // The loop's own transitions and a contact's promotion find their
+        // deadline in place. Another writer's finds none when the worker last
+        // read a state without a slot (`Draining`, or `Failed` with its
+        // removal due): a transition out of it puts back in service a worker
+        // the schedule no longer holds.
+        Ok(WorkerEvent::StatusChanged { worker_id, .. })
+            if !next_check.contains_key(&worker_id) =>
+        {
+            if let Some(worker) = registry.get(&worker_id) {
+                let slot = ProbeSlot::of_worker(
+                    registry,
+                    &worker_id,
+                    worker.as_ref(),
+                    worker.status(),
+                    config,
+                );
+                schedule_at(
+                    next_check,
+                    worker_id,
+                    slot,
+                    tokio::time::Instant::now(),
+                    true,
+                );
+            }
         }
+        Ok(WorkerEvent::StatusChanged { .. }) => {}
         Err(broadcast::error::RecvError::Lagged(n)) => {
             warn!("WorkerManager lagged {n} events; rebuilding schedule from registry");
             next_check.clear();
@@ -776,11 +815,21 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    let due_ids: Vec<WorkerId> = next_check
+    // The free slots go to the workers that have been due longest. Taken in
+    // map order, the same workers filled the slots of every round whose
+    // probes outlasted their interval, and the rest were never probed.
+    let mut due: Vec<(tokio::time::Instant, &WorkerId)> = next_check
         .iter()
         .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
-        .map(|(worker_id, _)| worker_id.clone())
-        .take(capacity)
+        .map(|(worker_id, deadline)| (*deadline, worker_id))
+        .collect();
+    if due.len() > capacity {
+        due.select_nth_unstable_by_key(capacity, |(deadline, _)| *deadline);
+        due.truncate(capacity);
+    }
+    let due_ids: Vec<WorkerId> = due
+        .into_iter()
+        .map(|(_, worker_id)| worker_id.clone())
         .collect();
 
     let mut removals = Vec::new();
@@ -1365,7 +1414,13 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
         worker_id: &WorkerId,
         revision: u64,
     ) -> Option<(WorkerStatus, WorkerStatus)> {
-        self.transition_status_if_revision(worker_id, revision, WorkerStatus::Ready)
+        // Decided under the worker's lock: a worker its removal drains stays
+        // so, and a signal queued before the mark does not put it back.
+        self.apply_if_revision(worker_id, revision, |worker| {
+            let leaving = worker.status() == WorkerStatus::Draining;
+            ((), (!leaving).then_some(WorkerStatus::Ready))
+        })?
+        .1
     }
 }
 
