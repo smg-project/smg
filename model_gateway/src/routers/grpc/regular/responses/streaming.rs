@@ -953,7 +953,7 @@ enum Turns {
     Done,
     Failed(Value),
     /// The client left: at the loop's own sends between generations (the
-    /// tool list, a call's events, the reasoning item), or inside one.
+    /// tool list, a call's events), or inside one.
     ClientLeft {
         between: bool,
     },
@@ -1220,22 +1220,7 @@ async fn execute_tool_loop_streaming_internal(
         // No tool calls, this is the final response
         trace!("No tool calls found, ending streaming MCP loop");
 
-        // Check for reasoning content
-        let reasoning_content = accumulated_response
-            .choices
-            .first()
-            .and_then(|c| c.message.reasoning_content.clone());
-
-        // Emit reasoning item if present
-        if let Some(reasoning) = reasoning_content {
-            if !reasoning.is_empty() {
-                if let Err(message) = emitter.emit_reasoning_item(&tx, Some(reasoning)).await {
-                    break 'turns Turns::left_or(&tx, message)?;
-                }
-            }
-        }
-
-        // Text message events already emitted naturally by process_chunk during stream processing
+        // The thought and the text were already emitted by process_chunk during stream processing
         // (OpenAI router approach - text only appears on final iteration when no tool calls)
 
         break Turns::Done;

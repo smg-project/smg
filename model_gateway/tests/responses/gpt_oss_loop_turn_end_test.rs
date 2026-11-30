@@ -470,3 +470,52 @@ async fn gpt_oss_omits_a_cut_patch_after_a_complete_client_call() {
         }
     }
 }
+
+/// A final turn that thinks before it answers tells its thought once, in the
+/// plain and the streamed form alike: no second copy follows the answer. A
+/// final turn with no thought tells none.
+#[tokio::test]
+async fn a_final_turn_tells_its_thought_once() {
+    const THOUGHT: &str = "<|channel|>analysis<|message|>The search found it<|end|>";
+    let call = [CALL, WHOLE, CLOSE].concat();
+    let thinks = [THOUGHT, NEXT, ANSWER].concat();
+    let mut ids = token_ids(&[call.as_str(), thinks.as_str(), ANSWER]);
+    let final_turn = |output_ids| Turn {
+        output_ids,
+        prompt_tokens: 9,
+        end: End::Finish("stop"),
+    };
+    let answers = final_turn(ids.pop().unwrap());
+    let thinks = final_turn(ids.pop().unwrap());
+    let calls = Turn {
+        output_ids: ids.pop().unwrap(),
+        prompt_tokens: 7,
+        end: End::Finish("stop"),
+    };
+
+    // Every form is read before any is judged, so one run shows all of them.
+    let mut misread = Vec::new();
+    for (name, turn, thoughts) in [("a thought", thinks, 1), ("no thought", answers, 0)] {
+        let turns = [calls.clone(), turn];
+        for stream in [false, true] {
+            let served = serve(&turns, stream).await;
+            for (what, object) in [
+                ("the response", &served.response),
+                ("the stored object", &served.stored),
+            ] {
+                let told = object["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] == "reasoning")
+                    .count();
+                if told != thoughts {
+                    misread.push(format!(
+                        "{name} (stream={stream}), {what}: {told} reasoning items for {thoughts}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}

@@ -218,7 +218,7 @@ class TestGptOssValidation:
                 }
             ],
             tool_choice="required",
-            max_tokens=256,
+            max_tokens=1024,
             response_format={
                 "type": "json_schema",
                 "json_schema": {
@@ -236,6 +236,11 @@ class TestGptOssValidation:
             },
         )
         assert len(response.choices) == 1
+        # The forced call stands over the response format: the answer is the call.
+        choice = response.choices[0]
+        assert choice.finish_reason == "tool_calls", choice
+        assert choice.message.tool_calls, choice
+        assert choice.message.tool_calls[0].function.name == "get_fruits", choice
 
 
 # =============================================================================

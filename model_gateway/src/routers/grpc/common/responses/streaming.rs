@@ -1275,45 +1275,6 @@ impl ResponseStreamEventEmitter {
         response
     }
 
-    /// Emit reasoning item wrapper events (added + done)
-    ///
-    /// Reasoning items in OpenAI format are simple placeholders emitted between tool iterations.
-    /// They don't have streaming content - just wrapper events with empty/null content.
-    pub async fn emit_reasoning_item(
-        &mut self,
-        tx: &SseSender,
-        reasoning_content: Option<String>,
-    ) -> Result<(), String> {
-        // Allocate output index and generate ID
-        let (output_index, item_id) = self.allocate_output_index(OutputItemKind::Reasoning);
-
-        // Build reasoning item structure. `content` is an array of typed
-        // parts on the wire (a bare string breaks clients walking the
-        // content list).
-        let item = json!({
-            "id": item_id,
-            "type": "reasoning",
-            "summary": [],
-            "content": reasoning_content
-                .map(|text| json!([{ "type": "reasoning_text", "text": text }]))
-                .unwrap_or(json!([])),
-            "encrypted_content": null,
-            "status": null
-        });
-
-        // Emit output_item.added
-        self.send_output_item_added(output_index, &item, tx).await?;
-
-        // Immediately emit output_item.done (no streaming for reasoning)
-        self.send_output_item_done(output_index, item, RETAIN_OUTPUT_ITEM, tx)
-            .await?;
-
-        // Mark as completed
-        self.complete_output_item(output_index);
-
-        Ok(())
-    }
-
     fn include_encrypted_reasoning(&self) -> bool {
         self.original_request
             .as_ref()
