@@ -967,6 +967,15 @@ const CLIENT_CALL_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"
                                      \"output_index\":1,\"item\":{\"type\":\"function_call\",\
                                      \"id\":\"fc_9\",\"call_id\":\"call_9\",\"name\":\"app_fn\",\
                                      \"arguments\":\"{}\",\"status\":\"completed\"}}";
+/// The terminal event of the turn of [`Cut::ClientCallListed`]: it lists
+/// the turn's two calls, as the public API lists a turn's items.
+const COMPLETED_WITH_BOTH_CALLS: &str = "event: response.completed\ndata: {\"type\":\
+    \"response.completed\",\"sequence_number\":8,\"response\":{\"id\":\"resp_1\",\"object\":\
+    \"response\",\"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\"output\":[\
+    {\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\
+    \"arguments\":\"{}\",\"status\":\"completed\"},{\"type\":\"function_call\",\"id\":\
+    \"fc_9\",\"call_id\":\"call_9\",\"name\":\"app_fn\",\"arguments\":\"{}\",\"status\":\
+    \"completed\"}]}}";
 /// A `function_call_arguments.done` event of the call of [`CALL_ADDED`]
 /// that carries no arguments.
 const EMPTY_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
@@ -1006,6 +1015,12 @@ enum Cut {
     /// streamed whole behind the first call and the turn ends with its
     /// terminal event.
     ClientCall,
+    /// [`Cut::ClientCall`] with a terminal event that lists the turn's
+    /// items.
+    ClientCallListed,
+    /// [`Cut::ClientCall`] with no terminal event: the connection breaks
+    /// behind the closed call for `app_fn`.
+    ClientCallThenBreak,
     /// The request declares `app_fn` itself; a call for it opens behind
     /// the first call and still streams when a later call of the session
     /// is streamed whole; the stream then breaks.
@@ -1109,6 +1124,21 @@ async fn a_limited_turn_cut_behind_its_first_call(
             ][..],
         ]
         .concat(),
+        Cut::ClientCallListed | Cut::ClientCallThenBreak => [
+            &first_call[..],
+            &[
+                CLIENT_CALL_ADDED,
+                CLIENT_CALL_DELTA,
+                CLIENT_CALL_DONE,
+                CLIENT_CALL_ITEM_DONE,
+            ][..],
+            if matches!(cut, Cut::ClientCallListed) {
+                &[COMPLETED_WITH_BOTH_CALLS][..]
+            } else {
+                &[][..]
+            },
+        ]
+        .concat(),
         Cut::OpenClientCallThenWholeCall => [
             &first_call[..],
             &[
@@ -1152,6 +1182,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
                     | Cut::MessageThenWholeCall
                     | Cut::OpenCallThenWholeCall
                     | Cut::OpenClientCallThenWholeCall
+                    | Cut::ClientCallThenBreak
                     | Cut::EmptyCallThenBreak => head
                         .chain(stream::once(async {
                             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1159,7 +1190,11 @@ async fn a_limited_turn_cut_behind_its_first_call(
                         }))
                         .boxed(),
                     Cut::Stall => head.chain(stream::pending()).boxed(),
-                    Cut::Terminal(_) | Cut::End | Cut::Nowhere | Cut::ClientCall => head.boxed(),
+                    Cut::Terminal(_)
+                    | Cut::End
+                    | Cut::Nowhere
+                    | Cut::ClientCall
+                    | Cut::ClientCallListed => head.boxed(),
                 }
             };
             async move {
@@ -1181,7 +1216,13 @@ async fn a_limited_turn_cut_behind_its_first_call(
     if let Some(limit) = max_tool_calls {
         body["max_tool_calls"] = json!(limit);
     }
-    if matches!(cut, Cut::ClientCall | Cut::OpenClientCallThenWholeCall) {
+    if matches!(
+        cut,
+        Cut::ClientCall
+            | Cut::ClientCallListed
+            | Cut::ClientCallThenBreak
+            | Cut::OpenClientCallThenWholeCall
+    ) {
         body["tools"] = json!([
             { "type": "function", "name": "app_fn", "parameters": { "type": "object" } }
         ]);
@@ -1524,6 +1565,65 @@ async fn a_streamed_call_for_a_function_the_request_declares_is_left_to_the_clie
         })
         .unwrap_or_default();
     assert_eq!(items, ["mcp_call/lookup", "function_call/app_fn"], "{text}");
+}
+
+/// The items of the stream's terminal event as `type/name`.
+fn terminal_items(text: &str) -> Vec<String> {
+    let terminal = text
+        .split("\n\n")
+        .find(|frame| frame.starts_with("event: response.completed\n"))
+        .and_then(|frame| frame.split_once("\ndata: "))
+        .and_then(|(_, data)| serde_json::from_str::<Value>(data).ok())
+        .unwrap_or_else(|| panic!("the terminal event: {text}"));
+    terminal["response"]["output"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}/{}",
+                        item["type"].as_str().unwrap_or("-"),
+                        item["name"].as_str().unwrap_or("-")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The terminal event of such a turn may list the turn's items, as the
+/// public API does: the final response lists the client's call once, where
+/// the loop placed it, and not again from the upstream's own list.
+#[tokio::test]
+async fn a_client_call_the_terminal_event_lists_stands_once_in_the_final_response() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallListed, http_client()).await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
+}
+
+/// A turn cut behind a call for a client function that the upstream closed
+/// ends the loop there too: the client holds that call whole, and a next
+/// request to the upstream would not carry it.
+#[tokio::test]
+async fn a_turn_cut_behind_a_closed_client_call_ends_the_loop_there() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallThenBreak, http_client()).await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
 }
 
 /// A call whose `function_call_arguments.done` event carried no arguments
@@ -2166,6 +2266,10 @@ fn assert_the_open_client_call_is_closed(text: &str) {
     assert!(closing.next().is_none(), "one closing event: {text}");
     assert_eq!(event["item"]["type"], "function_call", "{text}");
     assert_eq!(event["item"]["status"], "incomplete", "{text}");
+    assert_eq!(
+        event["item"]["arguments"], "{}",
+        "the arguments streamed for the call: {text}"
+    );
 }
 
 /// A call for a function the client runs that a cut turn left open is

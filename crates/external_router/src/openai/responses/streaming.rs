@@ -62,11 +62,11 @@ use crate::{
     openai::{
         context::{RequestContext, StreamingEventContext, StreamingRequest},
         mcp::{
-            client_function_names, close_streaming_open_items, execute_streaming_tool_calls,
-            inject_mcp_metadata_last, prepare_mcp_tools_as_functions, resume_payload_in_place,
-            retained_output_items, send_mcp_list_tools_events, skip_streaming_tool_calls,
-            StreamAction, StreamingToolHandler, ToolLoopState, NOT_EXECUTED_AT_STREAM_BREAK,
-            NOT_EXECUTED_AT_TOOL_CALL_LIMIT, TOOL_CALL_LIMIT_REASON,
+            client_call_output_items, client_function_names, close_streaming_open_items,
+            execute_streaming_tool_calls, inject_mcp_metadata_last, prepare_mcp_tools_as_functions,
+            resume_payload_in_place, retained_output_items, send_mcp_list_tools_events,
+            skip_streaming_tool_calls, StreamAction, StreamingToolHandler, ToolLoopState,
+            NOT_EXECUTED_AT_STREAM_BREAK, NOT_EXECUTED_AT_TOOL_CALL_LIMIT, TOOL_CALL_LIMIT_REASON,
         },
     },
     persistence_utils::persist_conversation_items_owned,
@@ -566,6 +566,21 @@ fn drop_server_call_asks(response: &mut Value, original_request: &ResponsesReque
     }
 }
 
+/// [`drop_server_call_asks`] for the end at a call the client runs: the
+/// session ran every call for a name it exposes, a name the request
+/// declares too, so only the calls for the client's own functions stay.
+fn keep_client_calls(
+    response: &mut Value,
+    original_request: &ResponsesRequest,
+    session: &McpToolSession<'_>,
+) {
+    if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+        let retained = client_call_output_items(output, original_request, session);
+        output.clear();
+        output.extend(retained);
+    }
+}
+
 /// What the non-streamed loop does to a response it ended at the request's
 /// `max_tool_calls`: the model's asks for server calls leave the items (each
 /// is rendered by the item that says it was not executed), and
@@ -618,7 +633,10 @@ pub(super) fn shape_final_response(
 
     match end {
         ToolLoopEnd::Answered => {}
-        ToolLoopEnd::ClientCall => drop_server_call_asks(final_response, ctx.original_request),
+        ToolLoopEnd::ClientCall => match ctx.session {
+            Some(session) => keep_client_calls(final_response, ctx.original_request, session),
+            None => drop_server_call_asks(final_response, ctx.original_request),
+        },
         ToolLoopEnd::ToolCallLimit => end_at_tool_call_limit(final_response, ctx.original_request),
     }
 }
@@ -1550,8 +1568,11 @@ pub(super) fn handle_streaming_with_tool_interception(
             // The turn the upstream ended holds a call for a function the
             // client runs: that call waits for the client's answer, so the
             // upstream is not asked again and this turn's response is the
-            // final one, its kept items at the indices the client read.
-            if turn_answered && handler.holds_client_call() {
+            // final one, its kept items at the indices the client read. A
+            // turn cut behind such a call the upstream closed ends the same
+            // way: the next request would not carry that call.
+            if handler.holds_closed_client_call() || (turn_answered && handler.holds_client_call())
+            {
                 for (output_index, item) in handler.take_closed_items() {
                     state.retain_streamed_item(output_index, item);
                 }

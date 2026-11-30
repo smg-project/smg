@@ -1218,6 +1218,10 @@ fn an_arguments_done_event_with_no_arguments_waits_for_the_closing_item() {
         .map(|call| call.arguments_buffer)
         .collect();
     assert_eq!(handed, [CLOSING_ARGUMENTS]);
+    assert!(
+        !handler.has_waiting_calls(),
+        "a call handed over waits for no closing item"
+    );
 }
 
 /// Where no closing item follows such an event, the end of the turn hands

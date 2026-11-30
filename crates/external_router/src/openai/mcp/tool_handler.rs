@@ -297,6 +297,15 @@ impl StreamingToolHandler {
         !self.client_call_indices.is_empty()
     }
 
+    /// Whether the upstream closed a call for a function the client runs in
+    /// this turn: that call waits for the client's answer, in a turn cut
+    /// behind it too.
+    pub fn holds_closed_client_call(&self) -> bool {
+        self.closed_items
+            .iter()
+            .any(|index| self.client_call_indices.contains(index))
+    }
+
     /// Whether `event` belongs to a call of this turn that the client runs.
     pub fn is_client_call_event(&self, event: &Value) -> bool {
         self.holds_client_call()
@@ -698,9 +707,31 @@ impl StreamingToolHandler {
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
                 }
+            } else if self.client_call_indices.contains(&output_index) {
+                self.record_client_call_arguments(output_index, delta);
             }
         }
         StreamAction::Forward
+    }
+
+    /// Lays one arguments delta into the open item of a call the client
+    /// runs, so a turn cut there closes the call with the arguments that
+    /// were streamed for it.
+    fn record_client_call_arguments(&mut self, output_index: usize, delta: &str) {
+        let Some(item) = self
+            .open_items
+            .iter_mut()
+            .find(|(open, _)| *open == output_index)
+            .and_then(|(_, item)| item.as_object_mut())
+        else {
+            return;
+        };
+        if let Value::String(arguments) = item
+            .entry("arguments")
+            .or_insert_with(|| Value::String(String::new()))
+        {
+            arguments.push_str(delta);
+        }
     }
 
     fn handle_arguments_done(&mut self, parsed: &Value) -> StreamAction {
@@ -900,6 +931,11 @@ impl StreamingToolHandler {
         };
         self.dispatched_tool_call_indices
             .extend(closed.iter().map(|call| call.output_index));
+        // A call handed over waits for no closing item any more.
+        if !self.waiting_call_indices.is_empty() {
+            self.waiting_call_indices
+                .retain(|index| !closed.iter().any(|call| call.output_index == *index));
+        }
         closed
     }
 

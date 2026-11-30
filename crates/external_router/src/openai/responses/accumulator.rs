@@ -1,6 +1,6 @@
 //! Streaming response accumulator for persisting responses.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use openai_protocol::event_types::{OutputItemEvent, ResponseEvent};
 use serde_json::Value;
@@ -18,6 +18,9 @@ pub(crate) struct StreamingResponseAccumulator {
     /// Collected output items keyed by the upstream output index, used when
     /// a final response payload is absent and we need to synthesize one.
     output_items: Vec<(usize, Value)>,
+    /// The ids of the items taken out of the collected ones: the final
+    /// `response.completed` payload lists none of them either.
+    taken_item_ids: HashSet<String>,
     /// Captured error payload (if the upstream stream fails midway).
     encountered_error: Option<Value>,
 }
@@ -28,6 +31,7 @@ impl StreamingResponseAccumulator {
             initial_response: None,
             completed_response: None,
             output_items: Vec::new(),
+            taken_item_ids: HashSet::new(),
             encountered_error: None,
         }
     }
@@ -60,8 +64,20 @@ impl StreamingResponseAccumulator {
 
     /// Consume the accumulator and produce the best-effort final response value.
     pub fn into_final_response(mut self) -> Option<Value> {
-        if self.completed_response.is_some() {
-            return self.completed_response;
+        if let Some(mut response) = self.completed_response.take() {
+            // An item a caller took and placed itself is not listed again
+            // by the upstream's own payload.
+            if !self.taken_item_ids.is_empty() {
+                if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+                    output.retain(|item| {
+                        !item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| self.taken_item_ids.contains(id))
+                    });
+                }
+            }
+            return Some(response);
         }
 
         self.build_fallback_response()
@@ -74,14 +90,18 @@ impl StreamingResponseAccumulator {
 
     /// Moves the item the stream closed at the upstream output index
     /// `index` out of the collected output items: a caller that places the
-    /// item itself does not meet it in the fallback response again. Where
-    /// the stream closed that index more than once, every such item leaves
-    /// and the last is returned.
+    /// item itself does not meet it in the final response again: neither in
+    /// the fallback response nor, by its `id`, in the upstream's
+    /// `response.completed` payload. Where the stream closed that index
+    /// more than once, every such item leaves and the last is returned.
     pub fn take_output_item(&mut self, index: usize) -> Option<Value> {
         let mut taken = None;
         self.output_items.retain_mut(|(closed_at, item)| {
             if *closed_at != index {
                 return true;
+            }
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                self.taken_item_ids.insert(id.to_string());
             }
             taken = Some(item.take());
             false

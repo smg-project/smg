@@ -1118,7 +1118,7 @@ fn client_call_response(
 ) -> Value {
     if state.total_calls > 0 {
         if let Some(output_array) = response.get_mut("output").and_then(Value::as_array_mut) {
-            let retained_items = retained_output_items(output_array, original_body);
+            let retained_items = client_call_output_items(output_array, original_body, session);
             *output_array = retained_items;
         }
         inject_mcp_metadata_last(&mut response, &mut state, session);
@@ -1134,8 +1134,23 @@ pub(crate) fn retained_output_items(
     output_array: &[Value],
     original_body: &ResponsesRequest,
 ) -> Vec<Value> {
-    let user_function_names = request_function_names(original_body);
+    without_other_function_calls(output_array, &request_function_names(original_body))
+}
 
+/// [`retained_output_items`] for a response that ends at a call the client
+/// runs: the session ran every call for a name it exposes, a name the
+/// request declares too, so only the calls for the client's own functions
+/// stay.
+pub(crate) fn client_call_output_items(
+    output_array: &[Value],
+    original_body: &ResponsesRequest,
+    session: &McpToolSession<'_>,
+) -> Vec<Value> {
+    without_other_function_calls(output_array, &client_function_names(original_body, session))
+}
+
+/// The items but the function calls for a name outside `kept_names`.
+fn without_other_function_calls(output_array: &[Value], kept_names: &HashSet<&str>) -> Vec<Value> {
     output_array
         .iter()
         .filter(|item| {
@@ -1146,7 +1161,7 @@ pub(crate) fn retained_output_items(
 
             item.get("name")
                 .and_then(|value| value.as_str())
-                .is_some_and(|name| user_function_names.contains(name))
+                .is_some_and(|name| kept_names.contains(name))
         })
         .cloned()
         .collect()

@@ -1585,6 +1585,15 @@ async fn rounds_and_items_of_a_loop_with_a_request_function(
     request_function: &str,
     first_answer: &'static str,
 ) -> (usize, Vec<String>) {
+    rounds_and_items_of_a_loop_with_request_functions(&[request_function], first_answer).await
+}
+
+/// [`rounds_and_items_of_a_loop_with_a_request_function`] for a request that
+/// declares every function of `request_functions`.
+async fn rounds_and_items_of_a_loop_with_request_functions(
+    request_functions: &[&str],
+    first_answer: &'static str,
+) -> (usize, Vec<String>) {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -1631,7 +1640,10 @@ async fn rounds_and_items_of_a_loop_with_a_request_function(
     let body: ResponsesRequest = serde_json::from_value(json!({
         "model": "m",
         "input": "q",
-        "tools": [{ "type": "function", "name": request_function, "parameters": { "type": "object" } }]
+        "tools": request_functions
+            .iter()
+            .map(|name| json!({ "type": "function", "name": name, "parameters": { "type": "object" } }))
+            .collect::<Vec<_>>()
     }))
     .expect("a request");
     let url = format!("http://{addr}/v1/responses");
@@ -1704,4 +1716,17 @@ async fn a_request_function_named_as_a_session_tool_is_run_by_the_session() {
         rounds_and_items_of_a_loop_with_a_request_function("ask_wiki", FIRST).await;
     assert_eq!(rounds, 2, "the session ran the call: {items:?}");
     assert_eq!(items, ["mcp_call/ask_wiki", "message/-"]);
+}
+
+/// A round may hold a call for a function the request declares under the
+/// name of a session tool beside a call the client runs: the session runs
+/// the first, whose `function_call` item does not stay beside the item that
+/// renders it; the client's call stays.
+#[tokio::test]
+async fn a_session_call_under_a_declared_name_does_not_stay_beside_a_client_call() {
+    const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ask_wiki","arguments":"{}","status":"completed"},{"type":"function_call","id":"fc_2","call_id":"call_2","name":"app_fn","arguments":"{}","status":"completed"}]}"#;
+    let (rounds, items) =
+        rounds_and_items_of_a_loop_with_request_functions(&["ask_wiki", "app_fn"], FIRST).await;
+    assert_eq!(rounds, 1, "the call waits for the client: {items:?}");
+    assert_eq!(items, ["mcp_call/ask_wiki", "function_call/app_fn"]);
 }
