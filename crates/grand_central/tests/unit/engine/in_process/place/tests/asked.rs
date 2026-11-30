@@ -709,13 +709,15 @@ async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
     assert!(silent(&mut peer));
 }
 
-/// Nothing is told of a decode the host's own engine takes again behind
-/// its prefill's answer, by the placement's own call or by the decode
-/// call's two halves: the tell read the first decode's row, and neither
-/// reads the row of the decode taken. The prefill's end is told as before.
-/// A first decision's decode that is sent as it stood is told.
+/// A decode the host's own engine takes again behind its prefill's answer
+/// is told under its own row where the decode call's two halves took it:
+/// the second half reads the row of the decode taken, which is not the
+/// first decision's here. The placement's own call reads no row, and
+/// nothing is told of the decode it took. The prefill's end is told as
+/// before, and a first decision's decode that is sent as it stood is told
+/// under its row.
 #[tokio::test(start_paused = true)]
-async fn nothing_is_told_of_a_decode_its_hosts_engine_took_again() {
+async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row() {
     let ok = || Outcome::reported(200, TransportClass::Ok);
     for road in ["its own call", "two halves", "the first decode"] {
         let mut peer = Peer::speaking(4, 2);
@@ -734,6 +736,9 @@ async fn nothing_is_told_of_a_decode_its_hosts_engine_took_again() {
         match road {
             "its own call" => placement.decode_again(&request).expect("a decode"),
             "two halves" => {
+                // The first decode takes no request now: the engine takes
+                // the other one.
+                trip(&first);
                 let ask = placement.decode_asked(&host.objects, &request, WAIT);
                 let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
                 let taken = placement.decode_placed(unasked, &request);
@@ -741,13 +746,16 @@ async fn nothing_is_told_of_a_decode_its_hosts_engine_took_again() {
             }
             _ => {}
         }
+        let sent = placement.decode.clone().expect("the decode it goes to");
         placement.sent(Side::Decode);
         placement.ended(Side::Prefill, ok());
         placement.ended(Side::Decode, ok());
         let prefill = told_of(report(&mut peer).await);
         assert_eq!(prefill.side, i32::from(proto::Side::Prefill), "{road}");
-        if road == "the first decode" {
-            let at = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).1, &first));
+        if road != "its own call" {
+            let stood = Arc::ptr_eq(&sent, &first);
+            assert_eq!(stood, road == "the first decode", "{road}");
+            let at = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).1, &sent));
             let row = pair.rows(at.expect("a listed decode")).1;
             let told = told_of(report(&mut peer).await);
             let stated = (told.served, told.side, told.lease_id);

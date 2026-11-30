@@ -35,6 +35,11 @@
 //! The controller's threads and the link's writer stand outside it. A run
 //! stays under half the link's frame queue, 32,768 requests, so that every
 //! end the placements tell is taken.
+//!
+//! The road where the controller answers has a program of its own
+//! (`asked_answered`), over the same host and controller (`host`): a
+//! second caller of the two halves here would change how this cell's one
+//! caller is compiled, and with it the cell's count.
 
 #![expect(
     clippy::expect_used,
@@ -43,136 +48,22 @@
     reason = "a bench binary: it stops on a broken setup and prints its result"
 )]
 
+#[path = "asked_placing/host.rs"]
+mod host;
+
 use std::{
     env,
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
     pin::pin,
-    sync::{mpsc, Arc},
     task::{Context, Poll, Waker},
-    thread,
     time::Duration,
 };
 
+use host::{dialed, serve, Host, MODEL};
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
-    engine::{InProcess, PlaceRequest, PublishedList, WorkerLists},
-    service::{
-        client::Link,
-        controller::{Config, Controller, Listener, Scope, State},
-    },
-    store::{MemoryStore, Registrant, WorkerFacts},
+    engine::{PlaceRequest, WorkerLists},
     tracking::{Outcome, PlacementSide, TransportClass},
-    worker_host::{Members, Objects},
 };
-use smg_worker::{identity::basic::Worker, registry::WorkerRegistry, worker::WorkerStatus};
-use tokio::{runtime, sync::oneshot};
-use tonic::transport::Endpoint;
-
-const MODEL: &str = "model-a";
-const PRESET: &str = "round_robin";
-
-fn loopback() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
-}
-
-fn spec() -> AppliedSpec {
-    let mut document = PolicySpec::preset(PRESET).expect("a preset of this build");
-    document.generation = 1;
-    AppliedSpec::validate(&document).expect("the document validates")
-}
-
-/// Serves a controller on a thread and a runtime of its own, and answers
-/// its gateway listener's address once it leads, with the stop its serve
-/// waits for.
-fn serve() -> (SocketAddr, oneshot::Sender<()>, thread::JoinHandle<()>) {
-    let (ready, bound) = mpsc::channel();
-    let serving = move || {
-        let built = runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build();
-        built
-            .expect("the controller's runtime")
-            .block_on(async move {
-                let listener = |name: &str, scope| {
-                    Listener::of(name.to_owned(), loopback(), vec![scope], None)
-                };
-                let listeners = vec![
-                    listener("gateway", Scope::Gateway),
-                    listener("control", Scope::Control),
-                    listener("replication", Scope::Replication),
-                ];
-                let mut config = Config::of("bench-controller".to_owned(), listeners, loopback());
-                config.shutdown_settle = Duration::from_millis(10);
-                config.load_poll_interval = Duration::from_secs(3_600);
-                let mut controller = Controller::bind(config).await.expect("the listeners bind");
-                let told = controller.identity_as_told("gateway");
-                told.expect("a listener of the configuration");
-                let store = controller.store();
-                store.apply(spec()).expect("above the unbound start");
-                let addresses = controller.addresses();
-                let addr = addresses.of(Scope::Gateway);
-                let addr = addr.expect("the gateway scope is mounted");
-                let mut readiness = controller.readiness();
-                let (stop, stopped) = oneshot::channel::<()>();
-                let serving = controller.serve(async {
-                    // The bench's drop of its end is the stop.
-                    let _ = stopped.await;
-                });
-                let leads = async {
-                    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-                    ready.send((addr, stop)).expect("the bench waits");
-                };
-                let (served, ()) = tokio::join!(serving, leads);
-                served.expect("a clean stop");
-            });
-    };
-    let thread = thread::Builder::new().name("controller".to_owned());
-    let thread = thread.spawn(serving).expect("the controller's thread");
-    let (addr, stop) = bound.recv().expect("the controller serves");
-    (addr, stop, thread)
-}
-
-/// A host under a controller: its engine, its link, the holder of its
-/// worker objects with a row for each, and its list of them.
-struct Host {
-    engine: &'static InProcess,
-    link: Link,
-    objects: Objects<Members>,
-    list: PublishedList,
-}
-
-impl Host {
-    fn over(workers: usize, link: Link) -> Self {
-        let store = MemoryStore::new();
-        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
-        let object = |at: usize| {
-            let key = format!("http://worker-{at}.fleet:8000");
-            let stated = WorkerFacts {
-                key: key.clone(),
-                engine: key,
-                incarnation: 1,
-                models: vec![MODEL.to_owned()],
-                dp_size: 1,
-                ..WorkerFacts::default()
-            };
-            let written = objects.upsert(&store, stated, Registrant::Control);
-            let row = written.expect("the store takes the write").id();
-            let id = objects.object(row).expect("the row's object");
-            let worker = objects.registry().get(&id).expect("it stands");
-            worker.set_status(WorkerStatus::Ready);
-            worker
-        };
-        let workers: Arc<[Arc<dyn Worker>]> = (0..workers).map(object).collect();
-        Self {
-            engine: Box::leak(Box::new(InProcess::new(spec()))),
-            link,
-            list: PublishedList::new(workers),
-            objects,
-        }
-    }
-}
 
 /// What `future` answers at its first poll: a request that states no wait
 /// asks nothing, and its first half answers at once.
@@ -228,22 +119,16 @@ fn main() {
     assert!(requests < 32_768, "a run stays under half the frame queue");
     let known = ["stands", "ended", "none"].contains(&session.as_str());
     assert!(known, "no session word {session}");
-    let (addr, stop, served) = serve();
-    let dials = runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build();
-    let dials = dials.expect("the link's runtime");
-    let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("an address");
-    let link = dials.block_on(Link::connect(endpoint, "bench-gateway"));
-    let host = Host::over(workers, link.expect("a session stands"));
-    assert!(host.link.stands(), "a session stands");
+    // A controller that is asked nothing holds no worker.
+    let served = serve(0);
+    assert!(served.rows.is_empty(), "no worker at the controller");
+    let (dials, link) = dialed(served.addr);
+    let (host, _) = Host::over(workers, link);
     // The controller's stop ends the link's session.
-    let mut serving = Some((stop, served));
+    let mut serving = Some(served);
     let mut end_session = || {
-        if let Some((stop, served)) = serving.take() {
-            drop(stop);
-            served.join().expect("the controller's thread ends cleanly");
+        if let Some(served) = serving.take() {
+            served.stop();
             dials.block_on(host.link.closed());
             assert!(!host.link.stands(), "the session ended");
         }
