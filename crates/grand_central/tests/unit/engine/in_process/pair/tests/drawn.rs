@@ -159,6 +159,17 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     // A list under the floor of a pair's pick of two, on either side.
     assert!(!asked(&facts(), [7, 8], false));
     assert!(!asked(&facts(), [8, 7], false));
+    // The floor is a pair's in any document: under the document of three
+    // sides, whose encode side is a hash ring's, the pick of two's pair is
+    // asked from the same eight rows a side.
+    let side = "power_of_two";
+    let three = PolicySpec::epd_presets("consistent_hashing", side, side).expect("the presets");
+    let three = AppliedSpec::validate(&three).expect("a valid document");
+    assert!(three.engine().pairs_drawn());
+    for (rows, drawn) in [([8, 8], true), ([7, 8], false), ([8, 7], false)] {
+        let yes = drawn_in(three.engine(), &facts(), &unsaid, rows, false, &plain);
+        assert_eq!(yes, drawn, "three sides over {rows:?}");
+    }
     // A request with a session key.
     assert!(!asked(&keyed(), [8, 8], false));
     // A pair of the two pickers whose draw is its pass's is asked from the
@@ -245,8 +256,8 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
 /// A pair is asked by its draws under its own binding's word of rest, not
 /// its document's. Beside a binding whose pair picks of two the pair of a
 /// binding under `random` or `passthrough` is asked in a decision whose
-/// records rest, from its own floor, and the pick of two's pair over
-/// records read whole, from the floor it keeps beside another profile.
+/// records rest, and the pick of two's pair over records read whole, each
+/// from a pair's one floor: eight rows a side in any document.
 /// Each is refused in the other's kind of decision, by the engine's
 /// question of the request's own binding.
 #[test]
@@ -272,11 +283,12 @@ fn each_binding_is_asked_by_its_draws_in_its_own_kind_of_decision() {
         let other_asked = [asked(&other, whole, true), asked(&other, whole, false)];
         assert_eq!(mine_asked, [true, false], "{mine}: at rest alone");
         assert_eq!(other_asked, [false, true], "a pick of two: read whole");
-        // Each side keeps its own floor of a pair: eight rows where its
-        // draw is its pass's, and a pick of two's beside another profile.
+        // Each pair keeps one floor: eight rows a side, where its draw
+        // is its pass's and where it picks of two beside another profile.
         assert!(asked(&facts(), [8, 8], true), "{mine}");
         assert!(!asked(&facts(), [7, 8], true), "{mine}");
-        assert!(!asked(&other, [15, 16], false), "a pick of two");
+        assert!(asked(&other, [8, 8], false), "a pick of two");
+        assert!(!asked(&other, [8, 7], false), "a pick of two");
     }
 }
 
@@ -402,6 +414,44 @@ fn a_pick_of_two_pair_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
             level, loaded,
             "the loads move a pick over {prefills} and {decodes}"
         );
+    }
+}
+
+/// A pick of two's pair keeps a pair's floor in any document: under the
+/// document of three sides, whose encode side is a hash ring's, and beside
+/// a binding whose pair is of another kind. From eight rows a side its
+/// draws name, seed for seed, the pair its whole pass names, two records
+/// written a side, and the pair a document of its binding alone names.
+#[test]
+fn a_pick_of_two_pair_beside_another_profile_is_decided_by_its_draws_from_eight_rows() {
+    use super::binding_rest::beside;
+
+    let side = "power_of_two";
+    // Loads that differ: the less loaded of two rows leads.
+    let loaded = |host: Host| {
+        for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
+            for _ in 0..at % 3 {
+                worker.increment_load();
+            }
+        }
+        host
+    };
+    for (prefills, decodes) in [(8_usize, 8_usize), (15, 9), (16, 16)] {
+        let alone = both_ways(&loaded(drawing(prefills, decodes)), prefills, decodes);
+        let three = PolicySpec::epd_presets("consistent_hashing", side, side);
+        let documents = [
+            (
+                "an encode side under a hash ring",
+                three.expect("the presets"),
+            ),
+            ("a binding under `random`", beside(side, "random")),
+            ("a binding that scores", beside(side, "least_load")),
+        ];
+        for (what, document) in documents {
+            let host = loaded(host_of(document, prefills, decodes));
+            let beside_it = both_ways(&host, prefills, decodes);
+            assert_eq!(alone, beside_it, "{what} over {prefills} and {decodes}");
+        }
     }
 }
 

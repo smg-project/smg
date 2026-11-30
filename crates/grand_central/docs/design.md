@@ -1830,8 +1830,9 @@ scorer and under another picker.
    at most are written, with no read of a worker object, and the decision's targets and trace are
    the whole pass's. Its host's admission answers ahead of those records, so both lists are asked
    again behind it: a worker that turned not available meanwhile leaves the pair to the whole pass.
-   A pair is drawn so only where each list holds its side's floor of workers (8
-   or 16, as above) and no ranks of a data-parallel engine, and every worker of both lists
+   A pair is drawn so only where each list holds 8 workers or more, in any document (a pair's pick
+   of two keeps that floor beside a profile of another kind, where a single request's draws from
+   16), and no ranks of a data-parallel engine, and every worker of both lists
    publishes its routing state available; where the request states nothing beside its two lists
    (no session key, no worker tried or excluded, no place, no held decode, no veto of its host);
    where each side holds one partner class and the host's admission refuses no place of either

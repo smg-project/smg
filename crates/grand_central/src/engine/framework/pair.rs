@@ -36,7 +36,7 @@ use super::{
     PairPools, Scratch, Set, ShedOver,
 };
 #[cfg(feature = "in-process")]
-use super::{run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn};
+use super::{run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn, WRITTEN_PAIR_FROM};
 // The two imports under `cfg(doc)` hold names that only doc links of this
 // module use.
 #[cfg(doc)]
@@ -867,8 +867,8 @@ impl Engine {
     /// asked by its draw ([`run_side_drawn_written`]), which writes the records
     /// it asks about and no other. Each profile is a pick of two, or a
     /// picker whose draw is its pass's where no row is refused, its filters
-    /// fold into one test of a row, each list holds its profile's floor of
-    /// rows for a pair, and the request states nothing the pair's whole
+    /// fold into one test of a row, each list holds a pair's floor of rows
+    /// ([`WRITTEN_PAIR_FROM`]), and the request states nothing the pair's whole
     /// decision reads beside its two picks. The binding is asked in its
     /// own kind of decision: one whose records rest (`PASS`) where its
     /// draws are their passes', one that reads them whole under a pick of
@@ -905,7 +905,7 @@ impl Engine {
         let decode_index = binding.decode_profile.unwrap_or(binding.profile);
         for (index, rows) in [(binding.profile, rows[0]), (decode_index, rows[1])] {
             let at = usize::from(index);
-            if rows < self.pair_from.get(at).copied().unwrap_or(usize::MAX)
+            if rows < WRITTEN_PAIR_FROM
                 || (self.marks[at].first() & (Marks::ENGINES | Marks::OWNS) != 0
                     && !pool.engines.is_empty())
             {
