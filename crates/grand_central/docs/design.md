@@ -344,7 +344,11 @@ them:
 - The main policy states a setting that no document says.
 - In a gateway of one router, or in the encode mode of many routers, a policy of one of the two
   families (the mode's own sides, the single requests) names a block size and a policy of the
-  other places by a prefix ring, which counts its key in another size.
+  other places by a prefix ring whose key that size would end at another token. The ring's
+  depth, or a cache boundary of the view, then does not end on a whole block of the size (blocks
+  of 48 or 100 under a depth of 256 tokens), holds no such block (blocks of 512), or holds more
+  of them than a request carries. Beside a size that each of those depths ends on (8, 32 or 64
+  under 256 tokens) the ring counts its key in that size, and the document binds both families.
 - In the encode mode of many routers, the controller's check refuses the document of both
   families, whatever it refuses. Two such main policies: one that places by a prefix ring the
   view carries no block for (its depth, or any cache boundary of the view, holds no whole block
@@ -2235,11 +2239,14 @@ policy, so the override's rule names the other side. And `manual` on one side of
 rule written with that side named: the other side is placed by its own policy, as a gateway's
 routing places each side by its own.
 
-The settings still refuse two pairs:
+The settings still refuse three pairs:
 
 - `manual` on one side with the override on the other, which needs two rules on one binding;
 - `manual` on both sides under settings that differ as written: the two sides name two values, and
-  the document holds one for every side.
+  the document holds one for every side;
+- `manual` or `consistent_hashing` on one side with `prefix_hash` on the other, where the
+  override's header list leaves the routing key header out: the two sides then read two lists of
+  key sources, and a binding names one.
 
 The session table takes no new key once it holds 4,194,304 keys. A request of such a key is
 placed with no pin, until keys leave the table.

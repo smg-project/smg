@@ -17,6 +17,7 @@
 //! schema; the field documentation of its types is its descriptions.
 
 use std::{
+    cmp::Ordering,
     collections::{btree_map, BTreeMap},
     fmt,
     marker::PhantomData,
@@ -521,6 +522,19 @@ impl Default for ViewSpec {
 }
 
 impl ViewSpec {
+    /// Compares a prefix depth of `depth` tokens with the block hashes a
+    /// request carries into this view, each over `block_size` tokens:
+    /// `Less` where the depth holds no whole block, `Greater` where a
+    /// request carries no block that deep, and `Equal` between the two,
+    /// where a key ends with the depth's last whole block.
+    pub(in crate::document) fn compare_depth(&self, depth: u32, block_size: u32) -> Ordering {
+        match depth.checked_div(block_size) {
+            None | Some(0) => Ordering::Less,
+            Some(blocks) if blocks > self.max_block_hashes => Ordering::Greater,
+            Some(_) => Ordering::Equal,
+        }
+    }
+
     /// Whether this view and `other` are equal but for their header lists.
     /// Two equal views are such a pair.
     #[cfg(feature = "in-process")]

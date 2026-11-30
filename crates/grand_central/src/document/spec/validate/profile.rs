@@ -7,7 +7,7 @@
 //! resolves, as [`has_room_of`] does for `has-room` and [`picker_of`] for a
 //! picker.
 
-use std::sync::Arc;
+use std::{cmp::Ordering, sync::Arc};
 
 use super::{
     above_zero, at_least_one, at_or_above_zero, named_term, unit_interval, At, Deferred, Named,
@@ -230,7 +230,8 @@ enum Resolved<T> {
 
 /// What a prefix depth breaks against the view that carries a request's
 /// block hashes: `under` when it holds no whole block of the view's block
-/// size, `over` when a request carries no block that deep.
+/// size, `over` when a request carries no block that deep
+/// ([`ViewSpec::compare_depth`]).
 fn depth_edge(
     depth: u32,
     gates: Gates,
@@ -238,10 +239,10 @@ fn depth_edge(
     under: &'static str,
     over: &'static str,
 ) -> Option<&'static str> {
-    match depth / gates.block_size {
-        0 => Some(under),
-        blocks if blocks > view.max_block_hashes => Some(over),
-        _ => None,
+    match view.compare_depth(depth, gates.block_size) {
+        Ordering::Less => Some(under),
+        Ordering::Greater => Some(over),
+        Ordering::Equal => None,
     }
 }
 

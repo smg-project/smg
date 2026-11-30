@@ -19,6 +19,7 @@ mod many_routers;
 mod overload;
 mod pair_mode;
 mod policy_settings;
+mod ring_depths;
 mod routing_key_override;
 
 /// The settings of a gateway that sets none, as its configuration
@@ -741,10 +742,12 @@ fn many_routers_name_the_side_the_override_places_beside_a_side_that_reads_the_k
 /// document holds no block for. The ring is the decode side's, beside a
 /// prefill side the override places or one that reads the key itself, or
 /// it is the main policy's. A gateway of one router holds each ring to
-/// its own blocks and plans the pair alone. Where the check refuses the
-/// document, the pair's own plan stands with the rule, as a gateway of
-/// one router plans it: at blocks of 512 tokens a ring of 256 holds no
-/// whole one.
+/// the depth its key ends at: it plans the pair alone beside blocks of
+/// 48. Beside blocks of 8, which the ring of 8 ends on, it says both
+/// families at that size: the document of many routers but for the
+/// encode side. Where the check refuses the document, the pair's own
+/// plan stands with the rule, as a gateway of one router plans it: at
+/// blocks of 512 tokens a ring of 256 holds no whole one.
 #[test]
 fn many_routers_keep_the_documents_one_block_size_under_the_override() {
     let ring = |depth: usize| {
@@ -792,8 +795,18 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
         let sides = rule.and_then(|rule| rule.sides.clone());
         assert_eq!(sides, side.map(|side| vec![side.to_owned()]), "{blocks}");
         assert_eq!(validated(&both).err(), None, "{blocks}");
+        // A gateway of one router plans the pair alone where the size
+        // would end the ring's key short of its depth. Where the depth
+        // ends on a block of the size it says both families at that
+        // size: this document but for its encode side.
         let alone = pair_alone(&settings).expect("the pair's own document");
-        assert_eq!(settings.policy_document().as_ref(), Ok(&alone), "{blocks}");
+        let one_router = settings.policy_document();
+        let one_router = one_router.expect("the document of one router");
+        if blocks == 8 {
+            assert_eq!(with_encode_side(one_router), both, "{blocks}");
+        } else {
+            assert_eq!(one_router, alone, "{blocks}");
+        }
         // With the override off the gateway's document has the same size.
         let mut off = many_routers(settings);
         off.routing_key_override.enabled = false;
@@ -1689,9 +1702,10 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     let applied = validated(&document).expect("the controller takes the document");
     assert_ne!(applied.engine().place_for("", Phase::Single), Place::NoSide);
 
-    // A prefix ring counts its key in its own binding's blocks. Where
-    // the main policy names another size, the mode's own document
-    // stands, as it does under one router, and the controller takes it.
+    // A prefix ring keeps the depth its key ends at. Where the main
+    // policy names a size that depth does not end on, blocks of 512
+    // under 256 tokens, the mode's own document stands, as it does
+    // under one router, and the controller takes it.
     let ringed = RoutingSettings {
         mode: encode_mode(None, Some(at_flag_defaults("prefix_hash"))),
         ..config(cache_aware_over(512))
@@ -2040,7 +2054,7 @@ fn a_label_of_the_main_policy_gets_the_main_profiles_text_under_its_own_name() {
     // A main policy's ring that the settings' own document keeps beside
     // another block size keeps its label too. Another main policy's
     // label of that ring is refused there, by the builder's sentence.
-    let sides = pair_mode(Some(cache_aware_over(32)), Some(cache_aware_over(32)));
+    let sides = pair_mode(Some(cache_aware_over(48)), Some(cache_aware_over(48)));
     let fleet = |main: &str| RoutingSettings {
         mode: sides.clone(),
         ..many_routers(config(at_flag_defaults(main)))
@@ -2057,7 +2071,7 @@ fn a_label_of_the_main_policy_gets_the_main_profiles_text_under_its_own_name() {
     assert_eq!(document.bindings.len(), own.bindings.len() + 1);
     assert!(matches!(
         with_labels(&fleet("round_robin"), &[("m", "prefix_hash")]),
-        Err(RoutingSettingsError::Label { reason, .. }) if reason.starts_with("block_size = 16 and 32: ")
+        Err(RoutingSettingsError::Label { reason, .. }) if reason.starts_with("block_size = 16 and 48: ")
     ));
 }
 
@@ -2287,7 +2301,7 @@ fn a_label_is_refused_by_its_model_and_its_policy() {
     );
     // Every label's name and id is read before a side is written, so
     // the refusal need not be the first label's in the ids' order.
-    let blocks = config(cache_aware_over(32));
+    let blocks = config(cache_aware_over(48));
     assert!(with_labels(&blocks, &[("a", "prefix_hash")]).is_err());
     assert_eq!(
         with_labels(&blocks, &[("a", "prefix_hash"), ("z", "least_loaded")]),
@@ -2303,7 +2317,7 @@ fn a_label_is_refused_by_its_model_and_its_policy() {
 /// settings' own, and no other.
 #[test]
 fn labels_stand_or_fall_alone_beside_the_settings() {
-    let settings = config(cache_aware_over(32));
+    let settings = config(cache_aware_over(48));
     let named = [
         ("a", "random"),
         ("b", "prefix_hash"),
