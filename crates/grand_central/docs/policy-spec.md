@@ -721,7 +721,8 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 
 - It reads the cached-block rows named for the binding's profile, or none. So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
 - It reads a hash ring only by the place the binding's profile states on it.
-- It uses native stages.
+- It can hold a plugin stage. A plugin that the canary's profile alone names is asked for the requests the canary decides and for no other. So its breaker and its counters are of those requests. It hears every lease's words, as every stage does.
+- A profile with a plugin stage is handed the cached-block column whole. So beside a profile that is named rows it reads rows of its own, and the validator refuses it. A copy of `cache_aware`'s stages with one plugin stage cannot be a canary behind `cache_aware`.
 
 **Not built yet.** The validator refuses each of these by its own path:
 
@@ -729,7 +730,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary under `pd-pair` or `epd`, or through the stock controller. |
-| `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage. |
+| `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own. |
 
 **Limits.**
 

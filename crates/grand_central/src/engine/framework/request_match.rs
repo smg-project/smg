@@ -402,8 +402,8 @@ impl Engine {
         let mut reads = (Needs::default(), Marks::default());
         for (entry, asks) in self.takers(model, phase) {
             if let Some(index) = profile_index(&entry.binding, phase) {
-                let (needs, marks) = self.place_reads(entry, index, phase);
-                let needs = self.with_canary_needs(entry.canary.as_ref(), needs);
+                let own = self.place_reads(entry, index, phase);
+                let (needs, marks) = self.with_canary_reads(entry.canary.as_ref(), own);
                 let asked = asks.map_or(Needs::NONE, RequestMatch::needs);
                 reads = (reads.0.or(needs).or(asked), Marks(reads.1 .0 | marks.0));
             }

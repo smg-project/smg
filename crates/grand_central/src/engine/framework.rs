@@ -6025,6 +6025,17 @@ impl Marks {
         self.0 & (Self::SCOPED | Self::KEYED_SCOPE) != 0
     }
 
+    /// These marks, with a scope to open where `other` holds one: the word
+    /// of a place a second profile may decide for
+    /// ([`Engine::with_canary_reads`]).
+    const fn with_scope_of(self, other: Self) -> Self {
+        if other.scoped() {
+            Self(self.0 | Self::SCOPED)
+        } else {
+            self
+        }
+    }
+
     /// A stage that may refuse by a report of leases.
     const fn by_reports(self) -> bool {
         self.0 & Self::BY_REPORTS != 0
@@ -7696,7 +7707,8 @@ impl Engine {
     /// beside a side that shows its rows: for a decode decision of a model
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
-    /// pair. Written rows are the safe side.
+    /// pair. It carries the binding's canary profile too: a request of the
+    /// binding may be that profile's. Written rows are the safe side.
     ///
     /// The last word says whether that profile holds a stage that may
     /// refuse a request by a report of leases
@@ -7715,10 +7727,8 @@ impl Engine {
                 let needs = self.profile_needs[usize::from(index)]
                     .or(self.shadow_needs(&entry.binding, phase))
                     .or(session_needs(&entry.binding, phase));
-                let reads = (
-                    self.with_canary_needs(entry.canary.as_ref(), needs),
-                    self.marks[usize::from(index)],
-                );
+                let reads = (needs, self.marks[usize::from(index)]);
+                let reads = self.with_canary_reads(entry.canary.as_ref(), reads);
                 if entry.override_allowed {
                     self.with_every_profile(reads)
                 } else {

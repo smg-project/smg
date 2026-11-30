@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use parking_lot::Mutex;
 use smg_worker::identity::basic::Worker;
 
 use super::super::{
@@ -23,18 +24,21 @@ use super::super::{
     with_shadow::tests::{Heard, Rule, Takes},
 };
 use crate::{
-    document::spec::{AppliedSpec, Assignment, Needs, PolicySpec, SpecError},
+    document::spec::{
+        AppliedSpec, Assignment, Needs, PolicySpec, ProfileSpec, ScoreStage, SpecError,
+        WarmupSliceParams,
+    },
     engine::{
         decision::{Decision, ShadowKind},
         decision_engine::{Decided, Decides, DecisionEngine, Request},
-        framework::{AloneAsks, InTheWay, Picker, Place},
+        framework::{AloneAsks, DecisionScope, Filter, InTheWay, Picker, Place},
         in_process::{
             lists::PublishedList,
             overlap::{CacheIndex, CacheIndexes},
             InProcess,
         },
         prompt_hashes::HashSeeds,
-        view::{Header, Identity, Phase},
+        view::{Candidate, Constraints, Header, Identity, Phase, PoolFacts, RequestFacts},
     },
     stages::registry::StageRegistry,
     store::GatewayId,
@@ -995,4 +999,362 @@ fn the_needs_of_a_matched_models_requests_hold_its_canarys() {
     let without = said(&document);
     assert!(!without[0].loads, "{:?}", without[0]);
     assert_eq!(without, [without[0]; 3], "the bindings' own profile alone");
+}
+
+/// What a scope was shown when it last opened: each place whose own
+/// stalled bit was set, with its breaker bit.
+type Seen = Arc<Mutex<Vec<(u32, bool)>>>;
+
+/// A filter of a host's own build that opens a scope over the rows, as a
+/// plugin's stage does. It keeps every row, counts the decisions that open
+/// its scope and notes the vetoes the rows themselves carried at the last.
+/// Under `column` it reads the affinity column.
+#[derive(Debug)]
+struct Shown {
+    opened: Arc<AtomicU64>,
+    seen: Seen,
+    column: bool,
+}
+
+impl DecisionScope for Shown {
+    fn open(&self, _: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let vetoed = rows.iter().filter(|row| row.health.stalled);
+        *self.seen.lock() = vetoed
+            .map(|row| (row.position, row.health.breaker_open))
+            .collect();
+    }
+
+    fn close(&self) {}
+}
+
+impl Filter for Shown {
+    fn name(&self) -> &'static str {
+        if self.column {
+            "shown-column"
+        } else {
+            "shown"
+        }
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            affinity: self.column,
+            ..Needs::default()
+        }
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// The stages a document may name here: the crate's own, and two that are
+/// shown their rows, `shown` and `shown-column`. The second reads the
+/// affinity column. Beside them, how many decisions opened a scope of the
+/// two and what the last was shown.
+fn shown_stages() -> (StageRegistry, Arc<AtomicU64>, Seen) {
+    let (opened, seen) = (Arc::<AtomicU64>::default(), Seen::default());
+    let mut stages = StageRegistry::builtin();
+    for (name, column) in [("shown", false), ("shown-column", true)] {
+        let (opened, seen) = (Arc::clone(&opened), Arc::clone(&seen));
+        let added = stages.filter(name, move || {
+            Box::new(Shown {
+                opened: Arc::clone(&opened),
+                seen: Arc::clone(&seen),
+                column,
+            })
+        });
+        added.expect("a free name");
+    }
+    (stages, opened, seen)
+}
+
+/// [`document`] with the stage `shown` in its canary's profile, and
+/// [`document_by_size`] with it where `sized` says so: the engine of each,
+/// with what the stage noted.
+fn showing(percent: u8, sized: bool) -> (InProcess, Arc<AtomicU64>, Seen) {
+    let (stages, opened, seen) = shown_stages();
+    let mut document = if sized {
+        document_by_size(percent)
+    } else {
+        document(percent, "")
+    };
+    let next = document.profiles.get_mut("next");
+    next.expect("the canary's profile")
+        .filter
+        .push("shown".into());
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = InProcess::new(spec.expect("the document validates"));
+    (engine, opened, seen)
+}
+
+/// A canary profile may hold a stage that shows its rows to a plugin. Such
+/// a profile is named no row and is handed the affinity column whole. So
+/// the validator takes it where that is what a decision of the binding's
+/// own profile is handed, and refuses every other by the canary's path.
+/// It is refused behind a profile that is named rows, where it reads the
+/// column: a copy of the binding's own stages with one such stage among
+/// them. It is taken where it rules its warming rows by another ruling
+/// than the binding's own profile: over the column each rules by its own
+/// numbers.
+#[test]
+fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_handed() {
+    let (stages, ..) = shown_stages();
+    let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
+    // What the validator answers for `live`'s document, its own profile as
+    // `own` leaves it, with a canary of `next`'s profile as `turn` leaves
+    // it.
+    let answer = |live: &str,
+                  own: &dyn Fn(&mut ProfileSpec),
+                  next: &str,
+                  turn: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = preset(live);
+        let other = preset(next);
+        document.view = other.view.clone();
+        document.index = other.index.clone();
+        document.profiles.values_mut().for_each(own);
+        let mut profile = other.profiles.into_values().next().expect("its profile");
+        turn(&mut profile);
+        document.profiles.insert("zz-next".into(), profile);
+        let share = serde_json::json!({ "profile": "zz-next", "percent": 5 });
+        document.bindings[0].canary = serde_json::from_value(share).ok();
+        assert!(document.bindings[0].canary.is_some());
+        document.generation = 1;
+        match AppliedSpec::validate_in(&document, &stages, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+            Ok(_) => None,
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    let as_it_is = |_: &mut ProfileSpec| {};
+    let shows = |profile: &mut ProfileSpec| profile.filter.push("shown".into());
+    let reads = |profile: &mut ProfileSpec| profile.filter.push("shown-column".into());
+    let own_rows = Some((
+        "bindings[0].canary.profile".to_owned(),
+        "a canary profile that reads affinity rows of its own",
+    ));
+    // Neither profile is named a row. The canary's reads no column, or the
+    // column whole with no warming row to rule.
+    assert_eq!(answer("least_load", &as_it_is, "least_load", &shows), None);
+    assert_eq!(answer("least_load", &as_it_is, "least_load", &reads), None);
+    // The canary's reads no column: it decides less the rows named for
+    // the binding's own profile.
+    assert_eq!(answer("cache_aware", &as_it_is, "least_load", &shows), None);
+    // The binding's own stages and one that shows its rows, behind the
+    // binding's own profile: that profile is named rows, and the canary's
+    // would read the column whole.
+    assert_eq!(
+        answer("cache_aware", &as_it_is, "cache_aware", &shows),
+        own_rows
+    );
+    assert_eq!(
+        answer("cache_aware", &as_it_is, "least_load", &reads),
+        own_rows
+    );
+    // The canary's reads the record of sent prefixes in the column it is
+    // handed whole. The pool keeps that record for the binding's own
+    // profile, which reads none here.
+    assert_eq!(
+        answer("least_load", &as_it_is, "cache_aware", &shows),
+        own_rows
+    );
+    // Both profiles show their rows: one column, which each rules by its
+    // own numbers. So a canary that rules by another ruling is taken too.
+    assert_eq!(answer("cache_aware", &shows, "cache_aware", &shows), None);
+    let ruled_apart = |profile: &mut ProfileSpec| {
+        shows(profile);
+        let slice = WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(120),
+            ..WarmupSliceParams::default()
+        };
+        profile.score[0] = ScoreStage::WarmupSlice(slice).into();
+    };
+    assert_eq!(
+        answer("cache_aware", &shows, "cache_aware", &ruled_apart),
+        None
+    );
+}
+
+/// A canary profile that shows its rows and rules its warming rows by
+/// another ruling than the binding's own profile decides as it would as a
+/// binding's own. Both profiles show their rows, so neither is named a
+/// row: the canary's decision is handed the list's column whole, and its
+/// warm-up stage rules that column by its own numbers. The pool keeps one
+/// ruling, the binding's own profile's: it names the warming rows of a
+/// decision that is named its rows, and none is named here.
+///
+/// The index holds eight blocks for three workers and none for the fourth,
+/// which has two requests in flight. The canary's warm-up stage calls four
+/// blocks a cache worth catching up to: the fourth worker is thin by it and
+/// takes every miss. The binding's own profile rules by the stock numbers,
+/// by which nobody is thin, and sends none of the same misses there.
+#[test]
+fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
+    use kv_index::{request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
+
+    /// A host that hands one index of cache events, for every model.
+    struct Events(Arc<ChainIndex>);
+
+    impl CacheIndexes for Events {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+    }
+
+    /// The place of the worker the index holds nothing for.
+    const THIN: u32 = 3;
+
+    let (stages, ..) = shown_stages();
+    // The binding's own profile shows its rows and rules by the stock
+    // numbers. The canary's shows its rows too, and rules by four blocks.
+    let mut shown = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    shown.generation = 1;
+    let own = shown.profiles.get_mut("cache_aware");
+    let own = own.expect("the preset's profile");
+    own.filter.push("shown".into());
+    let mut next = own.clone();
+    let slice = WarmupSliceParams {
+        weight: 8.0,
+        blocks: Some(4),
+        share: Some(1.0),
+        ..WarmupSliceParams::default()
+    };
+    next.score[0] = ScoreStage::WarmupSlice(slice).into();
+    let mut with_canary = shown.clone();
+    with_canary.profiles.insert("next".into(), next.clone());
+    let canary = serde_json::json!({ "profile": "next", "percent": 100 });
+    with_canary.bindings[0].canary = serde_json::from_value(canary).ok();
+    let mut as_own = shown.clone();
+    as_own.profiles = [("next".to_owned(), next)].into();
+    as_own.bindings[0].profile = Some("next".into());
+
+    // Eight blocks of another prompt for the worker at `address`, as its
+    // stream of cache events would store them.
+    let store = |index: &ChainIndex, address: &str| {
+        let number = index.intern_worker(address).expect("a number");
+        let contents: Vec<ContentHash> = (1..=8).map(ContentHash).collect();
+        let blocks: Vec<StoredBlock> = contents
+            .iter()
+            .zip(request_prefix_hashes(&contents))
+            .map(|(&content_hash, seq_hash)| StoredBlock {
+                seq_hash,
+                content_hash,
+            })
+            .collect();
+        let stored = index.apply_stored(number, &blocks, None, &mut ChainBlockMap::new());
+        stored.expect("the blocks are stored");
+    };
+    // Sixteen misses under `document`, each a prompt of its own, sent and
+    // served: the profile each was decided under and the place it went to.
+    let sent = |document: &PolicySpec| -> Vec<(Option<u16>, u32)> {
+        let spec = AppliedSpec::validate_in(document, &stages, &[]);
+        let spec = spec.expect("the document validates");
+        assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 0);
+        let engine = InProcess::new(spec);
+        let index = Arc::new(ChainIndex::new());
+        let list = pool(4);
+        for worker in &list[..THIN as usize] {
+            store(&index, worker.url());
+        }
+        (0..2).for_each(|_| list[THIN as usize].increment_load());
+        engine.affinity().set_indexes(Arc::new(Events(index)));
+        let members = PublishedList::new(list);
+        let miss = |at: u32| {
+            let tokens: Vec<u32> = (4_096 * at..4_096 * at + 1_024).collect();
+            let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+            let mut asked = stated(u64::from(at), None);
+            hashes.write_to(&mut asked.facts);
+            served(&engine, &members, asked)
+        };
+        (0..16).map(miss).collect()
+    };
+
+    // As the binding's own, the profile sends every miss to the thin worker.
+    assert_eq!(sent(&as_own), [(Some(LIVE), THIN); 16]);
+    // As the canary behind the binding's own profile, the same.
+    assert_eq!(sent(&with_canary), [(Some(NEXT), THIN); 16]);
+    // The binding's own ruling slices none of them.
+    let live = sent(&shown);
+    let idle = |&(under, place): &(Option<u16>, u32)| under == Some(LIVE) && place != THIN;
+    assert!(live.iter().all(idle), "{live:?}");
+}
+
+/// A stage that the canary's profile alone names is asked for the requests
+/// the canary decides and for no other: its scope opens once for each of
+/// them, and a request the binding's own profile decides opens none.
+#[test]
+fn a_stage_of_the_canarys_profile_alone_is_asked_for_the_canarys_requests() {
+    let (engine, opened, _) = showing(20, false);
+    let list = list();
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut taken = 0;
+    for seed in 0..200 {
+        let decision = whole(&engine, &members, stated(seed, None));
+        let canary = drawn(seed, 20);
+        let under = if canary { NEXT } else { LIVE };
+        assert_eq!(decision.trace().made_under(), Some(under), "seed {seed}");
+        if canary {
+            assert_eq!(first(&decision), IDLE, "seed {seed}");
+        }
+        taken += u64::from(canary);
+        assert_eq!(opened.load(Ordering::Relaxed), taken, "seed {seed}");
+    }
+    assert!(taken > 0 && taken < 200, "{taken} of 200");
+}
+
+/// A request the canary takes under a standing veto its host states beside
+/// the rows is decided: the veto is written into the rows the canary's
+/// stage is shown, the stalled bit and the breaker bit under a hold, and
+/// no vetoed worker is handed. The engine declines a profile that shows
+/// its rows over a mask beside them, under `written-rows`. So it is under
+/// a document that matches by a fact of the request, where the engine
+/// asks the canary of the binding it finds: the rows of every request of
+/// the model are written, a request of the binding that names no canary
+/// among them.
+#[test]
+fn a_canary_that_shows_its_rows_decides_under_a_veto_stated_beside_them() {
+    let vetoed = Constraints {
+        stalled: &[1, 3],
+        held: &[3],
+        ..Constraints::default()
+    };
+    for sized_by in [false, true] {
+        let (engine, opened, seen) = showing(100, sized_by);
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let decided = |seed: u64, tokens: u32| {
+            let mut request = sized(seed, tokens);
+            request.constraints = vetoed;
+            whole(&engine, &members, request)
+        };
+        let free = |decision: &Decision| {
+            let pick = decision.pick().expect("a pick, not a decline");
+            pick.targets
+                .iter()
+                .all(|target| [0, 2].contains(&target.position))
+        };
+        for seed in 0..32 {
+            let taken = decided(seed, LONG);
+            assert_eq!(taken.trace().made_under(), Some(NEXT), "seed {seed}");
+            assert!(free(&taken), "seed {seed}: {taken:?}");
+            assert_eq!(*seen.lock(), [(1, false), (3, true)], "seed {seed}");
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 32);
+        if sized_by {
+            let left = decided(7, LONG - 1);
+            assert_eq!(left.trace().made_under(), Some(LIVE));
+            assert!(free(&left), "{left:?}");
+            assert_eq!(opened.load(Ordering::Relaxed), 32);
+        }
+    }
 }
