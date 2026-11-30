@@ -159,9 +159,49 @@ pub fn decide(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
+    decide_as::<false>(engine, pool, workers, live, facts, cx)
+}
+
+/// [`decide`] for a request whose binding's canary is asked where the
+/// decision finds the binding: under a document that matches by a fact of
+/// the request, several bindings take a model's requests, and one of them
+/// names a canary. The records are written as [`decide`] writes them. A
+/// draw is asked of a request the canary of its binding leaves
+/// ([`Engine::drawn_by_request`]): that draw is the binding's own
+/// profile's. Every other request is written whole and put to the engine's
+/// whole decision, which asks the canary of the binding it finds
+/// ([`Engine::decide_by_request`]). The word of a caller that reads the
+/// decision's first target alone ([`Live::first_alone`]) is stated for the
+/// binding's own profile, and that decision takes it back where the canary
+/// takes the request: a canary's decision is answered up to four targets.
+pub(crate) fn decide_by_request(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    decide_as::<true>(engine, pool, workers, live, facts, cx)
+}
+
+/// The body of [`decide`], and of [`decide_by_request`] under `ASKED`. The
+/// form is a parameter of the type, so [`decide`] holds no test of it.
+#[inline(always)]
+fn decide_as<const ASKED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     facts.now_micros = live.now_micros;
     let facts = &*facts;
-    let decide = |buffers: &mut Buffers| {
+    // The closure takes its captures by value, and each is a reference. A
+    // borrow of `cx` would be the address of this body's own copy of it:
+    // one more write a decision in each entry.
+    let decide = move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
             // A caller that reads the first target alone reads no best row
@@ -207,6 +247,8 @@ pub fn decide(
                 && pool.stands(workers, published_word()))
         {
             None
+        } else if ASKED {
+            engine.drawn_by_request(facts, &unsaid, pool.len())
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
@@ -235,7 +277,11 @@ pub fn decide(
             written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
             &written
         };
-        engine.decide(facts, &pool_facts, rows, cx, scratch)
+        if ASKED {
+            engine.decide_by_request(facts, &pool_facts, rows, cx, scratch)
+        } else {
+            engine.decide(facts, &pool_facts, rows, cx, scratch)
+        }
     };
     with_buffers(decide)
 }

@@ -693,6 +693,15 @@ const CELLS: &[Cell] = &[
         document: || preset("power_of_two"),
         ..Cell::PLAIN
     },
+    // The `power_of_two` cell behind a binding that asks a prompt's size
+    // and takes every turn: each turn's binding is found by its request.
+    // Under `--canary` that binding names the canary, which is asked of a
+    // request where the decision finds the request's binding.
+    Cell {
+        name: "power_of_two_by_size",
+        document: drawn_by_size,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "power_of_two_requests",
         document: two_by_requests,
@@ -785,6 +794,19 @@ fn by_size() -> PolicySpec {
     long.profile = Some("plain".to_owned());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
+    document
+}
+
+/// The `power_of_two_by_size` cell's document: the `power_of_two` preset
+/// whose binding takes the model's prompts under a million tokens, ahead
+/// of a copy of it that asks nothing. Every turn of the cell is shorter:
+/// the binding that asks takes each.
+fn drawn_by_size() -> PolicySpec {
+    let mut document = preset("power_of_two");
+    let rest = document.bindings[0].clone();
+    let sized = &mut document.bindings[0];
+    sized.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
+    document.bindings.push(rest);
     document
 }
 

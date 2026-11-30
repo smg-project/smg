@@ -359,7 +359,9 @@ pub(crate) struct PoolMembers {
     /// names a shadow or a canary, whose binding names no canary, and the
     /// document's word of that model's shadow ([`Self::second`]). The word
     /// of a model whose requests are named their holders by the request
-    /// stands in its place.
+    /// stands in its place, and so does the word of a model one of whose
+    /// bindings names a canary beside a request field
+    /// ([`Engine::SECOND_BY_REQUEST`]).
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     /// What a decision whose stages read affinity keeps of the list
     /// ([`Self::affinity`]): read at the list's first such decision, and by
@@ -460,16 +462,21 @@ impl PoolMembers {
     /// by phase, so a request of another phase asks the document each
     /// time.
     ///
-    /// The list keeps no word of a binding that names a canary: such a
-    /// request asks the document each time. So a word that stands says
-    /// "no canary" by standing, and a request under a document that names
-    /// none runs what it ran before a binding could name one.
+    /// The list keeps no word of the one binding that takes a model whole
+    /// and names a canary: such a request asks the document each time. So
+    /// a binding's word that stands says "no canary" by standing, and a
+    /// request under a document that names none runs what it ran before a
+    /// binding could name one. The one word a list keeps of a canary is a
+    /// model's, the second one below.
     ///
     /// Under a document a binding of which matches by a fact of the
     /// request, the word of a model whose requests are named their holders
     /// by the request stands in a shadow's place
     /// ([`Engine::list_word_at`]): each request of it then asks its own
-    /// word where a shadowed one is decided ([`with_shadow::decide`]).
+    /// word where a shadowed one is decided ([`with_shadow::decide`]). So
+    /// does the word of a model one of whose bindings names a canary
+    /// there ([`Engine::SECOND_BY_REQUEST`]): each request of it asks the
+    /// canary of its own binding.
     fn second<'a>(&self, spec: &'a AppliedSpec, model: &str, phase: Phase) -> Second<'a> {
         let find = || {
             let engine = spec.engine();
@@ -1383,7 +1390,7 @@ impl Loaded<'_, '_> {
     /// behind the live one ([`with_shadow::decide`]). What it said is
     /// written into `said`, for the caller to count behind its issue.
     /// Under a binding that names a canary, the canary's profile decides
-    /// the requests its draw takes ([`by_canary::decide`]). Under one that
+    /// the requests it takes ([`by_canary::decide`]). Under one that
     /// names both, the shadow decides behind the requests the canary
     /// leaves and behind none the canary decides. A document that names
     /// neither pays one test: its path holds nothing else of a shadow or a
@@ -1451,7 +1458,7 @@ impl Loaded<'_, '_> {
         if self.document.any_second {
             let (model, phase) = (request.facts.model, request.facts.phase);
             match members.second(&self.document.spec, model, phase) {
-                // The canary decides the requests its draw takes, and the
+                // The canary decides the requests it takes, and the
                 // binding's own profile every other, as under no canary. A
                 // request the canary decides asks no shadow: a shadow's
                 // answer is held against the binding's own profile's.

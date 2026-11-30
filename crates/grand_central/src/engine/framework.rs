@@ -85,6 +85,7 @@ mod vetoed;
 pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::{Canary, CanaryBy};
+use canary::{OWN, TAKEN};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
@@ -8249,10 +8250,12 @@ impl Engine {
     /// ([`Self::binding_position`]): that binding's shadow word
     /// ([`Self::shadow_at`]), and for a model whose requests are named
     /// their holders by the request ([`Self::names_by_request`]) the word
-    /// that says so ([`Self::BY_REQUEST`]). No one binding takes such a
-    /// model's every request, so the lookup of the model alone misses, and
-    /// the word is found on that miss: a model one binding takes whole
-    /// pays nothing for it.
+    /// that says so ([`Self::BY_REQUEST`]). A model one of whose bindings
+    /// names a canary beside a request field has a word of its own
+    /// ([`Self::SECOND_BY_REQUEST`]). No one binding takes such a model's
+    /// every request, so the lookup of the model alone misses, and the
+    /// word is found on that miss: a model one binding takes whole pays
+    /// nothing for it.
     #[cfg(feature = "in-process")]
     pub(crate) fn list_word_at(
         &self,
@@ -8731,7 +8734,7 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, false>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, OWN>(facts, pool, candidates, cx, scratch)
     }
 
     /// [`Self::decide`] for a request whose shadow will be asked
@@ -8755,7 +8758,7 @@ impl Engine {
         // No reading yet: one an earlier decision left is no word of this
         // request, which may answer before it reads its key.
         scratch.sessions_found.forget();
-        self.decide_as::<true, false>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<true, OWN>(facts, pool, candidates, cx, scratch)
     }
 
     /// Whether a draw over a pool of `rows` rows is asked only where its
@@ -8826,6 +8829,22 @@ impl Engine {
         pool: &PoolFacts<'_>,
         rows: usize,
     ) -> Option<Drawn> {
+        self.drawn_as::<false>(facts, pool, rows)
+    }
+
+    /// The body of [`Self::drawn_for`], and of [`Self::drawn_by_request`]
+    /// under `ASKED`: there the canary of the binding this lookup finds is
+    /// asked of the request, last, and a request it takes is no draw. The
+    /// form is a parameter of the type, so [`Self::drawn_for`] holds no
+    /// test of it.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn drawn_as<const ASKED: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<Drawn> {
         if rows < self.written_least || !facts.affinity.is_empty() {
             return None;
         }
@@ -8866,6 +8885,16 @@ impl Engine {
             && !(marks.turns()
                 && entry.placing == Assignment::Delegate
                 && self.row_tests[at].is_some())
+        {
+            return None;
+        }
+        // The draw is the binding's own profile's: a request its canary
+        // takes is decided by the canary's profile, over every record.
+        if ASKED
+            && entry
+                .canary
+                .as_ref()
+                .is_some_and(|canary| canary.takes(facts))
         {
             return None;
         }
@@ -9078,13 +9107,16 @@ impl Engine {
     }
 
     /// The body of the entries. `KEEPS` is the keeping entry's form.
-    /// `CANARY` is the form of the entry a binding's canary decides by
-    /// ([`Self::decide_by_canary`]): the decision runs under the canary's
-    /// profile and its placing, in the place of the binding's own. Each is
-    /// a parameter of the type, so no entry tests it. Always inlined: each
-    /// entry is this body.
+    /// `CANARY` says what the entry reads of its binding's canary. Under
+    /// [`OWN`] nothing: the binding's own profile decides. Under [`TAKEN`]
+    /// the decision runs under the canary's profile and its placing, in
+    /// the place of the binding's own ([`Self::decide_by_canary`]). Under
+    /// [`canary::ASKED`] it does so where the canary takes the request, asked here
+    /// of the binding this lookup found ([`Self::decide_by_request`]). Each
+    /// is a parameter of the type, so no entry tests it. Always inlined:
+    /// each entry is this body.
     #[inline(always)]
-    fn decide_as<const KEEPS: bool, const CANARY: bool>(
+    fn decide_as<const KEEPS: bool, const CANARY: u8>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -9130,7 +9162,22 @@ impl Engine {
         // A canary profile that reads no affinity column decides less the
         // rows named for the binding's own, which would turn its pick to a
         // draw.
-        let second = if CANARY { canary.as_ref() } else { None };
+        let second = match CANARY {
+            OWN => None,
+            TAKEN => canary.as_ref(),
+            _ => {
+                let taken = canary.as_ref().filter(|canary| canary.takes(facts));
+                // A canary's decision is named up to four targets. The
+                // word of a caller that reads the first alone was stated
+                // ahead of this ask, for the binding's own profile: it is
+                // taken back where the canary takes the request.
+                #[cfg(feature = "in-process")]
+                if taken.is_some() {
+                    scratch.first_alone(false);
+                }
+                taken
+            }
+        };
         let second = second.and_then(|canary| Some((canary, self.profiles.get(canary.at())?)));
         let unnamed;
         let (index, profile, placing, facts) = match second {
