@@ -617,13 +617,15 @@ impl Placement<'_> {
     /// - The frame did not leave, the controller refused the call, or its
     ///   decision placed nobody: the decode stands chosen again on both
     ///   ends, and its send books it.
-    /// - The frame left and no answer was read, or none of the answer's
-    ///   decodes holds: the side is given up, and what the answer issued
-    ///   is released by name. The send says nothing, and the controller
-    ///   counts no request on that worker. [`Self::decode_chosen`] answers
-    ///   `false` from here, and a second first half is refused. A session
-    ///   that ends under the call gives the side up too, though its frame
-    ///   may not have left: the link cannot say which.
+    /// - The frame left and no answer was read, none of the answer's
+    ///   decodes holds, or the answer is past its dispatch deadline at
+    ///   this half: the side is given up, and what the answer issued is
+    ///   released by name, a late answer's as abandoned. The send says
+    ///   nothing, and the controller counts no request on that worker.
+    ///   [`Self::decode_chosen`] answers `false` from here, and a second
+    ///   first half is refused. A session that ends under the call gives
+    ///   the side up too, though its frame may not have left: the link
+    ///   cannot say which.
     ///
     /// **The order** is [`Self::decode_again`]'s, for the two halves
     /// together: both stand between the prefill's send and its end. Where

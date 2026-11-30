@@ -1302,6 +1302,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///   Where none is admitted, the side the call issued is released by
     ///   name, which ends it in the controller's file: the side is given
     ///   up, and a send of the first decision's decode says nothing.
+    /// - A pick held past its side's dispatch deadline at `now` is not
+    ///   taken, whatever its targets hold: its controller ends such a
+    ///   side, and a send said from here would meet none. The side the
+    ///   call issued is released by name, as abandoned, and is given up
+    ///   the same way. The deadline is the one the client keeps
+    ///   ([`Leased::due`](crate::engine::Leased::due)): the span the
+    ///   answer states, counted from the instant the call's frame was
+    ///   written. Its test stands ahead of the targets' walk. A refusal
+    ///   and an answer that was lost hold no lease and pass the test by.
     /// - No answer read for a frame that left, or for one whose session
     ///   ended under the call: an issue may stand under a pick the host
     ///   never read, and a send would name a target of it. The side is
@@ -1321,7 +1330,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// # Errors
     ///
     /// The name the call is refused by where it is out of turn now. What
-    /// the answer issued is given back first, by name.
+    /// the answer issued is given back first, by name, as a failed commit
+    /// and at any age: the turn is read ahead of the deadline.
     pub(crate) fn decode_answered(
         &mut self,
         answer: DecodeAnswer,
@@ -1329,15 +1339,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         mut sendable: impl FnMut(&Target) -> bool,
     ) -> Result<bool, DecodeRefused> {
         self.set_out(false);
-        let give_back = |held: &Self, lease: LeaseId| {
-            let released = Said::Released(Some(Side::Decode), ReleaseReason::CommitFailed);
+        let give_back = |held: &Self, lease: LeaseId, reason: ReleaseReason| {
+            let released = Said::Released(Some(Side::Decode), reason);
             held.say(lease, Side::Decode, released, now);
         };
         let turn = self.decode_turn();
         let (Ok(()), Owed::Later { lease, decided }) = (turn, self.decode) else {
             if let DecodeAnswer::Picked(issued) = &answer {
                 if let Some(leased) = issued.lease {
-                    give_back(self, leased.lease.id);
+                    give_back(self, leased.lease.id, ReleaseReason::CommitFailed);
                 }
             }
             return turn.and(Err(DecodeRefused::NotChosen));
@@ -1352,6 +1362,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let Some((issued, leased)) = issued else {
             return Ok(false);
         };
+        // A pick held past its side's dispatch deadline is not taken: its
+        // controller ends such a side, and a send said from here would meet
+        // none. The side stands given up, and its release says why.
+        if leased.due <= now {
+            give_back(self, lease, ReleaseReason::Abandoned);
+            return Ok(false);
+        }
         let prefill = self.target.id;
         let pick = issued.decision.pick();
         let targets = pick.map_or(&[][..], |pick| pick.targets.as_slice());
@@ -1362,7 +1379,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let first = walked.as_ref().map_or(None, |first| *first);
         let taken = first.and_then(|index| Some((u8::try_from(index).ok()?, *targets.get(index)?)));
         let Some((index, target)) = taken else {
-            give_back(self, lease);
+            give_back(self, lease, ReleaseReason::CommitFailed);
             return match walked {
                 Ok(_) => Ok(false),
                 Err(panic) => resume_unwind(panic),
