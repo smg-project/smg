@@ -931,8 +931,9 @@ pub(super) fn millis(duration: Duration) -> u32 {
 /// own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered under a
 /// later term names a lease an earlier one minted. The decide call issues
 /// one kind of lease, a credit: on a single request's target, or on each
-/// side of a pair under one id.
-fn lease(lease: &Lease, left: Duration) -> proto::Lease {
+/// side of a pair under one id. A snapshot's row of a lease on file tells
+/// it by this too.
+pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     let side = match lease.side {
         Side::Single => proto::Side::Single,
         Side::Prefill => proto::Side::Prefill,

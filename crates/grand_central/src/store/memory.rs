@@ -47,9 +47,13 @@ use crate::{
 };
 
 mod blocks;
+#[cfg(feature = "controller")]
+mod on_file;
 mod turn;
 
 use blocks::{Blocks, Minted};
+#[cfg(feature = "controller")]
+pub(crate) use on_file::SideOnFile;
 pub use turn::{AtWork, Hand, LookOutcome};
 
 /// The host's wake: what the store calls to have its host read

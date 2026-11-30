@@ -1,7 +1,7 @@
 //! The operators' snapshot (design 5.1 and 8): the control scope's read of
 //! what this replica holds, a slice at a time, under the header every
-//! snapshot carries. This build serves four slices: the worker rows, their
-//! health, their load reports, and the spec's status.
+//! snapshot carries. This build serves five slices: the worker rows, their
+//! health, their load reports, the leases in flight, and the spec's status.
 //!
 //! **A slice asked for and not served is refused by its name, never
 //! answered empty.** An empty slice reads as a controller that holds
@@ -40,6 +40,17 @@
 //! verdicts. None of it is the log's. The day a standby serves the worker
 //! rows, these two slices do not ride along.
 //!
+//! **The leases slice tells each side in flight**: a side that is issued
+//! or dispatched, a row a side, so a pair's lease is two rows of one id. A
+//! side that is chosen, completed or released is not told. The rows come
+//! the longest on file first ([`MemoryStore::longest_on_file`]), and a cut
+//! keeps those. With models named, they are the sides on the workers that
+//! serve one.
+//!
+//! [`LEASE_ROWS`] rows and half a page's bytes bound the slice apart from
+//! the worker rows, so the answer fits a frame with both asked. The leases
+//! are this replica's own state too: no entry of the log carries a lease.
+//!
 //! The rows come by one of three roads ([`read`]). A cut kept at the log's
 //! last watched write is shared with no copy, as a watch's start shares it
 //! ([`Feed::rows_at_head`](super::watch_workers::Feed::rows_at_head)).
@@ -68,6 +79,14 @@
 //! takes that lock. The holder's entries are read under their lock, shared,
 //! for one object at a time: a row's writer waits for one object's read,
 //! and the readers of the entries, a list's columns among them, share it.
+//! **The leases slice alone takes a lock a decision takes**: the turn of
+//! each file of leases, one file at a time, for one pass over a bounded
+//! part of it. That file's deciding thread waits for the pass at its next
+//! issue, as does a session's frame that is applied in place, and nothing
+//! of another file waits. A file past the bound is read that far, the same
+//! part at each call: the call does not see the rest, and its answer says
+//! `truncated`. The call is an operator's: no timer, no watch and no
+//! health read asks the slice.
 //! **One snapshot is taken at a time, off the runtime's workers**
 //! ([`in_turn`]): one operator's copy is made at a time, and the take itself
 //! holds no thread a stream of the listener runs on. A watch's open and a
@@ -76,20 +95,27 @@
 //! No standby is restored from the answer: redacted, and cut where a bound
 //! bit, it names no place of the log.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use prost::encoding::message;
+use rustc_hash::FxHashSet;
 use smg_worker::load::state::LoadSnapshot;
 use tonic::Status;
 
-use super::{generations::Generations, watch_workers::Readers, wire};
+use super::{gateways::Gateways, generations::Generations, watch_workers::Readers, wire};
 use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},
-    engine::{records, view::SignalSource},
+    engine::{
+        records,
+        view::{SignalSource, WorkerId},
+    },
     load::load_row,
     plugins::grpc::view,
     service::proto::{self, snapshot_request::Slice},
-    store::{MemoryStore, WorkerRow},
+    store::{memory::SideOnFile, MemoryStore, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -119,12 +145,23 @@ const NO_SOURCE: &str =
 /// call past them is told to ask again.
 pub(crate) const SNAPSHOTS_WAITING: usize = 32;
 
+/// The lease rows one answer holds at most, whatever is asked. A row
+/// measures 346 bytes at its largest, with a gateway's name of 253 bytes
+/// and every number at its widest: 3,000 such rows are under
+/// [`LEASES_BYTES`].
+const LEASE_ROWS: usize = 3_000;
+
+/// The bytes the lease rows of one answer measure at most: half a page's.
+/// A page of worker rows with their health and their loads, the leases and
+/// the spec's status together stay under the 4 MiB of a frame.
+const LEASES_BYTES: usize = snapshot::PAGE_BYTES / 2;
+
 /// Whether this build serves `slice`: the worker rows, their health, their
-/// load reports and the spec's status.
+/// load reports, the leases in flight and the spec's status.
 const fn served(slice: Slice) -> bool {
     matches!(
         slice,
-        Slice::Workers | Slice::Health | Slice::Loads | Slice::Spec
+        Slice::Workers | Slice::Health | Slice::Loads | Slice::Leases | Slice::Spec
     )
 }
 
@@ -171,19 +208,28 @@ pub(crate) struct SnapshotQuery {
     workers: bool,
     health: bool,
     loads: bool,
+    leases: bool,
     spec: bool,
     rows: WorkerRowsQuery,
 }
 
-/// What the health and the loads slices read beside the rows: the worker
-/// objects, the store's standing vetoes and the load monitor's reports.
+/// What the health, the loads and the leases slices read beside the rows.
+/// They are the worker objects, the store's standing vetoes and its files
+/// of leases, the load monitor's reports and the present gateways' names.
 pub(crate) struct Held<'a> {
     pub(crate) objects: &'a Objects<Members>,
     pub(crate) store: &'a MemoryStore,
     pub(crate) loads: &'a LoadSnapshot,
+    pub(crate) gateways: &'a Gateways,
 }
 
 impl SnapshotQuery {
+    /// Whether the leases are asked by models: the take then reads every
+    /// row that serves one, for the set of their workers.
+    fn leases_by_models(&self) -> bool {
+        self.leases && !self.rows.models.is_empty()
+    }
+
     /// The refusal of the spec slice, by its name, where the controller was
     /// given no spec source (`bound` says whether it was). The handler
     /// reads it ahead of the turn, as it reads each rule of the request: a
@@ -239,6 +285,7 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
         workers: named & bit(Slice::Workers) != 0,
         health: named & bit(Slice::Health) != 0,
         loads: named & bit(Slice::Loads) != 0,
+        leases: named & bit(Slice::Leases) != 0,
         spec: named & bit(Slice::Spec) != 0,
         rows: WorkerRowsQuery {
             models: request.models,
@@ -259,7 +306,9 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
 /// would copy every row anyway, and a call let in while it runs shares the
 /// copy. Any other call that is alone with no watch open reads the rows it
 /// may tell and keeps nothing. Each read is the worker objects': their
-/// holder cuts it.
+/// holder cuts it. Where the leases are asked by models the lone read
+/// keeps to no limit: every row that serves a model is read, for the set
+/// of the leases' workers ([`serving`]).
 pub(crate) fn read(
     asked: &SnapshotQuery,
     readers: &Readers,
@@ -269,19 +318,27 @@ pub(crate) fn read(
     if let Some(cut) = readers.cut(every, objects, store) {
         return Rows::Shared(cut);
     }
-    let (rows, serving) = objects.rows_serving(store, &asked.rows.models, asked.rows.limit);
+    let limit = if asked.leases_by_models() {
+        usize::MAX
+    } else {
+        asked.rows.limit
+    };
+    let (rows, serving) = objects.rows_serving(store, &asked.rows.models, limit);
     Rows::Told(rows, serving)
 }
 
 /// The snapshot `asked` for, as this replica holds it at `now` under
-/// `term`: the header, then each slice asked. The rows are `read`'s, which
-/// is called once where the worker rows, their health or their loads are
-/// asked and never else: the three slices tell of one read. The spec slice
-/// of a controller with no spec source is refused ahead of the turn
-/// ([`SnapshotQuery::sourced`]), and the take keeps its own read of the source,
-/// before a row is copied. The header's generation is the spec slice's own
-/// where that slice is told: one read. The answer names no place of the
-/// log, no id table and no document: it is no base a standby starts from.
+/// `term`: the header, then each slice asked. The rows are `read`'s. It is
+/// called once where the worker rows, their health or their loads are
+/// asked, or the leases by models, and never else: the slices tell of one
+/// read. The leases are read first ([`lease_rows`]).
+///
+/// The spec slice of a controller with no spec source is refused ahead of
+/// the turn ([`SnapshotQuery::sourced`]), and the take keeps its own read
+/// of the source, before a row is copied. The header's generation is the
+/// spec slice's own where that slice is told: one read. The answer names
+/// no place of the log, no id table and no document: it is no base a
+/// standby starts from.
 pub(crate) fn taken(
     asked: &SnapshotQuery,
     term: u64,
@@ -299,10 +356,19 @@ pub(crate) fn taken(
     } else {
         None
     };
-    let (workers, health, loads, truncated) = if asked.workers || asked.health || asked.loads {
-        rows(asked, read(), held, now)
+    let of_workers = asked.workers || asked.health || asked.loads;
+    let read = (of_workers || asked.leases_by_models()).then(read);
+    // The leases' workers are read ahead of every turn of a file.
+    let told = read.as_ref().filter(|_| asked.leases_by_models());
+    let told = told.map(|read| serving(asked, read));
+    let (leases, cut) = if asked.leases {
+        lease_rows(asked, told.as_ref(), held, now)
     } else {
         Default::default()
+    };
+    let (workers, health, loads, truncated) = match read {
+        Some(read) if of_workers => rows(asked, read, held, now),
+        _ => Default::default(),
     };
     Ok(proto::Snapshot {
         term,
@@ -313,10 +379,83 @@ pub(crate) fn taken(
         workers,
         health,
         loads,
+        leases,
         spec,
-        truncated,
+        truncated: truncated || cut,
         ..proto::Snapshot::default()
     })
+}
+
+/// The workers that serve a model `asked` names, out of the rows one take
+/// read: the leases told are the sides on them. A shared cut holds every
+/// row, and a lone read told every row that serves one ([`read`]).
+fn serving(asked: &SnapshotQuery, read: &Rows) -> FxHashSet<WorkerId> {
+    match read {
+        Rows::Shared(cut) => {
+            let serving = cut.rows.iter().filter(|row| asked.rows.serves(row));
+            serving.map(|row| row.id).collect()
+        }
+        Rows::Told(rows, _) => rows.iter().map(|row| row.id).collect(),
+    }
+}
+
+/// The rows of the leases slice: the sides in flight on file, the longest
+/// on file first. They are the caller's limit of them and [`LEASE_ROWS`]
+/// at most, on the workers `told` where models are named. The rows stop
+/// short of [`LEASES_BYTES`] too, whatever a name measures. Whether a
+/// bound left a side out comes with them.
+///
+/// The files' turns are taken here and nowhere else in a take: each alone,
+/// for one pass ([`MemoryStore::longest_on_file`]). The names are read
+/// behind the last turn, a row at a time.
+fn lease_rows(
+    asked: &SnapshotQuery,
+    told: Option<&FxHashSet<WorkerId>>,
+    held: &Held<'_>,
+    now: Instant,
+) -> (Vec<proto::LeaseRow>, bool) {
+    let most = asked.rows.limit.min(LEASE_ROWS);
+    let (sides, mut cut) = held.store.longest_on_file(most, told);
+    let mut rows = Vec::with_capacity(sides.len());
+    let mut bytes = 0_usize;
+    for side in &sides {
+        let row = lease_row(side, held.gateways, now);
+        bytes = bytes.saturating_add(message::encoded_len(8, &row));
+        if bytes > LEASES_BYTES {
+            cut = true;
+            break;
+        }
+        rows.push(row);
+    }
+    (rows, cut)
+}
+
+/// A side in flight as the leases slice tells it at `now`. Its gateway is
+/// named by the subject the presence table holds, and by its fingerprint
+/// where the table holds no row of it. That form is no gateway's name,
+/// since a name holds no blank. The request is named by the fingerprint of
+/// its id, the most significant byte first: the store keeps no id in
+/// clear.
+///
+/// The age counts from the instant the side's lease was issued, a pair's
+/// decode side from its prefill's. A side that waits for its dispatch
+/// tells what is left of its dispatch deadline.
+fn lease_row(side: &SideOnFile, gateways: &Gateways, now: Instant) -> proto::LeaseRow {
+    let left = side.waits_until.map_or(Duration::ZERO, |deadline| {
+        deadline.saturating_duration_since(now)
+    });
+    let gateway_id = gateways
+        .subject(side.gateway)
+        .unwrap_or_else(|| format!("fingerprint {:016x}", side.gateway.0));
+    proto::LeaseRow {
+        lease: Some(wire::lease(&side.lease, left)),
+        gateway_id,
+        request_id: side.request.to_be_bytes().to_vec(),
+        worker_id: side.worker.0,
+        dp_rank: u32::from(side.dp_rank),
+        age_ms: wire::millis(now.saturating_duration_since(side.issued_at)),
+        dispatched: side.waits_until.is_none(),
+    }
 }
 
 /// What one take tells of the worker rows: the rows, their health, their

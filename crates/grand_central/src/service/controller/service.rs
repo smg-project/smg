@@ -585,6 +585,7 @@ impl Shared {
                 objects: &shared.objects,
                 store: &shared.store,
                 loads: &loads,
+                gateways: &shared.gateways,
             };
             snapshot::taken(
                 &asked,

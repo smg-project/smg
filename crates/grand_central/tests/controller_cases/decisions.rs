@@ -1,6 +1,7 @@
 //! A gateway's decide stream: which worker a present gateway is answered, a
 //! worker added over the wire, a frame held to the workers that meet its
-//! stated demand, and a dispatch that feeds a registered scorer.
+//! stated demand, and a dispatch that feeds a registered scorer. A
+//! decision's lease in the operators' snapshot too.
 
 use std::{
     io::Write,
@@ -1539,4 +1540,180 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
         asked.expect("the decisions within the case's patience");
         served.expect("a clean stop");
     }
+}
+
+/// A served decision's lease is told by the operators' snapshot, over the
+/// wire, while it is in flight. The row is under its gateway's name, on
+/// the worker the pick named, by the fingerprint of its request's id. It
+/// waits for its dispatch at first, and reads dispatched once the gateway
+/// said so.
+#[tokio::test]
+async fn a_served_decisions_lease_is_told_in_a_snapshot() {
+    use smg_grand_central::service::proto::{
+        snapshot_request::Slice, Dispatched, Side, SnapshotRequest,
+    };
+    const GATEWAY: &str = "gateway-s";
+    const MODEL: &str = "model-s";
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for name in ["gateway", "control"] {
+        controller
+            .identity_as_told(name)
+            .expect("a listener of the configuration");
+    }
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let key = "http://s.fleet:8000".to_owned();
+    let stated = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        max_running: Some(256),
+        ..WorkerFacts::default()
+    };
+    let worker = ready(&holder, &store, stated).expect("a ready worker");
+    let mut document = PolicySpec::preset("random").expect("a preset of this build");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    store.apply(spec).expect("above the unbound start");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let gateway = addresses
+            .of(Scope::Gateway)
+            .expect("every scope is mounted");
+        let control = addresses
+            .of(Scope::Control)
+            .expect("every scope is mounted");
+        let mut client = GrandCentralClient::connect(format!("http://{gateway}"))
+            .await
+            .expect("the listener accepts");
+        let mut operator = GrandCentralClient::connect(format!("http://{control}"))
+            .await
+            .expect("the listener accepts");
+        let (frames, sent) = mpsc::channel(4);
+        let mut session = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("the stream opens")
+            .into_inner();
+        let hello = Hello {
+            gateway_id: GATEWAY.to_owned(),
+            protocol_min: 1,
+            protocol_max: 1,
+            ..Hello::default()
+        };
+        frames
+            .send(GatewayFrame {
+                frame: Some(gateway_frame::Frame::Hello(hello)),
+                ..GatewayFrame::default()
+            })
+            .await
+            .expect("the stream takes the Hello");
+        let answer = timeout(PATIENCE, session.message())
+            .await
+            .expect("a Welcome within the case's patience")
+            .expect("a frame, not a status")
+            .expect("a frame, not the stream's end");
+        assert!(
+            matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+            "a Welcome answers a Hello: {answer:?}"
+        );
+        let (requests, sent) = mpsc::channel(4);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("a present gateway's stream opens")
+            .into_inner();
+        requests
+            .send(DecideRequest {
+                request_id: b"request-s".to_vec(),
+                facts: Some(RequestFacts {
+                    model: MODEL.to_owned(),
+                    budget_micros: 5_000_000,
+                    ..RequestFacts::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("the stream takes the request");
+        let answer = timeout(PATIENCE, answers.message())
+            .await
+            .expect("an answer within the case's patience")
+            .expect("an answer, not a status")
+            .expect("an answer, not the stream's end");
+        let Some(decide_answer::Answer::Decision(decided)) = answer.answer else {
+            panic!("a decision answers the request: {answer:?}");
+        };
+        let lease_id = decided.leases[0].id;
+
+        let asked = SnapshotRequest {
+            slices: vec![Slice::Leases.into()],
+            ..SnapshotRequest::default()
+        };
+        let mut told = async || {
+            let answer = operator
+                .get_snapshot(stating(Some("operator"), asked.clone()))
+                .await;
+            answer.expect("the snapshot is served").into_inner()
+        };
+        let waiting = told().await;
+        let [row] = waiting.leases.as_slice() else {
+            panic!("one lease row: {waiting:?}");
+        };
+        assert_eq!(
+            (row.gateway_id.as_str(), row.worker_id, row.dispatched),
+            (GATEWAY, worker.0, false),
+            "{row:?}"
+        );
+        assert_eq!(row.request_id, fingerprint(b"request-s").to_be_bytes());
+        let lease = row.lease.as_ref().expect("the side's lease");
+        assert_eq!(
+            (lease.id, lease.side(), lease.term),
+            (lease_id, Side::Single, 1),
+            "{row:?}"
+        );
+        assert!(lease.dispatch_ttl_ms > 0, "it waits for its dispatch");
+
+        frames
+            .send(GatewayFrame {
+                seq: 1,
+                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
+                    lease_id,
+                    side: Side::Single.into(),
+                    ..Dispatched::default()
+                })),
+                ..GatewayFrame::default()
+            })
+            .await
+            .expect("the stream takes the dispatch");
+        let started = Instant::now();
+        loop {
+            let answer = told().await;
+            let [row] = answer.leases.as_slice() else {
+                panic!("one lease row: {answer:?}");
+            };
+            if row.dispatched {
+                let left = row.lease.as_ref().map(|lease| lease.dispatch_ttl_ms);
+                assert_eq!(left, Some(0), "a dispatched side waits no more");
+                break;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the dispatch is applied inside the patience: {answer:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
 }
