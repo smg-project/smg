@@ -20,8 +20,10 @@
 //! reason: a client left, a timeout fired or an error path returned
 //! early. It gives the lease up as abandoned
 //! ([`ReleaseReason::Abandoned`]), the word for a lease that ends before
-//! a dispatch with no cause given. A host that knows its client left
-//! says so before it lets the handle go.
+//! a dispatch with no cause given. The handle says that word for one
+//! cause it knows too: a decode call's pick held past its side's dispatch
+//! deadline, which its controller ends under the same word. A host that
+//! knows its client left says so before it lets the handle go.
 //!
 //! **After a dispatch** a lease lives until its completion. A client that
 //! leaves then is a completion of class cancelled
@@ -59,13 +61,16 @@
 //! the host can call [`DecisionGuard::decide_decode`] for a fresh pick or send
 //! a decode from the first pick. A decode still chosen leaves with its prefill.
 //! That holds for a handle over a door in process. A handle asked over a link
-//! sends the field as false, and the controller issues both sides at the
-//! first ask. The placing call's own frame states the field over a link
-//! (`InProcess::place_asked`), and the decode is booked at its send. That
-//! decode is asked again over the link in two halves
-//! (`Placement::decode_asked`, then `decode_placed`).
+//! states the field in its frame over a session of protocol 2 or later
+//! (`DecisionGuard::asked`), as the placing call's own frame does
+//! (`InProcess::place_asked`): the controller issues the prefill alone, and
+//! the decode is booked at its send. Over a session of protocol 1 the frame
+//! states none, and the controller issues both sides at the first ask.
+//! A decode is asked again over a link by the placing call alone, in two
+//! halves (`Placement::decode_asked`, then `decode_placed`).
 //! [`DecisionGuard::decide_decode`] is the engine's own call, and answers a
-//! handle over a link that the side was not chosen.
+//! handle over a link that the side was not chosen: a handle its host asked
+//! by itself asks no decode again.
 
 #[cfg(feature = "in-process")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -401,8 +406,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// ([`Self::released_decode`]) (the decode stands), a prefill not yet
     /// dispatched (the prefill is not held), and a pair whose two sides
     /// are owed nothing (a lease that is gone). A handle over a link is
-    /// refused by those names too. Past them it is refused as not chosen:
-    /// its decode is asked again over the link (`Placement::decode_asked`).
+    /// refused by those names too. Past them it is refused as not chosen,
+    /// whatever its decode stands as. A decode is asked again over a link
+    /// by the placing call (`Placement::decode_asked`), and by no call of
+    /// a handle its host asked by itself (`DecisionGuard::asked`).
     pub fn decide_decode<'r>(
         &mut self,
         request: &Request<'r>,
@@ -604,9 +611,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// for every other handle.
     ///
     /// A handle over a link answers the same of a decode its controller
-    /// issued the prefill alone for: nothing is booked for that decode
-    /// until its send. A decode call over the link may pick it again, and
-    /// `false` is answered between that call's two halves.
+    /// issued the prefill alone for, behind the placing call's frame or the
+    /// handle's own ask (`DecisionGuard::asked`): nothing is booked for that
+    /// decode until its send. The placing call's decode call may pick it
+    /// again over the link, and `false` is answered between that call's
+    /// two halves. A handle its host asked by itself asks no decode again.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         // A side a decode call over a link took out is nobody's to ask.
@@ -977,6 +986,29 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A linked target names its worker and rank. Its position in the
     /// controller's candidate slice stays with the controller.
     ///
+    /// A request that states a later decode
+    /// ([`Constraints::decode_later`](crate::engine::view::Constraints::decode_later))
+    /// states it in its frame (`DecideRequest.decode_later`) over a session
+    /// whose welcome chose protocol 2, or a later version the link's hello
+    /// offered. The controller then issues the prefill's lease alone. The
+    /// handle's decode stands chosen ([`Self::decode_chosen`]), its send
+    /// books it ([`Self::dispatched_decode`]), and a decode never sent
+    /// leaves with its prefill under no word. Over a session of protocol 1
+    /// the frame states none, and a controller that predates the word reads
+    /// none: either issues both sides, and the handle holds them as issued.
+    /// [`Self::decode_chosen`] tells the two answers apart, and not which
+    /// of the two causes brought the second. The link tests no word of a
+    /// later decode under the lock its frame is queued under, since the
+    /// answer is read for either shape.
+    ///
+    /// The word is the host's own to state. A single request that states
+    /// it is held as a single. An encode request that states it is
+    /// declined under `decode-later` where its decode is held to images or
+    /// a part of its demand is left to its encoders ([`Self::asked_encode`]),
+    /// as the door in process declines it: its host asks it again with no
+    /// such word. A handle asks no decode again over its link:
+    /// [`Self::decide_decode`] is the engine's own call.
+    ///
     /// # Errors
     ///
     /// [`DecisionUnavailable`] if the link has no answer or the handle cannot
@@ -1007,11 +1039,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// offer.
     ///
     /// A shed keeps the stage of the demand that left nobody
-    /// (`Shed::emptied_by`), as the door in process names it, and the
-    /// engine's two own names: of a request no binding takes (`binding`),
-    /// and of a request whose named worker cannot take it
-    /// (`target-worker`). Any other stage of a controller's shed reads
-    /// `controller`. So do the encode pass's own stages, which name the
+    /// (`Shed::emptied_by`), as the door in process names it, and three
+    /// names of the engine's own: of a request no binding takes
+    /// (`binding`), of a request whose named worker cannot take it
+    /// (`target-worker`), and of an encode request whose later decode is
+    /// declined (`decode-later`). Any other stage of a controller's shed
+    /// reads `controller`. So do the encode pass's own stages, which name the
     /// shed of an encode request whose demand no encoder meets. `wires`
     /// and `vision` also name the controller's own shed of a gateway's
     /// reach and of an encode request's media, as they do in process.
@@ -1089,10 +1122,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
     ) -> Result<Self, DecisionUnavailable> {
         Self::sendable(link, request)?;
-        Self::answered(link, wire::request(request, named), now, budget, |_, _| {
-            Ok(())
-        })
-        .await
+        let (mut asked, left_out) = wire::request(request, named);
+        asked.decode_later = link.states_later(request.constraints.decode_later);
+        Self::answered(link, (asked, left_out), now, budget, |_, _| Ok(())).await
     }
 
     /// [`Self::asked`] for an encode request, its pair's one request: the
@@ -1110,6 +1142,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A ring lent for the items ([`EncodeItems::ring`]) does not cross:
     /// a frame states none, as it states none of the request's own, and
     /// the controller places each key by the ring its own stage keeps.
+    ///
+    /// A request that states a later decode states it as [`Self::asked`]
+    /// does. Its controller declines it under `decode-later` where its
+    /// decode is held to the ones that take images, or where it leaves a
+    /// part of its hard demand to its encoders: a decode asked again takes
+    /// no items. The handle keeps that name, and holds no lease.
     ///
     /// # Errors
     ///
@@ -1134,11 +1172,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 "facts.phase",
             )));
         }
-        let asked = wire::encode_request(request, items);
+        let (mut asked, left_out) = wire::encode_request(request, items);
+        asked.decode_later = link.states_later(request.constraints.decode_later);
         let beside = |told: Option<&proto::EncodePlaced>, decision: &Decision| {
             wire::placed(told, decision, &items, placed)
         };
-        Self::answered(link, asked, now, budget, beside).await
+        Self::answered(link, (asked, left_out), now, budget, beside).await
     }
 
     /// What a handle refuses of a request before anything is sent: a

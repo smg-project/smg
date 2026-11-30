@@ -207,6 +207,23 @@ impl Link {
         Arc::clone(&self.shared.state.lock().welcome)
     }
 
+    /// Whether a frame asked over this link states the later decode its
+    /// request states (`DecideRequest.decode_later`); `later` is the
+    /// request's own word. The two words of a later decode are older than
+    /// protocol 2, and a controller of protocol 1 may predate them. So the
+    /// frame states the word over a session whose welcome chose protocol 2
+    /// or a later version the hello offered. The request's word is read
+    /// first: a request that states no later decode takes no lock of the
+    /// link here.
+    ///
+    /// The session can change between this read and the send, and the link
+    /// tests no word of a later decode under the lock its frame is queued
+    /// under. It need not. A controller that predates the word issues both
+    /// sides, and the answer is read for either shape.
+    pub(crate) fn states_later(&self, later: bool) -> bool {
+        later && reads_demands(self.shared.state.lock().welcome.protocol)
+    }
+
     /// Whether a session and its decide stream stand.
     pub fn stands(&self) -> bool {
         self.shared.stands()

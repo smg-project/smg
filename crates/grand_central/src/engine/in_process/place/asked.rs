@@ -426,15 +426,9 @@ fn frame<G: Generation>(
     match decode_of {
         // A decode call names its lease, and states no later decode.
         Some(lease) => asked.decode_of = Some(lease.0),
-        // The two words of a later decode are older than protocol 2, and a
-        // controller of protocol 1 may predate them: a pair asks its decode
-        // later where a demand is stated, over protocol 2 or a later one.
-        // The welcome is read behind the request's own word: a frame that
-        // states no later decode takes no lock of the link for it.
-        None => {
-            asked.decode_later =
-                stated.constraints.decode_later && reads_demands(link.welcome().protocol);
-        }
+        // A pair asks its decode later where the link's frames state the
+        // word: the rule is the link's, and a handle's own ask goes by it.
+        None => asked.decode_later = link.states_later(stated.constraints.decode_later),
     }
     Ok((asked, left_out))
 }

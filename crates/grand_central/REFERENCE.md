@@ -82,7 +82,7 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 
 ## What is not built yet
 
-- A later decode stated by a guard asked over a link (`DecisionGuard::asked`). Such a guard's frame drops the word, and its controller issues both sides.
+- A decode asked again by a guard its host asked over a link (`DecisionGuard::asked`). Such a guard states its later decode and sends the decode its answer named. It asks no other: `decide_decode` refuses a handle over a link, and the decode call's two halves are the placing call's.
 - A choice by the media a worker can process, outside `epd`. No built-in filter reads it.
 - A binding that matches on labels (`match.labels`). The field is in the schema. A document that sets it is refused. An empty list sets nothing.
 - A binding that matches on a fact of the request, beside seven things. The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`. A document that states one is refused where a binding of it states a plan of several sides, a sessions rule, a routing key, a shadow or `override: allowed`. It is refused too where a profile of it reads a hash ring (`consistent-hash`). Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`), and a second one is refused. Each refusal names the path of what stands beside the field.
