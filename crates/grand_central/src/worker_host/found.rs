@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use smg_worker::{
     identity::basic::Worker,
     pd::pairing::PAIRING_PROTOCOL_LABEL,
-    worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
+    worker::{ConnectionMode, ConstrainedDecoding, HealthCheckConfig, WorkerSpec},
 };
 
 use super::{membership_writer::Over, object::role};
@@ -151,8 +151,11 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
 /// row's object takes it back into its own field.
 pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
-/// The labels a row takes of a worker: the worker's own, and among them the
-/// two pairing facts its spec may hold, its operator's pairing protocol and
+/// The labels a row takes of a worker: the worker's own, and among them
+/// three facts its spec may hold. One is its policy for constrained
+/// decoding, under the label a worker reads where its spec states none
+/// ([`ConstrainedDecoding::LABEL`]). The others are its
+/// two pairing facts, its operator's pairing protocol and
 /// its KV connector, each under the label a worker's pairing facts read it
 /// from. A worker reads its spec ahead of that label, so the spec's value
 /// stands over a label of the name, and a blank protocol on the spec, which
@@ -174,6 +177,13 @@ fn labels(spec: &WorkerSpec) -> BTreeMap<String, String> {
             labels.insert(PAIRING_PROTOCOL_LABEL.to_owned(), protocol.to_owned());
         }
         None => {}
+    }
+    // The spec's policy stands over a label of the name, as a worker reads
+    // the two. The object a holder builds of the row holds the label alone,
+    // and is read through a grammar when this worker is.
+    if let Some(policy) = spec.constrained_decoding {
+        let named = policy.as_label().to_owned();
+        labels.insert(ConstrainedDecoding::LABEL.to_owned(), named);
     }
     if let Some(connector) = spec.kv_connector.as_deref().filter(|name| !name.is_empty()) {
         labels.insert(KV_CONNECTOR_LABEL.to_owned(), connector.to_owned());
