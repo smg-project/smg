@@ -235,7 +235,7 @@ to 8 cores, over the five paths ((max - min) / median of the per-side repeats):
 |---|---|---|
 | user instructions per request | 0.08 - 0.17 % | the judgement; 2 % is a change |
 | allocation calls per request | 0.08 - 0.22 % | the judgement; 2 % is a change (the tools path's per-process modes stay under it) |
-| KiB requested per request | 0.01 - 0.02 % | the judgement; 2 % is a change |
+| KiB requested per request | 0.00 - 0.12 % | the judgement; 2 % is a change |
 | anonymous RSS after the window | 0.0 - 5.7 % (the pull-request job's cell: 4,000 requests, three paths; 95 of 96 per-side samples, one at 10.4 %) | 10 % is a change |
 | RSS after the window, whole | 1.3 - 2.6 % with both files cached alike; it carries the file part | report only |
 | file-backed RSS after the window | follows the page cache of the measured file and where the linker put the code that runs | report only |

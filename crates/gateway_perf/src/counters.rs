@@ -288,8 +288,9 @@ struct ClassRow {
 /// life (tcache hits included) and the bytes requested, summed as size class x
 /// requests over the merged arena's `bins:` and `large:` tables. The text form, because
 /// the JSON form carries no request count for a large size class. An object with
-/// `error` when the log holds none, or a print without its end line (a gateway killed
-/// while it printed: a table cut short would read low).
+/// `error` when the log holds none, a print without its end line (a gateway killed
+/// while it printed) or a table whose rows do not sum to its summary row (a table that
+/// ended at a line this reader cannot parse): each would read low.
 pub fn parse_jemalloc(log: &str) -> Value {
     let Some((_, stats)) = log.rsplit_once(JEMALLOC_BEGIN) else {
         return json!({"error": "no jemalloc statistics in the gateway log"});
@@ -304,6 +305,14 @@ pub fn parse_jemalloc(log: &str) -> Value {
     let requests = |rows: &[ClassRow]| rows.iter().map(|r| r.nrequests).sum::<u64>();
     let calls = |rows: &[ClassRow]| rows.iter().map(|r| r.nmalloc).sum::<u64>();
     let bytes = |rows: &[ClassRow]| rows.iter().map(|r| r.size * r.nrequests).sum::<u64>();
+    let whole = |name: &str, rows: &[ClassRow]| {
+        class_totals(stats, name) == Some((calls(rows), requests(rows)))
+    };
+    if !whole("small:", &small) || !whole("large:", &large) {
+        return json!({
+            "error": "jemalloc statistics unreadable: a table does not sum to its summary row"
+        });
+    }
     json!({
         "nrequests": requests(&small) + requests(&large),
         "small_nrequests": requests(&small),
@@ -348,6 +357,27 @@ fn class_rows(stats: &str, name: &str) -> Option<Vec<ClassRow>> {
         });
     }
     Some(rows)
+}
+
+/// The allocations and the requests of the merged arena's summary row `name` (`small:`
+/// or `large:`, under the header row `allocated nmalloc (#/sec) ndalloc (#/sec)
+/// nrequests ..` above the tables), the columns found by the header's names. jemalloc
+/// sums both over the size classes of the row's table, so the rows of a table read
+/// whole sum to them. None without the row.
+fn class_totals(stats: &str, name: &str) -> Option<(u64, u64)> {
+    let mut lines = stats
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>());
+    let header = lines
+        .by_ref()
+        .find(|cells| cells.first() == Some(&"allocated"))?;
+    let row = lines.find(|cells| cells.first() == Some(&name))?;
+    // the row's first cell is its name: a column stands one cell behind its header cell
+    let number = |key: &str| {
+        let column = header.iter().position(|cell| *cell == key)?;
+        row.get(column + 1)?.parse::<u64>().ok()
+    };
+    Some((number("nmalloc")?, number("nrequests")?))
 }
 
 /// The byte count behind `key` on the summary line of the text statistics
