@@ -652,6 +652,10 @@ The engine keeps the names it refuses under. The registry takes a host's stage o
 the check refuses a document that names it. A stage answers the name it is registered under at
 every build, or the check refuses the document that names it.
 
+The table can also carry the program's own judge of a document (`StageRegistry::judged_by`). The
+check asks the judge first, at every door that validates over the table, and answers a refusal of
+the judge's as its own. A judge builds no stage.
+
 **[built]** One default method is shown, `balances_load_against_affinity`: a scorer of a program's
 own that weighs load against affinity must answer it, because a pair's lift rests on it. A scorer
 that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds

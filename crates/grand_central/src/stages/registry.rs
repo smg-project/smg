@@ -42,7 +42,7 @@ use serde_json::{Map, Value};
 #[cfg(any(feature = "wasm", feature = "controller"))]
 use crate::plugins::shared::{BuildHold, Loaded};
 use crate::{
-    document::spec::{Needs, PluginFailure, SpecError, SCORERS},
+    document::spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
     engine::{
         decision::KEPT,
         framework::{Filter, Picker, Scorer},
@@ -416,6 +416,10 @@ pub enum StageRegistryError {
 /// table, or over one table of the host's own as it stood at both
 /// validations. A host that builds its table anew for each document keeps
 /// nothing.
+///
+/// A host can hand the catalog a judge of its own ([`Self::judged_by`]):
+/// the validator asks it of every document, ahead of its own checks. A
+/// judge builds no stage and moves nothing of the keep.
 pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
@@ -439,6 +443,9 @@ pub struct StageRegistry {
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// The host's own judge of a document, where it handed one
+    /// ([`Self::judged_by`]).
+    judge: Option<Judge>,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
     /// adds. Two tables under one number build the same stage under each
@@ -446,6 +453,9 @@ pub struct StageRegistry {
     /// ([`Engine::keep_from`](crate::engine::Engine::keep_from)).
     pub(crate) own: u64,
 }
+
+/// A host's own judge of a document ([`StageRegistry::judged_by`]).
+type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
 
 /// The number the next table that takes a stage of a host's own goes under.
 static OWN_TABLES: AtomicU64 = AtomicU64::new(1);
@@ -490,6 +500,7 @@ impl StageRegistry {
             states_priorities: false,
             lifecycle: true,
             names_profiles: false,
+            judge: None,
             own: 0,
         }
     }
@@ -538,6 +549,47 @@ impl StageRegistry {
     /// Whether the host states each request's priority band.
     pub(crate) fn states_priorities(&self) -> bool {
         self.states_priorities
+    }
+
+    /// The catalog of a host that judges a document itself, ahead of the
+    /// validator's own checks. `judge` refuses a document for a reason of
+    /// the host's own: a field no request of that host can hold, or one
+    /// its settings leave out. A later call replaces the judge.
+    ///
+    /// The validator asks the judge first, at every door that validates
+    /// over this catalog, and answers a refusal as it answers its own. The
+    /// doors are a start and a relabel ([`PolicySpec::validate_in`]), the
+    /// operator door's apply, enforce, dry run and roll back, a record's
+    /// entry, the dry run of a host with no store, and a document a
+    /// controller pushes. At each one the refusal is in the judge's words
+    /// and the document in force stays.
+    ///
+    /// What a judge may assume: the document is as it was read, and nothing
+    /// of it is checked yet. The judge is asked on any thread and more than
+    /// once a document: of the standing document again, of a record and of
+    /// a rollback too. It reads the document against its host's settings.
+    /// It waits for nothing and takes no lock a request holds. A judge that
+    /// panics is held where a door holds a document's fault, as a stage's
+    /// check that panics is.
+    ///
+    /// A judge builds no stage, so the table keeps its number: an engine
+    /// keeps a profile's stages from one document to the next over a
+    /// judged table as over that table with no judge. No request reads the
+    /// catalog, and a table with no judge pays one test a validation.
+    #[must_use]
+    pub fn judged_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        self.judge = Some(Box::new(judge));
+        self
+    }
+
+    /// The host's own word on `document`, where the catalog holds a judge:
+    /// the validator's first question. A table that was handed no judge
+    /// takes every document here.
+    pub(crate) fn judged(&self, document: &PolicySpec) -> Result<(), SpecError> {
+        self.judge.as_ref().map_or(Ok(()), |judge| judge(document))
     }
 
     /// The table with one more stage of a host's own: under a number of
@@ -889,6 +941,7 @@ impl fmt::Debug for StageRegistry {
             .field("states_priorities", &self.states_priorities)
             .field("lifecycle", &self.lifecycle)
             .field("names_profiles", &self.names_profiles)
+            .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()
     }

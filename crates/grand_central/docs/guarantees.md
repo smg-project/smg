@@ -244,6 +244,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `apply` takes the host's spec as bytes, YAML or JSON. It checks the spec over the host's catalog and denied headers, and runs it.
 - A changed spec that leaves `generation` out runs as the next generation, by the rule of [Generation numbers](#generation-numbers). One that states a higher number runs under that number.
 - `dry_run` checks a spec and applies nothing.
+- A catalog can carry the host's own judge of a spec (`StageRegistry::judged_by`). Both calls ask it ahead of the check, and refuse in its words what it refuses. [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
 - A refused apply counts once in `apply_counts`, and a dry run counts nothing.
 - `document::operator::MAX_DOCUMENT_BYTES` is the 128 KiB bound, and `Format::named` reads `yaml` or `json`.
 - `standing` reads the generation that runs, and `apply_counts` the applies. `status` can read that generation too.
@@ -359,6 +360,7 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 
 - The keep stands between two specs validated over the stock stage table. It also stands over one `StageRegistry` of the host's own as it stood at both validations.
 - A host that builds its table anew for each spec keeps nothing.
+- A host's judge on a table (`StageRegistry::judged_by`) builds no stage. The keep stands over a judged table as over the same table with no judge.
 - A stage that a validation built for a kept profile is let go at the call.
 
 ### A replaced spec

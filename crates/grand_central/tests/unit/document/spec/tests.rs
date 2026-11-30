@@ -3020,6 +3020,56 @@ fn a_tenant_and_a_priority_band_are_matched_under_a_host_that_states_them() {
     }
 }
 
+/// A catalog's judge is the validator's first question
+/// ([`StageRegistry::judged_by`]). Its refusal is answered in its own
+/// words, ahead of every check of the document's content: of a document
+/// the validator takes over the same table with no judge, and of that
+/// document under a version this build does not read. A document the
+/// judge takes is the validator's, to take or to refuse in its own words.
+/// The stock table judges nothing, and a later judge replaces the one
+/// before.
+#[test]
+fn a_hosts_judge_is_asked_ahead_of_every_check_of_the_content() {
+    fn refusal() -> SpecError {
+        SpecError::BadField {
+            path: "bindings[0].match.tenant".to_owned(),
+            value: "acme".to_owned(),
+            reason: "a tenant any request of this host has",
+        }
+    }
+    // A host that refuses every document that matches by a tenant.
+    let by_tenant = |document: &PolicySpec| {
+        let mut matchers = document.bindings.iter().map(|binding| &binding.matcher);
+        if matchers.any(|matcher| matcher.tenant.is_some()) {
+            return Err(refusal());
+        }
+        Ok(())
+    };
+    let stating = || StageRegistry::builtin().stating_tenants();
+    let unread = |document: &PolicySpec| {
+        let mut unread = document.clone();
+        unread.api_version = "smg.policy/v0".to_owned();
+        unread
+    };
+    let version = Some(SpecError::ApiVersion("smg.policy/v0".to_owned()));
+    let named = spec_with_binding(r#"{"match":{"tenant":"acme"},"profile":"p"}"#);
+    let plain = spec_with_binding(r#"{"match":{"model":"m"},"profile":"p"}"#);
+
+    let judged = stating().judged_by(by_tenant);
+    assert!(named.validate_in(&stating(), &[]).is_ok());
+    assert_eq!(named.validate_in(&judged, &[]).err(), Some(refusal()));
+    assert_eq!(
+        unread(&named).validate_in(&judged, &[]).err(),
+        Some(refusal())
+    );
+    assert!(plain.validate_in(&judged, &[]).is_ok());
+    assert_eq!(unread(&plain).validate_in(&judged, &[]).err(), version);
+    // No judge, and a judge handed behind another.
+    assert_eq!(unread(&named).validate_in(&stating(), &[]).err(), version);
+    let replaced = judged.judged_by(|_| Ok(()));
+    assert!(named.validate_in(&replaced, &[]).is_ok());
+}
+
 /// A binding's overload block names no number. Either one is refused by
 /// its path, with the block switched on, switched off or left as it
 /// stands, at the crate's own number too, and the refusal says where a

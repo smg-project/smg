@@ -994,6 +994,47 @@ fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     );
 }
 
+/// A host's judge on the door's catalog ([`StageRegistry::judged_by`]) is
+/// asked ahead of the validator by an apply and by a dry run: each
+/// refuses a document the judge refuses, in the judge's words. The apply
+/// counts its refusal once, the dry run counts nothing, and the running
+/// generation stays. A document the judge takes runs.
+#[test]
+fn a_hosts_judge_refuses_at_an_apply_and_at_a_dry_run_in_its_words() {
+    fn refusal() -> SpecError {
+        SpecError::BadField {
+            path: "profiles.default.pick".to_owned(),
+            value: "random".to_owned(),
+            reason: "a picker this host runs",
+        }
+    }
+    // A host that runs no picker at random.
+    let judge = |document: &PolicySpec| {
+        let mut profiles = document.profiles.values();
+        if profiles.any(|profile| profile.pick == "random".into()) {
+            return Err(refusal());
+        }
+        Ok(())
+    };
+    let store = Arc::new(MemoryStore::new());
+    let judged = Arc::new(StageRegistry::builtin().judged_by(judge));
+    let generations = DocumentManager::new(Arc::clone(&store), judged, Vec::new());
+    assert_eq!(
+        yaml(&generations, LEAST_LOAD),
+        Ok(ApplyOutcome::Generation(1))
+    );
+    let running = standing(&store);
+
+    let refused = SpecRejected::Invalid(refusal());
+    assert_eq!(yaml(&generations, RANDOM), Err(refused));
+    assert_eq!(generations.apply_counts(), applied(1, 1));
+    let dry = generations.dry_run("", RANDOM.as_bytes(), Format::Yaml);
+    let refused = Some(SpecRejected::Invalid(refusal()));
+    assert_eq!(dry.expect("no guard").would_run.err(), refused);
+    assert_eq!(generations.apply_counts(), applied(1, 1));
+    assert_eq!(standing(&store), running);
+}
+
 /// A dry run refuses what an apply would, by the same name: a changed
 /// document under the standing line, a line under the standing one (the
 /// refusal of the store's entry, in its words), a document the validator
