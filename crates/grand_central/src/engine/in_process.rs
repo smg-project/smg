@@ -1612,9 +1612,10 @@ impl DecisionEngine for InProcess {
         };
         // A word of a decision made under an earlier document goes to the
         // stages that stood when its lease was issued, and to no stage
-        // built since. Its dispatch is counted by every count of sends in
-        // force: a send is a fact of its worker, whatever document decided
-        // it.
+        // built since but by the part of one that hears on for what
+        // outlived a stage that stood. Its dispatch is counted by every
+        // count of sends in force: a send is a fact of its worker,
+        // whatever document decided it.
         let document = self.in_force();
         if held.lease.generation != document.spec.generation() {
             self.told_older(&document, held, said);

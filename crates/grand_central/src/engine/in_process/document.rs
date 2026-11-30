@@ -318,8 +318,10 @@ impl InForce {
     /// What hears a word of a lease issued under `generation`, an earlier
     /// one than the document's: the stages the document kept that stood
     /// under that generation, and the session table. A stage built since
-    /// hears none of it: it never heard that lease's issue. The lease's
-    /// dispatch is counted apart, by every count of sends in force
+    /// hears none of it: it never heard that lease's issue. One part of
+    /// such a stage may hear on, for what outlived a stage that stood
+    /// ([`Lifecycle::lasting_part`]). The lease's dispatch is counted
+    /// apart, by every count of sends in force
     /// ([`lease_events::of_host`](crate::engine::lease_events::of_host)).
     ///
     /// The document holds nothing for it: the answer reads the document's
@@ -790,7 +792,8 @@ impl InProcess {
     /// A word of a lease issued under the standing document reaches the
     /// stages kept, the counts kept and the session table from here on,
     /// and no stage built since ([`DecisionEngine::say`]): such a stage
-    /// never heard the lease's issue. The shadow counts start at zero
+    /// never heard the lease's issue. A plugin hears on through the stage
+    /// of its name built anew. The shadow counts start at zero
     /// ([`Self::shadow_counts`]). A list keeps the
     /// value the engine made of it under each document until the list
     /// falls ([`LentList`]): a list that stands across many documents is

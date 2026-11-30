@@ -350,6 +350,8 @@ stages.scorer_with("least-pending", |build| {
 - A stage that observes membership may be told a join again of a worker that stands, and a leave of a worker it did not hear join. A stage takes each word as a statement of what stands.
 - Where the host handed a registry, `InProcess::apply` tells the scorers and pickers it builds new the workers that stand there: each as joined, then the list of them. A stage behind one that panics at a word does not hear that word.
 - The call tells a stage kept from the spec before none of them again. [A later spec](embedding.md#a-later-spec) has the rules.
+- A stage built anew hears no more of a lease issued before it. A stage that forwards to something that outlives it names the part that forwards (`Lifecycle::lasting_part`), and that part hears on.
+- A plugin's scorer or picker that forwards names such a part. Behind a spec that builds it anew, the plugin still hears the end of a lease it heard issued: [What a new spec keeps](guarantees.md#what-a-new-spec-keeps).
 - A scorer of your own has a place for a pick's overlap too: `Scorer::states_overlap` and `Scorer::said`. Both have a default that says nothing, and no entry of the engine asks them now.
 
 **A stage that keeps load reports.**
@@ -471,6 +473,8 @@ A host building a profile in Rust can bind several adapters to one plugin bindin
 - Among the adapters made from one binder's bindings, the first scorer or picker made is the one that forwards. `Plugin::bind` takes a binder of its own.
 - So a catalog factory that keeps one binding has one adapter forward: the first made from that binder, which can be a name check's or an earlier validation's. Where it is one of those, no adapter made from that binder for the spec in force forwards.
 - One that calls `Plugin::bind` for each adapter has each scorer or picker adapter forward, so a plugin named in two profiles can hear one event twice.
+- A plugin hears a lease to its end across a spec that builds its stage anew, where the new stage forwards: that stage hands it the later events. Behind a factory that keeps one binding it forwards nothing. [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rule.
+- A spec that names the plugin under no `score` or `pick` ends that hearing: some leases the plugin heard issued never end for it. So a plugin that counts by lease bounds the life of each count.
 - A gRPC stream on protocol version 1 is not sent `Membership::Left`.
 - The gRPC observe queue holds 1,024 events. Gaps in the sequence identify lost events.
 

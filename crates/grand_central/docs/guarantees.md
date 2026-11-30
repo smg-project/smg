@@ -19,6 +19,7 @@ This page says what a decision books and what the service refuses. It also cover
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.
+- A plugin outlives its stage and hears on: its new stage under `score` or `pick`, where that stage forwards, hands it the lease's later words. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 
 ### When no worker is left
 
@@ -320,6 +321,16 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 - The words to hear and `Lifecycle::keeps_loads` are compared as the two stages answer at the apply, and as each answered at its own build.
 - A factory of the host's own may build such a stage: build the same stage from the same text.
 - A stage built again under another name is refused: validation holds every build to the name the stage is registered under.
+
+**A plugin's stage built anew.**
+
+- A plugin outlives the stage that forwards a lease's words to it. The stage of the same name in a profile built anew hears on for it, where that stage forwards too.
+- The engine tells that stage's plugin the later words of a lease the earlier stage could hear. The stage's fallback hears none of them.
+- The hearing is handed on whatever the spec keeps. Behind a spec that changes `signals` or `view`, every profile is built anew and the plugin still hears on.
+- Stages are matched by name, one for one in the profiles' order, over one stage table that took no stage between the two specs. Over a table that took one, nothing is carried.
+- A spec that names the plugin under no `score` or `pick` ends its hearing of the leases in flight. A later spec that names it again does not take them up.
+- So a plugin that counts by lease bounds the life of each count.
+- A stage of a host's own can hear on the same way: it names the part that hears on (`Lifecycle::lasting_part`).
 
 **The tally of sends.**
 

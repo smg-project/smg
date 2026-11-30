@@ -1185,6 +1185,17 @@ host keeps one session table for its engine's life, so a lease's word reaches th
 was made in. On a controller the document in force at a word is the one its store's standing world
 holds, and a lease of a generation above it tells no stage (section 10.2).
 
+One part of a stage built since hears on. A stage that forwards a lease's words to something that
+outlives it, as a plugin's scorer or picker does to its plugin, names the part that forwards
+(`Lifecycle::lasting_part`). Where a later document lets that stage's profile go, the stage of the same
+name in a profile built anew, where it names a part too, takes over its hearing: the engine tells
+that part, and not the stage's fallback, the later words of a lease the earlier stage could hear.
+Stages are matched by name, one for one in the profiles' order, over one stage table that took no
+stage between the two documents: over a table that took one, nothing is carried. A document that
+names the plugin under no `score` or `pick` ends its hearing of the leases in flight, and a later
+document that names it again does not take them up: a plugin that counts by lease bounds the life
+of each count.
+
 A request's entry of the engine (a decision, a lease's word, a borrowed read of the document) reads
 the document through a reference its own thread keeps. So do two reads that no request makes: the
 shadow counts a host reads at a scrape (`InProcess::shadow_counts`) and a kept decision a host
@@ -2017,7 +2028,8 @@ with each event (`DecisionEngine::say`). The crate has a guard for that, `Decisi
 back from that file in the guard's form, so one rule tells a lease's events under either host
 (`lease_events::single`, `lease_events::pair`). The host says who hears. Behind a new document the
 stages that document kept of the ones that stood at the issue hear a lease's events of the kinds
-they name, and no stage it built new: in a gateway's own process and on a controller alike. Every
+they name, and no stage it built new but for the part of one that hears on for a plugin (section
+5.1): in a gateway's own process and on a controller alike. Every
 count of sends in force
 takes the dispatch (section 5.1). A file meets events no guard says. An end is told once for each
 side of a pair that is still live. A release of a decode side behind its dispatch names the worker

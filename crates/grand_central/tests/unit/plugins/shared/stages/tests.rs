@@ -670,6 +670,39 @@ fn a_fallback_is_told_every_event_whatever_the_row_lists() {
     }
 }
 
+/// A plugin outlives the stage that forwards to it, and that stage
+/// answers the part that forwards as what hears on
+/// ([`Lifecycle::lasting_part`]). Told every event, the part hands the plugin
+/// each kind its row lists and the stage's fallback none. A stage that
+/// forwards nothing answers no part: the second made through the binder,
+/// and one whose plugin's row lists nothing.
+#[test]
+fn a_stage_that_forwards_answers_its_part_that_hears_on_for_the_plugin() {
+    for as_picker in [false, true] {
+        let role = role(as_picker);
+        let hearing = Told::listing(EventSet::ALL);
+        let record = Signals::keeping(false);
+        let fallback = || Reports {
+            plugin: Arc::clone(&hearing),
+            signals: Arc::clone(&record),
+        };
+        let first = staged(as_picker, &hearing, Some(fallback()));
+        let part = first.lasting_part().expect("the stage forwards");
+        tell(part);
+        assert_eq!(hearing.told(), [1; 6], "{role}: each kind once");
+        assert_eq!(record.told(), (0, 0), "{role}: its fallback is told none");
+
+        let second = staged(as_picker, &hearing, Some(fallback()));
+        assert!(second.lasting_part().is_none(), "{role}: the second made");
+        let unlisted = Told::listing(EventSet::NONE);
+        let quiet = staged(as_picker, &unlisted, None);
+        assert!(
+            quiet.lasting_part().is_none(),
+            "{role}: a row that lists none"
+        );
+    }
+}
+
 /// A document that names a hearing plugin's scorer is built by every
 /// host, one whose leases are on file among them: each makes the calls,
 /// and the engine built says it needs them. One whose plugin hears
