@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use self::profile::check_profile;
+use self::profile::{check_own_rings, check_profile};
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
     IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
@@ -1653,6 +1653,17 @@ impl PolicySpec {
         }
         needs.headers |= !self.view.headers.is_empty();
         let mut engine = Engine::built(build, bindings, self.generation, needs);
+        // Under a host that lends its ring `check_profile` held no prefix
+        // depth to the view's blocks. The lent ring reads no block, and the
+        // engine says which profiles it places. Every other profile keys by
+        // its own blocks, and its depths are held to them here.
+        if catalog.lends_rings() {
+            for (at, (name, profile)) in self.profiles.iter().enumerate() {
+                if !engine.placed_by_a_lent_ring(at) {
+                    check_own_rings(name, profile, &self.view)?;
+                }
+            }
+        }
         engine.set_explain_sample(self.explain.sample);
         for at in sheds {
             engine.shed_when_all_vetoed(at);

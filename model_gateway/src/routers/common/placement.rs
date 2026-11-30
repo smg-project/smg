@@ -9247,14 +9247,29 @@ pub(crate) mod tests {
             },
             ..Default::default()
         };
+        hosted_ring_policies(&settings)
+    }
+
+    /// The classic registry of the settings' main policy beside one whose
+    /// engine decides under the document the same settings mean, checked
+    /// as the gateway's start checks it: over the gateway's own table of
+    /// stages, which says that the gateway lends its ring
+    /// (`RouterConfig::hosted_stages`).
+    fn hosted_ring_policies(
+        settings: &crate::config::RouterConfig,
+    ) -> (PolicyRegistry, PolicyRegistry) {
         let engine = PolicyRegistry::for_engine(
             settings.policy.clone(),
             settings.routing_key_override.clone(),
         );
         let document = settings.policy_document().expect("the settings' document");
-        let spec = AppliedSpec::validate(&document).expect("a valid document");
-        engine_on(&engine, spec);
-        (PolicyRegistry::new(settings.policy), engine)
+        let stages = crate::config::RouterConfig::stock_stages();
+        let spec = settings.hosted_policy(&document, stages);
+        engine_on(
+            &engine,
+            spec.expect("the gateway's check takes the document"),
+        );
+        (PolicyRegistry::new(settings.policy.clone()), engine)
     }
 
     /// A request the `prefix_hash` policy places by a ring: its name, its
@@ -9410,6 +9425,118 @@ pub(crate) mod tests {
                 );
             }
             assert!(owners.len() > 3, "the requests spread: {owners:?}");
+        }
+    }
+
+    /// Prompts of token ids that reach past the blocks a request carries:
+    /// of 4,112 to 9,000 tokens, and a twin of each that keeps its first
+    /// 4,104 tokens and differs behind them.
+    fn deep_prompts() -> Vec<Prefixed> {
+        let mut requests = Vec::new();
+        for (len, p) in [4_112u32, 4_200, 8_191, 8_192, 9_000]
+            .into_iter()
+            .zip(0u32..)
+        {
+            let tokens: Vec<u32> = (0..len).map(|i| p * 100_000 + i).collect();
+            let mut twin = tokens.clone();
+            for id in twin.iter_mut().skip(4_104) {
+                *id += 1;
+            }
+            let plain = HeaderMap::new;
+            requests.push((format!("{len} tokens"), Some(tokens), None, plain()));
+            requests.push((format!("a twin of {len} tokens"), Some(twin), None, plain()));
+        }
+        requests
+    }
+
+    /// Under the engine a prefix ring of any depth places a request where
+    /// the classic ring does, beside any block size. The gateway lends the
+    /// engine its ring, which reads a prompt's head in tokens and no
+    /// block, and its table of stages says so
+    /// (`RouterConfig::hosted_stages`): the settings and the gateway's
+    /// check hold the ring to no block size. A ring of 4,112 tokens, more
+    /// blocks of 16 than a request carries. A ring of 256 tokens over a
+    /// boundary of 8 tokens, under one block, and over one of 8,192, past
+    /// those blocks. A main ring in a pair gateway whose sides run
+    /// `cache_aware`: of 256 tokens beside blocks of 512, which it holds
+    /// none of, and of 100, which it ends on no whole one of, and of 8
+    /// tokens beside blocks of 16. Each request's retry too. The stock
+    /// check, a controller's, refuses every document but the one beside
+    /// blocks of 100, whose key it ends at 200 tokens.
+    #[test]
+    fn the_engine_places_by_a_ring_of_any_depth_as_the_classic_ring_does() {
+        use crate::config::{RouterConfig, RoutingMode};
+
+        let urls: Vec<String> = (0..16).map(|at| format!("http://w{at:02}:8000")).collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let ring =
+            |prefix_token_count: usize, cache_boundaries: &[usize]| PolicyConfig::PrefixHash {
+                prefix_token_count,
+                load_factor: 1.25,
+                balance_abs_threshold: 10,
+                cache_boundaries: cache_boundaries.to_vec(),
+            };
+        let alone = |policy: PolicyConfig| RouterConfig {
+            policy,
+            ..Default::default()
+        };
+        let beside = |depth: usize, blocks: usize| {
+            let mut sides = cache_aware_policy();
+            if let PolicyConfig::CacheAware { block_size, .. } = &mut sides {
+                *block_size = blocks;
+            }
+            RouterConfig {
+                mode: RoutingMode::PrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: Some(sides.clone()),
+                    decode_policy: Some(sides),
+                },
+                ..alone(ring(depth, &[]))
+            }
+        };
+        let rows = [
+            ("a ring of 4,112 tokens", alone(ring(4112, &[])), true),
+            ("a boundary of 8 tokens", alone(ring(256, &[8])), true),
+            (
+                "a boundary of 8,192 tokens",
+                alone(ring(256, &[8192])),
+                true,
+            ),
+            ("256 tokens beside blocks of 512", beside(256, 512), true),
+            ("256 tokens beside blocks of 100", beside(256, 100), false),
+            ("8 tokens beside blocks of 16", beside(8, 16), true),
+        ];
+        for (row, settings, stock_refuses) in rows {
+            let document = settings.policy_document().expect("the settings' document");
+            let stock = AppliedSpec::validate(&document);
+            assert_eq!(stock.is_err(), stock_refuses, "{row}: the stock check");
+            let registry = http_registry(&urls);
+            let (classic, engine) = hosted_ring_policies(&settings);
+            let mut owners = BTreeMap::new();
+            for (name, tokens, text, headers) in prefix_placed().into_iter().chain(deep_prompts()) {
+                let inputs = PlacementInputs {
+                    tokens: tokens.as_deref(),
+                    text: text.as_deref(),
+                    headers: Some(&headers),
+                    ..Default::default()
+                };
+                let owner = pick(&registry, &classic, inputs);
+                let placed = pick(&registry, &engine, inputs);
+                assert_eq!(placed.url(), owner.url(), "{row}: {name}");
+                *owners.entry(owner.url().to_owned()).or_insert(0) += 1;
+
+                let tried = vec![owner.base_url().to_string()];
+                let retry = PlacementInputs {
+                    tried: &tried,
+                    ..inputs
+                };
+                let next = pick(&registry, &classic, retry);
+                let placed = pick(&registry, &engine, retry);
+                assert_eq!(placed.url(), next.url(), "{row}: {name}, its retry");
+            }
+            assert!(owners.len() > 3, "{row}: the requests spread: {owners:?}");
+            assert_eq!(engine.classic_made_or_asked(), 0, "{row}");
         }
     }
 
@@ -9571,17 +9698,49 @@ pub(crate) mod tests {
     /// starts at.
     #[test]
     fn the_engine_places_a_pair_where_the_classic_prefix_ring_does() {
-        use crate::{
-            config::{RouterConfig, RoutingMode},
-            policies::PolicyFactory,
-        };
-
         let prefix = PolicyConfig::PrefixHash {
             prefix_token_count: 256,
             load_factor: 1.25,
             balance_abs_threshold: 10,
             cache_boundaries: vec![64, 256],
         };
+        pairs_go_where_the_classic_rings_send_them(prefix.clone(), &prefix);
+    }
+
+    /// The same pairs beside a main policy of `cache_aware` over another
+    /// block size: blocks of 512 tokens, which the sides' depth of 256
+    /// holds none of, and blocks of 100, which it ends on no whole one of.
+    /// The gateway lends a pair's decision its ring, which reads no block,
+    /// so the settings bind the pair beside either size and each pair goes
+    /// where the classic policies send it.
+    #[test]
+    fn the_engine_places_a_pair_by_its_rings_beside_any_block_size() {
+        let prefix = PolicyConfig::PrefixHash {
+            prefix_token_count: 256,
+            load_factor: 1.25,
+            balance_abs_threshold: 10,
+            cache_boundaries: vec![],
+        };
+        for blocks in [512, 100] {
+            let mut main = cache_aware_policy();
+            if let PolicyConfig::CacheAware { block_size, .. } = &mut main {
+                *block_size = blocks;
+            }
+            pairs_go_where_the_classic_rings_send_them(main, &prefix);
+        }
+    }
+
+    /// A pair gateway of one router whose two sides run `prefix`, a
+    /// `prefix_hash` policy, under the main policy `main`: the engine
+    /// places each pair where the two classic policies place its sides,
+    /// under the document the settings mean, checked as the gateway's
+    /// start checks it.
+    fn pairs_go_where_the_classic_rings_send_them(main: PolicyConfig, prefix: &PolicyConfig) {
+        use crate::{
+            config::{RouterConfig, RoutingMode},
+            policies::PolicyFactory,
+        };
+
         let settings = RouterConfig {
             mode: RoutingMode::PrefillDecode {
                 prefill_urls: vec![],
@@ -9589,7 +9748,7 @@ pub(crate) mod tests {
                 prefill_policy: Some(prefix.clone()),
                 decode_policy: Some(prefix.clone()),
             },
-            policy: prefix.clone(),
+            policy: main,
             ..Default::default()
         };
         let fleet: Vec<(String, WorkerType)> = (0..8)
@@ -9605,16 +9764,9 @@ pub(crate) mod tests {
             .map(|(url, role)| (url.as_str(), *role, Some("NixlConnector")))
             .collect();
         let registry = pd_registry(&listed);
-        let classic = PolicyRegistry::new(prefix.clone());
-        classic.set_prefill_policy(PolicyFactory::create_from_config(&prefix));
-        classic.set_decode_policy(PolicyFactory::create_from_config(&prefix));
-        let engine = PolicyRegistry::for_engine(
-            settings.policy.clone(),
-            settings.routing_key_override.clone(),
-        );
-        let document = settings.policy_document().expect("the settings' document");
-        let spec = AppliedSpec::validate(&document).expect("a valid document");
-        engine_on(&engine, spec);
+        let (classic, engine) = hosted_ring_policies(&settings);
+        classic.set_prefill_policy(PolicyFactory::create_from_config(prefix));
+        classic.set_decode_policy(PolicyFactory::create_from_config(prefix));
         let placed = |policies: &PolicyRegistry, inputs: PlacementInputs<'_>| {
             let pairs = pairs_of(&registry, policies);
             let pair = select_pair(

@@ -363,7 +363,11 @@ pub struct ConsistentHashParams {
     /// the request's caller lends its ring no block is read: the request
     /// is keyed at the token, at each boundary it reaches or else at the
     /// depth, a shorter request whole, and a text at four characters a
-    /// token. A routing key the request's own id handed (a `rid` source)
+    /// token. The check of a host whose catalog says it lends its ring
+    /// holds the depth and each of the view's boundaries under such a ring
+    /// to no block where that ring places the profile: every ring of the
+    /// profile is cut at this one depth, and no binding names the profile as
+    /// a shadow. A routing key the request's own id handed (a `rid` source)
     /// leads no prompt under this form: it names the session alone, and
     /// the request is keyed by its prefix as one with no routing key. A
     /// gateway's frame states to a controller where the key came from.
