@@ -286,6 +286,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
 - At its shutdown the gateway leaves the service behind its drain. It ends its reader and its link and waits for both, so the service reads the session's end then.
 - Two words of a pushed spec are not read yet: `plans.pd-pair.pairing` and the overload block's `shed`. The gateway keeps its start's words: those of the spec it was started with, else `--pd-pairing-mode` and `--worker-overload-shed`. Set the two flags to the spec's words.
+- A pushed `view.block_size` does not move the page of the trees the gateway made at its start. The gateway warns at each such push. Give the service's spec the gateway's block size.
+- A push that changes a model's `index` entry lets go of the trees of the old size or cadence. The model starts from an empty tree.
+- A pushed spec can set `explain.sample`. The gateway restates each request's id from its start, so a kept decision stands under the id the response shows.
 - Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.

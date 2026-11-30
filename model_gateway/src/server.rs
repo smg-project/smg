@@ -1699,8 +1699,16 @@ pub fn build_apps(
     );
     // Under a policy spec that keeps a sample, each router also gets the
     // write of a request's own id, directly inside the edge layers
-    // ([`own_request_id_layer`]). Every other gateway installs nothing.
-    let own_request_id = own_request_id_layer(app_state.context.policy_registry.engine());
+    // ([`own_request_id_layer`]). So does each router of a gateway under a
+    // controller, whose pushed spec can start a sample. Every other gateway
+    // installs nothing.
+    let pushed = app_state
+        .context
+        .router_config
+        .grand_central_address
+        .is_some();
+    let engine = app_state.context.policy_registry.engine();
+    let own_request_id = own_request_id_layer(engine, pushed);
     let finish = |app: Router<Arc<AppState>>| {
         attach_edge_layers(
             app.layer_if_some(own_request_id.clone()),
@@ -1736,23 +1744,26 @@ pub fn build_apps(
 
 /// The layer that restates each request's chosen id on the request
 /// (`middleware::request_id::restate`), for a gateway whose Grand Central
-/// keeps a sample of its decisions: `engine` runs under a policy spec whose
-/// `explain.sample` is not zero. `None` for every other gateway, a classic
-/// one among them: it installs nothing and its requests pay nothing for it
+/// keeps a sample of its decisions, or may come to: `engine` runs under a
+/// policy spec whose `explain.sample` is not zero, or the gateway is under
+/// a controller (`pushed`). `None` for every other gateway, a classic one
+/// among them: it installs nothing and its requests pay nothing for it
 /// (see [`LayerIfSome`]).
 ///
 /// The engine reads a host's id of a request only where it keeps a
 /// decision, so the id is stated only there. The engine starts with the
 /// context, ahead of the applications' build, and the answer is taken once,
-/// at that build. A policy spec put in force later on the running engine
-/// does not move it.
+/// at that build. A policy spec a worker's label puts in force later on the
+/// running engine does not move it. A controller's pushed spec can start a
+/// sample at any push, so a gateway under a controller states the id from
+/// its start, whatever its start's spec keeps.
 fn own_request_id_layer(
     engine: Option<&smg_grand_central::engine::InProcess>,
+    pushed: bool,
 ) -> Option<tower::util::MapRequestLayer<impl Fn(Request) -> Request + Clone + Send + Sync + 'static>>
 {
-    engine
-        .is_some_and(|engine| engine.spec().engine().explain_sample() != 0)
-        .then(|| tower::util::MapRequestLayer::new(middleware::request_id::restate))
+    let samples = engine.is_some_and(|engine| engine.spec().engine().explain_sample() != 0);
+    (samples || pushed).then(|| tower::util::MapRequestLayer::new(middleware::request_id::restate))
 }
 
 /// The middleware every request crosses, matched or not: body limits, the
@@ -4379,15 +4390,16 @@ mod tests {
     }
 
     /// The write of a request's own id stands under a policy spec that
-    /// keeps a sample, and under no other. A gateway with no engine and one
-    /// whose policy spec keeps no sample get no layer: a client's value
-    /// under the private name reaches the route as it came. Under a
-    /// sampling spec the route sees the id the response's `x-request-id`
-    /// shows, whatever the client sent under the name. Each router is built
-    /// as `build_apps` finishes one: the write, then the edge layers around
-    /// it.
+    /// keeps a sample, and under a controller, whose pushed spec can start
+    /// one: under no other gateway. A gateway with no engine and one whose
+    /// policy spec keeps no sample get no layer: a client's value under the
+    /// private name reaches the route as it came. Under a sampling spec,
+    /// and under a controller whatever the start's spec keeps, the route
+    /// sees the id the response's `x-request-id` shows, whatever the client
+    /// sent under the name. Each router is built as `build_apps` finishes
+    /// one: the write, then the edge layers around it.
     #[tokio::test]
-    async fn the_own_request_id_is_written_under_a_sampling_policy_spec_alone() {
+    async fn the_own_request_id_is_written_under_a_sampling_policy_spec_or_a_controller() {
         use axum::body::Body;
         use http_body_util::BodyExt;
         use smg_grand_central::{
@@ -4415,12 +4427,13 @@ mod tests {
         };
         let (keeps_none, keeps_all) = (engine(0), engine(1));
         let own = middleware::request_id::OWN_REQUEST_ID.as_str();
-        for (engine, written) in [
-            (None, false),
-            (Some(&keeps_none), false),
-            (Some(&keeps_all), true),
+        for (engine, pushed, written) in [
+            (None, false, false),
+            (Some(&keeps_none), false, false),
+            (Some(&keeps_all), false, true),
+            (Some(&keeps_none), true, true),
         ] {
-            let own_request_id = own_request_id_layer(engine);
+            let own_request_id = own_request_id_layer(engine, pushed);
             assert_eq!(own_request_id.is_some(), written);
             let app = attach_edge_layers(
                 Router::new()

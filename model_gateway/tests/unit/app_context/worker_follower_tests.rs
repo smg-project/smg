@@ -497,6 +497,75 @@ async fn a_pushed_spec_takes_the_three_steps_a_labels_spec_takes() {
     assert!(policies.any_policy_needs_request_text(None));
 }
 
+/// A pushed spec is not made from this gateway's settings, so it can do two
+/// things a spec a worker's label builds cannot. The registry meets each
+/// behind the apply ([`PolicyRegistry::put_pushed`]).
+///
+/// It can write a model's `index` entry anew. The store of trees its
+/// document names no more is let go with its timer, so a model whose entry
+/// reads its first numbers again starts from a tree made anew. And it can
+/// state another block size than the lent trees were made with. The trees
+/// keep their page and one warning says so. A push of the trees' own size
+/// says nothing.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_cannot_take() {
+    use std::collections::BTreeMap;
+
+    use crate::config::types::PolicyConfig;
+
+    // A controller's address nobody serves: the keeper dials, and waits.
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        policy: PolicyConfig::RoundRobin,
+        ..RouterConfig::default()
+    };
+    let app = AppContext::from_config(config.clone(), 60, None, None)
+        .await
+        .expect("the gateway starts");
+    let (policies, workers) = (&app.policy_registry, &app.worker_registry);
+    let engine = policies.engine().expect("the gateway's own engine");
+    let start = in_force(&app).0;
+
+    // A push of the settings' own spec for a cache-aware policy whose trees
+    // are held to `max_tree_size` each second, in pages of `page` tokens.
+    let stages = StageRegistry::builtin();
+    let push = |number: u64, max_tree_size: usize, page: usize| {
+        let mut policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 1, max_tree_size);
+        if let PolicyConfig::CacheAware { block_size, .. } = &mut policy {
+            *block_size = page;
+        }
+        let settings = RouterConfig {
+            policy,
+            ..config.clone()
+        };
+        let (document, spec) = settings
+            .hosted_policy_with_labels(&BTreeMap::new(), number, &stages)
+            .expect("the settings' own spec");
+        let put = policies.put_pushed(engine, workers, document, spec);
+        assert!(put.is_ok(), "the engine's next number");
+    };
+
+    push(start + 1, 4096, 16);
+    let trees = policies.lent_trees().expect("the pushed spec lent them");
+    let first = trees.token_tree(MODEL);
+    // The next push sizes the model's trees anew, and the one behind it
+    // writes the first numbers again.
+    push(start + 2, 8192, 16);
+    push(start + 3, 4096, 16);
+    assert!(
+        !Arc::ptr_eq(&first, &trees.token_tree(MODEL)),
+        "the store the second document named no more was let go"
+    );
+    assert!(!logs_contain("states a block size"), "the trees' own page");
+
+    push(start + 4, 4096, 32);
+    assert!(logs_contain(
+        "states a block size the lent trees were not made with"
+    ));
+}
+
 /// A gateway under a controller comes to run the spec its controller runs.
 /// The controller pushes its file's spec behind the session's welcome, and
 /// the file's next spec while the session stands. The gateway's reader puts

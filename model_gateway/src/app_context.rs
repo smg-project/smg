@@ -1371,11 +1371,13 @@ impl AppContextBuilder {
     ///
     /// The object reads the trees through their cell, which a later spec
     /// can fill. Where the start's spec reads no sent prefix, the first
-    /// spec a worker's `policy` label puts in force that reads them lends
-    /// the trees. A classic registry builds that model's trees at its
-    /// registration. So the engine is handed the object wherever the
-    /// registry holds a maker of later specs (`later`). `None` where the
-    /// process keeps neither a monitor nor trees and no later spec can
+    /// later spec that reads them lends the trees: one a worker's `policy`
+    /// label puts in force, or one a controller pushes. A classic registry
+    /// builds that model's trees at its registration. So the engine is
+    /// handed the object wherever a later spec can come (`later`): the
+    /// registry holds a maker of specs for the workers' labels, or the
+    /// gateway is under a controller, which holds no maker. `None` where
+    /// the process keeps neither a monitor nor trees and no later spec can
     /// bring them.
     fn engine_caches(
         document: &PolicySpec,

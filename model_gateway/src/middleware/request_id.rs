@@ -66,7 +66,8 @@ static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 /// The header the Messages API's SDKs read the request id from.
 pub(crate) static REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 /// The request header the gateway restates a request's chosen id under,
-/// where its policy spec keeps a sample ([`restate`]). No route sends it to
+/// where its policy spec keeps a sample or a controller's push can start
+/// one ([`restate`]). No route sends it to
 /// a worker: the routers' allow-list of request headers passes the
 /// request-id headers by their names and by the prefix `x-request-id-`,
 /// and this name is neither.
@@ -80,10 +81,13 @@ pub(crate) static OWN_REQUEST_ID: HeaderName = HeaderName::from_static("x-smg-re
 ///
 /// The server installs it as a layer of its own inside the edge layers,
 /// and only where the gateway runs Grand Central under a policy spec that
-/// keeps a sample of its decisions (`own_request_id_layer` in `server.rs`):
-/// the engine reads a host's id of a request only where it keeps a
-/// decision. That choice is made once, where the applications are built. A
-/// policy spec put in force later on the running engine does not move it.
+/// keeps a sample of its decisions, or under a controller
+/// (`own_request_id_layer` in `server.rs`): the engine reads a host's id of
+/// a request only where it keeps a decision. That choice is made once,
+/// where the applications are built. A policy spec a worker's label puts in
+/// force later on the running engine does not move it. A controller's
+/// pushed spec can start a sample, so a gateway under one restates the id
+/// from its start.
 pub(crate) fn restate(mut request: Request) -> Request {
     let id = request
         .extensions()

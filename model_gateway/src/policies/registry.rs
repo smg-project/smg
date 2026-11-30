@@ -998,6 +998,13 @@ impl PolicyRegistry {
     /// address the reader of the pushes is the engine's one applier: no
     /// worker's label builds a spec there ([`Self::label_engine`]).
     ///
+    /// A pushed spec is not made from this gateway's settings, so two
+    /// things a label's spec cannot do are met behind its apply. It can
+    /// write a model's `index` entry anew: the stores of trees it names no
+    /// more are let go with their timers ([`LentTrees::retire`]). And it
+    /// can state another block size than the lent trees were made with:
+    /// they keep their page, and one warning says so.
+    ///
     /// Only a gateway under a controller calls it, on the two targets that
     /// build the controller's client.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1009,10 +1016,20 @@ impl PolicyRegistry {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let trees = &self.lent_trees;
+        let block_size = spec.block_size();
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
             return Err(stale);
+        }
+        if let Some(owner) = trees.get() {
+            owner.retire();
+            if !owner.pages_by(block_size) {
+                warn!(
+                    block_size,
+                    "The pushed policy spec states a block size the lent trees were not made with: the trees keep their page until the gateway starts again, and a prompt's overlap is read by that page"
+                );
+            }
         }
         workers.publish_again();
         self.read_spec_again(engine);

@@ -4530,6 +4530,17 @@ a followed worker with no overload threshold, so it judges none overloaded, and 
 word, and one whose block is on while the gateway has no threshold. A push holds neither
 refusal: such a document goes in force.
 
+A pushed document is not made from the gateway's own settings, and four more things follow.
+A start refuses a shadow profile on a single request's binding whose match leaves the `single`
+phase out. A push holds no such refusal, and that shadow never runs. The trees the gateway
+lends its engine were made with one block size: a push that states another (`view.block_size`)
+leaves their page as it was, and the gateway says so in one warning at each such push. A push
+can write a model's `index` entry anew: the trees of a size and a cadence that the document
+names no more are let go behind the apply, with their timers, and a model that goes back to
+numbers it had starts from an empty tree. And a push can start a sample (`explain.sample`): a
+gateway under a controller restates each request's id on the request from its start, so a
+decision kept behind such a push stands under the id the response shows.
+
 The gateway states one name to its controller, made once at the start: its host's name, a dash
 and its listen port, as `gateway-7c9f4-30000`. With no `HOSTNAME`, under port 0, or where the
 whole is no name a controller takes, it states a random one. Two gateways that state one name
