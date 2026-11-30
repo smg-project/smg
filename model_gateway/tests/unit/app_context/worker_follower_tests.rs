@@ -321,3 +321,118 @@ async fn a_served_controller_takes_the_longest_name_the_gateway_makes() {
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
 }
+
+/// A prefill and decode pair the controller told, each side with a KV
+/// connector, reads on the gateway the connector mode a pair the gateway
+/// registered itself reads: its dispatch hands the pair's blocks on as it
+/// does there. The connector crosses among the labels of the controller's
+/// row, and the object the follower lays states it where the dispatch reads
+/// it. A side that read as naming no connector would have its decode
+/// compute the prompt again.
+#[tokio::test]
+async fn a_followed_pair_reads_the_connector_mode_a_registered_pair_reads() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::identity::basic::WorkerType;
+
+    use crate::routers::{
+        common::kv_transfer::{connector_mode_for_worker, KvConnectorMode},
+        grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..RouterConfig::default()
+        };
+        let app = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts");
+        assert!(app.follows_controller());
+
+        // Two pairs the controller alone is told. Each side names its KV
+        // connector as a registration's row names it: among its labels.
+        let told = [
+            ("http://nixl-prefill:8000", Role::Prefill, "NixlConnector"),
+            ("http://nixl-decode:8000", Role::Decode, "NixlConnector"),
+            (
+                "http://mooncake-prefill:8000",
+                Role::Prefill,
+                "MooncakeConnector",
+            ),
+            (
+                "http://mooncake-decode:8000",
+                Role::Decode,
+                "MooncakeConnector",
+            ),
+        ];
+        for (url, role, connector) in told {
+            let stated = WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                incarnation: 1,
+                role,
+                engine_kind: "vllm".to_owned(),
+                models: vec![MODEL.to_owned()],
+                dp_size: 1,
+                bootstrap_port: Some(8998),
+                labels: [("kv_connector".to_owned(), connector.to_owned())].into(),
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            holder
+                .upsert(&store, stated, Registrant::Control)
+                .expect("the controller's store takes the row");
+        }
+        until("the pairs the controller told", || {
+            app.worker_registry.get_all().len() == told.len()
+        })
+        .await;
+
+        for (url, role, connector) in told {
+            let followed = app
+                .worker_registry
+                .get_by_url(url)
+                .expect("the followed side");
+            let kind = match role {
+                Role::Prefill => WorkerType::Prefill,
+                _ => WorkerType::Decode,
+            };
+            // What a registration of the same side states.
+            let registered = BasicWorkerBuilder::new(url)
+                .worker_type(kind)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector(connector)
+                .bootstrap_port(Some(8998))
+                .build();
+            let mode = connector_mode_for_worker(followed.as_ref());
+            assert_eq!(mode, connector_mode_for_worker(&registered), "{url}");
+            assert_ne!(mode, KvConnectorMode::Passthrough, "{url}");
+        }
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
