@@ -15,7 +15,7 @@ use smg_grand_central::{
             Dispatched, GatewayFrame, Hello, RequestFacts, Side,
         },
     },
-    store::{GatewayId, LeasesStore, MemoryStore, WorkerFacts},
+    store::{GatewayId, MemoryStore, WorkerFacts},
     tracking::LeaseId,
 };
 use tokio::{
@@ -112,7 +112,7 @@ async fn reported(
             .map_err(|_| "the session takes no report".to_owned())?;
     }
     let gateway = GatewayId(fingerprint(GATEWAY.as_bytes()));
-    while LeasesStore::get(store, gateway, LeaseId(lease)).is_some() {
+    while MemoryStore::get(store, gateway, LeaseId(lease)).is_some() {
         tokio::time::sleep(Duration::from_millis(3)).await;
     }
     Ok(())
