@@ -41,8 +41,13 @@ pub fn http_base_url(url: &str) -> String {
 /// HTTPS scheme and use HTTP for an address without a scheme. Refuse any
 /// other scheme and mask credentials in the error.
 pub fn http_health_url(url: &str) -> Result<String, String> {
+    http_health_url_at(url, "/health")
+}
+
+/// [`http_health_url`] with the health route at `endpoint`.
+pub fn http_health_url_at(url: &str, endpoint: &str) -> Result<String, String> {
     match url_scheme(url).as_deref() {
-        Some("http") | Some("https") => Ok(format!("{}/health", url.trim_end_matches('/'))),
+        Some("http") | Some("https") => Ok(format!("{}{endpoint}", url.trim_end_matches('/'))),
         // The refusals name the address masked: on the detection step's
         // auto-detect arm (a URL whose scheme names no mode) a scheme neither
         // probe accepts ends in the step's failure message, which a log line
@@ -55,7 +60,7 @@ pub fn http_health_url(url: &str) -> Result<String, String> {
             "HTTP health check does not accept URL scheme '{scheme}': {}",
             Endpoint::redacted_str(url)
         )),
-        None => Ok(format!("http://{}/health", url.trim_end_matches('/'))),
+        None => Ok(format!("http://{}{endpoint}", url.trim_end_matches('/'))),
     }
 }
 
@@ -77,17 +82,24 @@ pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     }
 }
 
-/// Try HTTP health check (2xx response required).
+/// Try HTTP health check at `endpoint`, with the worker's API key when it
+/// has one (2xx response required).
 pub async fn try_http_reachable(
     url: &str,
+    endpoint: &str,
+    api_key: Option<&str>,
     timeout_secs: u64,
     client: &Client,
 ) -> Result<(), String> {
-    let health_url = http_health_url(url)?;
+    let health_url = http_health_url_at(url, endpoint)?;
 
-    client
+    let mut request = client
         .get(&health_url)
-        .timeout(Duration::from_secs(timeout_secs))
+        .timeout(Duration::from_secs(timeout_secs));
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    request
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)

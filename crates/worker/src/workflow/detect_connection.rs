@@ -60,6 +60,8 @@ async fn probe_http<H: WorkflowHost>(
 ) -> Result<HttpProbe, String> {
     let config = &data.config;
     let cache = host.worker_client_cache();
+    let endpoint = host.registration_settings().health_endpoint.as_str();
+    let api_key = config.api_key.as_deref();
     let policy = HttpVersionPolicy::resolve(
         &config.url,
         config.http_pool.http2,
@@ -68,15 +70,15 @@ async fn probe_http<H: WorkflowHost>(
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
             let client = cache.get(&config.http_pool, http2)?;
-            try_http_reachable(&config.url, timeout, &client).await?;
+            try_http_reachable(&config.url, endpoint, api_key, timeout, &client).await?;
             Ok(HttpProbe { http2, client })
         }
         HttpVersionPolicy::Negotiate => {
             let h2 = cache.get(&config.http_pool, true)?;
             let h1 = cache.get(&config.http_pool, false)?;
             let (h2_result, h1_result) = tokio::join!(
-                try_http_reachable(&config.url, timeout, &h2),
-                try_http_reachable(&config.url, timeout, &h1)
+                try_http_reachable(&config.url, endpoint, api_key, timeout, &h2),
+                try_http_reachable(&config.url, endpoint, api_key, timeout, &h1)
             );
             match (h2_result, h1_result) {
                 (Ok(()), _) => Ok(HttpProbe {
