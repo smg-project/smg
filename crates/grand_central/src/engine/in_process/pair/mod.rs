@@ -676,9 +676,10 @@ impl<'a> PairLists<'a> {
             let mut decode_live = live.counted_under(decode_key);
             // Each side is asked by its draw where some binding's pair
             // draws (one byte of the engine, asked first) in this kind of
-            // decision over lists of a pair's floor, for a request with
-            // no session key, column, named rows or number beside no
-            // places (the engine's second word, one call), the request
+            // decision over lists of a pair's floor and of one partner
+            // class a side, for a request with no session key, column,
+            // named rows or number beside no places (the engine's second
+            // word, one call), the request
             // states nothing else beside its two lists and every row of
             // a side pairs with every row of the other and is admitted.
             // A decision that does not rest under a document whose pairs
@@ -700,6 +701,7 @@ impl<'a> PairLists<'a> {
                     [prefill_records.len(), decode_records.len()],
                     facts,
                     cx,
+                    self.classes,
                 )
                 && held.is_none()
                 && said.is_none()
@@ -1093,22 +1095,13 @@ pub(super) fn shed_over() -> Option<ShedOver> {
 /// Whether every prefill of a list of
 /// `prefills` rows pairs with every decode of a list of `decodes` rows:
 /// one class a side, the two pair, and neither is the other's first
-/// partner. Where the host's admission refuses none of them either
+/// partner. The classes say so themselves, by the word written where they
+/// were built ([`PartnerClasses::one_pair_over`]): no class is read here.
+/// Where the host's admission refuses none of them either
 /// ([`GatesRead::read`]), each side's whole pass keeps every row its draw
 /// may ask about.
 fn one_pair(classes: &PartnerClasses, (prefills, decodes): (usize, usize)) -> bool {
-    let (prefill_classes, decode_classes) = (classes.prefills(), classes.decodes());
-    let (Some(&prefill), Some(&decode)) = (prefill_classes.first(), decode_classes.first()) else {
-        return false;
-    };
-    prefill != 0
-        && decode != 0
-        && prefill_classes.len() >= prefills
-        && decode_classes.len() >= decodes
-        && prefill_classes.iter().all(|&class| class == prefill)
-        && decode_classes.iter().all(|&class| class == decode)
-        && classes.pairs(0, 0)
-        && !classes.pairs_first(0, 0)
+    classes.one_pair_over(prefills, decodes)
 }
 
 /// Writes on the two lists' records what a pair's decision reads beside a

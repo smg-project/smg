@@ -41,22 +41,31 @@ fn drawn_in(
     }
 }
 
-/// The engine's second word of a pair's draws over lists of `rows`, for
-/// a request that states `facts` under `cx`
+/// The engine's second word of a pair's draws over lists of `rows` and
+/// of `classes`, for a request that states `facts` under `cx`
 /// ([`Engine::pairs_drawn_over`]): in a decision that reads its records
 /// whole, then in one whose records rest.
 fn second_word_of(
     engine: &Engine,
     rows: [usize; 2],
-    facts: &RequestFacts<'_>,
-    cx: &Constraints<'_>,
+    (facts, cx): (&RequestFacts<'_>, &Constraints<'_>),
+    classes: &PartnerClasses,
 ) -> [bool; 2] {
-    [false, true].map(|rests| engine.pairs_drawn_over(rests, rows, facts, cx))
+    [false, true].map(|rests| engine.pairs_drawn_over(rests, rows, facts, cx, classes))
 }
 
-/// [`second_word_of`] a request that states nothing beside its lists.
+/// [`second_word_of`] a request that states nothing beside its lists,
+/// over lists every prefill of which pairs with every decode.
 fn second_word(engine: &Engine, rows: [usize; 2]) -> [bool; 2] {
-    second_word_of(engine, rows, &facts(), &Constraints::default())
+    let plain = (&facts(), &Constraints::default());
+    second_word_of(engine, rows, plain, &every(rows[0], rows[1] as u32))
+}
+
+/// The classes of 8 prefills and 8 decodes where a prefill pairs with the
+/// decodes of its own parity: two partner classes a side.
+fn two_classes() -> PartnerClasses {
+    let partners = [[0, 2, 4, 6], [1, 3, 5, 7]];
+    PartnerClasses::number(8, (0..8).map(|at| &partners[at % 2][..]))
 }
 
 /// A host of `prefills` and `decodes` whose two sides pick of two.
@@ -192,17 +201,27 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
         target_worker: Some(1),
         ..Constraints::default()
     };
+    let all = every(8, 8);
     for (what, stated, cx) in [
         ("a session key", keyed(), &plain),
         ("a column of its own", carried, &plain),
         ("named rows", named, &plain),
         ("a number beside no places", facts(), &numbered),
     ] {
-        let word = second_word_of(engine, [8, 8], &stated, cx);
+        let word = second_word_of(engine, [8, 8], (&stated, cx), &all);
         assert_eq!(word, [false, false], "{what}");
         let drawn = drawn_in(engine, &stated, &unsaid, [8, 8], false, cx);
         assert!(!drawn, "{what}: the question's own no");
     }
+    // The lists' own fact, written where their classes were built: lists
+    // of two partner classes a side are told no at the word, and so are
+    // lists longer than their classes. No draw is tried over either.
+    let apart = two_classes();
+    assert!(!one_pair(&apart, (8, 8)));
+    let word = second_word_of(engine, [8, 8], (&facts(), &plain), &apart);
+    assert_eq!(word, [false, false], "two partner classes a side");
+    let word = second_word_of(engine, [9, 8], (&facts(), &plain), &all);
+    assert_eq!(word, [false, false], "a list longer than its classes");
     let asked = |facts: &RequestFacts<'_>, rows, rests| {
         drawn_in(engine, facts, &unsaid, rows, rests, &plain)
     };
@@ -242,6 +261,9 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
         );
         assert_eq!(second_word(engine, [7, 8]), [false, false]);
         assert_eq!(second_word(engine, [8, 7]), [false, false]);
+        let request = (&facts(), &Constraints::default());
+        let word = second_word_of(engine, [8, 8], request, &two_classes());
+        assert_eq!(word, [false, false], "{prefill} and {decode}: two classes");
         for (rows, rests, asked) in [
             ([8, 8], true, true),
             ([8, 8], false, false),

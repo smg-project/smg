@@ -22,9 +22,9 @@
 //! decision in which each side is asked by its draw.
 //! `Engine::pairs_drawn` says whether some binding's pair may be asked
 //! so, `Engine::pairs_drawn_over` whether one may in a decision of its
-//! kind over lists of their sizes for a request that states nothing a
-//! draw does not read, and `Engine::pair_drawn_for` whether the
-//! request's own may.
+//! kind over lists of their sizes and of one partner class a side, for a
+//! request that states nothing a draw does not read, and
+//! `Engine::pair_drawn_for` whether the request's own may.
 //!
 //! This module is a child of the framework's because these functions read
 //! private fields of the engine and call private functions of that module
@@ -39,7 +39,10 @@ use super::{
     PairPools, Scratch, Set, ShedOver,
 };
 #[cfg(feature = "in-process")]
-use super::{run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn, WRITTEN_PAIR_FROM};
+use super::{
+    pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
+    WRITTEN_PAIR_FROM,
+};
 // The two imports under `cfg(doc)` hold names that only doc links of this
 // module use.
 #[cfg(doc)]
@@ -886,9 +889,13 @@ impl Engine {
     /// that the decision's records rest: a pair whose draws are their
     /// passes' is asked there alone, and a pick of two's where they are
     /// read whole. Each list holds a pair's one floor of rows
-    /// ([`WRITTEN_PAIR_FROM`]). The request states nothing a draw does
-    /// not read ([`states_more_than_its_lists`]): no session key, no
-    /// column of its own or named rows, no number beside no places.
+    /// ([`WRITTEN_PAIR_FROM`]), and the two are one pair by their classes'
+    /// own word, written at their build
+    /// ([`PartnerClasses::one_pair_over`]): lists of more than one partner
+    /// class a side are told no here, and no draw is tried over them. The
+    /// request states nothing a draw does not read
+    /// ([`states_more_than_its_lists`]): no session key, no column of its
+    /// own or named rows, no number beside no places.
     ///
     /// The question behind this word ([`Self::pair_drawn_for`]) answers
     /// the same no by itself, its first line by the same predicate. It
@@ -910,10 +917,12 @@ impl Engine {
         rows: [usize; 2],
         facts: &RequestFacts<'_>,
         cx: &Constraints<'_>,
+        classes: &PartnerClasses,
     ) -> bool {
         self.pairs_drawn_in[usize::from(rests)]
             && rows[0] >= WRITTEN_PAIR_FROM
             && rows[1] >= WRITTEN_PAIR_FROM
+            && classes.one_pair_over(rows[0], rows[1])
             && !states_more_than_its_lists(facts, cx)
     }
 
