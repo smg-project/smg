@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use llm_multimodal::{
-    types::ImageSize, ImageSource, MediaErrorCode, MediaFault, PreprocessedEncoderInputs,
-    TransformError, VideoSamplingInfo,
+    types::ImageSize, ImageSource, MediaErrorCode, MediaFault, PreProcessorConfig,
+    PreprocessedEncoderInputs, TransformError, VideoSamplingInfo,
 };
 use smg_worker::identity::basic::RuntimeType;
 
@@ -269,10 +269,7 @@ fn a_llama4_image_is_held_to_the_embedding_positions_of_its_prompt() {
     let registry = llm_multimodal::registry::ModelRegistry::new();
     let spec = registry.lookup(&metadata).expect("the llama4 entry");
     let preprocessor_config =
-        llm_multimodal::vision::preprocessor_config::PreProcessorConfig::from_value(
-            serde_json::json!({}),
-        )
-        .expect("config");
+        PreProcessorConfig::from_value(serde_json::json!({})).expect("config");
     let processor = spec
         .vision_processor(&config, &preprocessor_config, Modality::Image)
         .expect("the image processor");
