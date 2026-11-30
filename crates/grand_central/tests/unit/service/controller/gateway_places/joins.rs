@@ -622,7 +622,8 @@ fn an_entry_and_a_fallen_generation_weigh_what_the_bound_states() {
     // a run a join at the most.
     let entries = 2 * JOINS * (hold + 1 + join + 1) + JOINS * size_of::<Named>();
     assert!(entries < 1 << 20, "the entries: {entries}");
-    // Each join may name a generation of its own that fell.
-    let fallen = JOINS * size_of::<Members>();
+    // Each join may name a generation of its own that fell: its weak hold
+    // keeps the allocation, the two counts and the value.
+    let fallen = JOINS * (2 * size_of::<usize>() + size_of::<Members>());
     assert!(fallen < 3 << 20, "the fallen generations: {fallen}");
 }
