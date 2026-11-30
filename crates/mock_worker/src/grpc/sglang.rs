@@ -382,7 +382,7 @@ impl SglangScheduler for MockScheduler {
             hidden_states(self.server_args().as_ref())?;
         }
         check_mm_inputs(&req)?;
-        let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
+        let asked = script::recorded().then(|| asked(&req));
         // One identity keys all the spans of a batch ([`batch_identity`]).
         // Where the request states no hash it is a fold of the pixel tensor,
         // which waits until the cache reads the spans: a prefill-role
@@ -436,7 +436,7 @@ impl SglangScheduler for MockScheduler {
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(media),
-                ask,
+                asked,
             })
             .await?;
         let request_id = req.request_id;
