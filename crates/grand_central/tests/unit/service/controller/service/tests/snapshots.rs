@@ -135,6 +135,8 @@ async fn a_replica_that_does_not_lead_serves_no_snapshot() {
         snapshot(&[Slice::Workers, Slice::Spec]),
         // The gateways are a leader's own: a standby holds no session.
         snapshot(&[Slice::Gateways]),
+        // A standby fills KV tables of its own, and tells no sum of them.
+        snapshot(&[Slice::KvIndex]),
         // A request no leader serves either: the lead is read first.
         from("operator-a", proto::SnapshotRequest::default()),
     ] {
@@ -179,7 +181,7 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
         (sessions.code(), sessions.message()),
         (
             Code::Unimplemented,
-            "slices: this build does not serve SLICE_SESSIONS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_GATEWAYS"
+            "slices: this build does not serve SLICE_SESSIONS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
         )
     );
     let plain = proto::SnapshotRequest {
@@ -824,4 +826,61 @@ async fn the_leader_serves_the_gateways_it_holds() {
         [row("gateway-a", 1, "zone-1", 3), row("gateway-b", 0, "", 2)]
     );
     assert!(answer.workers.is_empty() && answer.leases.is_empty() && !answer.truncated);
+}
+
+/// The leader serves its cache index's summary: the blocks its workers'
+/// cache events wrote, the rows that write them, and the rows heard from.
+/// The slices that are not asked stay empty.
+#[tokio::test]
+async fn the_leader_serves_its_cache_indexs_summary() {
+    use proto::snapshot_request::Slice;
+    use smg_worker::kv_events::port::BatchOutcome;
+
+    use crate::{
+        store::{Registrant, Signals, WorkerFacts},
+        worker_host::tests::stored_chain,
+    };
+
+    let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
+    elector.lead_at(Instant::now());
+    let shared = &service.shared;
+    shared.store.set_term(1);
+    let asking = |key: &str| {
+        let signals = Signals {
+            events: true,
+            ..Signals::default()
+        };
+        let facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            models: vec!["model-a".to_owned()],
+            dp_size: 1,
+            signals,
+            ..WorkerFacts::default()
+        };
+        let written = shared
+            .objects
+            .upsert(&shared.store, facts, Registrant::Control);
+        written.expect("the store takes the write").id()
+    };
+    let heard = asking("grpc://10.0.0.5:8000");
+    let _quiet = asking("grpc://10.0.0.6:8000");
+    let tables = shared.objects.kv_tables().expect("the replica's tables");
+    let stored = stored_chain(&tables, heard, 1, &[1, 2]);
+    assert_eq!(stored, BatchOutcome::Applied);
+    let answer = service
+        .get_snapshot(snapshot(&[Slice::KvIndex]))
+        .await
+        .expect("served")
+        .into_inner();
+    let summed = proto::KvIndexSummary {
+        blocks: 2,
+        workers: 2,
+        ranks_live: 1,
+        ranks_resyncing: 0,
+        models: 1,
+    };
+    assert_eq!(answer.kv_index, Some(summed));
+    assert!(answer.workers.is_empty() && answer.gateways.is_empty() && !answer.truncated);
 }
