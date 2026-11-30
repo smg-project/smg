@@ -1229,8 +1229,8 @@ as every recorded case of this crate has it); the table reads both, and whether 
 written spelling is still open, with the tag of a request that owes no call.
 A JSON answer has no layout of its own. The registry lists the table under no
 repository name: its name selects it, and so does a model card whose architecture, model type or
-id its row names (`formats::table_for_card`). The gateway reads the family with it on every
-route, under either `--parser` choice: no legacy parser reads the format.
+id its row names (`formats::table_for_card`). The gateway reads the family with it on the chat,
+Responses and Messages routes, under either `--parser` choice: no legacy parser reads the format.
 
 ## Kimi K2 (`kimi_k2`)
 

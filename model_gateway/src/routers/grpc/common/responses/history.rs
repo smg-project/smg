@@ -2,7 +2,7 @@
 //! engine-side builders consume.
 //!
 //! Every path that rebuilds a request's history (the buffered, streaming and
-//! background responses of both pipelines) goes through [`load_history`]: the
+//! background responses) goes through [`load_history`]: the
 //! stored chain behind `previous_response_id`, then the stored items of
 //! `conversation`, then the request's own input, each stored item converted
 //! back by the one conversion of this module. A stored turn's tool calls and

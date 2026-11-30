@@ -25,7 +25,7 @@ use crate::{
                 mm_settings, pool_processes_media_refs, registration_lacks_media_processing,
             },
             regular::symphony::{
-                check_names, labels_select_nothing, read_over_by_the_mark,
+                check_names, labels_select_nothing, legacy_choice_reads, read_over_by_the_mark,
                 set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias,
             },
             utils::{ModelNames, Names, ParserResolver},
@@ -299,7 +299,8 @@ fn card_names(card: &ModelCard) -> Names {
 /// that table's series; publishing a table again sets nothing). An HTTP worker resolves none: only
 /// the gRPC and ZMQ pipeline reads with Symphony. The legacy parser choice and a model the legacy
 /// parsers read resolve none either (the fallback series of such a model, under `none`, exist from
-/// start-up).
+/// start-up), but a card that marks a table resolves it under the legacy choice too: its table
+/// reads the model under either choice (`regular::symphony::legacy_choice_reads`).
 fn symphony_table_of(
     card: &ModelCard,
     parser: ParserChoice,
@@ -307,18 +308,18 @@ fn symphony_table_of(
     flags: &Names,
     by_alias: &[ByAlias],
 ) -> Option<&'static str> {
-    if parser != ParserChoice::Symphony || connection_mode == ConnectionMode::Http {
+    if connection_mode == ConnectionMode::Http {
         return None;
     }
-    let labels = card_names(card);
-    table_label_read(
-        &ModelNames {
-            labels,
-            flags,
-            by_alias,
-        },
-        &card.id,
-    )
+    let names = ModelNames {
+        labels: card_names(card),
+        flags,
+        by_alias,
+    };
+    if legacy_choice_reads(parser, &names) {
+        return None;
+    }
+    table_label_read(&names, &card.id)
 }
 
 /// Under `--parser symphony`, the gateway's flags read a model ahead of the registry for every

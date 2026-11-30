@@ -119,9 +119,9 @@ pub(crate) fn prepare(
 ) -> Result<Prepared, Response> {
     let model = asks.model();
     // Only the chat and messages preparations choose a parser; a request
-    // that chose none (transcription shares the chat preparation) keeps the
-    // legacy parsers here and at the two sites below, whatever the enum's
-    // default.
+    // that chose none (transcription shares the chat preparation) takes the
+    // legacy choice here and at the two sites below, whatever the enum's
+    // default: the legacy parsers, or the table a model's cards mark.
     let parser = ctx.state.parser.unwrap_or(ParserChoice::Legacy);
     // What the model's workers say together, as the registry's membership
     // snapshot keeps it (`together`): the cards' parser names, and for a

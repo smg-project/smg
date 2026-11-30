@@ -230,8 +230,8 @@ pub(crate) async fn prepare_chat_like(
         // All of it, and whether the decoder keeps the special tokens the
         // reader needs, is decided as for a Messages request
         // (`reading::prepare`). Only the chat stage chooses a parser:
-        // transcription, which shares this preparation, keeps the legacy
-        // parsers.
+        // transcription, which shares this preparation, takes the legacy
+        // choice (the legacy parsers, or the table a model's cards mark).
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,

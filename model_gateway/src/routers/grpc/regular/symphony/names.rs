@@ -277,6 +277,13 @@ pub(crate) enum Reading {
     Fallback(Fallback),
 }
 
+/// Whether the `legacy` choice gives a model to the legacy parsers: it does, except for a model
+/// whose cards mark a table. One rule for what reads a request ([`reading`]) and for the table
+/// whose series a registration publishes (`workflow::steps::local::check_local_worker`).
+pub(crate) fn legacy_choice_reads(parser: ParserChoice, names: &ModelNames<'_>) -> bool {
+    parser != ParserChoice::Symphony && names.labels.table.is_none()
+}
+
 /// What reads `model`'s responses under `parser`. Under `legacy` the legacy parsers, except for a
 /// model whose cards mark a table (`symphony::formats::table_for_card`): no legacy parser reads
 /// such a model's format, so its table reads it under either choice. Else what [`decision`]
@@ -289,13 +296,11 @@ pub(crate) fn reading(
     model: &str,
     templates: &Templates,
 ) -> Result<Reading, SymphonyError> {
-    if parser != ParserChoice::Symphony {
-        // The table the facts of the model's cards mark stands ahead of the choice as it stands
-        // ahead of every name ([`decision`]): the legacy parsers would hand the model's thought
-        // and calls on as content.
-        return Ok(names.labels.table.map_or(Reading::Legacy, |table| {
-            Reading::Table(format_of(table, model), false)
-        }));
+    // The table the facts of the model's cards mark stands ahead of the choice as it stands
+    // ahead of every name ([`decision`]): the legacy parsers would hand the model's thought
+    // and calls on as content.
+    if legacy_choice_reads(parser, names) {
+        return Ok(Reading::Legacy);
     }
     Ok(match decision(names, model) {
         Decision::Template => Reading::Table(

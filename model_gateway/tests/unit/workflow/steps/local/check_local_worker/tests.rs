@@ -150,7 +150,8 @@ fn a_workers_registration_resolves_the_table_whose_failure_classes_are_published
 
 /// A card that marks a table (`symphony::formats::table_for_card`) resolves that table at the
 /// registration of a gRPC or ZMQ worker, by each of its facts alone and whatever parser its
-/// labels name; an HTTP worker and the legacy parser choice resolve none, as for every model.
+/// labels name, under the legacy parser choice too (the table reads the model under either
+/// choice); an HTTP worker resolves none, as for every model.
 #[test]
 fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_worker_alone() {
     let table = |card: &ModelCard, parser, connection_mode| {
@@ -180,6 +181,12 @@ fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_wor
         );
         assert_eq!(
             table(&card, ParserChoice::Legacy, ConnectionMode::Grpc),
+            Some("gpt_oss"),
+            "{}",
+            card.id
+        );
+        assert_eq!(
+            table(&card, ParserChoice::Legacy, ConnectionMode::Http),
             None,
             "{}",
             card.id
