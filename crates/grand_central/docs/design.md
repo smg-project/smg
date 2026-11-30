@@ -4623,8 +4623,8 @@ gateway                                           controller (leader)
   that keeps the sides of a placement that owes then keeps this one's, and the outcome its
   side reports is the one told. A controller records such a completion on that worker's
   circuit breaker too, where it holds the worker in the role the completion's side names. Nothing
-  holds the number of such ends one gateway can say. The gateway places no request by that
-  call yet **[planned]**. In process these tell the
+  holds the number of such ends one gateway can say. The gateway's regular HTTP router places a
+  single request by that call. In process these tell the
   gateway's own engine the outcome: the regular HTTP router's typed and pass-through routes, the
   HTTP pair route, the multipart transcription route, and a single request and a pair on the
   gRPC wire (section 9.2).
@@ -4651,10 +4651,11 @@ option. It takes the first of the answer's targets it can send to, and the reque
 its end then go to the controller on `Session`, as the reports of the answer's lease. Where no
 session stands, where no answer comes in time, or where none of the targets holds, the gateway's
 own engine decides the request over the followed list, under the document in force on that
-engine (the last one its controller pushed, else its start's), and tells the controller nothing
-of it. No other request is asked yet: a pair, an encode request, every request on the gRPC
-routes, a multipart transcription and the pair router's token count are decided by the gateway's
-own engine.
+engine (the last one its controller pushed, else its start's). Decided so under a session that
+stands, the request tells the controller its end as above, and no dispatch. With no session it
+tells nothing. No other request is asked yet: a pair, an encode request, every request on the
+gRPC routes, a multipart transcription and the pair router's token count are decided by the
+gateway's own engine.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,

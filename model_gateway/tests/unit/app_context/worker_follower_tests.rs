@@ -1419,15 +1419,25 @@ fn link(app: &AppContext) -> Link {
     under.expect("the registry's cell is set").link.clone()
 }
 
+/// What one placement of a request says of itself ([`placing`]).
+struct Placing {
+    /// Whether the controller's answer placed the request. The selection
+    /// series says so: a controller's placement is counted there under the
+    /// policy value `controller`, and one the gateway's own engine decides
+    /// under the name of its own policy.
+    by_controller: bool,
+    /// Whether the request tells its end. A controller's placement does:
+    /// its lease hears the request. So does one the gateway's own engine
+    /// decides behind an ask over a session that stands: it tells the
+    /// controller its end. With no session the gateway's own tells nothing,
+    /// under a spec whose stages keep nothing of a request.
+    tells_end: bool,
+}
+
 /// Places one request of [`MODEL`] as the regular HTTP router places it,
 /// by the gateway's own placer or by the two halves around the route's
-/// wait, and says whether the controller's answer placed it. The selection
-/// series says so: a controller's placement is counted there under the
-/// policy value `controller`, and one the gateway's own engine decides
-/// under the name of its own policy. Whether the answer tells its end says
-/// nothing of who placed it: a request the gateway's engine decides behind
-/// an ask tells the controller its end too.
-async fn placed_by_the_controller(app: &AppContext) -> bool {
+/// wait, and says what the placement says of itself.
+async fn placing(app: &AppContext) -> Placing {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
     let stated = Stated::nothing;
@@ -1444,12 +1454,21 @@ async fn placed_by_the_controller(app: &AppContext) -> bool {
             metrics::with_local_recorder(&recorder, place)
         }
     };
-    drop(placed.expect("a worker for the model"));
+    let tells_end = placed.expect("a worker for the model").tells_end();
     let counted = recorder.handle().render();
     let mut selections = counted
         .lines()
         .filter(|line| line.starts_with("smg_worker_selection_total{"));
-    selections.any(|line| line.contains("policy=\"controller\""))
+    Placing {
+        by_controller: selections.any(|line| line.contains("policy=\"controller\"")),
+        tells_end,
+    }
+}
+
+/// Whether the controller's answer places one request of [`MODEL`]
+/// ([`placing`]).
+async fn placed_by_the_controller(app: &AppContext) -> bool {
+    placing(app).await.by_controller
 }
 
 /// Asks until the controller's answer places a request of [`MODEL`]
@@ -1512,10 +1531,12 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
         assert_eq!(sent.load(Ordering::SeqCst), 1);
 
         // The controller stops: the session ends, and the gateway decides
-        // by itself over the list it followed.
+        // by itself over the list it followed. With no session it tells
+        // nothing of that request.
         stop.send(()).expect("the controller still serves");
         until("the session's end", || !link(&app).stands()).await;
-        assert!(!placed_by_the_controller(&app).await);
+        let decided = placing(&app).await;
+        assert!(!decided.by_controller && !decided.tells_end);
         assert_eq!(generate(&router).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 2);
     };
@@ -1836,8 +1857,12 @@ async fn a_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_her
     holding.await.expect("the controller's thread is held");
     assert!(link(&app).stands());
     let began = Instant::now();
-    assert!(!placed_by_the_controller(&app).await);
+    let decided = placing(&app).await;
+    assert!(!decided.by_controller);
     assert!(began.elapsed() >= placement::CONTROLLER_WAIT);
+    // Decided here behind an ask over a session that stands: the request
+    // tells the controller its end.
+    assert!(decided.tells_end);
     assert_eq!(generate(&router).await, StatusCode::OK);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
 
