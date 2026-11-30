@@ -1227,9 +1227,11 @@ What it leaves open: the forced header is the pipeline's spelling, with no space
 `<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,
 as every recorded case of this crate has it); the table reads both, and whether the tags take the
 written spelling is decided when the table takes the pipeline's place, with the tag of a request
-that owes no call. A JSON answer has no layout of its own; and the registry does not list the
-table yet, so no name and no model id selects it: the gateway's Harmony pipeline serves the family
-until it does.
+that owes no call. A JSON answer has no layout of its own. The registry lists the table under no
+repository name: its name selects it, and so does a model card whose architecture, model type or
+id its row names (`formats::table_for_card`). Under `--parser symphony` the gateway reads the
+family with it on the Messages route and on the chat requests its Harmony pipeline does not take;
+that pipeline still serves the chat and Responses requests it takes.
 
 ## Kimi K2 (`kimi_k2`)
 

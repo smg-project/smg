@@ -4831,9 +4831,14 @@ mod tests {
             // What the template writes after the thought's close, and the reading that text
             // alone gives: closed where the prompt ends with the close and the text.
             let after = format.around(|layout| layout.thought.as_ref()).1;
+            // The close of gpt-oss ends every message of the conversation, so the close and the
+            // text after it at a prompt's end say nothing of the thought: the table reads no
+            // prompt closed (`docs/tables.md`).
+            let ends_every_message = name == "gpt_oss";
             let by_the_layout = |prompt: &str| {
                 let close = thought.and_then(|thought| thought.close.as_deref());
-                !after.is_empty()
+                !ends_every_message
+                    && !after.is_empty()
                     && close.is_some_and(|close| {
                         prompt
                             .strip_suffix(after)
