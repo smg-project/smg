@@ -312,6 +312,80 @@ fn a_call_whose_deltas_were_read_keeps_them_at_its_closing_event() {
     assert_eq!(calls[0].arguments_buffer, STREAMED);
 }
 
+/// An upstream may announce a second call and stream a part of its
+/// arguments before it closes the first. The first call's closing event
+/// hands over that call alone: the second stays pending with what was
+/// read, and its own closing event hands it over whole.
+#[test]
+fn a_call_still_streaming_stays_pending_at_another_calls_closing_event() {
+    fn added(index: usize, id: &str, call_id: &str) -> Value {
+        json!({
+            "type": "response.output_item.added", "output_index": index,
+            "item": {
+                "type": "function_call", "id": id, "call_id": call_id, "name": "lookup",
+                "arguments": ""
+            }
+        })
+    }
+    fn delta(index: usize, id: &str, text: &str) -> Value {
+        json!({
+            "type": "response.function_call_arguments.delta", "output_index": index,
+            "item_id": id, "delta": text
+        })
+    }
+    fn done(index: usize, id: &str, arguments: &str) -> Value {
+        json!({
+            "type": "response.function_call_arguments.done", "output_index": index,
+            "item_id": id, "arguments": arguments
+        })
+    }
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    handler.process_parsed(None, &added(0, "fc_1", "call_1"));
+    handler.process_parsed(None, &delta(0, "fc_1", r#"{"q":1}"#));
+    handler.process_parsed(None, &added(1, "fc_2", "call_2"));
+    handler.process_parsed(None, &delta(1, "fc_2", r#"{"q":"#));
+
+    let action = handler.process_parsed(None, &done(0, "fc_1", r#"{"q":1}"#));
+    assert!(
+        matches!(action, StreamAction::ExecuteTools { .. }),
+        "{action:?}"
+    );
+    let calls = handler.take_pending_calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "the call still streaming is not handed over"
+    );
+    assert_eq!(calls[0].call_id, "call_1");
+    assert_eq!(calls[0].arguments_buffer, r#"{"q":1}"#);
+    assert_eq!(handler.pending_calls.len(), 1);
+    assert_eq!(handler.pending_calls[0].arguments_buffer, r#"{"q":"#);
+
+    handler.process_parsed(None, &delta(1, "fc_2", "2}"));
+    let action = handler.process_parsed(None, &done(1, "fc_2", r#"{"q":2}"#));
+    assert!(
+        matches!(action, StreamAction::ExecuteTools { .. }),
+        "{action:?}"
+    );
+    let calls = handler.take_pending_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].call_id, "call_2");
+    assert_eq!(calls[0].arguments_buffer, r#"{"q":2}"#);
+}
+
+/// A turn cut or stopped behind a hand-over closes every call it left
+/// half-open, a call whose arguments still stream too: the hand-over
+/// leaves such a call pending and the take of a cut returns it.
+#[test]
+fn the_take_of_a_cut_turn_returns_a_call_still_streaming() {
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    bootstrap_function_call_added(&mut handler);
+    assert!(handler.take_pending_calls().is_empty());
+    let half_open = handler.take_half_open_calls();
+    assert_eq!(half_open.len(), 1);
+    assert_eq!(half_open[0].call_id, "call_test");
+}
+
 /// The relay reads a turn on after the loop took a call: the upstream's
 /// own `output_item.done` of that call is dropped (the loop writes the
 /// call's umbrella itself) and does not kick the loop again.

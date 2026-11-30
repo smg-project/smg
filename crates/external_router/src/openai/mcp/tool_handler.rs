@@ -128,6 +128,10 @@ pub(crate) struct FunctionCallInProgress {
     pub output_index: usize,
     pub last_obfuscation: Option<String>,
     pub assigned_output_index: Option<usize>,
+    /// Whether the event that closes the call's arguments was read
+    /// (`function_call_arguments.done`, or the closing `output_item.done`
+    /// of its item). Until then its arguments may still stream.
+    pub arguments_ended: bool,
 }
 
 impl FunctionCallInProgress {
@@ -140,11 +144,18 @@ impl FunctionCallInProgress {
             output_index,
             last_obfuscation: None,
             assigned_output_index: None,
+            arguments_ended: false,
         }
     }
 
     pub fn is_complete(&self) -> bool {
         !self.name.is_empty()
+    }
+
+    /// Whether the tool loop can run the call: it has its name and the
+    /// event that closes its arguments was read.
+    pub fn is_closed(&self) -> bool {
+        self.is_complete() && self.arguments_ended
     }
 
     /// Lays the whole arguments a closing event carries into a buffer no
@@ -374,6 +385,10 @@ impl StreamingToolHandler {
                 // this one-shot behaviour both envelopes would be
                 // dropped and the client would never receive a final
                 // umbrella for the passthrough item.
+                if is_tool_call_done && belongs_to_pending_call {
+                    // The closing item ends the arguments of its own call.
+                    self.end_arguments(done_output_index);
+                }
                 if is_tool_call_done && belongs_to_pending_call && self.has_complete_calls() {
                     // MCP-dispatch path (R6.7b): suppress the upstream
                     // umbrella event and kick the tool loop — it will emit
@@ -623,7 +638,8 @@ impl StreamingToolHandler {
     }
 
     fn handle_arguments_done(&mut self, parsed: &Value) -> StreamAction {
-        if let Some(output_index) = extract_output_index(parsed) {
+        let output_index = extract_output_index(parsed);
+        if let Some(output_index) = output_index {
             let assigned_index = self.ensure_output_index(output_index);
             let arguments = parsed.get("arguments").and_then(|v| v.as_str());
             if let Some(call) = self.find_call_mut(output_index) {
@@ -634,6 +650,7 @@ impl StreamingToolHandler {
             }
         }
 
+        self.end_arguments(output_index);
         if self.has_complete_calls() {
             // Forward the triggering event — `function_call_arguments.done`
             // becomes `mcp_call_arguments.done` which is a sub-event
@@ -727,11 +744,56 @@ impl StreamingToolHandler {
             .expect("Just pushed to pending_calls, must have at least one element")
     }
 
-    fn has_complete_calls(&self) -> bool {
-        !self.pending_calls.is_empty() && self.pending_calls.iter().all(|c| c.is_complete())
+    /// Notes that a closing event ended the arguments of the pending call
+    /// at its upstream index. An event that names no pending call cannot
+    /// tell which call it closes: it ends every pending call, the way
+    /// each closing event did before one call was told from another.
+    fn end_arguments(&mut self, output_index: Option<usize>) {
+        let named = output_index.and_then(|index| {
+            self.pending_calls
+                .iter()
+                .position(|call| call.output_index == index)
+        });
+        for (position, call) in self.pending_calls.iter_mut().enumerate() {
+            if named.is_none_or(|at| at == position) {
+                call.arguments_ended = true;
+            }
+        }
     }
 
+    /// Whether a pending call can go to the tool loop.
+    fn has_complete_calls(&self) -> bool {
+        self.pending_calls
+            .iter()
+            .any(FunctionCallInProgress::is_closed)
+    }
+
+    /// Takes the calls a hand-over gives the tool loop: those named whose
+    /// closing event was read. A call whose arguments still stream stays
+    /// pending until its own closing event.
     pub fn take_pending_calls(&mut self) -> Vec<FunctionCallInProgress> {
+        // The usual turn closes each call before the next opens: every
+        // pending call goes, and the list is handed over as it stands.
+        let closed: Vec<_> = if self
+            .pending_calls
+            .iter()
+            .all(FunctionCallInProgress::is_closed)
+        {
+            std::mem::take(&mut self.pending_calls)
+        } else {
+            self.pending_calls
+                .extract_if(.., |call| call.is_closed())
+                .collect()
+        };
+        self.dispatched_tool_call_indices
+            .extend(closed.iter().map(|call| call.output_index));
+        closed
+    }
+
+    /// Takes every pending call, a call whose arguments still stream too:
+    /// a turn cut or stopped behind a hand-over closes them as not
+    /// executed.
+    pub fn take_half_open_calls(&mut self) -> Vec<FunctionCallInProgress> {
         self.dispatched_tool_call_indices
             .extend(self.pending_calls.iter().map(|call| call.output_index));
         std::mem::take(&mut self.pending_calls)

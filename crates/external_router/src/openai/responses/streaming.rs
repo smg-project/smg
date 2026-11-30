@@ -1328,7 +1328,7 @@ pub(super) fn handle_streaming_with_tool_interception(
                 // streamed, and the upstream is asked again with the calls
                 // that ran.
                 if end == RelayEnd::Broke {
-                    let half_open = handler.take_pending_calls();
+                    let half_open = handler.take_half_open_calls();
                     if !skip_streaming_tool_calls(
                         half_open,
                         NOT_EXECUTED_AT_STREAM_BREAK,
@@ -1374,7 +1374,7 @@ pub(super) fn handle_streaming_with_tool_interception(
                 // the non-streamed loop runs them; the rest of the batch is the
                 // stop, the loop's end before an answer.
                 let over_limit = state.total_calls.saturating_sub(effective_limit);
-                let skipped =
+                let mut skipped =
                     pending_calls.split_off(pending_calls.len().saturating_sub(over_limit));
 
                 // Execute all pending tool calls. Pass the caller-declared tools so
@@ -1411,6 +1411,9 @@ pub(super) fn handle_streaming_with_tool_interception(
                 }
 
                 if !skipped.is_empty() {
+                    // The stop ends the turn: a call whose arguments still
+                    // stream there is closed as not executed with the rest.
+                    skipped.extend(handler.take_half_open_calls());
                     warn!(
                         effective_limit,
                         skipped = skipped.len(),
