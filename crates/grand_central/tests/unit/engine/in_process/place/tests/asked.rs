@@ -1278,13 +1278,15 @@ const HANDS: EncoderFacts = EncoderFacts {
 /// An encode request's items go to the encoders the answer names beside
 /// its pair, in the keys' order, each the host's own object in its encoder
 /// list. The frame is the pair's one ask: it states the items, at the
-/// encode phase. Items that are references go as one to an encoder the
-/// host says pushes and processes references itself. Three lists with no
-/// item stated are asked as their pair, and their placement names no
-/// encoder.
+/// encode phase. An answer by chunks names fewer encoders than keys, and
+/// each takes a chunk of the items ([`EncodePlaced::runs`]): the host says
+/// its encoders hand a prepared input on. Items that are references go as
+/// one to an encoder the host says pushes and processes references itself.
+/// Three lists with no item stated are asked as their pair, and their
+/// placement names no encoder.
 #[tokio::test(start_paused = true)]
 async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
-    let mut peer = Peer::new(3);
+    let mut peer = Peer::new(4);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
     let host = &pair.host;
@@ -1324,6 +1326,26 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(Arc::ptr_eq(&encoders[0], pair.encoder(1).1));
     assert!(Arc::ptr_eq(&encoders[1], pair.encoder(0).1));
     assert!(!placement.encoders.one() && placement.owes_events());
+    drop(placement);
+
+    // An answer by chunks: one encoder that hands a prepared input on takes
+    // both items, and not as one.
+    let prepared = EncoderFacts {
+        handoff: EncodeHandoff::PreparedInput,
+        ..HANDS
+    };
+    let handing = [prepared; 2];
+    let by_chunks = EncodeLists::of(lists, pair.encoders.lent(), &handing, &[1, 1]);
+    let chunked = stated("\u{4}", by_chunks, Some(items));
+    let (told, beside) = (
+        pairs_of(&[pair.rows(0)]),
+        Some(placed_on(&[pair.encoder(0).0], false)),
+    );
+    let (_, asked) = host.asked_beside(&mut peer, &chunked, told, beside).await;
+    let placement = asked.place(&chunked).expect("a placement");
+    let encoders = placement.encoders.workers();
+    assert_eq!((encoders.len(), placement.encoders.one()), (1, false));
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
     drop(placement);
 
     // References taken as one, on an encoder that pushes and processes them.
@@ -1374,7 +1396,8 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
 /// one that states no end, one outside the encoder list, one that does not
 /// process the references of items that are references, one that does not
 /// push for items placed as one, and one that is not ready hold for
-/// nothing. Neither does an answer whose encoders are not one a key.
+/// nothing. Neither does an answer of fewer encoders than keys whose
+/// encoder hands no prepared input on.
 #[tokio::test(start_paused = true)]
 async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     let mut peer = Peer::new(9);

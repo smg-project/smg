@@ -1294,20 +1294,18 @@ mod linked {
 
     /// An answer whose encoders do not fit its request is one the
     /// handle cannot read: a pick that names no encoder for its keys,
-    /// a count that is not one a key, an encoder that names a pair.
+    /// more encoders than keys, an encoder that names a pair.
     /// Its pair's lease is released late, whole, as any unreadable
     /// pair's is, and the room is left empty.
     #[tokio::test(start_paused = true)]
     async fn an_encode_answer_the_handle_cannot_read_is_released_late() {
-        let short = proto::EncodePlaced {
-            encoders: two_encoders().encoders[..1].to_vec(),
-            ..two_encoders()
-        };
+        let mut long = two_encoders();
+        long.encoders.push(long.encoders[0]);
         let mut paired_encoder = two_encoders();
         paired_encoder.encoders[1].pair = Some(proto::Pair::default());
         for (beside, path) in [
             (None, "encode:"),
-            (Some(short), "encode.encoders:"),
+            (Some(long), "encode.encoders:"),
             (Some(paired_encoder), "encode.encoders.pair:"),
         ] {
             let mut peer = Peer::new(1);

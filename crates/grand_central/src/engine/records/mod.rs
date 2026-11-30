@@ -292,8 +292,11 @@ impl<'a> Live<'a> {
     /// says, of the process's word of published states
     /// ([`published_word`]), that every list of the decision stands under
     /// it ([`PoolRecords::stands`]) and that its host states no veto beside
-    /// the rows. The word is read here, ahead of every question a list asks
-    /// its workers under it and of every record the decision writes.
+    /// the rows. An encode request's caller says no there as well for a
+    /// request its pass may spread: the spread reads each encoder's count
+    /// of requests under every profile. The word is read here, ahead of
+    /// every question a list asks its workers under it and of every record
+    /// the decision writes.
     ///
     /// Every list, because the engine's rule for an emptied pool picks by
     /// the count in flight, also of rows that carry no veto: it steers

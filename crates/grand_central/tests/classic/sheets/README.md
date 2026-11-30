@@ -217,8 +217,15 @@ states, where it states one.
 Under `consistent_hashing` the gateway places one item of a `prepared_input` pair by the ring's walk under a load
 bound, so the walk's first encoder is not always the key's. An answer placed on such a pair has each key's place
 on the gateway's ring (`places`) and the offered encoders in the order the walk reaches them from there (`walks`).
-The replay lends that ring, and holds each key to its recorded encoder. No row carries several items for such a
-pair: the engine's encode pass spreads none yet.
+The replay lends that ring, and holds each key to its recorded encoder.
+
+Several items of a `prepared_input` pair are a spread. The gateway hands its encode policy the light encoders: the
+ones that hold fewer than two requests and fewer than their limit. It asks once a chunk of items, each time less
+the encoders the earlier chunks took. With one light encoder, or none, one encoder takes the whole request by its
+first item.
+
+A spread's row records its chunks. Its `offered` is the first chunk's list, and its `keys` are the chunks', each a
+chunk's first item. Its `walks` are each chunk's own list in the ring's order.
 
 The rows of `pair_select.json` are sequence rows and drawn rows whose pick is a pair. A row names the policy each
 pool runs under (`power_of_two` carries its load metric after a colon), whether shedding is on and, when the row
@@ -441,7 +448,7 @@ directory. The sha256 is of the file as committed.
 | `prefix_hash.json` | prefix hash: a key from a prompt's prefix, from a routing key and from nothing; the load bound and where a passed key goes; how deep the key reads; the boundaries a prompt is keyed at and the hand-down between their workers | `d92647556e91a3601ef647f12ae5784df2080dc3` | 47: 31 sequence, 16 drawn | `7f64bde829f86aed7615d46a82332eaa4cd55b0cdbf1fff59ef1163b59679296` | `classic_prefix_hash_rows.rs` |
 | `all_vetoed.json` | every policy, over a pool whose every usable worker is over its overload thresholds or doubted by the liveness tracker; a routing key under consistent hashing whose own worker is over them or doubted; a pool behind open circuit breakers | `342e02185362a5f7fc3b1c2faff76e15233b3ae2` | 104: 98 sequence, 6 drawn | `c0d252e295e893e49490172a4a8db218d3800c9c4e684481653261670e015e9f` | `classic_all_vetoed_rows.rs` |
 | `pair_index.json` | the prefill and decode pair index, on both pair wires under each pairing mode | `64ff5a437b5007af5079f0492b46f4e5a712b66f` | 23 pair rows | `383783a8a28bdc3d0753111fbb84df4be2713fe332b448938b9cb75f44dec694` | `classic_pair_rows.rs` |
-| `encode_pair.json` | a request with encode items: the pair, the encoders offered and each item's encoder | `ac4b6ec576dd12a6ee36f8a3f09285d0d926c52f` | 66: 66 sequence, 0 drawn | `9f483192aadf323755bdfd3185488ffd675c39bbd277d4972ca79977c1ca2d68` | `classic_encode_pair_rows.rs` |
+| `encode_pair.json` | a request with encode items: the pair, the encoders offered and each item's encoder | `2142b16e83d8fff75dd16c478bb460a24dbb2ed4` | 75: 75 sequence, 0 drawn | `ecc5dcb2549b24e83ee08abd4f661d6d54e58abc9e1a81b777945820c0a5a9bc` | `classic_encode_pair_rows.rs` |
 | `pair_select.json` | the placement of a prefill and decode pair: each side under its policy, a side over its overload thresholds or doubted whole, a decode's rooms, the prefill admission's bound, the least-loaded default's own rules, a role with no worker | `4ba2a6431357be5411a2383cdc4916b41471d722` | 40: 23 sequence, 17 drawn | `bd8426316ae7337ede82b5a931c1d00cd9dee1aca22c528278f32b2671846eb8` | `classic_pair_select_rows.rs` |
 | `pair_bound.json` | the placement of a pair behind the prefill admission's bound: every prefill at its bound with no decode ready, the prefill at its bound with the only open partner, a decode pool over its thresholds or doubted on every worker, with shedding on and off, a prefill with room and an open partner | `7526c6664e4916620fad715f204d35968568e3ee` | 8: 8 sequence, 0 drawn | `a0af115d810052da2c48dc44fdb4bb5961a6c8e24dfb189f5cbdf0714d7ed426` | `classic_pair_bound_rows.rs` |
 | `pair_runtime.json` | the placement of a pair on the wire that carries one runtime's request: a pair on one known runtime beside workers of none, its prefill at the admission's bound, not ready or over its thresholds, its decode not ready, a decode pool and a prefill pool over their thresholds on every worker, two known runtimes, a prefill with no partner on its runtime | `adf621bcfd7c1a7921435a008a58fc297eff6747` | 10: 10 sequence, 0 drawn | `4519479db78be320591b87ff32e7bf8b161c3a23aae6b1d17155641ea0b42e9b` | `classic_pair_runtime_rows.rs` |
@@ -563,11 +570,12 @@ fails once the reason no longer holds.
 - `power_of_two.json`: none. All 44 rows replay.
 - `all_vetoed.json`: none. All 104 rows replay.
 - `pair_index.json`: none. All 23 rows replay.
-- `encode_pair.json`: all 66 rows replay. In the twenty that place items by consistent hashing a key's encoder
-  is not held to the recorded one on the engine's own ring: two rings place no key alike. There the replay holds
-  each key to the encoders it was offered and equal keys to one encoder. Each of the twenty replays a second
-  time on a lent ring, and there every key is held to its recorded encoder. Ten of them are of the
-  `prepared_input` form, and their lent ring is the gateway's own, as the row records it.
+- `encode_pair.json`: all 75 rows replay. In the twenty-six that place items by consistent hashing a key's
+  encoder is not held to the recorded one on the engine's own ring: two rings place no key alike. There the replay
+  holds each key to the encoders it was offered, equal keys to one encoder and the chunks of a spread to an encoder
+  each. Each of the twenty-six replays a second time on a lent ring, and there every key is held to its recorded
+  encoder. Sixteen of them are of the `prepared_input` form, and their lent ring is the gateway's own, as the row
+  records it.
 
   The three rows under the sticky routing-key override replay through the one call of a host in process, under
   the document a gateway's routing settings give for the row: the pair pick for pick, a kept pair past the

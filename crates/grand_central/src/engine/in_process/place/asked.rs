@@ -525,21 +525,24 @@ fn columns_fit(lists: &EncodeLists<'_>, items: Option<&EncodeItems<'_>>) -> bool
             && lists.prefill_classes.len() == lists.pair.prefill.workers.len())
 }
 
-/// Each item's encoder as the answer names it beside its pick, in the
-/// keys' order, where every one of them can be sent to: `None` otherwise,
+/// The encoders the answer names beside its pick, in the keys' order,
+/// where every one of them can be sent to: `None` otherwise,
 /// and no target of such an answer is taken, as none is behind an encoder
 /// the host's own engine cannot send to. `told` is read against `items`,
 /// the items of the request stated again ([`wire::placed`]): an answer
-/// whose encoders are not one where it says so, else one a key, places
-/// nothing.
+/// whose encoders are not one where it says so, else one a key or one a
+/// chunk of keys, places nothing.
+/// Nor does one by chunks whose encoder hands no prepared input on.
 ///
 /// An encoder holds where the host's own object of its record stands in
 /// the encoder list of `lists` and is ready, at a place the request may
 /// take and no standing veto of the host masks, and where the host's own
 /// word of it takes the items ([`EncodeLists::facts`]): it hands to the
 /// prefill at place `prefill`, processes the items' references itself
-/// where they are references, and pushes where the answer puts the items
-/// as one. What the host states beside its encoders crosses in no frame.
+/// where they are references, pushes where the answer puts the items as
+/// one, and hands a prepared input on where the answer names fewer
+/// encoders than keys. What the host states beside its encoders crosses
+/// in no frame.
 /// The route's own rule is asked of no encoder. The host's tables are one
 /// entry a row here, for items that state a key ([`columns_fit`]).
 fn encoders_hold<G: Generation>(
@@ -556,13 +559,18 @@ fn encoders_hold<G: Generation>(
     let class = lists.prefill_classes.get(prefill).copied();
     let class = class.filter(|&class| class != 0);
     let one = placed.one();
+    // An answer by chunks names fewer encoders than keys.
+    let chunked = !one && placed.encoders().len() < items.keys.len();
     // What the host's encode side reads of the encoder at a place: it hands
     // to the prefill's class, processes the items' references itself where
-    // they are references, and pushes where the items go as one.
+    // they are references, pushes where the items go as one, and hands a
+    // prepared input on where it takes a chunk of them.
     let takes = |place: usize| {
         lists.facts.get(place).is_some_and(|of| {
             let pushes = of.handoff == EncodeHandoff::Push;
-            class == Some(of.class) && (!items.references || of.references) && (!one || pushes)
+            let prepared = of.handoff == EncodeHandoff::PreparedInput;
+            let form = (!one || pushes) && (!chunked || prepared);
+            class == Some(of.class) && (!items.references || of.references) && form
         })
     };
     let mut workers = Vec::with_capacity(placed.encoders().len());

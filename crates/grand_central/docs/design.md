@@ -1441,6 +1441,10 @@ another binding, costs it no read. A stage that reads a count of a session's req
 every binding of its document. The first decision behind a change of any published state asks
 each worker of its lists once, and a host's admission reads its workers as it did.
 
+An encode request that states several items is read from the worker objects all the same
+where an encoder of its list hands a prepared input on. The spread takes the encoders by
+their count of requests under every profile, and a record written ready states no count.
+
 The field `engine` numbers the list's data-parallel engines: records that state one number are
 ranks of one engine. `InProcess` writes the numbers once for a list, where it finds the list's
 engines. A default record leaves 0 on every record, which would read as one engine. So the field
@@ -2712,7 +2716,7 @@ impl InProcess {
 pub struct Placement<'a> {               // built, see part 3
     pub worker: Arc<dyn Worker>,         // where the request goes
     pub decode: Option<Arc<dyn Worker>>, // a pair's decode worker
-    pub encoders: Encoders,              // an encode request's encoders, one an item: one pointer wide
+    pub encoders: Encoders,              // an encode request's encoders, one a placed key: one pointer wide
     pub routing_key: Option<&'a str>,    // the key the document derived, for the in-flight counters
     pub profile: &'static str,           // the label of the profile that picked, for the host's own counts
     pub decode_profile: Option<&'static str>, // a pair's decode side's profile, by its label
@@ -3611,15 +3615,15 @@ request ──> route (HTTP or gRPC, any family)
 
   Where the decode's side alone runs consistent hashing, the engine places no such request (section 8.2), also where classic places it. A number that reaches no worker is the engine's miss too, said ahead of the binding's verdict below. The gateway's whole rule for a request that names its worker is **[planned]**.
 
-  A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand. A request of several items for a pair on the prepared-input handoff reads the 501 below.
+  A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand.
 
   Encoders that hand a prepared input on are a class the engine reads **[built]**. An encoder serves a prefill of its runtime that states the same contract, one text the engine compares whole (`EncodeHandoff::PreparedInput`). The gateway composes that text from four words of a worker's contract: the model's revision, the processor's contract, the embedding's dtype and its backend. A worker whose contract the classic rule takes on no side states none. The encode pass places one item among those encoders as classic's lines do, by the bounded walk.
 
+  It spreads several items as they do, over the encoders that hold fewer than two requests and fewer than their limit. Each such encoder takes a contiguous chunk of items, placed by the chunk's first item (`EncodePlaced::runs`). Where fewer than two encoders are that light, one encoder takes the whole request.
+
   The request states a second rule of its route there: a decode of such a runtime is one that an encoder serves, by the classic rule's own test.
 
-  Two fleets differ from classic there, and both are **[planned]**. The first is a request that carries several items for such a pair. Classic spreads them over distinct encoders, and the engine's pass spreads none yet. It takes a pair of another handoff where the model has one. Else the request reads the 501 `encode_under_grand_central`.
-
-  The second is a fleet with no shed option and an encoder over its overload thresholds. Classic may use that encoder where no encoder under them serves a pair it can place. A profile that lists the overload filter steers no item to it (section 5.6, step 8). So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  One fleet differs from classic there, and it is **[planned]**: a fleet with no shed option and an encoder over its overload thresholds. Classic may use that encoder where no encoder under them serves a pair it can place. A profile that lists the overload filter steers no item to it (section 5.6, step 8). So classic places the request where the engine's reads the 503, or the two place it on two pairs.
 
   Three answers are not the classic lines'. Prefills all at their admission limit make the route wait for a slot, as a pair's do. Where a prefill and a decode can pair and the document binds the model no encode plan, the engine declines the request under `binding`, behind a named worker's answer. That request is refused as a pair with no pair plan is: a 501 under the code `no_policy_plan_for_model`, with no retry hint. And a decision the engine itself refused reads the 500 above, as a pair's does.
 
@@ -4569,19 +4573,19 @@ classic code gave. A *recorder* is an ignored test beside classic's own code tha
 writes the sheet. The sheets are in `crates/grand_central/tests/classic/sheets/`. A crate
 test replays each line through the crate and compares.
 
-On main: 23 sheets, 575 lines.
+On main: 23 sheets, 602 lines.
 
 | | Sheets | Lines |
 |---|---|---|
-| replayed and passing | 22 | 570 |
+| replayed and passing | 22 | 597 |
 | recorded, replayed by nothing (`constraint_decider`) | 1 | 5 |
-| replayed through the engine (`InProcess`) | **9**, and 31 lines of `prefix_hash` | **203** |
+| replayed through the engine (`InProcess`) | **9**, and 31 lines of `prefix_hash` | **212** |
 | replayed lines held to an answer of the crate's own, not classic's | | 6 |
 
-A replay of all nineteen decision sheets through `InProcess` over worker objects is in work and not on main yet. On main nine sheets and 31 lines of `prefix_hash` replay through it. The nine are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (66 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines) and `ruled_turns` (8 lines).
+A replay of all nineteen decision sheets through `InProcess` over worker objects is in work and not on main yet. On main nine sheets and 31 lines of `prefix_hash` replay through it. The nine are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (75 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines) and `ruled_turns` (8 lines).
 
 The replay in work was run locally on 2026-11-22, on main (`096c0f5ea`), over the 408 lines that
-recorded a decision then. They are 397 of the 501 lines that point 1 below counts today, and the 11
+recorded a decision then. They are 397 of the 528 lines that point 1 below counts today, and the 11
 of a rank sheet that has left with its rule. The engine answers 286 as classic recorded and 28
 differently, and 94 cannot be asked yet.
 
@@ -4592,11 +4596,11 @@ the ring) lose lines, so the replay can fail.
 
 Five things follow, and they are the first work of section 16.
 
-1. **Only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns` and 31 lines of `prefix_hash` (203 lines) go through the engine** in main's own tests. The other replays of a decision sheet
+1. **Only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns` and 31 lines of `prefix_hash` (212 lines) go through the engine** in main's own tests. The other replays of a decision sheet
    call the decision function over hand-built candidates.
 
    Nineteen sheets
-   (501 lines) record a decision, and each has to replay through `InProcess` over worker
+   (528 lines) record a decision, and each has to replay through `InProcess` over worker
    objects. The other four (74 lines: `overload` 25, `pair_index` 23, `minimum_tokens` 18,
    `sticky_rank` 8) record an answer of the host.
 
@@ -4765,7 +4769,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The ten presets and the conversion from routing settings | **[built]** | |
 | A worker's `policy` label names its model's policy | **[partly]** | section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and the engine's table of the labels puts the document in force, a document put in force keeps the stages of a profile that did not change, the trees the engine is lent are made where a label's document first reads sent prefixes, and each labelled model runs a profile of its own; open: the differences from classic that section 3.3 names |
 | The stage interfaces and a builder's own stages | **[built]** | |
-| The engine over worker lists (`InProcess`) | **[partly]** | refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state; of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families` and `ruled_turns` (172), and 31 lines of `prefix_hash`, replay through it |
+| The engine over worker lists (`InProcess`) | **[partly]** | refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state; of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families` and `ruled_turns` (181), and 31 lines of `prefix_hash`, replay through it |
 | `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine | **[partly]** | no sheet over a healthy pool for three of them: `round_robin`'s turns, of single requests with a route's rule and with none, replay as recorded (`ruled_turns`, 8 lines). Under `round-robin` a pair's or an encode request's rule is asked of the prefills and the decodes its first decision names. That decision takes a turn of each whole list, and a decode behind a refused one takes that decode's share too. Classic narrows both lists by the rule first. A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either: 600 such requests go 0, 400 and 200 over three workers with the first refused |
 | `cache_aware` on that engine | **[partly]** | a single request whose maker names its entry by token ids (`RequestMaker::token_key`) can be decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it. A single request of token ids under a model whose index of cache events holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events. Under a profile that reads sent prefixes, and no stage of which reads the index's holders, it can be decided in a lent token tree beside that index. Under a tree index the engine's own record is read by no single request that is named its rows. Such a request, where no tree decides it and the index does not name it, is named no holder. A pair's side can still read that record, with its three faults, and so can a single decision that is handed its column whole. A request its host holds as text can be decided the same way in a lent string tree (`RequestMaker::text_key`), with or without an index of cache events. The gateway lends its string trees, and names the entry by classic's own key. This row describes an index of the kind `tree`; section 4.5 speaks of the kind `hash`, under which a single request of token ids can be decided inside a placement map its host lends |
 | `consistent_hashing`, `prefix_hash` on that engine | **[partly]** | placed on the ring the host lends (decision 3): through `place` the plain ring at the place the engine reads with the request's keys, and `prefix_hash` at the places the host's ring answers for the request's heads, where it answers for a head; that both are classic's is proven at stage 3; a host that lends none is placed on the crate's ring, which may be another worker than classic's |
@@ -5365,10 +5369,10 @@ The crate first (rule 7). Each stage ends with a test, and the next does not sta
 | 4 | **The controller on the one engine** (section 10.2); the old engine is deleted. | The controller's own tests pass on `InProcess`; the store-backed engine is gone; each line of the four host sheets (section 13.1) is answered. The end in full follows the table. |
 | 5 | **A gateway under a controller** (section 11). | A cluster run: gateways under a controller beside classic, with the controller stopped and started under load. |
 
-**Stage 1's end.** Every line of the 19 sheets that record a decision (501 of section 13.1's 575)
+**Stage 1's end.** Every line of the 19 sheets that record a decision (528 of section 13.1's 602)
 replays through the kept engine over worker objects. Each difference from classic is fixed or
 accepted as a named difference. Under decision 3 (a) the 16 `prefix_hash` lines that measure a
-key's tokens or a spread of prompts replay there with no ring lent, and their proof for a gateway
+key's tokens or a spread of prompts replay there with no ring lent. Their proof for a gateway
 is stage 3's.
 
 **Stage 4's end.** The controller's own tests pass on `InProcess`, and the store-backed engine is

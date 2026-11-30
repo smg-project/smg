@@ -354,7 +354,8 @@ pub(crate) fn decided_asking(
 /// other decision `placed` stays empty and `told` is not read.
 ///
 /// By the contract the encoders are one where the answer says `one`, else
-/// one a key, and an encoder names no pair. An answer that says otherwise
+/// one a key or one a chunk of keys ([`EncodePlaced::runs`]): no more than
+/// the keys. An encoder names no pair. An answer that says otherwise
 /// cannot be read. Neither can one that says `one` to a request that
 /// stated no key for its items as one, or that stated no item: the one key
 /// is placed in the stead of items alone. Nor can a pick of a request with
@@ -379,8 +380,15 @@ pub(crate) fn placed(
     if told.one && (items.one.is_none() || items.keys.is_empty()) {
         return Err(unread("encode.one", "the request stated no items as one"));
     }
-    let count = if told.one { 1 } else { items.keys.len() };
-    if told.encoders.len() != count {
+    // The one key's encoder alone, else an encoder a key at most: an
+    // answer by chunks names fewer, and none names no encoder for a key.
+    let (named, keys) = (told.encoders.len(), items.keys.len());
+    let fits = if told.one {
+        named == 1
+    } else {
+        named <= keys && (named == 0) == (keys == 0)
+    };
+    if !fits {
         return Err(unread("encode.encoders", "encoder count out of range"));
     }
     let room = placed.room(told.one);
