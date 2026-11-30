@@ -392,26 +392,19 @@ impl<E: Copy, const N: usize> PatchCells<E> for ChannelTables<E, N> {
     }
 }
 
-/// The cells of a wire of two bytes a channel, two pixels at once: their
-/// twelve bytes are three 32-bit words, each the wire bytes of two
-/// neighbouring channels side by side, read from the one small table a
-/// channel.
-struct PackedWords {
-    /// A channel's two wire bytes.
-    bytes: [[[u8; 2]; 256]; 3],
-    pad: [[u8; 2]; 3],
-}
+/// The pair writer over the channel tables of a wire of two bytes a
+/// channel: the twelve bytes of two pixels are three 32-bit words, each the
+/// wire bytes of two neighbouring channels side by side, read from those
+/// tables. A last odd pixel and the padding are the tables' own.
+struct PackedWords(ChannelTables<u8, 2>);
 
 impl PackedWords {
     /// `level` gives the 16 bits a raw value of a channel is written as, the
     /// low byte first on the wire.
     fn new(level: impl Fn(f32, usize) -> u16) -> Self {
-        Self {
-            bytes: std::array::from_fn(|c| {
-                std::array::from_fn(|byte| level(byte as f32, c).to_le_bytes())
-            }),
-            pad: std::array::from_fn(|c| level(PAD_BYTE, c).to_le_bytes()),
-        }
+        Self(ChannelTables::new(|raw, channel| {
+            level(raw, channel).to_le_bytes()
+        }))
     }
 }
 
@@ -420,11 +413,10 @@ impl PatchCells<u8> for PackedWords {
 
     fn extend_pixels(&self, pixels: &[[u8; 3]], output: &mut Vec<u8>) {
         let (pairs, odd) = pixels.as_chunks::<2>();
+        let table = &self.0.table;
         // A channel's two wire bytes as the low half of a word.
-        let word =
-            |c: usize, byte: u8| u32::from(u16::from_le_bytes(self.bytes[c][usize::from(byte)]));
-        // Iterators of exact length: the output grows once for the pairs
-        // and once for a last odd pixel.
+        let word = |c: usize, byte: u8| u32::from(u16::from_le_bytes(table[c][usize::from(byte)]));
+        // An iterator of exact length: the output grows once for the pairs.
         output.extend(
             pairs
                 .iter()
@@ -437,21 +429,12 @@ impl PatchCells<u8> for PackedWords {
                 })
                 .flatten(),
         );
-        output.extend(
-            odd.iter()
-                .flat_map(|pixel| {
-                    [
-                        self.bytes[0][usize::from(pixel[0])],
-                        self.bytes[1][usize::from(pixel[1])],
-                        self.bytes[2][usize::from(pixel[2])],
-                    ]
-                })
-                .flatten(),
-        );
+        // A last odd pixel is written by the tables.
+        self.0.extend_pixels(odd, output);
     }
 
     fn padding(&self, count: usize) -> Vec<u8> {
-        vec![self.pad; count].into_flattened().into_flattened()
+        self.0.padding(count)
     }
 }
 
