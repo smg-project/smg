@@ -1282,6 +1282,7 @@ impl Loaded<'_, '_> {
                         None,
                         loads,
                         now,
+                        |page| maker.token_key(page),
                         sends_to,
                         counted,
                     ))
@@ -1349,6 +1350,7 @@ impl Loaded<'_, '_> {
                         Some(held),
                         loads,
                         now,
+                        |page| maker.token_key(page),
                         sends_to,
                         counted,
                     )
@@ -1611,6 +1613,7 @@ impl Loaded<'_, '_> {
                     None,
                     loads,
                     now,
+                    |page| maker.token_key(page),
                     sends_to,
                     counted,
                     &lends,
@@ -1700,6 +1703,7 @@ impl<M: LendsLists> Decides<M> for InProcess {
                         Some(held),
                         loads,
                         now,
+                        |page| maker.token_key(page),
                         sends_to,
                         counted,
                         &lends,

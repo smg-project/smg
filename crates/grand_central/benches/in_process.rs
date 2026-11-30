@@ -524,6 +524,50 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The cache-aware preset on both sides of a pair whose callers hold
+    // conversations (`conversations.rs`), by the engine's entry: the host
+    // lends no tree, so each side reads who was sent the conversation in
+    // the engine's record of sent prefixes and writes its pick there.
+    Cell {
+        name: "pair_cache_aware_conversations",
+        document: || pair::of("cache_aware"),
+        request: pair::request,
+        caller: Some(pair::conversing),
+        fits: pair::fits,
+        words: pair::returned,
+        ..Cell::PLAIN
+    },
+    // The same pairs under a host that keeps a token tree for each side
+    // and lends it for the side's phase: each side is decided inside its
+    // own tree's walk, which stores the turn for the side's worker.
+    Cell {
+        name: "pair_cache_aware_trees",
+        document: || pair::of("cache_aware"),
+        request: pair::request,
+        behind: pair::lends,
+        caller: Some(pair::conversing),
+        fits: pair::fits,
+        words: pair::returned,
+        ..Cell::PLAIN
+    },
+    // The request of `pair_cache_aware` under that host: its maker names
+    // no entry, so its decision asks for the sides' trees and walks none.
+    Cell {
+        name: "pair_cache_aware_unnamed_lent",
+        document: || pair::of("cache_aware"),
+        request: pair::request,
+        behind: pair::lends,
+        ..Cell::PLAIN
+    },
+    // The same as a host states a prompt it holds as text: a request of
+    // text walks no token tree, so its decision keeps to the other road.
+    Cell {
+        name: "pair_cache_aware_text_lent",
+        document: || pair::of("cache_aware"),
+        request: pair::of_text,
+        behind: pair::lends,
+        ..Cell::PLAIN
+    },
     // Every prefill over its thresholds beside open decodes: the prefill
     // side's run sheds, and the pair's default makes each pair.
     Cell {

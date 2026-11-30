@@ -75,20 +75,23 @@
 
 use std::{
     cell::OnceCell,
+    hint::black_box,
     ops::Deref,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Barrier, OnceLock,
     },
     time::{Duration, Instant},
 };
 
+use kv_index::TokenTree;
 use smg_grand_central::{
     document::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
     engine::{
-        prefills_full, Decided, Decision, DecodeVerdict, Demands, Identity, InProcess, LendsLists,
-        LiftedVeto, PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, Plain,
-        PublishedList, Request, RequestMaker, ShedReason, Unplaced, WorkerLists,
+        prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
+        HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
+        PartnerClasses, Phase, PlaceRequest, Plain, PublishedList, Request, RequestMaker,
+        ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
     },
     store::GatewayId,
     tracking::{DecisionGuard, Outcome, Side, TransportClass},
@@ -102,8 +105,8 @@ use smg_worker::{
 use tokio::runtime::Builder;
 
 use super::{
-    encode, handed, measure, place, plain, preset, published, reports, ruled, signals, Cell, Host,
-    Run, Shadowed, Stated, MODEL,
+    conversations, encode, handed, measure, mix, place, plain, preset, published, reports, ruled,
+    signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -142,6 +145,15 @@ pub(super) fn of(name: &str) -> PolicySpec {
 pub(super) fn request(seed: u64) -> Request<'static> {
     let mut request = plain(seed);
     request.facts.phase = Phase::Prefill;
+    request
+}
+
+/// [`request`] hashed by its text, as a host states a prompt it holds as
+/// text: no side of such a pair walks a token tree, so its decision
+/// asks for none.
+pub(super) fn of_text(seed: u64) -> Request<'static> {
+    let mut request = request(seed);
+    request.facts.hash_kind = HashKind::Text;
     request
 }
 
@@ -407,6 +419,10 @@ impl RequestMaker for StatedPair<'_> {
     fn plain(&self) -> Option<Plain> {
         self.stated.plain()
     }
+
+    fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        self.stated.token_key(page)
+    }
 }
 
 impl LendsLists for StatedPair<'_> {
@@ -584,6 +600,148 @@ impl Decodes {
         }
         Some(target.position)
     }
+
+    /// One turn of a conversation as a pair's request of `host`, by the
+    /// engine's one entry: the prefill's place and the decode's id, with
+    /// both dispatches and each side's end told where the decision is
+    /// leased.
+    fn converse(
+        &self,
+        host: &Host,
+        seed: u64,
+        prompt: &conversations::Turn<'_>,
+    ) -> Option<(u32, WorkerId)> {
+        let stated = StatedPair {
+            stated: Stated {
+                host,
+                seed,
+                prompt: Some(prompt),
+            },
+            decodes: self,
+        };
+        let dated = OnceCell::new();
+        let clock = || *dated.get_or_init(Instant::now);
+        let Decided::Whole(decided, later) = host.engine.decide_at(&stated, clock).ok()? else {
+            return None;
+        };
+        let target = *decided.decision.pick()?.targets.first()?;
+        let decode = target.pair?.decode_id;
+        if decided.lease.is_some() {
+            let now = *dated.get()?;
+            let engine = PairsEngine(host.engine);
+            let mut held = DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, now);
+            held.dispatched(now);
+            held.dispatched_decode(now);
+            let end = |side, served| {
+                let mut end = Outcome::reported(200, TransportClass::Ok).with_served(side, served);
+                end.tokens_in = 1_024;
+                end
+            };
+            held.completed(&end(Side::Prefill, target.id), now);
+            held.completed(&end(Side::Decode, decode), now);
+        }
+        Some((target.position, decode))
+    }
+}
+
+/// What the host of the cell `pair_cache_aware_trees` lends the engine: a
+/// token tree for each side of the pair, of the prompts it sent to that
+/// side's workers, the prefills' first, a page the document's block. It
+/// keeps no index of cache events.
+struct LendsSides([Arc<TokenTree>; 2]);
+
+impl CacheIndexes for LendsSides {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        None
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+
+    fn token_tree(&self, _: &str, phase: Phase) -> Option<Arc<TokenTree>> {
+        match phase {
+            Phase::Prefill => Some(Arc::clone(&self.0[0])),
+            Phase::Decode => Some(Arc::clone(&self.0[1])),
+            Phase::Single | Phase::Encode => None,
+        }
+    }
+}
+
+/// What that cell makes behind its engine: the host's two trees, lent once,
+/// at its start.
+pub(super) fn lends(engine: &InProcess) {
+    let page = engine.spec().block_size().max(1) as usize;
+    let tree = || Arc::new(TokenTree::with_config(page, Default::default()));
+    let trees = LendsSides([tree(), tree()]);
+    engine.affinity().set_indexes(Arc::new(trees));
+}
+
+/// The decodes of a run whose callers hold conversations, kept for those
+/// callers: a cell's caller is handed the host's own list alone.
+static CONVERSE: OnceLock<&'static Decodes> = OnceLock::new();
+
+/// The run's timed turns that carried a conversation on, and those of them
+/// whose prefill, and whose decode, was the turn before's. Each caller adds
+/// its own at its end.
+static CARRIED: AtomicU64 = AtomicU64::new(0);
+static BACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// What a cell of a pair's conversations asks of a run ahead of its
+/// callers: they ask the engine's entry, and their prompts fit
+/// ([`conversations::fits`]).
+pub(super) fn fits(run: &Run) {
+    assert!(
+        run.entry == "decide_at",
+        "a pair's conversations ask the engine's entry"
+    );
+    conversations::fits(run);
+}
+
+/// One caller's turns of such a cell: each carries one of the caller's
+/// conversations on as a pair's request, by the engine's own entry, under
+/// the seed the runner gives that caller's turn. Timed as every caller's
+/// turns are ([`stretch`]).
+pub(super) fn conversing(
+    host: &Host,
+    start: &Barrier,
+    decisions: u64,
+    caller: u64,
+) -> (u64, u64, u64) {
+    let decodes = CONVERSE.get().expect("the run's decodes");
+    let said = conversations::Said::by(host.engine, caller, CALLER_WARM + decisions);
+    let (mut carried, mut back, mut last) = (0u64, [0u64; 2], None);
+    let turn = |turn: u64| {
+        let (prompt, carries) = said.turn(turn);
+        let seed = mix(caller << 40 | turn);
+        let pair = decodes.converse(host, black_box(seed), black_box(&prompt));
+        if carries && turn >= CALLER_WARM {
+            let sides: [fn((u32, WorkerId)) -> u64; 2] =
+                [|pair| u64::from(pair.0), |pair| pair.1 .0];
+            carried += 1;
+            for (back, side) in back.iter_mut().zip(sides) {
+                *back += u64::from(pair.map(side) == last.map(side));
+            }
+        }
+        last = pair;
+        pair.map(|pair| pair.0)
+    };
+    let timed = stretch(start, decisions, || {}, turn);
+    CARRIED.fetch_add(carried, Ordering::Relaxed);
+    for (side, back) in BACK.iter().zip(back) {
+        side.fetch_add(back, Ordering::Relaxed);
+    }
+    timed
+}
+
+/// The words such a cell adds at the end of its result line: how many
+/// timed turns carried a conversation on, and each side's share of them
+/// that went back to the worker of the turn before.
+pub(super) fn returned() -> String {
+    let carried = CARRIED.load(Ordering::Relaxed);
+    let rate = |side: &AtomicU64| side.load(Ordering::Relaxed) as f64 / carried.max(1) as f64;
+    let (prefill, decode) = (rate(&BACK[0]), rate(&BACK[1]));
+    format!(" turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}")
 }
 
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
@@ -717,6 +875,23 @@ pub(super) fn runs(run: &Run) -> bool {
         request,
         plain: request(0).plain(),
     };
+    // A cell whose callers hold conversations: they reach the decodes by
+    // the run's own place for them, and ask the engine's entry.
+    if run.cell.caller.is_some() {
+        let decodes: &'static Decodes = Box::leak(Box::new(decode_side));
+        assert!(CONVERSE.set(decodes).is_ok(), "one run a process");
+        let converted = || host.conversions() + engine.conversions(decodes.list.lent());
+        let decide = |seed| decodes.place::<false>(&host, seed);
+        measure(
+            run,
+            &host,
+            upkeep,
+            || feed.publish(&loads),
+            converted,
+            decide,
+        );
+        return true;
+    }
     // A pair's reports are converted a list: its two lists' counts together.
     let converted = || host.conversions() + engine.conversions(decode_side.list.lent());
     // The one call a host makes for a request, where the run asks it.

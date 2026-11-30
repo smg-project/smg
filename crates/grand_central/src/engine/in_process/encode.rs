@@ -50,6 +50,7 @@ use crate::engine::{
     in_process::lists::LentList,
     records::{HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
+    TokenKey,
 };
 
 #[cfg(test)]
@@ -265,7 +266,8 @@ impl EncodeLists<'_> {
         let document = engine.in_force();
         let engine = engine.under(&document);
         let sides = self.asked(engine);
-        self.decide_over(
+        // No maker names an entry in a tree here: no tree is asked for.
+        self.decide_over::<false>(
             engine,
             sides,
             None,
@@ -274,6 +276,7 @@ impl EncodeLists<'_> {
             request,
             items,
             placed,
+            |_| None,
             |_| true,
             |_| true,
             SessionCountedUnder::default,
@@ -376,7 +379,7 @@ impl EncodeLists<'_> {
         clippy::too_many_arguments,
         reason = "a pair's inputs and the encode side's"
     )]
-    fn decide_over(
+    fn decide_over<'p, const TREES: bool>(
         &self,
         engine: Loaded<'_, '_>,
         (prefill, decode): (&PoolMembers, &PoolMembers),
@@ -386,6 +389,7 @@ impl EncodeLists<'_> {
         request: &mut Request<'_>,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
+        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
         sends_to: impl Fn(&Target) -> bool,
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
@@ -455,7 +459,7 @@ impl EncodeLists<'_> {
             }
             None => facts,
         };
-        let mut decide = |buffers: &mut Buffers| {
+        let decide = |buffers: &mut Buffers| {
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
@@ -627,6 +631,22 @@ impl EncodeLists<'_> {
             };
             // Each side of the pair is handed its own list's column of who
             // holds the prompt, as a pair's first decision is.
+            // The road that asks each side's tree is an instance of this
+            // function of its own, as a pair's is.
+            if TREES {
+                return overlap::decide_in_trees(
+                    &engine.affinity,
+                    spec,
+                    facts,
+                    Some(|| listed(prefill, prefill_records)),
+                    || listed(decode, decode_records),
+                    &mut buffers.columns,
+                    token_key,
+                    sends,
+                    over_columns,
+                    |_, _| {},
+                );
+            }
             overlap::decide_by_columns(
                 &engine.affinity,
                 spec,
@@ -747,9 +767,11 @@ impl Loaded<'_, '_> {
         self.over_three(maker, placed, |lists, request, loads, placed| {
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
+            let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
             decide(
-                self, lists, request, items, loads, placed, now, sends_to, encoder, counted,
+                self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
+                counted,
             )
         })
     }
@@ -768,6 +790,7 @@ impl Loaded<'_, '_> {
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
+            let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
             let decided = decided(
                 self,
@@ -777,6 +800,7 @@ impl Loaded<'_, '_> {
                 loads,
                 placed,
                 clock(),
+                token_key,
                 sends_to,
                 encoder,
                 counted,
@@ -862,7 +886,7 @@ impl Loaded<'_, '_> {
     clippy::too_many_arguments,
     reason = "an encode request's inputs, and where its caller sends it"
 )]
-pub(super) fn decide(
+pub(super) fn decide<'p>(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
     request: &mut Request<'_>,
@@ -870,6 +894,7 @@ pub(super) fn decide(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -909,7 +934,27 @@ pub(super) fn decide(
         placed.clear();
         return single::declined(own, request, DECODE_LATER);
     }
-    lists.decide_over(
+    // The pair's side that may be decided inside a token tree its host
+    // lends is asked for its tree on a road of its own, as a pair's is.
+    let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
+    let kind = request.facts.hash_kind;
+    if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
+        return lists.decide_over::<true>(
+            own,
+            sides,
+            encoders,
+            loads,
+            now,
+            request,
+            items,
+            placed,
+            token_key,
+            sends_to,
+            sends_to_encoder,
+            counted,
+        );
+    }
+    lists.decide_over::<false>(
         own,
         sides,
         encoders,
@@ -918,6 +963,7 @@ pub(super) fn decide(
         request,
         items,
         placed,
+        token_key,
         sends_to,
         sends_to_encoder,
         counted,
@@ -935,7 +981,7 @@ pub(super) fn decide(
     clippy::too_many_arguments,
     reason = "an encode request's inputs, and where its caller sends it"
 )]
-pub(super) fn decided(
+pub(super) fn decided<'p>(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
     request: &mut Request<'_>,
@@ -943,6 +989,7 @@ pub(super) fn decided(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -955,6 +1002,7 @@ pub(super) fn decided(
         loads,
         placed,
         now,
+        token_key,
         sends_to,
         sends_to_encoder,
         counted,

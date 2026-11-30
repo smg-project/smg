@@ -495,10 +495,13 @@ impl ModelLists for PublishedLists {
 /// (`Needs::sent_prefixes`), and a gateway asks them before it makes its
 /// trees.
 ///
-/// The engine decides no request but a single one inside a lent tree, so the
-/// program lends its tree at no other phase. It keeps no index of its workers'
-/// cache events, since its workers read as publishing none. It keeps no tree
-/// of prompts held as text, since it holds every prompt as token ids.
+/// The program keeps one tree a model, of the prompts it sent to single
+/// workers, and lends it for a single request alone. The engine decides a
+/// side of a pair inside a tree too, where its host lends one for the side's
+/// phase, a tree a side: this program keeps none for a side, so its pairs
+/// read the engine's own record of sent prefixes. It keeps no index of its
+/// workers' cache events, since its workers read as publishing none. It keeps
+/// no tree of prompts held as text, since it holds every prompt as token ids.
 struct Trees(Arc<ModelTrees>);
 
 impl CacheIndexes for Trees {

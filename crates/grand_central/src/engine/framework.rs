@@ -8238,10 +8238,29 @@ impl Engine {
     /// model has no pair binding, and for a phase its plan has no side for.
     #[cfg(feature = "in-process")]
     pub(crate) fn side_reads_sent_alone(&self, model: &str, side: Phase) -> bool {
-        self.pair_binding(model)
-            .and_then(|binding| profile_index(binding, side))
-            .and_then(|index| self.named_by.get(usize::from(index)))
+        self.side_named_by(model, side)
             .is_some_and(|by| by.sent_alone)
+    }
+
+    /// Whether the pool of the profile that decides `side` of `model`'s
+    /// pair keeps the record of sent prefixes for it: a stage of that
+    /// profile reads sent prefixes ([`Self::reads_sent_for`] of the side's
+    /// profile). A side of that word can be decided inside the tree its
+    /// host lends for the side's phase. Read once a table, as
+    /// [`Self::side_reads_sent_alone`] is. `false` where the model has no
+    /// pair binding, and for a phase its plan has no side for.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn side_reads_sent(&self, model: &str, side: Phase) -> bool {
+        self.side_named_by(model, side).is_some_and(|by| by.sent)
+    }
+
+    /// What the build kept of the profile that decides `side` of `model`'s
+    /// pair: the side's profile of the model's pair binding
+    /// ([`Self::pair_binding`]).
+    #[cfg(feature = "in-process")]
+    fn side_named_by(&self, model: &str, side: Phase) -> Option<&NamedBy> {
+        let index = profile_index(self.pair_binding(model)?, side)?;
+        self.named_by.get(usize::from(index))
     }
 
     /// The record of sent prefixes a host keeps for a pool, for the
