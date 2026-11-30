@@ -478,12 +478,13 @@ impl RedisConversationItemStorage {
     }
 }
 
-/// How many ids a read of a conversation's index asks: the caller's count, and behind a
-/// cursor 32 more, for the cursor itself and the links that share its score. A sum past
-/// the largest signed value is asked as that value, which no index holds; added and cast
+/// How many ids a read of a conversation's index asks: from the head the caller's count
+/// and one more, which tells whether a link stands behind the count; behind a cursor 32
+/// more, for the cursor itself and the links that share its score. A sum past the
+/// largest signed value is asked as that value, which no index holds; added and cast
 /// unchecked it overflows or wraps.
 fn index_count(limit: usize, behind_cursor: bool) -> isize {
-    let slack = if behind_cursor { 32 } else { 0 };
+    let slack = if behind_cursor { 32 } else { 1 };
     isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
 }
 
@@ -565,8 +566,7 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
 /// where the index holds no link behind the last link the read read and that link is
 /// the last row listed; with no link read, where the index holds none behind the
 /// cursor. A link behind the last row leaves it `false`, also one whose row expired or
-/// lies past the count, and so does a read from the head that the index answered in
-/// full (it asks no id beyond its count) and one that ends on its own cursor.
+/// lies past the count, and so does a read that ends on its own cursor.
 async fn list_walk<R: LinkReads + Send>(
     reads: &mut R,
     mut after: Option<String>,
