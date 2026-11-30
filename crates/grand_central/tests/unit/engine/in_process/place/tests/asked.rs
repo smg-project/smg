@@ -715,7 +715,9 @@ async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
 /// first decision's here. The placement's own call reads no row, and
 /// nothing is told of the decode it took. The prefill's end is told as
 /// before, and a first decision's decode that is sent as it stood is told
-/// under its row.
+/// under its row. A host that keeps the placement's sides asks the two
+/// halves of the pair's decode side: the decode it takes is told under its
+/// own row too, by the outcome its side's handle reported.
 #[tokio::test(start_paused = true)]
 async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row() {
     let ok = || Outcome::reported(200, TransportClass::Ok);
@@ -765,6 +767,47 @@ async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row(
         assert!(silent(&mut peer), "{road}");
         assert!(!placement.owes_events(), "{road}");
     }
+
+    // The road of a host that keeps the sides: the two halves of the
+    // pair's decode side reach the same read of the row.
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let first = placement
+        .decode
+        .clone()
+        .expect("the first decision's decode");
+    let (mut prefill, decode) = placement.kept().sides();
+    let mut decode = decode.expect("a pair's decode side");
+    prefill.sent();
+    trip(&first);
+    let ask = decode.decode_asked(&host.objects, &request, WAIT);
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let taken = decode.decode_placed(unasked, &request);
+    let taken = taken.expect("the engine's own decode");
+    assert!(!Arc::ptr_eq(&taken, &first), "another decode is taken");
+    decode.sent();
+    let ends = (prefill.side_end(), decode.side_end());
+    ends.0.reported(ok());
+    ends.1.reported(ok());
+    drop((prefill, ends.0));
+    let told_first = told_of(report(&mut peer).await);
+    drop((decode, ends.1));
+    let told = told_of(report(&mut peer).await);
+    let at = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).1, &taken));
+    let row = pair.rows(at.expect("a listed decode")).1;
+    let sides = (
+        i32::from(proto::Side::Prefill),
+        i32::from(proto::Side::Decode),
+    );
+    assert_eq!((told_first.side, told.side), sides, "its sides");
+    let stated = (told.served, told.lease_id);
+    assert_eq!(stated, (row.0, told_first.lease_id), "its sides");
+    assert!(silent(&mut peer), "its sides");
 }
 
 /// A controller's shed is the request's answer, under its reason and its
