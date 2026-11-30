@@ -2177,7 +2177,9 @@ fn up_to_frame_indices(total_frames: usize, max_frames: usize) -> Vec<usize> {
 /// ([`VideoFetchConfig::loader_fps`]): `floor(duration x rate)` where that is
 /// under `max_frames`, as the loader takes the smaller of its count and its
 /// rate; `max_frames` where no rate above zero is stated (the loader reads
-/// no other) or the clip's own rate is unknown.
+/// no other). The loader reads a clip whose own rate is unknown as zero
+/// seconds long: under a stated rate its budget is zero, which the pick's
+/// one frame at least makes its first frame.
 fn rate_bounded_budget(
     max_frames: usize,
     total_frames: usize,
@@ -2187,10 +2189,12 @@ fn rate_bounded_budget(
     let Some(rate) = loader_fps.filter(|rate| rate.is_finite() && *rate > 0.0) else {
         return max_frames;
     };
-    if !(fps.is_finite() && fps > 0.0) {
-        return max_frames;
-    }
-    let by_rate = (total_frames as f64 / fps * rate).floor();
+    let duration = if fps.is_finite() && fps > 0.0 {
+        total_frames as f64 / fps
+    } else {
+        0.0
+    };
+    let by_rate = (duration * rate).floor();
     if by_rate < max_frames as f64 {
         by_rate as usize
     } else {

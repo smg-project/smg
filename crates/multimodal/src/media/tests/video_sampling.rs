@@ -543,8 +543,35 @@ fn a_stated_loader_rate_bounds_the_budget_sampler() {
     assert_eq!(sampled_frame_indices(15, 30.0, cfg), vec![0]);
     // No rate stated: the budget alone.
     assert_eq!(sampled_frame_indices(300, 30.0, up_to_cfg(32)).len(), 32);
-    // A clip whose own rate is unknown keeps the budget, as before.
-    assert_eq!(sampled_frame_indices(300, 0.0, cfg).len(), 32);
+}
+
+/// The loader reads a clip whose own rate is unknown as zero seconds long:
+/// under a stated rate it takes one frame, the first; with no rate stated
+/// the budget stands.
+#[test]
+fn a_stated_loader_rate_leaves_a_clip_of_unknown_rate_its_first_frame() {
+    let stated = VideoFetchConfig {
+        loader_fps: Some(1.0),
+        ..up_to_cfg(32)
+    };
+    let budget = sampled_frame_indices(300, 30.0, up_to_cfg(32));
+    for unknown in [0.0, -1.0, f64::NAN] {
+        assert_eq!(
+            sampled_frame_indices(300, unknown, stated),
+            vec![0],
+            "{unknown}"
+        );
+        assert_eq!(
+            loader_frames(300, 300, unknown, stated),
+            (300, vec![0]),
+            "{unknown}"
+        );
+        assert_eq!(
+            sampled_frame_indices(300, unknown, up_to_cfg(32)),
+            budget,
+            "{unknown}"
+        );
+    }
 }
 
 /// The loader reads a rate only above zero: a rate of zero or below, or one
