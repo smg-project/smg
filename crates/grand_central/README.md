@@ -183,7 +183,7 @@ A host can add stages of its own in three ways:
 
 - An SMG gateway that asks a standalone service for its decisions.
 - A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed` or a `consistent-hash` scorer.
+- A match on a prompt size, a header, a tenant or a priority beside five things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
 - A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
 - `admission` on a binding.
