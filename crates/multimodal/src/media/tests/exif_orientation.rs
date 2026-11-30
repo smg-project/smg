@@ -212,6 +212,31 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
             header(&[&segment(0xFE, b"JFIF"), sideways]),
             Rotate90,
         ),
+        (
+            "an APP2 ICC prefix with no room for a chunk is stepped over",
+            header(&[&segment(0xE2, b"ICC_PROFILE\0\x01\x01"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP2 MPF prefix of five bytes is stepped over",
+            header(&[&segment(0xE2, b"MPF\0x"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP13 IPTC prefix alone is stepped over",
+            header(&[&segment(0xED, b"Photoshop 3.0\0"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an APP14 body shorter than its Adobe tag is stepped over",
+            header(&[&segment(0xEE, b"Adob"), sideways]),
+            Rotate90,
+        ),
+        (
+            "an Adobe APP14 segment is stepped over",
+            header(&[&segment(0xEE, b"Adobe\0\x64\0\0\0\0\x01"), sideways]),
+            Rotate90,
+        ),
     ];
     for tag in 1..=8 {
         let expected = Orientation::from_exif(tag).expect("a tag of one to eight");
