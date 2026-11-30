@@ -365,6 +365,15 @@ them:
 A request of the family left out is then refused: the token count in a gateway of one router,
 each single request in a gateway of many routers.
 
+The settings say which families a document leaves out, and why (`RoutingSettings::left_out`).
+The call takes the document in force and answers one record a cause (`LeftOut`). A record names
+its families by the narrowest plan that binds each: `single`, `pd-pair` or `epd`. It carries the
+refusal of the plan the settings passed over, the last that binds them. Plans passed over for
+equal refusals share one record, so a refusal is said once. Whether a document binds a family is
+the engine's rule, read off the bindings by phase, so a binding of the `epd` plan binds pairs
+too. No model is read: a family the document binds for some models alone is not named. Under a
+supplied document a record carries no refusal.
+
 A user may supply a document instead. Both launchers refuse beside it, by name, each routing flag
 that the document replaces. The command line refuses such a flag where it was typed, even at its
 default value. The Python launcher cannot tell whether a flag was typed, and refuses one that is
@@ -3536,6 +3545,11 @@ request ──> route (HTTP or gRPC, any family)
   the code `no_policy_plan_for_model`, with no retry hint. A decision the engine itself refused
   reads the 500 below, judged from no pool.
 
+  The gateway's start says which families the spec in force leaves out, in one warning. It names
+  each by its plan, `single`, `pd-pair` or `epd`, with the routing settings' refusal of the plan
+  that would have bound it (section 3.3). A supplied spec has no such refusal, and the warning is
+  then said at every start where the spec binds fewer families than the routers serve.
+
   Every other refusal is judged from the pool, as classic judges its own. Where that pool reads
   unavailable, the refusal's line names what the engine shed the request under. The pair router's
   token count is apart: it keeps its own 503 there, and writes no refusal line. The engine's own
@@ -3549,7 +3563,7 @@ request ──> route (HTTP or gRPC, any family)
   said, as classic asks it.
 
   A pair the policy spec in force binds no pair plan for is refused with a 501 under the code
-  `no_policy_plan_for_model`, with no retry hint.
+  `no_policy_plan_for_model`, with no retry hint. The start's warning names that family too.
 
   A model with no worker on a side, or with no pair that shares a transfer protocol, is answered for
   that ahead of the engine, as under classic. A pair the engine declined under any other name is

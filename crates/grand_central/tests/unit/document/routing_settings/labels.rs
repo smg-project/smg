@@ -9,7 +9,9 @@ use super::*;
 /// The session rule and the key sources are each policy's own, either
 /// way round. Under a main policy of `manual` a round robin label's
 /// binding names no rule and no key, so its model's keyed requests take
-/// turns. Under round robin a `manual` label brings the manual rule and
+/// turns. In a gateway of many routers under the sticky override that
+/// main policy keeps its bindings, and the label takes the override's
+/// rule. Under round robin a `manual` label brings the manual rule and
 /// its header to the view, and a hash ring label its own sources.
 #[test]
 fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
@@ -21,6 +23,36 @@ fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
     assert!(own.bindings[0].sessions.is_some());
     assert_eq!(document.bindings[1], own.bindings[0]);
     assert_eq!(document.view, own.view);
+
+    // A gateway of many routers under the sticky override, the same way
+    // round. The manual main keeps its two bindings and its own rule: the
+    // override places no manual side. The round robin label takes the
+    // rule and the key its policy gets as the main policy there, which
+    // are the override's. A label changes no family the document binds.
+    let mut sticky = many_routers(manual);
+    sticky.routing_key_override.enabled = true;
+    let own = sticky.policy_document().expect("the manual document");
+    let document = with_labels(&sticky, &[("m", "round_robin")]).expect("a labelled one");
+    let [sides, single] = own.bindings.as_slice() else {
+        panic!("three sides and a single binding, not {:?}", own.bindings);
+    };
+    assert_eq!(sides.plan, Some(PlanName::Epd));
+    assert_eq!(document.bindings.len(), 3);
+    assert_eq!(&document.bindings[0], sides);
+    assert_eq!(&document.bindings[2], single);
+    let as_main = RoutingSettings {
+        policy: at_flag_defaults("round_robin"),
+        ..sticky.clone()
+    };
+    let as_main = as_main.policy_document().expect("the round robin document");
+    let as_main = as_main.bindings.last().expect("its single binding");
+    let label = &document.bindings[1];
+    assert_eq!(label.matcher.model, "m");
+    assert!(label.sessions.is_some());
+    assert_eq!(label.sessions, as_main.sessions);
+    assert_eq!(label.routing_key, as_main.routing_key);
+    assert_ne!(label.sessions, single.sessions);
+    assert_eq!(sticky.left_out(&document), Ok(Vec::new()));
 
     let turns = config(at_flag_defaults("round_robin"));
     let own = turns.policy_document().expect("the round robin document");

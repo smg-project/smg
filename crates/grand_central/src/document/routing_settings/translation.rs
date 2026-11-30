@@ -80,7 +80,7 @@ const ENCODE_SIDE: &str = "encode";
 type Side<'a> = (&'static str, &'a PolicySettings);
 
 /// A document and, binding by binding, the sides its plan runs.
-type Planned<'a> = (PolicySpec, Vec<Vec<Side<'a>>>);
+pub(super) type Planned<'a> = (PolicySpec, Vec<Vec<Side<'a>>>);
 
 /// The presets the mode's policies name, as a document of one binding, with
 /// its profiles: one named for the policy under the regular mode, one a side

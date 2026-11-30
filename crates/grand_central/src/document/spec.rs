@@ -887,6 +887,19 @@ impl Default for Match {
     }
 }
 
+impl Match {
+    /// Whether the binding takes every request of the phases it covers: it
+    /// names every model, and states no fact of the request and no label.
+    fn takes_every_request(&self) -> bool {
+        self.model == "*"
+            && self.tenant.is_none()
+            && self.priority.is_none()
+            && self.header.is_none()
+            && self.prompt_tokens.is_none()
+            && self.labels.is_empty()
+    }
+}
+
 /// The queued requests, summed over an engine's ranks, at or above which
 /// a binding whose overload block is on vetoes the engine's rows, where
 /// the worker's registration states no count: the crate's default. No
@@ -1355,6 +1368,20 @@ impl PlanName {
                 (Phase::Prefill, "prefill"),
                 (Phase::Decode, "decode"),
             ],
+        }
+    }
+
+    /// How a request of the family this plan is the narrowest one for is
+    /// bound: the phase its binding is found by, and the side that
+    /// binding's plan must name. A single request is found by its own
+    /// phase and needs the `single` side. A pair is found by its prefill
+    /// and needs that side. An encode request is found by its pair's
+    /// prefill too, and needs the `encode` side.
+    fn family(self) -> (Phase, &'static str) {
+        match self {
+            Self::Single => (Phase::Single, "single"),
+            Self::PdPair => (Phase::Prefill, "prefill"),
+            Self::Epd => (Phase::Prefill, "encode"),
         }
     }
 }
@@ -1977,6 +2004,46 @@ impl PolicySpec {
     #[must_use]
     pub fn index_for(&self, model: &str) -> Option<(&str, &IndexSpec)> {
         index_matching(&self.index, model)
+    }
+
+    /// Whether the document binds a plan for a family of requests, named
+    /// by the narrowest plan that binds it: a single request under
+    /// `single`, a pair under `pd-pair`, an encode request under `epd`.
+    ///
+    /// It is the engine's rule, read off the document. A request is
+    /// decided by the first binding that covers the phase it is found by
+    /// ([`PlanName::family`]), and declined where that binding's plan has
+    /// no side for it. So an `epd` binding binds a pair, and a binding of
+    /// the single plan that covers the prefill phase binds none.
+    ///
+    /// No model is read. A binding with the side binds the family, for the
+    /// requests it takes. One without it ends the walk where it takes
+    /// every request ([`Match::takes_every_request`]): no binding behind it
+    /// is reached. So the answer is no only where no request of the
+    /// family is bound, whatever its model. No pattern is compared with
+    /// another, so a yes can name a binding that a narrower pattern ahead
+    /// of it covers whole.
+    ///
+    /// A document with no binding binds its one profile to every request
+    /// under the `single` plan, so it binds that family alone.
+    pub(crate) fn binds(&self, family: PlanName) -> bool {
+        if self.bindings.is_empty() {
+            return family == PlanName::Single;
+        }
+        let (phase, side) = family.family();
+        for binding in &self.bindings {
+            let matcher = &binding.matcher;
+            if !(matcher.phase.is_empty() || matcher.phase.contains(&phase)) {
+                continue;
+            }
+            if binding.plan.unwrap_or_default().sides().contains(&side) {
+                return true;
+            }
+            if matcher.takes_every_request() {
+                return false;
+            }
+        }
+        false
     }
 
     /// The JSON schema of the document, generated from these types: the

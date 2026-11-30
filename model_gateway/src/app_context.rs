@@ -14,7 +14,7 @@ use smg_data_connector::{
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
 use smg_grand_central::{
-    document::{AppliedSpec, IndexKind, PolicySpec},
+    document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
     stages::StageRegistry,
 };
@@ -49,6 +49,7 @@ use crate::{
         common::{
             openai_bridge::FormatRegistry,
             overload, pd_admission,
+            placement::NO_PLAN_BOUND_CODE,
             prefill_admission::PrefillAdmission,
             realtime::RealtimeRegistry,
             snapshot::{ModelWorkerSnapshot, WorkerMonitor, WorkerRegistry},
@@ -65,6 +66,27 @@ use crate::{
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
     workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
 };
+
+/// The start's one line for the families of requests that the policy
+/// document in force binds no plan for (`RouterConfig::left_out`). Each
+/// record is said once: its families by the names a document spells their
+/// plans with, then the routing settings' refusal where the record holds
+/// one. The code is the one such a request is answered.
+fn left_out_line(left: &[LeftOut]) -> String {
+    let record = |record: &LeftOut| {
+        let plans: Vec<&str> = record.plans.iter().map(|plan| plan.name()).collect();
+        let plans = plans.join(", ");
+        match &record.refusal {
+            Some(refusal) => format!("{plans} ({refusal})"),
+            None => plans,
+        }
+    };
+    let records: Vec<String> = left.iter().map(record).collect();
+    format!(
+        "the policy spec in force binds no plan for the requests that need these plans: {}. Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
+        records.join("; ")
+    )
+}
 
 /// Error type for AppContext builder
 #[derive(Debug)]
@@ -1126,6 +1148,21 @@ impl AppContextBuilder {
     /// ([`Self::engine_caches`]), which keys every boundary its prompt
     /// reaches. A supplied document states its own view, which the warning
     /// does not read.
+    ///
+    /// A gateway's routers serve families of requests: single requests,
+    /// pairs and encode requests. Where the document in force binds no
+    /// plan for one of them, the start runs and each such request is
+    /// answered 501 under [`NO_PLAN_BOUND_CODE`]. This start says so in
+    /// one warning ([`left_out_line`]): the families by their plans'
+    /// names, and behind them the routing settings' own refusal of the
+    /// plan that would have bound them. A supplied document has no such
+    /// refusal, and the line is said at every start where it binds fewer
+    /// families than the routers serve: a gateway of many routers under a
+    /// document of single plans alone names the pair's plan and the
+    /// encode request's each time. A family the document binds for some
+    /// models alone is not said. With nothing left out the start says
+    /// nothing, and with the option off this step returns at its first
+    /// test.
     fn policy_in_force(
         config: &RouterConfig,
         stages: Option<&StageRegistry>,
@@ -1170,6 +1207,16 @@ impl AppContextBuilder {
                     "Grand Central: cache_index = hash: cache_boundaries {past:?} lie past the {reach} tokens a request is hashed to at the document's block size of {block} tokens, so cache_aware remembers no prefill-decode pair at them unless the model's workers report a larger block"
                 );
             }
+        }
+        // The families the routers serve and the document binds no plan
+        // for. The line stands behind the check too. The settings' planner
+        // answered this document's own call above, so it refuses nothing
+        // here that it took there.
+        let left = config
+            .left_out(&document)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
+        if !left.is_empty() {
+            tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
         Ok(Some((document, spec)))
     }
@@ -2688,6 +2735,112 @@ mod tests {
                 [line] if line.contains("WARN") && line.contains(SAID) => Ok(()),
                 [line] => Err(format!("the start said it otherwise: {line}")),
                 said => Err(format!("the start said the line {} times", said.len())),
+            }
+        });
+    }
+
+    /// A gateway's routers serve families of requests, and the policy spec
+    /// in force can bind a plan for fewer of them: each request of a family
+    /// left out is answered 501 under one code. The start runs its engine
+    /// and says so once, in one warning: the families by their plans'
+    /// names, then the refusal of the plans the routing settings passed
+    /// over, said once. So a gateway of many routers in a pair mode under
+    /// the sticky override, whose main hash ring reads the routing key
+    /// header where the override's headers leave it out. Where those
+    /// headers name it nothing is left out, and neither that start nor one
+    /// with Grand Central off says the line.
+    #[tokio::test]
+    async fn the_start_says_once_which_families_the_spec_in_force_leaves_out() {
+        use smg_grand_central::document::{PlanName, RoutingSettingsError};
+
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        use crate::config::{PolicyConfig, RoutingKeyOverrideConfig, RoutingMode};
+
+        const LINE: &str = "binds no plan for the requests that need these plans";
+        let under = |headers: &[&str]| {
+            let mut config = RouterConfig {
+                enable_igw: true,
+                grand_central: true,
+                policy: PolicyConfig::ConsistentHashing,
+                mode: RoutingMode::PrefillDecode {
+                    prefill_urls: Vec::new(),
+                    decode_urls: Vec::new(),
+                    prefill_policy: Some(PolicyConfig::RoundRobin),
+                    decode_policy: Some(PolicyConfig::RoundRobin),
+                },
+                routing_key_override: RoutingKeyOverrideConfig {
+                    enabled: true,
+                    headers: headers.iter().map(|&header| header.to_owned()).collect(),
+                    ..RoutingKeyOverrideConfig::default()
+                },
+                ..RouterConfig::default()
+            };
+            config.health_check.disable_health_check = true;
+            config
+        };
+        let left_out = |config: &RouterConfig| {
+            let document = config.policy_document_in_force();
+            let document = document.expect("the settings' document");
+            config.left_out(&document).expect("the planner's answer")
+        };
+        // The override's headers leave the routing key header out. The
+        // settings pass their three sides and their two families over for
+        // one refusal, and the pair's own plan stands.
+        let unnamed = under(&["x-other"]);
+        let left = left_out(&unnamed);
+        let [record] = left.as_slice() else {
+            panic!("one record, not {left:?}");
+        };
+        assert_eq!(record.plans, [PlanName::Epd, PlanName::Single]);
+        let refusal = record.refusal.as_ref().expect("the plans' refusal");
+        assert!(matches!(
+            refusal,
+            RoutingSettingsError::UnsupportedSetting {
+                setting: "routing_key_override.headers",
+                ..
+            }
+        ));
+        let refusal = refusal.to_string();
+        let said = format!(
+            "{}, {} ({refusal}). Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
+            PlanName::Epd.name(),
+            PlanName::Single.name()
+        );
+        let named = under(&["x-smg-routing-key"]);
+        assert_eq!(left_out(&named), []);
+        let off = RouterConfig {
+            grand_central: false,
+            ..unnamed.clone()
+        };
+
+        for (silent, engine) in [(off, false), (named, true)] {
+            let context = AppContext::from_config(silent, 30, None, None)
+                .await
+                .expect("the gateway starts");
+            assert_eq!(context.policy_registry.engine().is_some(), engine);
+        }
+        assert!(
+            !logs.contain(LINE),
+            "a start with no family left out said it"
+        );
+
+        let context = AppContext::from_config(unnamed, 30, None, None)
+            .await
+            .expect("the gateway starts");
+        let registry = &context.policy_registry;
+        assert!(registry.engine().is_some(), "the engine runs");
+        logs.assert(|lines: &[&str]| {
+            let lines: Vec<_> = lines.iter().filter(|line| line.contains(LINE)).collect();
+            match lines.as_slice() {
+                [line] if !line.contains("WARN") || !line.contains(said.as_str()) => {
+                    Err(format!("the start said it otherwise: {line}"))
+                }
+                [line] => match line.matches(refusal.as_str()).count() {
+                    1 => Ok(()),
+                    times => Err(format!("the line says the refusal {times} times: {line}")),
+                },
+                lines => Err(format!("the start said the line {} times", lines.len())),
             }
         });
     }

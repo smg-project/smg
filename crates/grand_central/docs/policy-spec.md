@@ -799,6 +799,10 @@ A binding's `plan` says which roles one decision fills. Each role is one *side* 
 
 A plan with several sides serves every one of them. If its binding lists phases, the list must include each side.
 
+A request is declined where the first binding that takes it names no side for it. A single request needs the `single` plan. A pair needs `pd-pair` or `epd`, and a request with encode items needs `epd`.
+
+A host that builds its spec from routing settings can ask which of these three kinds of request a spec serves for no model. `RoutingSettings::left_out` answers them by plan name, as `LeftOut` records. A record of the settings' own spec carries the reason its plan was kept out: a setting that no spec says, or the check's refusal. A supplied spec's record carries none.
+
 ### Prefill and decode
 
 ```yaml

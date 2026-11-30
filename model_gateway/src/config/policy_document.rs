@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 
 use smg_grand_central::{
     document::{
-        AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LoadMetricSetting, ModeSettings,
-        OverloadSpec, Pairing, PolicySettings, PolicySpec, RoutingKeyOverrideSettings,
-        RoutingSettings, RoutingSettingsError, ShadowSpec, SpecError,
+        AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
+        ModeSettings, OverloadSpec, Pairing, PolicySettings, PolicySpec,
+        RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, ShadowSpec, SpecError,
     },
     engine::Phase,
     stages::StageRegistry,
@@ -81,6 +81,17 @@ impl RouterConfig {
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
         let defaults = Self::default().routing_settings();
         self.routing_settings().policy_document_in_force(&defaults)
+    }
+
+    /// The families of requests this gateway serves that `document`, its
+    /// document in force, binds no plan for, each with the settings' own
+    /// refusal where they have one ([`RoutingSettings::left_out`]). The
+    /// start says them in one line.
+    pub(crate) fn left_out(
+        &self,
+        document: &PolicySpec,
+    ) -> Result<Vec<LeftOut>, RoutingSettingsError> {
+        self.routing_settings().left_out(document)
     }
 
     /// Whether Grand Central places this process's requests. It does
