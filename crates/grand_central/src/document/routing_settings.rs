@@ -110,13 +110,17 @@ use crate::{
 /// reaches its workers over gRPC or ZMQ: it places none.
 /// They are left out of a pair configuration whose main policy reads a
 /// setting no document says: a gateway of one router then refuses its token
-/// count, which its own policies place. That gateway leaves them out as well
-/// where one family's policy names a block size and the other places by a
-/// prefix ring, which counts its key in another size. The encode mode of
-/// many routers leaves them out where the controller's check refuses the
-/// document of both families, whatever it refuses: a main prefix ring the
-/// view carries no block for and a main policy setting the build does not
-/// run are two such. The mode's own document is checked where it is applied.
+/// count, which its own policies place. That gateway and the encode mode of
+/// many routers leave them out as well where one family's policy names a
+/// block size and the other places by a prefix ring whose depth, or a cache
+/// boundary, does not end on a whole block of that size: the size would
+/// end the ring's key at another token. Beside a size its depths end on,
+/// the ring counts its key in that size and both families are bound. The
+/// encode mode of many routers also leaves them out where the controller's
+/// check refuses the document of both families, whatever it refuses: a main
+/// prefix ring the view carries no block for and a main policy setting the
+/// build does not run are two such. The mode's own document is checked
+/// where it is applied.
 /// Under the sticky override a gateway of many routers leaves a family out
 /// the same way in every mode, where the override places the main policy
 /// or a side of the pair: the controller's check refuses the document of
@@ -785,10 +789,13 @@ impl RoutingSettings {
     /// for the document. So a label whose policy names another value than a
     /// side of the settings is refused, as two sides of the settings are. A
     /// label's prefix ring counts its key in that block size under every
-    /// gateway. In a gateway of many routers the rings of the settings' own
-    /// sides stand as they stood, and a label's is new. A label of the main
-    /// policy is the exception: it writes the settings' own side again, and
-    /// its ring stands as that side's does.
+    /// gateway. It is taken beside its own size of 16 tokens, and beside
+    /// another where its depth and each cache boundary end on a whole block
+    /// of it. Beside any other size it is refused. In a gateway of many
+    /// routers the rings of the settings' own sides stand as they stood,
+    /// and a label's is new. A label of the main policy is the exception:
+    /// it writes the settings' own side again, and its ring stands as that
+    /// side's does.
     ///
     /// A label's index is not shared. It stands under the label's own model
     /// id, where it differs from what the document answers for that model
