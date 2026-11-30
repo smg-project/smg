@@ -708,29 +708,30 @@ impl StreamingToolHandler {
                     call.assigned_output_index = Some(assigned_index);
                 }
             } else if self.client_call_indices.contains(&output_index) {
-                self.record_client_call_arguments(output_index, delta);
+                if let Some(written) = self.client_call_arguments_mut(output_index) {
+                    written.push_str(delta);
+                }
             }
         }
         StreamAction::Forward
     }
 
-    /// Lays one arguments delta into the open item of a call the client
-    /// runs, so a turn cut there closes the call with the arguments that
-    /// were streamed for it.
-    fn record_client_call_arguments(&mut self, output_index: usize, delta: &str) {
-        let Some(item) = self
+    /// The arguments in the open item of a call the client runs: each event
+    /// that carries arguments of the call lays them there, so a turn cut
+    /// behind it closes the call with the arguments that were streamed for
+    /// it.
+    fn client_call_arguments_mut(&mut self, output_index: usize) -> Option<&mut String> {
+        let item = self
             .open_items
             .iter_mut()
             .find(|(open, _)| *open == output_index)
-            .and_then(|(_, item)| item.as_object_mut())
-        else {
-            return;
-        };
-        if let Value::String(arguments) = item
+            .and_then(|(_, item)| item.as_object_mut())?;
+        match item
             .entry("arguments")
             .or_insert_with(|| Value::String(String::new()))
         {
-            arguments.push_str(delta);
+            Value::String(arguments) => Some(arguments),
+            _ => None,
         }
     }
 
@@ -751,6 +752,17 @@ impl StreamingToolHandler {
                     // the event says nothing and is not relayed.
                     self.waiting_call_indices.push(output_index);
                     return StreamAction::Drop;
+                }
+            } else if self.client_call_indices.contains(&output_index) {
+                // The call is the client's: the whole arguments this event
+                // carries are laid into its open item where no delta wrote
+                // any, as for a pending call.
+                if let (Some(arguments), Some(written)) =
+                    (arguments, self.client_call_arguments_mut(output_index))
+                {
+                    if written.is_empty() {
+                        written.push_str(arguments);
+                    }
                 }
             }
         }
@@ -790,6 +802,13 @@ impl StreamingToolHandler {
         if item_type.is_some_and(is_function_call_type) {
             if self.client_call_indices.contains(&output_index) {
                 // A call the client runs: this event is the client's too.
+                // The arguments it streams are laid into the open item.
+                if let (Some(arguments), Some(written)) = (
+                    delta.get("arguments").and_then(Value::as_str),
+                    self.client_call_arguments_mut(output_index),
+                ) {
+                    written.push_str(arguments);
+                }
                 return StreamAction::Forward;
             }
             // Get or create function call for this output index

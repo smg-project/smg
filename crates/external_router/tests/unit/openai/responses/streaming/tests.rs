@@ -967,6 +967,16 @@ const CLIENT_CALL_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"
                                      \"output_index\":1,\"item\":{\"type\":\"function_call\",\
                                      \"id\":\"fc_9\",\"call_id\":\"call_9\",\"name\":\"app_fn\",\
                                      \"arguments\":\"{}\",\"status\":\"completed\"}}";
+/// The arguments of the call of [`CLIENT_CALL_ADDED`] in two pieces, each on
+/// a legacy `response.output_item.delta` event.
+const CLIENT_CALL_ITEM_DELTAS: [&str; 2] = [
+    "event: response.output_item.delta\ndata: {\"type\":\"response.output_item.delta\",\
+     \"sequence_number\":5,\"output_index\":1,\"delta\":{\"type\":\"function_call\",\
+     \"arguments\":\"{\"}}",
+    "event: response.output_item.delta\ndata: {\"type\":\"response.output_item.delta\",\
+     \"sequence_number\":6,\"output_index\":1,\"delta\":{\"type\":\"function_call\",\
+     \"arguments\":\"}\"}}",
+];
 /// The terminal event of the turn of [`Cut::ClientCallListed`]: it lists
 /// the turn's two calls, as the public API lists a turn's items.
 const COMPLETED_WITH_BOTH_CALLS: &str = "event: response.completed\ndata: {\"type\":\
@@ -1040,6 +1050,10 @@ enum Cut {
     /// the first call and still streams when a later call of the session
     /// is streamed whole; the stream then breaks.
     OpenClientCallThenWholeCall,
+    /// [`Cut::OpenClientCallThenWholeCall`] with a call for `app_fn` fed by
+    /// the events given, in place of its one
+    /// `function_call_arguments.delta` event.
+    OpenClientCallFedBy(&'static [&'static str]),
     /// The one call of the turn is closed by a
     /// `function_call_arguments.done` event with no arguments and the
     /// stream breaks before its closing item.
@@ -1181,6 +1195,13 @@ async fn a_limited_turn_cut_behind_its_first_call(
             ][..],
         ]
         .concat(),
+        Cut::OpenClientCallFedBy(events) => [
+            &first_call[..],
+            &[CLIENT_CALL_ADDED][..],
+            events,
+            &[LATER_CALL_ADDED, LATER_CALL_DONE, LATER_CALL_ITEM_DONE][..],
+        ]
+        .concat(),
         Cut::EmptyCallThenBreak => vec![CREATED, IN_PROGRESS, CALL_ADDED, EMPTY_CALL_DONE],
         Cut::Stall => first_call.to_vec(),
     }
@@ -1218,6 +1239,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
                     | Cut::MessageThenWholeCall
                     | Cut::OpenCallThenWholeCall
                     | Cut::OpenClientCallThenWholeCall
+                    | Cut::OpenClientCallFedBy(_)
                     | Cut::ClientCallThenBreak
                     | Cut::EmptyCallThenBreak => head
                         .chain(stream::once(async {
@@ -1263,6 +1285,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
             | Cut::ClientCallThenBreak
             | Cut::ClientCallThenTerminal(_)
             | Cut::OpenClientCallThenWholeCall
+            | Cut::OpenClientCallFedBy(_)
     ) {
         body["tools"] = json!([
             { "type": "function", "name": "app_fn", "parameters": { "type": "object" } }
@@ -2494,6 +2517,39 @@ async fn a_client_call_a_cut_turn_left_open_is_closed_as_incomplete() {
     );
     let (closed, kept) = closed_by_index_and_kept(&text);
     assert_eq!(kept, closed, "{text}");
+}
+
+/// Serves [`Cut::OpenClientCallFedBy`] with the events given and checks
+/// that the cut turn closes the client's call with the arguments `{}`.
+async fn assert_a_cut_turn_closes_the_client_call_fed_by(events: &'static [&'static str]) {
+    use crate::test_support::http_client;
+
+    let (_, text) =
+        a_turn_cut_behind_its_first_call(Cut::OpenClientCallFedBy(events), http_client()).await;
+    assert_the_open_client_call_is_closed(&text);
+}
+
+/// A call the client runs whose arguments come whole on its
+/// `function_call_arguments.done` event, with no delta ahead of it, is
+/// closed by a cut turn with those arguments.
+#[tokio::test]
+async fn a_client_call_a_cut_turn_left_open_keeps_the_arguments_of_its_done_event() {
+    assert_a_cut_turn_closes_the_client_call_fed_by(&[CLIENT_CALL_DONE]).await;
+}
+
+/// Where a delta streamed the arguments, the
+/// `function_call_arguments.done` event that repeats them whole adds
+/// nothing to them.
+#[tokio::test]
+async fn a_client_call_a_cut_turn_left_open_keeps_its_deltas_behind_the_done_event() {
+    assert_a_cut_turn_closes_the_client_call_fed_by(&[CLIENT_CALL_DELTA, CLIENT_CALL_DONE]).await;
+}
+
+/// The arguments the legacy `response.output_item.delta` event streams for
+/// an announced call the client runs are kept the same way, piece by piece.
+#[tokio::test]
+async fn a_client_call_a_cut_turn_left_open_keeps_the_arguments_of_its_old_item_deltas() {
+    assert_a_cut_turn_closes_the_client_call_fed_by(&CLIENT_CALL_ITEM_DELTAS).await;
 }
 
 /// A call for a function the client runs that still streams when the
