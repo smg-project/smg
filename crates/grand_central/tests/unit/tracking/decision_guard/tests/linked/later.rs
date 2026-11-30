@@ -375,6 +375,30 @@ async fn a_linked_decode_call_that_issues_nothing_leaves_the_decode_chosen() {
     reports(&mut peer, heard).await;
 }
 
+/// A decode call under a wait of zero sends nothing and leaves the decode
+/// chosen: no answer could be read inside it, so its frame could only give
+/// the side up. The placing call's decode call counts such a wait as unsent
+/// too. The host may ask again: a call with a wait then picks.
+#[tokio::test(start_paused = true)]
+async fn a_linked_decode_call_under_a_wait_of_zero_sends_nothing() {
+    let now = Instant::now();
+    let mut peer = Peer::speaking(4, 2);
+    let ask = later();
+    let mut handle = sent_prefill(&mut peer, &ask, now).await;
+    let unwaited = handle.asked_decode(&ask, now, Duration::ZERO).await;
+    assert_eq!(unwaited, Ok(None));
+    assert!(
+        poll(pin!(peer.requests.next())).is_pending(),
+        "nothing sent"
+    );
+    assert!(handle.decode_chosen(), "the side stands chosen again");
+    let told = Answer::Decision(decode_alone());
+    let (sent, taken) = called(&mut peer, &mut handle, &ask, told, now).await;
+    assert_eq!(sent.decode_of, Some(73));
+    let taken = taken.expect("the call is in turn");
+    assert!(taken.is_some(), "a decode is taken");
+}
+
 /// A decode call made while no session stands sends nothing and leaves the
 /// decode chosen: its frame did not leave. The link reads a session that is
 /// gone as one that ended under the call, and the handle reads the link

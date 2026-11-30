@@ -1210,9 +1210,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///   dispatch still says its span since the first decision.
     /// - `None`, and the decode stands chosen again: no issue stands. The
     ///   frame did not leave, or the controller refused the call, shed it
-    ///   or queued it. No frame leaves while no session stands. None leaves
+    ///   or queued it. No frame leaves under a `budget` of zero, which
+    ///   could read no answer, or while no session stands. None leaves
     ///   for a request [`Self::asked`] refuses before it sends, as one
-    ///   whose budget is 0: a call that states it again sends nothing
+    ///   whose own budget is 0: a call that states it again sends nothing
     ///   either. The first answer's decode is sent, and its send books it.
     ///   The host may ask again first.
     /// - `None`, and the decode stands chosen no more: the side is given
@@ -1242,11 +1243,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
     ) -> Result<Option<Target>, DecodeRefused> {
         let (link, lease) = self.decode_out()?;
-        // A frame that is not written did not leave: no session stands, or
-        // the handle sends nobody the request. The link reads a session
-        // that is gone as one that ended under the call, so it is read
-        // here first, as the placing call's first half reads it.
-        let unsent = !link.stands() || Self::sendable(&link, request).is_err();
+        // A frame that is not written did not leave: the wait is zero, no
+        // session stands, or the handle sends nobody the request. A wait
+        // of zero reads no answer, and the link reads a session that is
+        // gone as one that ended under the call: a frame sent under either
+        // could only give the side up. Both are read here first, as the
+        // placing call's first half reads them.
+        let unsent = budget.is_zero() || !link.stands() || Self::sendable(&link, request).is_err();
         let answer = if unsent {
             DecodeAnswer::Kept(None)
         } else {
