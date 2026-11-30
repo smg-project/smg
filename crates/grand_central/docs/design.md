@@ -357,10 +357,10 @@ them:
 - In the encode mode of many routers, the controller's check refuses the document of both
   families, whatever it refuses. Two such main policies: one that places by a prefix ring the
   view carries no block for (its depth, or any cache boundary of the view, holds no whole block
-  or more blocks than a request carries), and one that sets what the build does not run. The
-  mode's own document is checked where it is applied, and its refusal still ends a start: sides
-  that state no policy run the main one, except an encode side, which is placed by consistent
-  hashing.
+  of the view's size or more blocks than a request carries), and one that sets what the build
+  does not run. The mode's own document is checked where it is applied, and its refusal still
+  ends a start: sides that state no policy run the main one, except an encode side, which is
+  placed by consistent hashing.
 
 A request of the family left out is then refused: the token count in a gateway of one router,
 each single request in a gateway of many routers.
@@ -373,6 +373,20 @@ equal refusals share one record, so a refusal is said once. Whether a document b
 the engine's rule, read off the bindings by phase, so a binding of the `epd` plan binds pairs
 too. No model is read: a family the document binds for some models alone is not named. Under a
 supplied document a record carries no refusal.
+
+A prefix ring names no block size, and the view's default is 16 tokens. A ring of fewer tokens
+has no key in that size, so the controller's check refuses its stage, while the gateway's own
+policy keys a prompt by that many tokens. Where no policy of the document names a size, the
+settings name one for such a ring: the largest size that every ring's depth and every cache
+boundary ends on a whole block of. One flag gives every ring its depth, so `--prefix-token-count
+8` says `view.block_size: 8`, and a request carries one block. A controller keeps its own ring
+and reads a key in the request's blocks, hashed by the size its model's workers state. A size
+above the ring's depth leaves no key, and the next stage places it. The settings name the size only
+where each of those depths holds no more blocks of it than a request carries
+(`view.max_block_hashes`, 256 at every size). Past that they write the document they wrote, and
+the check refuses it as it did. A size a policy names is never turned: beside `cache_aware` a
+ring under one block stands as it stood, and the size's own flag at the ring's depth
+(`--block-size 8`) binds both.
 
 A user may supply a document instead. Both launchers refuse beside it, by name, each routing flag
 that the document replaces. The command line refuses such a flag where it was typed, even at its
