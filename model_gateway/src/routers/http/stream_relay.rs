@@ -235,13 +235,14 @@ where
             loop {
                 tokio::select! {
                     chunk = stream.next() => {
-                        // A chunk, an empty one included, restarts an idle
-                        // wait; a deadline is not moved by it.
-                        mode.arm(&mut flush, timer.as_mut());
                         match chunk {
                             // An empty upstream chunk must not become an empty
-                            // h2 DATA frame toward the client.
-                            Some(Ok(bytes)) if bytes.is_empty() => {}
+                            // h2 DATA frame toward the client. It still
+                            // restarts an idle wait, as every chunk does; a
+                            // deadline is not moved by it.
+                            Some(Ok(bytes)) if bytes.is_empty() => {
+                                mode.arm(&mut flush, timer.as_mut());
+                            }
                             Some(Ok(bytes)) => {
                                 if upstream_sse {
                                     if let Some(observer) = usage.as_mut() {

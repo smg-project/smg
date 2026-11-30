@@ -23,7 +23,9 @@
 //! may arrive on its own after a pause, and it rides with the held tail
 //! instead of being the only thing left when the next call opens. No
 //! deadline releases that tail: arguments wait for one only once they hold
-//! a tail beyond it, and the time they wait is counted from then.
+//! a tail beyond it, and the time they wait is counted from then, anew
+//! after a cut or a flush left them only the tail, however the events were
+//! grouped into chunks.
 //!
 //! Only single-choice chat completion streams are re-sliced. Everything else
 //! is forwarded as it came, after any buffered text so the order never
@@ -118,13 +120,14 @@ pub enum FlushTiming {
     Deadline {
         /// Held text of at least the minimum tail leaves this long after it
         /// began to wait; a tool call's arguments, this long after they
-        /// first held a tail beyond the tail they keep.
+        /// came to hold a tail beyond the tail they keep.
         after: Duration,
         /// A remainder of a text field shorter than the minimum tail leaves
-        /// alone this long after it was held, when nothing joined it. A tool
-        /// call's arguments never do: what they hold under a tail beyond the
-        /// kept one waits for more or for the stream to move on, so the
-        /// call's closer is not left to leave alone.
+        /// alone this long after it was held, when nothing joined it; at
+        /// least `after`, so a tiny remainder waits longer, not sooner. A
+        /// tool call's arguments never do: what they hold under a tail
+        /// beyond the kept one waits for more or for the stream to move on,
+        /// so the call's closer is not left to leave alone.
         tiny_after: Duration,
     },
 }
@@ -159,9 +162,10 @@ pub struct SseRechunker<O = NoopObserver> {
     /// The buffer that received text last. Text for another buffer flushes
     /// it first, so the stream order is kept.
     last: Option<Slot>,
-    /// How many times text was held while nothing was: the hold a relay's
-    /// wait is counted within ([`FlushTimer`]).
-    holds: u64,
+    /// How many waits for a timed flush began: text held while nothing was,
+    /// a call's arguments coming to hold a tail beyond the one they keep. A
+    /// relay counts a deadline within one ([`FlushTimer`]).
+    waits: u64,
     role_sent: bool,
     /// Forward everything verbatim from here on.
     passthrough: bool,
@@ -269,6 +273,12 @@ impl<O: DeltaObserver> SseRechunker<O> {
     /// A stage re-slicing by `policy` whose slices `observer` sees; it is
     /// told the stream opened.
     pub fn with_observer(policy: RechunkPolicy, mut observer: O) -> Self {
+        if let FlushTiming::Deadline { after, tiny_after } = policy.flush {
+            debug_assert!(
+                tiny_after >= after,
+                "a tiny remainder waits at least as long as other held text"
+            );
+        }
         observer.open();
         Self {
             policy,
@@ -283,7 +293,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
             fields: Default::default(),
             tool_args: BTreeMap::new(),
             last: None,
-            holds: 0,
+            waits: 0,
             role_sent: false,
             passthrough: false,
             forwarded_unknown: 0,
@@ -349,7 +359,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
             || self
                 .tool_args
                 .values()
-                .any(|pending| pending.chars >= 2 * tail)
+                .any(|pending| pending.holds_a_tail_beyond(tail))
     }
 
     /// Emits the buffered text without waiting for more input, except a
@@ -374,7 +384,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
     /// keep (the kept tail alone included) wait for more arguments or for the
     /// stream to move on, so the call's closer rides with the tail instead of
     /// the tail leaving alone. A relay arms one timer from it after every
-    /// chunk and every flush ([`FlushTimer`]) and flushes with
+    /// chunk and every flush (`FlushTimer`) and flushes with
     /// [`Self::flush_due`] when it fires.
     pub fn flush_wait(&self) -> Option<Duration> {
         match self.policy.flush {
@@ -735,17 +745,21 @@ impl<O: DeltaObserver> SseRechunker<O> {
             return;
         }
         self.last = Some(slot);
+        let tail = self.policy.min_tail_chars;
         let pending = match slot {
             Slot::Field(field) => &mut self.fields[field],
             Slot::ToolArgs(index) => self.tool_args.entry(index).or_default(),
         };
-        // Every other buffer was flushed above when the slot changed, so
-        // this one being empty is the stage holding nothing: a hold begins.
-        let begins = pending.chars == 0;
+        // Every other buffer was flushed above when the slot changed, so a
+        // wait this buffer begins is the stage's. Counted here, per event,
+        // it begins the same however the events were grouped into chunks:
+        // a cut that left a call's arguments only their kept tail ends
+        // their wait even when the arguments beyond it share its chunk.
+        let waited = pending.waits(slot, tail);
         pending.text.push_str(text);
         pending.chars += text.chars().count();
-        if begins {
-            self.holds += 1;
+        if !waited && pending.waits(slot, tail) {
+            self.waits += 1;
         }
     }
 
@@ -1273,6 +1287,21 @@ impl Pending {
         self.text.drain(..bytes);
         self.chars -= chars;
     }
+
+    /// Whether this buffer, of `slot`'s kind, holds text a timed flush waits
+    /// for: any of a text field's, and a tail of a call's arguments beyond
+    /// the `tail` they keep.
+    fn waits(&self, slot: Slot, tail: usize) -> bool {
+        match slot {
+            Slot::Field(_) => self.chars > 0,
+            Slot::ToolArgs(_) => self.holds_a_tail_beyond(tail),
+        }
+    }
+
+    /// Whether a call's arguments hold a tail beyond the `tail` they keep.
+    fn holds_a_tail_beyond(&self, tail: usize) -> bool {
+        self.chars >= 2 * tail
+    }
 }
 
 /// Puts the commas between the members of a JSON object being written.
@@ -1457,35 +1486,35 @@ pub(crate) fn find_frame_end(buf: &[u8], from: usize) -> Option<(usize, usize)> 
 /// [`SseRechunker::flush_wait`] after every chunk and every flush. Under
 /// [`FlushTiming::Idle`] the wait counts from the arming, so every chunk
 /// starts it again. Under [`FlushTiming::Deadline`] it counts from when the
-/// wait began, so neither a cut nor a chunk that joins the hold moves it, and
-/// text held after a flush emptied the stage, within the same chunk as well,
-/// waits from its own start.
+/// wait began, so neither a cut nor a chunk that joins the wait moves it,
+/// and a wait that began after the last one ended, within the same chunk as
+/// well, counts from its own start.
 #[derive(Default)]
-pub struct FlushTimer {
-    /// The hold the wait belongs to (`SseRechunker::holds`).
-    hold: u64,
+pub(crate) struct FlushTimer {
+    /// The wait the deadline belongs to (`SseRechunker::waits`).
+    wait: u64,
     /// When the wait began; `None` while the timer is not armed.
     since: Option<tokio::time::Instant>,
 }
 
 impl FlushTimer {
     /// Whether the timer is armed: held text waits for it.
-    pub fn armed(&self) -> bool {
+    pub(crate) fn armed(&self) -> bool {
         self.since.is_some()
     }
 
     /// Arms `timer` for the text `rechunker` holds, or disarms it.
-    pub fn arm<O: DeltaObserver>(
+    pub(crate) fn arm<O: DeltaObserver>(
         &mut self,
         rechunker: &SseRechunker<O>,
         timer: Pin<&mut tokio::time::Sleep>,
     ) {
         let restart = match rechunker.policy.flush {
             FlushTiming::Idle(_) => true,
-            FlushTiming::Deadline { .. } => self.hold != rechunker.holds,
+            FlushTiming::Deadline { .. } => self.wait != rechunker.waits,
         };
         if restart {
-            self.hold = rechunker.holds;
+            self.wait = rechunker.waits;
             self.since = None;
         }
         match rechunker.flush_wait() {

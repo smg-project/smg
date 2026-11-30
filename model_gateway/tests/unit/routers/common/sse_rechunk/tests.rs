@@ -1242,6 +1242,36 @@ async fn stream_adapter_cuts_at_the_target_and_flushes_the_rest_at_the_deadline(
     assert_eq!(sizes, vec![20, 8, 19, 5], "the rest of the stream");
 }
 
+/// Re-slices `frames`, sent behind a tool call's identity, by `policy`:
+/// the characters of the call's arguments each output frame carries, and
+/// when it left, in milliseconds from the first of `frames`.
+async fn argument_timeline(
+    policy: RechunkPolicy,
+    frames: Vec<(Bytes, Duration)>,
+) -> Vec<(usize, u128)> {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
+    let mut out = Box::pin(rechunk_stream(
+        policy,
+        ReceiverStream::new(rx),
+        NoopObserver,
+    ));
+    tx.send(Ok(Bytes::from(tool_identity_event())))
+        .await
+        .unwrap();
+    let identity = out.next().await.unwrap().unwrap();
+    assert!(argument_pieces(&events(&identity)).is_empty());
+    let start = tokio::time::Instant::now();
+    let feeder = feed_paced(tx, frames);
+    let mut timed = Vec::new();
+    while let Some(frame) = out.next().await {
+        let pieces = argument_pieces(&events(&frame.unwrap()));
+        let chars: usize = pieces.iter().map(|piece| piece.chars().count()).sum();
+        timed.push((chars, start.elapsed().as_millis()));
+    }
+    feeder.await.unwrap();
+    timed
+}
+
 /// A tool call's arguments paced by time, four characters every 30 ms
 /// behind the call's identity: a slice of the target leaves at the cut;
 /// what is held beyond the kept tail leaves 200 ms after the arguments
@@ -1252,39 +1282,54 @@ async fn stream_adapter_cuts_at_the_target_and_flushes_the_rest_at_the_deadline(
 /// the tail and the target.
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_times_a_calls_arguments_from_the_tail_beyond_the_kept_one() {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
-    let mut out = Box::pin(rechunk_stream(
-        paced_by_time(),
-        ReceiverStream::new(rx),
-        NoopObserver,
-    ));
-    tx.send(Ok(Bytes::from(tool_identity_event())))
-        .await
-        .unwrap();
-    let identity = out.next().await.unwrap().unwrap();
-    assert!(argument_pieces(&events(&identity)).is_empty());
-    let start = tokio::time::Instant::now();
     let every = Duration::from_millis(30);
-    let feeder = feed_paced(
-        tx,
-        (0..20)
-            .map(|_| (Bytes::from(arguments_event("abcd")), every))
-            .collect(),
-    );
-    let mut timed = Vec::new();
-    while let Some(frame) = out.next().await {
-        let pieces = argument_pieces(&events(&frame.unwrap()));
-        let chars: usize = pieces.iter().map(|piece| piece.chars().count()).sum();
-        timed.push((chars, start.elapsed().as_millis()));
-    }
-    feeder.await.unwrap();
+    let frames = (0..20)
+        .map(|_| (Bytes::from(arguments_event("abcd")), every))
+        .collect();
     // The cut once 32 are held (210 ms); 200 ms after the third chunk
     // made 12 (60 ms), 11 of the 16 held leave; the cut once 33 are held
     // (450 ms); 200 ms after the chunk that made 13 (300 ms), 12 of the
     // 17 held leave; the end releases the 17 held.
     assert_eq!(
-        timed,
+        argument_timeline(paced_by_time(), frames).await,
         vec![(20, 210), (11, 260), (20, 450), (12, 500), (17, 600)]
+    );
+}
+
+/// A cut that leaves a call's arguments only the tail they keep ends their
+/// wait, in the chunk that brought the cut as in the next: the arguments
+/// beyond it wait from their own start whether they arrive in the cut's
+/// chunk or one of their own at the same moment. Under MiniMax's sizes a
+/// cut emits all but the kept tail.
+#[tokio::test(start_paused = true)]
+async fn stream_adapter_times_a_calls_arguments_the_same_however_chunks_group_them() {
+    let first = arguments_event(&"a".repeat(10));
+    let cut = arguments_event(&"b".repeat(80));
+    let beyond = arguments_event(&"c".repeat(10));
+    let pause = Duration::from_millis(100);
+    let end = Duration::from_millis(1000);
+    let joined = vec![
+        (Bytes::from(first.clone()), pause),
+        (Bytes::from(format!("{cut}{beyond}")), end),
+    ];
+    let split = vec![
+        (Bytes::from(first), pause),
+        (Bytes::from(cut), Duration::ZERO),
+        (Bytes::from(beyond), end),
+    ];
+    // The cut at 100 ms emits 85 of the 90 held; the 10 beyond the kept 5
+    // leave `AFTER` from 100 ms, not from the first arguments at 0 ms; the
+    // end releases the kept 5.
+    let expected = vec![(85, 100), (10, 100 + AFTER.as_millis()), (5, 1100)];
+    assert_eq!(
+        argument_timeline(deadline_policy(), joined).await,
+        expected,
+        "the cut and the arguments beyond it in one chunk"
+    );
+    assert_eq!(
+        argument_timeline(deadline_policy(), split).await,
+        expected,
+        "the arguments beyond the cut in a chunk of their own"
     );
 }
 
