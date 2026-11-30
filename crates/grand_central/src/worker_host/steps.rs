@@ -207,9 +207,6 @@ fn registration_refusal(engine: &str, refusal: MembershipWriteRefused) -> Workfl
             Endpoint::redacted_str(engine)
         ),
         MembershipWriteRefused::OutOfScope => MembershipWriteRefused::OUT_OF_SCOPE.to_owned(),
-        MembershipWriteRefused::NotLabelsAlone => {
-            MembershipWriteRefused::NOT_LABELS_ALONE.to_owned()
-        }
     };
     failed(WRITE_WORKERS_TO_STORE_STEP, message)
 }
@@ -389,9 +386,6 @@ fn removal_answer(
         }
         Err(MembershipWriteRefused::Draining) => {
             return Err(failed(step, "the door answered a removal as a replacement"))
-        }
-        Err(MembershipWriteRefused::NotLabelsAlone) => {
-            return Err(failed(step, "the door answered a removal as a refresh"))
         }
         Err(MembershipWriteRefused::Past(past)) => {
             return Err(failed(step, format!("{}: {}", past.fact, past.why)))

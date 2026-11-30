@@ -96,10 +96,6 @@
 //! workers to settle and removes their rows. The steps write the store
 //! through the door. [`Objects`] remains the registry's one writer.
 //!
-//! The health loop's refresh of a worker's engine has an entry of its own
-//! ([`MembershipWriter::refreshed`]). It asks no maker, and writes the row's
-//! labels and no other fact.
-//!
 //! # What the module does not hold
 //!
 //! It builds no registry and no engine. The host builds the registry and
@@ -143,8 +139,8 @@ pub use members::Members;
 pub use members::{EncodeColumns, OpenAdmission};
 #[cfg(feature = "controller")]
 pub(crate) use membership_writer::{
-    asks_events_under, awaits_connect, drain, lay, lay_one, lay_ready, refresh, stating, take,
-    Ready, Stated, Turn,
+    asks_events_under, awaits_connect, drain, lay, lay_one, lay_ready, stating, take, Ready,
+    Stated, Turn,
 };
 pub use membership_writer::{
     MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Over, Precondition, Remover,

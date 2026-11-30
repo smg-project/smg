@@ -61,58 +61,12 @@ const PAST: MembershipWriteRefused = MembershipWriteRefused::Past(FactPastBound 
     why: "a row is at most 16384 bytes on the wire",
 });
 
-/// The five cases of this file at one door.
+/// The three cases of this file at one door.
 #[cfg(feature = "controller")]
 pub(crate) fn check_window(open: Open) -> Result<(), &'static str> {
-    check_refresh_keeps_the_window(open)?;
     check_moved_window_is_another_life(open)?;
     check_add_again_over_another_window(open)?;
     check_demand_facts_weigh_at_the_bound(open);
-    check_refresh_weighs_at_the_bound(open)
-}
-
-#[test]
-fn a_refresh_whose_card_moved_lands_its_labels_and_keeps_the_rows_window() {
-    check_refresh_keeps_the_window(local_door).expect("the row and its refreshes");
-}
-
-/// A refresh moves no context window. A worker found on the gRPC wire
-/// states its card's window at its registration. A refresh whose rebuilt
-/// worker's card states another window, or none, writes nothing by that
-/// alone. One that brings a label beside it lands the label, and the
-/// row's window stands.
-fn check_refresh_keeps_the_window(open: Open) -> Result<(), &'static str> {
-    let (store, door) = open();
-    let first = carded("gold", Some(2_048));
-    let registered = door.found_built(&Registrant::Control, Precondition::Absent, &first, None);
-    assert!(registered.is_ok(), "{registered:?}");
-    let row = store.by_key(URL).ok_or("the registered row")?;
-    assert_eq!(row.facts.demand_facts.window, 2_048);
-    let seen = standing(&row);
-
-    for window in [Some(4_096), Some(1_024), None] {
-        let alone = door.refreshed(seen, &carded("gold", window), &first);
-        assert_eq!(
-            alone,
-            Ok(MembershipWriteOutcome::Unmoved(row.id)),
-            "a card of {window:?}"
-        );
-    }
-    assert_eq!(store.by_key(URL).as_ref(), Some(&row));
-
-    let wrote = door.refreshed(seen, &carded("silver", Some(4_096)), &first);
-    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(row.id)));
-    let moved = store.by_key(URL).ok_or("the refreshed row")?;
-    let mut facts = row.facts.clone();
-    facts.labels.insert("tier".to_owned(), "silver".to_owned());
-    assert_eq!(
-        moved,
-        WorkerRow {
-            facts,
-            revision: row.revision + 1,
-            ..row
-        }
-    );
     Ok(())
 }
 
@@ -306,31 +260,4 @@ fn check_demand_facts_weigh_at_the_bound(open: Open) {
     // The 22 bytes are the charge the store names.
     let over = WorkerFacts::ROW_BYTES + WorkerFacts::DEMAND_FACTS;
     assert_eq!(weight(&filled(Some(2_048), last)), over);
-}
-
-#[test]
-fn a_refresh_is_weighed_with_the_window_its_row_keeps() {
-    check_refresh_weighs_at_the_bound(local_door).expect("the row at the bound");
-}
-
-/// A refresh weighs the row it states with the window the row keeps. Over
-/// a found worker's row that states a window and weighs the bound, a
-/// refresh whose label is one byte longer is refused for the row's size,
-/// and the row stands as it was. A row that states no window has those 22
-/// bytes to spare.
-fn check_refresh_weighs_at_the_bound(open: Open) -> Result<(), &'static str> {
-    let last = to_the_bound();
-    let (store, door) = open();
-    let first = filled(Some(2_048), last - 22);
-    let wrote = door.found_built(&Registrant::Control, Precondition::Absent, &first, None);
-    let row = store.by_key(URL).ok_or("the row at the bound")?;
-    assert_eq!(wrote, Ok(MembershipWriteOutcome::Registered(row.id)));
-
-    let longer = filled(Some(2_048), last - 21);
-    let grown = door.refreshed(standing(&row), &longer, &first);
-    assert_eq!(grown, Err(PAST));
-    assert_eq!(store.by_key(URL), Some(row));
-    // The row that stands weighs the bound.
-    assert_eq!(weight(&first), WorkerFacts::ROW_BYTES);
-    Ok(())
 }

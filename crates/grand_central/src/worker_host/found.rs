@@ -216,9 +216,7 @@ fn window(checks: &HealthCheckConfig, standing: Option<u32>) -> Option<u32> {
 /// So does the row's drain window, where it states the default's number
 /// and the worker waits the default, and so does the row's context window
 /// where the worker states none. An add over no standing rank finds no row
-/// to keep any of them from. A label refresh reads them so too, and keeps
-/// the row's context window whatever the rebuilt worker's cards state
-/// ([`refresh`](super::membership_writer::refresh)).
+/// to keep any of them from.
 #[cfg_attr(
     not(any(test, feature = "discovery")),
     expect(dead_code, reason = "the replica's own door reads a worker so")

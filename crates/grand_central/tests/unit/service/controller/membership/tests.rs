@@ -35,8 +35,8 @@ use crate::{
     worker_host::{
         tests::{
             check_event_signal, check_expectations, check_guard, check_health_scope, check_maker,
-            check_one_row, check_provider, check_rank_rows, check_refresh, check_window,
-            lay_standing, FindOne, Rows, StoreDoor,
+            check_one_row, check_provider, check_rank_rows, check_window, lay_standing, FindOne,
+            Rows, StoreDoor,
         },
         MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Precondition, Remover,
         RowRevision, Stated,
@@ -1288,37 +1288,6 @@ fn a_replicas_own_removal_whose_term_ends_at_its_telling_is_refused_as_not_leadi
     let armed = journal.armed.load(Ordering::Relaxed);
     assert_eq!(armed, 0, "the write reached its telling");
     assert_eq!((store.by_key(URL), store.epoch()), (Some(row), epoch));
-}
-
-/// The replica's own refresh of a worker's labels is a patch of its
-/// turn, under the turn's term. One whose term ends in the patch's own
-/// telling writes nothing, and is refused as a turn that does not lead,
-/// never as a row that moved.
-#[test]
-fn a_replicas_own_refresh_whose_term_ends_at_its_telling_is_refused_as_not_leading() {
-    const HTTP: &str = "http://10.0.0.7:8000";
-    let (store, door, journal) = leaving_at_a_row();
-    let hosted = ReplicaMembershipWriter::new(Arc::new(door), operator(), under(TERM));
-    let built = |tier: &str| -> Arc<dyn Worker> {
-        let worker = <BasicWorkerBuilder>::new(HTTP).model(ModelCard::new("m"));
-        Arc::new(worker.label("tier", tier).build())
-    };
-    let first = built("gold");
-    hosted
-        .found_built(&Registrant::Control, Precondition::Absent, &first, None)
-        .expect("registered");
-    let row = store.by_key(HTTP).expect("the registered row");
-    let epoch = store.epoch();
-    journal.armed.store(BY_A_RISE, Ordering::Relaxed);
-    assert_eq!(
-        hosted.refreshed(standing(&row), &built("silver"), &first),
-        Err(MembershipWriteRefused::NotLeading(
-            super::LEADS_NO_TERM.to_owned()
-        ))
-    );
-    let armed = journal.armed.load(Ordering::Relaxed);
-    assert_eq!(armed, 0, "the patch reached its telling");
-    assert_eq!((store.by_key(HTTP), store.epoch()), (Some(row), epoch));
 }
 
 pub(crate) use crate::document::operator::test_support::Logged;

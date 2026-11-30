@@ -4,13 +4,12 @@ use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
     settings::UnhealthyRemovalScope,
-    worker::{HealthCheckConfig, WorkerType},
 };
 
 use super::{
-    super::found, asks_events_under, awaits_connect, changed, drain, lay, lay_one, refresh,
-    refresh_stated, stating, take, MembershipWriteOutcome, MembershipWriteRefused,
-    MembershipWriter, Over, Precondition, Remover, RowRevision, Stated, Turn,
+    super::found, asks_events_under, awaits_connect, changed, drain, lay, lay_one, stating, take,
+    MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Over, Precondition, Remover,
+    RowRevision, Stated, Turn,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -21,9 +20,8 @@ use crate::{
     service::replication::{Event, Log},
     store::{
         membership::{self, FactPastBound},
-        pairing::PairingDescriptor,
         HealthPolicy, MembershipChange, MemoryStore, Position, Registrant, Signals, WorkerFacts,
-        WorkerPatch, WorkerRow, WorkerStatus,
+        WorkerRow, WorkerStatus,
     },
     worker_host::{kv_tables::indexed_under, Members, Objects},
 };
@@ -42,15 +40,6 @@ macro_rules! over_the_table {
 
         fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
             Some(self.$store.upsert_by(facts, maker))
-        }
-
-        fn patch(
-            &self,
-            id: WorkerId,
-            patch: WorkerPatch,
-            revision: u64,
-        ) -> Option<MembershipChange> {
-            self.$store.patch(id, patch, revision)
         }
 
         fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
@@ -90,7 +79,6 @@ macro_rules! over_the_table {
 mod expectations;
 mod lives;
 mod ranks;
-mod refresh;
 mod removal;
 mod term;
 mod window;
@@ -99,7 +87,6 @@ mod window;
 pub(crate) use self::{
     expectations::{check_event_signal, check_expectations},
     ranks::{check_one_row, check_rank_rows},
-    refresh::check_refresh,
     removal::{check_guard, check_health_scope, check_maker, check_provider},
     window::check_window,
 };
@@ -174,15 +161,6 @@ impl MembershipWriter for StoreDoor {
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         take(self, by, url, seen)
     }
-
-    fn refreshed(
-        &self,
-        seen: RowRevision,
-        built: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        refresh(self, seen, built.as_ref(), found::stated)
-    }
 }
 
 /// A door over a store and the holder of its worker objects, with no
@@ -225,10 +203,6 @@ impl Turn for HolderDoor {
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
         self.objects.upsert(&self.store, facts, maker)
-    }
-
-    fn patch(&self, id: WorkerId, patch: WorkerPatch, revision: u64) -> Option<MembershipChange> {
-        self.objects.patch(&self.store, id, patch, revision)
     }
 
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
@@ -291,15 +265,6 @@ impl MembershipWriter for HolderDoor {
         seen: RowRevision,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         take(self, by, url, seen)
-    }
-
-    fn refreshed(
-        &self,
-        seen: RowRevision,
-        built: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        refresh(self, seen, built.as_ref(), found::stated)
     }
 }
 

@@ -617,15 +617,6 @@ impl MembershipWriter for Shut {
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         Err(self.0.clone())
     }
-
-    fn refreshed(
-        &self,
-        _: RowRevision,
-        _: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        Err(self.0.clone())
-    }
 }
 
 #[tokio::test]
