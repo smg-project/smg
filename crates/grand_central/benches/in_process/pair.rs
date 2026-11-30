@@ -772,6 +772,7 @@ pub(super) fn runs(run: &Run) -> bool {
         document,
         name,
         request,
+        validated,
         ..
     } = run.cell;
     if !name.starts_with("pair_") {
@@ -830,7 +831,7 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let spec = validated(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode: one partner class a side.

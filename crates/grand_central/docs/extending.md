@@ -141,6 +141,16 @@ impl Scorer for PreferWorker {
         }
         TieBand::NORMALIZED
     }
+
+    // True: a row's score reads that row alone.
+    fn row_wise(&self) -> bool {
+        true
+    }
+
+    // False: it only places, and turns no request away.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
 }
 
 stages.scorer_with("prefer-worker", |build| {
@@ -170,6 +180,11 @@ impl Filter for MinFree {
 
     fn keep(&self, facts: &RequestFacts<'_>, candidate: &Candidate, _: &Constraints<'_>) -> bool {
         facts.in_flight(candidate).saturating_add(self.slots) <= 8
+    }
+
+    // True: its answer for a row reads that row alone.
+    fn row_wise(&self) -> bool {
+        true
     }
 }
 
@@ -216,6 +231,16 @@ impl Picker for PastFirst {
         let from = (self.rows as usize).min(kept.len());
         Best.pick(facts, candidates, &kept[from..], &scores[from..], band, out);
     }
+
+    // True where it passes over no row: it then takes the best of every row.
+    fn takes_best(&self) -> bool {
+        self.rows == 0
+    }
+
+    // False: it declines only where it passes over every row, and reads no report.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
 }
 
 stages.picker_with("past-first", |build| {
@@ -254,6 +279,54 @@ pick:
 - Whatever a spec writes under a stock stage that takes no parameter is refused.
 - A Rust caller that makes a `ProfileSpec` by `ProfileSpec::of(pick)` and assigns its filters holds them as `document::FilterSpec`. `"healthy".into()` reads as before. A `String` pushed or compared does not: use `.into()` and `FilterSpec::name()`.
 - A Rust caller that matches on `document::PickSpec` adds a wildcard arm: the type is non-exhaustive and holds `Added`.
+
+### What a stage costs
+
+Over a large pool the engine decides many requests without a pass over every worker. It does so only where each stage of the profile says it may. Each of the three stages above says so in one method, which answers `false` by default. One stage that keeps the default gives up, for its whole profile, what the table's last column names.
+
+| Method | A stage answers `true` where | What the answer spares |
+|---|---|---|
+| `Scorer::row_wise` | It scores a row from that row alone, whichever rows it is handed and in whatever order. | The pass over every worker, under a picker that draws first, as `power-of-two` and `best` with a sample do. |
+| `Filter::row_wise` | It keeps or drops a row by that row alone, and answers the same however often it is asked. | That pass, and the pass under a hash ring that places a keyed request by itself. |
+| `Picker::takes_best` | It compares every row it is handed and takes the best scores among them, in their order. It draws between equal scores alone. | The pass where `consistent-hash` is the profile's one scorer. Under any other scorer its profile reads every worker. |
+
+One more method costs on a served controller alone. `refuses_by_reports` answers `true` by default. A stage that only places, or refuses by nothing its gateways report, answers `false`, as the scorer and the picker above do. The filter above refuses by a count of requests in flight, so it keeps the default. Where one stage keeps the default, the controller applies its gateways' late reports ahead of each decision.
+
+These methods may move behind one `hints()` value before the first release. [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.
+
+The first table counts the instructions of one decision: a single request's, and a pair's in its last three rows. Each row is a cell of the `in_process` benchmark, counted under callgrind as [the head of its file](../benches/in_process.rs) says. A count is the median of three runs. A silent stage is the stage shown above with none of these methods.
+
+| Profile | Cell | 8 workers | 64 workers | 512 workers |
+|---|---|---|---|---|
+| The `power_of_two` preset | `power_of_two` | 3,659 | 3,688 | 3,727 |
+| With the scorer, silent | `host_scorer` | 4,828 | 14,036 | 87,701 |
+| With the scorer as shown | `host_scorer_hinted` | 3,872 | 3,901 | 3,940 |
+| The `consistent_hashing` preset | `consistent_hashing` | 3,258 | 3,388 | 3,520 |
+| With the filter, silent | `host_filter` | 4,487 | 16,632 | 113,011 |
+| With the filter as shown | `host_filter_hinted` | 3,597 | 3,727 | 3,859 |
+| The picker in the place of `best`, silent | `host_picker` | 3,971 | 14,530 | 98,175 |
+| The picker in the place of `best`, at `rows: 0` | `host_picker_hinted` | 3,243 | 3,373 | 3,505 |
+| With the scorer as shown | `host_scorer_keyed` | 4,245 | 15,737 | 106,807 |
+| The `least_load` preset | `least_load` | 5,942 | 25,032 | 172,367 |
+| With the scorer as shown | `host_scorer_whole` | 6,238 | 26,258 | 181,663 |
+| A pair under `power_of_two` | `pair_power_of_two` | 7,983 | 9,120 | 19,010 |
+| With the scorer on both sides, silent | `pair_host_scorer` | 11,590 | 38,689 | 255,767 |
+| With the scorer on both sides, as shown | `pair_host_scorer_hinted` | 8,415 | 9,552 | 19,442 |
+
+- `least_load` reads every worker for each request. A stage beside it costs its own work, whatever its method answers.
+- The hash ring's scorer places a keyed request by itself while it is its profile's one scorer. A second scorer ends that, whatever its method answers.
+- The counts move as the engine does. Between two runs of one build a cell moves by under twenty instructions. Run the cells to read them on your build.
+
+A plugin's decision is timed. The second table gives the nanoseconds of one decision whose three stages are one plugin, beside the same profile out of built-in stages. Read each row against the row of built-in stages: a time holds for the machine that measured it.
+
+| Profile | Benchmark id | 8 workers | 64 workers | 512 workers |
+|---|---|---|---|---|
+| Built-in stages | `policy_wasm/native/<n>` | 116 | 351 | 2,450 |
+| A WebAssembly component of the `policy-packed` world | `policy_wasm/decide/packed/<n>` | 2,250 | 3,650 | 14,300 |
+| A WebAssembly component of the `policy` world | `policy_wasm/decide/record/<n>` | 4,140 | 16,000 | 112,000 |
+| A gRPC plugin over a Unix socket | `policy_grpc/decide/all/<n>` | 43,600 | 63,800 | 203,000 |
+
+The gRPC benchmark times the same floor as `policy_grpc/native/<n>`.
 
 ### What a factory can ask
 
