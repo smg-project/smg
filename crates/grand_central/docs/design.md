@@ -4010,8 +4010,9 @@ process does.
 
 A frame that demands vision is held to the workers that take images. A registration states that bit
 (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it
-sends any other. A shed keeps its demand's stage through the handle, and the engine's two own
-names, `binding` and `target-worker`. Any other stage reads `controller` there. So do the encode
+sends any other. A shed keeps its demand's stage through the handle, and three names of the
+engine's own: `binding`, `target-worker` and `decode-later`, under which an encode request's later
+decode is declined. Any other stage reads `controller` there. So do the encode
 pass's own stages, which name the shed of an encode request
 whose demand no encoder meets. `wires` and `vision` also name the controller's own shed of a
 gateway's reach and of an encode request's media, as they do in process. What a worker states for
@@ -4022,8 +4023,10 @@ for media by reference or for a way to decide a constraint. It takes a request o
 Five things differ there from a gateway's own process (section 8.2). The first three are open under
 rule 6. The last two stand only behind a frame that states its later decode. The crate's placing
 call states it (section 11), for a pair that names its worker too, so the fourth stands for such a
-request. The fifth stands with the decode call, which the crate's client makes over a link
-(section 11).
+request. A handle its host asks by itself states its request's own word the same way
+(`DecisionGuard::asked`), over a session of protocol 2 or later. The fifth stands with the decode
+call, which the crate's placing call makes over a link (section 11): such a handle asks no decode
+again.
 
 - **The route's rule is not asked.** It is the gateway's own code and no frame states it yet, so
   the number counts a worker that rule refuses. It ends when the rule crosses as section 11 plans

@@ -481,6 +481,15 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - The stock controller's `Decide` request states a request's demands on every frame (`DecideRequest.demands`).
 - A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
 
+**A pair's later decode.**
+
+- A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or later.
+- The controller then issues the prefill's lease alone. `decode_chosen` answers `true`, and `dispatched_decode` books the decode at its send. A decode never sent leaves with its prefill.
+- Over a session of protocol 1 the frame states none, and a controller that predates the word reads none. Either issues both sides. `decode_chosen` answers `false` for both, and the handle does not tell them apart.
+- The word is the host's own to state. A single request that states it is held as a single.
+- An encode request that states it is declined under `decode-later` where its decode is held to images, or where a part of its demand is left to its encoders. Ask such a request again with no word.
+- A handle asks no decode again over its link. `decide_decode` is the engine's own call, and refuses a linked handle as not chosen. The placing call asks one again: [Asking a pair's decode again under a controller](#asking-a-pairs-decode-again-under-a-controller).
+
 **Reports.**
 
 - Use `take` to choose a target, then say `dispatched` and `completed`, or `released` if the request is given up.
@@ -493,8 +502,8 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - Linked targets carry worker ids and ranks.
 - Candidate positions stay with the controller.
-- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`. Any other stage reads `controller`, but for the engine's two own names.
-- A shed keeps the engine's two own names too: `binding`, for a request that no binding takes, and `target-worker`, for a request whose named worker cannot take it.
+- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`. Any other stage reads `controller`, but for three names of the engine's own.
+- A shed keeps those three names too. `binding` is for a request that no binding takes, and `target-worker` for a request whose named worker cannot take it. `decode-later` is for an encode request whose later decode is declined.
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 - The caller handles an unanswered request.
 
@@ -539,6 +548,7 @@ let placement = asked.place(&request)?;
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
 - A request with items beside facts or classes of another length than their list is not asked. The host's engine declines it. Where they turn so across the wait, the answer is given up, whatever it says.
 - A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. Its decode then stands chosen, and the controller books it at its send.
+- A handle its host asks by itself states its request's own word over such a session: [Holding a decision](#holding-a-decision) has its rule.
 - Its decode call stands in two halves too. The next section has it.
 - An `Asked` that is dropped unplaced releases the answer's lease.
 
