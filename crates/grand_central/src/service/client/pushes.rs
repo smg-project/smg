@@ -9,7 +9,11 @@
 //! document to put in force, and answers the controller
 //! ([`Link::spec_ack`]).
 
-use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
+use tokio::{
+    runtime::Handle,
+    sync::oneshot,
+    task::{self, JoinHandle},
+};
 use tracing::{error, info, warn};
 
 use super::Link;
@@ -34,8 +38,11 @@ use crate::{
 /// threads free of that polls the future on a blocking thread of its
 /// runtime, raced there against the host's own shutdown signal: a
 /// blocking task cannot be aborted, and a runtime's drop waits for every
-/// one to end. A host under a link's keeper writes none of that: the
-/// keeper starts such a reader, stops it and waits for it
+/// one to end. The future yields once behind each push, so a race that
+/// looks at its signal first hears it ahead of the next push, even one
+/// that arrived under the push before. A host under a link's keeper
+/// writes none of that: the keeper starts such a reader, stops it and
+/// waits for it
 /// ([`LinkKeeper::read_pushes`](crate::service::worker_follower::LinkKeeper::read_pushes)).
 ///
 /// Each push takes the pass every source's document takes: the size bound,
@@ -95,6 +102,9 @@ pub async fn apply_pushes(
             }
         };
         link.spec_ack(generation, answer);
+        // A turn for a signal the future is raced against: a push that
+        // arrived under this one is not read in the poll that answered it.
+        task::yield_now().await;
     }
 }
 
@@ -144,9 +154,11 @@ impl PushReader {
     /// A blocking thread cannot be aborted, and a runtime's end waits for
     /// each one. So the reader is raced there against a signal that fires
     /// where the answered reader is stopped or dropped, and where the
-    /// runtime drops the task that holds the signal's other end. A reader
-    /// that ends by itself says so in one error line and is not started
-    /// again: the document in force then stays.
+    /// runtime drops the task that holds the signal's other end. The race
+    /// looks at the signal first, and [`apply_pushes`] yields behind each
+    /// push: once the signal fired, a push that waits behind the one in
+    /// hand is not read. A reader that ends by itself says so in one error
+    /// line and is not started again: the document in force then stays.
     pub(crate) fn start(
         link: Link,
         engine: &'static InProcess,
@@ -163,8 +175,11 @@ impl PushReader {
             let pushes = apply_pushes(&link, engine, &catalog, &denied, put);
             polling.block_on(async {
                 tokio::select! {
-                    () = pushes => {}
+                    // The signal first: once it fired, a push that waits
+                    // behind the one in hand is not read.
+                    biased;
                     _ = gone => {}
+                    () = pushes => {}
                 }
             });
         });
@@ -174,7 +189,9 @@ impl PushReader {
                 // told, and this task ends once that thread has.
                 _ = stopped => {
                     drop(alive);
-                    let _ = thread.await;
+                    if let Err(end) = thread.await {
+                        warn!(%end, "the reader of the controller's policy specs did not end clean");
+                    }
                 }
                 end = &mut thread => error!(
                     ?end,

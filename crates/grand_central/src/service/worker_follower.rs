@@ -388,10 +388,11 @@ impl LinkKeeper {
     ///
     /// [`Self::stop`] ends the reader ahead of the keeper's task and waits
     /// for it: for one push at the most, with its pass and its apply. A
-    /// keeper dropped unstopped ends both with no wait, and a runtime's
-    /// end is not held: the reader's thread is told there too. A reader
-    /// that ends by itself, as where `put` panics, says so in one error
-    /// line and is not started again: the document in force then stays.
+    /// push that waits behind that one is not read. A keeper dropped
+    /// unstopped ends both with no wait, and a runtime's end is not held:
+    /// the reader's thread is told there too. A reader that ends by
+    /// itself, as where `put` panics, says so in one error line and is not
+    /// started again: the document in force then stays.
     ///
     /// One reader a link: a second call starts none, drops its `put`
     /// unused and says so in one warning. The call spawns, so it is made

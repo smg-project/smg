@@ -446,7 +446,7 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 
 - It runs until its future is dropped, and ends nowhere else. Spawn it with a clone of the link. A panic of the host's function unwinds out of it.
 - The check and the host's function run on the thread that polls it, and a check takes tens of milliseconds. Poll it on a blocking thread to keep the request threads free.
-- Race a reader on a blocking thread against your shutdown signal: a blocking task cannot be aborted, and a runtime's drop waits for it.
+- Race a reader on a blocking thread against your shutdown signal: a blocking task cannot be aborted, and a runtime's drop waits for it. Look at the signal first: the call yields once behind each push, so the race ends behind the push in hand.
 - A host under a [`LinkKeeper`](#a-keeper-of-the-link) writes neither the thread nor the race. The keeper's `read_pushes()` starts that reader, and its `stop()` ends it.
 - Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
 - A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write. The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.
@@ -650,7 +650,7 @@ For example, the watch may start again while a request is running. Its lease sta
 - A watch that fails while the session stands opens again on that session, behind the same wait. The asks the session carries go on.
 - `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
 - `read_pushes()` starts the reader of [a pushed policy spec](#a-pushed-policy-spec) on a blocking thread, with what `apply_pushes` takes. Call it once: a second call starts no reader, drops its function and logs one warning.
-- `stop()` ends that reader first and waits for it, for one push at most. Then it ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
+- `stop()` ends that reader first and waits for it, for one push at most: a push that waits behind that one is not read. Then it ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
 - A keeper that is dropped without `stop()` ends both without the wait. The reader does not hold a runtime that ends.
 
 ## Worker credentials

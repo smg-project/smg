@@ -834,7 +834,10 @@ impl Leading {
         served.spawn(
             Server::builder()
                 .add_routes(Routes::from(routes))
-                .serve_with_incoming(TcpIncoming::from(socket)),
+                // No delay, as a server that binds its own socket sets it:
+                // a small frame the test sends is not held until the one
+                // before is acknowledged.
+                .serve_with_incoming(TcpIncoming::from(socket).with_nodelay(Some(true))),
         );
         Self {
             address,
