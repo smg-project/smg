@@ -558,7 +558,7 @@ fn encode_role(model: &str, role: WorkerType, count: usize) -> Vec<Arc<dyn Worke
 /// One idle decode worker of `model` of another runtime than an encode
 /// fleet's, on the gRPC wire, with no health checker behind it. No encoder
 /// of that fleet is of its runtime, and its encode handoff is no prepared
-/// input: the route's two rules take it, and the classic lines' filter of a
+/// input: the route's rules take it, and the classic lines' filter of a
 /// pair leaves it out.
 fn other_runtime_decode(model: &str) -> Arc<dyn Worker> {
     Arc::new(

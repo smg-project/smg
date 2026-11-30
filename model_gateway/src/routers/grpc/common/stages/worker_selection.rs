@@ -3011,7 +3011,7 @@ impl WorkerSelectionStage {
     /// classic lines themselves ([`Self::encode_selection_over`]). They
     /// name the gap as they name it for a classic request. Where they name
     /// none, they make this arm's ask once more with their own filter of
-    /// the pair in the two rules' place: a worker that filter leaves out
+    /// the pair in the three rules' place: a worker that filter leaves out
     /// can stand in the way of a pair the classic lines place, and behind
     /// it the engine places that pair.
     #[inline(never)]
@@ -3139,7 +3139,7 @@ impl WorkerSelectionStage {
     /// ([`AskedAgain`]). They run as far as their pair and assign no
     /// encoder. They name the gap as they name it for a classic request.
     /// Where they name none, the engine is asked the request once more with
-    /// their filter of the pair in the place of the arm's two rules, and
+    /// their filter of the pair in the place of the arm's three rules, and
     /// what it places is the answer. The placement's own answers are that
     /// ask's too, as they are the first's ([`placement_answers`]), but for
     /// the wait at the prefills' limit: that wait is a fact of the lists,
@@ -3386,7 +3386,7 @@ impl WorkerSelectionStage {
                 || eligible_for(&available_encode, worker)
                 || (!fallback_encode.is_empty() && eligible_for(&fallback_encode, worker))
         };
-        // The engine placed nobody under the arm's two rules, and these
+        // The engine placed nobody under the arm's three rules, and these
         // lines named no gap: it is asked once more under their own filter.
         if let Some(ask) = again {
             match ask(&eligible) {
@@ -7485,7 +7485,7 @@ mod tests {
     /// of its pool, and the decode at that place among its partners.
     ///
     /// The fleet is one where the two counts agree. The engine asks the
-    /// route's two rules of each worker it counts ([`states_runtime`],
+    /// route's rules of each worker it counts ([`states_runtime`],
     /// [`prepared_decode_is_served`]), and the classic lines count among
     /// the workers an available encoder serves.
     #[test]
@@ -7700,7 +7700,7 @@ mod tests {
 
     /// Three fleets on which the classic lines place a request that carries
     /// an item and names its worker, and Grand Central's first ask places
-    /// nobody. That ask counts the number among the workers the route's two
+    /// nobody. That ask counts the number among the workers the route's
     /// rules take ([`states_runtime`], [`prepared_decode_is_served`]), and
     /// the classic lines among the workers an available encoder serves.
     ///
@@ -8719,7 +8719,7 @@ mod tests {
     /// With `other_runtime` the second decode stands under that doubt too,
     /// and the fleet holds an idle decode of another runtime that takes
     /// images. No encoder is of that runtime, and its encode handoff is no
-    /// prepared input: the route's two rules take that decode
+    /// prepared input: the route's rules take that decode
     /// ([`states_runtime`], [`prepared_decode_is_served`]).
     fn doubted_pair_fleet(model: &str, other_runtime: bool) -> Arc<WorkerRegistry> {
         use smg_worker::identity::basic::StallReason;
@@ -8771,22 +8771,19 @@ mod tests {
     }
 
     /// One image the gateway processed, for a decode that must take images.
-    const IMAGE_FOR_A_SEEING_DECODE: EpdDemands = EpdDemands {
-        wire: None,
-        encode: MediaDemands {
-            vision: true,
-            ..MediaDemands::NONE
-        },
-        decode_vision: true,
-        image_fanout: false,
-    };
+    fn image_for_a_seeing_decode() -> EpdDemands {
+        EpdDemands {
+            image_fanout: false,
+            ..one_image(true)
+        }
+    }
 
     /// A fleet of two runtimes places a request with an image as the
     /// classic lines place it ([`doubted_pair_stage`]). Those lines leave
     /// out the decode that takes no images and the decode no encoder
     /// serves. No pair stands among the rest, so they cross the liveness
     /// doubt: the second pair, with the encoder. Grand Central's first
-    /// ask, under the route's two rules, judges the idle decode beside the
+    /// ask, under the route's rules, judges the idle decode beside the
     /// rest and places nobody. The classic lines name no gap there, so the
     /// stage asks once more with their own filter as the request's rule,
     /// and the engine places the same three.
@@ -8800,7 +8797,7 @@ mod tests {
                     model,
                     PlacementInputs::default(),
                     &[vec![1]],
-                    IMAGE_FOR_A_SEEING_DECODE,
+                    image_for_a_seeing_decode(),
                     None,
                 )
                 .unwrap_or_else(|_| panic!("placed, engine {engine}"));
@@ -8826,7 +8823,7 @@ mod tests {
                     PlacementInputs::default(),
                     None,
                     &[vec![1]],
-                    IMAGE_FOR_A_SEEING_DECODE,
+                    image_for_a_seeing_decode(),
                     || pictured(1),
                 )
                 .await
@@ -8865,7 +8862,7 @@ mod tests {
             model,
             PlacementInputs::default(),
             &[vec![1]],
-            IMAGE_FOR_A_SEEING_DECODE,
+            image_for_a_seeing_decode(),
             None,
         );
         let Err(EpdSelectionFailure::Placement(failure)) = typed else {
@@ -8882,7 +8879,7 @@ mod tests {
                 PlacementInputs::default(),
                 None,
                 &[vec![1]],
-                IMAGE_FOR_A_SEEING_DECODE,
+                image_for_a_seeing_decode(),
                 || pictured(1),
             )
             .await
@@ -8984,7 +8981,7 @@ mod tests {
     /// applies none, and pairs with a decode of its own. The prefill's side
     /// alone runs consistent hashing. The classic lines count the two
     /// prefills an encoder serves for the request. The engine's first ask
-    /// counts all three: its count asks the route's two rules, which read
+    /// counts all three: its count asks the route's rules, which read
     /// no encoder's hints ([`states_runtime`],
     /// [`prepared_decode_is_served`]).
     ///
