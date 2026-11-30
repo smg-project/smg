@@ -31,7 +31,7 @@ pub(crate) mod spec;
 pub use applied::AppliedSpec;
 pub use routing_key::{strip_lineage, DerivedKey, DerivedKeys, KeySource, KeySources};
 pub use routing_settings::{
-    ConnectionModeSetting, LoadMetricSetting, ModeSettings, PolicySettings,
+    ConnectionModeSetting, LeftOut, LoadMetricSetting, ModeSettings, PolicySettings,
     RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError,
 };
 pub use spec::{
