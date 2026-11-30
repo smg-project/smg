@@ -57,6 +57,21 @@ A catalog also says what its host does for a request. The validator takes a fiel
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway and the standalone service say none yet. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).
 
+### A host's own check of a spec
+
+A catalog can carry its host's own judge of a spec: `StageRegistry::builtin().judged_by(|spec| ...)`. The judge refuses a spec for a reason the crate cannot know, such as a field no request of that host can hold.
+
+- The validator asks the judge first, ahead of its own checks, at every door that validates over the catalog.
+- The doors are a start and a later spec (`validate_in`), and the operator door's `apply`, `enforce`, `dry_run` and `roll_back`.
+- A stored spec and a leader's generation are judged as they enter. So are `dry_run_against` and a spec a controller pushes (`service::client::apply_pushes`).
+- A refusal reads as the validator's own, in the judge's words. A door that counts a refusal counts it, and the spec in force stays.
+- The judge sees the spec as it was read, with nothing checked yet. It can be asked on any thread, and more than once a spec.
+- It is asked of the standing spec again, of a stored spec and of a rollback too.
+- It reads the spec against its host's settings. It waits for nothing and takes no lock a request holds.
+- A judge that panics is held where a door holds a spec's fault, as a stage's check that panics is.
+- A judge builds no stage. A judged table keeps a profile's stages across specs as the same table with no judge does.
+- A later `judged_by` replaces the judge. The stock catalog judges nothing, and no request reads the catalog.
+
 ### The example program
 
 The [example program](../../../examples/grand-central) registers a scorer with `stages.scorer("pack", || Box::new(Pack))?`. The scorer favors workers with more reported running requests. Its spec names it in `score: [pack]`, and uses `not-overloaded` to steer away at the threshold.

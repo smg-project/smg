@@ -1444,6 +1444,10 @@ impl PolicySpec {
     /// ([`crate::stages::Lifecycle::needs_lifecycle`]) is in every host's
     /// build: that word's note names the ones the standalone controller
     /// makes.
+    ///
+    /// A catalog whose host handed it a judge ([`StageRegistry::judged_by`])
+    /// asks the judge first: its refusal is answered here, ahead of every
+    /// check of the document's content.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,
@@ -1461,6 +1465,8 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
+        // The host's own judge, ahead of every check of the content.
+        catalog.judged(self)?;
         if let Some(kind) = &self.kind {
             return Err(SpecError::Kind(kind.clone()));
         }

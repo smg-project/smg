@@ -519,6 +519,37 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
     assert_eq!(keeps(&hosted, &table), none);
 }
 
+/// A host's judge takes no number ([`StageRegistry::judged_by`]): it
+/// builds no stage. A table of the stock stages that holds a judge keeps
+/// as the stock table does, behind itself and behind the stock table.
+/// One table of a host's own keeps behind itself with a judge handed
+/// between its two validations.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_judge_leaves_a_table_under_the_number_it_had() {
+    let over = |stages: &StageRegistry| {
+        let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
+        spec.expect("a valid document")
+    };
+    let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
+        let mut next = over(stages);
+        next.keep_from(standing);
+        kept(&next, standing)
+    };
+    let all = ([true; 3], true);
+    let judged = StageRegistry::builtin().judged_by(|_| Ok(()));
+    let standing = over(&judged);
+    assert_eq!(keeps(&standing, &judged), all);
+    assert_eq!(keeps(&standing, &StageRegistry::builtin()), all);
+
+    let mut own = StageRegistry::builtin();
+    let added = own.filter("guest", || Box::new(ReadsHashes("guest")));
+    added.expect("a free name");
+    let hosted = over(&own);
+    let own = own.judged_by(|_| Ok(()));
+    assert_eq!(keeps(&hosted, &own), all);
+}
+
 /// Each of a table's six adders puts the table under a number of its
 /// own. So a table that took a stage by any of them keeps nothing
 /// behind the stock table, behind another table under the same names,

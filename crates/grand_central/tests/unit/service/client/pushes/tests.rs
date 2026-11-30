@@ -181,6 +181,54 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
     assert_eq!(runs(&engine), (1, digest_of(LEAST_LOAD)));
 }
 
+/// A host's judge on the catalog a push is validated over
+/// ([`StageRegistry::judged_by`](crate::stages::StageRegistry::judged_by))
+/// is asked ahead of the validator. A pushed document the judge refuses
+/// is answered refused in the judge's words: the controller is sent the
+/// host's own reason. Nothing reaches the host's apply, and the document
+/// the engine runs stays. A document the judge takes is put in force.
+#[tokio::test]
+async fn a_push_the_hosts_judge_refuses_is_answered_in_the_judges_words() {
+    use crate::{
+        document::spec::{PolicySpec, SpecError},
+        stages::StageRegistry,
+    };
+
+    // A host that runs no picker at random.
+    let judge = |document: &PolicySpec| {
+        let mut profiles = document.profiles.values();
+        if profiles.any(|profile| profile.pick == "random".into()) {
+            return Err(SpecError::BadField {
+                path: "profiles.default.pick".to_owned(),
+                value: "random".to_owned(),
+                reason: "a picker this host runs",
+            });
+        }
+        Ok(())
+    };
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let catalog = StageRegistry::builtin().judged_by(judge);
+    let puts = AtomicUsize::new(0);
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
+        puts.fetch_add(1, Relaxed);
+        engine.apply(spec)
+    }));
+
+    push(&peer, 4, RANDOM.as_bytes(), "yaml");
+    let words = "profiles.default.pick = random is not a picker this host runs";
+    assert_eq!(answered(&mut peer, &mut reading).await, refused(4, words));
+    assert_eq!(puts.load(Relaxed), 0, "no apply was reached");
+    assert_eq!(runs(&engine), (1, digest_of(LEAST_LOAD)));
+
+    let round_robin = RANDOM.replace("pick: random", "pick: round-robin");
+    push(&peer, 5, round_robin.as_bytes(), "yaml");
+    assert_eq!(answered(&mut peer, &mut reading).await, taken(5));
+    assert_eq!((runs(&engine).0, puts.load(Relaxed)), (2, 1));
+}
+
 /// A reader that starts behind a push reads that push first: a host
 /// spawns its reader behind its link's first session. The host is handed
 /// the document by value, under the engine's number, and the reader's
