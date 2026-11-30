@@ -144,13 +144,10 @@ service GrandCentral {
   // resumes after the last event it took. A principal holds at most 4
   // watches open at a replica: one more is refused RESOURCE_EXHAUSTED.
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WorkerEvent);
-  // Control scope, unary. An answer says the row as written. A registration,
-  // its refresh and a patch owe a build of the pools: it starts within one
-  // publication window (20 ms) of their answer, and they are in force for
-  // decisions when it ends. A deregistration and a new incarnation's
-  // replacing of the old are in force at their answer: no decision made
-  // after it names the worker that left. So is a refresh that takes its
-  // worker off a model, for the pools it leaves.
+  // Control scope, unary. An answer says the row as written, and the write
+  // is in force for decisions at its answer: a registration, its refresh, a
+  // patch, a deregistration and a new incarnation's replacing of the old.
+  // No decision made after a leave's answer names the worker that left.
   rpc RegisterWorker(RegisterWorkerRequest) returns (WorkerEvent);
   rpc PatchWorker(PatchWorkerRequest) returns (WorkerEvent);
   rpc DeregisterWorker(DeregisterWorkerRequest) returns (WorkerEvent);
@@ -1410,11 +1407,28 @@ message PluginState {
   bool state_truncated = 9;
 }
 
+// The leader's cache index, summed: the indexes its workers' cache events
+// write, one a model. With `models`, the indexes of the models named. A
+// worker row writes the index of its first model alone, so the worker rows
+// told for a model can outnumber `workers`. The leader's own state: no
+// entry of the log carries a block. This slice never sets `truncated`.
+// The five counts are read a row at a time: they are not one instant's.
 message KvIndexSummary {
+  // The blocks the rows told hold. A block two rows hold counts twice.
   uint64 blocks = 1;
+  // The worker rows told that publish cache events. A rank of a
+  // data-parallel engine is a row. `workers` less the two rank counts is
+  // the rows not heard from yet. An index holds 1,024 rows: a row stated
+  // past that holds no place in it, and is in none of the five counts.
   uint32 workers = 2;
+  // The rows heard from whose cursor asks no replay and is not marked
+  // partial. A row that a resync started over reads live until its next
+  // batch.
   uint32 ranks_live = 3;
+  // The rows heard from that are not live. Either a replay was asked whose
+  // batches have not arrived, or a gap left the set partial until a resync.
   uint32 ranks_resyncing = 4;
+  // The indexes told: one for each model that a row writes.
   uint32 models = 5;
 }
 

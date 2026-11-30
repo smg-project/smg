@@ -70,6 +70,14 @@ use crate::{
 /// - The overload veto's switch and its shed word land on every binding,
 ///   the pairing mode on the pair plan, the index settings under every
 ///   model, and the block size and the cache boundaries in the view.
+/// - A prefix ring names no block size. Where no policy of the document
+///   names one and a ring's depth holds no block of the default size, the
+///   view takes the largest size that every ring's depth and every cache
+///   boundary ends on a whole block of. The gateway's own policy keys a
+///   prompt by that many tokens, and the ring's key then ends there. The
+///   size is named only where each of those depths holds no more blocks of
+///   it than a request carries: past that the document stands as it stood,
+///   and the controller's check refuses the ring's stage.
 /// - The manual policy's settings land in the binding's session rule. The
 ///   rule places a single request, or the two sides of a pair, with an
 ///   encode side ahead of them or with none. Where one side of the pair is

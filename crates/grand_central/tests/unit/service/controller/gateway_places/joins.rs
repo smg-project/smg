@@ -389,6 +389,52 @@ fn a_dropped_generation_keeps_no_worker_alive_through_the_table() {
     assert!(generation.upgrade().is_none());
 }
 
+/// A veto past its end leaves the store's lists at the next leave. The
+/// run of every other gateway is the same list behind that leave, at the
+/// same address: a thread reads its joins of those runs and makes none
+/// again.
+#[test]
+fn a_veto_that_ends_leaves_the_other_gateways_runs_and_joins_as_they_stood() {
+    let (store, ids) = fleet(4);
+    let t0 = Instant::now();
+    let until = Some(t0 + Duration::from_secs(60));
+    let ended = t0 + Duration::from_millis(1);
+    let third = GatewayId(3);
+    store.gateway_veto(ASKER, ids[0], Some(ended));
+    store.gateway_veto(OTHER, ids[1], until);
+    store.gateway_veto(third, ids[2], until);
+    store.gateway_veto(third, ids[0], until);
+    let list = List::of(&ids[..3]);
+    let mut table = Joins::default();
+    let before = store.snapshot();
+    assert_eq!(
+        asked(&mut table, &before, OTHER, &list, t0),
+        held(None, &[1], &[1])
+    );
+    assert_eq!(
+        asked(&mut table, &before, third, &list, t0),
+        held(None, &[0, 2], &[0, 2])
+    );
+    let made = table.made;
+    while Instant::now() <= ended {
+        std::thread::yield_now();
+    }
+    // A worker no gateway vetoes leaves: the ended veto goes with it.
+    let revision = store.row(ids[3]).expect("the row").revision;
+    store.remove(ids[3], revision).expect("removed");
+    let after = store.snapshot();
+    assert!(after.gateway_vetoes(ASKER).is_none(), "the ended veto left");
+    for gateway in [OTHER, third] {
+        let (was, is) = (
+            before.gateway_vetoes(gateway),
+            after.gateway_vetoes(gateway),
+        );
+        assert_eq!(was.address(), is.address(), "the same run");
+        asked(&mut table, &after, gateway, &list, t0);
+    }
+    assert_eq!(table.made, made, "read, not made again");
+}
+
 /// At its bound of joins the table holds every one of them, and each is
 /// read. One more is made, kept, and lets one other go: the table turns
 /// over by a join, never whole. A round of asks one past the bound makes

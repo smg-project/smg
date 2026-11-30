@@ -1198,9 +1198,8 @@ impl Harness {
             let mut ids = Vec::with_capacity(usize::from(shape.ranks));
             for rank in 0..shape.ranks {
                 let id = self.member(&endpoint, shape, rank).await?;
-                // The build this registration owes, asked: a decision asked
-                // right behind it reads the row.
-                self.store.publish_now();
+                // The registration is in force at its answer: a decision
+                // asked right behind it reads the row.
                 self.members.insert(id, (engine, rank));
                 ids.push(id);
             }

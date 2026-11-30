@@ -317,7 +317,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES`, `SLICE_SPEC` and `SLICE_GATEWAYS`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
@@ -355,7 +355,13 @@ A gateway you host can call the standalone service. Use the generated client or 
 - After the 30 seconds every request passes. Two successes in a row close the breaker, and one failure opens it again.
 - A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default. A 429 records nothing.
 - A frame with no HTTP status is read by its class: a server's error and a timeout are failures.
-- A failed connect and a cancel record nothing, whatever status the frame states. Neither does a release, nor a request the gateway decided itself.
+- A failed connect and a cancel record nothing, whatever status the frame states. Neither does a release.
+- A request the gateway decided itself ends under the gateway's own id, which names no lease. Its completion is recorded by the same rules of status and class.
+- Two things stand in the lease's place there: the controller holds an object for the worker the frame says served, and that worker's role is the frame's side. A frame that fails either records nothing and is not refused. The encode side records nothing, as under a lease.
+- Nothing holds the number of such ends one gateway can say. Five failed ends in a row under own ids, with no good end between them from any gateway, hold the worker back for every gateway. A frame sent twice is counted twice.
+- The two kinds of end keep no order between them. A good end under a lease can be counted behind a failed end the gateway sent later under its own id.
+- A dispatch and a release under a gateway's own id are read whole and count nothing. No frame under such an id waits behind the leases' frames.
+- The SMG gateway sends no completion of a request it decided itself yet.
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 - A standby's breakers start closed when it takes the lead.
 - The breaker's own series do not show on `/metrics`: the controller installs no recorder for them.
@@ -397,6 +403,12 @@ A gateway you host can call the standalone service. Use the generated client or 
 - It tells the decide streams the gateway holds open at this replica, and the zone and the protocol version its latest `Hello` stated.
 - Its `idle_ms` counts from the end of the gateway's last session, and reads 0 while one stands. A new leadership term starts a gone gateway's time anew. Its `leases` reads 0: the leases slice names each lease's gateway.
 - The health, the loads, the leases and the gateways are the leader's own state since it took the lead, and none of the log's.
+- The cache index's summary is five counts and no row. It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.
+- It counts the blocks the rows hold, a block two rows hold counted twice. Its `workers` are the rows that publish cache events: a rank of a data-parallel engine is a row. An index holds 1,024 rows, and a row stated past that is in no count.
+- A row heard from is live, or it is resyncing: a replay was asked whose batches have not arrived, or a gap left its set partial. A row not heard from yet is in neither count. A row that a resync started over reads live until its next batch.
+- A row writes the index of its first model alone, so a model's worker rows can outnumber the summary's `workers`. The five counts are read a row at a time: they are not one instant's.
+- No bound cuts the summary, and it never sets `truncated`. It tells this replica's own index: what its streams heard from the workers, before it took the lead and since.
+- The summary holds the KV tables' lock for one copy of the rows' ids, then for one lookup a row. A request under a policy spec that reads a block can wait for that copy: under a millisecond as measured. Never ask the slice on a timer.
 
 **`StepDown`.**
 
@@ -559,6 +571,7 @@ placement.decode_placed(asked, &request)?;
 
 - The frame did not leave, the controller refused the call, or its decision placed nobody. The decode then stands chosen again, and its send books it.
 - The frame left and no answer was read, or none of the answer's decodes holds. The side is then given up: the send says nothing, and the controller counts no request on that worker.
+- The answer is past its dispatch deadline at the second half. The side is given up the same way, and its release says abandoned. The deadline counts the answer's span from the instant the call's frame was written.
 - A session that ends under the call gives the side up too. Its frame may not have left: the link cannot say which.
 - A `DecodeAsked` that is dropped unplaced gives the side up the same way. Another placement refuses it by name, and it is then dropped.
 - The order is `decode_again`'s, for the two halves together. On a pair's sides, a prefill's end still waits for the decode side's send, for a side given up too. One that comes behind that send is said when it comes.

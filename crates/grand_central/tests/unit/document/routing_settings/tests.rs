@@ -22,6 +22,7 @@ mod pair_mode;
 mod policy_settings;
 mod ring_depths;
 mod routing_key_override;
+mod short_rings;
 
 /// The settings of a gateway that sets none, as its configuration
 /// defaults them. The document they mean is the `random` preset.
@@ -739,8 +740,8 @@ fn many_routers_name_the_side_the_override_places_beside_a_side_that_reads_the_k
 /// routers is held to its own blocks for the rule. A policy that names a
 /// size beside a prefix ring leaves both bindings at that size where the
 /// controller's check takes the document: blocks of 48 tokens beside a
-/// ring of 256, and blocks of 8 beside a ring of 8, which the pair's own
-/// document holds no block for. The ring is the decode side's, beside a
+/// ring of 256, and blocks of 8 beside a ring of 8, the size the pair's
+/// own document names for that ring. The ring is the decode side's, beside a
 /// prefill side the override places or one that reads the key itself, or
 /// it is the main policy's. A gateway of one router holds each ring to
 /// the depth its key ends at: it plans the pair alone beside blocks of
@@ -814,11 +815,14 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
         let silent = off.policy_document().expect("the document with no rule");
         assert_eq!(silent.view.block_size, size, "{blocks}");
     }
-    // The pair's own document counts the ring of 8 tokens in the size a
-    // silent document counts in, and the check refuses it: held to its
-    // own blocks, that ring would cost the gateway its start.
+    // The pair's own document names the size its ring of 8 tokens counts
+    // in, the ring's depth, and the check takes it: held to its own
+    // blocks, that ring keeps the gateway its start.
     let own = pair_alone(&many_routers(sized(8, 8))).expect("the pair's own document");
-    assert!(validated(&own).is_err());
+    assert_eq!(
+        (own.view.block_size, validated(&own).err()),
+        (Some(8), None)
+    );
 
     let lost = sized(512, 256);
     let alone = pair_alone(&lost);
@@ -1268,12 +1272,14 @@ fn one_router_and_the_encode_mode_say_the_document_they_said() {
 /// policy that reads a setting no document says.
 #[test]
 fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
+    // A ring of more blocks than a request carries: 257 of the default
+    // size. The settings name no size for it, and the check refuses it.
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
     } = &mut ring
     {
-        *prefix_token_count = 15;
+        *prefix_token_count = 4112;
     }
     let manual_side = many_routers(RoutingSettings {
         mode: pair_mode(
@@ -1302,7 +1308,7 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
     }
 
     for (setting, settings) in [
-        ("a main ring under one block", &unchecked),
+        ("a main ring past the blocks a request carries", &unchecked),
         ("that ring behind one manual side of a pair", &manual_side),
     ] {
         let said = settings.policy_document();
@@ -1635,23 +1641,24 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
     unnamed.mode = ModeSettings::Regular;
     assert_eq!(refusal(&unnamed).0, "routing_key_override.headers");
 
-    // A main prefix ring of fifteen tokens holds no whole block, and the
-    // controller's check refuses its profile. Beside sides that read the
-    // key themselves such a gateway said the pair's own document before
-    // the override's rule had one under many routers, and it keeps it.
-    let mut shallow = at_flag_defaults("prefix_hash");
+    // A main prefix ring of 4,112 tokens holds more blocks than a request
+    // carries, and the controller's check refuses its profile. Beside
+    // sides that read the key themselves such a gateway said the pair's
+    // own document before the override's rule had one under many routers,
+    // and it keeps it.
+    let mut uncarried = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
-    } = &mut shallow
+    } = &mut uncarried
     {
-        *prefix_token_count = 15;
+        *prefix_token_count = 4112;
     }
     let mut kept = many_routers(RoutingSettings {
         mode: pair_mode(
             Some(PolicySettings::ConsistentHashing),
             Some(PolicySettings::ConsistentHashing),
         ),
-        ..config(shallow)
+        ..config(uncarried)
     });
     kept.routing_key_override.enabled = true;
     let pairs_alone = pair_alone(&kept);
@@ -1717,13 +1724,17 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
 
     // A main policy the controller's check refuses is no document of
     // the single family: a prefix ring the view carries no block for
-    // (its depth under one block or past the blocks a request carries,
-    // or a boundary under one block), or a cache-aware setting the
-    // build does not run. The mode's own document stands there too, the
-    // controller takes it, and a single request has no side under it.
+    // (its depth past the blocks a request carries, or a boundary under
+    // one block), or a cache-aware setting the build does not run. The
+    // mode's own document stands there too, the controller takes it, and
+    // a single request has no side under it. A ring under one block is
+    // no such policy: the settings name the size it counts in, unless a
+    // boundary would then count more blocks than a request carries.
     let mut mains = Vec::new();
     for (depth, boundaries, alone) in [
-        (15, vec![], true),
+        (15, vec![], false),
+        (8, vec![], false),
+        (8, vec![4096], true),
         (16, vec![], false),
         (4111, vec![], false),
         (4112, vec![], true),

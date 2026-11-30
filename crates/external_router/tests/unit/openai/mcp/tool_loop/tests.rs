@@ -344,6 +344,7 @@ async fn image_generation_completion_events_fire_before_output_item_done() {
         output_index: 0,
         last_obfuscation: None,
         assigned_output_index: Some(0),
+        arguments_ended: true,
     };
 
     let tool_call_item = json!({
@@ -402,6 +403,7 @@ async fn web_search_completion_events_fire_before_output_item_done() {
         output_index: 0,
         last_obfuscation: None,
         assigned_output_index: Some(0),
+        arguments_ended: true,
     };
 
     let tool_call_item = json!({
@@ -459,6 +461,7 @@ async fn code_interpreter_completion_events_fire_before_output_item_done() {
         output_index: 0,
         last_obfuscation: None,
         assigned_output_index: Some(0),
+        arguments_ended: true,
     };
 
     let tool_call_item = json!({
@@ -528,6 +531,7 @@ async fn file_search_completion_events_fire_before_output_item_done() {
         output_index: 0,
         last_obfuscation: None,
         assigned_output_index: Some(0),
+        arguments_ended: true,
     };
 
     let tool_call_item = json!({
@@ -961,6 +965,7 @@ async fn a_dispatched_call_closes_under_the_sub_event_its_item_reads() {
             output_index: 0,
             last_obfuscation: None,
             assigned_output_index: Some(0),
+            arguments_ended: true,
         };
         let item = json!({"type": item_type, "id": "item_1", "status": status});
         let (tx, mut rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);

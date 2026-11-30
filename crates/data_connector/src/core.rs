@@ -408,6 +408,31 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>>;
 
+    /// Lists a page as [`Self::list_items`] does and says whether the list ended behind
+    /// it: `true` only where the store knows that no item follows the last one listed.
+    ///
+    /// This default asks [`Self::list_items`] for one item more than the page and says
+    /// the list ended where the read came back short of that count, which is exact for
+    /// a store that lists every item it holds. A count past the largest signed value is
+    /// asked as it stands: the SQL stores bind it as that value, so one more would bring
+    /// nothing. A store whose read can come back short while items follow overrides it.
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
+        let limit = params.limit;
+        let asked = limit.saturating_add(usize::from(limit < isize::MAX.unsigned_abs()));
+        let params = ListParams {
+            limit: asked,
+            ..params
+        };
+        let mut items = self.list_items(conversation_id, params).await?;
+        let ended = items.len() < asked;
+        items.truncate(limit);
+        Ok((items, ended))
+    }
+
     /// Get a single item by ID
     async fn get_item(
         &self,

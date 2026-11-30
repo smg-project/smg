@@ -2,11 +2,12 @@
 //! (`StageRegistry::plugin`), a policy spec's `plugins` block names it, and
 //! a profile runs it as its filter, its scorer or its picker. Its frame
 //! asks the one stage of the place the profile names it at, and its stage
-//! fails as the document says. Named at two places of one engine, it hears
-//! a lease's word once.
+//! fails as the document says. A place its load heard left out is refused
+//! at the check. Named at two places of one engine, it hears a lease's word
+//! once.
 
 use smg_grand_central::{
-    document::PolicySpec,
+    document::{PolicySpec, SpecError},
     engine::{Decision, Engine, ShedReason, Target},
     plugins::grpc::Plugin,
     service::proto,
@@ -19,14 +20,19 @@ use crate::{
     support::grpc_plugin::{Behaviour, TestPlugin, FILTER, PICK, SCORE},
 };
 
-/// The engine of a document of one profile, `p`, that `stages` validates.
-fn engine(stages: &StageRegistry, plugins: &str, profile: &str) -> Engine {
+/// What `stages` says of a document of one profile, `p`: its engine, or the
+/// validator's refusal.
+fn checked(stages: &StageRegistry, plugins: &str, profile: &str) -> Result<Engine, SpecError> {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","plugins":{plugins},"profiles":{{"p":{{{profile}}}}}}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
-    let validated = document.validate_in(stages, &[]);
-    validated.expect("the catalog holds the plugin")
+    document.validate_in(stages, &[])
+}
+
+/// The engine of a document of one profile, `p`, that `stages` validates.
+fn engine(stages: &StageRegistry, plugins: &str, profile: &str) -> Engine {
+    checked(stages, plugins, profile).expect("the catalog holds the plugin")
 }
 
 /// A document names a served plugin at each of a profile's three places.
@@ -109,39 +115,115 @@ fn a_named_plugins_declined_pick_sheds_under_closed_and_steps_aside_under_open()
     assert_eq!(plugin.stats().declined, 2, "one declined pick a decision");
 }
 
-/// A place the plugin's hello leaves out takes the document's `failure`
-/// word at every decision, and no frame asks for it. With no word the stock
-/// ranking of the combined scores stands. Under `closed` every decision of
-/// the profile is shed by the plugin's name. The validator reads no hello:
-/// it takes both documents.
+/// A place the plugin's hello left out when the plugin was loaded is
+/// refused at the check, under either `failure` word: every decision there
+/// would take that word. The refusal names the plugin and the place. Named
+/// at the stage its hello listed, the same plugin validates and answers. A
+/// plugin whose hello lists no stage is refused under `score` too, where a
+/// document named it to have it hear the lifecycle.
 #[test]
-fn a_place_the_hello_leaves_out_takes_the_failure_word_at_every_decision() {
+fn a_place_the_load_heard_left_out_is_refused_at_the_check() {
     let runtime = runtime();
-    let served = TestPlugin::serve();
-    // The hello claims the scorer's stage alone, and the documents name the
-    // plugin as their picker.
-    served.script(|s| s.implements = SCORE);
-    let plugin = load(&runtime, &served, "scores-alone");
-    let mut stages = StageRegistry::builtin();
-    stages.plugin(&plugin).expect("a free name");
-    let pick = r#""score":["least-requests"],"pick":"scores-alone""#;
-    let candidates = pool(4);
-
-    let open = engine(&stages, r#"{"scores-alone":{}}"#, pick);
-    for seed in 1..=2 {
-        assert_eq!(lead(&decide(&open, &candidates, seed)), Some(103));
-    }
-
-    let closed = engine(&stages, r#"{"scores-alone":{"failure":"closed"}}"#, pick);
-    for seed in 3..=4 {
-        match decide(&closed, &candidates, seed) {
-            Decision::Shed(shed) => {
-                assert_eq!(shed.reason, ShedReason::PolicyDeclined);
-                assert_eq!(shed.emptied_by, "scores-alone");
-            }
-            other => panic!("a shed, not {other:?}"),
+    let pick = r#""score":["least-requests"],"pick":"lacks""#;
+    let keep = r#""filter":["lacks"],"score":["least-requests"],"pick":"best""#;
+    let score = r#""score":["lacks"],"pick":"best""#;
+    // What the hello lists, the document's entry and place, and the kind of
+    // stage and the place the refusal names.
+    let rows = [
+        (SCORE, r#"{"lacks":{}}"#, pick, "picker", "pick"),
+        (
+            SCORE,
+            r#"{"lacks":{"failure":"closed"}}"#,
+            pick,
+            "picker",
+            "pick",
+        ),
+        (SCORE, r#"{"lacks":{}}"#, keep, "filter", "filter"),
+        (PICK, r#"{"lacks":{}}"#, score, "scorer", "score"),
+    ];
+    for (implements, plugins, profile, kind, place) in rows {
+        let served = TestPlugin::serve();
+        served.script(|s| s.implements = implements);
+        let mut row = spec(&served, "lacks");
+        // A filter's stage is told no event: its plugin's row lists none.
+        row.observes = EventSet::NONE;
+        let plugin = Plugin::load(&runtime, row).expect("the plugin loads");
+        let mut stages = StageRegistry::builtin();
+        stages.plugin(&plugin).expect("a free name");
+        let refused = checked(&stages, plugins, profile);
+        let refused = refused.expect_err("a place the plugin does not serve");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "plugins.lacks: the plugin said when it was loaded that it serves no {kind}, and this spec names it under `{place}`"
+            )
+        );
+        assert_eq!(
+            served.frames(),
+            0,
+            "{plugins}: a refused document asks nothing"
+        );
+        if implements == SCORE {
+            let listed = engine(&stages, r#"{"lacks":{}}"#, score);
+            assert_eq!(lead(&decide(&listed, &pool(4), 1)), Some(103));
+            assert_eq!(served.frames(), 1, "the stage the hello listed is asked");
         }
     }
+    // A plugin that lists no stage and hears the lifecycle is named at no
+    // place: the scorer's place it would hear through is one it does not
+    // serve.
+    let served = TestPlugin::serve();
+    served.script(|s| s.implements = 0);
+    let plugin = load(&runtime, &served, "hears-alone");
+    let mut stages = StageRegistry::builtin();
+    stages.plugin(&plugin).expect("a free name");
+    let hears = r#""score":["hears-alone"],"pick":"best""#;
+    let refused = checked(&stages, r#"{"hears-alone":{}}"#, hears);
+    let refused = refused.expect_err("a plugin that lists no stage");
+    assert_eq!(
+        refused.to_string(),
+        "plugins.hears-alone: the plugin said when it was loaded that it serves no scorer, and this spec names it under `score`"
+    );
+}
+
+/// What the validator reads is the plugin's word at its load, kept for the
+/// plugin's life. A later stream whose hello lists fewer stages takes the
+/// document's `failure` word at a place it leaves out, at every decision of
+/// its thread, and no frame asks for it. With no word the stock ranking of
+/// the combined scores stands. Under `closed` each decision is shed by the
+/// plugin's name.
+#[test]
+fn a_later_stream_that_lists_fewer_stages_takes_the_failure_word() {
+    let runtime = runtime();
+    let served = TestPlugin::serve();
+    let plugin = load(&runtime, &served, "narrows");
+    let mut stages = StageRegistry::builtin();
+    stages.plugin(&plugin).expect("a free name");
+    let pick = r#""score":["least-requests"],"pick":"narrows""#;
+    // The load heard every stage, so the validator takes both documents.
+    let open = engine(&stages, r#"{"narrows":{}}"#, pick);
+    let closed = engine(&stages, r#"{"narrows":{"failure":"closed"}}"#, pick);
+    let candidates = pool(4);
+    // A stream opened from here on claims the scorer's stage alone.
+    served.script(|s| s.implements = SCORE);
+    std::thread::scope(|scope| {
+        let deciding = scope.spawn(|| {
+            plugin.warm().expect("this thread's stream opens");
+            for seed in 1..=2 {
+                assert_eq!(lead(&decide(&open, &candidates, seed)), Some(103));
+            }
+            for seed in 3..=4 {
+                match decide(&closed, &candidates, seed) {
+                    Decision::Shed(shed) => {
+                        assert_eq!(shed.reason, ShedReason::PolicyDeclined);
+                        assert_eq!(shed.emptied_by, "narrows");
+                    }
+                    other => panic!("a shed, not {other:?}"),
+                }
+            }
+        });
+        deciding.join().expect("the deciding thread");
+    });
     assert_eq!(served.frames(), 0, "nothing to ask: no frame");
     let stats = plugin.stats();
     assert_eq!(

@@ -165,6 +165,17 @@ pub enum CallSyntax {
     /// engine picks that reading for the table as a whole, as it picks the framed list for
     /// [`Self::JsonList`]: every call of such a table reads so, one the turn starts in included.
     JsonAlone(Option<&'static str>),
+    /// Python dict literals, `{'name': 'NAME', 'arguments': {…}}`, in one Python list or one
+    /// alone, with no markers around them, or content: Sarashina. The table's one state is an
+    /// arguments state entered at the output's start, and the assembler decides at the first
+    /// byte that is not whitespace: `[` with a `{` behind it is the list, `{` one call,
+    /// anything else content. Each dict is read whole as the Python literal it is (either
+    /// quote, `True`, `False`, `None`, nested lists and dicts) and its call leaves whole. The
+    /// marker is the one the family's model writes before its calls, when the table names
+    /// one (`<|tool_calls|>`): read once, at the output's start or after the turn's text,
+    /// which is content, and dropped as the template's wrapping. [`Self::JsonAlone`] reads
+    /// its marker at the output's start alone.
+    PythonDicts(Option<&'static str>),
     /// An XML tree of arguments: `<invoke name="…">`, then one element per argument, `<key>` to
     /// `</key>`, nested for an object and with `<item>` elements for a list, typed by the request's
     /// tools at every depth: MiniMax M3. The terminal that enters the state is the invoke tag's
@@ -248,6 +259,7 @@ pub(crate) fn json_calls(syntax: Option<&CallSyntax>) -> bool {
             CallSyntax::Tagged(..)
             | CallSyntax::Keyed(_)
             | CallSyntax::Pythonic(_)
+            | CallSyntax::PythonDicts(_)
             | CallSyntax::Xml
             | CallSyntax::Attributed(_)
             | CallSyntax::Gemma(_)
@@ -285,6 +297,7 @@ impl CallSyntax {
             Self::Shaped(shape) => shape.tag_texts(),
             Self::Json
             | Self::Pythonic(_)
+            | Self::PythonDicts(_)
             | Self::JsonList
             | Self::JsonAlone(_)
             | Self::ForcedArguments
@@ -2137,8 +2150,10 @@ impl Format {
     /// when the table thinks first, and, for a shaped call, a shape a stream can run,
     /// opened only through its terminal (the turn does not start in its state), no terminal the
     /// table ignores, and, when its header is not empty, no row into its state from a state that
-    /// holds a call. The builder keeps a row from naming what the table lacks; this checks the
-    /// rest.
+    /// holds a call; and a marker of the dict syntax of two characters at least behind its
+    /// leading whitespace, since its grammar keeps the marker out of the prose by what follows
+    /// the first of them. The builder keeps a row from naming what the table lacks; this checks
+    /// the rest.
     pub fn validate(&self) -> Result<(), String> {
         let Some(first) = self.states.first() else {
             return Err(format!("format {}: a table with no state", self.name));
@@ -2158,6 +2173,17 @@ impl Format {
         {
             return Err(format!(
                 "format {}: an arguments state with no call syntax",
+                self.name
+            ));
+        }
+        if matches!(
+            &self.calls,
+            Some(CallSyntax::PythonDicts(Some(marker)))
+                if marker.trim_start().chars().nth(1).is_none()
+        ) {
+            return Err(format!(
+                "format {}: a dict call marker of fewer than two characters behind its leading \
+                 whitespace",
                 self.name
             ));
         }
@@ -2435,6 +2461,34 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn a_dict_marker_holds_two_characters_at_least() {
+        // The dicts' grammar keeps the marker out of the prose by what follows the marker's
+        // first character: under a marker of one character the prose could hold it anywhere.
+        let dicts = |marker| {
+            Format::new("dicts")
+                .state("calls", Emits::Arguments)
+                .calls(CallSyntax::PythonDicts(marker))
+                .validate()
+        };
+        assert_eq!(
+            dicts(Some("|")),
+            Err(
+                "format dicts: a dict call marker of fewer than two characters behind its leading \
+                 whitespace"
+                    .to_string()
+            )
+        );
+        assert_eq!(dicts(Some("")), dicts(Some("|")));
+        assert_eq!(dicts(Some("|>")), Ok(()));
+        assert_eq!(dicts(None), Ok(()));
+        // The prose's regex takes the whitespace before its first character too, so the
+        // marker's leading whitespace counts for nothing, and whitespace alone is no marker.
+        assert_eq!(dicts(Some("\n|")), dicts(Some("|")));
+        assert_eq!(dicts(Some("\n|>")), Ok(()));
+        assert_eq!(dicts(Some(" \n")), dicts(Some("|")));
     }
 
     /// A thought and calls, the calls' opener read inside the thought too, as Gemma 4 and dots3

@@ -212,7 +212,8 @@ async fn closed_loop<P: Picker + 'static>(
                     .expect("the frame reads");
                 pause(served);
                 let completed = a_completed(lease, picked(&answer));
-                lifecycle::completed(&bed.store, &hand, &completed).expect("the frame reads");
+                lifecycle::tests::completed(&bed.store, &hand, &completed)
+                    .expect("the frame reads");
                 pause(think);
             }
             // The first decision of a cell stands behind the cell

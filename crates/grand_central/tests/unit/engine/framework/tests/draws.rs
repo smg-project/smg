@@ -1989,6 +1989,274 @@ fn rows_capped_by_the_engines_summary_stop_a_debug_build_under_a_narrower_profil
     panic!("sixteen rows named under a sample of four answered {decision:?}");
 }
 
+// ---- a scorer that weighs every holder
+
+/// A scorer that reads the column and answers row by row, with the word
+/// it says of every holder ([`Scorer::weighs_every_holder`]). It keeps the
+/// rows it was handed, and a holder among them scores the ceiling.
+#[derive(Debug)]
+struct Weighs {
+    every: bool,
+    handed: Arc<Mutex<Vec<u32>>>,
+}
+
+impl Lifecycle for Weighs {}
+
+impl Scorer for Weighs {
+    fn name(&self) -> &'static str {
+        "weighs"
+    }
+
+    fn score(
+        &self,
+        facts: &RequestFacts<'_>,
+        _: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        *self.handed.lock().expect("the probe's rows") = kept.to_vec();
+        for (o, &row) in out.iter_mut().zip(kept) {
+            let holds = facts.affinity_at(row).overlap_blocks > 0;
+            *o = if holds { 1.0 } else { 0.5 };
+        }
+        TieBand::NORMALIZED
+    }
+
+    fn row_wise(&self) -> bool {
+        true
+    }
+
+    fn weighs_every_holder(&self) -> bool {
+        self.every
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            affinity: true,
+            ..Needs::default()
+        }
+    }
+}
+
+/// The scorer [`Weighs`] under `picker` behind `filter`, with the rows the
+/// scorer was handed last.
+fn weighing(
+    every: bool,
+    filter: Box<dyn Filter>,
+    picker: Box<dyn Picker>,
+) -> (Engine, Arc<Mutex<Vec<u32>>>) {
+    let handed = Arc::new(Mutex::new(Vec::new()));
+    let scorer = Weighs {
+        every,
+        handed: Arc::clone(&handed),
+    };
+    let profile = Profile {
+        name: "weighing".into(),
+        filters: vec![filter],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(scorer),
+            weight: 1.0,
+        }],
+        picker,
+    };
+    let engine = Engine::new(vec![profile], vec![single_binding()], 1, Needs::default());
+    (engine, handed)
+}
+
+/// A scorer that weighs every holder leaves its profile the sample and
+/// takes the cap off the rows named. A request named no more rows than the
+/// sample, in each list, is decided behind the draw: the scorer is handed
+/// the rows drawn and each holder. A request named one row more is read
+/// whole, and the scorer is handed every row: past the sample a holder
+/// costs less there than behind a draw. With the word left unsaid the cap
+/// is the sample, as it was.
+#[test]
+fn a_scorer_that_weighs_every_holder_is_handed_each_one_on_either_road() {
+    let sampled = || -> Box<dyn Picker> { Box::new(pickers::SampledBest::new(4)) };
+    let (capped, _) = weighing(false, Box::new(Healthy), sampled());
+    assert_eq!(capped.sample_for("m", Phase::Single), 4);
+    assert_eq!(capped.affinity_rows_cap("m", Phase::Single), 4);
+
+    let (engine, handed) = weighing(true, Box::new(Healthy), sampled());
+    assert_eq!(engine.sample_for("m", Phase::Single), 4);
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    // The word's own mark stands in the place of the draw's two.
+    assert_eq!(engine.marks[0].ahead(), Marks::EVERY_HOLDER);
+    assert_eq!(capped.marks[0].ahead(), Marks::DRAWS_FIRST | Marks::JOINED);
+    let pool = pool_of(64, |_| false);
+    let holders: Vec<crate::engine::AffinityHolder> =
+        (40..45).map(|row| holding(row, 12)).collect();
+    let warming = [1, 2, 3, 4, 5];
+    for seed in 0..40 {
+        // Four holders, the sample's count: the draw, and each joins it.
+        let got = drawn(&engine, &naming(seed, &holders[..4]), &pool);
+        assert!(got.trace().drew_first(), "seed {seed}: the sample stands");
+        let rows = handed.lock().expect("the probe's rows").clone();
+        let joined = rows.iter().filter(|row| (40..44).contains(*row)).count();
+        assert_eq!(joined, 4, "seed {seed}: each holder once, in {rows:?}");
+        assert!(rows.len() <= 4 + 4, "seed {seed}: {rows:?}");
+        assert!(lead(&got).is_some_and(|row| (40..44).contains(&row)));
+        // Five holders, or five warming rows: the pool is read whole.
+        let past = [
+            naming(seed, &holders),
+            RequestFacts {
+                named: Some(AffinityRows {
+                    holders: &holders[..2],
+                    warming: &warming,
+                    ..AffinityRows::default()
+                }),
+                ..naming(seed, &[])
+            },
+        ];
+        for facts in &past {
+            let got = drawn(&engine, facts, &pool);
+            assert!(!got.trace().drew_first(), "seed {seed}: past the sample");
+            let rows = handed.lock().expect("the probe's rows").len();
+            assert_eq!(rows, 64, "seed {seed}: every row is handed");
+            assert!(lead(&got).is_some_and(|row| (40..45).contains(&row)));
+        }
+    }
+}
+
+/// The cap of the rows named is said in one order. A profile that takes no
+/// sample and shows its rows to a plugin is named no row, whatever its
+/// scorer says. A profile that keeps its sample under a scorer that weighs
+/// every holder is named without a cap, and one that takes no sample is
+/// too. Any other profile is capped at its sample.
+#[test]
+fn the_cap_of_the_rows_named_is_said_in_one_order() {
+    #[derive(Debug)]
+    struct Shown;
+
+    impl Lifecycle for Shown {}
+
+    impl DecisionScope for Shown {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+        fn close(&self) {}
+    }
+
+    impl Filter for Shown {
+        fn name(&self) -> &'static str {
+            "shown"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let sampled = || -> Box<dyn Picker> { Box::new(pickers::SampledBest::new(4)) };
+    let read = |engine: &Engine| {
+        let sample = engine.sample_for("m", Phase::Single);
+        (sample, engine.affinity_rows_cap("m", Phase::Single))
+    };
+    for every in [false, true] {
+        let (shown, _) = weighing(every, Box::new(Shown), sampled());
+        assert_eq!(read(&shown), (0, 0), "shown to a plugin, the word {every}");
+        let (whole, _) = weighing(every, Box::new(Healthy), Box::new(Best));
+        assert_eq!(read(&whole), (0, u32::MAX), "no sample, the word {every}");
+    }
+    let (weighed, _) = weighing(true, Box::new(Healthy), sampled());
+    assert_eq!(read(&weighed), (4, u32::MAX));
+    let (capped, _) = weighing(false, Box::new(Healthy), sampled());
+    assert_eq!(read(&capped), (4, 4));
+}
+
+/// The rows named join the draw of one picker, `best` with a sample. Under
+/// any other picker that draws first nothing hands a scorer the holders the
+/// draw did not land on, so a scorer that weighs every holder is asked of
+/// the whole pool there, as a scorer that is not row-wise is. `random`
+/// reads no score: with the word unsaid its draw hands the scorer the four
+/// rows it hands out. The word turns no cap under it: such a profile takes
+/// no sample. A request that names no holder is read the same way: the
+/// profile does not draw, so its pick for a seed stands as it was.
+#[test]
+fn a_scorer_that_weighs_every_holder_draws_under_no_picker_the_rows_named_do_not_join() {
+    let pool = pool_of(64, |_| false);
+    let holders: Vec<crate::engine::AffinityHolder> =
+        (40..60).map(|row| holding(row, 12)).collect();
+    for every in [false, true] {
+        let (engine, handed) = weighing(every, Box::new(Healthy), Box::new(Random));
+        assert_eq!(engine.sample_for("m", Phase::Single), 0);
+        assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+        for named in [&holders[..], &[]] {
+            for seed in 0..40 {
+                let got = drawn(&engine, &naming(seed, named), &pool);
+                let said = format!("{} named, seed {seed}", named.len());
+                assert_eq!(got.trace().drew_first(), !every, "{said}");
+                let rows = handed.lock().expect("the probe's rows").len();
+                assert_eq!(rows, if every { 64 } else { 4 }, "{said}");
+            }
+        }
+    }
+}
+
+/// Under a temperature the cache-aware preset keeps its sample of sixteen,
+/// and its decision over a sampled pool weighs every holder on either
+/// road. Eight workers hold eight blocks of the request and eight its
+/// first four: the sample's count of holders, so the decision draws its
+/// rows first and each holder joins them. A holder of the shallow match
+/// leads by its holders' weight, 8 exp(-1) against 8. With one shallow
+/// holder more the pool is read whole, and the shallow match leads by
+/// 9 exp(-1) against 8. A draw over rows not written is asked of such a
+/// profile within its sample, and of no request named more.
+#[test]
+fn under_a_temperature_a_sampled_decision_weighs_every_holder_on_either_road() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    const SEEDS: u64 = 10_000;
+    let cache_aware = |temperature: Option<f32>| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a preset");
+        let profile = document.profiles.get_mut("cache_aware");
+        for stage in &mut profile.expect("the preset's profile").score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                prefix.temperature = temperature;
+            }
+        }
+        document.validate().expect("the document validates")
+    };
+    let engine = cache_aware(Some(1.0));
+    assert_eq!(engine.sample_for("m", Phase::Single), 16);
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    let pool = pool_of(64, |_| false);
+    let holders: Vec<crate::engine::AffinityHolder> = (0..17)
+        .map(|row| holding(row, if row < 8 { 8 } else { 4 }))
+        .collect();
+    // How often a holder of the shallow match led, and whether every
+    // decision drew its rows first or none did.
+    let shallow = |holders: &[crate::engine::AffinityHolder], draws: bool| {
+        let mut led = 0u64;
+        for seed in 0..SEEDS {
+            let got = drawn(&engine, &naming(seed, holders), &pool);
+            assert_eq!(got.trace().drew_first(), draws, "seed {seed}");
+            let lead = lead(&got).expect("a pick");
+            assert!((lead as usize) < holders.len(), "seed {seed}: row {lead}");
+            led += u64::from(lead >= 8);
+        }
+        led as f64 / SEEDS as f64
+    };
+    let within = shallow(&holders[..16], true);
+    assert!((within - 0.269).abs() < 0.02, "{within}");
+    let past = shallow(&holders, false);
+    assert!((past - 0.293).abs() < 0.02, "{past}");
+    #[cfg(feature = "in-process")]
+    {
+        let unwritten = PoolFacts::default();
+        let within = naming(1, &holders[..16]);
+        assert!(engine.drawn_for(&within, &unwritten, 64).is_some());
+        assert!(engine
+            .drawn_for(&naming(1, &holders), &unwritten, 64)
+            .is_none());
+        let plain = cache_aware(None);
+        assert!(plain.drawn_for(&within, &unwritten, 64).is_some());
+    }
+}
+
 /// The mean in flight is the engine's to set behind a draw. A host that
 /// writes one stops a debug build, by the assertion's own words: on a
 /// pool read whole the stages would read its number for their rows'.

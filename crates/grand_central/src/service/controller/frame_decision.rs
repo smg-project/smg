@@ -394,9 +394,9 @@ fn taken_of<'a>(
 /// stands between a row's leave and its object's end
 /// ([`Objects::leaving`]). Every worker of the list that is no member is
 /// held back, as by a veto no rule lifts. A member is a worker the
-/// decision's world lists, or the store's slower lookup does
-/// ([`MemoryStore::lists`]): one inside its registration window is taken
-/// as before.
+/// decision's world lists, or the store's standing world does
+/// ([`MemoryStore::lists`]): one that joined behind the decision's world
+/// is taken as before.
 ///
 /// Such a write is a removal, a key's next life, or a cut laid whole. It
 /// takes the row out, the store publishes a world with no veto on the
@@ -417,14 +417,14 @@ fn taken_of<'a>(
 /// worker under the vetoes that world holds on it.
 ///
 /// No place is stated twice: a count of the places held back reads one
-/// entry a place. A world can hold a veto on a worker it does not list,
-/// one written inside the worker's registration window. Where that
-/// worker is no member the hold states its place, and its veto is passed
-/// over. Each worker is asked once whether it is a member: the store's
-/// lookup reads what stands, and a removal's build moves it under a
-/// decision. Out of line and cold: a decision that read no such write
-/// holds no part of it. This road pays one lookup, or two, a worker of
-/// the list, and one allocation where a worker of the list is no member.
+/// entry a place. A world's run of vetoes names that world's members
+/// alone: a veto is written for a worker with a row, a row's write lists
+/// its worker in the world it publishes, and a leave takes the worker's
+/// vetoes out in the world that lists it no more. So no veto states a
+/// place the hold does, and each worker is asked once whether it is a
+/// member. Out of line and cold: a decision that read no such write holds
+/// no part of it. This road pays one lookup, or two, a worker of the
+/// list.
 #[cold]
 #[inline(never)]
 fn taken_of_members<'a>(
@@ -435,14 +435,10 @@ fn taken_of_members<'a>(
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
     let member = |id| world.lists(id) || store.lists(id);
-    // The places of the workers that are no member, read once and ahead
-    // of the vetoes. The ids go by place: the places rise.
+    // The places of the workers that are no member. The ids go by place:
+    // the places rise.
     let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
-    let left: Vec<u32> = left.map(|(place, _)| place).collect();
-    // A veto on a worker the hold names is passed over: the hold states
-    // that place.
-    let vetoes = vetoes.filter(|veto| left.binary_search(&veto.place).is_err());
-    let hold = left.iter().map(|&place| StandingVeto { place, held: true });
+    let hold = left.map(|(place, _)| StandingVeto { place, held: true });
     places.taken(reach, asking, vetoes.chain(hold))
 }
 
@@ -1208,6 +1204,10 @@ fn record_of(
 /// ([`lease_events::stages_hear`]). No stage hears its issue, and the store
 /// reads the word where it tells the lease's dispatch.
 ///
+/// A decision is tested and filed under the world it took: a pick that
+/// world lists is filed with no further test, whatever a leave wrote
+/// since, and its lease ends as any lease ends.
+///
 /// # Errors
 ///
 /// The store's refusal: it stands under another term, or mints no id
@@ -1248,7 +1248,7 @@ pub(crate) fn issue(
         }
     };
     // A pick the decision's world does not list takes the slower road
-    // ([`filed_side`]): a member inside its registration window is found
+    // ([`filed_side`]): a member that joined behind that world is found
     // there, and a pick that is no member of the store is filed no lease.
     if !world.lists(first.id) {
         filed_side(store, first.id, record.term)?;
@@ -1266,11 +1266,10 @@ pub(crate) fn issue(
 }
 
 /// The test of `target`, a side of a decision's pick that the decision's
-/// world does not list, by the store's slower lookup
-/// ([`MemoryStore::lists`]): its table of joined members, then the world
-/// that stands. A member the worker objects list ahead of the decision's
-/// world, inside its registration window, is found there, and its lease
-/// books its count as any other's does. A target that lookup does not
+/// world does not list, by the store's lookup
+/// ([`MemoryStore::lists`]): the world that stands. A member that joined
+/// behind the decision's world is found there, and its lease books its
+/// count as any other's does. A target that lookup does not
 /// list either is no member of the store. The worker objects list such a
 /// target inside a removal, behind the store's write and ahead of the
 /// object's end. A decision that read the world of that write takes no

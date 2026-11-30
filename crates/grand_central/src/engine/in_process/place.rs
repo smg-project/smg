@@ -105,6 +105,7 @@ use super::{
 };
 use crate::{
     document::{
+        routing_key::{KeptName, SourceRead},
         spec::{AppliedSpec, DecodePick},
         DerivedKey, DerivedKeys, KeySource,
     },
@@ -148,11 +149,26 @@ pub trait HeaderRead {
     /// The value of the header `name`, where the request carries it. `name`
     /// is lowercase, as a document writes it.
     fn header(&self, name: &str) -> Option<&[u8]>;
+
+    /// [`Self::header`] by a name parsed ahead. The engine parses a
+    /// document's names once, where the document is applied, and asks for
+    /// each header here: a reader that finds a header by a parsed name
+    /// parses none at a request. A reader that does not provide this is
+    /// asked by the name's text, the lowercase name [`Self::header`] is
+    /// handed. A name that is no HTTP header name is asked of
+    /// [`Self::header`], as the document writes it.
+    fn header_by(&self, name: &http::HeaderName) -> Option<&[u8]> {
+        self.header(name.as_str())
+    }
 }
 
 /// A request that carries no header.
 impl HeaderRead for () {
     fn header(&self, _: &str) -> Option<&[u8]> {
+        None
+    }
+
+    fn header_by(&self, _: &http::HeaderName) -> Option<&[u8]> {
         None
     }
 }
@@ -174,6 +190,50 @@ impl HeaderRead for http::HeaderMap {
     fn header(&self, name: &str) -> Option<&[u8]> {
         self.get(name).map(http::HeaderValue::as_bytes)
     }
+
+    fn header_by(&self, name: &http::HeaderName) -> Option<&[u8]> {
+        self.get(name).map(http::HeaderValue::as_bytes)
+    }
+}
+
+/// A request's headers as the engine's own call reads them for the names
+/// its document writes: by the name the document keeps parsed
+/// ([`HeaderRead::header_by`]), and by its text where the document keeps
+/// none.
+#[derive(Clone, Copy)]
+struct ByKeptName<'a>(&'a dyn HeaderRead);
+
+impl<'a> SourceRead<'a> for ByKeptName<'a> {
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self.0.header(name)
+    }
+
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.0.header_by(name)
+    }
+}
+
+/// The headers of `spec`'s view that a request carries, each named by its
+/// place in the view's list: what `own` answers for a header's name, and
+/// else the header's value where it is text. A value that is not text is
+/// passed over. A view lists 256 names at most: the range ends where
+/// they do.
+#[inline]
+fn shown<'a>(
+    spec: &AppliedSpec,
+    read: &'a dyn HeaderRead,
+    own: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<Header<'a>> {
+    let read = ByKeptName(read);
+    let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
+        let value = match own(name) {
+            Some(text) => text,
+            None => std::str::from_utf8(kept.read(name, &read)?).ok()?,
+        };
+        Some(Header { name: at, value })
+    };
+    let listed = spec.view_headers_kept().zip(0..=u8::MAX);
+    listed.filter_map(stated).collect()
 }
 
 /// A prompt's entry in a tree its caller lends, as the caller names it: the
@@ -455,7 +515,12 @@ pub struct PlaceRequest<'a> {
     /// request's wire or off it, and of its pick behind that. Where it
     /// refuses a worker and takes another, every decision of the call is
     /// held to the workers it takes: the request's turn goes among them,
-    /// and it takes no turn of the whole list. Where it takes every
+    /// and it takes no turn of the whole list. Where a request with no
+    /// rule is one pick, such a request is one pick among those workers
+    /// under the crate's own `round-robin`: each of them is read once,
+    /// and no whole decision is made for it. A retry, a request that
+    /// states a demand, and every such request under a host's own picker
+    /// is decided whole among them. Where it takes every
     /// worker, the request takes its list's turn, and the rule is asked
     /// of the list a second time behind a first decision none of whose
     /// picks can be sent to. Where it takes none, the request is shed
@@ -788,6 +853,28 @@ impl<'r, 'a> Made<'r, 'a> {
         self.key.get()
     }
 
+    /// What a request that the crate's own rotation held ahead of its
+    /// call's first ask states, with the places it was held to
+    /// ([`hold_ahead`]): `Some` where the request is plain but for those
+    /// places, by the one test of a plain request asked with none
+    /// ([`plain_of`]). The engine's pass then picks among the workers at
+    /// the places, and makes no whole decision
+    /// ([`super::single::alone_among`]).
+    ///
+    /// `None` for every other request. A call's later ask names the
+    /// workers the call missed. A request that names its worker is held to
+    /// that worker's place by its own count, not by this hold ([`target`]):
+    /// a whole decision answers it, as before. A request held under a
+    /// host's own picker that takes turns is a whole decision's too
+    /// ([`Call::held_by_rotation`]).
+    pub(super) fn held(&self) -> Option<(Plain, &'r [u32])> {
+        let places = self.places?;
+        if !self.of_call.is_some_and(|call| call.held_by_rotation) {
+            return None;
+        }
+        plain_of(self.request, self.missed, None).map(|plain| (plain, places))
+    }
+
     /// Whether the request's call reads the first target of this ask's
     /// decision and no other: the call's first ask, of a request that
     /// states no rule of its route. The call sends to that target or gives
@@ -935,13 +1022,12 @@ impl<'r, 'a> Made<'r, 'a> {
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
         };
-        let headers = request.headers;
-        let header = move |name: &str| headers.header(name);
+        let headers = ByKeptName(request.headers);
         let session = match said {
             Some(_) => None,
-            None => sources.session(&header, request.request_id),
+            None => sources.session(&headers, request.request_id),
         };
-        sources.derive_keys_from(session, header, place)
+        sources.derive_keys_from(session, headers, place)
     }
 
     /// The request's keys, the ring its decision is lent and where the
@@ -1306,7 +1392,9 @@ impl Places {
 /// one the request made would state.
 ///
 /// The one test of it: the request made answers by it ([`Made`]), and so
-/// does the ask that picks a place ahead of a making ([`place_ahead`]).
+/// does the ask that picks a place ahead of a making ([`place_ahead`]). A
+/// request held ahead to the workers its route's rule takes is asked it
+/// with no places: what it states but for them ([`Made::held`]).
 #[inline]
 fn plain_of(
     request: &PlaceRequest<'_>,
@@ -1337,17 +1425,34 @@ impl RequestMaker for Made<'_, '_> {
         let session_key = keys.session.map_or(Identity::NONE, |derived| derived.key);
         self.key.set(session_key.plain);
         // The headers the document's view shows a stage, each named by its
-        // place in that list. A value that is not text is passed over.
-        let headers = self.headers.get_or_init(|| {
-            let read = request.headers;
-            let stated = |(name, at): (&str, u8)| {
-                let value = std::str::from_utf8(read.header(name)?).ok()?;
-                Some(Header { name: at, value })
+        // place in that list. A value that is not text is passed over. A
+        // view that lists no header states none: no list is made for it,
+        // and the request's keys are not asked.
+        let headers: &[Header<'_>] = if spec.view_headers().next().is_none() {
+            &[]
+        } else {
+            // The header the routing value came from was read for the key.
+            // Where the key's text is that header's whole value, the text
+            // states the header and the header is read no second time.
+            let whole = keys.session.filter(|_| spec.hands_keys_whole());
+            let own = whole.and_then(|derived| match derived.source {
+                KeySource::Header(name) => derived.key.plain.map(|text| (name, text)),
+                KeySource::Rid => None,
+            });
+            let made = match own {
+                // Nothing of the key is handed to this list's maker: a
+                // request with no key pays nothing for the other's road.
+                None => self
+                    .headers
+                    .get_or_init(|| shown(spec, request.headers, |_| None)),
+                Some((from, text)) => self.headers.get_or_init(move || {
+                    shown(spec, request.headers, move |name| {
+                        (from == name).then_some(text)
+                    })
+                }),
             };
-            // A view lists 256 names at most: the range ends where they do.
-            let listed = spec.view_headers().zip(0..=u8::MAX);
-            listed.filter_map(stated).collect()
-        });
+            made.as_slice()
+        };
         let mut facts = RequestFacts {
             model: request.model,
             // The partition's, with a prompt or with none: a plugin's view
@@ -1375,7 +1480,7 @@ impl RequestMaker for Made<'_, '_> {
             attempt: request.attempt,
             tried: request.tried,
             budget_micros: self.budget_micros,
-            headers: headers.as_slice(),
+            headers,
             media: request.media,
             seed: fresh_seed(),
             ..RequestFacts::default()
@@ -1509,9 +1614,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
             return false;
         };
-        let headers = request.headers;
-        let header = move |name: &str| headers.header(name);
-        let session = sources.session(&header, request.request_id);
+        let session = sources.session(&ByKeptName(request.headers), request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         session.is_some()
@@ -1535,8 +1638,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
             return false;
         };
-        let headers = request.headers;
-        let client = sources.client(&move |name: &str| headers.header(name));
+        let client = sources.client(&ByKeptName(request.headers));
         self.said_client.set(Some(client));
         client.is_some()
     }
@@ -1854,7 +1956,9 @@ const fn declined(stated: &'static str) -> Unplaced {
 /// where the decision is to ask one pick for the request's place first.
 /// `None` asks no such pick: the request is not plain, its ask picked for
 /// the place ahead of this decision ([`place_ahead`]), or it is a pair's,
-/// whose place no one pick decides.
+/// whose place no one pick decides. A request held ahead to the workers
+/// its route's rule takes is not plain: the decision asks `made` of the
+/// hold, and picks among those workers ([`Made::held`]).
 #[inline]
 pub(super) fn decide(
     engine: Loaded<'_, '_>,
@@ -2095,14 +2199,17 @@ const fn shed_under_admits() -> Unplaced {
 
 /// [`hold_to_rule`] ahead of a single request's first ask ([`ruled`]):
 /// the places of `list` whose worker the request's rule takes, kept in
-/// `held` where the rule refuses a worker of the list. The rule is asked
+/// `call` where the rule refuses a worker of the list. The rule is asked
 /// of every worker, ready or not, in the list's order, each once. A rule
 /// that takes every worker keeps no places and allocates nothing: its
 /// request takes its list's turn, as one with no rule does, and the rule
 /// is asked of its pick. A rule that refuses a worker and takes another
-/// has its places kept in a list of their own, filled as the rule
-/// answers. A list of no worker has none to refuse: its request goes on
-/// to a decision.
+/// has its places kept in a list of their own, sized once for the list
+/// less the worker refused and filled as the rule answers. `rotation`
+/// says whether the picker that holds is the crate's own rotation
+/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)):
+/// the call is marked with it ([`Call::held_by_rotation`]). A list of no
+/// worker has none to refuse: its request goes on to a decision.
 ///
 /// # Errors
 ///
@@ -2113,7 +2220,8 @@ fn hold_ahead(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
     list: LentList<'_>,
-    held: &mut Option<Vec<u32>>,
+    call: &mut Call,
+    rotation: bool,
 ) -> Result<(), Unplaced> {
     let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
     let mut asked = (0..).zip(&list.workers[..]);
@@ -2122,12 +2230,16 @@ fn hold_ahead(
     let Some((refused, _)) = asked.by_ref().find(|(_, worker)| !takes(worker)) else {
         return Ok(());
     };
-    let behind = asked.filter_map(|(place, worker)| takes(worker).then_some(place));
-    let places: Vec<u32> = (0..refused).chain(behind).collect();
+    // One worker is refused: the list less that one holds every place the
+    // rule can take, so no place kept grows it.
+    let mut places = Vec::with_capacity(list.workers.len() - 1);
+    places.extend(0..refused);
+    places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
     if places.is_empty() {
         return taken_by_none(engine, request, list);
     }
-    *held = Some(places);
+    call.admitted = Some(places);
+    call.held_by_rotation = rotation;
     Ok(())
 }
 
@@ -2290,6 +2402,13 @@ pub(super) struct Call {
     /// single request's alone: the places of a pair's two lists stand
     /// beside its later asks ([`pair`]).
     admitted: Option<Vec<u32>>,
+    /// Whether [`Self::admitted`] stands by the hold of the crate's own
+    /// rotation, ahead of the call's first ask ([`hold_ahead`]). That
+    /// ask's request is then picked among those places by the short path,
+    /// where it is plain but for them ([`Made::held`]). Under a host's own
+    /// picker that takes turns the places stand the same and this mark
+    /// does not: every ask of its call is a whole decision among them.
+    held_by_rotation: bool,
     /// Whether the call's requests are made with no routing value and no
     /// client's value: a request that names its worker over a list none of
     /// whose workers can be sent to ([`target`]). The worker a request
@@ -2657,7 +2776,12 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
 /// ([`PlaceRequest::admits`]). A request that states none is asked by the
 /// instance that asks no rule: this test stands in place of the one its
 /// pick ran, and of the one each ready target of its walk ran. One that
-/// states a rule opens its call out of line ([`ruled`]).
+/// states a rule opens its call out of line ([`ruled`]), under a document
+/// one of whose pickers takes turns
+/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// Under any other no call is held ahead, and the request is asked at
+/// once by the instance that asks its rule: of its pick, and of each
+/// ready target of its walk.
 fn single<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -2665,7 +2789,13 @@ fn single<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     if request.admits.is_some() {
-        return ruled(engine, request, list, call);
+        // Under a document none of whose pickers takes turns no call is
+        // held ahead: one read of the build's mark, and the ask at once.
+        // The rule is asked of the pick there, as behind a hold.
+        if engine.document.spec.engine().some_take_turns() {
+            return ruled(engine, request, list, call);
+        }
+        return ask::<true, false>(engine, request, list, call);
     }
     ask::<false, false>(engine, request, list, call)
 }
@@ -2681,7 +2811,12 @@ fn single<'a>(
 /// ask of the call is held to the workers it takes: the request's turn
 /// goes among them, by their own rotation, and it takes no turn of the
 /// whole list. A turn of the list is a request's that may be sent to
-/// every worker of it. Where the rule takes every worker, the request
+/// every worker of it. The first ask's request is one pick among them
+/// where it is plain but for the hold ([`Made::held`]) and its picker is
+/// the crate's own rotation: the engine's short path reads each of them
+/// once, and makes no whole decision. A later ask, a retry, a request
+/// that states a demand and every request under a host's own picker are
+/// decided whole among them. Where the rule takes every worker, the request
 /// takes the list's turn, as one with no rule does. Where it takes none,
 /// the request is shed there, or left to the decision that refuses it
 /// for a demand no worker meets ([`taken_by_none`]). Under a picker that
@@ -2711,9 +2846,11 @@ fn ruled<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     if let Some(list) = list {
         let spec = engine.document.spec.engine();
-        if call.admitted.is_none() && spec.turns_for(request.model, request.phase()) {
-            call.begin(request);
-            hold_ahead(engine, request, list, &mut call.admitted)?;
+        if call.admitted.is_none() {
+            if let Some(rotation) = spec.turns_for(request.model, request.phase()) {
+                call.begin(request);
+                hold_ahead(engine, request, list, call, rotation)?;
+            }
         }
     }
     ask::<true, false>(engine, request, list, call)

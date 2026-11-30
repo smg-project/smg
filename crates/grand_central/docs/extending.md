@@ -462,6 +462,7 @@ profiles:
 - The stages are the adapters of this page, with no fallback stage. The spec's `failure` word decides where the plugin fails, whatever the plugin's own row says.
 - Each validation takes one binder of the plugin. So the profiles of one spec forward a lifecycle event once.
 - A filter's stage forwards no event. So the validator refuses a plugin that subscribes to events where the spec names it under `filter` alone.
+- The validator refuses a gRPC plugin at a place whose stage its acknowledgement left out when the host loaded it. A WebAssembly component exports all three stages. So a spec cannot name a gRPC plugin that lists no stage: host code binds it.
 - A gRPC plugin's decision on a thread whose stream is not open takes the `failure` word at once. Call `Plugin::warm` on each deciding thread.
 - The validator refuses a plugin loaded under one of [the engine's own refusal names](#the-engines-own-refusal-names).
 - Neither stock program loads a plugin yet: `plugin` is a call of host code.

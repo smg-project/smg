@@ -67,8 +67,7 @@ fn populated() -> (MemoryStore, Vec<WorkerId>) {
         WORKERS,
         "a registration did not land"
     );
-    store.publish_now();
-    filled::filled(&store, &ids, "m");
+    filled::filled(&ids, "m");
     (store, ids)
 }
 
@@ -120,7 +119,6 @@ fn remove(c: &mut Criterion) {
             |(store, id, epoch)| {
                 let left = MembershipChange::Removed { id: black_box(id) };
                 store.follow(Position::default(), epoch, left, None);
-                store.publish_now();
                 // Returned, so criterion drops the store outside the timed section.
                 store
             },

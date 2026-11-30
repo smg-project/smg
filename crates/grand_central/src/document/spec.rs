@@ -285,15 +285,20 @@ pub struct Needs {
     /// many rows and the rows the host names; `0` for none. A host that can
     /// name the request's holders and the pool's warming rows
     /// ([`AffinityRows`](crate::engine::AffinityRows)) hands those in the
-    /// column's place, each list capped at this many rows: the holders by
-    /// depth, whole depth groups from the deepest while they fit and the
+    /// column's place, each list capped at the decision's cap: the holders
+    /// by depth, whole depth groups from the deepest while they fit and the
     /// group at the cap's edge by a uniform draw from the decision's seed;
     /// the warming rows by that draw over their whole list. A host that
     /// cannot fills the column, and the pool is read whole. The cap of a
     /// decision is its own profile's, which
-    /// [`Engine::sample_for`](crate::engine::Engine::sample_for) says: the engine's
-    /// summary holds the largest sample of every profile, and a decode
-    /// worker's needs the larger of its two profiles'.
+    /// [`Engine::affinity_rows_cap`](crate::engine::Engine::affinity_rows_cap)
+    /// says, and it is not always this sample: a profile under a scorer
+    /// that weighs every holder keeps its sample and is named every row,
+    /// so a host that capped its lists at the sample would hide holders
+    /// from that scorer. The sample of a decision is its profile's too
+    /// ([`Engine::sample_for`](crate::engine::Engine::sample_for)): the
+    /// engine's summary holds the largest sample of every profile, and a
+    /// decode worker's needs the larger of its two profiles'.
     pub sample: u32,
     /// The signal cells beside the rows
     /// ([`RequestFacts::signal_cells`](crate::engine::RequestFacts::signal_cells)).

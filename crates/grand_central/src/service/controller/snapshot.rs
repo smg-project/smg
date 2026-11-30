@@ -1,13 +1,19 @@
 //! The operators' snapshot (design 5.1 and 8): the control scope's read of
 //! what this replica holds, a slice at a time, under the header every
-//! snapshot carries. This build serves six slices: the worker rows, their
+//! snapshot carries. This build serves seven slices: the worker rows, their
 //! health, their load reports, the leases in flight, the spec's status,
-//! and the gateways.
+//! the gateways, and the cache index's summary.
 //!
 //! **A slice asked for and not served is refused by its name, never
 //! answered empty.** An empty slice reads as a controller that holds
 //! nothing of the kind. A request that names no slice asks for every one,
 //! so it is refused too until every slice is served.
+//!
+//! One answer of zeros is not that refusal's case. The cache index's
+//! summary reads five zeros for a holder of worker objects that was handed
+//! no KV tables. The stock controller hands its holder the tables, so its
+//! zeros say an index that holds nothing. A host that hands none reads the
+//! same zeros, and they say nothing of an index.
 //!
 //! The answer is redacted ([`snapshot`]). Identifiers in clear are
 //! an admin's to ask and this build holds no role, so that request is
@@ -63,6 +69,14 @@
 //! The gateways are this replica's own state too: no entry of the log
 //! carries a presence row. The day a standby serves the worker rows, the
 //! leases and the gateways do not ride along either.
+//!
+//! **The cache index's summary is five counts and no row**
+//! ([`kv_summary`]): the indexes the workers' cache events write, their
+//! rows, their blocks, and how many rows are live or resyncing. With models
+//! named it tells those models' indexes. It never sets `truncated`. Each
+//! replica's streams feed its own tables, a standby's too: the summary is
+//! what this replica's streams wrote, and no entry of the log carries a
+//! block.
 //!
 //! The rows come by one of three roads ([`read`]). A cut kept at the log's
 //! last watched write is shared with no copy, as a watch's start shares it
@@ -127,6 +141,13 @@
 //! a decide stream's open and its end wait there. No decision of a placed
 //! stream takes either lock. The rows are built, ordered and measured
 //! outside both.
+//!
+//! The summary takes the KV tables' table lock for one copy of the lanes'
+//! ids and nothing else. Then it finds a lane under that lock and reads it
+//! under the lane's own, a lane at a time and never one under the other. A
+//! request decided under a document that reads a block takes that table
+//! lock once, for its model's block size: it can wait for the one copy. A
+//! cache event's batch waits for one lane's read.
 //!
 //! **One snapshot is taken at a time, off the runtime's workers**
 //! ([`in_turn`]): one operator's copy is made at a time, and the take itself
@@ -211,7 +232,8 @@ const LEASES_BYTES: usize = snapshot::PAGE_BYTES / 2;
 const GATEWAYS_BYTES: usize = snapshot::PAGE_BYTES / 4;
 
 /// Whether this build serves `slice`: the worker rows, their health, their
-/// load reports, the leases in flight, the spec's status and the gateways.
+/// load reports, the leases in flight, the spec's status, the gateways and
+/// the cache index's summary.
 const fn served(slice: Slice) -> bool {
     matches!(
         slice,
@@ -220,6 +242,7 @@ const fn served(slice: Slice) -> bool {
             | Slice::Loads
             | Slice::Leases
             | Slice::Spec
+            | Slice::KvIndex
             | Slice::Gateways
     )
 }
@@ -270,13 +293,15 @@ pub(crate) struct SnapshotQuery {
     leases: bool,
     spec: bool,
     gateways: bool,
+    kv_index: bool,
     rows: WorkerRowsQuery,
 }
 
-/// What the health, the loads, the leases and the gateways slices read
-/// beside the rows. They are the worker objects, the store's standing
-/// vetoes and its files of leases, the load monitor's reports, the
-/// presence table and the open decide streams' counts.
+/// What the health, the loads, the leases, the gateways and the cache
+/// index's summary read beside the rows. They are the worker objects and
+/// their KV tables, the store's standing vetoes and its files of leases,
+/// and the load monitor's reports. The presence table and the open decide
+/// streams' counts stand beside them.
 pub(crate) struct Held<'a> {
     pub(crate) objects: &'a Objects<Members>,
     pub(crate) store: &'a MemoryStore,
@@ -350,6 +375,7 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
         leases: named & bit(Slice::Leases) != 0,
         spec: named & bit(Slice::Spec) != 0,
         gateways: named & bit(Slice::Gateways) != 0,
+        kv_index: named & bit(Slice::KvIndex) != 0,
         rows: WorkerRowsQuery {
             models: request.models,
             // Zero leaves the bound of a page's bytes alone.
@@ -395,7 +421,8 @@ pub(crate) fn read(
 /// called once where the worker rows, their health or their loads are
 /// asked, or the leases by models, and never else: the slices tell of one
 /// read. The leases are read first ([`lease_rows`]), and the gateways last
-/// ([`gateway_rows`]): they read no worker row.
+/// ([`gateway_rows`]): they read no worker row. The cache index is summed
+/// behind them ([`kv_summary`]), and reads no worker row either.
 ///
 /// The spec slice of a controller with no spec source is refused ahead of
 /// the turn ([`SnapshotQuery::sourced`]), and the take keeps its own read
@@ -451,9 +478,31 @@ pub(crate) fn taken(
         leases,
         spec,
         gateways,
+        kv_index: asked.kv_index.then(|| kv_summary(asked, held)),
         truncated: truncated || cut || shed,
         ..proto::Snapshot::default()
     })
+}
+
+/// The cache index's summary: the indexes of the models asked, and every
+/// index where none is asked, as the worker objects' KV tables sum them.
+/// Five counts and no row: no bound cuts it, and it never says
+/// `truncated`. A holder that was handed no tables tells five zeros.
+///
+/// The tables' table lock is held for one copy of the lanes' ids. Then each
+/// lane is found under it and read under the lane's own lock, with the
+/// table's free.
+fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
+    let tables = held.objects.kv_tables();
+    let summed = tables.map(|tables| tables.summary(&asked.rows.models));
+    let summed = summed.unwrap_or_default();
+    proto::KvIndexSummary {
+        blocks: summed.blocks,
+        workers: summed.lanes,
+        ranks_live: summed.live,
+        ranks_resyncing: summed.resyncing,
+        models: summed.indexes,
+    }
 }
 
 /// The rows of the gateways slice: each gateway the presence table holds

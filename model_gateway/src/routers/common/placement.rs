@@ -9228,11 +9228,19 @@ pub(crate) mod tests {
     /// decides under the document the same settings mean, with the cache
     /// boundaries given.
     fn prefix_policies(cache_boundaries: &[usize]) -> (PolicyRegistry, PolicyRegistry) {
+        prefix_policies_of(256, cache_boundaries)
+    }
+
+    /// The same two registries under a ring of `prefix_token_count` tokens.
+    fn prefix_policies_of(
+        prefix_token_count: usize,
+        cache_boundaries: &[usize],
+    ) -> (PolicyRegistry, PolicyRegistry) {
         use crate::config::RouterConfig;
 
         let settings = RouterConfig {
             policy: PolicyConfig::PrefixHash {
-                prefix_token_count: 256,
+                prefix_token_count,
                 load_factor: 1.25,
                 balance_abs_threshold: 10,
                 cache_boundaries: cache_boundaries.to_vec(),
@@ -9358,6 +9366,50 @@ pub(crate) mod tests {
             // The model's ring was read from the registry's kept rings: no
             // classic policy object was made for it, and none was asked.
             assert_eq!(engine.classic_made_or_asked(), 0);
+        }
+    }
+
+    /// Under the engine a prefix ring of fewer tokens than one cache block
+    /// places a prompt where the classic policy's ring does. The settings'
+    /// document names the block size such a ring counts in, so the check
+    /// takes it and the gateway starts. The gateway's ring answers the
+    /// engine by the policy's own recipe: a head of that many tokens, or
+    /// of four characters a token of a text. At 8, 12 and 4 tokens, and
+    /// for each request's retry.
+    #[test]
+    fn the_engine_places_a_prompt_by_a_ring_under_one_block_as_the_classic_ring_does() {
+        let urls: Vec<String> = (0..16).map(|at| format!("http://w{at:02}:8000")).collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        for depth in [8, 12, 4] {
+            let registry = http_registry(&urls);
+            let (classic, engine) = prefix_policies_of(depth, &[]);
+            let mut owners = BTreeMap::new();
+            for (name, tokens, text, headers) in prefix_placed() {
+                let inputs = PlacementInputs {
+                    tokens: tokens.as_deref(),
+                    text: text.as_deref(),
+                    headers: Some(&headers),
+                    ..Default::default()
+                };
+                let owner = pick(&registry, &classic, inputs);
+                let placed = pick(&registry, &engine, inputs);
+                assert_eq!(placed.url(), owner.url(), "{name}, a depth of {depth}");
+                *owners.entry(owner.url().to_owned()).or_insert(0) += 1;
+
+                let tried = vec![owner.base_url().to_string()];
+                let retry = PlacementInputs {
+                    tried: &tried,
+                    ..inputs
+                };
+                let next = pick(&registry, &classic, retry);
+                let placed = pick(&registry, &engine, retry);
+                assert_eq!(
+                    placed.url(),
+                    next.url(),
+                    "{name}, a depth of {depth}, its retry"
+                );
+            }
+            assert!(owners.len() > 3, "the requests spread: {owners:?}");
         }
     }
 

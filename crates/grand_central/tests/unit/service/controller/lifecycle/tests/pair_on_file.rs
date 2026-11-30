@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use parking_lot::Mutex;
 
 use super::{
-    super::{completed, dispatched, outcome, released},
-    a_completed, a_dispatched, a_released,
+    super::{dispatched, outcome, released},
+    a_completed, a_dispatched, a_released, completed,
     lease_on_file::{
         target, Bed, Event, DISPATCH_TTL, GATEWAY, GENERATION, ISSUED_MICROS, KEY, SINCE, TOKENS,
     },

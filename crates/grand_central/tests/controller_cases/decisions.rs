@@ -226,12 +226,10 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
 }
 
 /// A worker added through the control listener is decided for a present
-/// gateway with no ask for a build anywhere: the served controller's own
-/// loop pays the build the registration owes. Its tick alone pays inside
-/// this case's bound, so the wake that pays at the window's end is held by
-/// the loop's own case, under paused time.
+/// gateway with no ask for a build anywhere: its registration is in force
+/// when the call answers, and no loop of the served controller pays for it.
 #[tokio::test]
-async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
+async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     use smg_grand_central::service::proto::{
         register_worker_request::Mode, worker_event::Event, RegisterWorkerRequest, WireMode,
         WorkerSpec,
@@ -307,9 +305,8 @@ async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
             .into_inner();
 
         // The add of a worker whose policy turns its probes off: the call's
-        // connect signal readies it. No call asks for a build: the served
-        // loop pays it.
-        let builds = store.membership_builds();
+        // connect signal readies it. No call asks for a build: there is
+        // none.
         let request = RegisterWorkerRequest {
             spec: Some(WorkerSpec {
                 url: "http://w.fleet:8000".to_owned(),
@@ -381,7 +378,6 @@ async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
                 break;
             }
         }
-        assert_eq!(store.membership_builds(), builds + 1);
 
         stop.send(()).expect("the serve is listening for the stop");
     };
@@ -682,7 +678,7 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         let all = BTreeSet::from([first, second, third]);
 
         // Frames that state no demand, until their picks have named the
-        // three: the served loop pays the builds the registrations owe.
+        // three: each registration is in force at its answer.
         let mut asked = 0u32;
         let mut named = BTreeSet::new();
         while named != all {
@@ -1289,7 +1285,6 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
         };
         ready(&holder, &store, stated).expect("a ready worker");
     }
-    store.publish_now();
 
     let mut readiness = controller.readiness();
     let addr = controller
@@ -1455,7 +1450,6 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
         let prefills = ["http://p0:8000", "http://p1:8000"]
             .map(|key| ready(&holder, &store, worker(key, Role::Prefill)).expect("a prefill"));
         ready(&holder, &store, worker("http://d0:8000", Role::Decode)).expect("a decode");
-        store.publish_now();
 
         let mut readiness = controller.readiness();
         let addr = controller

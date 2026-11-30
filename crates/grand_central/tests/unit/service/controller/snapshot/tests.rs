@@ -10,6 +10,7 @@ use std::{
 use prost::{encoding::message, Message as _};
 use smg_worker::{
     identity::basic::Worker,
+    kv_events::port::BatchOutcome,
     load::state::LoadSnapshot,
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
@@ -43,10 +44,10 @@ use crate::{
     stages::registry::StageRegistry,
     store::{
         memory::SideOnFile, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore,
-        PickRecord, Registrant, StoreCheckpoint, WorkerFacts, WorkerRow,
+        PickRecord, Registrant, Signals, StoreCheckpoint, WorkerFacts, WorkerRow,
     },
     tracking::lease::{Dispatch, Lease, LeaseId, ReleaseReason, Side},
-    worker_host::{Members, Objects},
+    worker_host::{tests::stored_chain, KvTables, Members, Objects},
 };
 
 /// The rows slice alone: every model, no limit.
@@ -57,6 +58,7 @@ const ROWS: SnapshotQuery = SnapshotQuery {
     leases: false,
     spec: false,
     gateways: false,
+    kv_index: false,
     rows: WorkerRowsQuery {
         models: Vec::new(),
         limit: usize::MAX,
@@ -190,11 +192,11 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
 
 /// A slice this build does not serve is refused by its name, alone or
 /// beside a served one. A request that names no slice asks for every
-/// one, and is refused by the names of the three not served.
+/// one, and is refused by the names of the two not served.
 #[test]
 fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let unserved: Vec<Slice> = SLICES.into_iter().filter(|slice| !served(*slice)).collect();
-    assert_eq!(unserved.len(), 3);
+    assert_eq!(unserved.len(), 2);
     for slice in unserved {
         for request in [naming(&[slice]), naming(&[Slice::Workers, slice])] {
             let refused = asked(request).expect_err("refused");
@@ -202,7 +204,7 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
             assert_eq!(
                 refused.message(),
                 format!(
-                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_GATEWAYS",
+                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS",
                     slice.as_str_name()
                 )
             );
@@ -212,13 +214,13 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let two = asked(naming(&[Slice::Plugins, Slice::Spec, Slice::Sessions])).expect_err("refused");
     assert_eq!(
         two.message(),
-        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_GATEWAYS"
+        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
     );
     let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
     assert_eq!(every.code(), Code::Unimplemented);
     assert_eq!(
         every.message(),
-        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS, SLICE_KV_INDEX: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_GATEWAYS"
+        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
     );
 }
 
@@ -671,6 +673,7 @@ fn the_header_names_the_generation_the_spec_slice_tells() {
         workers: false,
         spec: true,
         gateways: false,
+        kv_index: false,
         ..ROWS
     };
     let (objects, loads) = (holder(), no_report());
@@ -1038,6 +1041,7 @@ fn three(limit: usize) -> SnapshotQuery {
         leases: false,
         spec: false,
         gateways: false,
+        kv_index: false,
         rows: WorkerRowsQuery {
             models: vec!["model-a".to_owned()],
             limit,
@@ -1708,6 +1712,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             leases: true,
             spec: true,
             gateways: true,
+            kv_index: false,
             rows: WorkerRowsQuery {
                 models: Vec::new(),
                 limit: usize::MAX,
@@ -1847,6 +1852,7 @@ fn the_leases_slice_alone_takes_a_files_turn() {
     let others = SnapshotQuery {
         spec: true,
         gateways: false,
+        kv_index: false,
         ..three(usize::MAX)
     };
     let before = store.turn_takes();
@@ -1872,6 +1878,7 @@ fn gateways_alone(models: &[&str], limit: usize) -> SnapshotQuery {
     SnapshotQuery {
         workers: false,
         gateways: true,
+        kv_index: false,
         rows: WorkerRowsQuery {
             models: models.iter().map(|model| (*model).to_owned()).collect(),
             limit,
@@ -2043,4 +2050,101 @@ fn a_cut_under_the_gateways_bytes_is_said() {
         bytes <= GATEWAYS_BYTES && bytes + WIDEST > GATEWAYS_BYTES,
         "{bytes}"
     );
+}
+
+/// The cache index's summary alone, with `models` named.
+fn kv_index_alone(models: &[&str]) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: false,
+        kv_index: true,
+        rows: WorkerRowsQuery {
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limit: usize::MAX,
+        },
+        ..ROWS
+    }
+}
+
+/// The answer to `asked` over `objects`' KV tables. No worker row is read
+/// for it, and the store it is handed holds none.
+fn summed_over(asked: &SnapshotQuery, objects: &Objects<Members>) -> proto::Snapshot {
+    let (store, loads) = (Arc::new(MemoryStore::new()), no_report());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let read = || -> Rows { panic!("the summary reads no worker row") };
+    let held = held(objects, &store, &loads);
+    let answer = taken(
+        asked,
+        3,
+        "controller-0",
+        read,
+        &held,
+        &generations,
+        Instant::now(),
+    );
+    answer.expect("the summary")
+}
+
+/// The cache index's summary tells the indexes of the models asked, and
+/// every index where no model is named. It tells their blocks, the rows
+/// that write them, and which of those rows were heard from. A row that
+/// asks for no cache event is no row of it.
+///
+/// A model that no row writes an index for tells five zeros, as a holder
+/// that was handed no tables does. A call that does not ask the slice is
+/// told no summary, and the summary never says `truncated`.
+#[test]
+fn the_cache_index_is_summed_for_the_models_asked() {
+    let tables = Arc::new(KvTables::default());
+    let objects = holder().with_kv_tables(Arc::clone(&tables));
+    let store = MemoryStore::new();
+    let asking = |n: usize, model: &str| {
+        let signals = Signals {
+            events: true,
+            ..Signals::default()
+        };
+        let facts = WorkerFacts {
+            signals,
+            ..stated(&url(n), model)
+        };
+        let written = objects.upsert(&store, facts, Registrant::Control);
+        written.expect("the store takes the write").id()
+    };
+    // Two rows write the index of "m" and one that of "n". A fourth row
+    // serves "m" and asks for no cache event.
+    let (first, _unheard, other) = (asking(1, "m"), asking(2, "m"), asking(3, "n"));
+    laid(&objects, &store, &url(4), "m");
+    let heard = stored_chain(&tables, first, 1, &[1, 2, 3]);
+    assert_eq!(heard, BatchOutcome::Applied);
+    assert_eq!(stored_chain(&tables, other, 1, &[1]), BatchOutcome::Applied);
+
+    let summed = |models: &[&str], objects: &Objects<Members>| {
+        let answer = summed_over(&kv_index_alone(models), objects);
+        assert!(!answer.truncated, "{models:?}");
+        answer.kv_index.expect("the slice was asked")
+    };
+    let every = proto::KvIndexSummary {
+        blocks: 4,
+        workers: 3,
+        ranks_live: 2,
+        ranks_resyncing: 0,
+        models: 2,
+    };
+    assert_eq!(summed(&[], &objects), every);
+    let one = proto::KvIndexSummary {
+        blocks: 3,
+        workers: 2,
+        ranks_live: 1,
+        ranks_resyncing: 0,
+        models: 1,
+    };
+    assert_eq!(summed(&["m"], &objects), one);
+    let none = proto::KvIndexSummary::default();
+    assert_eq!(summed(&["no-such-model"], &objects), none);
+    assert_eq!(summed(&[], &holder()), none, "a holder handed no tables");
+    // A call that does not ask the slice is told no summary.
+    let unasked = SnapshotQuery {
+        workers: false,
+        ..ROWS
+    };
+    assert_eq!(summed_over(&unasked, &objects).kv_index, None);
 }

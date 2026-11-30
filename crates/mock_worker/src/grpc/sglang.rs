@@ -322,6 +322,11 @@ impl SglangScheduler for MockScheduler {
         // The control is read ahead of the media batches, as the engine
         // reads it: a request both refuse draws the refusal of its control.
         let prepared = prepared(self.cfg.role, &req)?;
+        // The adapter is held ahead of the media batches too, as the engine
+        // resolves it ahead of its submit.
+        if !req.lora_id.is_empty() {
+            adapter(self.server_args().as_ref(), &req.lora_id)?;
+        }
         check_mm_inputs(&req)?;
         let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
         // One identity keys all the spans of a batch ([`batch_identity`]).
@@ -616,6 +621,52 @@ impl SglangScheduler for MockScheduler {
         _request: Request<sg::ListLoadedLoRaAdaptersRequest>,
     ) -> Result<Response<sg::ListLoadedLoRaAdaptersResponse>, Status> {
         Err(Status::unimplemented("mock-worker"))
+    }
+}
+
+/// Hold a request's adapter selector to the adapters this worker's server
+/// args state, as the engine holds it to the ones its own server args
+/// preload. The entries are the engine's: where the server args this worker
+/// reports hold a boolean `enable_lora` (the admin API's info patch states
+/// one), `false` refuses every selector and `true` passes the `lora_name`
+/// or the `lora_id` of an entry of `lora_paths` and refuses every other,
+/// with the engine's text behind the mock's prefix. A worker whose server
+/// args hold no such boolean
+/// serves every selector, where an engine with no adapters refuses them
+/// all. The engine reads its entries once, at its start, and refuses a
+/// start whose table it cannot read; the mock reads them at each request
+/// that names a selector, reads no recorded server info, and an entry of
+/// another kind names no adapter. No answer of the mock differs by its
+/// adapter.
+fn adapter(args: Option<&prost_types::Struct>, selector: &str) -> Result<(), Status> {
+    use prost_types::value::Kind;
+
+    fn kind<'a>(entry: &'a prost_types::Struct, key: &str) -> Option<&'a Kind> {
+        entry.fields.get(key).and_then(|value| value.kind.as_ref())
+    }
+
+    let Some(args) = args else {
+        return Ok(());
+    };
+    let Some(Kind::BoolValue(enabled)) = kind(args, "enable_lora") else {
+        return Ok(());
+    };
+    if !enabled {
+        return Err(Status::invalid_argument(
+            "mock-worker: LoRA is not enabled; launch the worker with --enable-lora",
+        ));
+    }
+    let names = |adapter: &prost_types::Value| match &adapter.kind {
+        Some(Kind::StructValue(adapter)) => ["lora_name", "lora_id"].iter().any(
+            |key| matches!(kind(adapter, key), Some(Kind::StringValue(name)) if name == selector),
+        ),
+        _ => false,
+    };
+    match kind(args, "lora_paths") {
+        Some(Kind::ListValue(adapters)) if adapters.values.iter().any(names) => Ok(()),
+        _ => Err(Status::invalid_argument(format!(
+            "mock-worker: Unknown preloaded LoRA adapter: {selector}"
+        ))),
     }
 }
 
@@ -1371,6 +1422,53 @@ mod tests {
             "a struct with its member: {:?}",
             kind("kv_cache_dtype")
         );
+    }
+
+    /// A worker whose server args state `enable_lora` holds a request's
+    /// adapter selector as the engine does: `false` refuses every selector,
+    /// `true` passes the name and the id of a stated adapter and refuses
+    /// every other, and a request that names none is served either way. A
+    /// worker that states no `enable_lora` serves every selector.
+    #[tokio::test]
+    async fn a_worker_whose_server_args_state_its_adapters_holds_a_selector_to_them() {
+        let (service, _stop) = media_service(65_365);
+        let outcome = |id: &str, selector: &str| {
+            let mut req = request(id, &[1, 2, 3], false);
+            req.lora_id = selector.to_string();
+            let service = &service;
+            async move { service.generate(Request::new(req)).await.err() }
+        };
+        assert!(outcome("unstated", "tuned").await.is_none(), "no entry");
+
+        service
+            .overrides
+            .patch_info(json!({"enable_lora": false}).as_object().unwrap());
+        let status = outcome("off", "tuned").await.expect("LoRA is off");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "mock-worker: LoRA is not enabled; launch the worker with --enable-lora"
+        );
+        assert!(outcome("off-base", "").await.is_none(), "no selector");
+
+        let table = json!({
+            "enable_lora": true,
+            "lora_paths": [
+                {"lora_id": "id-1", "lora_name": "tuned", "lora_path": "/adapters/tuned"},
+            ],
+        });
+        service.overrides.patch_info(table.as_object().unwrap());
+        for (id, selector) in [("name", "tuned"), ("id", "id-1"), ("base", "")] {
+            assert!(outcome(id, selector).await.is_none(), "{selector:?}");
+        }
+        for (id, selector) in [("other", "other"), ("path", "/adapters/tuned")] {
+            let status = outcome(id, selector).await.expect("an unknown adapter");
+            assert_eq!(status.code(), Code::InvalidArgument, "{selector:?}");
+            assert_eq!(
+                status.message(),
+                format!("mock-worker: Unknown preloaded LoRA adapter: {selector}")
+            );
+        }
     }
 
     /// The admin fan-out's three RPCs on this wire call the core's answers:

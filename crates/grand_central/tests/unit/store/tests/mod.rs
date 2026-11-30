@@ -63,7 +63,6 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
 
 fn ready(store: &MemoryStore, key: &str) -> WorkerId {
     let id = store.upsert(facts(key, 1)).id();
-    store.publish_now();
     let revision = store.row(id).expect("the row").revision;
     store
         .set_status(id, WorkerStatus::Ready, revision)

@@ -42,7 +42,7 @@ pub fn minicpm5() -> Format {
         .transition("function", "function_close", "content")
         .calls(CallSyntax::Attributed(attributed::Tags::MINICPM5))
         .opens_turn("<|im_start|>assistant")
-        .with_layout(super::thought_layout("</think>", "\n\n"))
+        .with_layout(super::thought_layout("</think>", "\n\n", "\n"))
 }
 
 #[cfg(test)]

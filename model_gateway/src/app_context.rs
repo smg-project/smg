@@ -1459,7 +1459,8 @@ impl AppContextBuilder {
     /// monitor would. A bench keeps no cache-event monitor, so the engine is
     /// handed none, and the trees it is lent where its document reads
     /// them (`engine_caches`). A configuration that leaves Grand
-    /// Central off starts nothing.
+    /// Central off starts nothing. The test harness starts a test's
+    /// context that keeps no load monitor by this call too, with no feed.
     #[cfg(any(test, feature = "test-util"))]
     pub fn start_engine_for_bench(
         config: &RouterConfig,

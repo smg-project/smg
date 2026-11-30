@@ -16,9 +16,7 @@ use std::{
 use parking_lot::Mutex;
 use tonic::{Code, Status};
 
-use super::{
-    class, completed, dispatch, dispatched, outcome, reason, release, released, side, tells, told,
-};
+use super::{class, dispatch, dispatched, outcome, reason, release, released, side, tells, told};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
@@ -43,7 +41,7 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
         memory::seam, DecodeSide, GatewayId, Hand, LeaseRecord, LeaseState, MemoryStore,
-        PickRecord, Registrant, WorkerFacts,
+        PickRecord, WorkerFacts,
     },
     tracking::{
         lease::{
@@ -52,6 +50,7 @@ use crate::{
         },
         DispatchCredit,
     },
+    worker_host::Objects,
 };
 
 const A: GatewayId = GatewayId(11);
@@ -77,6 +76,19 @@ pub(crate) fn open(store: &MemoryStore, gateway: GatewayId) -> Hand {
         told(store, world, found, said, by, |_, _| true);
     });
     Hand::new(gateway)
+}
+
+/// The arm of a `Completed` frame ([`super::completed`]) for a case that
+/// sends a frame under a lease. Such an end is recorded through the
+/// store's word, and the arm reads no worker object by its own hand: it
+/// is handed a holder of none. A case of an end under a gateway's own id
+/// calls the arm itself, with its worker objects.
+pub(crate) fn completed(
+    store: &MemoryStore,
+    hand: &Hand,
+    frame: &proto::Completed,
+) -> Result<(), Status> {
+    super::completed(store, hand, &Objects::new(Arc::default()), frame)
 }
 
 /// What a worker of the cases states under `key`.
@@ -1492,27 +1504,6 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
     assert_eq!(sends(&standing, left), 0);
     assert_eq!(sends(&standing, prefill), 0, "no prefill was sent");
     assert_eq!(sends(&first, stays), 0, "the generation that left");
-}
-
-/// A dispatch on a worker whose object stands is counted while the
-/// store's world lists the worker not yet: a registration's object
-/// stands from its write, and the world lists the worker at the build
-/// its publication window ends with. The decision that sent the
-/// request read the worker objects, and so does its count.
-#[test]
-fn a_dispatch_inside_a_registrations_window_is_counted() {
-    let store = Arc::new(MemoryStore::with_publish_window(Duration::from_secs(3600)));
-    let objects = holder(&store);
-    tells(&store, &objects);
-    let t0 = Instant::now();
-    let count = counting(&store, 1);
-    let written = objects.upsert(&store, stated("late"), Registrant::Control);
-    let joined = written.expect("the store takes the write").id();
-    issued_on(&store, 1, 1, joined, t0);
-    let waits = store.unlisted(joined);
-    assert!(waits, "the world lists the worker inside its window");
-    dispatched(&store, &Hand::new(A), &a_dispatched(1), t0).expect("the frame reads");
-    assert_eq!(sends(&count, joined), 1);
 }
 
 /// An apply hands the standing generation's sends to the generation it

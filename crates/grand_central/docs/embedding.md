@@ -65,6 +65,8 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is rounded to a block. A request's size past 65,535 halves both numbers together until it fits.
 - Any other worker is a miss of the request's blocks.
 - Past the profile's sample the holders named are a draw.
+- A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`). Its column holds the match in whole blocks, a tree a side.
+- A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 

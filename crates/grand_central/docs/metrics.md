@@ -172,6 +172,7 @@ These still differ there, among others:
 
 - The count is the chosen worker's, a miss where it is no holder of the match. Classic observes the match whoever it chose.
 - Under `best` with a sample, where each filter and scorer returns true from `row_wise`, a decision is named that many of the match's holders at most, drawn among them. A pick of a holder left out states a miss.
+- A scorer that weighs every holder is named each one, so its pick is never a holder left out.
 - Past 65,535 tokens or characters both counts are halved together, as often as it takes the request's to fit 16 bits. A count past 4,294,967,295 is cut to that number first.
 
 ### The tree sizes

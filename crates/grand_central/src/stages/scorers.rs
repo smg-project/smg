@@ -162,6 +162,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.row_wise()
     }
 
+    fn weighs_every_holder(&self) -> bool {
+        self.stage.weighs_every_holder()
+    }
+
     fn front_wise(&self) -> bool {
         self.stage.front_wise()
     }

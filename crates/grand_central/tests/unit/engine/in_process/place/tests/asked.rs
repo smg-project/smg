@@ -2175,6 +2175,58 @@ async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
     }
 }
 
+/// A decode call's pick held past its side's dispatch deadline is not
+/// taken, whatever its decodes hold. The side the call issued is released
+/// by name, as abandoned, and given up: the first decision's decode stays,
+/// its send says nothing, and a second call is refused. The deadline's
+/// test stands ahead of the targets' walk: a late pick none of whose
+/// decodes holds reads abandoned too. It stands behind the turn's read: a
+/// late answer out of turn is given back as a failed commit and refused
+/// by name. A span of zero is past at once, so the case waits for nothing.
+#[tokio::test(start_paused = true)]
+async fn a_decode_calls_pick_held_past_its_deadline_is_given_up() {
+    // Whether the pick's decode holds, and whether the first decision's
+    // decode is sent between the halves, which puts the call out of turn.
+    let rounds = [(true, false), (false, false), (true, true)];
+    for (at, (holds, sent_between)) in rounds.into_iter().enumerate() {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+        let (host, request) = (&pair.host, again(&pair));
+        let mut placement = chosen(&pair, &mut peer, &request).await;
+        let ask = placement.decode_asked(&host.objects, &request, WAIT);
+        let other = (pair.rows(0).0, pair.rows(1).1);
+        let late = spanning(pairs_under(&[other], &[proto::Side::Decode]), 0);
+        let (_, asked) = host.answered(&mut peer, ask, late, None).await;
+        if !holds {
+            trip(pair.workers(1).1);
+        }
+        if sent_between {
+            placement.sent(Side::Decode);
+            assert!(silent(&mut peer), "a send between the halves is silent");
+        }
+        let (unplaced, reason) = if sent_between {
+            let stands = out_of_turn(DecodeRefused::DecodeStands);
+            (stands, Reason::CommitFailed)
+        } else {
+            (Unplaced::NoWorkers, Reason::Abandoned)
+        };
+        let placed = placement.decode_placed(asked, &request);
+        assert_eq!(placed, Err(unplaced), "{at}");
+        assert_eq!(report(&mut peer).await, released_decode(reason), "{at}");
+        assert!(!placement.decode_chosen(), "{at}");
+        let kept = placement.decode.as_ref().expect("a pair's decode");
+        assert!(Arc::ptr_eq(kept, pair.workers(0).1), "{at}");
+        if !sent_between {
+            let twice = placement.decode_asked(&host.objects, &request, WAIT).await;
+            let refused = out_of_turn(DecodeRefused::DecodeStands);
+            assert_eq!(placement.decode_placed(twice, &request), Err(refused));
+            placement.sent(Side::Decode);
+        }
+        assert!(silent(&mut peer), "{at}");
+    }
+}
+
 /// A frame that did not leave keeps the decode chosen: a wait of zero, a
 /// link no session stands on and a session that may predate the call's
 /// word send nothing. An answer dropped unplaced releases by name what its

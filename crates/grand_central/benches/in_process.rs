@@ -37,7 +37,9 @@
 //! then shed with no endpoint. `--no-room N` leaves the last `N` decodes of
 //! a pair's cell with no room at their host's gate: each pair then goes to
 //! a decode that has one. `--live-gates 1` has a pair's host read each
-//! place's worker at every answer of its gate. `--shadow twin` names a
+//! place's worker at every answer of its gate. `--classes 2` pairs each
+//! prefill of a pair's cell with the decodes of its own parity: two
+//! partner classes a side. `--shadow twin` names a
 //! copy of the cell's profile as its binding's shadow, so each decision is
 //! followed by its shadow profile's. `--shadow other` names that shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
@@ -71,6 +73,10 @@
 //! thread then asks two engines by turns, and reads each one's document
 //! anew at each turn. A pair's cell and an encode request's take one engine,
 //! and a cell whose callers make turns of their own refuses the switch.
+//! `--holders N` has the index of a cell named `held` hold the head alone,
+//! for the list's first `N` workers, and no conversation: each turn is then
+//! named those `N` workers. `0`, the default, holds every conversation and
+//! the head for every worker.
 //! `--callers` threads each
 //! make `--decisions` timed decisions behind untimed first ones. The result
 //! is one line.
@@ -149,7 +155,7 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ScoreSpec, ShadowSpec},
     engine::{
         Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
         PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
@@ -290,9 +296,54 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell with a decay on the preset's prefix stage,
+    // and the same cell with a temperature. That stage then weighs every
+    // holder of a turn, and a turn is named the workers that hold its
+    // conversation: fewer than the preset's sample.
+    Cell {
+        name: "cache_aware_decayed",
+        document: || affinity_with("decay", 0.5),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_tempered",
+        document: || affinity_with("temperature", 0.3),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_held",
         document: || preset("cache_aware"),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware_held` cell under the same two parameters. Every
+    // worker of the cell's list holds the head the prompts share: a turn
+    // is named every worker, more than the sample from seventeen workers.
+    Cell {
+        name: "cache_aware_held_decayed",
+        document: || affinity_with("decay", 0.5),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_held_tempered",
+        document: || affinity_with("temperature", 0.3),
         behind: indexed::holds,
         caller: Some(conversations::caller),
         fits: conversations::fits,
@@ -475,6 +526,50 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The cache-aware preset on both sides of a pair whose callers hold
+    // conversations (`conversations.rs`), by the engine's entry: the host
+    // lends no tree, so each side reads who was sent the conversation in
+    // the engine's record of sent prefixes and writes its pick there.
+    Cell {
+        name: "pair_cache_aware_conversations",
+        document: || pair::of("cache_aware"),
+        request: pair::request,
+        caller: Some(pair::conversing),
+        fits: pair::fits,
+        words: pair::returned,
+        ..Cell::PLAIN
+    },
+    // The same pairs under a host that keeps a token tree for each side
+    // and lends it for the side's phase: each side is decided inside its
+    // own tree's walk, which stores the turn for the side's worker.
+    Cell {
+        name: "pair_cache_aware_trees",
+        document: || pair::of("cache_aware"),
+        request: pair::request,
+        behind: pair::lends,
+        caller: Some(pair::conversing),
+        fits: pair::fits,
+        words: pair::returned,
+        ..Cell::PLAIN
+    },
+    // The request of `pair_cache_aware` under that host: its maker names
+    // no entry, so its decision asks for the sides' trees and walks none.
+    Cell {
+        name: "pair_cache_aware_unnamed_lent",
+        document: || pair::of("cache_aware"),
+        request: pair::request,
+        behind: pair::lends,
+        ..Cell::PLAIN
+    },
+    // The same as a host states a prompt it holds as text: a request of
+    // text walks no token tree, so its decision keeps to the other road.
+    Cell {
+        name: "pair_cache_aware_text_lent",
+        document: || pair::of("cache_aware"),
+        request: pair::of_text,
+        behind: pair::lends,
+        ..Cell::PLAIN
+    },
     // Every prefill over its thresholds beside open decodes: the prefill
     // side's run sheds, and the pair's default makes each pair.
     Cell {
@@ -499,6 +594,38 @@ const CELLS: &[Cell] = &[
         name: "pair_power_of_two_requests",
         document: pair_two_by_requests,
         request: pair::request,
+        ..Cell::PLAIN
+    },
+    // A pick of two's pair under the rule a gateway's routing settings
+    // write for the sticky override, with a session that comes back: a
+    // request with a session key is its rule's, and no draw is asked of
+    // it. What such a request pays for the draw's question is this cell's
+    // count on a change less its count on main.
+    Cell {
+        name: "pair_power_of_two_sessions",
+        document: || pair::kept_over("power_of_two"),
+        request: pair::returning,
+        ..Cell::PLAIN
+    },
+    // A pair whose two sides draw under `random`. Each side's draw is its
+    // pass's, so a request that states nothing beside its two lists is
+    // decided by its draws where its records rest. With `--no-room 1`, a
+    // place its host's gate refuses, or `--classes 2`, two partner classes
+    // a side, no draw decides the pair: what such a pair pays for the
+    // draw's question is its count on a change less its count on main.
+    Cell {
+        name: "pair_random",
+        document: || pair::of("random"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    // The same pair under the sticky override's rule, with a session that
+    // comes back (`pair_power_of_two_sessions`): no draw is asked of a
+    // request with a session key.
+    Cell {
+        name: "pair_random_sessions",
+        document: || pair::kept_over("random"),
+        request: pair::returning,
         ..Cell::PLAIN
     },
     Cell {
@@ -695,6 +822,25 @@ fn pair_two_by_requests() -> PolicySpec {
     for profile in document.profiles.values_mut() {
         profile.score = vec!["least-requests".into()];
     }
+    document
+}
+
+/// The `cache_aware` preset with one parameter more on its
+/// `prefix-affinity` stage, the preset's second scorer: the `decay` of a
+/// holder's match, or the `temperature` of the draw among the holders.
+fn affinity_with(parameter: &str, value: f32) -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
+    // The slot holds the preset's own stage to the letter before the one
+    // parameter joins it: a preset that moves or turns it stops the cell.
+    let slot = &mut profile.score[1];
+    let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
+    assert_eq!(*slot, plain, "the preset's second scorer");
+    *slot = stage(&format!(
+        r#"{{"prefix-affinity":{{"weight":4,"{parameter}":{value}}}}}"#
+    ));
     document
 }
 
@@ -911,6 +1057,10 @@ struct Run {
     /// profile decides, as its binding's canary; `0` names none.
     canary: u64,
     cell: Cell,
+    /// How many partner classes a side of a pair's cell holds: one, every
+    /// prefill beside every decode, or two, each prefill beside the
+    /// decodes of its own parity. The bench's `pair` file reads it.
+    classes: usize,
     /// The KiB a caller walks before each timed decision; `0` walks none.
     cold_kb: usize,
     decisions: u64,
@@ -918,6 +1068,10 @@ struct Run {
     engines: u64,
     /// The entry asked for a request: the bench's `place` file reads it.
     entry: String,
+    /// How many workers of the list hold the head in a cell named `held`,
+    /// with no conversation stored; `0` stores every conversation, and the
+    /// head for every worker: the bench's `conversations` file reads it.
+    holders: usize,
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
@@ -948,10 +1102,12 @@ fn run() -> Run {
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
+        classes: 1,
         cold_kb: 0,
         decisions: 1_000_000,
         engines: 1,
         entry: "decide_at".to_owned(),
+        holders: 0,
         live_gates: false,
         no_room: 0,
         other_models: 0,
@@ -974,6 +1130,7 @@ fn run() -> Run {
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
+            "--classes" => run.classes = number() as usize,
             "--cold-kb" => {
                 // Here, where the size is read: the bytes of a greater one
                 // can wrap, down to a run that walks nothing.
@@ -984,6 +1141,7 @@ fn run() -> Run {
             "--decisions" => run.decisions = number(),
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
+            "--holders" => run.holders = number() as usize,
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
@@ -1219,15 +1377,15 @@ fn warm_stack() {
 fn main() {
     let run = run();
     // A pair's cell hands two lists and an encode request's three: such a
-    // run is its file's. A pair's cell alone runs refused or short of a
-    // room.
+    // run is its file's. A pair's cell alone runs refused, short of a
+    // room or in two partner classes.
     if pair::runs(&run) {
         return;
     }
     let open = run.refused == pair::Refused::No && run.no_room == 0 && !run.live_gates;
     assert!(
-        open,
-        "a pair's cell alone runs refused, short of a room or with live gates"
+        open && run.classes == 1,
+        "a pair's cell alone runs refused, short of a room, with live gates or in two classes"
     );
     if encode::runs(&run) {
         return;
