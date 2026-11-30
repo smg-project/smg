@@ -1034,7 +1034,9 @@ impl PolicyRegistry {
     /// that reads the prefixes sent to each worker can have another block
     /// size than the lent trees were made with: they keep their page, and
     /// one warning says so. A spec that reads none is told nothing: no
-    /// tree is read under it.
+    /// tree is read under it. The retirement is the call's last step,
+    /// behind the three: a request reads the registry's stored answers
+    /// while it runs.
     ///
     /// Only a gateway under a controller calls it, on the two targets that
     /// build the controller's client.
@@ -1053,17 +1055,20 @@ impl PolicyRegistry {
             super::labels::trees_back(trees, followed);
             return Err(stale);
         }
+        workers.publish_again();
+        self.read_spec_again(engine);
+        // The retirement comes last. It can wait for a store's timer and
+        // it walks each tree it empties, and a request reads the answers
+        // stored above meanwhile.
         if let Some(owner) = trees.get() {
-            owner.retire();
             if reads && !owner.pages_by(block_size) {
                 warn!(
                     block_size,
                     "The pushed policy spec's block size is not the one the lent trees were made with: the trees keep their page until the gateway starts again, and a prompt's overlap is read by that page"
                 );
             }
+            owner.retire();
         }
-        workers.publish_again();
-        self.read_spec_again(engine);
         Ok(())
     }
 

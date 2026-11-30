@@ -61,7 +61,7 @@ use super::{
     normalize_model_key,
     utils::PeriodicTask,
 };
-use crate::routers::common::snapshot::WorkerRegistry;
+use crate::{observability::metrics::Metrics, routers::common::snapshot::WorkerRegistry};
 
 /// The owner of the trees Grand Central is lent: a token tree and a
 /// string tree a model, and a placement map for a model under a hash index.
@@ -264,7 +264,10 @@ impl LentTrees {
     /// states, nor the entry's defaults, and a store of placement maps
     /// whose lifetime and cadence none states. A store's timer ends here,
     /// with its thread, and its trees go with the last table of the engine
-    /// that still holds one.
+    /// that still holds one. The store's pass sets its models' gauges no
+    /// more, so each is set to nothing here, behind the drop. A model that
+    /// took another store reads its own numbers again at that store's next
+    /// pass.
     ///
     /// A store that stays, for another model's entry, is emptied of what it
     /// holds for a model that left it: one whose own entry states other
@@ -315,10 +318,23 @@ impl LentTrees {
             *stores = kept;
             (lent, left)
         };
+        // A store that is let go sets its models' gauges no more: its pass
+        // ends with it. They are set to nothing behind the drop, where no
+        // pass of the store writes them again. A store's walk by name is
+        // its size pass's own: at the largest size it evicts nothing.
+        let gone: Vec<_> = left.iter().map(|store| Arc::clone(&store.trees)).collect();
         drop(left);
+        for trees in gone {
+            trees.evict_token_trees(usize::MAX, |model, _| {
+                Metrics::set_cache_tree_tokens(model, 0);
+                Metrics::set_cache_tree_tenants(model, "token", 0);
+            });
+            trees.evict_string_trees(usize::MAX, |model, _| {
+                Metrics::set_cache_tree_chars(model, 0);
+                Metrics::set_cache_tree_tenants(model, "string", 0);
+            });
+        }
         for (numbers, trees) in kept {
-            // The store's walk by name is its size pass's own: at the
-            // largest size it evicts nothing.
             let mut models = BTreeSet::new();
             trees.evict_token_trees(usize::MAX, |model, _| {
                 models.insert(model.to_owned());
@@ -348,10 +364,16 @@ impl LentTrees {
             *stores = kept;
             (lent, left)
         };
+        // The maps' gauge the same way. A store's walk by name is its
+        // sweep's own: at the longest lifetime it drops no holder.
+        let gone: Vec<_> = left.iter().map(|store| Arc::clone(&store.maps)).collect();
         drop(left);
+        for maps in gone {
+            maps.sweep(Duration::MAX, Instant::now(), |model, _| {
+                Metrics::set_cache_placement_entries(model, 0);
+            });
+        }
         for (numbers, maps) in kept {
-            // The store's walk by name is its sweep's own: at the longest
-            // lifetime it drops no holder.
             let mut models = Vec::new();
             maps.sweep(Duration::MAX, Instant::now(), |model, _| {
                 models.push(model.to_owned());
@@ -389,10 +411,18 @@ impl LentTrees {
         self.document.lock().generation
     }
 
+    /// The lock of the stores of trees, held: for a case that makes a
+    /// retirement wait there ([`Self::retire`]).
+    #[cfg(test)]
+    pub(crate) fn hold_stores(&self) -> impl Drop + '_ {
+        self.stores.lock()
+    }
+
     /// The `index` entry of `model` in the document in force at the ask
     /// ([`Self::follow`]), or the entry's defaults where that document
-    /// writes none for it. The document's lock is let go at the return,
-    /// ahead of a store's: no caller holds the two.
+    /// writes none for it. An ask reads it under the lock of its stores
+    /// ([`Self::store_of`] says why), so that lock is the outer of the two:
+    /// nothing takes a store's lock under the document's.
     fn entry_of(&self, model: &str) -> IndexSpec {
         let document = self.document.lock();
         let entry = document.index_for(model);
@@ -418,8 +448,10 @@ impl LentTrees {
     /// kind, and the line names the hash entries of the document its own
     /// read finds. It can name none.
     pub(crate) fn placement_map(&self, model: &str) -> Arc<PlacementMap> {
-        let IndexSpec { ttl_s, sweep_s, .. } = self.entry_of(model);
+        // The model's entry is read under the stores' lock, as a tree's
+        // store reads it ([`Self::store_of`]).
         let mut stores = self.placements.lock();
+        let IndexSpec { ttl_s, sweep_s, .. } = self.entry_of(model);
         let found = stores
             .iter()
             .position(|store| store.ttl_s == ttl_s && store.sweep_s == sweep_s);
@@ -430,9 +462,8 @@ impl LentTrees {
         let map = stores[at].maps.get_or_new(normalize_model_key(model));
         // A store made here with no sweep owes its line.
         let unswept = found.is_none() && stores[at]._sweep.is_none();
-        // The line is written with the lock let go, and the document is
-        // read behind the drop of the stores: no caller holds the two
-        // locks.
+        // The line is written with the lock let go, and its names are read
+        // behind the drop of the stores: no ask waits for a line.
         drop(stores);
         if unswept {
             let index: Vec<String> = self
@@ -482,7 +513,7 @@ impl LentTrees {
             // Entries of one size and one cadence share the store, and a
             // tree is asked for under the tree kind alone: an entry of the
             // hash kind is not named. The document is read behind the drop
-            // of the store: no caller holds the two locks.
+            // of the store: no ask waits for a line.
             let index: Vec<String> = self
                 .document
                 .lock()
@@ -520,11 +551,19 @@ impl LentTrees {
     /// ([`Self::entry_of`]). It is handed under the lock of the stores: a
     /// caller takes what it reads of the store and lets the lock go before
     /// it looks a tree up.
+    ///
+    /// The entry is read under that lock. A retirement takes the lock for
+    /// the stores it lets go, behind the document it lets them go by
+    /// ([`Self::retire`]). So an ask stands whole on one side of it. Ahead
+    /// of it, the store the ask makes is the retirement's to let go. Behind
+    /// it, the ask reads the document in force. An ask that read its entry
+    /// ahead of the lock could make a store again, with its timer, by
+    /// numbers the retirement had just let go.
     fn store_of(&self, model: &str) -> MappedMutexGuard<'_, SizedTrees> {
+        let mut stores = self.stores.lock();
         let IndexSpec {
             max_size, sweep_s, ..
         } = self.entry_of(model);
-        let mut stores = self.stores.lock();
         let found = stores
             .iter()
             .position(|store| store.max_size == max_size && store.sweep_s == sweep_s);
@@ -1547,6 +1586,94 @@ mod tests {
         // The model is handed the tree of its new entry's store.
         assert!(!Arc::ptr_eq(&trees.token_tree(MODEL), &left));
         assert!(Arc::ptr_eq(&trees.token_tree(""), &unnamed));
+    }
+
+    /// An ask reads its model's entry under the lock of its stores. So an
+    /// ask that waits for that lock while a later document comes in force
+    /// is handed a tree by that document. It makes no store by the numbers
+    /// it would have read ahead of the wait, which a retirement behind the
+    /// wait has let go by then. A placement map is asked the same way.
+    #[test]
+    fn an_ask_that_waits_for_the_stores_reads_the_document_in_force_behind_the_wait() {
+        let mut start = document(128, 3_600);
+        start.index.insert("hashed*".to_owned(), hashed(60, 3_600));
+        let trees = Arc::new(owner(start.clone()));
+        let mut later = start;
+        later.index.insert(MODEL.to_owned(), entry(64, 3_600));
+        later.index.insert("hashed*".to_owned(), hashed(30, 3_600));
+
+        let held = (trees.stores.lock(), trees.placements.lock());
+        let (for_tree, for_map) = (Arc::clone(&trees), Arc::clone(&trees));
+        let asks = [
+            thread::spawn(move || drop(for_tree.token_tree(MODEL))),
+            thread::spawn(move || drop(for_map.placement_map("hashed-a"))),
+        ];
+        // Each ask stands at its stores' lock by now.
+        thread::sleep(Duration::from_millis(200));
+        trees.follow(later);
+        drop(held);
+        for ask in asks {
+            ask.join().expect("the ask ends");
+        }
+
+        assert_eq!(stores_of(&trees), [(64, 3_600)]);
+        let timed: Vec<(u32, u32)> = {
+            let stores = trees.placements.lock();
+            stores
+                .iter()
+                .map(|store| (store.ttl_s, store.sweep_s))
+                .collect()
+        };
+        assert_eq!(timed, [(30, 3_600)]);
+    }
+
+    /// A store that is let go sets its models' gauges no more: its pass
+    /// ended with it. The retirement sets each to nothing behind the drop:
+    /// the tokens, the chars and the tenants of a model's trees, and the
+    /// entries of a model's placement map.
+    #[test]
+    fn a_store_that_is_let_go_leaves_its_models_gauges_at_nothing() {
+        use crate::observability::metrics::test_support::render_with_recorder;
+
+        let mut start = document(1_000_000, 3_600);
+        start.index.insert("hashed*".to_owned(), hashed(60, 3_600));
+        let trees = owner(start.clone());
+        filled(&trees, MODEL);
+        worded(&trees, MODEL);
+        let map = trees.placement_map("hashed-a");
+        placed(&map, 1, "http://a:1", Instant::now());
+        // A later document names neither store's numbers.
+        let mut later = start;
+        later.index.clear();
+        trees.follow(later);
+        let rendered = render_with_recorder(|| trees.retire());
+        assert!(stores_of(&trees).is_empty() && trees.placements.lock().is_empty());
+
+        let at_nothing = |series: &str, labels: &[&str]| {
+            rendered.lines().any(|line| {
+                line.starts_with(&format!("{series}{{"))
+                    && labels.iter().all(|label| line.contains(label))
+                    && line.ends_with(" 0")
+            })
+        };
+        let model = format!("model=\"{MODEL}\"");
+        for (series, tree) in [
+            ("smg_cache_tree_tokens", None),
+            ("smg_cache_tree_chars", None),
+            ("smg_cache_tree_tenants", Some("tree=\"token\"")),
+            ("smg_cache_tree_tenants", Some("tree=\"string\"")),
+        ] {
+            let labels: Vec<&str> = [Some(model.as_str()), tree].into_iter().flatten().collect();
+            assert!(
+                at_nothing(series, &labels),
+                "{series} {labels:?}:\n{rendered}"
+            );
+        }
+        let mapped = ["model=\"hashed-a\""];
+        assert!(
+            at_nothing("smg_cache_placement_entries", &mapped),
+            "{rendered}"
+        );
     }
 
     /// The owner's page is the block size of the document it was made

@@ -576,6 +576,72 @@ async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_
     assert!(logs_contain(said));
 }
 
+/// The retirement of the lent trees is the last step of a pushed spec's
+/// put: the registry stores its answers of the spec ahead of it. A
+/// retirement can wait for a store's timer and walks each tree it empties,
+/// and a request reads the stored answers meanwhile. So while a retirement
+/// is held at the trees' stores, the registry already answers that the
+/// pushed spec keeps a sample.
+#[tokio::test]
+async fn the_registry_stores_its_answers_ahead_of_a_pushed_specs_retirement() {
+    use std::collections::BTreeMap;
+
+    use crate::config::types::PolicyConfig;
+
+    // A controller's address nobody serves: the keeper dials, and waits.
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        policy: PolicyConfig::RoundRobin,
+        ..RouterConfig::default()
+    };
+    let app = AppContext::from_config(config.clone(), 60, None, None)
+        .await
+        .expect("the gateway starts");
+    let (policies, workers) = (&app.policy_registry, &app.worker_registry);
+    let engine = policies.engine().expect("the gateway's own engine");
+    let start = in_force(&app).0;
+
+    // The settings' own spec for a cache-aware policy, keeping every
+    // `sample`th decision.
+    let stages = StageRegistry::builtin();
+    let cached = RouterConfig {
+        policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 1, 4096),
+        ..config.clone()
+    };
+    let sampling = |number: u64, sample: u32| {
+        let (mut document, _) = cached
+            .hosted_policy_with_labels(&BTreeMap::new(), number, &stages)
+            .expect("the settings' own spec");
+        document.explain.sample = sample;
+        let spec = cached
+            .hosted_policy(&document, &stages)
+            .expect("the spec with its sample");
+        (document, spec)
+    };
+
+    // The first push lends the trees, and keeps no sample.
+    let (document, spec) = sampling(start + 1, 0);
+    let put = policies.put_pushed(engine, workers, document, spec);
+    assert!(put.is_ok() && !policies.keeps_sample());
+    let trees = policies.lent_trees().expect("the pushed spec lent them");
+
+    // The second is put on a thread of its own, with the stores held.
+    let (document, spec) = sampling(start + 2, 1);
+    let held = trees.hold_stores();
+    let putting = {
+        let (policies, workers) = (Arc::clone(policies), Arc::clone(workers));
+        std::thread::spawn(move || policies.put_pushed(engine, &workers, document, spec))
+    };
+    until("the stored answer of the pushed spec", || {
+        policies.keeps_sample()
+    })
+    .await;
+    assert!(!putting.is_finished(), "the retirement waits at the stores");
+    drop(held);
+    assert!(putting.join().expect("the put ends").is_ok());
+}
+
 /// A push can start a sample (`explain.sample`), and end one. Under a
 /// controller the gateway writes its own id on a request while the spec in
 /// force keeps a sample, whatever its start's spec kept
