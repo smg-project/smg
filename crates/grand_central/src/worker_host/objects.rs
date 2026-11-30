@@ -1220,10 +1220,10 @@ impl Objects<Members> {
     /// name no family and no zone leave no row outside them, and no row is
     /// read under them.
     ///
-    /// Counted where it is read, at a scrape: one walk of the rows under
-    /// the read lock of the holder's own table, with no turn taken and no
-    /// lock of the store. A writer of a row waits for the walk, and no
-    /// decision does.
+    /// Counted where it is read, at a scrape, with no turn taken and no
+    /// lock of the store. The read lock of the holder's own table is held
+    /// for one hold of each row ([`Self::every_remainder`]), and the names
+    /// are read behind it.
     #[cfg(feature = "controller")]
     pub(crate) fn outside(&self, lists: &ViewLists) -> [u32; 2] {
         let mut outside = [0_u32; 2];
@@ -1231,8 +1231,7 @@ impl Objects<Members> {
             return outside;
         }
         let names_a_family = lists.names_a_family();
-        for (_, laid) in self.held.read().objects.values() {
-            let row = &laid.remainder;
+        for row in self.every_remainder() {
             let family = if names_a_family {
                 runtime(&row.engine_kind)
             } else {
@@ -1244,6 +1243,18 @@ impl Objects<Members> {
             }
         }
         outside
+    }
+
+    /// A hold of every row's remainder, taken under the read lock of the
+    /// holder's table: one count a row, and no name is read there. A
+    /// writer of a row waits for these holds. So does a decision's read
+    /// of the table that comes behind that writer: the lock lets no
+    /// reader pass a writer that waits.
+    #[cfg(feature = "controller")]
+    pub(crate) fn every_remainder(&self) -> Vec<Arc<RowRemainder>> {
+        let held = self.held.read();
+        let rows = held.objects.values();
+        rows.map(|(_, laid)| Arc::clone(&laid.remainder)).collect()
     }
 
     /// How many members were left out of the lists so far: a worker

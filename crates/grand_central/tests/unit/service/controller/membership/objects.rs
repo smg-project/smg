@@ -236,12 +236,15 @@ fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
 /// of the holder's rows costs ([`outside`]), in release under Callgrind, by
 /// the difference of two runs that differ in their walks alone. The run is
 /// named in the environment, `OUTSIDE_WALK=<rows>:<walks>`, and with none
-/// nothing is walked. The rows stand under a list that names one engine
-/// family, every second row outside it.
+/// nothing is walked. `OUTSIDE_HOLD=<rows>:<walks>` runs the part of each
+/// walk that the holder's read lock is held for, alone
+/// ([`Objects::every_remainder`]). The rows stand under a list that names
+/// one engine family, every second row outside it.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn measure_a_scrapes_walk() {
-    let Some(run) = std::env::var_os("OUTSIDE_WALK") else {
+    let named = |name: &str| std::env::var_os(name).map(|run| (run, name == "OUTSIDE_HOLD"));
+    let Some((run, hold)) = named("OUTSIDE_WALK").or_else(|| named("OUTSIDE_HOLD")) else {
         return;
     };
     let run = run.to_string_lossy();
@@ -270,7 +273,11 @@ fn measure_a_scrapes_walk() {
     }
     let mut read = 0;
     for _ in 0..walks {
-        read += std::hint::black_box(outside(&store, &objects))[0] as usize;
+        read += if hold {
+            std::hint::black_box(objects.every_remainder()).len() / 2
+        } else {
+            std::hint::black_box(outside(&store, &objects))[0] as usize
+        };
     }
     assert_eq!(read, rows / 2 * walks);
 }
