@@ -24,10 +24,10 @@
 //! - **Remembered joins.** A gateway's vetoes come as one run, whatever
 //!   models its vetoed workers serve, and a decision takes the vetoes on
 //!   its own list's workers out of it. A deciding thread remembers that
-//!   join ([`Joins`], [`GatewayPlaces::taken_under`]): for each gateway
-//!   the run it read last, and that run's vetoes on each list it asked
-//!   since. A decision under the same run over the same list reads what
-//!   the thread kept, so it reads no veto on a worker of another list.
+//!   join ([`Joins`], [`GatewayPlaces::taken_under`]): a run's vetoes on
+//!   each list it asked under that run, by the gateway and the list. A
+//!   decision under the same run over the same list reads what the
+//!   thread kept, so it reads no veto on a worker of another list.
 //! - **Nothing left.** Where the gateway dials a worker and its wires
 //!   take every one, or it hints a subset of 0, the frame is shed under
 //!   that stage and the engine is asked nothing ([`Taken::Emptied`]).
