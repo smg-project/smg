@@ -1954,12 +1954,14 @@ scorer and under another picker.
    lifted the overload veto for the request. The rule lifts nothing harder: a veto the host
    holds (`Constraints::held`), an open breaker, a worker that is not ready or is draining.
    Otherwise the decision is a refusal that names the filter: `Saturated` for the overload filter,
-   `NoEndpoints` for any other. An encode request's encoders enter no such rule. Where the
-   overload filter leaves none of them, the refusal is `Saturated` under a binding that sheds
-   and `NoEndpoints` under `encoders` under one that steers. A gateway answers its client
-   by its own lines behind either (section 9.2). With no shed option classic may send the
-   item to an encoder over its thresholds, which a profile that lists the overload filter
-   does not yet.
+   `NoEndpoints` for any other. An encode request's encoders enter a rule of their own. Where
+   the overload filter leaves none of them, the refusal is `Saturated` under a binding that
+   sheds, and a gateway answers its client by its own lines behind it (section 9.2). Under one
+   that steers the encode pass reads the encoders once more with the overload veto lifted, and
+   places the items among them. An encoder that is open under the veto keeps it standing for
+   every other. So classic may still send an item to an encoder over its thresholds where the
+   engine does not. That is beside an open encoder that serves no pair classic can place
+   (section 9.2).
    A single request with a routing key keeps its key's worker over
    the overload veto, beside free workers too, where its binding does not shed, the plain ring
    alone places its profile and every worker it may take is a single worker. A sessions rule adds
@@ -3694,7 +3696,7 @@ request ──> route (HTTP or gRPC, any family)
 
   The request states a second rule of its route there: a decode of such a runtime is one that an encoder serves, by the classic rule's own test.
 
-  One fleet differs from classic there, and it is **[planned]**: a fleet with no shed option and an encoder over its overload thresholds. Classic may use that encoder where no encoder under them serves a pair it can place. A profile that lists the overload filter steers no item to it (section 5.6, step 8). So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  With no shed option, encoders that are all over their overload thresholds take the items under both **[built]**. The encode pass lifts the veto where it left no encoder open (section 5.6, step 8). One fleet differs from classic there still, and it is **[planned]**: an encoder over its thresholds beside one under them. Classic may use the first where the second serves no pair it can place. The engine keeps the veto while an encoder is open. So classic places the request where the engine's reads the 503, or the two place it on two pairs.
 
   Three answers are not the classic lines'. Prefills all at their admission limit make the route wait for a slot, as a pair's do. Where a prefill and a decode can pair and the document binds the model no encode plan, the engine declines the request under `binding`, behind a named worker's answer. That request is refused as a pair with no pair plan is: a 501 under the code `no_policy_plan_for_model`, with no retry hint. And a decision the engine itself refused reads the 500 above, as a pair's does.
 
