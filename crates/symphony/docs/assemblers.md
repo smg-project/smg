@@ -720,7 +720,9 @@ the stream arrives, at the value's extent.
   no index, and the list goes on.
 - **The arguments nest as deep as on every table.** The crate's JSON judge (`json::Prefix`)
   reads the arguments' bytes alone, so their own object is the first of the containers it
-  allows and the dict around them takes none; a dict whose arguments nest deeper is text too.
+  allows and the dict around them takes none; a dict whose arguments nest deeper is text too,
+  `Malformed { InvalidArguments }` where it names its call: its arguments were refused, not
+  its name.
 - **Text ends the calls.** Text where the next dict or the `]` should stand, and text after the
   calls, is the model's prose from there on (`Malformed { TextAfterTheList }`); the list reader
   of JSON calls goes on to the next object instead.
