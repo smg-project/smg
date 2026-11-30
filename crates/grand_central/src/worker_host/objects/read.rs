@@ -37,6 +37,8 @@
 //! the store takes.
 
 use parking_lot::MutexGuard;
+#[cfg(feature = "controller")]
+use smg_worker::identity::basic::Worker;
 use smg_worker::registry::Generation;
 
 use super::{Laid, Objects};
@@ -191,6 +193,21 @@ impl<G: Generation> Objects<G> {
         drop(turn);
         rows.sort_by(|a, b| a.facts.key.cmp(&b.facts.key));
         (rows, count)
+    }
+
+    /// Hands `each` every worker object that stands, with the zone its row
+    /// states: the pass of a read that sums the workers a model and zone.
+    /// In the holder's turn, as a first copy is cut: a writer of a row
+    /// waits for the pass, and no decision does. No row is built and
+    /// nothing is copied: `each` reads the object as a decision reads it,
+    /// and must not read the holder. The objects come in no order.
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_zoned(&self, mut each: impl FnMut(&dyn Worker, Option<&str>)) {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        for laid in held.rows.values() {
+            each(laid.object.as_ref(), laid.remainder.zone.as_deref());
+        }
     }
 
     /// The holder's turn for a first copy, with the statuses the journal

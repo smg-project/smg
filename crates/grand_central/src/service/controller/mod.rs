@@ -71,6 +71,7 @@ mod spec_file;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 mod standby;
 pub(crate) mod tls;
+mod watch_regime;
 mod watch_workers;
 pub(crate) mod wire;
 mod worker_objects;
@@ -552,7 +553,8 @@ impl Controller {
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
         )
-        .map_err(Error::DecisionThreads)?;
+        .map_err(Error::DecisionThreads)?
+        .polling(config.load_poll_interval);
         let (phase, readiness) = readiness::channel(elector.fence(), steps, lag, log);
         let shared = Arc::new(shared);
         #[cfg(feature = "discovery")]

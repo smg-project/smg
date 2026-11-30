@@ -55,6 +55,7 @@ use crate::{
 mod admission;
 mod explain;
 mod policy_spec;
+mod regimes;
 mod snapshots;
 mod step_down;
 
@@ -1011,8 +1012,8 @@ async fn a_watch_of_two_models_is_told_the_rows_of_both() {
 /// replica that never took the lease: a write is the leader's alone, as
 /// are Explain and a standby's batches. A watch of the rows is a standby's
 /// while it is synced with its leader's log, and this replica applied no
-/// frame of a leader's. The operators' snapshot is the leader's in this
-/// build.
+/// frame of a leader's. The operators' snapshot and a regime stream are
+/// the leader's in this build.
 fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
     const NOT_LEADING: (Code, &str) = (Code::FailedPrecondition, "this replica does not lead");
     match call {
@@ -1024,6 +1025,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         | Call::Replicate => Some(NOT_LEADING),
         Call::WatchWorkers => Some((Code::Unavailable, super::NOT_SYNCED)),
         Call::GetSnapshot => Some((Code::Unavailable, super::STANDBY_SNAPSHOT)),
+        Call::WatchRegime => Some((Code::Unavailable, super::STANDBY_REGIME)),
         _ => None,
     }
 }

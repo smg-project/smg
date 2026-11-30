@@ -23,6 +23,10 @@
 //! it hands back and for no other peer, and adds what it reads to
 //! [`Shared`], which [`Shared::new`] alone builds.
 //!
+//! The leader serves `WatchRegime` on the control scope too
+//! ([`watch_regime`]): the overload word of each model and zone, for an
+//! autoscaler.
+//!
 //! A spec source that is a file takes no write, since no call writes a
 //! file: `ApplyPolicySpec` answers a dry run's verdict with nothing applied
 //! and an enforce `read_only`, and `RollbackPolicySpec` answers
@@ -72,6 +76,7 @@ use super::{
     session,
     snapshot::{self, SnapshotQuery},
     standby::{Follower, Lag, Lapse},
+    watch_regime::{self, Regimes, Seats},
     watch_workers::{self, Feed, Readers, Source, Start, Watching},
     wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
@@ -119,6 +124,10 @@ const NOT_SYNCED: &str = "this replica does not lead and is not synced with a le
 /// The operators' snapshot's refusal by a replica that does not lead.
 const STANDBY_SNAPSHOT: &str =
     "this replica does not lead: a standby's snapshot is not served by this build";
+
+/// A regime stream's refusal by a replica that does not lead.
+const STANDBY_REGIME: &str =
+    "this replica does not lead: a standby's regime stream is not served by this build";
 
 /// The longest a `StepDown` waits for a standby to hold the log's head: a
 /// `wait_ms` above it is refused by the field's name.
@@ -222,6 +231,12 @@ pub(crate) struct Shared {
     /// A gateway's term floor above this replica's term, on its way to the
     /// election.
     pub(crate) floors: Floors,
+    /// The load monitor's channel, as a deciding thread holds it: a tick
+    /// of a regime stream reads the snapshot that stands on it.
+    pub(crate) loads: LoadReceiver,
+    /// Who holds a `WatchRegime` stream open, and the shortest interval a
+    /// stream is given.
+    pub(crate) regimes: Seats,
     /// How far behind its leader this replica is while it follows one: the
     /// standby writes it, through the one writer the bind made with it, and
     /// this state reads it. It holds the bound a standby reads synced under
@@ -303,7 +318,7 @@ impl Shared {
             &Reads {
                 store: Arc::clone(&store),
                 objects: Arc::clone(&objects),
-                loads,
+                loads: loads.clone(),
                 lead: lead.clone(),
                 clock: Arc::new(Instant::now),
                 counts: Arc::default(),
@@ -356,8 +371,19 @@ impl Shared {
             feed,
             role,
             floors: Floors::default(),
+            loads,
+            regimes: Seats::new(session::PRESENT_MAX),
             election: OnceLock::new(),
         })
+    }
+
+    /// This state where the load monitor polls every `every`: a regime
+    /// stream's frames leave no faster ([`watch_regime::least`]). The bind
+    /// says it once, ahead of the first listener.
+    #[must_use]
+    pub(crate) fn polling(mut self, every: Duration) -> Self {
+        self.regimes.least = watch_regime::least(every);
+        self
     }
 
     /// Starts the election thread over `elector` for this state: the term
@@ -733,11 +759,6 @@ impl Call {
     }
 }
 
-/// The response stream of a streaming call no step serves yet. It is never
-/// built: the call is refused before a stream exists, and the step that
-/// serves the call names its own stream.
-type Unserved<T> = Streaming<T>;
-
 /// `google.rpc.Status`: what every gRPC client decodes a status's details
 /// as. It says the code and the message again and holds each detail as an
 /// [`Any`].
@@ -856,16 +877,6 @@ impl Service {
         principal::principal(request)
     }
 
-    /// The answer to a call no step serves yet, behind the listener's
-    /// admission.
-    fn unserved<T, R>(&self, call: Call, request: &Request<T>) -> Result<R, Status> {
-        self.admit(call, request)?;
-        Err(Status::unimplemented(format!(
-            "{} is not served by this build",
-            call.name()
-        )))
-    }
-
     /// The answer to a spec call on a controller that was given no spec
     /// source, behind the listener's admission: this build serves the call,
     /// and this controller's start named no source for it.
@@ -893,9 +904,9 @@ impl Service {
     /// So a call that reads this guard is not served under a term the store
     /// does not lead: a membership write, a spec write, its dry run and a
     /// rollback, a standby's stream and its snapshot here, the operators'
-    /// snapshot through [`Service::watched`] and a watch's open on a
-    /// replica that leads through [`Service::followed`]. A session and a
-    /// `Decide` read the fence alone.
+    /// snapshot through [`Service::watched`], a regime stream's open and a
+    /// watch's open on a replica that leads through [`Service::followed`].
+    /// A session and a `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
         self.led(now, Code::FailedPrecondition, "this replica does not lead")
     }
@@ -1083,7 +1094,7 @@ impl GrandCentral for Service {
     type SessionStream = session::Frames;
     type DecideStream = decide::Answers;
     type WatchWorkersStream = Watching;
-    type WatchRegimeStream = Unserved<proto::Regime>;
+    type WatchRegimeStream = Regimes;
     type ReplicateStream = Batches;
 
     async fn session(
@@ -1437,7 +1448,9 @@ impl GrandCentral for Service {
         &self,
         request: Request<proto::RegimeRequest>,
     ) -> Result<Response<Self::WatchRegimeStream>, Status> {
-        self.unserved(Call::WatchRegime, &request)
+        let by = self.admit(Call::WatchRegime, &request)?;
+        let term = self.led(Instant::now(), Code::Unavailable, STANDBY_REGIME)?;
+        watch_regime::open(&self.shared, term, by, request.get_ref()).map(Response::new)
     }
 
     async fn replicate(

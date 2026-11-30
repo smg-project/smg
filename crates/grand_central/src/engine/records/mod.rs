@@ -410,18 +410,7 @@ impl<'a> Live<'a> {
             };
             return;
         }
-        let state = worker.routing_state();
-        let held = !state.can_execute;
-        row.health = Health {
-            healthy: state.healthy,
-            breaker_open: held,
-            stalled: state.stalled || held,
-            // Asked of a worker that is not ready alone: a ready one is
-            // not being drained.
-            draining: !state.healthy && worker.status() == WorkerStatus::Draining,
-            overloaded: state.overloaded,
-        };
-        row.in_flight = u32::try_from(state.load).unwrap_or(u32::MAX);
+        (row.health, row.in_flight) = object_stated(worker);
         if let Some(key) = self.counted_key {
             row.session_in_flight =
                 u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
@@ -445,6 +434,27 @@ impl<'a> Live<'a> {
             load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
         }
     }
+}
+
+/// What `worker`'s object says of its health and of its requests in
+/// flight: one read of the object for its status, its circuit breaker and
+/// its overload and liveness vetoes, as a decision's record states them
+/// ([`Live::object`]). A reader of the rows that makes no decision asks it
+/// too, so both read one object alike.
+#[inline(always)]
+pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
+    let state = worker.routing_state();
+    let held = !state.can_execute;
+    let health = Health {
+        healthy: state.healthy,
+        breaker_open: held,
+        stalled: state.stalled || held,
+        // Asked of a worker that is not ready alone: a ready one is
+        // not being drained.
+        draining: !state.healthy && worker.status() == WorkerStatus::Draining,
+        overloaded: state.overloaded,
+    };
+    (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
 /// Writes `worker`'s report of `loads` into `row`, with the sample's
@@ -472,7 +482,7 @@ fn report_into(
 
 /// A worker's role as its record states it, by its registration: one
 /// reading for a list's record and for the report a stage is told.
-pub(super) fn stated_role(spec: &WorkerSpec) -> Role {
+pub(crate) fn stated_role(spec: &WorkerSpec) -> Role {
     Role::from(spec.worker_type)
 }
 

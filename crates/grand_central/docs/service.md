@@ -289,7 +289,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
-| Control | `WatchRegime` | Returns `UNIMPLEMENTED` after admission. |
+| Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
 
 ### What each call does
@@ -357,6 +357,17 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The wait says that one standby held that head. It does not cover the writes of its own time, and it does not say that this standby takes the lease. A standby that acknowledged the head and left meets nothing.
 - The call answers `Ack` once the replica leads that term no more. A caller whose deadline runs out first reads `Leader`: the word to the election stays said.
 - A named `successor` is `UNIMPLEMENTED`. A replica that does not lead answers `FAILED_PRECONDITION` and names the leader. A replica that stops inside the call answers `ABORTED`.
+
+**`WatchRegime`.**
+
+- The leader sends one frame for each model and zone that holds a worker, at every interval. Frames leave by model, then by zone.
+- The word counts the overload verdicts over the pair's usable workers. It is `NONE` where the overload veto refuses none, `PARTIAL` for some, and `SATURATED` for every one or where the pair has no usable worker.
+- A usable worker is one a decision may take before the overload veto: ready, with no open breaker and no liveness veto. Workers of every role count in one pair.
+- A worker counts once in a pair, however often its registration states the model. A worker that states no model is told under its `model_id` label, or under `unknown`.
+- `queued` and `headroom` come from the load reports and are as old as the reports. `in_flight` is the controller's own count. `headroom` is 0 where no report states an admission window.
+- `interval_ms` of 0 is the load monitor's interval. A shorter interval is raised to it, and one above 60,000 is refused.
+- A named model that holds no worker gets one frame with no zone and the word `SATURATED`.
+- A principal holds four streams. The stream ends `ABORTED` when the replica stops leading.
 
 **`Replicate`.** Automatic following uses the advertised leader host and the same fixed replication port on each replica. A replica that follows refuses port 0 on its replication listener. It runs in cleartext with `--identity-as-told replication`.
 

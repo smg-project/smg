@@ -103,7 +103,6 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - A probe schedule kept across a change of leader. A new leader probes at once each worker that has no verdict on that replica, and each other worker after its own interval.
 - A driver for the leader's own doubt of a worker. The store takes no such write, and a standalone controller's decision reads a worker's stalled bit on the worker's own object and in the asking gateway's vetoes. The object's bit is written by the worker crate's liveness check, which runs with its load monitor: a replica runs that monitor while it leads. A host says a veto of either kind over its link with `Link::veto`. No SMG gateway says one yet.
 - A plugin named in the document. The format has no field for one.
-- One call of the contract: `WatchRegime`. The stock controller answers it as not served.
 - Seven of the nine slices of the snapshot call, `GetSnapshot`. The stock controller serves the worker rows and the spec's status. It refuses a request for any other slice by the slice's name, and a request that names no slice asks for all nine. It also refuses a request for identifiers in clear.
 - The audit mode of the apply call.
 - `StepDown` to a named successor. The election hands the lease to no named replica, and the call answers a name as not served.

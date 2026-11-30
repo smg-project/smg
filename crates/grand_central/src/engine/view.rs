@@ -200,9 +200,14 @@ pub enum SignalSource {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OverloadRegime {
+    /// The overload veto refuses no usable worker of the pool. Also what a
+    /// host that reads no regime hands.
     #[default]
     None,
+    /// The overload veto refuses some of the pool's usable workers.
     Partial,
+    /// The overload veto refuses every usable worker of the pool, or the
+    /// pool holds none.
     Saturated,
 }
 
