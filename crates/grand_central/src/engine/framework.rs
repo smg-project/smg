@@ -2056,13 +2056,11 @@ impl Scratch {
     /// ([`ShedOver`]). Each such decision takes the word back where it
     /// begins and writes it where it makes such a shed, so the word is
     /// that decision's alone: `None` behind its every other answer. An
-    /// encode decision that hands its pair's decision a part of a list
-    /// says none of the pair's two: that decision judged the part, or
-    /// asked no question behind it ([`PairPools::part`]). A caller reads
-    /// the word behind a decision's shed as saturated, behind an encode
-    /// decision's shed under the places' name, and behind nothing else:
-    /// a request that is answered ahead of both decisions leaves the
-    /// word of the one before.
+    /// encode decision's word of the pair's two lists is its pair's
+    /// decision's. A caller reads the word behind a decision's shed as
+    /// saturated, behind an encode decision's shed under the places'
+    /// name, and behind nothing else: a request that is answered ahead
+    /// of both decisions leaves the word of the one before.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(

@@ -464,6 +464,47 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] for a request whose route states a rule of its own
+    /// (`PlacementInputs::candidate_filter`): one that refuses the fleet's
+    /// first worker and takes every other. A function of its own, so that
+    /// a request with no rule runs the code it ran before this one.
+    pub fn route_ruled(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        route: Route,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+    ) -> Option<usize> {
+        let pool = route.pool();
+        let but_first = |worker: &dyn Worker| !worker.url().ends_with("-0000:9000");
+        let inputs = PlacementInputs {
+            tokens,
+            headers,
+            candidate_filter: Some(&but_first),
+            ..Default::default()
+        };
+        let worker = select_single(
+            registry,
+            policies,
+            model,
+            pool,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .ok()?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(headers, None));
+        drop(guard);
+        Some(went)
+    }
+
     /// [`route_classic`] for a request that holds its prompt as text and no
     /// token ids, as a request the HTTP router did not tokenize does. A
     /// function of its own, so that a request of token ids runs the code it
