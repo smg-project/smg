@@ -99,15 +99,18 @@ struct Named {
 
 impl Encoders {
     /// The encoders the call that placed a request read for it: `workers`
-    /// in the items' order, and whether the items were placed as `one`.
+    /// in the placed keys' order, and whether the items were placed as
+    /// `one`.
     #[must_use]
     pub(crate) fn named(workers: Vec<Arc<dyn Worker>>, one: bool) -> Self {
         Self(Some(Box::new(Named { workers, one })))
     }
 
-    /// Each item's encoder, in the items' order, read at the place the
-    /// decision names in the host's encoder list. One worker where the
-    /// items were placed as one. Empty for a request with no item.
+    /// Each placed key's encoder, in the keys' order, read at the place
+    /// the decision names in the host's encoder list: one an item, one
+    /// where the items were placed as one, or one a chunk of items
+    /// ([`EncodePlaced::runs`](crate::engine::EncodePlaced::runs)). Empty
+    /// for a request with no item.
     #[must_use]
     pub fn workers(&self) -> &[Arc<dyn Worker>] {
         self.0.as_deref().map_or(&[], |named| &named.workers)

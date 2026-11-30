@@ -650,7 +650,10 @@ message DecideAnswer {
 // Where an encode request's decision puts its items.
 message EncodePlaced {
   // The encoder of each placed key, in the keys' order: one for the one key,
-  // else one an item. A target here names no pair.
+  // else one an item or one a chunk of items. A target here names no pair.
+  // An answer by chunks names fewer encoders than the request has items. The
+  // items are then cut into as many contiguous runs as encoders, in the
+  // items' order: the first `items % encoders` runs take one item more.
   repeated Target encoders = 1;
   // The one key was placed in the items' stead. The answer says it: the
   // list's length does not, since one item reads the same either way.

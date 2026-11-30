@@ -393,6 +393,16 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // The request of `encode_ring` over encoders that take a prepared
+    // input: its items are spread over them, a chunk an encoder, each
+    // chunk placed under the form's load bound.
+    Cell {
+        name: "encode_ring_prepared",
+        document: encode::ringed,
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "encode_round_robin",
         document: || encode::of("round_robin"),

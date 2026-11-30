@@ -1115,8 +1115,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`] before
     /// anything is sent, as the door in process refuses a side sent on
     /// its own. An answer whose encoders are not one where it says so,
-    /// else one a key, or that names a pair on an encoder, is one the
-    /// handle cannot read.
+    /// else one a key or one a chunk of keys, or that names a pair on an
+    /// encoder, is one the handle cannot read.
     pub async fn asked_encode(
         link: &Link,
         request: &Request<'_>,

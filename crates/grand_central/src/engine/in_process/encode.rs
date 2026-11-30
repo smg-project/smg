@@ -467,13 +467,20 @@ impl EncodeLists<'_> {
             // no stage of the encode profile, and is asked the pair's word.
             // The engine asks which only where a binding answers. The word
             // the lists were asked under is kept for the encoders, which
-            // are written behind the host's admission.
+            // are written behind the host's admission. A request the pass
+            // may spread is read from the objects all the same: it states
+            // several items, and an encoder hands a prepared input on. The
+            // spread takes the encoders by their count of requests under
+            // every profile, and a row filled so states no count.
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts.model, laid);
             let mut asked_under = 0;
+            let prepared =
+                |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;
             let live = live.rested_where(stands, |word| {
                 asked_under = word;
-                pair.prefill_stalled.is_empty()
+                (items.keys.len() < 2 || !self.facts.iter().any(prepared))
+                    && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
                     && prefill_records.stands(workers, word)

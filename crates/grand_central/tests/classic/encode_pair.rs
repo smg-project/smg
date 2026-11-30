@@ -78,6 +78,13 @@
 //! Its second replay lends that ring ([`ByWalk`]) and holds each key to its
 //! recorded encoder: the encode policy passes an encoder at its load bound,
 //! so the walk's first encoder is not always the key's.
+//!
+//! Several items placed on a pair of that third form are a spread
+//! ([`Row::spreads`]). The gateway offers them the light encoders
+//! ([`Encoder::light`]), a chunk of items each, and the answer's keys are
+//! its chunks': each the first item of its chunk. The replay holds each
+//! key to the run of items the decision names for its encoder
+//! ([`EncodePlaced::runs`]), and each chunk to its recorded encoder.
 
 use std::{sync::Arc, time::Instant};
 
@@ -196,6 +203,30 @@ struct Request {
     /// from this request on.
     #[serde(default)]
     loads: Option<[Vec<u32>; 2]>,
+}
+
+impl Encoder {
+    /// Whether the gateway's spread takes the encoder for a chunk: it
+    /// holds fewer than two requests, and fewer than its limit.
+    fn light(&self) -> bool {
+        self.in_flight < 2
+            && self
+                .limit
+                .is_none_or(|limit| self.in_flight < u32::from(limit))
+    }
+}
+
+impl Row {
+    /// Whether the answer that names `encoders` for `request` is a spread:
+    /// several items on a pair whose encoders take a prepared input, read
+    /// off the first encoder the answer names.
+    fn spreads(&self, request: &Request, encoders: &[u32]) -> bool {
+        let named = encoders
+            .first()
+            .and_then(|&at| self.encoders.get(at as usize));
+        let prepared = named.is_some_and(|of| of.handoff == Some(Form::PreparedInput));
+        prepared && request.items.len() > 1
+    }
 }
 
 impl Request {
@@ -373,13 +404,19 @@ fn replay(row: &Row) -> Vec<String> {
                 prefill, offered, ..
             } => {
                 let class = classes.list(classes.prefill_class(*prefill));
-                let here: Vec<u32> = class
+                let mut here: Vec<u32> = class
                     .iter()
                     .copied()
                     .filter(|&place| {
                         takes(place) && encoder(place).is_some_and(|encoder| encoder.open)
                     })
                     .collect();
+                // A spread is offered the light ones of those, where one
+                // is light.
+                let light = |place: &u32| encoder(*place).is_some_and(Encoder::light);
+                if row.spreads(request, offered) && here.iter().any(light) {
+                    here.retain(light);
+                }
                 if here != *offered {
                     found.push(format!(
                         "request {at}: prefill {prefill} was offered the encoders {offered:?}; its class holds {class:?}, of which {here:?} are ready and take the request's media"
@@ -736,8 +773,13 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
                     places,
                     walks,
                 });
-                let one = (*placed_by != request.items).then(|| placed_by.first());
-                (Some(of_answer), of_walk, one.flatten())
+                // A spread's keys are its chunks', and none is the one key.
+                let one = !row.spreads(request, recorded) && *placed_by != request.items;
+                (
+                    Some(of_answer),
+                    of_walk,
+                    one.then(|| placed_by.first()).flatten(),
+                )
             }
             _ => (None, None, None),
         };
@@ -799,20 +841,41 @@ fn decided(row: &Row, classes: &EncodeClasses, offers: &[EncodeOffer], lent: boo
                         "request {at}: the pair of prefill {prefill} and decode {decode}, replayed {pair:?}"
                     ));
                 }
-                let one = *placed_by != request.items;
+                let spread = row.spreads(request, recorded);
+                let one = !spread && *placed_by != request.items;
                 if placed.one() != one {
                     found.push(format!(
                         "request {at}: the items placed as one key: {one}, replayed {}",
                         placed.one()
                     ));
                 }
+                // A spread's keys are its chunks': each the first item of
+                // the run the decision names for its encoder.
+                if spread {
+                    let runs = placed.runs(request.items.len());
+                    let firsts: Vec<_> =
+                        runs.map(|(_, run)| request.items.get(run.start)).collect();
+                    if !firsts.iter().copied().eq(placed_by.iter().map(Some)) {
+                        found.push(format!(
+                            "request {at}: the chunks' keys {placed_by:?}, replayed {firsts:?}"
+                        ));
+                    }
+                }
                 let here: Vec<u32> = placed.encoders().iter().map(|t| t.position).collect();
                 let same = if ring && !lent {
-                    let of_keys = || placed_by.iter().zip(&here);
+                    // Equal keys take one encoder, and the chunks of a
+                    // spread an encoder each.
+                    let of_keys = || placed_by.iter().zip(&here).enumerate();
                     here.len() == recorded.len()
                         && here.iter().all(|encoder| offered.contains(encoder))
-                        && of_keys().all(|(key, encoder)| {
-                            of_keys().all(|(other, of_other)| key != other || encoder == of_other)
+                        && of_keys().all(|(at, (key, encoder))| {
+                            of_keys().all(|(other_at, (other, of_other))| {
+                                if spread {
+                                    at == other_at || encoder != of_other
+                                } else {
+                                    key != other || encoder == of_other
+                                }
+                            })
                         })
                 } else {
                     here == *recorded
@@ -1093,7 +1156,7 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
 /// names' order, so a copied row is its sheet's row under one renaming: the
 /// pair index's rule for a copied row holds these rows to that too.
 pub const INLINE: &str = r#"{
-  "recorded_from": "ac4b6ec576dd12a6ee36f8a3f09285d0d926c52f",
+  "recorded_from": "2142b16e83d8fff75dd16c478bb460a24dbb2ed4",
   "policy": "encode_pair",
   "rows": [
     {
