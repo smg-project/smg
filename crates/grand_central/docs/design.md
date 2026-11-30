@@ -1786,14 +1786,26 @@ scorer and under another picker.
    one worker, and one turn of the list is passed over.
 
    Classic takes one turn too where its pass finds nobody over a whole list that holds a worker.
-   Over a list that something narrowed, a route's rule or a retry, it steps no list. Where a
-   worker came free behind that pass it takes a second step of its list, and the engine's request
-   takes the turn handed back.
+   Over a list that a wire or a route's rule narrowed it steps no list. A retry's list is whole
+   where no untried worker is available and neither a wire nor a rule narrowed it: classic steps
+   it once there, and the engine's retry takes no turn. Where a worker came free behind that
+   pass it takes a second step of its list, and the engine's request takes the turn handed back.
 
-   The route's rule can refuse the worker picked and take another of the list (section 8.2).
-   The call then decides again among the workers the rule takes. Under round robin they take
-   turns by a rotation of their own. Over a run of such requests each takes an even share, as
-   each does under classic.
+   A request can state a route's rule (section 8.2). Under a picker that takes turns the rule
+   of a request that names no worker is asked of every worker of the list ahead of the pick.
+   Where it refuses a worker and takes another, the request takes the full path among the
+   workers it takes. They take turns by a rotation of their own, and the request takes no turn
+   of the whole list, as under classic.
+
+   Where the rule refuses no worker, the request takes the road a request with no rule takes,
+   and the list's turn. The rule is asked of its pick all the same. Under a picker that keeps
+   no order the rule is asked of the worker picked. Where it refuses that worker, the call
+   decides again among the workers the rule takes.
+
+   The picker's word is read by the request's model alone. A model whose first binding states
+   a fact of the request (section 3.1) has no one profile, so the rule of its request is asked
+   of its decision's targets under any picker. A turn the rule refuses there goes to the next
+   target (section 14).
 2. If no stage of the document needs lease events, that is all. No request is built, no clock is
    read, no lease exists, and the host owes the engine nothing more. Where the session table alone
    takes them, that is all too once the worker picked reads ready a second time: the table is
@@ -2724,7 +2736,9 @@ refuses is left out like one that is not ready.
 
 Behind the first decision of a single request or of a pair none of whose targets holds, whether the rule refused them
 or they were not ready, a rule the request states is asked of every worker of the list once, ready or not, and the later
-decisions are held to the workers it takes. A pair's rule is asked of each of its two lists, among
+decisions are held to the workers it takes. A single request that was held ahead of its first
+decision (a picker that takes turns, section 5.6) keeps those workers, and its rule is not asked
+of the list a second time. A pair's rule is asked of each of its two lists, among
 the places its host states for that side, and its later decisions are held to the workers it takes
 on each.
 
@@ -2893,7 +2907,9 @@ its lists by the route's filter ahead of every judgment of a worker (the `admitt
 
 A single request's
 later decision is given what the call has left of the request's budget, and a request with none
-left when a decision is due is shed under `budget`. A pair's decisions are each given the whole
+left when a decision is due is shed under `budget`. Where a call holds its request to its rule's
+workers ahead of the first decision, the budget is counted from that hold, and the first decision
+is given what is left. A pair's decisions are each given the whole
 budget.
 
 One answer of a pair stands open there under rule 6. In it the engine's answer is of another kind
@@ -3255,7 +3271,13 @@ Two things keep the short path of section 5.6 as cheap as it is today. The route
 of the one picked worker. It is asked of a whole list only behind a decision that leaves its call
 no placement. That is one none of whose picks can be sent to, or an encode request's whose encoder
 cannot be. So is the first of a pair's or of an encode request's that sheds the request for its
-pair, in the three cases the text above names.
+pair, in the three cases the text above names. A picker that takes turns is the
+exception. Under it the rule of a single request that names no worker is asked of its whole list
+ahead of the first decision, but for a model whose first binding states a fact of the request
+(section 5.6). A rule that refuses a worker and takes another then costs its
+request the full path, among the workers it takes. A rule that takes none sheds the request
+ahead of a decision, under the rule's name. Where no worker of the list meets the request's
+demands, its first decision refuses it instead, by its own word.
 
 A rule that is the same for every request of a route belongs to the list itself. And a plain
 request touches neither the load snapshot nor the
@@ -4522,19 +4544,19 @@ classic code gave. A *recorder* is an ignored test beside classic's own code tha
 writes the sheet. The sheets are in `crates/grand_central/tests/classic/sheets/`. A crate
 test replays each line through the crate and compares.
 
-On main: 22 sheets, 567 lines.
+On main: 23 sheets, 575 lines.
 
 | | Sheets | Lines |
 |---|---|---|
-| replayed and passing | 21 | 562 |
+| replayed and passing | 22 | 570 |
 | recorded, replayed by nothing (`constraint_decider`) | 1 | 5 |
-| replayed through the engine (`InProcess`) | **8**, and 31 lines of `prefix_hash` | **195** |
+| replayed through the engine (`InProcess`) | **9**, and 31 lines of `prefix_hash` | **203** |
 | replayed lines held to an answer of the crate's own, not classic's | | 6 |
 
-A replay of all eighteen decision sheets through `InProcess` over worker objects is in work and not on main yet. On main eight sheets and 31 lines of `prefix_hash` replay through it. The eight are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (66 lines), `pair_named` (23 lines), `pair_sticky` (25 lines) and `sticky_families` (14 lines).
+A replay of all nineteen decision sheets through `InProcess` over worker objects is in work and not on main yet. On main nine sheets and 31 lines of `prefix_hash` replay through it. The nine are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (66 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines) and `ruled_turns` (8 lines).
 
 The replay in work was run locally on 2026-11-22, on main (`096c0f5ea`), over the 408 lines that
-recorded a decision then. They are 397 of the 493 lines that point 1 below counts today, and the 11
+recorded a decision then. They are 397 of the 501 lines that point 1 below counts today, and the 11
 of a rank sheet that has left with its rule. The engine answers 286 as classic recorded and 28
 differently, and 94 cannot be asked yet.
 
@@ -4545,11 +4567,11 @@ the ring) lose lines, so the replay can fail.
 
 Five things follow, and they are the first work of section 16.
 
-1. **Only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families` and 31 lines of `prefix_hash` (195 lines) go through the engine** in main's own tests. The other replays of a decision sheet
+1. **Only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns` and 31 lines of `prefix_hash` (203 lines) go through the engine** in main's own tests. The other replays of a decision sheet
    call the decision function over hand-built candidates.
 
-   Eighteen sheets
-   (493 lines) record a decision, and each has to replay through `InProcess` over worker
+   Nineteen sheets
+   (501 lines) record a decision, and each has to replay through `InProcess` over worker
    objects. The other four (74 lines: `overload` 25, `pair_index` 23, `minimum_tokens` 18,
    `sticky_rank` 8) record an answer of the host.
 
@@ -4718,8 +4740,8 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The ten presets and the conversion from routing settings | **[built]** | |
 | A worker's `policy` label names its model's policy | **[partly]** | section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and the engine's table of the labels puts the document in force, a document put in force keeps the stages of a profile that did not change, the trees the engine is lent are made where a label's document first reads sent prefixes, and each labelled model runs a profile of its own; open: the differences from classic that section 3.3 names |
 | The stage interfaces and a builder's own stages | **[built]** | |
-| The engine over worker lists (`InProcess`) | **[partly]** | refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state; of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky` and `sticky_families` (164), and 31 lines of `prefix_hash`, replay through it |
-| `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine | **[partly]** | no sheet over a healthy pool for four of them. Under `round-robin` a whole decision hands a turn that its route's rule refuses to the next target that it can send to. A decision names four targets at most. A worker past them is reached only by a later decision of the call, held to the workers the rule takes. Classic and the short path turn a rotation of the workers the rule takes. So the worker behind a refused one takes that worker's share too |
+| The engine over worker lists (`InProcess`) | **[partly]** | refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state; of the recorded lines only the three hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families` and `ruled_turns` (172), and 31 lines of `prefix_hash`, replay through it |
+| `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine | **[partly]** | no sheet over a healthy pool for three of them: `round_robin`'s turns, of single requests with a route's rule and with none, replay as recorded (`ruled_turns`, 8 lines). Under `round-robin` a pair's or an encode request's rule is asked of the prefills and the decodes its first decision names. That decision takes a turn of each whole list, and a decode behind a refused one takes that decode's share too. Classic narrows both lists by the rule first. A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either: 600 such requests go 0, 400 and 200 over three workers with the first refused |
 | `cache_aware` on that engine | **[partly]** | a single request whose maker names its entry by token ids (`RequestMaker::token_key`) can be decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it. A single request of token ids under a model whose index of cache events holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events. Under a profile that reads sent prefixes, and no stage of which reads the index's holders, it can be decided in a lent token tree beside that index. Under a tree index the engine's own record is read by no single request that is named its rows. Such a request, where no tree decides it and the index does not name it, is named no holder. A pair's side can still read that record, with its three faults, and so can a single decision that is handed its column whole. A request its host holds as text can be decided the same way in a lent string tree (`RequestMaker::text_key`), with or without an index of cache events. The gateway lends its string trees, and names the entry by classic's own key. This row describes an index of the kind `tree`; section 4.5 speaks of the kind `hash`, under which a single request of token ids can be decided inside a placement map its host lends |
 | `consistent_hashing`, `prefix_hash` on that engine | **[partly]** | placed on the ring the host lends (decision 3): through `place` the plain ring at the place the engine reads with the request's keys, and `prefix_hash` at the places the host's ring answers for the request's heads, where it answers for a head; that both are classic's is proven at stage 3; a host that lends none is placed on the crate's ring, which may be another worker than classic's |
 | `manual` and sticky sessions on that engine | **[partly]** | the sheets of `manual` and of the sticky override's single requests (`sticky_override`) replay through the decision function, not through the engine; the override's sheet of pairs (`pair_sticky`) replays through the engine's one call for a host in process, under the document the routing settings give for each line: all 25 lines as recorded, the 2 of a pair with one side under `consistent_hashing` on a ring the replay lends from the line's own answers; the override's sheet of one key's single request, token count and pair in a gateway of many routers (`sticky_families`) replays through the same call, under the document the settings give such a gateway: all 14 of its lines as recorded; the three lines of a request with items under the override (`encode_pair`) replay through that call too, under the document the settings give for the line's three policies: each pair as recorded, a kept pair past the loads that would move it |
@@ -5111,12 +5133,12 @@ turns the request away.
 
 *Needed for:* rule 6 (section 1), for `round_robin` where several threads decide.
 
-Classic's round robin takes one step of its list's counter at every pick
+Classic's round robin takes one step of its list's counter at every pick over the whole list
 (`model_gateway/src/policies/round_robin.rs`). Requests decided on any threads then take the list's
 workers in one order. Where every worker can take a request, the picks of two workers differ by one
 at most.
 
-The engine's round robin takes one step of its list's counter at every pick too
+The engine's round robin takes one step of its list's counter at every pick over the whole list too
 (`policies/round_robin.rs`), so requests decided on any threads take the list's workers in one
 order as well, one after the other as the list holds them. The two start a list at workers of
 their own: classic starts its first list at that list's first worker, the engine starts each list
@@ -5141,7 +5163,7 @@ for each run that is not played out.
 | Option | Cost |
 |---|---|
 | (a) A thread takes a list's turns in runs. | Where several threads decide, the order of the picks differs from classic's: requests decided together can share a worker while another has none, and the even share is bounded as above and not exact. |
-| (b) Every pick takes one step of the counter, as classic does. | From their own starts the two agree, with two exceptions. One is a request that no worker can take (above). One is a request under a route's rule (section 14's row of `round_robin`). Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
+| (b) Every pick takes one step of the counter, as classic does. | From their own starts the two agree, with four known exceptions. One is a request that no worker can take (above). One is a retry with no untried worker available, whose list neither a wire nor a rule narrowed: classic steps its whole list once, and the engine's retry takes no turn (section 5.6). One is a pair or an encode request under a route's rule (section 14's row of `round_robin`). One is a set of workers that two roads reach. A ruled request's workers turn one rotation, and the same workers behind a plain request's refused turn another, where classic turns one for both. Each is even. Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
 
 **Recorded, not decided.** (b) is on main. The maintainer's answer is open.
 
@@ -5315,7 +5337,7 @@ The crate first (rule 7). Each stage ends with a test, and the next does not sta
 | 4 | **The controller on the one engine** (section 10.2); the old engine is deleted. | The controller's own tests pass on `InProcess`; the store-backed engine is gone; each line of the four host sheets (section 13.1) is answered. The end in full follows the table. |
 | 5 | **A gateway under a controller** (section 11). | A cluster run: gateways under a controller beside classic, with the controller stopped and started under load. |
 
-**Stage 1's end.** Every line of the 18 sheets that record a decision (493 of section 13.1's 567)
+**Stage 1's end.** Every line of the 19 sheets that record a decision (501 of section 13.1's 575)
 replays through the kept engine over worker objects. Each difference from classic is fixed or
 accepted as a named difference. Under decision 3 (a) the 16 `prefix_hash` lines that measure a
 key's tokens or a spread of prompts replay there with no ring lent, and their proof for a gateway

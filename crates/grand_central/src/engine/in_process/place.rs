@@ -38,7 +38,12 @@
 //! that states a rule are held to the workers the rule takes
 //! ([`hold_to_rule`]): those of a single request's list, and those of each
 //! of a pair's two, whatever kept its targets from being sent to, and
-//! where a pair's first decision shed the request as saturated. The
+//! where a pair's first decision shed the request as saturated. Under a
+//! picker that takes turns, a single request whose rule refuses a worker
+//! of its list and takes another is held so ahead of its first decision,
+//! but for one exception named there ([`ruled`]): its
+//! turn goes among the workers the rule takes, and it takes no turn of
+//! the whole list. The
 //! caller is answered a [`Placement`], which it keeps with the request, or
 //! the reason there is none ([`Unplaced`]).
 //!
@@ -346,8 +351,15 @@ pub struct PlaceRequest<'a> {
     /// unbounded. A single request's first decision is given all of it,
     /// and each later one what its call has left: the call reads the
     /// clock once ahead of its first decision, for a request that states
-    /// a budget and for no other. Each decision of a pair is given all of
-    /// it, and each of an encode request.
+    /// a budget and for no other. Under a picker that takes turns, where
+    /// the call asks the rule of a single request that names no worker
+    /// of its list ahead of that decision ([`Self::admits`]), the clock
+    /// is read ahead of those calls, and the first decision is given what
+    /// they left. A later decision is given the budget less the time
+    /// since that read, the time of a pick's rule call among it. The
+    /// rule's calls for a request that names its worker come ahead of
+    /// the read. Each decision of a pair is given all of it, and each of
+    /// an encode request.
     pub budget_micros: u32,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
@@ -409,8 +421,9 @@ pub struct PlaceRequest<'a> {
     pub ring: Option<&'a dyn LentRing>,
     /// The route's own rule for a worker its request may be sent to, and
     /// `None` for a route that has none. It is asked of the workers the
-    /// engine picked: a request whose first pick it admits pays one call
-    /// of it, and a pair's request one for each of its two workers. A
+    /// engine picked: under a picker that keeps no order, a request whose
+    /// first pick it admits pays one call of it, and a pair's request one
+    /// for each of its two workers. A
     /// request whose decision stores where its prompt went, in a tree or
     /// a placement map its caller lends ([`Prompt::entry`]) or in the
     /// record of sent prefixes a `cache_aware` profile keeps, has the rule
@@ -432,7 +445,28 @@ pub struct PlaceRequest<'a> {
     /// in any state. No request is sent to a worker it refuses when it is
     /// asked of that worker as a pick, whatever it said of the worker
     /// before. A rule that holds for every request of a route belongs to
-    /// the list its caller hands. For a single request that names its
+    /// the list its caller hands.
+    ///
+    /// Under a profile whose picker takes turns
+    /// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), the
+    /// rule of a single request that names no worker is asked of every
+    /// worker of its list ahead of the call's first decision, on the
+    /// request's wire or off it, and of its pick behind that. Where it
+    /// refuses a worker and takes another, every decision of the call is
+    /// held to the workers it takes: the request's turn goes among them,
+    /// and it takes no turn of the whole list. Where it takes every
+    /// worker, the request takes its list's turn, and the rule is asked
+    /// of the list a second time behind a first decision none of whose
+    /// picks can be sent to. Where it takes none, the request is shed
+    /// ahead of a decision, under the rule's name. A request whose
+    /// demands no worker of the list meets is the exception: its first
+    /// decision refuses it by its own word, as it refuses one with no
+    /// rule. The time those calls take is counted in the request's
+    /// budget ([`Self::budget_micros`]). A request of a model whose first
+    /// binding asks a fact of the request is not held so, whatever its
+    /// picker: its rule is asked of its picks.
+    ///
+    /// For a single request that names its
     /// worker ([`InProcess::place`]) it is asked ahead of the call's
     /// decision too, of each available worker the request's number counts.
     /// For a pair that names its worker it is asked there too, in each
@@ -541,8 +575,8 @@ pub(super) struct Made<'r, 'a> {
     /// beside it ([`pair`]).
     lists: &'r WorkerLists<'r>,
     /// The places of a single request's list the decision is held to: the
-    /// workers the route's rule takes, for an ask behind the decision that
-    /// had the rule asked of the list ([`Call::admitted`]). `None`: every
+    /// workers the route's rule takes, where the call holds them
+    /// ([`Call::admitted`]). `None`: every
     /// place, and for a pair, whose places stand beside its lent lists.
     places: Option<&'r [u32]>,
     /// The time left for the decision, in microseconds: the request's own
@@ -1964,16 +1998,22 @@ pub(super) fn give_up(
 /// request that
 /// states no rule keeps no places: its later asks are made over its lists
 /// whole. A rule that panics here leaves no lease behind. Out of line: a
-/// request whose first decision takes a target runs none of it.
+/// request whose first decision takes a target runs none of it. A single
+/// request under a picker that takes turns is held ahead of its first
+/// ask ([`hold_ahead`]): where that hold kept places, this one finds them
+/// and asks nothing. Where it kept none and a decision named a worker,
+/// the rule took every worker then, and this hold asks it of the list a
+/// second time.
 ///
 /// A worker that is not ready is asked too. A rule that takes no worker
 /// is so told from a rule whose workers are not ready: the first is the
 /// rule's own answer, and the second is the decision's, by the filter
 /// that left nobody.
 ///
-/// The rule's workers are found behind the call's first ask that takes
-/// no target, so the two asks the call has left are made among them
-/// ([`ASKS`]).
+/// Here the rule's workers are found behind the call's first ask that
+/// takes no target, so the two asks the call has left are made among
+/// them ([`ASKS`]). A call held ahead of its first ask makes all three
+/// among them ([`hold_ahead`]).
 ///
 /// # Errors
 ///
@@ -2009,15 +2049,113 @@ fn hold_to_rule(
             .collect(),
     };
     if places.is_empty() {
-        return Err(Unplaced::Shed {
-            reason: ShedReason::NoEndpoints,
-            emptied_by: ADMITS,
-            retry_after_secs: 1,
-            side: None,
-        });
+        return Err(shed_under_admits());
     }
     *held = Some(places);
     Ok(())
+}
+
+/// The shed of a request whose route's rule takes no worker of its list:
+/// with no endpoint, under `admits`.
+const fn shed_under_admits() -> Unplaced {
+    Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: ADMITS,
+        retry_after_secs: 1,
+        side: None,
+    }
+}
+
+/// [`hold_to_rule`] ahead of a single request's first ask ([`ruled`]):
+/// the places of `list` whose worker the request's rule takes, kept in
+/// `held` where the rule refuses a worker of the list. The rule is asked
+/// of every worker, ready or not, in the list's order, each once. A rule
+/// that takes every worker keeps no places and allocates nothing: its
+/// request takes its list's turn, as one with no rule does, and the rule
+/// is asked of its pick. A rule that refuses a worker and takes another
+/// has its places kept in a list of their own, filled as the rule
+/// answers. A list of no worker has none to refuse: its request goes on
+/// to a decision.
+///
+/// # Errors
+///
+/// What [`taken_by_none`] answers for a request whose rule takes no
+/// worker of a list that holds one: its shed under the rule's name, or a
+/// fault of the read of the list's records.
+fn hold_ahead(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+    held: &mut Option<Vec<u32>>,
+) -> Result<(), Unplaced> {
+    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
+    let mut asked = (0..).zip(&list.workers[..]);
+    // The first place the rule refuses: every place ahead of it is one
+    // the rule took.
+    let Some((refused, _)) = asked.by_ref().find(|(_, worker)| !takes(worker)) else {
+        return Ok(());
+    };
+    let behind = asked.filter_map(|(place, worker)| takes(worker).then_some(place));
+    let places: Vec<u32> = (0..refused).chain(behind).collect();
+    if places.is_empty() {
+        return taken_by_none(engine, request, list);
+    }
+    *held = Some(places);
+    Ok(())
+}
+
+/// The answer of [`hold_ahead`] for a request whose rule takes no worker
+/// of a list that holds one: its shed ahead of a decision, under the
+/// rule's name, as [`hold_to_rule`] answers it. The request is asked no
+/// decision. So a list lent with a fault, which a decision would report,
+/// is not reported for a request that states no demand: no record of the
+/// list is read for it. For one that states a demand the records are
+/// read, and their fault is reported (below).
+///
+/// A request whose hard demands no worker of the list meets is the
+/// exception, and is not shed here. A host's rule is its whole test of a
+/// worker, so it refuses every worker for such a request, and the cause
+/// is the demand: the request goes on to its first decision, which
+/// refuses it by its own word, as it refuses one with no rule. The
+/// demands are judged by the decision's own judgement, over the list
+/// whole
+/// ([`PoolRecords::meeting`](crate::engine::records::PoolRecords::meeting)):
+/// a single request's list is held to them as they are stated. A request
+/// that states none reads no record. Neither road reaches a pick, so the
+/// request takes no turn.
+///
+/// The read may be the list's first, and so the fill of its cell: it
+/// stands under the engine's catch, as a decision's does. Out of line: a
+/// request whose rule takes a worker runs none of it.
+///
+/// # Errors
+///
+/// The shed under the rule's name ([`shed_under_admits`]). A fault
+/// ([`DecisionRefused::Faulted`]), counted as a decision's is, where the
+/// read of the list's records panicked.
+#[cold]
+#[inline(never)]
+fn taken_by_none(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+) -> Result<(), Unplaced> {
+    let demands = request.demands;
+    if !demands.is_none() {
+        let spec = &engine.document.spec;
+        let none_meets = engine
+            .caught(|| {
+                let records = engine.members_of(list).records(spec, &engine.clock);
+                let mut meeting = Vec::new();
+                let unmet = records.meeting(demands, None, &mut meeting);
+                Ok(unmet.is_some() && meeting.is_empty())
+            })
+            .map_err(Unplaced::Refused)?;
+        if none_meets {
+            return Ok(());
+        }
+    }
+    Err(shed_under_admits())
 }
 
 /// The asks of one call: the first, and two more that leave out the
@@ -2111,15 +2249,19 @@ pub(super) struct Call {
     /// three asks of four do.
     alone: Cell<bool>,
     /// The places of the list whose worker the route's rule takes
-    /// ([`PlaceRequest::admits`]), ascending, each once, from the first
+    /// ([`PlaceRequest::admits`]), ascending, each once: from the first
     /// decision none of whose targets could be sent to
-    /// ([`hold_to_rule`]). The call's later asks are held to them
-    /// ([`Constraints::places`]). `None` ahead of that decision, and for a
+    /// ([`hold_to_rule`]), or from ahead of the first ask, as below. The
+    /// call's asks behind them are held to them
+    /// ([`Constraints::places`]). `None` until then, and for a
     /// request with no rule. For a request that names its worker they are
     /// that worker's one place, from ahead of the call's first ask
-    /// ([`target`]), and the rule is not asked of the list again. A single
-    /// request's alone: the places of a pair's two lists stand beside its
-    /// later asks ([`pair`]).
+    /// ([`target`]), and the rule is not asked of the list again. Under a
+    /// picker that takes turns they stand from ahead of the first ask too,
+    /// where the rule refuses a worker of the list and takes another
+    /// ([`hold_ahead`]). A
+    /// single request's alone: the places of a pair's two lists stand
+    /// beside its later asks ([`pair`]).
     admitted: Option<Vec<u32>>,
     /// Whether the call's requests are made with no routing value and no
     /// client's value: a request that names its worker over a list none of
@@ -2149,16 +2291,29 @@ pub(super) struct Call {
     /// its prefill under every document, as a pair held on both sides
     /// does: a decode asked again would count no number.
     named_decode: Option<u32>,
-    /// The instant of the call's first ask, for a request that states a
-    /// budget: the budget is counted from it ([`Call::left`]). `None` for
-    /// a request that states no budget: no clock is read for its budget.
+    /// The instant of the call's first ask, or of the hold ahead of it
+    /// ([`Call::begin`]), for a request that states a budget: the budget
+    /// is counted from it ([`Call::left`]). `None` for a request that
+    /// states no budget: no clock is read for its budget.
     began: Option<Instant>,
 }
 
 impl Call {
+    /// Starts the count of the request's budget ahead of the call's first
+    /// decision, for what the call does ahead of it: a rule asked of the
+    /// list there spends the request's time ([`hold_ahead`]). The first
+    /// decision is then given what is left ([`Self::left`]). No clock is
+    /// read for a request that states no budget.
+    fn begin(&mut self, request: &PlaceRequest<'_>) {
+        if request.budget_micros != 0 && self.began.is_none() {
+            self.began = Some(Instant::now());
+        }
+    }
+
     /// What the call's next decision is given of the request's budget, in
     /// microseconds: all of it for the first decision, whose instant is
-    /// kept, and the budget less the time since for a later one. A
+    /// kept, and the budget less the time since that instant for a later
+    /// one, and for a first one behind a hold ([`Self::begin`]). A
     /// request that states no budget (`0`) is given none, and no clock is
     /// read for its budget.
     ///
@@ -2266,7 +2421,13 @@ fn raise(
 /// ([`Call::missed`]), and the call's next ask answers ([`Call::again`]).
 /// The later asks of a request that states a rule are held to the
 /// workers the rule takes ([`hold_to_rule`]).
-fn single<'a>(
+///
+/// `RULE` says whether the request may state a rule. The call's first
+/// ask of a request that states none is the instance that asks no rule
+/// ([`single`]): such a request pays no test for a rule at its pick or
+/// at a target of its walk. A walk that takes no target tests once
+/// whether a rule is stated ([`hold_to_rule`]), in both instances.
+fn ask<'a, const RULE: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: Option<LentList<'_>>,
@@ -2302,13 +2463,13 @@ fn single<'a>(
                     .is_none_or(|rows| rows.ids()[pick.place as usize] == worker_id(&**worker)),
                 "a caller of `place` states no worker id of its own"
             );
-            if !admitted(request, worker.as_ref()) {
+            if RULE && !admitted(request, worker.as_ref()) {
                 let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
                 call.missed.push(id);
                 // The pick read the worker ready, and a place holds no
                 // decision: the rule is asked of the list at once.
                 hold_to_rule(request, list, None, &mut call.admitted)?;
-                return call.again(|call| single(engine, request, list, call));
+                return call.again(|call| ask::<RULE>(engine, request, list, call));
             }
             let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(pick.profile));
             placement.routing_key = made.key();
@@ -2326,7 +2487,15 @@ fn single<'a>(
                 let worker = at(target.position);
                 // The lookup's answer stands for a target it asked.
                 let sendable = sent.answer(target.position).unwrap_or_else(|| {
-                    worker.is_some_and(|worker| sendable(request, worker.as_ref()))
+                    worker.is_some_and(|worker| {
+                        // A request with no rule is sent to a worker that
+                        // is ready.
+                        if RULE {
+                            sendable(request, worker.as_ref())
+                        } else {
+                            ready(worker.as_ref())
+                        }
+                    })
                 });
                 match worker {
                     Some(worker) if sendable => Ok((Arc::clone(worker), None)),
@@ -2345,12 +2514,79 @@ fn single<'a>(
                     // The walk gave the decision up: a rule is asked of
                     // the list while the call holds none.
                     hold_to_rule(request, list, None, &mut call.admitted)?;
-                    call.again(|call| single(engine, request, list, call))
+                    call.again(|call| ask::<RULE>(engine, request, list, call))
                 }
                 Err(unplaced) => Err(unplaced),
             }
         }
     }
+}
+
+/// The first ask of a call for a single request over `list` ([`ask`]),
+/// behind one test of whether the request states a route's rule
+/// ([`PlaceRequest::admits`]). A request that states none is asked by the
+/// instance that asks no rule: this test stands in place of the one its
+/// pick ran, and of the one each ready target of its walk ran. One that
+/// states a rule opens its call out of line ([`ruled`]).
+fn single<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: Option<LentList<'_>>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    if request.admits.is_some() {
+        return ruled(engine, request, list, call);
+    }
+    ask::<false>(engine, request, list, call)
+}
+
+/// The first ask of a call for a single request that states a route's
+/// rule ([`PlaceRequest::admits`]): [`ask`], behind the hold of a picker
+/// that takes turns.
+///
+/// Under a profile whose picker takes turns
+/// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), the
+/// rule is asked of every worker of the list ahead of the call's first
+/// ask ([`hold_ahead`]). Where it refuses one and takes another, every
+/// ask of the call is held to the workers it takes: the request's turn
+/// goes among them, by their own rotation, and it takes no turn of the
+/// whole list. A turn of the list is a request's that may be sent to
+/// every worker of it. Where the rule takes every worker, the request
+/// takes the list's turn, as one with no rule does. Where it takes none,
+/// the request is shed there, or left to the decision that refuses it
+/// for a demand no worker meets ([`taken_by_none`]). Under a picker that
+/// keeps no order the rule is asked of a decision's targets in their
+/// order, and of the list where none of them can be sent to
+/// ([`hold_to_rule`]). So it is, whatever its picker, for a request of a
+/// model whose first binding asks a fact of the request: the picker's
+/// word is read by the model alone, and no one profile is such a
+/// model's.
+///
+/// A call that holds places already keeps them: a request that names its
+/// worker is held to that worker's one place ([`target`]). A request with
+/// no list lent has no worker to ask the rule of.
+///
+/// The hold is none of the call's asks ([`ASKS`]), and its time is the
+/// request's: the count of the budget starts ahead of it
+/// ([`Call::begin`]). The rule is asked of a pick all the same, and its
+/// answer there decides.
+///
+/// Out of line: a request with no rule runs none of it.
+#[inline(never)]
+fn ruled<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: Option<LentList<'_>>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    if let Some(list) = list {
+        let spec = engine.document.spec.engine();
+        if call.admitted.is_none() && spec.turns_for(request.model, request.phase()) {
+            call.begin(request);
+            hold_ahead(engine, request, list, &mut call.admitted)?;
+        }
+    }
+    ask::<true>(engine, request, list, call)
 }
 
 impl InProcess {
@@ -2374,7 +2610,9 @@ impl InProcess {
     /// remains), three decisions a call. A first decision that names one
     /// worker alone, the first a routing key reaches on its ring, is none
     /// of the three: three follow it. The first is given the request's
-    /// whole budget ([`PlaceRequest::budget_micros`]), and each later one
+    /// whole budget ([`PlaceRequest::budget_micros`]), less the time of a
+    /// rule that a picker that takes turns had asked of the list ahead
+    /// of it, and each later one
     /// what the call has left of it: a request none of whose budget is
     /// left when a decision is due is shed ([`ShedReason::Deadline`],
     /// under `budget`). Once the excluded workers and the tried ones cover
@@ -2382,9 +2620,13 @@ impl InProcess {
     /// an excluded worker again.
     ///
     /// A worker the rule refuses is left out like one that is not ready.
-    /// The rule is asked of a decision's picks first: a request whose
-    /// first pick it admits pays one call of it, inside the decision where
-    /// that stores the prompt for a worker. Behind the first decision
+    /// Under a picker that keeps no order the rule is asked of a
+    /// decision's picks first: a request whose first pick it admits pays
+    /// one call of it, inside the decision where that stores the prompt
+    /// for a worker. Under a picker that takes turns a single request's
+    /// rule is asked of its whole list first, but for the one exception
+    /// the rule's own doc names ([`PlaceRequest::admits`]). Behind the
+    /// first decision
     /// none of whose picks can be sent to, whether the rule refused them
     /// or they were not ready, it is given up and the rule is asked of
     /// every worker of the list, ready or not, once a call: of a single

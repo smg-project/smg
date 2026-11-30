@@ -54,7 +54,9 @@
 //! A cell the engine picks alone for finds its binding once a list: a
 //! timed decision that keeps that pick looks no binding up. A call that
 //! decides again looks one up, as under `--entry place_held` where the
-//! rule refuses the first pick.
+//! rule refuses the first pick. So does a call that states a rule under
+//! a document one of whose pickers takes turns: it reads its own
+//! picker's word by its binding.
 //! A single request's cell alone takes the switch, and a run under an
 //! `N` over 0 says `N` on its row.
 //! `--runtimes N` has the host state a

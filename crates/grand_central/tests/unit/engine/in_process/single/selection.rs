@@ -133,6 +133,26 @@ fn a_request_no_worker_can_take_takes_one_turn_of_its_list() {
     }
 }
 
+/// A turn whose worker the pick refuses is not handed back where the pass
+/// behind the pick keeps a worker: the request is placed, and it keeps the
+/// one turn it took of its list. Over three workers with the second not
+/// ready, six plain requests go to the two others, and the list's word
+/// moves once a request.
+#[test]
+fn a_turn_the_pass_answers_is_not_handed_back() {
+    let engine = preset("round_robin");
+    let list = pool(3);
+    list[1].set_status(WorkerStatus::NotReady);
+    let members = PublishedList::new(Arc::clone(&list));
+    let asks = Asks::of(request(), Some(&members));
+    let word = &engine.members_of(members.lent()).rotation.0;
+    let first = word.load(Ordering::Relaxed);
+    let places: Vec<u32> = (0..6).map(|_| placed(&engine, &asks).place).collect();
+    assert!(places.iter().all(|&place| place != 1), "{places:?}");
+    let turns = word.load(Ordering::Relaxed) - first;
+    assert_eq!(turns, 6, "a turn a request: {places:?}");
+}
+
 /// A turn is handed back where one was taken, and nowhere else. Under a
 /// picker that takes no turns, `random` and `passthrough`, a request that
 /// no worker of its list can take leaves the list's word where it stood.

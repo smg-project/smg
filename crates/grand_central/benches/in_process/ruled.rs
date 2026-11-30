@@ -12,7 +12,8 @@
 //! decides again among the workers it takes. What that costs a request is
 //! this entry's count less the `place` entry's. A first decision that
 //! names the rule's workers is taken at once, and asks the rule of no
-//! list.
+//! list. A single request under a picker that takes turns is the
+//! exception: its rule is asked of its list ahead of its first decision.
 //!
 //! A single request's cell, a pair's and an encode request's take both
 //! entries. An encode request's rule is its pair's: it is asked of the
