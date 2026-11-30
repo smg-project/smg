@@ -1826,11 +1826,11 @@ async fn a_decode_call_that_does_not_leave_keeps_the_decode_chosen() {
 }
 
 /// The session that takes a decode call's frame is the one asked whether
-/// its controller may predate the call's word. A session of protocol 1
-/// that takes over between the first half and its wait is sent nothing:
-/// the link reads its protocol under the lock that queues the frame. No
-/// lease is issued there, and the decode stands chosen. The link answers
-/// any caller's frame that names a lease the same.
+/// its controller may predate the call's word. A session welcomed below
+/// protocol 2 that takes over between the first half and its wait is sent
+/// nothing: the link reads its protocol under the lock that queues the
+/// frame. No lease is issued there, and the decode stands chosen. The link
+/// answers any caller's frame that names a lease the same.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_takes_over_ahead_of_the_wait_is_sent_no_decode_call() {
     use crate::service::client::{DecisionUnavailable as Unavailable, Error};
@@ -1866,6 +1866,26 @@ async fn a_session_that_takes_over_ahead_of_the_wait_is_sent_no_decode_call() {
         ),
         "{refused:?}"
     );
+}
+
+/// A session that ends under a decode call gives the side up, though its
+/// frame never left. The link answers such an end as it answers one that
+/// cut a frame's answer, behind which an issue may stand: the call cannot
+/// tell the two apart.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_ends_under_a_decode_call_gives_the_side_up() {
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let mut placement = chosen(&pair, &mut peer, &request).await;
+    // The frame is written, and the session ends ahead of its queueing.
+    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    peer.end_session().await;
+    let asked = ask.await;
+    let untaken = Err(Unplaced::NoWorkers);
+    assert_eq!(placement.decode_placed(asked, &request), untaken);
+    assert!(!placement.decode_chosen(), "the side is given up");
 }
 
 /// A decode call's answer is its own placement's. Another placement
