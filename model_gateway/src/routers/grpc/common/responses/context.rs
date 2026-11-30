@@ -1,6 +1,6 @@
 //! Shared context for /v1/responses endpoint handlers
 //!
-//! This context is used by both regular and harmony response implementations.
+//! This context is used by the Responses implementation of the regular pipeline.
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use crate::routers::{
 
 /// Context for /v1/responses endpoint
 ///
-/// Used by both regular and harmony implementations.
+/// Used by the regular implementation.
 /// All fields are Arc/shared references, so cloning this context is cheap.
 #[derive(Clone)]
 pub(crate) struct ResponsesContext {

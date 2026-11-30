@@ -53,7 +53,7 @@ another smg build. The fingerprint is also what makes ``datasets.map``
 recompute after a template or tokenizer file changes.
 
 Not reproduced: media content (SMG expands each image, video or audio item
-into model-specific tokens), gpt-oss models (SMG renders them with Harmony),
+into model-specific tokens), gpt-oss models (refused: not rendered yet),
 and dates from templates that call ``strftime_now``, which writes the local
 time at the render, as in serving (the same ``llm-tokenizer`` code). Where
 ``SOURCE_DATE_EPOCH`` (whole seconds since the Unix epoch) is set when the

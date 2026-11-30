@@ -1,5 +1,5 @@
-//! Shared driver for Responses tests that send scripted Harmony turns through
-//! the server-tool loop in plain and streamed forms.
+//! Shared driver for Responses tests that send scripted turns of the `gpt_oss`
+//! table through the server-tool loop in plain and streamed forms.
 
 use std::{
     sync::{
@@ -11,7 +11,7 @@ use std::{
 
 use axum::{body::to_bytes, http::StatusCode};
 use futures::stream;
-use openai_harmony::{load_harmony_encoding, HarmonyEncodingName};
+use llm_tokenizer::{traits::Tokenizer, TokenizerRegistry};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use serde_json::{json, Value};
 use smg::{
@@ -24,6 +24,7 @@ use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
 use smg_test_harness::{
     engine_answers::{TokenSpeedAnswers, TokenSpeedGenerateStream},
     grpc_harness::serve_engine,
+    scripted_tokenizer::ScriptedTokenizer,
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 use tokio::time::timeout;
@@ -32,7 +33,7 @@ use ts::generate_response::Response as GenResp;
 
 use crate::common;
 
-/// The name selects the Harmony pipeline.
+/// The name marks the model for the reader's `gpt_oss` table.
 const MODEL: &str = "gpt-oss-loop-usage-model";
 
 pub(super) const ANSWER: &str = "<|channel|>final<|message|>The answer after the search<|return|>";
@@ -54,30 +55,68 @@ pub(super) struct Turn {
     pub(super) end: End,
 }
 
-/// The token ids of each Harmony text, its special tokens included.
-#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+/// The scripted tokenizer decodes its vocabulary from this id on.
+const FIRST_ID: u32 = 100;
+
+/// The format's markers, one token each, as a vocabulary of the format holds them.
+const MARKERS: [&str; 7] = [
+    "<|start|>",
+    "<|end|>",
+    "<|message|>",
+    "<|channel|>",
+    "<|constrain|>",
+    "<|return|>",
+    "<|call|>",
+];
+
+/// The tokens a generation of the format stops on. The vocabulary reports them as its
+/// end-of-sequence tokens, so the gateway ends a turn's text at the first and hides it.
+const STOPS: [&str; 2] = ["<|return|>", "<|call|>"];
+
+/// The scripted vocabulary: the markers, then every ASCII character.
+fn vocabulary() -> Vec<String> {
+    MARKERS
+        .iter()
+        .map(|marker| (*marker).to_string())
+        .chain((0..128u8).map(|byte| char::from(byte).to_string()))
+        .collect()
+}
+
+/// The token ids of each text in the scripted vocabulary: a marker is one token and any other
+/// character is one token.
 pub(super) fn token_ids(texts: &[&str]) -> Vec<Vec<u32>> {
-    let texts: Vec<String> = texts.iter().map(|text| (*text).to_string()).collect();
-    // The encoding's loader may block, which a runtime thread must not.
-    std::thread::spawn(move || {
-        let encoding = load_harmony_encoding(HarmonyEncodingName::HarmonyGptOss).unwrap();
-        texts
-            .iter()
-            .map(|text| encoding.tokenizer().encode_with_special_tokens(text))
-            .collect()
-    })
-    .join()
-    .unwrap()
+    texts
+        .iter()
+        .map(|text| {
+            let mut ids = Vec::new();
+            let mut rest = *text;
+            while !rest.is_empty() {
+                let marker = MARKERS
+                    .iter()
+                    .zip(FIRST_ID..)
+                    .find_map(|(marker, id)| Some((id, rest.strip_prefix(*marker)?)));
+                let (id, behind) = marker.unwrap_or_else(|| {
+                    let mut characters = rest.chars();
+                    let first = characters.next().map_or(0, u32::from);
+                    assert!(first < 128, "the scripted vocabulary holds ASCII alone");
+                    (FIRST_ID + MARKERS.len() as u32 + first, characters.as_str())
+                });
+                ids.push(id);
+                rest = behind;
+            }
+            ids
+        })
+        .collect()
 }
 
 /// Answers its generations in order and counts them.
-struct HarmonyTurns {
+struct ScriptedTurns {
     turns: Vec<Turn>,
     generations: Arc<AtomicUsize>,
 }
 
 #[tonic::async_trait]
-impl TokenSpeedAnswers for HarmonyTurns {
+impl TokenSpeedAnswers for ScriptedTurns {
     async fn generate(
         &self,
         request: Request<ts::GenerateRequest>,
@@ -158,7 +197,7 @@ pub(super) async fn serve_with_input(turns: &[Turn], stream: bool, input: Value)
         .unwrap();
     let generations = Arc::new(AtomicUsize::new(0));
     let port = serve_engine(
-        HarmonyTurns {
+        ScriptedTurns {
             turns: turns.to_vec(),
             generations: Arc::clone(&generations),
         }
@@ -188,7 +227,19 @@ pub(super) async fn serve_with_input(turns: &[Turn], stream: bool, input: Value)
         .max_payload_size(1024 * 1024)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    let context = common::create_test_context_with_mock_tokenizer(config, MODEL).await;
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(ScriptedTokenizer::from_chunks(vocabulary()).with_eos_tokens(&STOPS));
+    tokenizers
+        .load(
+            "tokenizer-id",
+            MODEL,
+            "test",
+            || async move { Ok(tokenizer) },
+        )
+        .await
+        .unwrap();
+    let context = common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
     context.worker_registry.register(worker).unwrap();
     let router = RouterFactory::create_router(&context).await.unwrap();
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));

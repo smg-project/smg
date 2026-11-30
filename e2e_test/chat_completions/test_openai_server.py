@@ -494,7 +494,7 @@ class TestChatCompletionGptOss(TestChatCompletion):
     def test_regex(self, model, api_client):
         pass
 
-    @pytest.mark.skip(reason="gpt-oss Harmony pipeline doesn't implement continue_final_message")
+    @pytest.mark.skip(reason="continue_final_message is not verified for gpt-oss models")
     def test_response_prefill(self, model, api_client):
         pass
 

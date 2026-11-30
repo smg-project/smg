@@ -103,8 +103,7 @@ impl SamplingDefaultsMask {
             }),
             // Transcription builds its mask from the synthesized chat request
             // via `from_chat_request`, not this path.
-            RequestType::Responses(_)
-            | RequestType::Embedding(_)
+            RequestType::Embedding(_)
             | RequestType::Classify(_)
             | RequestType::Decisions(_)
             | RequestType::Transcription { .. } => None,

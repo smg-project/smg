@@ -57,6 +57,13 @@ impl ScriptedTokenizer {
         self
     }
 
+    /// Treat the chunks equal to one of `stops` as EOS tokens and no chunk as special: a
+    /// vocabulary whose markers stay in the decoded text while its stop tokens end a turn.
+    pub fn with_eos_tokens(mut self, stops: &[&str]) -> Self {
+        self.eos_ids = self.ids_where(|chunk| stops.contains(&chunk));
+        self
+    }
+
     /// Report `template` from `response_template()`.
     pub fn with_response_template(mut self, template: serde_json::Value) -> Self {
         self.response_template = Some(template);

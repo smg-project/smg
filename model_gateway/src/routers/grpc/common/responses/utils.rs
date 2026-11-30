@@ -80,10 +80,9 @@ pub(crate) fn cut_call<'a>(
 /// read on the calls' function-shaped arguments) leaves the response incomplete with no stated
 /// reason; `cancelled` is the gateway's own finish for a stream stopped before its end (the
 /// client left a stored stream), `cancelled` with no reason. Every
-/// builder of a Responses object reads its status here: the non-streaming conversions,
-/// regular and Harmony, the stored object of a regular streamed turn, and the emitter for its
-/// terminal event and stored object under the finish it holds, whether chat chunks or a
-/// Harmony stream gave it.
+/// builder of a Responses object reads its status here: the non-streaming conversion,
+/// the stored object of a regular streamed turn, and the emitter for its
+/// terminal event and stored object under the finish it holds.
 pub(crate) fn response_status(
     finish_reason: Option<&str>,
     cut_call: bool,
@@ -114,15 +113,6 @@ pub(crate) fn tool_call_limit(max_tool_calls: Option<usize>) -> usize {
 /// `tool_call_limit`) less them.
 pub(crate) fn tool_call_allowance(max_tool_calls: Option<usize>, executed: usize) -> usize {
     tool_call_limit(max_tool_calls).saturating_sub(executed)
-}
-
-/// Whether a Harmony loop generation is past the loop's safety net. The call
-/// limit (see `tool_call_limit`) already bounds the loop, since every turn
-/// that continues it runs at least one server call, so the net allows that
-/// many generations plus the one that answers on the last result; the final
-/// turn after the request's cap is always the last generation and is exempt.
-pub(crate) fn iteration_exceeds_safety_limit(iteration_count: usize, final_turn: bool) -> bool {
-    iteration_count > DEFAULT_MAX_ITERATIONS + 1 && !final_turn
 }
 
 /// Adds one model call's usage to a response's total. Usage is per model
@@ -616,7 +606,7 @@ pub(crate) fn stored_foreground(request: &ResponsesRequest) -> bool {
 /// response has nothing to fail: those answer `Ok`.
 ///
 /// Common helper function to avoid duplication across sync and streaming paths
-/// in both harmony and regular responses implementations. The record is
+/// of the Responses implementation. The record is
 /// scoped to the caller's `tenant`.
 pub(crate) async fn persist_response_if_needed(
     conversation_storage: Arc<dyn ConversationStorage>,

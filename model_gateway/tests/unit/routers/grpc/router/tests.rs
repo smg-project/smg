@@ -179,7 +179,6 @@ fn pipelines_of(router: &GrpcRouter) -> Vec<&RequestPipeline> {
         Some(&router.pipeline),
         Some(&router.messages_pipeline),
         Some(&router.completion_pipeline),
-        router.harmony_pipeline.as_ref(),
         router.embedding_pipeline.as_ref(),
         router.classify_pipeline.as_ref(),
         router.decisions_pipeline.as_ref(),
@@ -1274,77 +1273,6 @@ async fn epd_router_501s_responses_and_cancel() {
     assert_eq!(cancel.status(), StatusCode::NOT_IMPLEMENTED);
 }
 
-/// The router keeps its pick of the chat pipeline: in the regular mode a model whose worker's
-/// card marks the Harmony family by an architecture, a model type or a part of its id goes to
-/// the Harmony pipeline, a model with no worker by its name alone, and every other model to the
-/// regular pipeline; the EPD mode builds no Harmony pipeline, so every chat request takes its
-/// one chat pipeline.
-#[tokio::test]
-async fn the_chat_pipeline_is_picked_by_what_the_cards_of_a_models_workers_say() {
-    fn chat(model: &str) -> Arc<ChatCompletionRequest> {
-        Arc::new(
-            serde_json::from_value(
-                json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
-            )
-            .expect("a chat request"),
-        )
-    }
-    let ctx = grpc_ctx(regular_routing_mode()).await;
-    for (at, card) in [
-        ModelCard::new("openai/gpt-oss-20b"),
-        ModelCard::new("by-architecture").with_architectures(vec!["GptOssForCausalLM".to_string()]),
-        ModelCard::new("by-model-type").with_hf_model_type("gpt_oss"),
-        ModelCard::new("plain"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let worker = BasicWorkerBuilder::new(format!("grpc://worker-{at}:30000"))
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .model(card)
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build();
-        ctx.worker_registry
-            .register(Arc::new(worker))
-            .expect("register worker");
-    }
-    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
-    let harmony = router
-        .harmony_pipeline
-        .as_ref()
-        .expect("the regular mode builds the Harmony pipeline");
-    let takes_harmony = |model: &str| {
-        let Ok((_, _, pipeline)) = router.chat_request_for_pipeline(chat(model), model) else {
-            panic!("the chat request of {model} is refused");
-        };
-        std::ptr::eq(pipeline, harmony)
-    };
-    for model in [
-        "openai/gpt-oss-20b",
-        "by-architecture",
-        "by-model-type",
-        "acme/GPT-OSS-tune",
-    ] {
-        assert!(takes_harmony(model), "{model}");
-    }
-    for model in ["plain", "acme/unregistered"] {
-        assert!(!takes_harmony(model), "{model}");
-    }
-
-    let ctx = grpc_ctx(epd_routing_mode()).await;
-    let router = GrpcRouter::new(&ctx, Mode::EncodePrefillDecode).expect("epd router");
-    assert!(router.harmony_pipeline.is_none());
-    let model = "openai/gpt-oss-20b";
-    let Ok((_, _, pipeline)) = router.chat_request_for_pipeline(chat(model), model) else {
-        panic!("the chat request of {model} is refused");
-    };
-    assert!(std::ptr::eq(pipeline, &router.pipeline));
-}
-
 /// A Responses request addressed to an alias must reach the Responses
 /// layer under the canonical model ID. That layer builds its SSE events
 /// and tool-call responses from this request rather than from the pipeline
@@ -2198,7 +2126,7 @@ fn max_tokens_zero_records_the_requests_media_and_count_tokens_does_not() {
 /// A streamed regular Responses request persists from a task of its own (the
 /// stream's transform), where the middleware's storage-context task-local is
 /// gone: the route hands this request's context on in the `ResponsesContext`,
-/// as the Harmony and the background routes do, and every write of the
+/// as the background route does, and every write of the
 /// persist reaches the store under it. A hook on the stores reads the context
 /// each operation ran under.
 #[tokio::test]
@@ -2333,12 +2261,13 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
     let router = with_request_context(scope, async { GrpcRouter::new(&ctx, Mode::Regular) })
         .await
         .expect("regular router");
-    for context in [&router.responses_context, &router.harmony_responses_context] {
-        let context = context.as_ref().expect("a responses context");
-        assert!(
-            context.request_context.is_none(),
-            "the router stored a construction-time storage context: {:?}",
-            context.request_context
-        );
-    }
+    let context = router
+        .responses_context
+        .as_ref()
+        .expect("a responses context");
+    assert!(
+        context.request_context.is_none(),
+        "the router stored a construction-time storage context: {:?}",
+        context.request_context
+    );
 }

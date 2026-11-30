@@ -28,7 +28,7 @@ use crate::{
                 check_names, labels_select_nothing, read_over_by_the_mark,
                 set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias,
             },
-            utils::{ModelNames, Names},
+            utils::{ModelNames, Names, ParserResolver},
             zmq_client::zmq_handshake_address,
         },
     },
@@ -364,8 +364,11 @@ fn registry_reads_over_the_flags(
 /// (`regular::symphony::names::read_over_by_the_mark`): a name of the worker's card or a flag of
 /// the gateway that is set and does not select that table is not asked for the model. The
 /// registration says so: `Some(message)` naming the model, the table and each name not asked, the
-/// worker's own at every worker that carries them and the gateway's flags, which every model
-/// shares, while no worker of the model is registered. `None` for a card that marks no table,
+/// worker's own at every worker that carries them and, at the registration that brings the
+/// model's first mark, the names its registered workers carry and the gateway's flags, which
+/// every model shares. The model's mark is the walk's: the card in hand or the card of a
+/// registered worker of the model (`ParserResolver::card_names_among`). `None` for a model no
+/// card marks,
 /// names that select the marked table, no name at all, an HTTP worker and the legacy parser
 /// choice.
 fn mark_reads_over_the_names(
@@ -380,7 +383,11 @@ fn mark_reads_over_the_names(
         return None;
     }
     let labels = card_names(card);
-    let table = labels.table?;
+    // The model's mark is the walk's: the card in hand, or the card of a registered worker of
+    // the model, whose names the walk offers too.
+    let registered = registry.get_by_model(&card.id);
+    let kept = ParserResolver::card_names_among(&registered, &card.id);
+    let table = labels.table.or(kept.table)?;
     let set = |names: &Names, tool: &str, reasoning: &str| {
         [
             (tool, names.tool.as_deref()),
@@ -398,7 +405,16 @@ fn mark_reads_over_the_names(
             "the worker's reasoning_parser",
         ));
     }
-    if read_over_by_the_mark(flags, table) && registry.get_by_model(&card.id).is_empty() {
+    // The registration that brings the model's first mark says what the model's requests stop
+    // asking from then on: the names its registered workers carry and the gateway's flags.
+    if kept.table.is_none() && read_over_by_the_mark(&kept, table) {
+        not_asked.extend(set(
+            &kept,
+            "a registered worker's tool_parser",
+            "a registered worker's reasoning_parser",
+        ));
+    }
+    if kept.table.is_none() && read_over_by_the_mark(flags, table) {
         not_asked.extend(set(
             flags,
             "the gateway's --tool-call-parser",

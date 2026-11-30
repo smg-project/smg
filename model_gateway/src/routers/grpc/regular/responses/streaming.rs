@@ -1131,7 +1131,7 @@ async fn execute_tool_loop_streaming_internal(
 
         // A fresh generation: no finish until its terminal chunk names one, so
         // the finish of an earlier turn of the request never reads for this
-        // one (as the Harmony loop does).
+        // one.
         emitter.set_finish_reason(None);
         // Convert chat stream to Responses API events while accumulating for tool call detection
         // Stream text naturally - it only appears on final iteration (tool iterations have empty content)

@@ -345,6 +345,68 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
     );
 }
 
+/// The model's mark is the walk's: the card in hand or the card of a registered worker of the
+/// model. A worker whose own card marks nothing is read by the table a registered worker's card
+/// marks, and the registration that brings the model's first mark says the flags and the names
+/// the registered workers carry.
+#[test]
+fn the_table_the_cards_mark_is_the_models_at_registration() {
+    let said = |card: &ModelCard, flags: &Names, registry: &WorkerRegistry| {
+        mark_reads_over_the_names(
+            card,
+            "grpc://b:1",
+            ParserChoice::Symphony,
+            ConnectionMode::Grpc,
+            flags,
+            registry,
+        )
+    };
+    let flags = Names {
+        table: None,
+        tool: Some("hermes".to_string()),
+        reasoning: None,
+    };
+    let mut unmarked = ModelCard::new("served");
+    unmarked.tool_parser = Some("passthrough".to_string());
+    let marked = ModelCard::new("served").with_hf_model_type("gpt_oss");
+
+    // An unmarked worker with a label registers first: nothing reads over its names yet.
+    let registry = WorkerRegistry::new();
+    assert_eq!(said(&unmarked, &flags, &registry), None);
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(unmarked.clone())
+                .build(),
+        ))
+        .expect("register");
+    // The worker whose card brings the model's first mark says the flags and the label of the
+    // worker already registered.
+    let first_mark = said(&marked, &flags, &registry).expect("the first mark is said");
+    assert!(
+        first_mark.contains("the gateway's --tool-call-parser 'hermes'")
+            && first_mark.contains("a registered worker's tool_parser 'passthrough'"),
+        "{first_mark}"
+    );
+
+    // A marked worker registers first and an unmarked worker with a label joins: its own names
+    // are said, the flags are not said again.
+    let registry = WorkerRegistry::new();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(marked.clone())
+                .build(),
+        ))
+        .expect("register");
+    let later = said(&unmarked, &flags, &registry).expect("the later worker's names are said");
+    assert!(
+        later.contains("the worker's tool_parser 'passthrough'")
+            && !later.contains("the gateway's"),
+        "{later}"
+    );
+}
+
 /// The table a worker's registration resolves is published by the registration step, once the
 /// worker is in the registry: under `--parser symphony` a gRPC worker of a model the registry
 /// knows resolves the registry's table in the check step, a registration the registration
