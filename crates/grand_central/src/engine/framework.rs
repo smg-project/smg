@@ -5118,8 +5118,14 @@ impl ShadowRows {
         let column = needs.get(shadow).is_some_and(|needs| needs.affinity);
         match (live.cap, by.cap) {
             // A shadow that reads the record in the column it is handed
-            // whole: the pool of a live profile that reads none keeps none.
-            (0, 0) if by.sent && !live.sent => Self::Apart,
+            // whole reads it as the pool keeps it, for the live profile.
+            // The pool of a live profile that reads none keeps none. The
+            // column of one that reads the record by another source is
+            // filled by that source: the record's count stands for other
+            // rows there.
+            (0, 0) if by.sent && (live.sent, live.sent_alone) != (true, by.sent_alone) => {
+                Self::Apart
+            }
             // Neither is named a row: both read the view as it is handed.
             (0, 0) => Self::Same,
             // The live profile alone is named rows. A shadow that reads
@@ -6032,6 +6038,17 @@ impl Marks {
     /// A scope to open, under the key's mark or under none.
     const fn scoped(self) -> bool {
         self.0 & (Self::SCOPED | Self::KEYED_SCOPE) != 0
+    }
+
+    /// These marks, with a scope to open where `other` holds one: the word
+    /// of a place a second profile may decide for
+    /// ([`Engine::with_canary_reads`]).
+    const fn with_scope_of(self, other: Self) -> Self {
+        if other.scoped() {
+            Self(self.0 | Self::SCOPED)
+        } else {
+            self
+        }
     }
 
     /// A stage that may refuse by a report of leases.
@@ -7704,7 +7721,8 @@ impl Engine {
     /// beside a side that shows its rows: for a decode decision of a model
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
-    /// pair. Written rows are the safe side.
+    /// pair. It carries the binding's canary profile too: a request of the
+    /// binding may be that profile's. Written rows are the safe side.
     ///
     /// The last word says whether that profile holds a stage that may
     /// refuse a request by a report of leases
@@ -7723,10 +7741,8 @@ impl Engine {
                 let needs = self.profile_needs[usize::from(index)]
                     .or(self.shadow_needs(&entry.binding, phase))
                     .or(session_needs(&entry.binding, phase));
-                let reads = (
-                    self.with_canary_needs(entry.canary.as_ref(), needs),
-                    self.marks[usize::from(index)],
-                );
+                let reads = (needs, self.marks[usize::from(index)]);
+                let reads = self.with_canary_reads(entry.canary.as_ref(), reads);
                 if entry.override_allowed {
                     self.with_every_profile(reads)
                 } else {

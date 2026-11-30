@@ -658,6 +658,7 @@ A `single` binding can name a second profile, as in `shadow: next`.
 - The same holds where both profiles are named such rows and their samples differ.
 - A pool keeps one warm-up rule and one sent-prefix record at most.
 - Behind a live profile that is named rows of its own, a shadow of another warm-up rule or another record is skipped and counted.
+- Where both profiles are handed their column whole, a shadow that reads sent prefixes is skipped and counted unless both read them by one `source`.
 - The engine reads this from the spec alone: the bindings' model patterns, phase lists and order.
 - One rule is a request's, inside a lent placement map under `hash`. Behind a request that reaches a boundary, the engine may ask the live profile's filters of a head's named holders, and pass a head they refuse.
 - A shadow that reads those rows runs only where the engine can tell its profile would be asked the same way. It can tell for two profiles that list the same built-in filters, in any order.
@@ -722,7 +723,12 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 
 - It reads the cached-block rows named for the binding's profile, or none. So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
 - It reads a hash ring only by the place the binding's profile states on it.
-- It uses native stages.
+- It can hold a plugin stage. A plugin that the canary's profile alone names is asked for the requests the canary decides and for no other. So its breaker and its counters are of those requests. It hears every lease's words, as every stage does.
+- A profile with a plugin stage is named no rows. Where a stage of it reads cached blocks, it is handed the column whole.
+- So beside a profile that is named rows it reads rows of its own, and the validator refuses it. A copy of `cache_aware`'s stages with one plugin stage cannot be a canary behind `cache_aware`.
+- A canary profile with a plugin stage and no stage that reads cached blocks is taken there. It decides without the rows named for the binding's profile.
+- The column's count of sent prefixes is filled by the binding's profile's `source`. So a canary profile that reads sent prefixes there is refused unless both profiles read them by one `source`.
+- In a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), a request is named its holders by its binding's own profile. So a canary profile that reads who holds a prompt is refused there behind a profile that reads none.
 
 **Not built yet.** The validator refuses each of these by its own path:
 
@@ -730,7 +736,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary under `pd-pair` or `epd`, or through the stock controller. |
-| `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage. |
+| `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own. |
 
 **Limits.**
 

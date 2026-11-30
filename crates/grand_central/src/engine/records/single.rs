@@ -298,9 +298,11 @@ fn decide_as<const ASKED: bool>(
 /// to the scratch here: a canary's decision is answered up to four
 /// targets.
 ///
-/// A standing veto stated beside the records stays beside them: a canary
-/// profile shows its rows to no plugin, and the crate's own stages read
-/// the mask.
+/// A standing veto stated beside the records is written into them where
+/// a profile of the binding shows its rows to a plugin, the canary's or
+/// the binding's own, as [`decide`] writes it ([`vetoes::written`]). A
+/// canary's decision under no veto asks one test of its constraints for
+/// it, and holds nothing else of the writer.
 pub(crate) fn decide_by_canary(
     engine: &Engine,
     pool: &PoolRecords,
@@ -310,7 +312,46 @@ pub(crate) fn decide_by_canary(
     cx: &Constraints<'_>,
 ) -> Decision {
     facts.now_micros = live.now_micros;
-    with_buffers(|buffers: &mut Buffers| {
+    if cx.stalled.is_empty() {
+        by_canary_as::<false>(engine, pool, workers, live, facts, cx)
+    } else {
+        by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
+    }
+}
+
+/// [`decide_by_canary`] under a standing veto stated beside the records.
+/// Cold and out of line: a canary's decision under no veto never comes
+/// here.
+#[cold]
+#[inline(never)]
+fn by_canary_under_a_veto(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    by_canary_as::<true>(engine, pool, workers, live, facts, cx)
+}
+
+/// The body of [`decide_by_canary`]. `VETOED` says the request stands
+/// under a veto, which is then written into the records
+/// ([`vetoes::written`]). The word is a parameter of the type: the
+/// decision under no veto holds no test of it, and no place for the
+/// constraints a written veto leaves.
+#[inline(always)]
+fn by_canary_as<const VETOED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    // The closure takes its captures by value, as [`decide`]'s does: a
+    // borrow of `cx` would be the address of this body's own copy of it.
+    with_buffers(move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
         }
@@ -319,6 +360,13 @@ pub(crate) fn decide_by_canary(
         if engine.turns_a_set() {
             buffers.scratch.whole(pool.whole_rows(rows));
         }
+        let written;
+        let cx = if VETOED {
+            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            &written
+        } else {
+            cx
+        };
         engine.decide_by_canary(facts, &pool_facts, rows, cx, &mut buffers.scratch)
     })
 }
