@@ -9591,6 +9591,82 @@ mod tests {
         assert_eq!(fallback_pick[0].worker.url(), healthy_enc.url());
     }
 
+    /// A policy with no load bound of its own keeps the provided bounded
+    /// pick of the policy trait, which answers its plain pick. The stage
+    /// asks the bounded pick in two places: once an item, and once a part
+    /// of the fan-out over lightly loaded encoders. Both place an item on
+    /// the worker the plain pick answers.
+    #[test]
+    fn a_policy_with_no_bound_of_its_own_places_encode_items_by_its_plain_pick() {
+        /// Answers the last worker of the list it is handed and keeps the
+        /// provided bounded pick.
+        #[derive(Debug)]
+        struct LastWorker;
+
+        impl LoadBalancingPolicy for LastWorker {
+            fn select_worker(
+                &self,
+                workers: &[Arc<dyn Worker>],
+                _info: &SelectWorkerInfo,
+            ) -> Option<usize> {
+                workers.len().checked_sub(1)
+            }
+
+            fn name(&self) -> &'static str {
+                "last_worker"
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let make = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let encoders = vec![
+            make("grpc://enc-0:30000"),
+            make("grpc://enc-1:30000"),
+            make("grpc://enc-2:30000"),
+        ];
+        let hashes = vec![vec![1; 32], vec![2; 32]];
+
+        // One pick an item over the whole list: both items land on the last
+        // encoder.
+        let per_item = assign_encode_workers(
+            &encoders,
+            &hashes,
+            "test-model",
+            &LastWorker,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        let picked: Vec<&str> = per_item.iter().map(|a| a.worker.url()).collect();
+        assert_eq!(picked, ["grpc://enc-2:30000", "grpc://enc-2:30000"]);
+
+        // The fan-out takes each picked encoder out of its candidates: the
+        // second item lands on the last encoder of what is left.
+        let fan_out = assign_prepared_encode_workers(
+            &encoders,
+            &hashes,
+            "test-model",
+            &LastWorker,
+            None,
+            false,
+        )
+        .unwrap();
+        let picked: Vec<&str> = fan_out.iter().map(|a| a.worker.url()).collect();
+        assert_eq!(picked, ["grpc://enc-2:30000", "grpc://enc-1:30000"]);
+    }
+
     /// EPD selects a compatible EC consumer even with mixed runtimes and
     /// connectors, by the classic policies and by Grand Central alike.
     #[test]
