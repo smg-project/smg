@@ -21,7 +21,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::Engine,
-        event::{Event, Events},
+        event::{Event, Events, MalformedReason},
         input::{EngineFinish, Input},
         json::PartialJson,
         parser::Parser,
@@ -261,6 +261,72 @@ mod tests {
                 json!([]),
             ),
         ]);
+    }
+
+    /// A dict that is no call says why by its reason, and leaves whole as one malformed text
+    /// either way. One that names its call and whose arguments nest past the bound was refused
+    /// for its arguments, the reason every table gives arguments that did not parse; a dict with
+    /// no name is a call without a name, its arguments as deep or not, and so is a dict that is
+    /// no literal.
+    #[test]
+    fn a_dict_that_is_no_call_says_why_by_its_reason() {
+        let lists = PartialJson::DEFAULT_MAX_DEPTH;
+        let deep = format!("{}{}", "[".repeat(lists), "]".repeat(lists));
+        let rows = [
+            (
+                format!("{{'name': 'ping', 'arguments': {{'n': {deep}}}}}"),
+                MalformedReason::InvalidArguments,
+            ),
+            (
+                format!("{{'arguments': {{'n': {deep}}}}}"),
+                MalformedReason::CallWithoutName,
+            ),
+            (
+                "{'arguments': {'n': 1}}".to_string(),
+                MalformedReason::CallWithoutName,
+            ),
+            (
+                "{'name': 'ping', 'arguments': {'n': ping}}".to_string(),
+                MalformedReason::CallWithoutName,
+            ),
+        ];
+        let read: Vec<_> = rows
+            .iter()
+            .map(|(dict, _)| {
+                let mut parser = Engine::new(sarashina(), Declared::default());
+                let mut out = Events::new();
+                let inputs = [
+                    Input::Prompt {
+                        token_ids: &[],
+                        text: "",
+                    },
+                    Input::Delta {
+                        token_ids: &[],
+                        text: dict,
+                        spans: &[],
+                    },
+                    Input::End {
+                        finish: EngineFinish::Stop,
+                    },
+                ];
+                for input in inputs {
+                    parser.feed(input, &mut out).expect("input");
+                }
+                out.into_owned()
+                    .drain()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        Event::Malformed { text, why } => Some((text.text.to_string(), why)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let expected: Vec<_> = rows
+            .iter()
+            .map(|(dict, why)| vec![(dict.clone(), *why)])
+            .collect();
+        assert_eq!(read, expected);
     }
 
     /// What the reader decides beyond those cases, one row each.
