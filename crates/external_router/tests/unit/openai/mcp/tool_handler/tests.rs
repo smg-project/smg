@@ -312,33 +312,37 @@ fn a_call_whose_deltas_were_read_keeps_them_at_its_closing_event() {
     assert_eq!(calls[0].arguments_buffer, STREAMED);
 }
 
+/// The three events of a streamed function call the cases of interleaved
+/// calls feed the handler: its item opened, a delta of its arguments, the
+/// event that ends them.
+fn added(index: usize, id: &str, call_id: &str) -> Value {
+    json!({
+        "type": "response.output_item.added", "output_index": index,
+        "item": {
+            "type": "function_call", "id": id, "call_id": call_id, "name": "lookup",
+            "arguments": ""
+        }
+    })
+}
+fn delta(index: usize, id: &str, text: &str) -> Value {
+    json!({
+        "type": "response.function_call_arguments.delta", "output_index": index,
+        "item_id": id, "delta": text
+    })
+}
+fn done(index: usize, id: &str, arguments: &str) -> Value {
+    json!({
+        "type": "response.function_call_arguments.done", "output_index": index,
+        "item_id": id, "arguments": arguments
+    })
+}
+
 /// An upstream may announce a second call and stream a part of its
 /// arguments before it closes the first. The first call's closing event
 /// hands over that call alone: the second stays pending with what was
 /// read, and its own closing event hands it over whole.
 #[test]
 fn a_call_still_streaming_stays_pending_at_another_calls_closing_event() {
-    fn added(index: usize, id: &str, call_id: &str) -> Value {
-        json!({
-            "type": "response.output_item.added", "output_index": index,
-            "item": {
-                "type": "function_call", "id": id, "call_id": call_id, "name": "lookup",
-                "arguments": ""
-            }
-        })
-    }
-    fn delta(index: usize, id: &str, text: &str) -> Value {
-        json!({
-            "type": "response.function_call_arguments.delta", "output_index": index,
-            "item_id": id, "delta": text
-        })
-    }
-    fn done(index: usize, id: &str, arguments: &str) -> Value {
-        json!({
-            "type": "response.function_call_arguments.done", "output_index": index,
-            "item_id": id, "arguments": arguments
-        })
-    }
     let mut handler = StreamingToolHandler::with_starting_index(0);
     handler.process_parsed(None, &added(0, "fc_1", "call_1"));
     handler.process_parsed(None, &delta(0, "fc_1", r#"{"q":1}"#));
@@ -371,6 +375,44 @@ fn a_call_still_streaming_stays_pending_at_another_calls_closing_event() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].call_id, "call_2");
     assert_eq!(calls[0].arguments_buffer, r#"{"q":2}"#);
+}
+
+/// An event that ends arguments and names no call cannot tell which call
+/// it closes: it ends every pending call, as each closing event did before
+/// one call was told from another.
+#[test]
+fn an_arguments_done_event_with_no_index_hands_over_every_pending_call() {
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    handler.process_parsed(None, &added(0, "fc_1", "call_1"));
+    handler.process_parsed(None, &delta(0, "fc_1", r#"{"q":1}"#));
+    handler.process_parsed(None, &added(1, "fc_2", "call_2"));
+    handler.process_parsed(None, &delta(1, "fc_2", r#"{"q":2}"#));
+
+    let unnamed = json!({"type": "response.function_call_arguments.done"});
+    let action = handler.process_parsed(None, &unnamed);
+    assert!(
+        matches!(action, StreamAction::ExecuteTools { .. }),
+        "{action:?}"
+    );
+    assert_eq!(handler.take_pending_calls().len(), 2);
+}
+
+/// A second closing event of a call the loop took already is not that
+/// unnamed event: it closes no other call. A call still streaming there
+/// stays pending until its own closing event.
+#[test]
+fn a_repeated_closing_event_of_a_taken_call_hands_over_no_call_still_streaming() {
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    handler.process_parsed(None, &added(0, "fc_1", "call_1"));
+    handler.process_parsed(None, &added(1, "fc_2", "call_2"));
+    handler.process_parsed(None, &delta(1, "fc_2", r#"{"q":"#));
+    handler.process_parsed(None, &done(0, "fc_1", r#"{"q":1}"#));
+    assert_eq!(handler.take_pending_calls().len(), 1);
+
+    let action = handler.process_parsed(None, &done(0, "fc_1", r#"{"q":1}"#));
+    assert!(matches!(action, StreamAction::Forward), "{action:?}");
+    assert!(handler.take_pending_calls().is_empty());
+    assert_eq!(handler.pending_calls[0].arguments_buffer, r#"{"q":"#);
 }
 
 /// A turn cut or stopped behind a hand-over closes every call it left

@@ -195,9 +195,11 @@ pub(crate) struct StreamingToolHandler {
     /// tool loop.
     native_passthrough_tool_call_indices: HashSet<usize>,
     /// Upstream output indices of the calls [`Self::take_pending_calls`]
-    /// handed to the tool loop. The loop writes each call's
-    /// `output_item.done` itself, so the upstream's own umbrella for such a
-    /// call, read when the relay goes on with the turn, is dropped.
+    /// handed to the tool loop to run and of those
+    /// [`Self::take_half_open_calls`] handed it to close as not executed.
+    /// The loop writes each call's `output_item.done` itself, so the
+    /// upstream's own umbrella for such a call, read when the relay goes on
+    /// with the turn, is dropped.
     dispatched_tool_call_indices: HashSet<usize>,
     /// The items other than function calls that the upstream opened behind
     /// a hand-over and whose closing event the client has not read, by
@@ -389,7 +391,7 @@ impl StreamingToolHandler {
                     // The closing item ends the arguments of its own call.
                     self.end_arguments(done_output_index);
                 }
-                if is_tool_call_done && belongs_to_pending_call && self.has_complete_calls() {
+                if is_tool_call_done && belongs_to_pending_call && self.has_closed_calls() {
                     // MCP-dispatch path (R6.7b): suppress the upstream
                     // umbrella event and kick the tool loop — it will emit
                     // its own `output_item.done` at the correct position,
@@ -651,7 +653,7 @@ impl StreamingToolHandler {
         }
 
         self.end_arguments(output_index);
-        if self.has_complete_calls() {
+        if self.has_closed_calls() {
             // Forward the triggering event — `function_call_arguments.done`
             // becomes `mcp_call_arguments.done` which is a sub-event
             // belonging BEFORE `response.<type>.completed` and therefore
@@ -745,15 +747,22 @@ impl StreamingToolHandler {
     }
 
     /// Notes that a closing event ended the arguments of the pending call
-    /// at its upstream index. An event that names no pending call cannot
-    /// tell which call it closes: it ends every pending call, the way
-    /// each closing event did before one call was told from another.
+    /// at its upstream index. An event that names no call the handler has
+    /// seen cannot tell which call it closes: it ends every pending call,
+    /// the way each closing event did before one call was told from
+    /// another. A second closing event of a call the loop took already
+    /// closes no other call.
     fn end_arguments(&mut self, output_index: Option<usize>) {
         let named = output_index.and_then(|index| {
             self.pending_calls
                 .iter()
                 .position(|call| call.output_index == index)
         });
+        if named.is_none()
+            && output_index.is_some_and(|index| self.dispatched_tool_call_indices.contains(&index))
+        {
+            return;
+        }
         for (position, call) in self.pending_calls.iter_mut().enumerate() {
             if named.is_none_or(|at| at == position) {
                 call.arguments_ended = true;
@@ -762,7 +771,7 @@ impl StreamingToolHandler {
     }
 
     /// Whether a pending call can go to the tool loop.
-    fn has_complete_calls(&self) -> bool {
+    fn has_closed_calls(&self) -> bool {
         self.pending_calls
             .iter()
             .any(FunctionCallInProgress::is_closed)

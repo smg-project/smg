@@ -1183,6 +1183,28 @@ const TWO_CALL_TURN: &str = "ask for two tools in one turn";
 /// event: the closing item alone carries the arguments.
 const NO_DELTA_TURN: &str = "close the call with no argument delta";
 
+/// A Responses request whose `instructions` hold this text makes the mock's
+/// streamed tool turn interleave two calls: the second call's item opens and
+/// its arguments begin before the first call closes, and the second call
+/// closes behind the first.
+const INTERLEAVED_TURN: &str = "interleave two calls in one turn";
+
+/// A Responses request whose `instructions` hold this text gets the
+/// interleaved turn with its second call left as it began: the turn ends in
+/// order, and no event ends that call's arguments or closes its item.
+const UNCLOSED_CALL_TURN: &str = "never close the second call";
+
+/// A Responses request whose `instructions` hold this text makes the mock's
+/// streamed tool turn close its two calls in the reverse of the order it
+/// opened them: the second call is streamed whole behind the first call's
+/// opened item, and the first call's arguments follow.
+const REVERSED_TURN: &str = "close the second call first";
+
+/// A Responses request whose `instructions` hold this text makes the mock's
+/// streamed tool turn open a second call behind its first call's closing
+/// item and never close it: the turn ends in order.
+const LATE_UNCLOSED_CALL_TURN: &str = "open a second call late and leave it open";
+
 fn instructions_hold(payload: &serde_json::Value, text: &str) -> bool {
     payload
         .get("instructions")
@@ -1191,13 +1213,27 @@ fn instructions_hold(payload: &serde_json::Value, text: &str) -> bool {
 }
 
 /// The second call of a two-call turn: its item opened at output index 1,
-/// its arguments, its item closed.
+/// its arguments in two deltas, its item closed. The two events that open
+/// the call stand first: an interleaved turn closes its first call between
+/// them and the rest.
 fn second_function_call_events() -> Vec<Result<Event, Infallible>> {
     let call_id = format!("call_{}", &Uuid::now_v7().simple().to_string()[..24]);
     let item_id = format!("fc_{}", Uuid::now_v7().simple());
     let arguments = "{\"query\":\"a second search\"}";
+    let (begun, rest) = arguments.split_at(arguments.len() / 2);
     let event = |name: &str, data: serde_json::Value| {
         Ok(Event::default().event(name).data(data.to_string()))
+    };
+    let delta = |part: &str| {
+        event(
+            "response.function_call_arguments.delta",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 1,
+                "item_id": item_id,
+                "delta": part
+            }),
+        )
     };
     vec![
         event(
@@ -1215,15 +1251,8 @@ fn second_function_call_events() -> Vec<Result<Event, Infallible>> {
                 }
             }),
         ),
-        event(
-            "response.function_call_arguments.delta",
-            json!({
-                "type": "response.function_call_arguments.delta",
-                "output_index": 1,
-                "item_id": item_id,
-                "delta": arguments
-            }),
-        ),
+        delta(begun),
+        delta(rest),
         event(
             "response.function_call_arguments.done",
             json!({
@@ -1485,6 +1514,31 @@ async fn responses_handler(
                 // Before `response.completed` and `[DONE]`.
                 let at = events.len() - 2;
                 events.splice(at..at, second_function_call_events());
+            }
+            let unclosed = instructions_hold(&payload, UNCLOSED_CALL_TURN);
+            if unclosed || instructions_hold(&payload, INTERLEAVED_TURN) {
+                let mut opening = second_function_call_events();
+                let closing = opening.split_off(2);
+                if !unclosed {
+                    // Before `response.completed` and `[DONE]`.
+                    let at = events.len() - 2;
+                    events.splice(at..at, closing);
+                }
+                // Behind the three events that open the response and the
+                // first call's item.
+                events.splice(3..3, opening);
+            }
+            if instructions_hold(&payload, REVERSED_TURN) {
+                // At the same place: the second call whole.
+                events.splice(3..3, second_function_call_events());
+            }
+            if instructions_hold(&payload, LATE_UNCLOSED_CALL_TURN) {
+                // Before `response.completed` and `[DONE]`: the two events
+                // that open the second call, and none that closes it.
+                let mut opening = second_function_call_events();
+                opening.truncate(2);
+                let at = events.len() - 2;
+                events.splice(at..at, opening);
             }
 
             let stream = stream::iter(events);

@@ -1319,7 +1319,24 @@ pub(super) fn handle_streaming_with_tool_interception(
                 }
 
                 // The stream's end: this turn has nothing more to hand over.
+                // Behind a call of it that ran, a call the upstream
+                // announced and never closed is closed as not executed, as
+                // a cut turn's is: no item the stream announced stays open.
                 if end == RelayEnd::Answered {
+                    if calls_ran
+                        && !skip_streaming_tool_calls(
+                            handler.take_half_open_calls(),
+                            NOT_EXECUTED_AT_STREAM_BREAK,
+                            &session,
+                            &format_registry,
+                            &tx,
+                            &mut state,
+                            &mut sequence_number,
+                        )
+                        .await
+                    {
+                        return;
+                    }
                     break;
                 }
                 // The turn was cut behind a call of it: the turn ends there.
