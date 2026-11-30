@@ -675,9 +675,14 @@ impl<'a> PairLists<'a> {
             // name, and are written at rest where the prefills' are.
             let mut decode_live = live.counted_under(decode_key);
             // Each side is asked by its draw where some binding's pair
-            // draws (one byte of the engine, asked first), the request
-            // states nothing beside its two lists and every row of a side
-            // pairs with every row of the other and is admitted. A retry
+            // draws (one byte of the engine, asked first) in this kind of
+            // decision over lists of a pair's floor (the engine's second
+            // word, one call), the request states nothing beside its two
+            // lists and every row of a side pairs with every row of the
+            // other and is admitted. A decision that does not rest under
+            // a document whose pairs draw at rest alone, and a pair under
+            // the floor, ask nothing more: neither pays the question that
+            // would refuse it. A retry
             // names the workers it tried on any list, with ranks or
             // without, and is decided whole. The admission is asked
             // behind the engine's own question and the lists' and ahead of
@@ -688,6 +693,9 @@ impl<'a> PairLists<'a> {
             // writes the records its draw asks about.
             let mut read = None;
             if spec.engine().pairs_drawn()
+                && spec
+                    .engine()
+                    .pairs_drawn_over(live.rests(), [prefill_records.len(), decode_records.len()])
                 && held.is_none()
                 && said.is_none()
                 && facts.tried.is_empty()

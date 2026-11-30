@@ -21,7 +21,9 @@
 //! Under `in-process`, `Engine::decide_pair_drawn` tries a pair's
 //! decision in which each side is asked by its draw.
 //! `Engine::pairs_drawn` says whether some binding's pair may be asked
-//! so, and `Engine::pair_drawn_for` whether the request's own may.
+//! so, `Engine::pairs_drawn_over` whether one may in a decision of its
+//! kind over lists of their sizes, and `Engine::pair_drawn_for` whether
+//! the request's own may.
 //!
 //! This module is a child of the framework's because these functions read
 //! private fields of the engine and call private functions of that module
@@ -861,6 +863,30 @@ impl Engine {
     #[cfg(feature = "in-process")]
     pub(crate) const fn pairs_drawn(&self) -> bool {
         self.pairs_drawn
+    }
+
+    /// Whether some binding's pair may be asked by its draws in this kind
+    /// of decision over lists of `rows`: what a pair's decision asks
+    /// second, behind [`Self::pairs_drawn`]. `rests` says that the
+    /// decision's records rest: a pair whose draws are their passes' is
+    /// asked there alone, and a pick of two's where they are read whole.
+    /// Each list holds a pair's one floor of rows ([`WRITTEN_PAIR_FROM`]).
+    ///
+    /// The question behind this word ([`Self::pair_drawn_for`]) answers
+    /// the same no by itself, but behind the request's tests, the pool's
+    /// facts and its binding's lookup. So a pair of a kind no binding
+    /// draws in pays none of that: under a document whose pairs draw at
+    /// rest alone, one with a worker that is not available. Nor does a
+    /// pair under the floor.
+    ///
+    /// Out of line: no value of it lives in the pair's own function,
+    /// which keeps a list's stamp loop in registers.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    pub(crate) fn pairs_drawn_over(&self, rests: bool, rows: [usize; 2]) -> bool {
+        self.pairs_drawn_in[usize::from(rests)]
+            && rows[0] >= WRITTEN_PAIR_FROM
+            && rows[1] >= WRITTEN_PAIR_FROM
     }
 
     /// Whether each side of a pair may be

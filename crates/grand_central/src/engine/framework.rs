@@ -5102,6 +5102,14 @@ pub struct Engine {
     /// at one load, before a pair's decision asks anything of its request.
     #[cfg(feature = "in-process")]
     pairs_drawn: bool,
+    /// [`Self::pairs_drawn`] of each kind of decision: first of one that
+    /// reads its records whole, where a pick of two's pair is asked, then
+    /// of one whose records rest, where a pair whose draws are their
+    /// passes' is. A pair's decision of a kind no binding draws in is
+    /// told so before it asks anything of its request
+    /// ([`Engine::pairs_drawn_over`]).
+    #[cfg(feature = "in-process")]
+    pairs_drawn_in: [bool; 2],
     /// Whether no stage of any profile and no sessions rule's assignment
     /// reads a count a worker object alone holds
     /// ([`Self::rows_stand_under`]): the document stands whole.
@@ -6666,7 +6674,7 @@ impl Engine {
         // binding here, once, so no decision asks. The binding itself keeps
         // the rule as the spec declared it.
         #[cfg(feature = "in-process")]
-        let mut pairs_drawn = false;
+        let mut pairs_drawn_in = [false; 2];
         #[cfg(feature = "in-process")]
         let mut some_stand = [false; 2];
         #[cfg(feature = "in-process")]
@@ -6774,7 +6782,11 @@ impl Engine {
                 };
                 #[cfg(feature = "in-process")]
                 {
-                    pairs_drawn |= pair_drawn != DrawnPair::No;
+                    match pair_drawn {
+                        DrawnPair::No => {}
+                        DrawnPair::Two => pairs_drawn_in[0] = true,
+                        DrawnPair::ItsPass => pairs_drawn_in[1] = true,
+                    }
                     // A pair's decision and an encode request's alone ask
                     // a binding its word: one of the single plan answers
                     // neither.
@@ -6829,7 +6841,9 @@ impl Engine {
             #[cfg(feature = "in-process")]
             written_least,
             #[cfg(feature = "in-process")]
-            pairs_drawn,
+            pairs_drawn: pairs_drawn_in[0] || pairs_drawn_in[1],
+            #[cfg(feature = "in-process")]
+            pairs_drawn_in,
             // Under a document that stands whole every binding does: no
             // decision asks one. Nor under one no binding of which stands.
             #[cfg(feature = "in-process")]

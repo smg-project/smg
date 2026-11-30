@@ -41,6 +41,13 @@ fn drawn_in(
     }
 }
 
+/// The engine's second word of a pair's draws over lists of `rows`
+/// ([`Engine::pairs_drawn_over`]): in a decision that reads its records
+/// whole, then in one whose records rest.
+fn second_word(engine: &Engine, rows: [usize; 2]) -> [bool; 2] {
+    [false, true].map(|rests| engine.pairs_drawn_over(rests, rows))
+}
+
 /// A host of `prefills` and `decodes` whose two sides pick of two.
 fn drawing(prefills: usize, decodes: usize) -> Host {
     let spec = presets("power_of_two", "power_of_two");
@@ -151,6 +158,12 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     // over records read whole, and a decision whose records rest is no
     // pick of two's.
     assert!(engine.pairs_drawn());
+    // The engine's second word, behind the byte: the decision's kind and
+    // the pair's floor. A decision whose records rest, and a list under
+    // the floor on either side, are told no before the request is asked.
+    assert_eq!(second_word(engine, [8, 8]), [true, false]);
+    assert_eq!(second_word(engine, [7, 8]), [false, false]);
+    assert_eq!(second_word(engine, [8, 7]), [false, false]);
     let asked = |facts: &RequestFacts<'_>, rows, rests| {
         drawn_in(engine, facts, &unsaid, rows, rests, &plain)
     };
@@ -166,6 +179,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     let three = PolicySpec::epd_presets("consistent_hashing", side, side).expect("the presets");
     let three = AppliedSpec::validate(&three).expect("a valid document");
     assert!(three.engine().pairs_drawn());
+    assert_eq!(second_word(three.engine(), [8, 8]), [true, false]);
     for (rows, drawn) in [([8, 8], true), ([7, 8], false), ([8, 7], false)] {
         let yes = drawn_in(three.engine(), &facts(), &unsaid, rows, false, &plain);
         assert_eq!(yes, drawn, "three sides over {rows:?}");
@@ -179,6 +193,16 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
         let spec = presets(prefill, decode);
         let engine = spec.engine();
         assert!(engine.pairs_drawn(), "{prefill} and {decode}");
+        // The second word says so of that kind alone: a decision that
+        // reads its records whole, with a worker that is not available,
+        // asks nothing more of such a document.
+        assert_eq!(
+            second_word(engine, [8, 8]),
+            [false, true],
+            "{prefill} and {decode}"
+        );
+        assert_eq!(second_word(engine, [7, 8]), [false, false]);
+        assert_eq!(second_word(engine, [8, 7]), [false, false]);
         for (rows, rests, asked) in [
             ([8, 8], true, true),
             ([8, 8], false, false),
@@ -197,6 +221,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     // no pick of two either, and the pair is decided whole at every size.
     let spec = presets("random", "power_of_two");
     assert!(!spec.engine().pairs_drawn());
+    assert_eq!(second_word(spec.engine(), [64, 64]), [false, false]);
     for (rows, rests) in [([8, 8], true), ([8, 16], false), ([16, 16], false)] {
         let drawn = drawn_in(spec.engine(), &facts(), &unsaid, rows, rests, &plain);
         assert!(!drawn, "random and a pick of two over {rows:?}");
@@ -232,6 +257,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
         let spec = AppliedSpec::validate(&ruled).expect("a valid document");
         let engine = spec.engine();
         assert_eq!(engine.pairs_drawn(), kinds[1], "{assignment:?}");
+        assert_eq!(second_word(engine, [8, 8]), kinds, "{assignment:?}");
         let asked =
             [false, true].map(|rests| drawn_in(engine, &facts(), &unsaid, [8, 8], rests, &plain));
         assert_eq!(asked, kinds, "{assignment:?}");
@@ -275,6 +301,10 @@ fn each_binding_is_asked_by_its_draws_in_its_own_kind_of_decision() {
         let spec = AppliedSpec::validate(&document).expect("a valid document");
         let engine = spec.engine();
         assert!(engine.pairs_drawn(), "{mine}");
+        // A document of both kinds: the second word says yes in either
+        // kind of decision, and the question of the request's own binding
+        // answers behind it.
+        assert_eq!(second_word(engine, [16, 16]), [true, true], "{mine}");
         let asked = |facts: &RequestFacts<'_>, rows, rests| {
             drawn_in(engine, facts, &unsaid, rows, rests, &plain)
         };
