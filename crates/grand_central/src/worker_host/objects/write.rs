@@ -11,9 +11,11 @@
 //! So the object a write leaves stands when the write returns.
 //! No row of the store's table is read at the head of a write: every
 //! writer of a row holds the turn, so the object states the row.
-//! The store is handed the row a write takes out too, as it was read back:
-//! a removal's row, and the old life a key's next life replaces. The log
-//! is told from it, in the status the table holds.
+//! The store is handed the row before every change over a standing row
+//! too ([`Objects::row_before`]): the row a change in place is laid over,
+//! a removal's row, and the old life a key's next life replaces. It reads
+//! that row in its own row's place. The log is told a row a write takes
+//! out from it, in the status the table holds.
 //!
 //! The store is told first, and the registry is written behind its yes.
 //! A row's object is built ahead of the store's word and put behind it:
@@ -148,14 +150,13 @@ impl<G: Generation> Objects<G> {
         term: Option<u64>,
     ) -> Option<MembershipChange> {
         let _turn = self.turn.lock();
-        let mut standing = self.row_under(&facts.key);
+        let standing = self.row_under(&facts.key);
         let seen = standing.as_ref().map(|row| row.revision);
         let (change, row) = WorkerRow::laid_over(facts, standing.as_ref(), maker, Instant::now());
-        // A key's next life takes the standing row out: the store is
-        // handed that row, as it was read back here.
-        let replaced = matches!(change, MembershipChange::Replaced { .. });
-        let left = standing.as_mut().filter(|_| replaced);
-        self.lay_decided(store, change, &row, seen, left, term)
+        // A change over the standing row, in place or a key's next life:
+        // the store is handed the row before it.
+        let mut before = standing.and_then(|standing| self.row_before(standing.id));
+        self.lay_decided(store, change, &row, seen, before.as_mut(), term)
     }
 
     /// Write `patch` over the row `id` where its object was built at
@@ -197,10 +198,11 @@ impl<G: Generation> Objects<G> {
         term: Option<u64>,
     ) -> Option<MembershipChange> {
         let mut row = self.guarded(id, revision)?;
+        let mut before = self.row_before(id);
         patch.laid_on(&mut row.facts);
         row.revision += 1;
         let change = MembershipChange::Relabelled { id };
-        self.lay_decided(store, change, &row, Some(revision), None, term)
+        self.lay_decided(store, change, &row, Some(revision), before.as_mut(), term)
     }
 
     /// Write the row of the object under `object` again where the KV
@@ -278,8 +280,11 @@ impl<G: Generation> Objects<G> {
         term: Option<u64>,
     ) -> Option<MembershipChange> {
         let _turn = self.turn.lock();
-        let mut row = self.guarded(id, revision)?;
-        self.take_decided(store, &mut row, term)
+        let mut before = self.row_before(id)?;
+        if before.revision != revision {
+            return None;
+        }
+        self.take_decided(store, &mut before, term)
     }
 
     /// The row `id` as its object and what stands beside it state it,
@@ -293,8 +298,10 @@ impl<G: Generation> Objects<G> {
     /// at the revision `seen` in the holder's turn: the row's object is
     /// built, the store is told, and the object is put in the registry. A
     /// change the store does not take builds an object nobody sees, and
-    /// nothing is laid. `left` is the row a key's next life takes out, as
-    /// it was read back: the store tells the log from it. `term` is the
+    /// nothing is laid. `before` is the row before the change, where one
+    /// stood ([`Self::row_before`]): the store reads the row a change in
+    /// place is laid over off it, and tells the log the old life a key's
+    /// next life takes out from it. `term` is the
     /// term the write is made under, where its caller names one: the
     /// store's journal takes the write, and the status told behind a
     /// change in place, only while the store leads it.
@@ -304,7 +311,7 @@ impl<G: Generation> Objects<G> {
         change: MembershipChange,
         row: &WorkerRow,
         seen: Option<u64>,
-        left: Option<&mut WorkerRow>,
+        before: Option<&mut WorkerRow>,
         term: Option<u64>,
     ) -> Option<MembershipChange> {
         let built = self.build(row);
@@ -315,7 +322,7 @@ impl<G: Generation> Objects<G> {
         if next_life {
             self.leaving.fetch_add(1, Release);
         }
-        let told = store.follow_objects(change, Some(row.clone()), seen, left, term);
+        let told = store.follow_objects(change, Some(row.clone()), seen, before, term);
         if told {
             self.put(row, built);
         }
@@ -346,19 +353,20 @@ impl<G: Generation> Objects<G> {
     /// yes the removal's second step runs: the object's end. Where a
     /// step unwinds and the store holds the row no more, the second
     /// step runs on the way out
-    /// ([`leave_whole`]). The store is handed `row`, and tells
+    /// ([`leave_whole`]). The store is handed `before`, the row the
+    /// removal takes out ([`Self::row_before`]), and tells
     /// the log from it, in the status the table holds. `term` is the term
     /// the removal is made under, where its caller names one: a removal
     /// the store refuses for that term is one it does not take.
     fn take_decided(
         &self,
         store: &MemoryStore,
-        row: &mut WorkerRow,
+        before: &mut WorkerRow,
         term: Option<u64>,
     ) -> Option<MembershipChange> {
-        let (id, seen) = (row.id, Some(row.revision));
+        let (id, seen) = (before.id, Some(before.revision));
         let change = MembershipChange::Removed { id };
-        let told = || store.follow_objects(change, None, seen, Some(&mut *row), term);
+        let told = || store.follow_objects(change, None, seen, Some(before), term);
         let behind = || self.end(id);
         leave_whole(store, &self.leaving, id, told, behind).then_some(change)
     }

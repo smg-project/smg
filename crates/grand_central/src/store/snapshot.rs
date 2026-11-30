@@ -690,15 +690,12 @@ impl StoreSnapshot {
 /// where the role moved, and the old list less the new where it did not.
 /// None where the worker left no model: a refresh, an offer that moved
 /// among the models it keeps, a model added. The names move out of the
-/// facts the write replaced, which end here: a write that takes no model
-/// off frees them whole ahead of its world and allocates nothing for the
-/// list.
-pub(super) fn left_models(old: WorkerFacts, new: &WorkerFacts) -> Vec<String> {
+/// facts the write replaced, which their writer handed and reads no more:
+/// a write that takes no model off allocates nothing for the list.
+pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
-    let mut models = old.models;
-    models
-        .extract_if(.., |model| moved || !new.models.contains(model))
-        .collect()
+    let left = |model: &mut String| moved || !new.models.contains(model);
+    old.models.extract_if(.., left).collect()
 }
 
 /// The write side of the world, behind one lock of the store: the
