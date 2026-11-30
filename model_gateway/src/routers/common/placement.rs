@@ -2088,11 +2088,12 @@ fn classic_pair(
     }
 }
 
-/// What membership alone refuses a pair by, as the classic pass names it
-/// ahead of its pairing ([`pair_pass`]): a role with no worker at all names
-/// itself, and two pools no prefill of which shares a KV transfer protocol
-/// with a decode name both. Stated here again for the engine's arm, so the
-/// classic pass stands as it did.
+/// What membership alone refuses a pair by: a role with no worker at all
+/// names itself, and two pools no prefill of which shares a KV transfer
+/// protocol with a decode name both. The classic pass asks here ahead of
+/// its pairing ([`pair_pass`]), and so does the engine's arm: the rule is
+/// written once. Laid into each caller, so the classic pass pays no call.
+#[inline(always)]
 fn unpairable(
     policies: &PolicyRegistry,
     model_id: &str,
@@ -2919,32 +2920,10 @@ fn pair_pass(
         PairMiss::NobodyOpen(Box::new(PairFailure { role, verdict }))
     };
 
-    // A role with no worker at all names itself before pairing is judged.
-    if pairs.prefill_pool.is_empty() {
-        debug!("No prefill workers");
-        return Err(fail(WorkerRole::Prefill, PlacementFailure::NoCandidates));
-    }
-    if pairs.decode_pool.is_empty() {
-        debug!("No decode workers");
-        return Err(fail(WorkerRole::Decode, PlacementFailure::NoCandidates));
-    }
-    if let Some(refusal) = &pairs.refusal {
-        warn!(
-            model_id,
-            mode = policies.pd_pairing_mode().as_str(),
-            mismatches = ?refusal.mismatches,
-            prefill = ?refusal.prefill,
-            decode = ?refusal.decode,
-            "No prefill/decode pair shares a KV transfer protocol"
-        );
-        return Err(fail(
-            WorkerRole::Decode,
-            PlacementFailure::NoCompatiblePair {
-                prefill: refusal.prefill.clone(),
-                decode: refusal.decode.clone(),
-                mismatches: refusal.mismatches.clone(),
-            },
-        ));
+    // A role with no worker at all names itself before pairing is judged,
+    // and so do two pools that share no transfer protocol.
+    if let Some(failure) = unpairable(policies, model_id, pairs) {
+        return Err(PairMiss::Final(failure));
     }
 
     // Live state: a prefill is open when it is available and so is one of
