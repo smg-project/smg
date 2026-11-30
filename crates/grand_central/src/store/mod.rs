@@ -68,8 +68,8 @@ pub use leases::{
 };
 #[cfg(feature = "controller")]
 pub(crate) use memory::DecodeIssue;
-pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats, Wake};
-pub use snapshot::{OutsideLists, StoreSnapshot, PUBLISH_WINDOW};
+pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats};
+pub use snapshot::StoreSnapshot;
 pub use workers::{
     identity, identity_of, token, HealthPolicy, MembershipChange, Overload, ProviderKey,
     ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,

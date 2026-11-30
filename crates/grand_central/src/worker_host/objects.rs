@@ -52,6 +52,8 @@ use super::{
     remainder::RowRemainder,
     steps::DISCOVERY,
 };
+#[cfg(feature = "controller")]
+use crate::document::spec::ViewLists;
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -1209,6 +1211,39 @@ impl Objects<Members> {
     )]
     pub(crate) fn reach<'a>(&self, generation: &'a Members, role: Role) -> &'a ListReach {
         generation.reach(role, |members| self.fixed_facts(members))
+    }
+
+    /// How many of the holder's rows name an engine family, and how many
+    /// a zone, that `lists` do not hold: `engines`, then `zones`. A family
+    /// is a row's runtime name as the holder reads it ([`runtime`]), so
+    /// the spellings it knows of one runtime are one family. Lists that
+    /// name no family and no zone leave no row outside them, and no row is
+    /// read under them.
+    ///
+    /// Counted where it is read, at a scrape: one walk of the rows under
+    /// the read lock of the holder's own table, with no turn taken and no
+    /// lock of the store. A writer of a row waits for the walk, and no
+    /// decision does.
+    #[cfg(feature = "controller")]
+    pub(crate) fn outside(&self, lists: &ViewLists) -> [u32; 2] {
+        let mut outside = [0_u32; 2];
+        if !lists.names_a_family_or_zone() {
+            return outside;
+        }
+        let names_a_family = lists.names_a_family();
+        for (_, laid) in self.held.read().objects.values() {
+            let row = &laid.remainder;
+            let family = if names_a_family {
+                runtime(&row.engine_kind)
+            } else {
+                ""
+            };
+            let (engine, zone) = lists.outside(family, row.zone.as_deref());
+            for (count, out) in outside.iter_mut().zip([engine, zone]) {
+                *count += u32::from(out);
+            }
+        }
+        outside
     }
 
     /// How many members were left out of the lists so far: a worker

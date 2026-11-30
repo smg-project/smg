@@ -58,7 +58,7 @@ use crate::{
         replication::{Entry, Event as Written, Log, NotLeading},
     },
     store::{Journal, MemoryStore, Position, StoreCheckpoint},
-    worker_host::{runtime, Members, Objects},
+    worker_host::{Members, Objects},
 };
 
 /// The watched kinds' ring: the membership and status events a watcher or a
@@ -108,11 +108,6 @@ pub(crate) fn journaled(
 /// The store and its feed with the log's places starting after `first`,
 /// the store with a file of leases a decider, `deciders` of them
 /// ([`MemoryStore::with_decision_slots`]): the one place the two are built.
-/// The store reads a member's runtime name as the replica's worker host
-/// does ([`MemoryStore::journaled_with_runtime_names`]), so a leader and
-/// a standby count the members outside a list of engine families by one
-/// reading.
-///
 /// The log tells one listener, and that listener is made here: one
 /// callback that wakes the feed's one task. The callback runs on the
 /// writer's thread once the store has let the write's locks go: it wakes
@@ -136,8 +131,7 @@ pub(super) fn journaled_at(
     };
     let feed = watch_workers::Feed::of(Arc::new(log), landed);
     let journal: Arc<dyn Journal> = Arc::<Log>::clone(&feed.log);
-    let store =
-        MemoryStore::journaled_with_runtime_names(journal, runtime).with_decision_slots(deciders);
+    let store = MemoryStore::journaled(journal).with_decision_slots(deciders);
     (Arc::new(store), feed)
 }
 

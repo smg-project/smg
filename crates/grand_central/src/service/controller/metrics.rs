@@ -509,6 +509,7 @@ impl Metrics {
         loads: &LoadTotals,
         decides: &DecideStats,
         store: impl FnOnce() -> StoreStats,
+        outside: impl FnOnce() -> [u32; 2],
     ) -> String {
         let _one = self.scrape.lock();
         let sample = sample().into();
@@ -525,7 +526,7 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
         }
         self.observe_decides(decides);
-        self.observe_store(store());
+        self.observe_store(store(), outside());
         self.handle.render()
     }
 
@@ -559,13 +560,14 @@ impl Metrics {
         self.decides.outlasted.absolute(read(&counts.outlasted));
     }
 
-    /// Sets the store's series from one read of its counts: the members
-    /// outside a list, the lifecycle calls that panicked, and the panics
-    /// its engine held, by kind.
-    fn observe_store(&self, counts: StoreStats) {
-        let [engines, zones] = &self.outside;
-        engines.set(f64::from(counts.outside.engines));
-        zones.set(f64::from(counts.outside.zones));
+    /// Sets the store's series from one read of its counts, the lifecycle
+    /// calls that panicked and the panics its engine held, by kind, and
+    /// the members outside a list from `outside`, the holder's count of
+    /// its rows at this scrape: `engines`, then `zones`.
+    fn observe_store(&self, counts: StoreStats, outside: [u32; 2]) {
+        for (gauge, count) in self.outside.iter().zip(outside) {
+            gauge.set(f64::from(count));
+        }
         self.lifecycle_faults.absolute(counts.lifecycle_faults);
         // The engine's counts stand for the store's life, whichever
         // document each rose under: each series is set to its count as read.

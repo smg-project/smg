@@ -57,6 +57,10 @@ pub(crate) struct Admin {
     pub(crate) decides: Arc<DecideStats>,
     /// The store, whose counts the metrics render reads.
     pub(crate) store: Arc<MemoryStore>,
+    /// The reader of the members outside the standing generation's lists,
+    /// `engines` then `zones`: the holder of the rows counts them at each
+    /// render.
+    pub(crate) outside: Arc<dyn Fn() -> [u32; 2] + Send + Sync>,
 }
 
 /// The admin routes over their state.
@@ -108,6 +112,7 @@ async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
             &(admin.loads)(),
             &admin.decides,
             || admin.store.stats(),
+            || (admin.outside)(),
         ),
     )
         .into_response()
