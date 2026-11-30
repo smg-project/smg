@@ -2966,12 +2966,13 @@ impl WorkerSelectionStage {
     /// is lent places the item where that policy's walk does. The one key
     /// of a fleet that pushes is stated the same way for a request that is
     /// no fan-out ([`one_key`]): the engine reads it for a pair whose
-    /// encoders push, and for no other. The request states two rules of
+    /// encoders push, and for no other. The request states three rules of
     /// its route, which the arm puts in its filter's place: a decode states
-    /// its runtime ([`states_runtime`]), and a decode whose runtime hands a
+    /// its runtime ([`states_runtime`]), a decode whose runtime hands a
     /// prepared input on is one an encoder serves
-    /// ([`prepared_decode_is_served`]). The engine's encode pass holds the
-    /// pair to the rest of what the classic rule holds it to.
+    /// ([`prepared_decode_is_served`]), and each side of the pair gives the
+    /// request's cache partition fields to its engine. The engine's encode
+    /// pass holds the pair to the rest of what the classic rule holds it to.
     ///
     /// The engine names an encoder a placed key: an item's, the one key's,
     /// or a chunk's where it spreads several items of a prepared input.
@@ -3016,11 +3017,14 @@ impl WorkerSelectionStage {
         stated: EncodeStated,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
-        // The two rules of this route the engine's encode pass does not
+        // The three rules of this route the engine's encode pass does not
         // hold a pair to, in the request's filter's place.
         let serving = snapshot.pool(RoutingPool::GrpcEncode);
+        let partition = demand.partition;
         let ruled = |worker: &dyn Worker| {
-            states_runtime(worker) && prepared_decode_is_served(serving, worker)
+            states_runtime(worker)
+                && prepared_decode_is_served(serving, worker)
+                && partition.met_by(worker)
         };
         let asked = PlacementInputs {
             candidate_filter: Some(&ruled),

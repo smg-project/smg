@@ -772,3 +772,79 @@ fn an_epd_pair_gap_is_judged_with_no_encoder_registered() {
         Err(EpdSelectionFailure::CachePartitionUnsupported(_))
     ));
 }
+
+/// Under Grand Central the engine places an EPD request with items: the pair
+/// and each item's encoder. The engine holds the pair to the same fields. One
+/// decode lists the salt and one does not. The salted request goes only to
+/// the decode that lists it. With no such decode, the answer is the 400.
+#[test]
+fn under_grand_central_an_epd_request_goes_only_to_a_pair_that_applies_it() {
+    let fleet = |listed: bool| {
+        registry_of(&[
+            ec_worker(9731, WorkerType::Encode, "ECCPUConnector", None, true),
+            ec_worker(
+                9732,
+                WorkerType::Prefill,
+                "ECCPUConnector",
+                Some("cache_salt"),
+                true,
+            ),
+            ec_worker(9733, WorkerType::Decode, "ECCPUConnector", None, true),
+            ec_worker(
+                9734,
+                WorkerType::Decode,
+                "ECCPUConnector",
+                listed.then_some("cache_salt"),
+                true,
+            ),
+        ])
+    };
+    let demand = EpdDemands {
+        wire: None,
+        encode: MediaDemands {
+            vision: true,
+            ..MediaDemands::NONE
+        },
+        decode_vision: false,
+        image_fanout: false,
+        partition: salt(),
+    };
+    for engine in [false, true] {
+        let stage = |registry| {
+            WorkerSelectionStage::new(
+                registry,
+                Arc::new(epd_policies(None, engine, false)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            )
+        };
+        let pick = |stage: &WorkerSelectionStage| {
+            stage.select_encode_prefill_decode_workers(
+                "test-model",
+                PlacementInputs::default(),
+                &[vec![1]],
+                demand,
+                None,
+            )
+        };
+        let listed = stage(fleet(true));
+        for call in 0..6 {
+            let (encoders, prefill, decode, _) = pick(&listed)
+                .unwrap_or_else(|_| panic!("a pair applies the salt, engine {engine}"));
+            assert_eq!(encoders.len(), 1, "engine {engine}, call {call}");
+            assert_eq!(
+                (prefill.url(), decode.url()),
+                ("grpc://127.0.0.1:9732", "grpc://127.0.0.1:9734"),
+                "engine {engine}, call {call}"
+            );
+        }
+        let unlisted = stage(fleet(false));
+        assert!(
+            matches!(
+                pick(&unlisted),
+                Err(EpdSelectionFailure::CachePartitionUnsupported(_))
+            ),
+            "engine {engine}"
+        );
+    }
+}
