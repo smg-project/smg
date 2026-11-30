@@ -356,6 +356,34 @@ pub trait Scorer: Lifecycle + Debug {
         false
     }
 
+    /// Whether the scorer weighs every holder of a request: every row that
+    /// holds a leading part of it, as a host names them in the affinity
+    /// column's place ([`AffinityRows::holders`]). The default is no. A
+    /// profile that draws first then caps each list of rows named at its
+    /// sample ([`Engine::affinity_rows_cap`]), and behind a draw its
+    /// scorers are handed the rows drawn and the holders under that cap.
+    ///
+    /// A yes adds one thing to a row-wise scorer ([`Self::row_wise`]): every
+    /// holder the filters keep stands among the rows it is handed, so a
+    /// figure it takes over the holders is taken over each. Its profile
+    /// keeps its sample and both of its lists are named whole. A request
+    /// named no more rows than the sample, in each list, is decided behind
+    /// the draw: the scorer is handed the rows drawn and every holder the
+    /// filters keep. A request named more is decided as under a scorer
+    /// that is not row-wise, with no draw ahead of it: a holder costs more
+    /// behind a draw than in the whole pass, so a request most workers
+    /// hold reads the pool. A scorer that says no to `row_wise` runs its
+    /// whole pass whatever it says here.
+    ///
+    /// Such a profile draws only under a picker the rows named join
+    /// ([`Picker::joined_by_named`]): under any other picker nothing hands
+    /// the scorer a holder the draw did not land on, and the profile runs
+    /// its whole pass. The engine asks where it is built, and at no
+    /// request.
+    fn weighs_every_holder(&self) -> bool {
+        false
+    }
+
     /// Whether the scorer may be asked of the rows a rank put in front
     /// ([`Self::spread`]) and no other. It orders them as it would among
     /// every row, reading of the rows behind them what it needs, or says
@@ -819,8 +847,10 @@ pub trait Picker: Lifecycle + Debug {
     /// keeps, and hands the stages the drawn rows' mean in flight, so a
     /// named row does not move the mean it is judged against. The engine
     /// asks such a picker to draw for a request that names rows in the
-    /// column's place, and for no other. The default is no: what the picker
-    /// drew is all it compares.
+    /// column's place, and for no other. Under a scorer that weighs every
+    /// holder ([`Scorer::weighs_every_holder`]) it asks only where neither
+    /// list of those rows is longer than the profile's sample. The default
+    /// is no: what the picker drew is all it compares.
     fn joined_by_named(&self) -> bool {
         false
     }
@@ -1109,10 +1139,19 @@ impl Profile {
         stages.filter_map(|stage| stage.scorer.warm_up_rule())
     }
 
+    /// Whether a scorer of this profile weighs every holder of a request
+    /// ([`Scorer::weighs_every_holder`]).
+    fn weighs_every_holder(&self) -> bool {
+        let mut scorers = self.scorers.iter();
+        scorers.any(|stage| stage.scorer.weighs_every_holder())
+    }
+
     /// The cap of each list of rows a host names in the affinity column's
-    /// place for a decision of this profile ([`Engine::affinity_rows_cap`]):
-    /// its sample, [`u32::MAX`] where it takes none, and `0` where it is named
-    /// no row.
+    /// place for a decision of this profile ([`Engine::affinity_rows_cap`]).
+    /// The first of these that holds says it: `0` where it is named no
+    /// row, as where it takes no sample and shows its rows to a plugin;
+    /// [`u32::MAX`] where it takes no sample, or a scorer of it weighs
+    /// every holder beside one; else its sample.
     fn named_cap(&self) -> u32 {
         let needs = self.needs();
         let mut rules = self.warm_rules();
@@ -1125,6 +1164,8 @@ impl Profile {
             // A profile that shows its rows to a plugin takes no sample.
             0 if self.scoped() => 0,
             0 => u32::MAX,
+            // The sample stands, and the lists are named whole beside it.
+            _ if self.weighs_every_holder() => u32::MAX,
             sample => sample,
         }
     }
@@ -3907,11 +3948,16 @@ fn keep_folded(
 }
 
 /// Whether a profile's single-plan decision may draw first ([`run_drawn`]):
-/// its picker draws first and every other stage answers row by row.
+/// its picker draws first and every other stage answers row by row. A
+/// scorer that weighs every holder ([`Scorer::weighs_every_holder`]) is
+/// handed them behind a draw the rows named join
+/// ([`Picker::joined_by_named`]) and behind no other: under any other
+/// picker its profile does not draw.
 fn draws_first(profile: &Profile) -> bool {
     profile.picker.draws_first()
         && profile.filters.iter().all(|f| f.row_wise())
         && profile.scorers.iter().all(|w| w.scorer.row_wise())
+        && (profile.picker.joined_by_named() || !profile.weighs_every_holder())
 }
 
 /// The rows a host named join the rows a picker drew
@@ -4028,7 +4074,10 @@ fn run_drawn(
         None => draw_by(&mut |c| profile.filters.iter().all(|f| f.keep(facts, c, cx))),
     };
     // The host caps both lists at the profile's sample: past it a decision
-    // reads dearer, never wrong, so a debug build alone asserts it.
+    // reads dearer, never wrong, so a debug build alone asserts it. A
+    // profile named without a cap under a scorer that weighs every holder
+    // is asked this draw within its sample alone
+    // ([`Engine::within_sample`]).
     debug_assert!(
         facts.named.is_none_or(|named| {
             let cap = engine.profile_needs[at].sample as usize;
@@ -5712,6 +5761,15 @@ impl Marks {
     /// lender ahead of such a profile's filter half ([`run_side_lent`]).
     /// No other decision reads it.
     const RING_FILTER: u16 = 1 << 14;
+    /// The profile draws ([`draws_first`]) under a scorer that weighs
+    /// every holder of a request ([`Scorer::weighs_every_holder`]): its
+    /// lists are named whole, and it draws for a request that names rows,
+    /// no more of them in either list than its sample
+    /// ([`Engine::within_sample`]), and for no other. It stands in the
+    /// place of [`Self::DRAWS_FIRST`] and [`Self::JOINED`], never beside
+    /// either: whatever reads those two alone reads such a profile as one
+    /// that does not draw.
+    const EVERY_HOLDER: u16 = 1 << 15;
 
     fn of(profile: &Profile, order: Order) -> Self {
         let scoped = if profile.scoped() { Self::SCOPED } else { 0 };
@@ -5720,7 +5778,13 @@ impl Marks {
         } else {
             0
         };
-        let draws_first = if draws_first(profile) {
+        let drawing = draws_first(profile);
+        let every_holder = if drawing && profile.weighs_every_holder() {
+            Self::EVERY_HOLDER
+        } else {
+            0
+        };
+        let draws_first = if drawing && every_holder == 0 {
             Self::DRAWS_FIRST
         } else {
             0
@@ -5797,7 +5861,7 @@ impl Marks {
         // The three marks no run of the engine reads.
         let for_hosts = by_reports | key_place | other_place;
         // What says when the profile draws, and how.
-        let draws = draws_first | joined | turns;
+        let draws = draws_first | joined | every_holder | turns;
         // The two marks a pair's decision alone reads.
         let for_pairs = weighs | ring_filter;
         Self(scoped | by_assignment | draws | ranked | engines | owns | for_hosts | for_pairs)
@@ -5862,15 +5926,17 @@ impl Marks {
     }
 
     /// What may stand ahead of the profile's whole pass in a plain
-    /// decision, its marks in one masked read: the draw's two and the
+    /// decision, its marks in one masked read: the draw's three and the
     /// ranks' ([`Self::RANKED`]). Of the draw's, [`Self::DRAWS_FIRST`]
     /// stands alone where the profile draws for every request, and beside
-    /// [`Self::JOINED`] where it draws for a request that names rows. A
+    /// [`Self::JOINED`] where it draws for a request that names rows.
+    /// [`Self::EVERY_HOLDER`] stands beside neither, where the profile
+    /// draws for such a request within its sample. A
     /// decision asks once, so a profile that neither draws nor ranks pays
     /// the one compare it paid before the third mark, and one that draws
     /// for every request reads `DRAWS_FIRST` alone: it holds no rank mark.
     const fn ahead(self) -> u16 {
-        self.0 & (Self::DRAWS_FIRST | Self::JOINED | Self::RANKED)
+        self.0 & (Self::DRAWS_FIRST | Self::JOINED | Self::EVERY_HOLDER | Self::RANKED)
     }
 
     const fn ranked(self) -> bool {
@@ -5891,7 +5957,8 @@ impl Marks {
     /// whether the scorer places a request by itself. A profile that asks
     /// none of it pays the one compare it paid for the draw and the ranks.
     const fn first(self) -> u16 {
-        self.0 & (Self::DRAWS_FIRST | Self::JOINED | Self::RANKED | Self::ENGINES | Self::OWNS)
+        let draws = Self::DRAWS_FIRST | Self::JOINED | Self::EVERY_HOLDER;
+        self.0 & (draws | Self::RANKED | Self::ENGINES | Self::OWNS)
     }
 
     const fn by_assignment(self) -> bool {
@@ -7561,12 +7628,13 @@ impl Engine {
     /// `model` ([`Needs::sample`]), `0` where that profile never draws and
     /// where no binding matches. A host that names a decision's rows takes
     /// its cap from [`Self::affinity_rows_cap`], not from here: a profile that
-    /// keeps its column has a sample too, and one that takes none is
-    /// named without a cap. [`Self::needs_for`] answers for a
-    /// worker's stream, where the larger of two needs is the safe one: for a
-    /// decode decision of a model that also pairs it carries the pair's
-    /// decode side, whose sample may be the larger. A cap's safe side is
-    /// the smaller.
+    /// keeps its column has a sample too, one that takes none is named
+    /// without a cap, and so is one that keeps its sample under a scorer
+    /// that weighs every holder ([`Scorer::weighs_every_holder`]).
+    /// [`Self::needs_for`] answers for a worker's stream, where the larger
+    /// of two needs is the safe one: for a decode decision of a model that
+    /// also pairs it carries the pair's decode side, whose sample may be
+    /// the larger. A cap's safe side is the smaller.
     pub fn sample_for(&self, model: &str, phase: Phase) -> u32 {
         self.resolve(model, phase).map_or(0, |(_, index, _)| {
             self.profile_needs[usize::from(index)].sample
@@ -8233,10 +8301,14 @@ impl Engine {
     /// place for a decision of `phase` for `model`, where the profile that
     /// decision resolves to reads the column by its own stages and its
     /// warm-up stages rule by one ruling: that profile's sample
-    /// ([`Self::sample_for`]), and [`u32::MAX`] where it takes none. A
-    /// sample caps how many rows are named and decides nothing else: a
-    /// profile that takes none reads every row, so it is named every
-    /// holder and every warming row. `0` otherwise, where the profile
+    /// ([`Self::sample_for`]), and [`u32::MAX`] where it takes none or a
+    /// scorer of it weighs every holder
+    /// ([`Scorer::weighs_every_holder`]). A sample caps how many rows are
+    /// named and decides nothing else: a profile that takes none reads
+    /// every row, so it is named every holder and every warming row. So
+    /// is a profile that keeps its sample under such a scorer: both lists
+    /// join its draw where neither is longer than the sample, and past it
+    /// the request is read whole. `0` otherwise, where the profile
     /// shows its rows to a plugin, whose stage reads the column whole, and
     /// where no binding matches: such a decision is named no row and
     /// handed the column where its needs declare it. The profile answers
@@ -8490,6 +8562,19 @@ impl Engine {
         (self.written_least..DRAW_FROM).contains(&rows)
     }
 
+    /// Whether the rows `facts` names join a draw of the profile at `at`,
+    /// whose scorer weighs every holder ([`Marks::EVERY_HOLDER`]). Its
+    /// lists are named whole, and they join where neither is longer than
+    /// the profile's sample: a request named more is no draw's, and
+    /// neither is one that names none. Out of line: a decision of a
+    /// profile without the mark keeps the code it had.
+    #[inline(never)]
+    fn within_sample(&self, at: usize, facts: &RequestFacts<'_>) -> bool {
+        let sample = self.profile_needs[at].sample as usize;
+        let named = facts.named.as_ref();
+        named.is_some_and(|named| named.holders.len().max(named.warming.len()) <= sample)
+    }
+
     /// The draw a plain single decision of `facts` is, over a pool of
     /// `rows` rows whose host writes a row's record when the decision asks
     /// about the row ([`Self::decide_drawn`]). `None` where
@@ -8514,10 +8599,11 @@ impl Engine {
     /// [`DRAW_FROM`] rows or more, or of [`WRITTEN_PAIR_FROM`] under a
     /// picker that draws two rows beside no other kind of profile; and a
     /// profile that draws for every
-    /// request, or for this one, which names rows. A smaller pool is
-    /// written whole, also where [`Self::decide`] then draws over it for
-    /// a picker that takes turns. `pool` is read for its list of engines
-    /// alone.
+    /// request, or for this one, which names rows, within the sample where
+    /// a scorer weighs every holder ([`Self::within_sample`]). A smaller
+    /// pool is written whole, also where [`Self::decide`] then draws over
+    /// it for a picker that takes turns. `pool` is read for its list of
+    /// engines alone.
     ///
     /// A pool under [`DRAW_FROM`] rows is asked about only where its host
     /// expects every row kept ([`Self::asks_standing`]).
@@ -8552,8 +8638,9 @@ impl Engine {
             return None;
         }
         let ahead = marks.ahead();
-        let draws =
-            ahead == Marks::DRAWS_FIRST || (facts.named.is_some() && ahead & Marks::JOINED != 0);
+        let draws = ahead == Marks::DRAWS_FIRST
+            || (facts.named.is_some() && ahead & Marks::JOINED != 0)
+            || (ahead & Marks::EVERY_HOLDER != 0 && self.within_sample(at, facts));
         if !draws {
             return None;
         }
@@ -8959,6 +9046,14 @@ impl Engine {
                 if facts.named.is_some() && ahead & Marks::JOINED != 0 {
                     return run_drawn(self, index, facts, pool, set, cx, buf);
                 }
+                // Under a scorer that weighs every holder the lists are named
+                // whole, and the draw is asked within the sample: a request
+                // named more is decided below, as it is under a profile that
+                // takes no sample.
+                if ahead & Marks::EVERY_HOLDER != 0 && self.within_sample(usize::from(index), facts)
+                {
+                    return run_drawn(self, index, facts, pool, set, cx, buf);
+                }
                 // A profile whose leading stages are ranks is asked by rank
                 // where the draw left the decision and the host says that every
                 // row of the pool holds a report ([`PoolFacts::reported`]). The
@@ -9112,7 +9207,10 @@ impl Engine {
         }
         let ahead = marks.ahead();
         if ahead != 0 && candidates.len() >= DRAW_FROM {
-            if ahead == Marks::DRAWS_FIRST || (facts.named.is_some() && ahead & Marks::JOINED != 0)
+            if ahead == Marks::DRAWS_FIRST
+                || (facts.named.is_some() && ahead & Marks::JOINED != 0)
+                || (ahead & Marks::EVERY_HOLDER != 0
+                    && self.within_sample(usize::from(index), facts))
             {
                 return Some(run_drawn(self, index, facts, pool, set, cx, buf));
             }

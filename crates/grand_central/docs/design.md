@@ -402,8 +402,11 @@ token count.
 **`--selection-temperature`.** Where the flag is above zero, the settings write it as the
 `temperature` of the `cache_aware` profile's `prefix-affinity` stage, and the preset's picker
 stays. The stage then draws as classic does (`model_gateway/src/policies/cost/default.rs`).
-The draw weighs every holder, as classic reads each one under a temperature: the stage answers
-no row by row, so its profile takes no sample and reads the pool whole.
+The draw weighs every holder, as classic reads each one under a temperature. The stage says so
+(`Scorer::weighs_every_holder`), and its profile keeps its sample and is named every holder. A
+request that no more workers hold than the sample is decided over the rows drawn and each holder,
+as classic reads its sample and each holder. A request that more workers hold reads the pool
+whole: there a holder costs less than behind a draw.
 Classic tempers the overlap alone, among the workers that hold the request's prefix. A holder
 weighs `exp((held - deepest) / (spread * temperature))` by the blocks it holds, where the spread
 is the deepest match less the shallowest.
@@ -425,8 +428,8 @@ backlog is the holder's waiting uncached tokens above the least among the holder
 in blocks, over the request's blocks. It is classic's division, in its order of operations
 (`apply_overlap_decay`, `model_gateway/src/policies/cache_aware.rs`). The holders of the highest
 decayed match lead, and a holder with no report is not decayed. A decay weighs every holder, as
-classic decays each one: under it too the stage answers no row by row, and its profile takes no
-sample. Classic's recorded rows under a decay replay through the stage
+classic decays each one: under it too the stage says so, and its profile is named every holder
+beside its sample. Classic's recorded rows under a decay replay through the stage
 (`tests/classic/sheets/cache_aware.json`).
 
 **A worker's `policy` label [partly].** With the classic policies a registration can name its

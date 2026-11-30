@@ -71,6 +71,10 @@
 //! thread then asks two engines by turns, and reads each one's document
 //! anew at each turn. A pair's cell and an encode request's take one engine,
 //! and a cell whose callers make turns of their own refuses the switch.
+//! `--holders N` has the index of a cell named `held` hold the head alone,
+//! for the list's first `N` workers, and no conversation: each turn is then
+//! named those `N` workers. `0`, the default, holds every conversation and
+//! the head for every worker.
 //! `--callers` threads each
 //! make `--decisions` timed decisions behind untimed first ones. The result
 //! is one line.
@@ -149,7 +153,7 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ScoreSpec, ShadowSpec},
     engine::{
         Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
         PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
@@ -290,9 +294,54 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell with a decay on the preset's prefix stage,
+    // and the same cell with a temperature. That stage then weighs every
+    // holder of a turn, and a turn is named the workers that hold its
+    // conversation: fewer than the preset's sample.
+    Cell {
+        name: "cache_aware_decayed",
+        document: || affinity_with("decay", 0.5),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_tempered",
+        document: || affinity_with("temperature", 0.3),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_held",
         document: || preset("cache_aware"),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware_held` cell under the same two parameters. Every
+    // worker of the cell's list holds the head the prompts share: a turn
+    // is named every worker, more than the sample from seventeen workers.
+    Cell {
+        name: "cache_aware_held_decayed",
+        document: || affinity_with("decay", 0.5),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_held_tempered",
+        document: || affinity_with("temperature", 0.3),
         behind: indexed::holds,
         caller: Some(conversations::caller),
         fits: conversations::fits,
@@ -698,6 +747,25 @@ fn pair_two_by_requests() -> PolicySpec {
     document
 }
 
+/// The `cache_aware` preset with one parameter more on its
+/// `prefix-affinity` stage, the preset's second scorer: the `decay` of a
+/// holder's match, or the `temperature` of the draw among the holders.
+fn affinity_with(parameter: &str, value: f32) -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
+    // The slot holds the preset's own stage to the letter before the one
+    // parameter joins it: a preset that moves or turns it stops the cell.
+    let slot = &mut profile.score[1];
+    let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
+    assert_eq!(*slot, plain, "the preset's second scorer");
+    *slot = stage(&format!(
+        r#"{{"prefix-affinity":{{"weight":4,"{parameter}":{value}}}}}"#
+    ));
+    document
+}
+
 /// The `prefix_affinity_requests` cell's document, one an operator writes:
 /// the `cache_aware` preset's profile with two scorers, its
 /// `prefix-affinity` and `least-requests`, under the preset's picker,
@@ -918,6 +986,10 @@ struct Run {
     engines: u64,
     /// The entry asked for a request: the bench's `place` file reads it.
     entry: String,
+    /// How many workers of the list hold the head in a cell named `held`,
+    /// with no conversation stored; `0` stores every conversation, and the
+    /// head for every worker: the bench's `conversations` file reads it.
+    holders: usize,
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
@@ -952,6 +1024,7 @@ fn run() -> Run {
         decisions: 1_000_000,
         engines: 1,
         entry: "decide_at".to_owned(),
+        holders: 0,
         live_gates: false,
         no_room: 0,
         other_models: 0,
@@ -984,6 +1057,7 @@ fn run() -> Run {
             "--decisions" => run.decisions = number(),
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
+            "--holders" => run.holders = number() as usize,
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
