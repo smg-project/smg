@@ -300,7 +300,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS` and `SLICE_SPEC`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
@@ -364,6 +364,12 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A decision made behind an acknowledged registration, drain or removal reads the fleet that call left.
 
 **`GetSnapshot`.** Name the slices explicitly. Empty requests ask for all nine and are refused. The spec slice includes retained generations with a store.
+
+- The health and the loads slices tell of the workers the worker rows name, under the same limit.
+- One page's bytes bound a worker's row, its health and its sample together, so every slice asked ends at the same worker.
+- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it. Its `probe_failures` and `since_ms` read zero: this build tells neither.
+- A load sample is the worker's last report, its ranks summed, aged at the call. A worker with no report has no sample.
+- Both slices are the leader's own state since it took the lead, and none of the log's.
 
 **`StepDown`.**
 

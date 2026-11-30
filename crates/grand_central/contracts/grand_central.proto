@@ -1280,21 +1280,30 @@ message Snapshot {
   uint64 membership_epoch = 19;
 }
 
-// What the controller holds of a worker's health.
+// What the controller holds of a worker's health. A worker row with no
+// health row beside it: the worker left while the snapshot was taken.
 message HealthRow {
   fixed64 worker_id = 1;
+  // HealthFlag bits, the plugin view's layout, as a decision reads the
+  // worker at the snapshot.
   uint32 health = 2;
+  // Zero: the controller tells no count of a worker's failed probes.
   uint32 probe_failures = 3;
   // Gateways with a standing veto on the worker.
   uint32 vetoing_gateways = 4;
   // Zero: the controller keeps no count of a gateway's Completed reports.
   uint32 reporting_ok = 5;
+  // Zero: the controller keeps no instant at which a worker's health began.
   uint32 since_ms = 6;
 }
 
+// A worker's last load report, as a decision's row states it. A worker with
+// no report has no sample.
 message LoadSample {
   fixed64 worker_id = 1;
+  // Zero: one sample a worker, the ranks of its report summed.
   uint32 dp_rank = 2;
+  // `report_age_ms` is the report's age at the snapshot.
   LoadRow load = 3;
   // Whether the report counts resident tokens: the row's 0 is both "none"
   // and "not counted". The host's own reading, in no plugin's view.

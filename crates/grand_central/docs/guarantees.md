@@ -121,7 +121,7 @@ This page says what a decision books and what the service refuses. It also cover
 - `GetSnapshot` can cap the worker rows returned. A cap of 0 lifts the count alone: the rows' bytes stay bound, but for a first row, which passes at any size. It takes one snapshot at a time.
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
-- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them. It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers and the spec alone. An empty list asks for every slice, and is refused the same way.
+- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them. It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads and the spec. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 - It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.

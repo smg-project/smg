@@ -103,6 +103,10 @@ const PACE: Duration = Duration::from_millis(25);
 /// What a standby logs when its stream to its leader stands.
 const FOLLOWING: &str = "following the leader's log";
 
+/// What a leader logs when a renewal of its lease lands past its renew
+/// deadline: nobody led from that deadline until the renewal landed.
+const FENCED: &str = "a renewal landed on a fence that had closed; nobody leads from the renew deadline until a renewal under the deadline lands";
+
 /// A standby's two series: whether it is synced with its leader, and the
 /// age in seconds of the last frame it applied.
 const SYNCED: &str = "smg_grand_central_replication_synced";
@@ -538,10 +542,9 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             tokio::time::timeout(ROOM, followed.message())
                 .await
                 .expect("an event inside the room")
-                .expect("the watch at the standby stands")
-                .expect("an event, not the stream's end")
+                .map(|event| event.expect("an event, not the stream's end"))
         };
-        let page = told().await;
+        let page = told().await.expect("the watch at the standby stands");
         let Some(Event::Snapshot(rows)) = &page.event else {
             panic!("a snapshot first: {page:?}");
         };
@@ -644,18 +647,35 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
         // The watch opened at the standby stood through the kill and the
         // take: it tells the promoted standby's own registration, under
         // the term that replica leads.
+        //
+        // A promoted standby whose renewal lands past its renew deadline
+        // leads nobody until one lands in time, as [`placed`] says of a
+        // leader, and it ends its watches there: a watcher opens its
+        // watch again. The replica's log names that renewal, and the
+        // watch ends nowhere else.
         let (engine, stop) = mock_engine(1).await.expect("a mock engine");
         served.push(stop);
         let late = through_the_door(&mut door, engine)
             .await
             .expect("the promoted standby's door takes a worker");
-        let registered = loop {
-            let event = told().await;
-            if matches!(&event.event, Some(Event::Registered(row)) if row.id == late) {
-                break event;
+        loop {
+            match told().await {
+                Ok(event) => {
+                    if matches!(&event.event, Some(Event::Registered(row)) if row.id == late) {
+                        assert_eq!(event.term, gateway.term_floor());
+                        break;
+                    }
+                }
+                Err(ended) => {
+                    assert!(
+                        ended.code() == Code::Aborted
+                            && standby.logs(|replica| replica.logged(FENCED)).await,
+                        "a watch at a promoted standby ends where that replica fenced itself: {ended}"
+                    );
+                    break;
+                }
             }
-        };
-        assert_eq!(registered.term, gateway.term_floor());
+        }
 
         standby.terminate().expect("the stop's signal");
         let stopped = standby.exited().expect("the promoted standby stops");

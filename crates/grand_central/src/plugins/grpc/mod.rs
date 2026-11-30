@@ -152,7 +152,7 @@ pub(crate) mod config;
 mod plugin;
 mod runtime;
 mod unit;
-mod view;
+pub(crate) mod view;
 
 pub use config::{GrpcPluginSpec, Tls, Transport};
 pub use plugin::{Binder, LoadError, Plugin, PluginBinding, Stats};
