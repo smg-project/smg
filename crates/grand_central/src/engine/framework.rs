@@ -951,7 +951,10 @@ pub trait Picker: Lifecycle + Debug {
     /// every worker of its list ahead of the first decision, unless the
     /// request names its worker. Where the rule refuses a worker and
     /// takes another, the request's turn goes among the workers the rule
-    /// takes, and the request takes no turn of the whole pool. A model
+    /// takes, and the request takes no turn of the whole pool. Under the
+    /// crate's own rotation a first attempt that states no demand is then
+    /// one pick among those workers. Under a host's own picker the whole
+    /// decision decides it, as it decides a retry. A model
     /// whose first binding asks a fact of the request is the exception:
     /// the call holds none of its requests, and each decision asks the
     /// rule of its pick alone.
@@ -1000,6 +1003,13 @@ pub trait Picker: Lifecycle + Debug {
     /// their list, which stands in the pool's order. `set` names the set
     /// of them: a picker that keeps a rotation a set turns that set's own.
     /// Asked with one worker or more. The default takes the first.
+    ///
+    /// The pass is a pool's, behind a pick that left the pool open
+    /// ([`Picker::pick_alone`]). For the crate's own rotation it is also
+    /// the pass over the workers a request's rule takes, where the call
+    /// held the request to them ([`Picker::takes_turns`]). A host's own
+    /// picker is not asked there: its whole decision decides such a
+    /// request.
     fn pick_among(&self, set: u64, passed: usize) -> usize {
         let _ = (set, passed);
         0
@@ -8350,23 +8360,42 @@ impl Engine {
 
     /// Whether the picker of the profile a decision of `phase` for `model`
     /// resolves to takes turns ([`Picker::takes_turns`]): the picker's own
-    /// word, as the build read it. No picker is asked here, so no picker's
-    /// fault reaches a request by this question. `false` where no binding
-    /// matches. `false` too for a model whose first binding asks a fact of
-    /// the request ([`Self::binding`]): its requests resolve to more than
-    /// one profile, and no fact of a request is made here to find its own.
-    /// The call that places a request asks it of a single request
-    /// that states a route's rule, once, ahead of that request's first
-    /// decision. Under a document none of whose pickers takes turns the
-    /// answer is one read of the build's mark, and this question looks no
-    /// binding up.
+    /// word, as the build read it. `Some` where it does, with whether that
+    /// picker is the crate's own rotation, by the word of the builder that
+    /// made the engine's pickers ([`Self::made_by_a_catalog`]): the mark a
+    /// whole pass reads before it turns a set by its key. The rotation's
+    /// pick among a set of workers ([`Picker::pick_among`]) turns that
+    /// set's own rotation, as its whole decision's pick does, and no word
+    /// a host's own picker says of itself tells as much of it.
+    ///
+    /// No picker is asked here, so no picker's fault reaches a request by
+    /// this question. `None` where no binding matches. `None` too for a
+    /// model whose first binding asks a fact of the request
+    /// ([`Self::binding`]): its requests resolve to more than one profile,
+    /// and no fact of a request is made here to find its own. The call
+    /// that places a request asks it of a single request that states a
+    /// route's rule, once, ahead of that request's first decision. Under a
+    /// document none of whose pickers takes turns the answer is one read
+    /// of the build's mark, and this question looks no binding up.
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn turns_for(&self, model: &str, phase: Phase) -> bool {
+    pub(crate) fn turns_for(&self, model: &str, phase: Phase) -> Option<bool> {
+        if !self.some_take_turns {
+            return None;
+        }
+        let (_, index, _) = self.resolve(model, phase)?;
+        let at = usize::from(index);
+        self.takes_turns[at].then(|| self.set_turns[at])
+    }
+
+    /// Whether any profile's picker takes turns, bound or not: the build's
+    /// mark, one read. Under a document where none does,
+    /// [`Self::turns_for`] answers `None` for every model, and the call that
+    /// places a request opens no hold for a route's rule.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn some_take_turns(&self) -> bool {
         self.some_take_turns
-            && self
-                .resolve(model, phase)
-                .is_some_and(|(_, index, _)| self.takes_turns[usize::from(index)])
     }
 
     /// The test the standing pass of the decision's profile asks of a row

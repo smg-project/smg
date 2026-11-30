@@ -1825,9 +1825,17 @@ scorer and under another picker.
 
    A request can state a route's rule (section 8.2). Under a picker that takes turns the rule
    of a request that names no worker is asked of every worker of the list ahead of the pick.
-   Where it refuses a worker and takes another, the request takes the full path among the
-   workers it takes. They take turns by a rotation of their own, and the request takes no turn
-   of the whole list, as under classic.
+
+   Where it refuses a worker and takes another, the pick is made among the workers it takes.
+   Each of them is read once, and those that are eligible take turns by a rotation of their
+   own, in strict order. The request takes no turn of the whole list, as under classic. The
+   rule is asked of the pick all the same, and where it refuses the pick the call decides
+   again among the workers it took.
+
+   It is still one pick, and step 2 holds for it. Where none of the workers it takes is
+   eligible, the request takes the full path among them. So do a retry and a request that
+   states a demand. So does every such request under a host's own picker that takes turns:
+   the pick among a rule's workers is the built-in `round-robin`'s alone.
 
    Where the rule refuses no worker, the request takes the road a request with no rule takes,
    and the list's turn. The rule is asked of its pick all the same. Under a picker that keeps
@@ -2384,7 +2392,7 @@ the decode side adds `has-room`.
 |---|---|---|---|
 | `random` | none | `random` | nothing: it draws from the decision's seed, and the one pick from the calling thread's own draw sequence |
 | `passthrough` | none | `passthrough` | nothing: the first survivor |
-| `round_robin` | none | `round-robin` | one counter for each worker list, which the one pick and a first attempt's whole decision both turn, at every list size; in a fixed table, one rotation for each set of surviving workers, which a refused turn, a retry and a request held to places turn, and one for each pool whose draw is handed no list counter |
+| `round_robin` | none | `round-robin` | one counter for each worker list, which the one pick and a first attempt's whole decision both turn, at every list size; in a fixed table, one rotation for each set of surviving workers, which a refused turn, a retry and a request held to places turn (the one pick names a set by its workers, and a whole decision by its rows: decision 14), and one for each pool whose draw is handed no list counter |
 | `power_of_two` | `least-load` | `power-of-two` | a count of sends (section 6) |
 | `least_load` | `least-load` | `best` | the same |
 | `consistent_hashing` | `consistent-hash` | `best` | nothing where the host lends its ring and states the request's place; else one hash ring, of the workers its decisions have read; a request with no routing key and no client's value draws from the decision's seed, and its one pick from the calling thread's own draw sequence, eight draws at most |
@@ -3314,13 +3322,18 @@ Two things keep the short path of section 5.6 as cheap as it is today. The route
 of the one picked worker. It is asked of a whole list only behind a decision that leaves its call
 no placement. That is one none of whose picks can be sent to, or an encode request's whose encoder
 cannot be. So is the first of a pair's or of an encode request's that sheds the request for its
-pair, in the three cases the text above names. A picker that takes turns is the
-exception. Under it the rule of a single request that names no worker is asked of its whole list
-ahead of the first decision, but for a model whose first binding states a fact of the request
-(section 5.6). A rule that refuses a worker and takes another then costs its
-request the full path, among the workers it takes. A rule that takes none sheds the request
-ahead of a decision, under the rule's name. Where no worker of the list meets the request's
-demands, its first decision refuses it instead, by its own word.
+pair, in the three cases the text above names.
+
+A picker that takes turns is the exception. Under it the rule of a single request that names no
+worker is asked of its whole list ahead of the first decision, but for a model whose first
+binding states a fact of the request (section 5.6). A rule that refuses a worker and takes
+another then costs its request one read of each worker it takes. The pick is made among them,
+still on the short path. A retry and a request that states a demand take the full path among
+them.
+
+A rule that takes none sheds the request ahead of a decision, under the rule's name. Where no
+worker of the list meets the request's demands, its first decision refuses it instead, by its
+own word.
 
 A rule that is the same for every request of a route belongs to the list itself. And a plain
 request touches neither the load snapshot nor the
@@ -5231,7 +5244,7 @@ for each run that is not played out.
 | Option | Cost |
 |---|---|
 | (a) A thread takes a list's turns in runs. | Where several threads decide, the order of the picks differs from classic's: requests decided together can share a worker while another has none, and the even share is bounded as above and not exact. |
-| (b) Every pick takes one step of the counter, as classic does. | From their own starts the two agree, with four known exceptions. One is a request that no worker can take (above). One is a retry with no untried worker available, whose list neither a wire nor a rule narrowed: classic steps its whole list once, and the engine's retry takes no turn (section 5.6). One is a pair or an encode request under a route's rule (section 14's row of `round_robin`). One is a set of workers that two roads reach. A ruled request's workers turn one rotation, and the same workers behind a plain request's refused turn another, where classic turns one for both. Each is even. Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
+| (b) Every pick takes one step of the counter, as classic does. | From their own starts the two agree, with four known exceptions. One is a request that no worker can take (above). One is a retry with no untried worker available, whose list neither a wire nor a rule narrowed: classic steps its whole list once, and the engine's retry takes no turn (section 5.6). One is a pair or an encode request under a route's rule (section 14's row of `round_robin`). One is a set of workers that two roads reach. The one pick names a set by its workers, and a whole decision names it by its rows. So the workers behind a plain request's refused turn or behind a route's rule turn one rotation. The same workers behind a retry or a request that states a hard demand turn another, where classic turns one for all of them. Each is even. Every pick writes one word that all deciding threads share, and a decision slows as deciding threads are added. |
 
 **Recorded, not decided.** (b) is on main. The maintainer's answer is open.
 
