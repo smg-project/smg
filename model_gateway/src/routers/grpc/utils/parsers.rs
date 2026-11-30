@@ -64,7 +64,7 @@ impl ParserResolver {
     /// configured names they have. Under `--parser symphony` a flag may name a
     /// Symphony table or the response template, which select for Symphony and
     /// are nothing to the legacy parsers; handed such a name (by a request
-    /// Symphony leaves to them: a worker labeled `passthrough` alone, or the
+    /// Symphony leaves to them: a worker labeled with a legacy tool-call name, or the
     /// `X-SMG-Parser: legacy` header), the legacy tool side would not parse at
     /// all, since its availability check asks the registry for the exact name
     /// and never falls back to the model (the calls come back as content), and

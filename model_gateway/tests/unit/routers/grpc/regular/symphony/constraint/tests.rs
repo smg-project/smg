@@ -1808,6 +1808,80 @@ async fn the_templates_table_gives_a_forced_call_and_a_json_answer_their_tags_or
     );
 }
 
+/// A worker's `passthrough` name beside the flags' `hf`. Under the tool-call name the response
+/// template's table reads the model without its calls, and the variant has no tag for a
+/// forced call, so it refuses nothing and leaves the call to the older registry's JSON schema,
+/// as the call was answered under those names before. Under the reasoning name the table
+/// stays whole and the forced call takes the table's own tag, as without the name. A
+/// registry table answers the same way under either name.
+#[tokio::test]
+async fn a_forced_call_under_a_passthrough_label_beside_the_template_is_answered_as_before() {
+    let model = "Qwen/Qwen3-8B";
+    let templates =
+        template::fixtures::templates_with(model, template::fixtures::qwen3_5_tokenizer()).await;
+    let hf = pair(Some("hf"), Some("hf"));
+    let forced = request(json!({
+        "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+    }));
+    let constrain = |tool: Option<&str>, reasoning: Option<&str>| {
+        let names = ModelNames {
+            labels: pair(tool, reasoning),
+            flags: &hf,
+            by_alias: &[],
+        };
+        super::constraint(
+            ParserChoice::Symphony,
+            &names,
+            Asks::Chat(&forced),
+            &tools(),
+            false,
+            false,
+            symphony::GrammarStart::Unknown,
+            TagVocabulary::Current,
+            &templates,
+        )
+        .and_then(|prepared| {
+            prepared.for_start(symphony::GrammarStart::Unknown, TagVocabulary::Current)
+        })
+    };
+    let whole = constrain(None, None)
+        .expect("the table's tag")
+        .map(|tag| tag.to_tuple());
+    assert!(whole.is_some());
+    assert!(
+        constrain(Some("passthrough"), None)
+            .expect("nothing refused")
+            .is_none(),
+        "no tag of the variant: the older registry writes the call's JSON schema"
+    );
+    assert_eq!(
+        constrain(None, Some("passthrough"))
+            .expect("nothing refused")
+            .map(|tag| tag.to_tuple()),
+        whole,
+        "the whole table's own tag, as without the name"
+    );
+    let registry = |tool: Option<&str>, reasoning: Option<&str>| {
+        constraint(
+            ParserChoice::Symphony,
+            &names(tool, reasoning),
+            &forced,
+            &tools(),
+            false,
+        )
+        .is_some()
+    };
+    assert_eq!(
+        (
+            registry(None, None),
+            registry(Some("passthrough"), None),
+            registry(None, Some("passthrough")),
+        ),
+        (true, false, true),
+        "the registry's table: whole, without its calls, whole under the reasoning name"
+    );
+}
+
 #[tokio::test]
 async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls() {
     let symphony = ParserChoice::Symphony;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::routers::grpc::{
     regular::symphony::testing::*,
-    utils::{ParserResolver, ALIASES, UNANSWERED},
+    utils::{ParserResolver, ALIASES, THOUGHT_ONLY, UNANSWERED},
 };
 
 #[test]
@@ -76,11 +76,18 @@ fn the_tool_call_name_selects_the_table_that_answers_to_it() {
         named_table(&pair(Some("kimi_k3"), Some("qwen3"))),
         Some(Table::KimiK3)
     );
-    // The older `pythonic` parser's name serves more than one family, so it keeps the
-    // legacy parsers until every one of them has a table; the Llama 4 table answers to
-    // its exact alias.
-    assert_eq!(named_table(&pair(Some("pythonic"), None)), None);
-    assert_eq!(named_table(&pair(Some("pythonic"), Some("qwen3"))), None);
+    // The older `pythonic` parser's name answers to the Llama 4 table, as the table's exact
+    // alias does; `sarashina` is the one legacy tool-call name no table answers to.
+    assert_eq!(
+        named_table(&pair(Some("pythonic"), None)),
+        Some(Table::Llama4)
+    );
+    assert_eq!(
+        named_table(&pair(Some("pythonic"), Some("qwen3"))),
+        Some(Table::Llama4)
+    );
+    assert_eq!(named_table(&pair(Some("sarashina"), None)), None);
+    assert_eq!(named_table(&pair(Some("sarashina"), Some("qwen3"))), None);
     assert_eq!(
         named_table(&pair(Some("llama4_pythonic"), None)),
         Some(Table::Llama4)
@@ -113,8 +120,8 @@ fn the_tool_call_name_selects_the_table_that_answers_to_it() {
         named_table(&pair(Some("deepseek31"), Some("deepseek_v31"))),
         Some(Table::DeepSeekV3_1)
     );
-    // `passthrough` leaves a channel as written, which no table reads for: the legacy
-    // parsers keep it, alone or beside another name.
+    // `passthrough` answers to no table, alone or beside another name: as the tool-call name
+    // it stands before the reasoning name here, which the decision reads without it.
     assert_eq!(
         named_table(&pair(Some("passthrough"), Some(" Passthrough "))),
         None
@@ -170,7 +177,8 @@ fn every_name_a_table_answers_to_besides_its_own_is_a_legacy_parsers_or_a_launch
 
 /// Every name of the two legacy registries answers to the table the flip maps it to (its
 /// own, or the one whose format it reads), so that a deployment's existing flags keep a
-/// working parser under Symphony, or is in `UNANSWERED` with its reason; never both,
+/// working parser under Symphony, or is a reasoning name a table reads the thought for
+/// (`THOUGHT_ONLY`), or is in `UNANSWERED` with its reason; one of the three, never two,
 /// never neither, so a new legacy parser's name cannot appear unmapped, and a table that
 /// takes a listed name removes its row. In its own kind every legacy name passes the startup
 /// check under Symphony; a tool-call name decides beside any reasoning name, and a reasoning
@@ -210,6 +218,8 @@ fn every_legacy_parser_name_answers_to_its_table_or_is_listed_as_unanswered() {
         ("deepseek31", "deepseek_v3.1"),
         ("deepseek_v31", "deepseek_v3.1"),
         ("mistral", "mistral"),
+        ("pythonic", "llama4"),
+        ("step3", "steptml"),
     ];
     let mut legacy: Vec<(String, &str)> = tools
         .list_parsers()
@@ -234,6 +244,20 @@ fn every_legacy_parser_name_answers_to_its_table_or_is_listed_as_unanswered() {
             .find(|(own, _)| own == name)
             .map(|(_, table)| *table);
         let listed = UNANSWERED.iter().find(|(own, _)| own == name);
+        if let Some(table) = thought_only(name) {
+            // A reasoning name a table reads the thought for: no table answers to it, it
+            // is not listed as unanswered, and alone it selects nothing.
+            let reads = table.name();
+            assert_eq!(*kind, "reasoning", "{name} reads the thought with {reads}");
+            assert_eq!(answering_to(name), None, "{kind} parser {name}");
+            assert!(
+                listed.is_none(),
+                "{kind} parser {name} is listed as unanswered"
+            );
+            assert_eq!(expected, None, "{kind} parser {name}");
+            assert_eq!(named_table(&as_given.labels), None, "{kind} parser {name}");
+            continue;
+        }
         match (answering_to(name), listed) {
             (Some(table), None) => {
                 assert_eq!(
@@ -269,6 +293,12 @@ fn every_legacy_parser_name_answers_to_its_table_or_is_listed_as_unanswered() {
         assert!(is_legacy(name), "{name} is no legacy parser's name");
     }
     for (name, _) in UNANSWERED {
+        assert!(
+            is_legacy(name),
+            "{name} is no legacy parser's name: remove its row"
+        );
+    }
+    for (name, _) in THOUGHT_ONLY {
         assert!(
             is_legacy(name),
             "{name} is no legacy parser's name: remove its row"
@@ -316,10 +346,10 @@ fn names_are_checked_against_both_registries_by_the_parser_in_force() {
     );
     // A legacy parser's name of the other kind that no table answers to is unknown too,
     // and the refusal names the kind whose registry lacks it.
-    let why = check(symphony, &names(None, Some("pythonic")));
+    let why = check(symphony, &names(None, Some("sarashina")));
     assert_eq!(
         why.expect_err("unknown"),
-        "unknown reasoning parser 'pythonic': neither a legacy reasoning parser nor a \
+        "unknown reasoning parser 'sarashina': neither a legacy reasoning parser nor a \
              Symphony table"
     );
     // A legacy name of the other kind that a table answers to selects that table: a tool
@@ -327,6 +357,7 @@ fn names_are_checked_against_both_registries_by_the_parser_in_force() {
     // only one kind has a legacy parser of it, and the name binds the other as the
     // table's own name does; under `legacy` it is unknown, as the table's own name is.
     assert_eq!(check(symphony, &names(None, Some("qwen_xml"))), Ok(()));
+    assert_eq!(check(symphony, &names(None, Some("pythonic"))), Ok(()));
     assert_eq!(
         check(symphony, &names(Some("minimax"), Some("minimax"))),
         Ok(())
@@ -336,12 +367,12 @@ fn names_are_checked_against_both_registries_by_the_parser_in_force() {
         check(symphony, &names(Some("qwen_xml"), Some("qwen3_tagged"))),
         Ok(())
     );
-    let why = check(symphony, &names(Some("pythonic"), Some("qwen_xml")));
+    let why = check(symphony, &names(Some("sarashina"), Some("qwen_xml")));
     assert_eq!(
         why.expect_err("bound to the table"),
         "reasoning parser 'qwen_xml' selects the Symphony table 'qwen3_tagged' and is no \
              legacy reasoning parser's name, so the other parser must name the same table or \
-             nothing, not 'pythonic'"
+             nothing, not 'sarashina'"
     );
     let why = check(legacy, &names(None, Some("qwen_xml")));
     assert_eq!(
@@ -701,20 +732,21 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     }
 
     // The labels over the registry: a table they name reads a model the registry reads with
-    // another; a legacy tool-call name, or `passthrough` alone, is their way back to the
-    // legacy parsers for the one model; a reasoning name alone that a table answers to
-    // selects it over a tool-call name the flags set.
+    // another; a legacy tool-call name is their way back to the legacy parsers for the one
+    // model; `passthrough` alone selects nothing, so the flags' table reads, by its own name,
+    // without the thought; a reasoning name alone that a table answers to selects it over a
+    // tool-call name the flags set.
     assert_eq!(
         read(&labeled(v13.clone(), &no_flags), known),
         table("mistral_v13")
     );
     assert_eq!(
-        read(&labeled(pair(Some("pythonic"), None), &v13), known),
+        read(&labeled(pair(Some("sarashina"), None), &v13), known),
         Ok(None)
     );
     assert_eq!(
         read(&labeled(pair(None, Some("passthrough")), &v13), known),
-        Ok(None)
+        table("mistral_v13")
     );
     assert_eq!(
         read(&labeled(pair(None, Some("qwen3")), &v13), unknown),
@@ -722,8 +754,8 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     );
 
     // The flags over the registry, for a model it knows: a table they name reads it; `hf`
-    // asks its response template, refused when it has none; a legacy name, or
-    // `passthrough`, keeps the legacy parsers.
+    // asks its response template, refused when it has none; a legacy name keeps the legacy
+    // parsers; `passthrough` names no reader, so the registry's table reads, by its own name.
     assert_eq!(
         read(&ModelNames::flagged(&v13), known),
         table("mistral_v13")
@@ -733,13 +765,17 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
         known
     )
     .is_err());
+    assert_eq!(
+        read(&ModelNames::flagged(&pair(Some("sarashina"), None)), known),
+        Ok(None)
+    );
     for flags in [
-        pair(Some("pythonic"), None),
         pair(Some("passthrough"), None),
+        pair(None, Some("passthrough")),
     ] {
         assert_eq!(
             read(&ModelNames::flagged(&flags), known),
-            Ok(None),
+            table("qwen3"),
             "{flags:?}"
         );
     }
@@ -762,7 +798,10 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     )
     .is_err());
     assert_eq!(
-        read(&ModelNames::flagged(&pair(Some("pythonic"), None)), unknown),
+        read(
+            &ModelNames::flagged(&pair(Some("sarashina"), None)),
+            unknown
+        ),
         Ok(None)
     );
     assert_eq!(
@@ -847,6 +886,7 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
 /// model under the same table.
 #[test]
 fn an_alias_the_registry_knows_reads_a_served_name_it_does_not() {
+    use crate::routers::grpc::regular::symphony::reader::asked;
     let served = "house-chat-01";
     let known = "house-org/Qwen3-8B";
     assert_eq!(table_for(served), None);
@@ -890,16 +930,41 @@ fn an_alias_the_registry_knows_reads_a_served_name_it_does_not() {
     assert_eq!(read(&labeled(v13.clone()), served), table("mistral_v13"));
     assert_eq!(read(&flagged(&v13), served), table("mistral_v13"));
     assert_eq!(
-        read(&labeled(pair(Some("pythonic"), None)), served),
+        read(&labeled(pair(Some("sarashina"), None)), served),
         Ok(None)
     );
-    let reasoning_alone = pair(None, Some("deepseek_r1"));
-    assert_eq!(read(&flagged(&reasoning_alone), served), Ok(None));
+    // A reasoning name alone that a table answers to reads the served name with that table.
+    let reasoning_alone = pair(None, Some("step3"));
+    assert_eq!(read(&flagged(&reasoning_alone), served), table("steptml"));
+    // `passthrough` names no reader, so the alias's table still reads the served name, in
+    // the labels as in the flags: without its calls under the tool-call name (the variant
+    // kept for it), whole under the reasoning name.
+    let whole = reads(ParserChoice::Symphony, &unnamed, served, &templates())
+        .expect("read")
+        .expect("the alias's table");
+    let unread = |names: &ModelNames<'_>| {
+        reads(ParserChoice::Symphony, names, served, &templates())
+            .expect("read")
+            .expect("the alias's table")
+    };
+    let tool = pair(Some("passthrough"), None);
+    assert!(Arc::ptr_eq(
+        &unread(&labeled(tool.clone())),
+        &asked(Arc::clone(&whole), true, false)
+    ));
+    assert!(Arc::ptr_eq(
+        &unread(&flagged(&tool)),
+        &asked(Arc::clone(&whole), true, false)
+    ));
+    assert!(Arc::ptr_eq(
+        &unread(&labeled(pair(None, Some("passthrough")))),
+        &whole
+    ));
 }
 
-/// A served name a legacy registry detects a parser for keeps the legacy parsers, as before
-/// the aliases were read, whatever table an alias of it names: the parser its name selects
-/// reads its tool calls or its thought, which the alias's table need not.
+/// A served name a legacy registry detects a parser for is not read by an alias of it,
+/// whatever table the alias names: the table a part of the name marks reads it, its calls or
+/// its thought as the parser its name selected read them, which the alias's table need not.
 #[test]
 fn a_served_name_the_legacy_parsers_detect_is_not_read_by_its_alias() {
     let tools = tool_parser::ParserFactory::new();
@@ -918,7 +983,29 @@ fn a_served_name_the_legacy_parsers_detect_is_not_read_by_its_alias() {
         assert_eq!(table_for(served), None);
     }
     let by_alias = read_by_alias(aliases, Some(&tools), Some(&reasoning));
-    for (_, served) in aliases {
+    // The name a tool-call rule detects is read by the table a part of it marks, whole; the
+    // name a thought rule alone detects by the table a part of it marks for the thought
+    // alone, without its calls: neither by its alias.
+    assert_eq!(
+        table_for_name_part(by_tools),
+        Some(NamePart::Whole(Table::Json))
+    );
+    assert_eq!(
+        table_for_name_part(by_reasoning),
+        Some(NamePart::Thought(Table::Qwen3Tagged))
+    );
+    let unnamed = ModelNames {
+        by_alias: &by_alias,
+        ..ModelNames::default()
+    };
+    assert!(
+        reads(ParserChoice::Symphony, &unnamed, by_reasoning, &templates()).is_ok_and(|read| {
+            read.is_some_and(|format| {
+                Arc::ptr_eq(&format, &asked(Table::Qwen3Tagged.shared(), true, false))
+            })
+        })
+    );
+    for ((_, served), read) in aliases.into_iter().zip([Some("json"), Some("qwen3")]) {
         let names = ModelNames {
             by_alias: &by_alias,
             ..ModelNames::default()
@@ -926,7 +1013,7 @@ fn a_served_name_the_legacy_parsers_detect_is_not_read_by_its_alias() {
         assert_eq!(
             reads(ParserChoice::Symphony, &names, served, &templates())
                 .map(|format| format.map(|format| format.name().to_string())),
-            Ok(None)
+            Ok(read.map(str::to_string))
         );
         assert!(tables_by_alias(&names, served).is_empty());
     }
@@ -982,7 +1069,7 @@ fn a_reasoning_name_that_gives_way_reads_where_no_other_table_does() {
             Some("kimi_k3"),
         ),
         (Names::default(), kimi(), unknown, Some("kimi")),
-        (pair(None, Some("deepseek_r1")), kimi(), unknown, None),
+        (pair(None, Some("step3")), kimi(), unknown, Some("steptml")),
         (
             cohere_cmd(),
             Names::default(),
@@ -1013,18 +1100,19 @@ fn a_reasoning_name_that_gives_way_reads_where_no_other_table_does() {
     );
 }
 
-/// The legacy parsers read for a reason the decision names: one source's way back
-/// (`passthrough`, or a tool-call name no table answers to, the tool-call name deciding), or
-/// nothing anywhere for a model the registry does not know (a reasoning name alone that no
-/// table answers to, in either source, else no name at all). A table's reading names none,
-/// and the gateway's own choice of `legacy` is no fallback.
+/// The legacy parsers read for a reason the decision names: one source's way back (a
+/// tool-call name no table answers to, the tool-call name deciding), or nothing anywhere for
+/// a model the registry does not know (a reasoning name alone that no table answers to, in
+/// either source, else no name that names a reader: `passthrough` names none, and is no way
+/// back). A table's reading names none, and the gateway's own choice of `legacy` is no
+/// fallback.
 #[test]
 fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
     let known = "Qwen/Qwen3-8B";
     let unknown = "acme/ministral-3-14b-instruct-w4a16";
     let why = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
         Decision::Legacy(why) => Some(why),
-        Decision::Template | Decision::Table(_) => None,
+        _ => None,
     };
     fn labeled<'a>(labels: Names, flags: &'a Names) -> ModelNames<'a> {
         ModelNames {
@@ -1037,75 +1125,79 @@ fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
     // The labels' way back, for a model the registry knows as for one it does not.
     for model in [known, unknown] {
         assert_eq!(
-            why(&names(Some("pythonic"), None), model),
+            why(&names(Some("sarashina"), None), model),
             Some(Fallback::LegacyToolName)
         );
         assert_eq!(
-            why(&names(Some("pythonic"), Some("passthrough")), model),
+            why(&names(Some("sarashina"), Some("passthrough")), model),
             Some(Fallback::LegacyToolName)
         );
+        // `passthrough` beside a reasoning name a table answers to: that table reads.
+        assert_eq!(why(&names(Some("passthrough"), Some("qwen3")), model), None);
+    }
+    // `passthrough` and no other name names no reader: the registry's table reads a model
+    // it knows, and one it does not know keeps the legacy parsers for want of a table.
+    for (tool, reasoning) in [(Some("passthrough"), None), (None, Some("passthrough"))] {
+        assert_eq!(why(&names(tool, reasoning), known), None);
         assert_eq!(
-            why(&names(Some("passthrough"), None), model),
-            Some(Fallback::Passthrough)
-        );
-        assert_eq!(
-            why(&names(Some("passthrough"), Some("qwen3")), model),
-            Some(Fallback::Passthrough)
-        );
-        assert_eq!(
-            why(&names(None, Some("passthrough")), model),
-            Some(Fallback::Passthrough)
+            why(&names(tool, reasoning), unknown),
+            Some(Fallback::NoTable)
         );
     }
 
     // The flags' way back, for every model, the registry's included. The tool-call name is
-    // one no table answers to (`pythonic`): a name a table answers to (`mistral`) names that
+    // one no table answers to (`sarashina`): a name a table answers to (`mistral`) names that
     // table instead.
-    let pythonic = pair(Some("pythonic"), None);
+    let sarashina = pair(Some("sarashina"), None);
     let passthrough = pair(None, Some("passthrough"));
     assert_eq!(
-        why(&ModelNames::flagged(&pythonic), unknown),
+        why(&ModelNames::flagged(&sarashina), unknown),
         Some(Fallback::LegacyToolName)
     );
     assert_eq!(
         why(&ModelNames::flagged(&passthrough), unknown),
-        Some(Fallback::Passthrough)
+        Some(Fallback::NoTable)
     );
     assert_eq!(
-        why(&ModelNames::flagged(&pythonic), known),
+        why(&ModelNames::flagged(&sarashina), known),
         Some(Fallback::LegacyToolName)
     );
-    assert_eq!(
-        why(&ModelNames::flagged(&passthrough), known),
-        Some(Fallback::Passthrough)
-    );
+    assert_eq!(why(&ModelNames::flagged(&passthrough), known), None);
 
-    // Nothing anywhere: a reasoning name alone that no table answers to, in the labels or
-    // in the flags, else no name at all; the flags' legacy name decides after labels that
-    // select nothing.
+    // Nothing anywhere: no name at all, or a reasoning name a table reads the thought for,
+    // alone, in the labels or in the flags, over a served name whose part marks no row; the
+    // flags' legacy name decides after labels that select nothing.
     let r1 = pair(None, Some("deepseek_r1"));
+    let no_row = "acme/sarashina2-7b";
     assert_eq!(
         why(&ModelNames::default(), unknown),
         Some(Fallback::NoTable)
     );
     assert_eq!(
-        why(&ModelNames::flagged(&r1), unknown),
+        why(&ModelNames::flagged(&r1), no_row),
         Some(Fallback::ReasoningNameOnly)
     );
     assert_eq!(
-        why(&names(None, Some("deepseek_r1")), unknown),
+        why(&names(None, Some("deepseek_r1")), no_row),
         Some(Fallback::ReasoningNameOnly)
     );
     assert_eq!(
-        why(&labeled(r1, &pythonic), unknown),
+        why(&labeled(r1, &sarashina), unknown),
         Some(Fallback::LegacyToolName)
     );
+    // A reasoning name alone that a table answers to names that table: the older `step3`
+    // reasoning parser's name reads with the steptml table, in the flags as in the labels.
+    let step3 = pair(None, Some("step3"));
+    assert_eq!(why(&ModelNames::flagged(&step3), unknown), None);
+    assert_eq!(why(&names(None, Some("step3")), unknown), None);
 
     // A table reads: the registry's for a model it knows, or the one a reasoning name alone
     // answers to.
     assert_eq!(why(&ModelNames::default(), known), None);
     assert_eq!(why(&names(None, Some("deepseek_r1")), known), None);
     assert_eq!(why(&names(None, Some("qwen3")), unknown), None);
+    // So does the one that reads the thought for a reasoning name alone no table answers to.
+    assert_eq!(why(&names(None, Some("deepseek_r1")), unknown), None);
     assert!(matches!(
         reading(
             ParserChoice::Symphony,
@@ -1123,6 +1215,158 @@ fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
             &templates()
         ),
         Ok(Reading::Legacy)
+    ));
+}
+
+/// `passthrough` names no reader: under the tool-call name the table the precedence gives
+/// reads the model without its calls (the variant kept for the table), in the labels as in
+/// the flags; under the reasoning name alone the table reads whole, the thought being left
+/// unread at the assignment; both names leave the whole output to the plain table, for a
+/// model the registry does not know too; a source that selects a reader decides alone. A
+/// model no table reads keeps the legacy parsers, for want of a table.
+#[test]
+fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() {
+    use crate::routers::grpc::regular::symphony::reader::asked;
+    let known = "Qwen/Qwen3-8B";
+    let unknown = "acme/ministral-3-14b-instruct-w4a16";
+    fn labeled<'a>(labels: Names, flags: &'a Names) -> ModelNames<'a> {
+        ModelNames {
+            labels,
+            flags,
+            by_alias: &[],
+        }
+    }
+    let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
+        Decision::Table(format) => format,
+        _ => panic!("no table of the registry or of a name reads {model}"),
+    };
+    let why = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
+        Decision::Legacy(why) => Some(why),
+        _ => None,
+    };
+    let registry = || for_model_shared(known).expect("the registry's table");
+    let named = |name: &str| answering_to(name).expect("a table").shared();
+    let no_flags = Names::default();
+    let tool = pair(Some("passthrough"), None);
+    let reasoning = pair(None, Some("passthrough"));
+    let both = pair(Some("passthrough"), Some("passthrough"));
+
+    // One name, in the labels as in the flags: the registry's table for a model it knows,
+    // without its calls under the tool-call name and whole under the reasoning name; one it
+    // does not know keeps the legacy parsers for want of a table.
+    for (name, calls) in [(&tool, true), (&reasoning, false)] {
+        for names in [labeled(name.clone(), &no_flags), ModelNames::flagged(name)] {
+            assert!(
+                Arc::ptr_eq(&read(&names, known), &asked(registry(), calls, false)),
+                "{name:?}"
+            );
+            assert_eq!(why(&names, unknown), Some(Fallback::NoTable), "{name:?}");
+        }
+    }
+    // Both names: the plain table, whatever the registry knows of the model.
+    for names in [labeled(both.clone(), &no_flags), ModelNames::flagged(&both)] {
+        for model in [known, unknown] {
+            assert!(Arc::ptr_eq(&read(&names, model), &Table::Plain.shared()));
+        }
+    }
+
+    // Beside a reasoning name a table answers to, that table reads the thought alone: the
+    // registry's own for a model it reads with it, the name's for any other, and ahead of
+    // the registry in the flags, where the tool-call name is one set.
+    let beside = pair(Some("passthrough"), Some("qwen3"));
+    assert!(Arc::ptr_eq(
+        &read(&labeled(beside.clone(), &no_flags), known),
+        &asked(registry(), true, false)
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&labeled(beside, &no_flags), unknown),
+        &asked(named("qwen3"), true, false)
+    ));
+    let ling = pair(Some("passthrough"), Some("ling"));
+    assert!(Arc::ptr_eq(
+        &read(&ModelNames::flagged(&ling), known),
+        &asked(named("ling"), true, false)
+    ));
+    // Beside one that gives way the registry's table reads a model it knows, and the name's
+    // table one it does not.
+    let kimi = names(Some("passthrough"), Some("kimi"));
+    assert!(Arc::ptr_eq(
+        &read(&kimi, known),
+        &asked(registry(), true, false)
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&kimi, unknown),
+        &asked(named("kimi"), true, false)
+    ));
+
+    // A source that selects a reader decides alone: the labels' table reads whole over the
+    // flags' `passthrough`, and the flags' table reads whole under the labels' reasoning name;
+    // labels that select nothing take the flags' cut beside their own; a legacy tool-call
+    // name in the flags keeps the legacy parsers.
+    let qwen = pair(Some("qwen"), None);
+    for flags in [&tool, &reasoning, &both] {
+        assert!(
+            Arc::ptr_eq(&read(&labeled(qwen.clone(), flags), known), &registry()),
+            "{flags:?}"
+        );
+    }
+    assert!(Arc::ptr_eq(
+        &read(
+            &labeled(reasoning.clone(), &pair(Some("mistral_v13"), None)),
+            known
+        ),
+        &named("mistral_v13")
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&labeled(tool.clone(), &reasoning), known),
+        &Table::Plain.shared()
+    ));
+    assert_eq!(
+        why(
+            &labeled(reasoning.clone(), &pair(Some("sarashina"), None)),
+            known
+        ),
+        Some(Fallback::LegacyToolName)
+    );
+
+    // The reasoning name in force is the labels' before the flags': a name of theirs that no
+    // table answers to keeps the thought read under the flags' `passthrough`, and the flags'
+    // tool-call name still leaves the calls unread.
+    let r1 = pair(None, Some("deepseek_r1"));
+    assert!(Arc::ptr_eq(
+        &read(&labeled(r1.clone(), &reasoning), known),
+        &registry()
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&labeled(r1.clone(), &both), known),
+        &asked(registry(), true, false)
+    ));
+    // For a model nothing else reads, the table that reads the thought for that name reads,
+    // without its calls.
+    assert!(Arc::ptr_eq(
+        &read(&labeled(r1, &reasoning), unknown),
+        &asked(Table::DeepSeekV3.shared(), true, false)
+    ));
+
+    // What preparation keeps for the request: a table where one reads, the counted reason
+    // where none does.
+    assert!(matches!(
+        reading(
+            ParserChoice::Symphony,
+            &names(Some("passthrough"), None),
+            known,
+            &templates()
+        ),
+        Ok(Reading::Table(_, false))
+    ));
+    assert!(matches!(
+        reading(
+            ParserChoice::Symphony,
+            &names(Some("passthrough"), None),
+            unknown,
+            &templates()
+        ),
+        Ok(Reading::Fallback(Fallback::NoTable))
     ));
 }
 
@@ -1149,7 +1393,7 @@ fn a_reasoning_name_alone_the_registry_sets_aside_is_spelled_for_the_warning() {
     for flags in [
         pair(Some("mistral_v13"), None),
         pair(Some(TEMPLATE_PARSER), None),
-        pair(Some("pythonic"), None),
+        pair(Some("sarashina"), None),
         pair(None, Some("passthrough")),
         pair(Some("qwen"), Some("ling")),
     ] {
@@ -1184,7 +1428,7 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
     let registry = for_model_shared(step).expect("the registry knows Step 3.5 Flash");
     let decided = |flags: &Names, model: &str| match decision(&ModelNames::flagged(flags), model) {
         Decision::Table(format) => format,
-        Decision::Template | Decision::Legacy(_) => panic!("a table reads {model}"),
+        _ => panic!("a table reads {model}"),
     };
 
     let by_flags = decided(&pair(Some("qwen_xml"), None), step);
@@ -1207,13 +1451,21 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
         &Table::Qwen3.shared()
     ));
 
+    // The older `step3` pair answers to the steptml table: the flags read the model with it.
+    let step3 = pair(Some("step3"), Some("step3"));
+    assert!(flags_read_first(&step3));
+    assert!(Arc::ptr_eq(
+        &decided(&step3, step),
+        &Table::Steptml.shared()
+    ));
+
     // A legacy tool-call name no table answers to keeps the legacy parsers for the model the
     // registry knows, and the labels still decide over the flags.
-    let step3 = pair(Some("step3"), Some("step3"));
+    let sarashina = pair(Some("sarashina"), None);
     assert!(matches!(
         reading(
             ParserChoice::Symphony,
-            &ModelNames::flagged(&step3),
+            &ModelNames::flagged(&sarashina),
             step,
             &templates()
         ),
@@ -1221,13 +1473,13 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
     ));
     let labeled = ModelNames {
         labels: pair(Some("qwen_xml"), None),
-        flags: &step3,
+        flags: &sarashina,
         by_alias: &[],
     };
     assert!(Arc::ptr_eq(
         &match decision(&labeled, step) {
             Decision::Table(format) => format,
-            Decision::Template | Decision::Legacy(_) => panic!("the labels' table reads"),
+            _ => panic!("the labels' table reads"),
         },
         &registry
     ));
@@ -1318,7 +1570,7 @@ fn the_table_label_a_model_counts_under_is_known_from_its_names() {
     );
     assert_eq!(
         read(pair(Some("passthrough"), None), &no_flags, "Qwen/Qwen3-8B"),
-        None
+        Some("qwen3")
     );
 }
 
@@ -1343,7 +1595,7 @@ fn the_table_the_cards_mark_is_taken_as_a_names_table_is() {
         };
         match decision(&names, model) {
             Decision::Table(format) => format,
-            Decision::Template | Decision::Legacy(_) => panic!("the mark reads {model}"),
+            Decision::Template(_) | Decision::Legacy(_) => panic!("the mark reads {model}"),
         }
     };
     assert!(Arc::ptr_eq(&read(step), &registry));
@@ -1398,7 +1650,7 @@ fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
     );
     assert_eq!(
         read(
-            &labeled(marked(Some("pythonic"), Some("passthrough")), &v13),
+            &labeled(marked(Some("sarashina"), Some("passthrough")), &v13),
             unknown
         ),
         table("gpt_oss")
@@ -1431,5 +1683,585 @@ fn under_the_legacy_parser_choice_a_table_the_cards_mark_reads_nothing() {
         let read = reads(ParserChoice::Legacy, &names, model, &templates())
             .map(|format| format.map(|format| format.name().to_string()));
         assert_eq!(read, Ok(None), "{model}");
+    }
+}
+
+/// Every name rule of both legacy registries, its stem as a sample name: what a part of the
+/// name marks (`symphony::formats::table_for_name_part`) is the table [`selection`] reads of
+/// the pair of legacy names the two rules detect for it, whole; where the pair selects none,
+/// no row for a name a tool-call rule detects, and for a name a thought rule alone detects the
+/// table that reads the thought of the rule's parser name (the one the name answers to, or
+/// the one [`thought_only`] gives), for the thought alone; alone, and two rules in one name.
+/// Two exceptions, named: `mm-m2` marks the table of the line it names, whose thought the
+/// legacy parser of its name read, where the name itself answers to the next line's table;
+/// `deepseek-` marks the table every listed checkpoint of that line reads with, where the
+/// parser name its rule detects (`pythonic`) answers to the Llama 4 table.
+#[test]
+fn a_part_of_a_name_marks_the_table_the_legacy_name_rules_select() {
+    const THOUGHT: &[(&str, &str)] = &[
+        ("gemma-4", "gemma4"),
+        ("gemma4", "gemma4"),
+        ("hy4", "hy_v4"),
+        ("hy_v4", "hy_v4"),
+        ("deepseek-r1", "deepseek_r1"),
+        ("deepseek-v4.1", "deepseek_v41"),
+        ("deepseek_v41", "deepseek_v41"),
+        ("deepseek-v41", "deepseek_v41"),
+        ("deepseek-v4", "deepseek_v4"),
+        ("deepseek_v4", "deepseek_v4"),
+        ("deepseek-v3.1", "deepseek_v31"),
+        ("deepseek-v3-1", "deepseek_v31"),
+        ("qwen3-thinking", "qwen3_thinking"),
+        ("qwen-thinking", "qwen3_thinking"),
+        ("qwen3", "qwen3"),
+        ("qwen", "qwen3"),
+        ("glm45", "glm45"),
+        ("glm47", "glm45"),
+        ("glm-5", "glm45"),
+        ("kimi-k2-thinking", "kimi_thinking"),
+        ("kimi-k2.5", "kimi_k25"),
+        ("kimi-k3", "kimi_k3"),
+        ("kimi_k3", "kimi_k3"),
+        ("kimi", "kimi"),
+        ("step3", "step3"),
+        ("minimax-m3", "minimax_m3"),
+        ("mm-m3", "minimax_m3"),
+        ("minimax", "minimax"),
+        ("minimax-m2", "minimax"),
+        ("mm-m2", "minimax"),
+        ("command-r", "cohere_cmd"),
+        ("command-a", "cohere_cmd"),
+        ("c4ai-command", "cohere_cmd"),
+        ("cohere", "cohere_cmd"),
+        ("nemotron-nano", "nano_v3"),
+        ("nemotron-super", "nano_v3"),
+        ("nano-v3", "nano_v3"),
+        ("nemotron-3", "nano_v3"),
+        ("inkling", "inkling"),
+    ];
+    const SAMPLES: &[&str] = &[
+        "gpt-4",
+        "gpt-3.5",
+        "gpt-4o",
+        "claude-",
+        "mistral-",
+        "mixtral-",
+        "qwen/qwen3.5",
+        "qwen3.5",
+        "qwen/qwen3.6",
+        "qwen3.6",
+        "qwen/qwen3.8",
+        "qwen3.8",
+        "qwen/qwen3-coder",
+        "qwen3-coder",
+        "qwen",
+        "nemotron-3",
+        "llama-4",
+        "meta-llama-4",
+        "llama-3.2",
+        "meta-llama-3.2",
+        "llama-",
+        "meta-llama-",
+        "deepseek-v3",
+        "deepseek-ai/deepseek-v3",
+        "deepseek-v3.1",
+        "deepseek-ai/deepseek-v3.1",
+        "deepseek-v3.2",
+        "deepseek-ai/deepseek-v3.2",
+        "deepseek-v4",
+        "deepseek-ai/deepseek-v4",
+        "deepseek-v4.1",
+        "deepseek_v41",
+        "deepseek-v41",
+        "deepseek-ai/deepseek-v4.1",
+        "deepseek-ai/deepseek-v41",
+        "deepseek-",
+        "glm-4.5",
+        "glm-4.6",
+        "glm-4.7",
+        "glm-5",
+        "glm-",
+        "sarashina",
+        "step3",
+        "step-3",
+        "kimi-k2",
+        "moonshot*/kimi-k2",
+        "hy4",
+        "hy_v4",
+        "kimi-k3",
+        "moonshot*/kimi-k3",
+        "kimi_k3",
+        "moonshot*/kimi_k3",
+        "inkling",
+        "minimax",
+        "minimax-m3",
+        "minimaxai/minimax-m3",
+        "mm-m3",
+        "command-r",
+        "command-r-plus",
+        "command-a",
+        "c4ai-command",
+        "cohere",
+        "cohereforai",
+        "gemini-",
+        "palm-",
+        "gemma-4",
+        "gemma4",
+        "gemma-",
+        "deepseek-r1",
+        "deepseek_v4",
+        "deepseek-v3-1",
+        "qwen3-thinking",
+        "qwen-thinking",
+        "qwen3",
+        "glm45",
+        "glm47",
+        "kimi-k2-thinking",
+        "kimi-k2.5",
+        "kimi",
+        "minimax-m2",
+        "mm-m2",
+        "nemotron-nano",
+        "nemotron-super",
+        "nano-v3",
+    ];
+    // The samples of the tool-call rules stand first, the names a thought rule alone reads last.
+    const CALL_RULES: usize = 68;
+    let calls = tool_parser::ParserFactory::new();
+    // The tool-call registry itself; the thought registry tells no name it detects, so its rules
+    // are walked as it walks them: the first, in its order, the lowered name holds.
+    let selected = |id: &str| {
+        let lower = id.to_lowercase();
+        let call = calls.registry().resolve_model_to_parser(id);
+        let thought = THOUGHT
+            .iter()
+            .find(|(part, _)| lower.contains(part))
+            .map(|(_, name)| *name);
+        // The exception: the longest tool-call stem the name holds is `deepseek-`.
+        let stem = SAMPLES[..CALL_RULES]
+            .iter()
+            .filter(|stem| **stem != "hy_v4" && lower.contains(**stem))
+            .max_by_key(|stem| stem.len());
+        if stem == Some(&"deepseek-") {
+            return Some(NamePart::Whole(Table::DeepSeekV3));
+        }
+        match selection(&pair(call.as_deref(), thought)) {
+            Selection::Table(table) => Some(NamePart::Whole(table)),
+            Selection::Template | Selection::Legacy | Selection::Nothing => match (call, thought) {
+                (Some(_), _) => Some(NamePart::NoRow),
+                // The exception: the rule of `mm-m2` alone detects the name `minimax` with no
+                // tool-call rule beside it (every other stem of that name holds one).
+                (None, Some("minimax")) => Some(NamePart::Thought(Table::MinimaxM2)),
+                (None, Some(name)) => Some(NamePart::Thought(
+                    answering_to(name)
+                        .or_else(|| thought_only(name))
+                        .unwrap_or_else(|| panic!("no table reads the thought of {name}")),
+                )),
+                (None, None) => None,
+            },
+        }
+    };
+    for id in SAMPLES {
+        assert_eq!(table_for_name_part(id), selected(id), "{id}");
+    }
+    let mut walked = 0;
+    for first in SAMPLES {
+        for second in SAMPLES {
+            let id = format!("{first}+{second}");
+            // A pattern with a star in its middle is read with the star as written: no name
+            // holds it. Of two tool-call stems of one length the legacy registry takes either,
+            // by the order of a hash map: no reading to hold a part against.
+            let lengths = SAMPLES[..CALL_RULES]
+                .iter()
+                .filter(|stem| **stem != "hy_v4" && id.contains(**stem))
+                .map(|stem| stem.len());
+            let longest = lengths.clone().max();
+            let tied = longest
+                .is_some_and(|longest| lengths.filter(|length| *length == longest).count() > 1);
+            if id.contains('*') || tied {
+                continue;
+            }
+            assert_eq!(table_for_name_part(&id), selected(&id), "{id}");
+            walked += 1;
+        }
+    }
+    assert!(walked > 4_000, "{walked} pairs walked");
+    // The seven stems a thought rule alone detects, each for the thought alone.
+    let thought_alone: Vec<&str> = SAMPLES
+        .iter()
+        .copied()
+        .filter(|id| matches!(table_for_name_part(id), Some(NamePart::Thought(_))))
+        .collect();
+    assert_eq!(
+        thought_alone,
+        [
+            "glm45",
+            "glm47",
+            "kimi",
+            "mm-m2",
+            "nemotron-nano",
+            "nemotron-super",
+            "nano-v3"
+        ]
+    );
+}
+
+#[test]
+fn a_part_of_a_name_is_asked_behind_every_name_set_for_the_model() {
+    // A served name no group lists that holds a part of the tagged Qwen 3 row: the part reads
+    // it only where neither the labels nor the flags name anything.
+    let model = "acme/qwen3.5-tune";
+    assert_eq!(
+        table_for_name_part(model),
+        Some(NamePart::Whole(Table::Qwen3Tagged))
+    );
+    let no_flags = Names::default();
+    let read = |labels: Names, flags: &Names| {
+        let names = ModelNames {
+            labels,
+            flags,
+            by_alias: &[],
+        };
+        match decision(&names, model) {
+            Decision::Table(format) => Ok(format),
+            Decision::Legacy(why) => Err(Some(why)),
+            Decision::Template(_) => Err(None),
+        }
+    };
+    let reads_with = |read: Result<Arc<Format>, Option<Fallback>>, table: Table| {
+        read.is_ok_and(|format| Arc::ptr_eq(&format, &table.shared()))
+    };
+    assert!(reads_with(
+        read(Names::default(), &no_flags),
+        Table::Qwen3Tagged
+    ));
+    // A table's own name, in the labels or in the flags, reads the model, not the part's row.
+    assert!(reads_with(
+        read(pair(Some("mistral"), None), &no_flags),
+        Table::Mistral
+    ));
+    assert!(reads_with(
+        read(Names::default(), &pair(Some("mistral"), None)),
+        Table::Mistral
+    ));
+    // A legacy tool-call name no table answers to keeps the legacy parsers.
+    let sarashina = pair(Some("sarashina"), None);
+    assert_eq!(
+        read(sarashina.clone(), &no_flags).err(),
+        Some(Some(Fallback::LegacyToolName))
+    );
+    assert_eq!(
+        read(Names::default(), &sarashina).err(),
+        Some(Some(Fallback::LegacyToolName))
+    );
+    // A reasoning name alone that a table answers to reads the model with that table, not the
+    // part's row: the older `step3` reasoning parser's name with the steptml table.
+    let step3 = pair(None, Some("step3"));
+    assert!(reads_with(read(step3.clone(), &no_flags), Table::Steptml));
+    assert!(reads_with(read(Names::default(), &step3), Table::Steptml));
+    // A reasoning name a table reads the thought for, alone: the part is asked ahead of the
+    // name's own table, and its row reads the model whole, its calls and its thought.
+    for name in ["deepseek_r1", "qwen3_thinking", "base", "glm45", "nano_v3"] {
+        let alone = pair(None, Some(name));
+        assert!(
+            reads_with(read(alone.clone(), &no_flags), Table::Qwen3Tagged),
+            "{name} in the labels"
+        );
+        assert!(
+            reads_with(read(Names::default(), &alone), Table::Qwen3Tagged),
+            "{name} in the flags"
+        );
+    }
+    // `passthrough` names no reader, so the part is asked: its row reads the model without the
+    // calls the name leaves unread.
+    let without_calls = asked(Table::Qwen3Tagged.shared(), true, false);
+    for cut in [
+        read(pair(Some("passthrough"), None), &no_flags),
+        read(Names::default(), &pair(Some("passthrough"), None)),
+    ] {
+        assert!(cut.is_ok_and(|format| Arc::ptr_eq(&format, &without_calls)));
+    }
+}
+
+#[test]
+fn a_name_a_group_lists_is_read_by_its_group_whatever_part_it_holds() {
+    let no_flags = Names::default();
+    let unnamed = ModelNames {
+        labels: Names::default(),
+        flags: &no_flags,
+        by_alias: &[],
+    };
+    let mut held = 0;
+    for (primary, also, table) in symphony::formats::groups() {
+        for model in std::iter::once(primary).chain(also.iter().copied()) {
+            // A listed name that holds a part of another row, one that marks no row, or one
+            // of the third kind.
+            if !table_for_name_part(model).is_some_and(|marked| marked != NamePart::Whole(table)) {
+                continue;
+            }
+            held += 1;
+            let listed = for_model_shared(model).expect("a listed name");
+            let read = match decision(&unnamed, model) {
+                Decision::Table(format) => Some(format),
+                Decision::Template(_) | Decision::Legacy(_) => None,
+            };
+            assert!(
+                read.is_some_and(|format| Arc::ptr_eq(&format, &listed)),
+                "{model}"
+            );
+        }
+    }
+    assert!(held > 0, "no listed name holds a part of another row");
+}
+
+/// A reasoning name a table reads the thought for (`THOUGHT_ONLY`), alone, in the labels as in
+/// the flags: for a model nothing else reads, the name's table reads the thought and hands the
+/// calls on unread (the variant kept for the table without its calls), and the request is no
+/// fallback; the table a part of the served name marks reads the model whole ahead of it, and
+/// so does the registry's table for a model it knows. The name in force is the labels' before
+/// the flags', one of no list keeps the legacy parsers, and beside a tool-call name the
+/// reasoning name is not asked.
+#[test]
+fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_reads() {
+    use crate::routers::grpc::regular::symphony::reader::asked;
+    let unknown = "acme/served-name";
+    let marked = "acme/qwen3.5-tune";
+    let known = "Qwen/Qwen3-8B";
+    assert_eq!(
+        (table_for(unknown), table_for_name_part(unknown)),
+        (None, None)
+    );
+    assert_eq!(
+        (table_for(marked), table_for_name_part(marked)),
+        (None, Some(NamePart::Whole(Table::Qwen3Tagged)))
+    );
+    let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
+        Decision::Table(format) => format,
+        _ => panic!("a table reads {model}"),
+    };
+    let cut = |table: Table| asked(table.shared(), true, false);
+    let registry = for_model_shared(known).expect("the registry's table");
+    assert_eq!(
+        THOUGHT_ONLY.map(|(name, table)| (name, table.name())),
+        [
+            ("base", "qwen3"),
+            ("qwen3_thinking", "qwen3"),
+            ("glm45", "glm4"),
+            ("nano_v3", "qwen3_tagged"),
+            ("deepseek_r1", "deepseek_v3"),
+        ]
+    );
+    for (name, table) in THOUGHT_ONLY {
+        let alone = pair(None, Some(name));
+        for names in [
+            ModelNames::labeled(alone.clone()),
+            ModelNames::flagged(&alone),
+        ] {
+            assert!(Arc::ptr_eq(&read(&names, unknown), &cut(table)), "{name}");
+            assert!(
+                Arc::ptr_eq(&read(&names, marked), &Table::Qwen3Tagged.shared()),
+                "{name}"
+            );
+            assert!(Arc::ptr_eq(&read(&names, known), &registry), "{name}");
+            assert!(
+                matches!(
+                    reading(ParserChoice::Symphony, &names, unknown, &templates()),
+                    Ok(Reading::Table(_, false))
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    // The labels' name is in force before the flags'; one a table answers to reads with it.
+    let r1 = pair(None, Some("deepseek_r1"));
+    let glm = pair(None, Some("glm45"));
+    let step3 = pair(None, Some("step3"));
+    let labeled = |labels: &Names, flags: &Names| match decision(
+        &ModelNames {
+            labels: labels.clone(),
+            flags,
+            by_alias: &[],
+        },
+        unknown,
+    ) {
+        Decision::Table(format) => Ok(format),
+        Decision::Legacy(why) => Err(Some(why)),
+        Decision::Template(_) => Err(None),
+    };
+    assert!(labeled(&r1, &glm).is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::DeepSeekV3))));
+    assert!(labeled(&glm, &r1).is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::Glm4))));
+    let steptml = Table::Steptml.shared();
+    assert!(labeled(&step3, &r1).is_ok_and(|format| Arc::ptr_eq(&format, &steptml)));
+    // Beside a tool-call name the reasoning name is not asked: that name's table reads, whole.
+    assert!(Arc::ptr_eq(
+        &read(&names(Some("qwen"), Some("deepseek_r1")), unknown),
+        &Table::Qwen3.shared()
+    ));
+}
+
+/// `passthrough` leaves nothing unread of the table the cards mark: the mark reads the model
+/// whole whatever the names, `passthrough` among them, beside the mark in the labels as in
+/// the flags, which registration says of the name (`check_local_worker`).
+#[test]
+fn a_passthrough_name_leaves_nothing_unread_of_the_table_the_cards_mark() {
+    let model = "acme/served-name";
+    let none = Names::default();
+    let marked = |names: Names| Names {
+        table: Some(Table::GptOss),
+        ..names
+    };
+    let read = |names: &ModelNames<'_>| match decision(names, model) {
+        Decision::Table(format) => format,
+        _ => panic!("the mark reads {model}"),
+    };
+    for (tool, reasoning) in [
+        (Some("passthrough"), None),
+        (None, Some("passthrough")),
+        (Some("passthrough"), Some("passthrough")),
+    ] {
+        let name = pair(tool, reasoning);
+        for names in [
+            ModelNames {
+                labels: marked(name.clone()),
+                flags: &none,
+                by_alias: &[],
+            },
+            ModelNames {
+                labels: marked(Names::default()),
+                flags: &name,
+                by_alias: &[],
+            },
+        ] {
+            assert!(
+                Arc::ptr_eq(&read(&names), &Table::GptOss.shared()),
+                "{name:?}"
+            );
+            assert!(!thought_left_unread(&names), "{name:?}");
+        }
+    }
+}
+
+/// A reasoning name a table reads the thought for, alone, over a served name whose longest
+/// part marks no row: no table reads the calls the legacy tool-call rule of that part reads,
+/// so the legacy parsers keep the model as before the name's table came, under the reason of
+/// a reasoning name alone, in the labels as in the flags, and the rule's parser reads the
+/// list of calls the name's table would hand on as content.
+#[tokio::test]
+async fn a_thought_name_over_a_part_that_marks_no_row_keeps_the_legacy_parsers() {
+    let model = "acme/sarashina2-7b";
+    assert_eq!(table_for(model), None);
+    assert_eq!(table_for_name_part(model), Some(NamePart::NoRow));
+    let alone = pair(None, Some("deepseek_r1"));
+    for names in [
+        ModelNames::labeled(alone.clone()),
+        ModelNames::flagged(&alone),
+    ] {
+        assert!(matches!(
+            decision(&names, model),
+            Decision::Legacy(Fallback::ReasoningNameOnly)
+        ));
+        assert!(matches!(
+            reading(ParserChoice::Symphony, &names, model, &templates()),
+            Ok(Reading::Fallback(Fallback::ReasoningNameOnly))
+        ));
+        // A served name that holds no part is read by the name's table without its calls.
+        assert!(matches!(
+            decision(&names, "acme/served-name"),
+            Decision::Table(_)
+        ));
+    }
+    // The legacy tool-call rule of the part, and what its parser reads of a list of calls.
+    let tools = tool_parser::ParserFactory::new();
+    assert_eq!(
+        tools.registry().resolve_model_to_parser(model).as_deref(),
+        Some("sarashina")
+    );
+    let parser = tools
+        .registry()
+        .create_for_model(model)
+        .expect("the rule's parser");
+    let (_, calls) = parser
+        .parse_complete("[{'name': 'get_weather', 'arguments': {'city': 'Paris'}}]")
+        .await
+        .expect("a legacy read");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "get_weather");
+    assert!(
+        calls[0].function.arguments.contains("Paris"),
+        "{}",
+        calls[0].function.arguments
+    );
+}
+
+/// The parts of the third kind, two served names each (the name rules of the legacy reasoning
+/// parsers that alone detect a name): where no name is set, the table the part marks reads the
+/// thought and hands the calls on unread (the variant kept for the table without its calls),
+/// and the request is no fallback; under a reasoning name a table reads the thought for,
+/// alone, the name's own table reads so, not the part's; a `passthrough` tool-call name alone
+/// leaves unread what the part's table hands on already, by one kept variant that reads as it.
+#[test]
+fn a_part_of_the_third_kind_reads_the_thought_and_hands_the_calls_on_unread() {
+    let cut = |table: Table| asked(table.shared(), true, false);
+    let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
+        Decision::Table(format) => format,
+        _ => panic!("a table reads {model}"),
+    };
+    let none = Names::default();
+    let r1 = pair(None, Some("deepseek_r1"));
+    let passthrough = pair(Some("passthrough"), None);
+    for (model, table) in [
+        ("glm45-flash", Table::Glm4),
+        ("zai-org/GLM45-Air", Table::Glm4),
+        ("glm47-plus", Table::Glm4),
+        ("zai-org/GLM47", Table::Glm4),
+        ("kimi-chat", Table::Kimi),
+        ("moonshotai/Kimi-Instruct", Table::Kimi),
+        ("mm-m2-chat", Table::MinimaxM2),
+        ("org/MM-M2.5", Table::MinimaxM2),
+        ("nemotron-nano-4b", Table::Qwen3Tagged),
+        ("nvidia/Nemotron-Nano-9B-v2", Table::Qwen3Tagged),
+        ("nemotron-super-49b", Table::Qwen3Tagged),
+        ("nvidia/Nemotron-Super-v1.5", Table::Qwen3Tagged),
+        ("nano-v3-chat", Table::Qwen3Tagged),
+        ("org/Nano-V3-Reasoning", Table::Qwen3Tagged),
+    ] {
+        assert_eq!(table_for(model), None, "{model}");
+        assert_eq!(
+            table_for_name_part(model),
+            Some(NamePart::Thought(table)),
+            "{model}"
+        );
+        let unnamed = ModelNames::flagged(&none);
+        assert!(Arc::ptr_eq(&read(&unnamed, model), &cut(table)), "{model}");
+        assert!(
+            matches!(
+                reading(ParserChoice::Symphony, &unnamed, model, &templates()),
+                Ok(Reading::Table(_, false))
+            ),
+            "{model}"
+        );
+        assert_eq!(
+            table_label_read(&unnamed, model),
+            Some(telemetry::table_label(cut(table).name())),
+            "{model}"
+        );
+        // The name in force reads the thought by its own table, not by the part's.
+        for names in [ModelNames::labeled(r1.clone()), ModelNames::flagged(&r1)] {
+            assert!(
+                Arc::ptr_eq(&read(&names, model), &cut(Table::DeepSeekV3)),
+                "{model}"
+            );
+        }
+        // `passthrough` as the tool-call name leaves the calls unread, which the part's table
+        // without its calls does already: the variant of that variant reads as it, kept once.
+        for names in [
+            ModelNames::labeled(passthrough.clone()),
+            ModelNames::flagged(&passthrough),
+        ] {
+            let left = read(&names, model);
+            assert_eq!(*left, *cut(table), "{model}");
+            assert!(Arc::ptr_eq(&left, &read(&names, model)), "{model}");
+        }
     }
 }

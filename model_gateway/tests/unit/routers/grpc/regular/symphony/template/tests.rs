@@ -42,6 +42,46 @@ async fn the_template_compiles_into_a_table_with_the_layout_its_chat_template_gi
     assert!(format.layout().is_none(), "no rendering, no layout");
 }
 
+/// A worker's `passthrough` name beside the flags' `hf`: under the tool-call name the response
+/// template's table reads the model without its calls, by the variant kept for the table;
+/// under the reasoning name it stays whole and compiled, as without the name.
+#[tokio::test]
+async fn the_templates_table_reads_without_the_calls_a_passthrough_name_leaves_unread() {
+    use crate::{
+        config::{ParserChoice, TEMPLATE_PARSER},
+        routers::grpc::{
+            regular::symphony::{
+                names::{reading, Reading},
+                reader::asked,
+                testing::pair,
+            },
+            utils::ModelNames,
+        },
+    };
+    let templates = templates_with("m", qwen3_5_tokenizer()).await;
+    let hf = pair(Some(TEMPLATE_PARSER), Some(TEMPLATE_PARSER));
+    let read = |tool: Option<&str>, reasoning: Option<&str>| {
+        let names = ModelNames {
+            labels: pair(tool, reasoning),
+            flags: &hf,
+            by_alias: &[],
+        };
+        match reading(ParserChoice::Symphony, &names, "m", &templates) {
+            Ok(Reading::Table(format, compiled)) => (format, compiled),
+            _ => panic!("the response template's table reads the model"),
+        }
+    };
+    let whole = templates.format("m").expect("a table");
+    let (format, compiled) = read(None, None);
+    assert!(Arc::ptr_eq(&format, &whole) && compiled);
+    // Without its calls the variant has no tag for a forced call: it is not held to the
+    // template's tags.
+    let (format, compiled) = read(Some("passthrough"), None);
+    assert!(Arc::ptr_eq(&format, &asked(Arc::clone(&whole), true, false)) && !compiled);
+    let (format, compiled) = read(None, Some("passthrough"));
+    assert!(Arc::ptr_eq(&format, &whole) && compiled);
+}
+
 #[tokio::test]
 async fn a_table_is_compiled_once_per_tokenizer() {
     let registry = Arc::new(TokenizerRegistry::new());

@@ -1703,11 +1703,14 @@ struct ModelArgs {
     /// registry): a Symphony table's name reads with that table,
     /// and so does a legacy parser's name whose format a table reads (qwen
     /// for qwen3, qwen_xml for qwen3_tagged: the table's aliases, so
-    /// existing flags keep a working parser); any other legacy parser's
-    /// name keeps the legacy parsers (the Symphony crate lists each with
-    /// the reason, passthrough among them), and no name leaves the legacy
-    /// parsers to detect. A request's X-SMG-Parser header overrides the
-    /// flag for that request.
+    /// existing flags keep a working parser); passthrough names no parser
+    /// (the table that reads the model leaves that channel as written); any
+    /// other legacy tool-call parser's name keeps the legacy parsers (the
+    /// Symphony crate lists each with the reason). With no name, a model the
+    /// registry does not know reads with the table a part of its served name
+    /// marks (the legacy parsers' name rules), and a name no part of which
+    /// marks a table is left to the legacy parsers to detect. A request's
+    /// X-SMG-Parser header overrides the flag for that request.
     #[arg(long, default_value = "symphony", value_parser = ["legacy", "symphony"], help_heading = "Parsers")]
     parser: String,
 

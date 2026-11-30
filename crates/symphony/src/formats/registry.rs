@@ -72,11 +72,17 @@ macro_rules! tables {
 
 tables! {
     /// [`qwen3()`] with JSON calls.
-    Qwen3 => "qwen3", || qwen3(CallSyntax::Json);
+    Qwen3 => "qwen3", || qwen3(CallSyntax::Json), marked Marks::of_name(&["qwen"], &[]);
     /// [`qwen3()`] with tagged calls, each value on its own line: Qwen 3.5 and later, Qwen3-Coder.
     Qwen3Tagged => "qwen3_tagged", || {
         qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine))
-    };
+    }, marked Marks::of_name(
+        &[
+            "qwen/qwen3.5", "qwen3.5", "qwen/qwen3.6", "qwen3.6", "qwen/qwen3.8", "qwen3.8",
+            "qwen/qwen3-coder", "qwen3-coder", "nemotron-3",
+        ],
+        &[],
+    );
     /// [`qwen3()`] with tagged calls and the value between the tags directly: MiMo.
     Qwen3TaggedDirect => "qwen3_tagged_direct", || {
         qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct))
@@ -84,13 +90,22 @@ tables! {
     /// [`qwen2_5()`].
     Qwen2_5 => "qwen2.5", qwen2_5;
     /// [`deepseek_v4()`].
-    DeepSeekV4 => "deepseek_v4", deepseek_v4;
+    DeepSeekV4 => "deepseek_v4", deepseek_v4, marked Marks::of_name(
+        &["deepseek-v4", "deepseek-ai/deepseek-v4"],
+        &[(1, "deepseek_v4")],
+    );
     /// [`deepseek_v4_1()`].
-    DeepSeekV4_1 => "deepseek_v4.1", deepseek_v4_1;
+    DeepSeekV4_1 => "deepseek_v4.1", deepseek_v4_1, marked Marks::of_name(
+        &[
+            "deepseek-v4.1", "deepseek_v41", "deepseek-v41", "deepseek-ai/deepseek-v4.1",
+            "deepseek-ai/deepseek-v41",
+        ],
+        &[],
+    );
     /// [`seed_oss()`].
     SeedOss => "seed_oss", seed_oss;
     /// [`hy4()`].
-    Hy4 => "hy4", hy4;
+    Hy4 => "hy4", hy4, marked Marks::of_name(&["hy4"], &[(0, "hy_v4")]);
     /// [`hy_v3()`].
     HyV3 => "hy_v3", hy_v3;
     /// [`ling()`].
@@ -104,23 +119,37 @@ tables! {
     /// [`xlam()`].
     Xlam => "xlam", xlam;
     /// [`json()`].
-    Json => "json", json;
+    Json => "json", json, marked Marks::of_name(
+        &[
+            "gpt-4", "gpt-3.5", "gpt-4o", "claude-", "llama-", "meta-llama-", "llama-3.2",
+            "meta-llama-3.2", "glm-", "gemini-", "palm-", "gemma-",
+        ],
+        &[],
+    );
     /// [`minimax_m2()`].
-    MinimaxM2 => "minimax_m2", minimax_m2;
+    MinimaxM2 => "minimax_m2", minimax_m2, marked Marks::of_name(&["minimax"], &[]);
     /// [`minimax_m3()`].
-    MinimaxM3 => "minimax_m3", minimax_m3;
+    MinimaxM3 => "minimax_m3", minimax_m3, marked Marks::of_name(
+        &["minimax-m3", "minimaxai/minimax-m3", "mm-m3"],
+        &[],
+    );
     /// [`steptml()`].
-    Steptml => "steptml", steptml;
+    Steptml => "steptml", steptml, marked Marks::of_name(&["step3", "step-3"], &[]);
     /// [`mistral_v13()`].
     MistralV13 => "mistral_v13", mistral_v13;
     /// [`llama_nemotron()`].
     LlamaNemotron => "llama_nemotron", llama_nemotron;
     /// [`command()`].
-    Command => "command", command;
+    Command => "command", command, marked Marks::of_name(
+        &[
+            "command-r", "command-r-plus", "command-a", "c4ai-command", "cohere", "cohereforai",
+        ],
+        &[],
+    );
     /// [`kimi_k3()`].
-    KimiK3 => "kimi_k3", kimi_k3;
+    KimiK3 => "kimi_k3", kimi_k3, marked Marks::of_name(&["kimi-k3", "kimi_k3"], &[]);
     /// [`inkling()`].
-    Inkling => "inkling", inkling;
+    Inkling => "inkling", inkling, marked Marks::of_name(&["inkling"], &[]);
     /// [`inkling2()`].
     Inkling2 => "inkling2", inkling2;
     /// [`minicpm5()`].
@@ -128,13 +157,13 @@ tables! {
     /// [`dots3()`].
     Dots3 => "dots3", dots3;
     /// [`gemma4()`].
-    Gemma4 => "gemma4", gemma4;
+    Gemma4 => "gemma4", gemma4, marked Marks::of_name(&["gemma-4", "gemma4"], &[]);
     /// [`function_gemma()`].
     FunctionGemma => "function_gemma", function_gemma;
     /// [`glm()`].
-    Glm => "glm", glm;
+    Glm => "glm", glm, marked Marks::of_name(&["glm-4.7", "glm-5"], &[]);
     /// [`glm4()`].
-    Glm4 => "glm4", glm4;
+    Glm4 => "glm4", glm4, marked Marks::of_name(&["glm-4.5", "glm-4.6"], &[]);
     /// [`k2_horizon()`].
     K2Horizon => "k2_horizon", k2_horizon;
     /// [`longcat()`].
@@ -144,17 +173,26 @@ tables! {
     /// [`plain()`].
     Plain => "plain", plain;
     /// [`deepseek_v3()`].
-    DeepSeekV3 => "deepseek_v3", deepseek_v3;
+    DeepSeekV3 => "deepseek_v3", deepseek_v3, marked Marks::of_name(
+        &["deepseek-v3", "deepseek-ai/deepseek-v3", "deepseek-"],
+        &[],
+    );
     /// [`deepseek_v3_1()`].
-    DeepSeekV3_1 => "deepseek_v3.1", deepseek_v3_1;
+    DeepSeekV3_1 => "deepseek_v3.1", deepseek_v3_1, marked Marks::of_name(
+        &["deepseek-v3.1", "deepseek-ai/deepseek-v3.1"],
+        &[],
+    );
     /// [`deepseek_v3_2()`].
-    DeepSeekV3_2 => "deepseek_v3.2", deepseek_v3_2;
+    DeepSeekV3_2 => "deepseek_v3.2", deepseek_v3_2, marked Marks::of_name(
+        &["deepseek-v3.2", "deepseek-ai/deepseek-v3.2"],
+        &[],
+    );
     /// [`llama4()`].
-    Llama4 => "llama4", llama4;
+    Llama4 => "llama4", llama4, marked Marks::of_name(&["llama-4", "meta-llama-4"], &[]);
     /// [`mistral()`].
-    Mistral => "mistral", mistral;
+    Mistral => "mistral", mistral, marked Marks::of_name(&["mistral-", "mixtral-"], &[]);
     /// [`kimi_k2()`].
-    KimiK2 => "kimi_k2", kimi_k2;
+    KimiK2 => "kimi_k2", kimi_k2, marked Marks::of_name(&["kimi-k2"], &[]);
     /// [`kimi()`].
     Kimi => "kimi", kimi;
     /// [`gpt_oss()`].
@@ -162,6 +200,8 @@ tables! {
         architectures: &["GptOssForCausalLM"],
         model_types: &["gpt_oss"],
         id_part: Some("gpt-oss"),
+        name_parts: &[],
+        later_parts: &[],
     };
 }
 
@@ -171,7 +211,8 @@ struct Row {
     table: Table,
     name: &'static str,
     build: fn() -> Format,
-    /// What a model card says that marks its checkpoint as this table's family ([`Marks`]).
+    /// What a model card says that marks its checkpoint as this table's family, and the parts of
+    /// a served name that mark it where nothing else reads the model ([`Marks`]).
     marks: Marks,
 }
 
@@ -179,19 +220,43 @@ struct Row {
 /// served under: an architecture or a model type of its configuration, as written, or a part its
 /// id holds in any ASCII case. A row says the three that mark its family; most rows say none, and
 /// their checkpoints are found by repository name alone ([`table_for`]).
+///
+/// Beside them stand the marks of a second, weaker strength, read by [`table_for_name_part`]
+/// alone and never by [`table_for_card`]: the parts of a served name that mark the row for a
+/// model nothing else reads. They are the name rules of the legacy parsers, each on the row of
+/// the table that reads what the rule's parsers read; `deepseek-` alone stands on the row of
+/// the table the registry gives every listed checkpoint of its line, whose calls its legacy
+/// rule did not read. The parts of a third kind mark a table
+/// for the thought alone and stand in a list of their own ([`THOUGHT_PARTS`]), asked last.
 struct Marks {
     architectures: &'static [&'static str],
     model_types: &'static [&'static str],
     id_part: Option<&'static str>,
+    /// The parts of the first kind: of every row's, and of the parts that mark no row
+    /// ([`UNMARKING_PARTS`]), the longest a name holds stands.
+    name_parts: &'static [&'static str],
+    /// The parts of the second kind, each with its place among every row's: they are asked only
+    /// of a name that holds no part of the first kind, and the lowest place a name holds stands.
+    later_parts: &'static [(u8, &'static str)],
 }
 
 impl Marks {
     /// No mark: the row's checkpoints are found by name alone.
-    const NONE: Self = Self {
-        architectures: &[],
-        model_types: &[],
-        id_part: None,
-    };
+    const NONE: Self = Self::of_name(&[], &[]);
+
+    /// The marks of a row no card marks: the parts of a served name alone.
+    const fn of_name(
+        name_parts: &'static [&'static str],
+        later_parts: &'static [(u8, &'static str)],
+    ) -> Self {
+        Self {
+            architectures: &[],
+            model_types: &[],
+            id_part: None,
+            name_parts,
+            later_parts,
+        }
+    }
 
     /// Whether one of `architectures`, the `model_type` or a part of `id` is a mark of the row.
     fn mark<A: AsRef<str>>(&self, architectures: &[A], model_type: Option<&str>, id: &str) -> bool {
@@ -459,6 +524,95 @@ pub fn table_for_card<A: AsRef<str>>(
     ROWS.iter()
         .find(|row| row.marks.mark(architectures, model_type, id))
         .map(|row| row.table)
+}
+
+/// The parts of the first kind ([`Marks`]) that mark no row: where one is the longest part a
+/// name holds, [`table_for_name_part`] answers [`NamePart::NoRow`], although a shorter part of
+/// a row holds too. Each is a name rule of a legacy parser no table answers to.
+const UNMARKING_PARTS: [&str; 1] = ["sarashina"];
+
+/// The parts of the third kind, each with the table it marks for the thought alone
+/// ([`NamePart::Thought`]): the name rules of the legacy reasoning parsers that read a served
+/// name no legacy tool-call rule reads, in the order those rules were asked. They are asked
+/// only of a name that holds no part of the first or second kind ([`Marks`]), and the first a
+/// name holds stands. The table is the one that reads the thought the rule's parser read:
+/// `mm-m2` names the line whose thought stands between `<think>` and `</think>`.
+const THOUGHT_PARTS: [(&str, Table); 7] = [
+    ("glm45", Table::Glm4),
+    ("glm47", Table::Glm4),
+    ("kimi", Table::Kimi),
+    ("mm-m2", Table::MinimaxM2),
+    ("nemotron-nano", Table::Qwen3Tagged),
+    ("nemotron-super", Table::Qwen3Tagged),
+    ("nano-v3", Table::Qwen3Tagged),
+];
+
+/// What a part of a served name marks ([`table_for_name_part`]), for a model nothing else
+/// reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamePart {
+    /// The part marks a table for the whole output: a caller reads the model with the table
+    /// as it stands, its thought and its calls.
+    Whole(Table),
+    /// The part marks a table for the thought alone: a caller reads the model with the table
+    /// without its calls ([`Format::without_calls`]), so the thought is read and whatever else
+    /// the model writes is content as written.
+    Thought(Table),
+    /// The longest part the name holds marks no table: the name is of a family no table reads.
+    /// A caller reads the model with no table by its name, and where it has another reader
+    /// for such a family it keeps that reader; a name that holds no part at all is the `None`
+    /// of the lookup, which says nothing of the name's family.
+    NoRow,
+}
+
+/// What a part of a served name marks, for a model nothing else reads: a weaker mark than
+/// every other lookup's, to be asked last. It is no fact of a card, and [`table_for_card`] does
+/// not read it; a checkpoint a group lists is found by [`table_for`] whatever parts its name
+/// holds, and a caller that holds a parser name, a card's mark or a listed name takes that first.
+///
+/// Of the parts of the first kind, the longest that `id` holds in any ASCII case stands, across
+/// every row: its row's table for the whole output ([`NamePart::Whole`]), or
+/// [`NamePart::NoRow`] where it is a part that marks no row. Of two parts of one length, one
+/// that marks no row stands, then the first row's in the tables' order. Only where `id` holds
+/// no part of the first kind are the parts of the second kind asked: the one at the lowest
+/// place marks its row, for the whole output too. Only where `id` holds neither are the parts
+/// of the third kind asked, in their own order: the first that `id` holds marks its table for
+/// the thought alone ([`NamePart::Thought`]). `None` where `id` holds no part at all. The name
+/// is scanned in place: nothing is allocated.
+pub fn table_for_name_part(id: &str) -> Option<NamePart> {
+    let mut longest: Option<(usize, NamePart)> = None;
+    let mut offer = |part: &str, marked: NamePart| {
+        if part.len() > longest.map_or(0, |(len, _)| len) && holds(id, part) {
+            longest = Some((part.len(), marked));
+        }
+    };
+    for part in UNMARKING_PARTS {
+        offer(part, NamePart::NoRow);
+    }
+    for row in &ROWS {
+        for part in row.marks.name_parts {
+            offer(part, NamePart::Whole(row.table));
+        }
+    }
+    if let Some((_, marked)) = longest {
+        return Some(marked);
+    }
+    ROWS.iter()
+        .flat_map(|row| {
+            row.marks
+                .later_parts
+                .iter()
+                .map(move |(place, part)| (*place, *part, row.table))
+        })
+        .filter(|(_, part, _)| holds(id, part))
+        .min_by_key(|(place, _, _)| *place)
+        .map(|(_, _, table)| NamePart::Whole(table))
+        .or_else(|| {
+            THOUGHT_PARTS
+                .iter()
+                .find(|(part, _)| holds(id, part))
+                .map(|(_, table)| NamePart::Thought(*table))
+        })
 }
 
 /// Every group the registry knows: the primary's id, its other checkpoints by repository name,
@@ -1206,5 +1360,135 @@ mod tests {
             .collect();
         assert_eq!(marked, [Table::GptOss]);
         assert_eq!(Table::named("gpt_oss"), Some(Table::GptOss));
+    }
+
+    #[test]
+    fn a_part_of_a_served_name_marks_its_row_the_longest_first() {
+        let whole = |table| Some(NamePart::Whole(table));
+        for (id, marked) in [
+            ("acme/Qwen3.5-27B-tune", whole(Table::Qwen3Tagged)),
+            ("my-qwen-tune", whole(Table::Qwen3)),
+            ("DeepSeek-V4.1-q4", whole(Table::DeepSeekV4_1)),
+            ("deepseek-v4-flash", whole(Table::DeepSeekV4)),
+            ("glm-4.6-awq", whole(Table::Glm4)),
+            ("glm-9", whole(Table::Json)),
+            ("MiniMax-M3-mlx", whole(Table::MinimaxM3)),
+            ("minimax-text", whole(Table::MinimaxM2)),
+            ("Llama-4-Scout", whole(Table::Llama4)),
+            ("deepseek-r1-distill", whole(Table::DeepSeekV3)),
+            ("step3-vl", whole(Table::Steptml)),
+            // The longest part marks no row, although a shorter part of a row holds.
+            ("sarashina-qwen", Some(NamePart::NoRow)),
+            // No part at all.
+            ("acme/served-name", None),
+            ("", None),
+        ] {
+            assert_eq!(table_for_name_part(id), marked, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_later_part_marks_only_a_name_that_holds_no_part_of_the_first_kind() {
+        let whole = |table| Some(NamePart::Whole(table));
+        assert_eq!(table_for_name_part("acme/hy_v4-tune"), whole(Table::Hy4));
+        assert_eq!(
+            table_for_name_part("DeepSeek_V4_flash"),
+            whole(Table::DeepSeekV4)
+        );
+        // The lowest place stands, whatever the rows' order and the order in the name.
+        assert_eq!(table_for_name_part("hy_v4-deepseek_v4"), whole(Table::Hy4));
+        assert_eq!(table_for_name_part("deepseek_v4-hy_v4"), whole(Table::Hy4));
+        // A part of the first kind is asked first: a shorter one, and one that marks no row.
+        assert_eq!(table_for_name_part("qwen-hy_v4"), whole(Table::Qwen3));
+        assert_eq!(
+            table_for_name_part("sarashina-hy_v4"),
+            Some(NamePart::NoRow)
+        );
+    }
+
+    #[test]
+    fn a_part_of_the_third_kind_marks_a_table_for_the_thought_alone_and_is_asked_last() {
+        let thought = |table| Some(NamePart::Thought(table));
+        // Two names a part, in either case: the first is the part's own.
+        for (id, marked) in [
+            ("glm45-flash", thought(Table::Glm4)),
+            ("zai-org/GLM45-Air", thought(Table::Glm4)),
+            ("glm47-plus", thought(Table::Glm4)),
+            ("zai-org/GLM47", thought(Table::Glm4)),
+            ("kimi-chat", thought(Table::Kimi)),
+            ("moonshotai/Kimi-Instruct", thought(Table::Kimi)),
+            ("mm-m2-chat", thought(Table::MinimaxM2)),
+            ("org/MM-M2.5", thought(Table::MinimaxM2)),
+            ("nemotron-nano-4b", thought(Table::Qwen3Tagged)),
+            ("nvidia/Nemotron-Nano-9B-v2", thought(Table::Qwen3Tagged)),
+            ("nemotron-super-49b", thought(Table::Qwen3Tagged)),
+            ("nvidia/Nemotron-Super-v1.5", thought(Table::Qwen3Tagged)),
+            ("nano-v3-chat", thought(Table::Qwen3Tagged)),
+            ("org/Nano-V3-Reasoning", thought(Table::Qwen3Tagged)),
+            // Of two the name holds, the first in the parts' order stands, wherever it stands
+            // in the name.
+            ("kimi-glm45", thought(Table::Glm4)),
+            ("nano-v3-mm-m2", thought(Table::MinimaxM2)),
+        ] {
+            assert_eq!(table_for_name_part(id), marked, "{id}");
+        }
+        // A part of the first or second kind is asked first: one of a row, one that marks no
+        // row, and a later part.
+        for (id, marked) in [
+            ("kimi-k2-glm45", Some(NamePart::Whole(Table::KimiK2))),
+            ("minimax-mm-m2", Some(NamePart::Whole(Table::MinimaxM2))),
+            ("sarashina-kimi", Some(NamePart::NoRow)),
+            ("hy_v4-nano-v3", Some(NamePart::Whole(Table::Hy4))),
+        ] {
+            assert_eq!(table_for_name_part(id), marked, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_parts_of_a_name_are_no_mark_of_a_card_and_each_stands_once() {
+        let none: [&str; 0] = [];
+        for id in ["acme/Qwen3.5-27B-tune", "hy_v4", "deepseek-r1"] {
+            assert_eq!(table_for_card(&none, None, id), None, "{id}");
+        }
+        let first: Vec<&str> = ROWS
+            .iter()
+            .flat_map(|row| row.marks.name_parts.iter().copied())
+            .chain(UNMARKING_PARTS)
+            .collect();
+        for (at, part) in first.iter().enumerate() {
+            assert!(!part.is_empty(), "an empty part");
+            assert!(
+                first[..at]
+                    .iter()
+                    .all(|other| !other.eq_ignore_ascii_case(part)),
+                "{part} stands twice"
+            );
+        }
+        // A later part that held a part of the first kind would never be asked, and two at one
+        // place would stand by the rows' order.
+        let later: Vec<(u8, &str)> = ROWS
+            .iter()
+            .flat_map(|row| row.marks.later_parts.iter().copied())
+            .collect();
+        for (at, (place, part)) in later.iter().enumerate() {
+            assert!(first.iter().all(|kind| !holds(part, kind)), "{part}");
+            assert!(
+                later[..at].iter().all(|(other, _)| other != place),
+                "{part} shares its place"
+            );
+        }
+        // A part of the third kind that held a part of the first or second kind, or one
+        // before it in its own list, would never be asked.
+        for (at, (part, _)) in THOUGHT_PARTS.iter().enumerate() {
+            assert!(!part.is_empty(), "an empty part");
+            assert!(first.iter().all(|kind| !holds(part, kind)), "{part}");
+            assert!(later.iter().all(|(_, kind)| !holds(part, kind)), "{part}");
+            assert!(
+                THOUGHT_PARTS[..at]
+                    .iter()
+                    .all(|(other, _)| !holds(part, other)),
+                "{part} is hidden"
+            );
+        }
     }
 }

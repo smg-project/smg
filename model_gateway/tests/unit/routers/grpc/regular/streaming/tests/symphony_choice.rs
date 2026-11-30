@@ -144,6 +144,7 @@ fn chat_spec_of(
     let mut spec = ChatResponseSpec::from(&request);
     spec.symphony = assign_for(
         Reading::Table((family.format)(), false),
+        false,
         Asks::Chat(&request),
         None,
         family.prompt,
@@ -501,6 +502,7 @@ fn message_spec_of(family: &Family, tools: &[&str], choice: Value) -> MessagesRe
     let mut spec = MessagesResponseSpec::from(&request);
     spec.symphony = assign_for(
         Reading::Table((family.format)(), false),
+        false,
         Asks::for_messages(&request, false),
         None,
         family.prompt,

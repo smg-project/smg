@@ -229,17 +229,27 @@ and later and Qwen3-Coder). `formats::for_model` picks the table from the model 
 repository name in any case, the group's primary or any checkpoint under **Also**, so a model
 listed here with a table needs neither flag once the gateway reads it with Symphony (a quantized
 or renamed checkpoint is not listed: the flags, or its workers' labels, name its table until its
-group names it; where neither names anything and the older parsers detect no parser by its served
-name, a `--model-alias` of it that is a listed name gives
-it that name's table (of several, the first in sorted order); else it keeps the older parsers). The flags stay: under `--parser symphony` the gateway maps a legacy tool-call or reasoning parser's
+group names it; where neither names a reader, a part of its served name marks its table
+(`formats::table_for_name_part`, the name rules of the older parsers): `NamePart::Whole` gives the
+table for the whole output, `NamePart::Thought` the table without its calls, so the thought is read
+and the rest is content as written, and a name whose longest part marks no row (`NamePart::NoRow`)
+keeps the older parsers; a name that holds no part takes the table of a `--model-alias` of it that
+is a listed name (of several, the first in sorted order), else it keeps the older parsers). The flags stay: under `--parser symphony` the gateway maps a legacy tool-call or reasoning parser's
 name whose format a table reads to that table (`qwen` for `qwen3`, `qwen_xml` for `qwen3_tagged`, a
 launcher's `muse` for `muse_spark`; a family's name reads with the table of the family's current
 line, `minimax` for `minimax_m3`, and the M2 line names `minimax_m2`; the map is the gateway's `routers::grpc::utils::ALIASES`, beside
 its parser resolution), so a deployment's existing flags keep a working parser under Symphony, the
 gateway's default parser; a legacy name no table answers to keeps the legacy parsers as a tool-call
-name and selects nothing as a reasoning name alone, and the gateway lists each such name with the
-reason (`utils::UNANSWERED`); its test over both legacy registries holds every legacy name to one of
-three: a table's own name (`qwen3`, `gemma4`), a row of `ALIASES`, or a row of `UNANSWERED`. A name
+name and selects nothing as a reasoning name alone (`passthrough` names no reader in either place:
+the table that reads the model hands the calls, or the thought, on in the content as written); a
+reasoning name whose thought a table reads (`deepseek_r1`, `qwen3_thinking`, `base`, `glm45`,
+`nano_v3`) selects nothing alone either, and where nothing else reads the model it is read by a
+table: the one a part of the served name marks for the whole output, else its own table without
+its calls, so the thought is read and the calls stay in the content as written (a served name whose
+longest part marks no row keeps the legacy parsers). The gateway lists each name no table answers
+to with the reason (`utils::UNANSWERED`); its test over both legacy registries holds every legacy
+name to one of four: a table's own name (`qwen3`, `gemma4`), a row of `ALIASES`, a reasoning name
+whose thought a table reads, or a row of `UNANSWERED`. A name
 that selects a table and that no legacy parser of its own kind has binds the other flag, or a
 worker's other label, to the same table, by any name the table answers to, or to nothing
 (`--tool-call-parser qwen_xml --reasoning-parser qwen3_tagged` names one table twice), else the

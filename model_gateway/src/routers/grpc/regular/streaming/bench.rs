@@ -255,6 +255,7 @@ impl ForcedChat {
     fn assignment(&self) -> Option<Assignment> {
         assign_for(
             Reading::Table(self.table.shared(), false),
+            false,
             Asks::Chat(&self.request),
             Some(&self.schema),
             self.prompt,

@@ -23,7 +23,10 @@ use super::{
     SymphonyError,
 };
 #[cfg(test)]
-use super::{names::reading, template::Templates};
+use super::{
+    names::{reading, thought_left_unread},
+    template::Templates,
+};
 use crate::routers::grpc::utils::{decode_in_chunks, gives_way, isolation, CallIdFamily};
 #[cfg(test)]
 use crate::{config::ParserChoice, routers::grpc::utils::ModelNames};
@@ -277,6 +280,7 @@ pub(crate) fn assign(
 ) -> Result<Option<Assignment>, SymphonyError> {
     Ok(assign_for(
         reading(parser, names, asks.model(), templates)?,
+        thought_left_unread(names),
         asks,
         constraint,
         prompt,
@@ -290,7 +294,11 @@ pub(crate) fn assign(
 /// passes it, `ProcessingState::reading`). The table goes without its calls where the legacy path
 /// would run no tool parser and the table reads no call with no tool declared, without its
 /// thought where it would run no reasoning parser
-/// ([`Asks::no_calls_for`], [`Asks::no_reasoning`], [`asked`]). A call the conversation
+/// ([`Asks::no_calls_for`], [`Asks::no_reasoning`], [`asked`]), and without its thought where the
+/// names set for the model hand the thought on unread (`thought_unread`,
+/// [`thought_left_unread`](super::names::thought_left_unread)): the thought reaches the content
+/// as written, as for a request that keeps the reasoning there, and only here: the table
+/// passed stays whole for what a request asks of it. A call the conversation
 /// established without a tool inventory comes back as a call under either parser.
 ///
 /// `constraint` is one no table built (`WorkerConstraint::table`): the older registry's where
@@ -330,6 +338,7 @@ pub(crate) fn assign(
 /// the decision and derives the profile first.
 pub(crate) fn assign_for(
     read: Reading,
+    thought_unread: bool,
     asks: Asks<'_>,
     constraint: Option<&(String, String)>,
     prompt: &str,
@@ -348,27 +357,26 @@ pub(crate) fn assign_for(
     // (`Asks::no_calls_for`, `Asks::forbids_for`); request building reads the word of the table
     // as assigned for the response spec (its variant without calls answers `false`).
     let table_reads = format.reads_calls_without_tools();
+    let no_reasoning = thought_unread || asks.no_reasoning();
     let schema_alone = constraint.is_some_and(|(kind, _)| kind == "json_schema");
     let (format, forcing, is_forced) = if schema_alone {
         match asks.choice().as_deref() {
             Some(ToolChoice::Function { function, .. }) => (
-                forced(format, ForcedCall::Arguments, asks.no_reasoning()),
+                forced(format, ForcedCall::Arguments, no_reasoning),
                 Some(function.name.clone()),
                 true,
             ),
-            Some(choice) if choice.forces_call() => (
-                forced(format, ForcedCall::List, asks.no_reasoning()),
-                None,
-                true,
-            ),
-            _ => (asked(format, true, asks.no_reasoning()), None, false),
+            Some(choice) if choice.forces_call() => {
+                (forced(format, ForcedCall::List, no_reasoning), None, true)
+            }
+            _ => (asked(format, true, no_reasoning), None, false),
         }
     } else {
         (
             asked(
                 format,
                 asks.no_calls_for(provider, table_reads),
-                asks.no_reasoning(),
+                no_reasoning,
             ),
             None,
             false,
@@ -393,7 +401,7 @@ pub(crate) fn assign_for(
             // Kept in the content, arguments that may open with any byte: no byte tells that
             // JSON from a thought, and read as a thought it is content and no call.
             Some(_)
-                if asks.no_reasoning()
+                if no_reasoning
                     && !constraint.is_some_and(|(_, schema)| holds_to_an_object(schema)) =>
             {
                 ("", None)

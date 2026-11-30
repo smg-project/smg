@@ -902,7 +902,7 @@ fn explicit_names_win_over_the_registry() {
         PROMPT,
     );
     assert_eq!(assigned.expect("assigned").format.name(), "qwen3");
-    let legacy = names(Some("pythonic"), Some("deepseek_r1"));
+    let legacy = names(Some("sarashina"), Some("deepseek_r1"));
     assert!(assign(
         ParserChoice::Symphony,
         &legacy,
@@ -911,8 +911,9 @@ fn explicit_names_win_over_the_registry() {
         PROMPT
     )
     .is_none());
-    // A reasoning name alone that selects no table leaves the choice to the registry: a
-    // known model takes its table and the table's tag, an unknown one the legacy parsers.
+    // A reasoning name alone a table reads the thought for leaves the choice to the registry:
+    // a known model takes its table and the table's tag, and one whose served name holds a
+    // part that marks no row keeps the legacy parsers.
     let required = request(json!({"tool_choice": "required"}));
     let reasoning_only = names(None, Some("deepseek_r1"));
     assert!(constraint(
@@ -931,7 +932,8 @@ fn explicit_names_win_over_the_registry() {
         PROMPT,
     );
     assert_eq!(assigned.expect("assigned").format.name(), "qwen3");
-    let unknown_required = request(json!({"model": "unknown", "tool_choice": "required"}));
+    let no_row = "acme/sarashina2-7b";
+    let unknown_required = request(json!({"model": no_row, "tool_choice": "required"}));
     assert!(constraint(
         ParserChoice::Symphony,
         &reasoning_only,
@@ -943,22 +945,31 @@ fn explicit_names_win_over_the_registry() {
     assert!(assign(
         ParserChoice::Symphony,
         &reasoning_only,
-        &unknown,
+        &request(json!({"model": no_row})),
         None,
         PROMPT
     )
     .is_none());
-    // `passthrough` alone is the choice to leave the thought as written: the legacy
-    // parsers keep a known model too.
+    // One a table answers to reads a model the registry does not know with that table.
+    let assigned = assign(
+        ParserChoice::Symphony,
+        &names(None, Some("step3")),
+        &unknown,
+        None,
+        PROMPT,
+    );
+    assert_eq!(assigned.expect("assigned").format.name(), "steptml");
+    // `passthrough` alone is the choice to leave the thought as written: the registry's
+    // table reads a known model, without its thought.
     let passthrough_only = names(None, Some("passthrough"));
-    assert!(assign(
+    let assigned = assign(
         ParserChoice::Symphony,
         &passthrough_only,
         &request(json!({})),
         None,
-        PROMPT
-    )
-    .is_none());
+        PROMPT,
+    );
+    assert_eq!(assigned.expect("assigned").format.name(), "qwen3");
     let kimi = names(Some("kimi_k3"), None);
     let assigned = assign(
         ParserChoice::Symphony,
@@ -1080,6 +1091,7 @@ fn the_calls_stay_where_the_table_reads_them_without_tools() {
     let assigned = |table: &Format, asks: Asks<'_>| {
         assign_for(
             Reading::Table(Arc::new(table.clone()), false),
+            false,
             asks,
             None,
             PROMPT,
@@ -1442,6 +1454,7 @@ fn forced_events(
 ) -> Vec<Event<'static>> {
     let assignment = assign_for(
         Reading::Table(Table::Qwen3.shared(), false),
+        false,
         Asks::Chat(forced),
         Some(schema),
         PROMPT,
@@ -1893,6 +1906,7 @@ fn a_forced_call_whose_output_never_decides_ends_after_the_prompts_replay() {
         let read = |start: GrammarStart, output: &str| {
             let assignment = assign_for(
                 Reading::Table(Table::Qwen3.shared(), false),
+                false,
                 Asks::Chat(&forced),
                 Some(&schema),
                 PROMPT,
@@ -2088,6 +2102,7 @@ fn read_stopping(
 ) -> (Vec<bool>, Vec<Event<'static>>) {
     let assignment = assign_for(
         Reading::Table(Table::Qwen3.shared(), false),
+        false,
         Asks::Chat(forced),
         Some(schema),
         PROMPT,
@@ -2221,6 +2236,7 @@ fn every_table_is_assigned_its_forced_variant_under_the_schema() {
             }));
             let assignment = assign_for(
                 Reading::Table(table.shared(), false),
+                false,
                 Asks::Chat(&forced),
                 Some(&schema),
                 PROMPT,
@@ -2293,6 +2309,7 @@ fn a_call_kept_after_a_dropped_one_takes_the_familys_id_of_its_place() {
             }));
             let assignment = assign_for(
                 Reading::Table(table.shared(), false),
+                false,
                 Asks::Chat(&forced),
                 Some(&schema),
                 "",
@@ -2334,6 +2351,7 @@ fn two_calls_kept_after_a_dropped_one_take_the_familys_ids_of_their_places() {
         }));
         let assignment = assign_for(
             Reading::Table(table.shared(), false),
+            false,
             Asks::Chat(&forced),
             Some(&schema),
             "",
@@ -2366,6 +2384,7 @@ fn the_calls_of_a_table_that_gives_way_take_the_familys_id() {
     }));
     let assignment = assign_for(
         Reading::Table(Table::Kimi.shared(), false),
+        false,
         Asks::Chat(&asked),
         None,
         "",
@@ -2425,6 +2444,7 @@ fn a_forced_call_takes_the_familys_id_where_the_family_numbers_its_ids() {
             }));
             let assignment = assign_for(
                 Reading::Table(table.shared(), false),
+                false,
                 Asks::Chat(&forced),
                 Some(&schema),
                 "",
@@ -2516,6 +2536,7 @@ fn every_table_reads_the_json_a_schema_forces_as_the_older_arm_does() {
         for table in Table::ALL {
             let assignment = assign_for(
                 Reading::Table(table.shared(), false),
+                false,
                 Asks::Chat(&forced),
                 Some(&schema),
                 "",
@@ -3224,6 +3245,124 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         .any(|e| matches!(e, Event::ToolCallStart { name, .. } if name == "lookup")));
 }
 
+/// `passthrough` under the table that reads the model, through the assignment: as the
+/// tool-call name the marked call is content byte for byte and the thought is read apart;
+/// alone as the reasoning name the thought is content byte for byte and the call is a call;
+/// both names leave the whole output as content, for a model the registry does not know too.
+#[test]
+fn passthrough_hands_its_channel_on_unread_under_the_table_that_reads_the_model() {
+    const OPENED: &str = "<|im_start|>assistant\n";
+    let read = |names: &ModelNames<'_>, model: &str| {
+        let declared = request(json!({
+            "model": model,
+            "tools": serde_json::to_value(tools()).expect("tools"),
+        }));
+        let assignment =
+            assign(ParserChoice::Symphony, names, &declared, None, OPENED).expect("a table reads");
+        let mut out = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut out).expect("a reader");
+        let events = read_tail(&mut reader, QWEN3_OUTPUT);
+        let calls = events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCallStart { .. }))
+            .count();
+        (
+            assignment.format.name().to_string(),
+            thought_of(&events),
+            content_of(&events),
+            calls,
+        )
+    };
+    let known = "Qwen/Qwen3-8B";
+    let (thought, call) = QWEN3_OUTPUT
+        .split_once("\n\nHello ")
+        .expect("a thought, then a call");
+
+    // The table itself, for the two readings beside it.
+    let (table, read_thought, content, calls) = read(&ModelNames::default(), known);
+    assert_eq!(
+        (table.as_str(), read_thought.as_str(), calls),
+        ("qwen3", "plan", 1)
+    );
+    assert!(!content.contains(call), "{content}");
+
+    // The tool-call name: the call and its markers are content as written.
+    let (table, read_thought, content, calls) = read(&names(Some("passthrough"), None), known);
+    assert_eq!(
+        (table.as_str(), read_thought.as_str(), calls),
+        ("qwen3", "plan", 0)
+    );
+    assert_eq!(content, format!("\n\nHello {call}"));
+
+    // The reasoning name alone: the thought and its markers are content as written.
+    let (table, read_thought, content, calls) = read(&names(None, Some("passthrough")), known);
+    assert_eq!(
+        (table.as_str(), read_thought.as_str(), calls),
+        ("qwen3", "", 1)
+    );
+    assert_eq!(content, format!("{thought}\n\nHello "));
+
+    // Both names: the whole output is content, whatever the registry knows of the model.
+    let whole = names(Some("passthrough"), Some("passthrough"));
+    for model in [known, "acme/ministral-3-14b-instruct-w4a16"] {
+        let (_, read_thought, content, calls) = read(&whole, model);
+        assert_eq!((read_thought.as_str(), calls), ("", 0), "{model}");
+        assert_eq!(content, QWEN3_OUTPUT, "{model}");
+    }
+
+    // The thought is left unread by the reasoning name in force, the labels' before the
+    // flags': a label no table answers to keeps the thought read under the flags'
+    // `passthrough`, and a label of `passthrough` leaves it unread under the flags' table.
+    let passthrough = pair(None, Some("passthrough"));
+    let r1 = ModelNames {
+        labels: pair(None, Some("deepseek_r1")),
+        flags: &passthrough,
+        by_alias: &[],
+    };
+    let (_, read_thought, _, calls) = read(&r1, known);
+    assert_eq!((read_thought.as_str(), calls), ("plan", 1));
+    let qwen = pair(Some("qwen"), None);
+    let labeled = ModelNames {
+        labels: passthrough.clone(),
+        flags: &qwen,
+        by_alias: &[],
+    };
+    let (_, read_thought, content, calls) = read(&labeled, known);
+    assert_eq!((read_thought.as_str(), calls), ("", 1));
+    assert_eq!(content, format!("{thought}\n\nHello "));
+}
+
+/// A call the gateway's JSON schema forces under a `passthrough` tool-call name: the table
+/// without its calls has no tag for it, as the legacy parsers have none (the older registry
+/// writes its schema either way), and the output the schema holds is read as the call, as the
+/// legacy path reads it whatever the tool parser.
+#[test]
+fn a_forced_call_under_a_passthrough_tool_name_is_read_as_the_call() {
+    let unread = names(Some("passthrough"), None);
+    let forced = request(json!({
+        "tools": serde_json::to_value(tools()).expect("tools"),
+        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+    }));
+    assert!(constraint(ParserChoice::Symphony, &unread, &forced, &tools(), false).is_none());
+    let schema = schema_of(&forced, &tools());
+    let assignment = assign(
+        ParserChoice::Symphony,
+        &unread,
+        &forced,
+        Some(&schema),
+        PROMPT,
+    )
+    .expect("the model's table reads the forced call");
+    let mut replayed = Events::new();
+    let mut reader = Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
+    let events = read_tail(&mut reader, "plan</think>\n\n{\"q\": 1}");
+    assert_eq!(thought_of(&events), "plan");
+    assert_eq!(
+        calls_of(&events),
+        vec![("lookup".to_string(), json!({"q": 1}))]
+    );
+}
+
 #[test]
 fn a_reader_over_a_tables_variant_gives_the_calls_or_the_thought_as_content() {
     // The table itself: the thought apart, the call a call.
@@ -3308,19 +3447,21 @@ fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_by_reason() 
         "no_table",
         "none",
     );
+    let no_row = request(json!({"model": "acme/sarashina2-7b"}));
     labelled(
-        &counted(&names(None, Some("deepseek_r1")), &unknown, None),
+        &counted(&names(None, Some("deepseek_r1")), &no_row, None),
         "reasoning_name_only",
         "none",
     );
     labelled(
-        &counted(&names(Some("pythonic"), Some("deepseek_r1")), &known, None),
+        &counted(&names(Some("sarashina"), Some("deepseek_r1")), &known, None),
         "legacy_tool_name",
         "none",
     );
+    // `passthrough` names no reader: a model no table reads counts for want of a table.
     labelled(
-        &counted(&names(None, Some("passthrough")), &known, None),
-        "passthrough",
+        &counted(&names(None, Some("passthrough")), &unknown, None),
+        "no_table",
         "none",
     );
 
@@ -3718,4 +3859,508 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         turns.load(Ordering::Relaxed) > 0,
         "the read of a long output held the thread to its end"
     );
+}
+
+/// The two reasoning names whose legacy parser begins in the thought whatever the prompt holds
+/// (`deepseek_r1`, `qwen3_thinking`), alone, for a model nothing else reads: the table that
+/// reads the thought for the name begins in the thought where the prompt ends on its opener,
+/// as every table does. Four answers a name, each beside what the legacy parser of the name
+/// reads of the same text: on a prompt that opens the thought the two read alike; on a prompt
+/// that opens none, an answer with no marker is content (the legacy parser: the thought, whole,
+/// and no content), an answer that holds the closing marker alone is content as written
+/// (the legacy parser: the thought before the marker, the content behind it), and an answer
+/// that opens and closes its thought itself reads alike again.
+#[test]
+fn a_thought_name_alone_begins_in_the_thought_only_where_the_prompt_opens_it() {
+    let legacy = reasoning_parser::ParserFactory::new();
+    let old = |name: &str, output: &str| {
+        let mut parser = legacy
+            .registry()
+            .create_parser(name)
+            .expect("a legacy reasoning parser");
+        let read = parser
+            .detect_and_parse_reasoning(output)
+            .expect("a legacy read");
+        (read.reasoning_text, read.normal_text)
+    };
+    let new = |name: &str, prompt: &str, output: &str| {
+        let unknown = request(json!({"model": "acme/served-name"}));
+        let assignment = assign(
+            ParserChoice::Symphony,
+            &names(None, Some(name)),
+            &unknown,
+            None,
+            prompt,
+        )
+        .expect("the name's table reads");
+        let mut out = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut out).expect("a reader");
+        let events = read_tail(&mut reader, output);
+        (
+            assignment.format.name().to_string(),
+            thought_of(&events),
+            content_of(&events),
+        )
+    };
+    let own = |text: &str| text.to_string();
+    let mut read = Vec::new();
+    for (name, opened, plain) in [
+        ("deepseek_r1", "<｜Assistant｜><think>\n", "<｜Assistant｜>"),
+        (
+            "qwen3_thinking",
+            "<|im_start|>assistant\n<think>\n",
+            "<|im_start|>assistant\n",
+        ),
+    ] {
+        for (prompt, output) in [
+            (opened, "plan</think>answer"),
+            (plain, "answer"),
+            (plain, "plan</think>answer"),
+            (plain, "<think>plan</think>answer"),
+        ] {
+            read.push((
+                name,
+                prompt == opened,
+                output,
+                old(name, output),
+                new(name, prompt, output),
+            ));
+        }
+    }
+    let both = |thought: &str, content: &str| (own(thought), own(content));
+    let table = |name: &str, thought: &str, content: &str| (own(name), own(thought), own(content));
+    assert_eq!(
+        read,
+        [
+            (
+                "deepseek_r1",
+                true,
+                "plan</think>answer",
+                both("plan", "answer"),
+                table("deepseek_v3", "plan", "answer"),
+            ),
+            (
+                "deepseek_r1",
+                false,
+                "answer",
+                both("answer", ""),
+                table("deepseek_v3", "", "answer"),
+            ),
+            (
+                "deepseek_r1",
+                false,
+                "plan</think>answer",
+                both("plan", "answer"),
+                table("deepseek_v3", "", "plan</think>answer"),
+            ),
+            (
+                "deepseek_r1",
+                false,
+                "<think>plan</think>answer",
+                both("plan", "answer"),
+                table("deepseek_v3", "plan", "answer"),
+            ),
+            (
+                "qwen3_thinking",
+                true,
+                "plan</think>answer",
+                both("plan", "answer"),
+                table("qwen3", "plan", "answer"),
+            ),
+            (
+                "qwen3_thinking",
+                false,
+                "answer",
+                both("answer", ""),
+                table("qwen3", "", "answer"),
+            ),
+            (
+                "qwen3_thinking",
+                false,
+                "plan</think>answer",
+                both("plan", "answer"),
+                table("qwen3", "", "plan</think>answer"),
+            ),
+            (
+                "qwen3_thinking",
+                false,
+                "<think>plan</think>answer",
+                both("plan", "answer"),
+                table("qwen3", "plan", "answer"),
+            ),
+        ]
+    );
+}
+
+/// A served name a part of the third kind marks (`symphony::formats::NamePart::Thought`), one
+/// name a table (by its format's name), no parser name set: the table without its calls
+/// beside the legacy reasoning parser the name selected, over four answers, on a prompt that
+/// opens no thought and on one that opens it (the legacy parser is told so, as the legacy path
+/// told it). The two read alike in 17 of the 32 rows; the other 15 stand below, each with both
+/// readings: text before an opener the answer writes itself is content (the legacy whole read
+/// put it in the thought); an opener written inside a thought the prompt opened stays in the
+/// thought as written (the legacy parser took every opener out); the table of `kimi` begins
+/// in no thought by the prompt, so an answer that only closes a thought, or holds no marker,
+/// is content there; and the legacy parser of `minimax` began in the thought whatever the
+/// prompt held, so on a prompt that opens none an answer with no marker, or with the closing
+/// marker alone, is content as written.
+#[test]
+fn a_part_of_the_third_kind_reads_as_its_legacy_parser_did_but_for_the_rows_named() {
+    let legacy = reasoning_parser::ParserFactory::new();
+    let old = |served: &str, begun: bool, output: &str| {
+        let mut parser = legacy
+            .registry()
+            .create_for_model(served)
+            .expect("a legacy reasoning parser");
+        if begun {
+            parser.mark_reasoning_started();
+        }
+        let read = parser
+            .detect_and_parse_reasoning(output)
+            .expect("a legacy read");
+        (read.reasoning_text, read.normal_text)
+    };
+    let new = |served: &str, prompt: &str, output: &str| {
+        let unknown = request(json!({"model": served}));
+        let assignment = assign(
+            ParserChoice::Symphony,
+            &names(None, None),
+            &unknown,
+            None,
+            prompt,
+        )
+        .expect("the part's table reads");
+        let mut out = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut out).expect("a reader");
+        let events = read_tail(&mut reader, output);
+        (
+            assignment.format.name().to_string(),
+            thought_of(&events),
+            content_of(&events),
+        )
+    };
+    let mut alike = 0;
+    let mut apart = Vec::new();
+    for (served, table, opened, plain, open, close) in [
+        (
+            "glm45-flash",
+            "glm4",
+            "<|assistant|>\n<think>",
+            "<|assistant|>\n",
+            "<think>",
+            "</think>",
+        ),
+        (
+            "kimi-chat",
+            "kimi",
+            "<|im_assistant|>assistant<|im_middle|>◁think▷",
+            "<|im_assistant|>assistant<|im_middle|>",
+            "◁think▷",
+            "◁/think▷",
+        ),
+        (
+            "mm-m2-chat",
+            "minimax_m2",
+            "]~b]ai\n<think>\n",
+            "]~b]ai\n",
+            "<think>",
+            "</think>",
+        ),
+        (
+            "nano-v3-chat",
+            "qwen3",
+            "<|im_start|>assistant\n<think>\n",
+            "<|im_start|>assistant\n",
+            "<think>",
+            "</think>",
+        ),
+    ] {
+        for text in [
+            "{o}plan{c}answer",
+            "plan{c}answer",
+            "answer",
+            "note {o}plan{c}answer",
+        ] {
+            let output = text.replace("{o}", open).replace("{c}", close);
+            for (prompt, begun) in [(plain, false), (opened, true)] {
+                let was = old(served, begun, &output);
+                let (name, thought, content) = new(served, prompt, &output);
+                assert_eq!(name, table, "{served}");
+                if was == (thought.clone(), content.clone()) {
+                    alike += 1;
+                } else {
+                    apart.push((served, begun, text, was, (thought, content)));
+                }
+            }
+        }
+    }
+    let both = |thought: &str, content: &str| (thought.to_string(), content.to_string());
+    let whole = "{o}plan{c}answer";
+    let closed = "plan{c}answer";
+    let noted = "note {o}plan{c}answer";
+    let again = both("<think>plan", "answer");
+    let noted_again = both("note <think>plan", "answer");
+    let was_noted = both("note plan", "answer");
+    let now_noted = both("plan", "note answer");
+    let expected = [
+        (
+            "glm45-flash",
+            true,
+            whole,
+            both("plan", "answer"),
+            again.clone(),
+        ),
+        (
+            "glm45-flash",
+            false,
+            noted,
+            was_noted.clone(),
+            now_noted.clone(),
+        ),
+        (
+            "glm45-flash",
+            true,
+            noted,
+            was_noted.clone(),
+            noted_again.clone(),
+        ),
+        (
+            "kimi-chat",
+            true,
+            closed,
+            both("plan", "answer"),
+            both("", "plan◁/think▷answer"),
+        ),
+        (
+            "kimi-chat",
+            true,
+            "answer",
+            both("answer", ""),
+            both("", "answer"),
+        ),
+        (
+            "kimi-chat",
+            false,
+            noted,
+            was_noted.clone(),
+            now_noted.clone(),
+        ),
+        (
+            "kimi-chat",
+            true,
+            noted,
+            was_noted.clone(),
+            now_noted.clone(),
+        ),
+        (
+            "mm-m2-chat",
+            true,
+            whole,
+            both("plan", "answer"),
+            again.clone(),
+        ),
+        (
+            "mm-m2-chat",
+            false,
+            closed,
+            both("plan", "answer"),
+            both("", "plan</think>answer"),
+        ),
+        (
+            "mm-m2-chat",
+            false,
+            "answer",
+            both("answer", ""),
+            both("", "answer"),
+        ),
+        (
+            "mm-m2-chat",
+            false,
+            noted,
+            was_noted.clone(),
+            now_noted.clone(),
+        ),
+        (
+            "mm-m2-chat",
+            true,
+            noted,
+            was_noted.clone(),
+            noted_again.clone(),
+        ),
+        ("nano-v3-chat", true, whole, both("plan", "answer"), again),
+        ("nano-v3-chat", false, noted, was_noted.clone(), now_noted),
+        ("nano-v3-chat", true, noted, was_noted, noted_again),
+    ];
+    assert_eq!(apart, expected);
+    assert_eq!(alike, 17);
+}
+
+/// The three name rules whose legacy tool-call parser no table answered to, a served name each
+/// and no parser name set: the table the part of the name marks, beside the whole read of the
+/// legacy tool-call parser the rule selected (its stream read asks the request's tools; its
+/// whole read does not), the arguments compared as JSON values. The two read alike in 4 of
+/// the 9 rows; the other 5 stand below, each with both readings: a value between double
+/// quotes is typed by what the tool declares (the legacy read kept the string); text behind
+/// the list's end counts as malformed and is no content (the legacy read joined it to the
+/// content); a list behind text that calls a tool the request did not declare is content (the
+/// legacy read took the first bracketed block, whatever its name); a StepTML value is typed
+/// by what the tool declares (the legacy parser typed it by its look, so a declared string
+/// `02134` was the number 2134); and a name that holds `deepseek-` reads with the table of
+/// that line, where a Python list of calls is content (the legacy rule read it as a call).
+/// Beside the tool-call name `pythonic` the reasoning name is not asked, as beside every name
+/// a table answers to: the Llama 4 table reads no thought, where the legacy pair read it with
+/// the reasoning parser of `deepseek_r1`.
+#[tokio::test]
+async fn a_part_of_a_legacy_call_rule_reads_as_its_parsers_whole_read_did_but_for_the_rows_named() {
+    let declared: Vec<Tool> = serde_json::from_value(json!([{
+        "type": "function", "function": {
+            "name": "get_weather", "parameters": {"type": "object", "properties": {
+                "city": {"type": "string"},
+                "days": {"type": "integer"},
+                "zip": {"type": "string"}
+            }}
+        }
+    }]))
+    .expect("tools");
+    let legacy = tool_parser::ParserFactory::new();
+    let new = |served: &str, prompt: &str, output: &str| {
+        let unknown = request(json!({
+            "model": served,
+            "tools": serde_json::to_value(&declared).expect("tools"),
+        }));
+        let assignment = assign(
+            ParserChoice::Symphony,
+            &names(None, None),
+            &unknown,
+            None,
+            prompt,
+        )
+        .expect("the part's table reads");
+        let mut out = Events::new();
+        let mut reader =
+            Reader::new(&assignment, declared.clone().into(), &mut out).expect("a reader");
+        let events = read_tail(&mut reader, output);
+        (
+            assignment.format.name().to_string(),
+            content_of(&events),
+            calls_written(&events),
+        )
+    };
+    let shown = |calls: Vec<(String, String)>| {
+        let calls: Vec<String> = calls
+            .into_iter()
+            .map(|(name, arguments)| {
+                let value = serde_json::from_str::<Value>(&arguments)
+                    .unwrap_or_else(|_| Value::String(arguments.clone()));
+                format!("{name}{value}")
+            })
+            .collect();
+        format!("[{}]", calls.join("; "))
+    };
+    let invoke = |parameter: &str, value: &str| {
+        format!(
+            "<｜tool_calls_begin｜><｜tool_call_begin｜>function<｜tool_sep｜>\
+             <steptml:invoke name=\"get_weather\">\
+             <steptml:parameter name=\"{parameter}\">{value}</steptml:parameter>\
+             </steptml:invoke><｜tool_call_end｜><｜tool_calls_end｜>"
+        )
+    };
+    let rows = [
+        (
+            "acme/llama-4-tune",
+            "llama4",
+            "<|header_start|>assistant<|header_end|>\n\n",
+            [
+                ("a list", "[get_weather(city=\"Paris\", days=3)]"),
+                (
+                    "a quoted number",
+                    "[get_weather(city=\"Paris\", days=\"3\")]",
+                ),
+                ("a list behind text", "Sure. [get_weather(city=\"Paris\")]"),
+                ("text behind the list", "[get_weather(city=\"Paris\")] done"),
+                ("an undeclared tool", "[other_tool(x=1)]"),
+                ("an undeclared tool behind text", "Sure. [other_tool(x=1)]"),
+            ]
+            .map(|(row, output)| (row, output.to_string()))
+            .to_vec(),
+        ),
+        (
+            "acme/step3-tune",
+            "steptml",
+            "<｜BOT｜>assistant\n",
+            vec![
+                ("a call", invoke("city", "Paris")),
+                ("a string that looks a number", invoke("zip", "02134")),
+            ],
+        ),
+        (
+            "acme/deepseek-r1-distill",
+            "deepseek_v3",
+            "<｜Assistant｜>",
+            vec![("a list", "[get_weather(city=\"Paris\")]".to_string())],
+        ),
+    ];
+    let mut alike = 0;
+    let mut apart = Vec::new();
+    for (served, table, prompt, outputs) in rows {
+        for (row, output) in outputs {
+            let parser = legacy
+                .registry()
+                .create_for_model(served)
+                .expect("the rule's parser");
+            let (text, calls) = parser.parse_complete(&output).await.expect("a legacy read");
+            let was = shown(
+                calls
+                    .into_iter()
+                    .map(|call| (call.function.name, call.function.arguments))
+                    .collect(),
+            );
+            let (read_by, content, now) = new(served, prompt, &output);
+            let now = shown(now);
+            assert_eq!(read_by, table, "{served}");
+            if text == content && was == now {
+                alike += 1;
+            } else {
+                apart.push(format!(
+                    "{served} | {row} | was {text:?} {was} | is {content:?} {now}"
+                ));
+            }
+        }
+    }
+    let expected = [
+        r#"acme/llama-4-tune | a quoted number | was "" [get_weather{"city":"Paris","days":"3"}] | is "" [get_weather{"city":"Paris","days":3}]"#,
+        r#"acme/llama-4-tune | text behind the list | was " done" [get_weather{"city":"Paris"}] | is "" [get_weather{"city":"Paris"}]"#,
+        r#"acme/llama-4-tune | an undeclared tool behind text | was "Sure. " [other_tool{"x":1}] | is "Sure. [other_tool(x=1)]" []"#,
+        r#"acme/step3-tune | a string that looks a number | was "" [get_weather{"zip":2134}] | is "" [get_weather{"zip":"02134"}]"#,
+        r#"acme/deepseek-r1-distill | a list | was "" [get_weather{"city":"Paris"}] | is "[get_weather(city=\"Paris\")]" []"#,
+    ];
+    assert_eq!(apart, expected);
+    assert_eq!(alike, 4);
+
+    let output = "<think>plan</think>answer";
+    let mut r1 = reasoning_parser::ParserFactory::new()
+        .registry()
+        .create_for_model("acme/deepseek-r1-distill")
+        .expect("a legacy reasoning parser");
+    let was = r1
+        .detect_and_parse_reasoning(output)
+        .expect("a legacy read");
+    assert_eq!(
+        (was.reasoning_text.as_str(), was.normal_text.as_str()),
+        ("plan", "answer")
+    );
+    let assignment = assign(
+        ParserChoice::Symphony,
+        &names(Some("pythonic"), Some("deepseek_r1")),
+        &request(json!({"model": "acme/served-name"})),
+        None,
+        "<|header_start|>assistant<|header_end|>\n\n",
+    )
+    .expect("the name's table reads");
+    assert_eq!(assignment.format.name(), "llama4");
+    let mut out = Events::new();
+    let mut reader = Reader::new(&assignment, declared.clone().into(), &mut out).expect("a reader");
+    let events = read_tail(&mut reader, output);
+    assert_eq!(thought_of(&events), "");
+    assert_eq!(content_of(&events), output);
 }

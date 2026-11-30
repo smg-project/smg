@@ -251,7 +251,13 @@ pub(crate) fn prepare(
             if constraint.is_json_schema()
     );
     let keeps_special_tokens = match reading.as_ref().ok().and_then(|read| {
-        symphony::keeps_special_tokens_for(read, model, &ctx.components.templates, tokenizer)
+        symphony::keeps_special_tokens_for(
+            read,
+            &names,
+            model,
+            &ctx.components.templates,
+            tokenizer,
+        )
     }) {
         Some(kept) => kept,
         None => {
@@ -525,9 +531,15 @@ pub(crate) fn decide(
     // A forced call's reader starts where the model's workers start a grammar together, the
     // start preparation built the constraint for, kept with it (`together`); the assignment
     // asks under a forced call's JSON schema alone, so no other request reads it here.
-    let assignment = symphony::assign_for(read, asks, untabled, processed_text, provider, || {
-        together(ctx, model, |labels| labels.grammar_start)
-    });
+    let assignment = symphony::assign_for(
+        read,
+        symphony::thought_left_unread(&names),
+        asks,
+        untabled,
+        processed_text,
+        provider,
+        || together(ctx, model, |labels| labels.grammar_start),
+    );
     ctx.state.parser = Some(match assignment {
         Some(_) => ParserChoice::Symphony,
         None => ParserChoice::Legacy,
@@ -1428,6 +1440,58 @@ mod tests {
             assert!(
                 prepared.keeps_special_tokens,
                 "separate_reasoning {separate_reasoning}"
+            );
+        }
+    }
+
+    /// A card's `passthrough` tool-call name beside a table's reasoning name: the table reads the
+    /// response without its calls, the forced call takes the older registry's JSON schema, and
+    /// the decoder is told what it was told before a table read under that name, though the
+    /// table's markers are special tokens of the vocabulary: the legacy reasoning parser's own
+    /// word where the request separates the reasoning, nothing where it keeps it in the content.
+    #[test]
+    fn a_passthrough_tool_call_name_keeps_the_special_token_word_of_the_legacy_parsers() {
+        let components = pool_of(
+            ModelCard::new(SERVED)
+                .with_tool_parser("passthrough")
+                .with_reasoning_parser("inkling"),
+            &[],
+        );
+        let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
+        for separate_reasoning in [true, false] {
+            let chat = forced(separate_reasoning);
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            let tools = chat.tools.clone().unwrap_or_default();
+            let prepared = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &tools,
+                THINKING,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            let table = match &prepared.reading {
+                Some(Reading::Table(format, _)) => Some(format.name()),
+                _ => None,
+            };
+            assert_eq!(table, Some("inkling"), "the reasoning name's table reads");
+            assert!(
+                prepared.json_schema,
+                "the older registry's schema, not a tag: {:?}",
+                prepared.constraint
+            );
+            assert_eq!(
+                prepared.keeps_special_tokens, separate_reasoning,
+                "the legacy reasoning parser's word, as before"
             );
         }
     }

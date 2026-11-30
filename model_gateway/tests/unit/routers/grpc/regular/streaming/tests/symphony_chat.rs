@@ -2671,6 +2671,7 @@ fn spec_under_the_schema(
     let mut spec = ChatResponseSpec::from(request);
     spec.symphony = assign_for(
         Reading::Table(table.shared(), false),
+        false,
         Asks::Chat(request),
         Some(&schema),
         prompt,
@@ -3152,6 +3153,7 @@ async fn a_message_reads_the_thought_and_then_the_tool_a_json_schema_forces() {
     let mut spec = MessagesResponseSpec::from(&request);
     spec.symphony = assign_for(
         Reading::Table(Table::Qwen3.shared(), false),
+        false,
         Asks::for_messages(&request, false),
         Some(&schema),
         "<|im_start|>assistant\n<think>\n",
@@ -3207,6 +3209,7 @@ async fn a_message_whose_required_tools_the_token_limit_cut_has_no_text_block() 
         let mut spec = MessagesResponseSpec::from(&request);
         spec.symphony = assign_for(
             Reading::Table(Table::Qwen3.shared(), false),
+            false,
             Asks::for_messages(&request, false),
             Some(&schema),
             "<|im_start|>assistant\n<think>\n",
@@ -3255,6 +3258,7 @@ async fn a_frame_that_ends_one_forced_call_and_holds_the_next_delivers_both() {
     let mut spec = ChatResponseSpec::from(&request);
     spec.symphony = assign_for(
         Reading::Table(Table::Qwen3.shared(), false),
+        false,
         Asks::Chat(&request),
         Some(&schema),
         "",

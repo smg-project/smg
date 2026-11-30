@@ -1291,12 +1291,15 @@ fn a_symphony_table_is_a_parser_override_under_parser_symphony_alone() {
     // A legacy parser's name of the other kind that no table answers to is unknown, and
     // the refusal names the kind whose registry lacks it.
     card.tool_parser = None;
-    card.reasoning_parser = Some("pythonic".to_string());
+    card.reasoning_parser = Some("sarashina".to_string());
     let err = check(&card, ParserChoice::Symphony).expect_err("unknown");
     assert!(
         err.contains("neither a legacy reasoning parser nor a Symphony table"),
         "{err}"
     );
+    // One a table answers to passes: the older `pythonic` tool-call parser's name.
+    card.reasoning_parser = Some("pythonic".to_string());
+    assert!(check(&card, ParserChoice::Symphony).is_ok());
 }
 
 #[test]

@@ -1371,7 +1371,7 @@ fn a_request_the_legacy_parsers_read_is_counted_by_reason_under_none() {
     let scrape = rendered(|| {
         record_fallback(Fallback::NoTable);
         record_fallback(Fallback::NoTable);
-        record_fallback(Fallback::Passthrough);
+        record_fallback(Fallback::LegacyToolName);
     });
     let none = line_with(
         &scrape,
@@ -1380,13 +1380,13 @@ fn a_request_the_legacy_parsers_read_is_counted_by_reason_under_none() {
     )
     .expect("the no_table counter");
     assert!(none.ends_with(" 2"), "{none}");
-    let passthrough = line_with(
+    let named = line_with(
         &scrape,
         FALLBACK,
-        &["reason=\"passthrough\"", "table=\"none\""],
+        &["reason=\"legacy_tool_name\"", "table=\"none\""],
     )
-    .expect("the passthrough counter");
-    assert!(passthrough.ends_with(" 1"), "{passthrough}");
+    .expect("the legacy_tool_name counter");
+    assert!(named.ends_with(" 1"), "{named}");
     assert_eq!(
         scrape
             .lines()
@@ -1401,7 +1401,6 @@ fn a_request_the_legacy_parsers_read_is_counted_by_reason_under_none() {
         (Fallback::NoTable, "no_table"),
         (Fallback::ReasoningNameOnly, "reasoning_name_only"),
         (Fallback::LegacyToolName, "legacy_tool_name"),
-        (Fallback::Passthrough, "passthrough"),
     ];
     for (why, label) in every {
         assert_eq!(FALLBACK_REASONS[fallback_index(why)], label);
@@ -1869,12 +1868,14 @@ fn a_published_table_has_every_failure_class_at_zero_and_counts_on_it() {
     assert!(!scrape.contains("table=\"mistral\""), "{scrape}");
 }
 
-/// The requests no table reads are counted under `none` by four reasons known at start-up:
-/// their series exist at zero before any worker registers.
+/// The requests no table reads are counted under `none` by three reasons known at start-up:
+/// their series exist at zero before any worker registers. `passthrough` is none of them: a
+/// table reads under that name.
 #[test]
-fn the_startup_series_are_the_four_fallbacks_of_a_request_no_table_reads() {
+fn the_startup_series_are_the_three_fallbacks_of_a_request_no_table_reads() {
     let scrape = rendered(init_startup_series);
-    assert_eq!(FALLBACK_REASONS.len(), 4);
+    assert_eq!(FALLBACK_REASONS.len(), 3);
+    assert!(!scrape.contains("reason=\"passthrough\""), "{scrape}");
     for reason in &FALLBACK_REASONS {
         let line = line_with(
             &scrape,

@@ -25,13 +25,20 @@
 //! refuses the request when the model has none; any other legacy tool-call parser's name selects
 //! the legacy parsers, which is the labels' way back for one model when its table misbehaves
 //! (not for a model whose cards mark a table, which that table reads ahead of every name),
-//! `passthrough` among them (the legacy parsers then take the labels' names, and from the flags
+//! `passthrough` excepted, which names no reader: the table that reads the model hands the
+//! channel of that name on unread, but for a table the model's cards mark, which reads the
+//! model whole (the legacy parsers then take the labels' names, and from the flags
 //! only names they read: a table's name or [`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER) there is nothing to them,
 //! `ParserResolver::new`), the rule being that every legacy name whose format a table reads is
 //! the table's alias, so that a deployment's existing flags keep a working parser, and
 //! `utils::UNANSWERED` lists each name no table answers to with the reason (the test over both
-//! legacy registries in `names` holds every name to one of the two); no name at all, or a reasoning
-//! name alone that no table answers to, other than `passthrough`, selects nothing. The names are
+//! legacy registries in `names` holds every name to one of the two, or to the reasoning names a
+//! table reads the thought for, `utils::THOUGHT_ONLY`); no name at all, or a reasoning
+//! name alone that no table answers to, or `passthrough` and no other name, selects nothing. A
+//! reasoning name of that third list, alone (`deepseek_r1`, `qwen3_thinking`, `base`, `glm45`,
+//! `nano_v3`), for a model nothing else reads: the table a part of the served name marks reads
+//! the model whole, else the name's table reads the thought and hands the calls on unread
+//! (`names::thought_named`). The names are
 //! checked at startup and at a worker's registration ([`check_names`]), which also says, once per
 //! model, when the registry's table sets a reasoning name alone in the flags aside
 //! ([`set_aside_by_the_registry`]).
@@ -160,10 +167,10 @@ pub(crate) use self::{
         ToolConstraint,
     },
     names::{
-        check_names, keeps_special_tokens_for, labels_select_nothing, named_table, names_template,
+        check_names, keeps_special_tokens_for, labels_select_nothing, names_select_legacy,
         read_by_alias, read_over_by_the_mark, reading, reasoning_open, reasoning_open_for,
-        set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias, PromptReplay,
-        Reading,
+        set_aside_by_the_registry, table_label_read, tables_by_alias, thought_left_unread, ByAlias,
+        PromptReplay, Reading,
     },
     reader::{asked, assign_for, engine_finish, finished, handing_on, Assignment, Delta, Reader},
 };
