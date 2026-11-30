@@ -527,6 +527,7 @@ jobs:
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends libturbojpeg
 
       - name: Build the Rust tests
+        id: build-rust-tests
         timeout-minutes: 40
         run: |
           source "$HOME/.cargo/env"
@@ -555,7 +556,10 @@ jobs:
       # Nothing is built again. The unit shard is left out: no unit test
       # builds such a context.
       - name: Run the gateway's tests with Grand Central on
-        if: startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'
+        if: >-
+          !cancelled()
+          && matrix.shard == 'gateway-integration'
+          && steps.build-rust-tests.outcome == 'success'
         timeout-minutes: ${{ matrix.test_timeout }}
         run: |
           source "$HOME/.cargo/env"
