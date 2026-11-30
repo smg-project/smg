@@ -103,6 +103,7 @@ const ACCEPTS_MEDIA_REFS: CandidateFilter<'static> = &accepts_media_refs;
 /// role afterwards by [`WorkerSelectionStage::selection_failure`].
 enum EpdSelectionFailure {
     Unavailable,
+    UnsupportedThinkingBudget,
     Placement(Box<PairFailure>),
     EcIncompatible,
     DecodeVisionUnsupported,
@@ -131,6 +132,7 @@ enum PdSelectionFailure {
     Placement(Box<PairFailure>),
     NoVisionCapablePrefill,
     Context(Box<Response>),
+    UnsupportedThinkingBudget,
 }
 
 impl From<Box<PairFailure>> for PdSelectionFailure {
@@ -683,9 +685,6 @@ impl WorkerSelectionStage {
         let accepts_refs = |worker: &dyn Worker| media.accepts_refs(worker);
         let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
         let sticky_key = ctx.state.sticky_key.as_deref();
-        if inputs.demand.needs_thinking_budget && self.mode != WorkerSelectionMode::Regular {
-            return Err(unsupported_thinking_budget(model_id));
-        }
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
                 match self.select_regular(
@@ -773,6 +772,7 @@ impl WorkerSelectionStage {
                             sticky_key,
                             &encode_item_hashes,
                             EpdDemands {
+                                needs_thinking_budget: inputs.demand.needs_thinking_budget,
                                 wire,
                                 encode: media,
                                 decode_vision: inputs.demand.decode,
@@ -1016,7 +1016,8 @@ impl WorkerSelectionStage {
                         )
                         .with_media_refs(media_refs, ctx.wire.pipeline, ctx.wire.hints)
                         .with_refs_stripped_decode(media.refs_stripped_decode)
-                        .with_context(context_requirements),
+                        .with_context(context_requirements)
+                        .with_thinking_budget(ctx.routing.needs_thinking_budget),
                         restated,
                     )
                     .await?;
@@ -1087,6 +1088,7 @@ impl WorkerSelectionStage {
                 worker,
                 model_id,
                 request.wire,
+                request.routing.needs_thinking_budget,
                 refs_stripped_decode,
             );
             if !alike || !request.ledger.admits(worker) {
@@ -1292,6 +1294,9 @@ impl WorkerSelectionStage {
         .map_err(|error| {
             Self::acquire_failure(model_id, error, |failure| {
                 match failure {
+                    EpdSelectionFailure::UnsupportedThinkingBudget => {
+                        return unsupported_thinking_budget(model_id)
+                    }
                     EpdSelectionFailure::EncodeNotSupported => {
                         return multimodal::MmRefsError::EncodeNotSupported.into_response()
                     }
@@ -1413,9 +1418,11 @@ fn takes_the_built_request(
     worker: &dyn Worker,
     model: &str,
     wire: WireConstraint,
+    needs_thinking_budget: bool,
     refs_stripped_decode: bool,
 ) -> bool {
     reads_the_request_alike(first, worker)
+        && (!needs_thinking_budget || supports_thinking_budget(worker))
         && holds_what_the_first_holds(first, worker, model)
         && MediaDemands::NONE
             .with_wire(Some(wire))
@@ -1714,6 +1721,34 @@ fn pair_admitted_by(
                 .iter()
                 .any(|decode| admitted(decode) && decode.metadata().spec.runtime_type == runtime)
         })
+}
+
+/// Whether the requested wire and media have a registered pair, but no such
+/// pair advertises the budget on both generation workers. Availability and
+/// attempt-local exclusions do not affect this membership check.
+fn pair_lacks_thinking_budget(
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    eligible: &dyn Fn(&dyn Worker, &dyn Worker) -> bool,
+) -> bool {
+    let mut has_pair = false;
+    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+        if !WireConstraint::admits(wire, prefill.as_ref()) {
+            continue;
+        }
+        for decode in partners.iter().filter(|decode| {
+            WireConstraint::admits(wire, decode.as_ref())
+                && eligible(prefill.as_ref(), decode.as_ref())
+        }) {
+            if supports_thinking_budget(prefill.as_ref())
+                && supports_thinking_budget(decode.as_ref())
+            {
+                return false;
+            }
+            has_pair = true;
+        }
+    }
+    has_pair
 }
 
 /// What a retry's media demands of a candidate. The retained wire carries
@@ -2269,6 +2304,7 @@ impl WorkerSelectionStage {
                 self.pd_pair_failure(model_id, *failure, media)
             }
             PdSelectionFailure::Context(response) => *response,
+            PdSelectionFailure::UnsupportedThinkingBudget => unsupported_thinking_budget(model_id),
             PdSelectionFailure::NoVisionCapablePrefill => {
                 self.vision_refusal(model_id, "prefill workers")
             }
@@ -2805,7 +2841,11 @@ impl WorkerSelectionStage {
             return Err(PdSelectionFailure::NoVisionCapablePrefill);
         }
         let caller = inputs.candidate_filter;
-        let admitted = move |worker: &dyn Worker| caller.is_none_or(|accepts| accepts(worker));
+        let budget_capable =
+            |worker: &dyn Worker| !demand.needs_thinking_budget || supports_thinking_budget(worker);
+        let admitted = |worker: &dyn Worker| {
+            budget_capable(worker) && caller.is_none_or(|accepts| accepts(worker))
+        };
         let with_vision = move |worker: &dyn Worker| {
             (!demand.on(worker) || vision_capable(worker)) && admitted(worker)
         };
@@ -2882,6 +2922,8 @@ impl WorkerSelectionStage {
             Some(&fallback_candidate)
         } else if demand.prefill {
             Some(&prefill_with_vision)
+        } else if demand.needs_thinking_budget {
+            Some(&admitted)
         } else {
             inputs.candidate_filter
         };
@@ -2920,15 +2962,29 @@ impl WorkerSelectionStage {
         // A request no pair holds is refused here, by membership. A demand
         // that binds nobody fits every pair there is.
         let binds = !demand.context.binds_nobody();
-        pair_unheld_by(pairs, wire, demand.context, model_id, &takes_media)
-            .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
+        pair_unheld_by(pairs, wire, demand.context, model_id, &|prefill, decode| {
+            takes_media(prefill, decode) && budget_capable(prefill) && budget_capable(decode)
+        })
+        .map_err(|response| PdSelectionFailure::Context(Box::new(response)))?;
         // The context demand adds its filter only while a window can refuse
         // it: otherwise the candidates reach the placement as they were.
         let inputs = PlacementInputs {
             candidate_filter: if binds { Some(&fits) } else { candidate_filter },
             ..inputs
         };
-        select(inputs).map_err(PdSelectionFailure::from)
+        select(inputs).map_err(|failure| {
+            if demand.needs_thinking_budget
+                && !matches!(
+                    failure.verdict,
+                    PlacementFailure::NoPlanBound(_) | PlacementFailure::DecisionFailed(_)
+                )
+                && pair_lacks_thinking_budget(pairs, wire, &takes_media)
+            {
+                PdSelectionFailure::UnsupportedThinkingBudget
+            } else {
+                failure.into()
+            }
+        })
     }
 
     /// Select per-item encode workers + a prefill/decode pair for EPD routing.
@@ -3046,7 +3102,9 @@ impl WorkerSelectionStage {
         // hold a pair to, in the request's filter's place.
         let serving = snapshot.pool(RoutingPool::GrpcEncode);
         let ruled = |worker: &dyn Worker| {
-            states_runtime(worker) && prepared_decode_is_served(serving, worker)
+            (!demand.needs_thinking_budget || supports_thinking_budget(worker))
+                && states_runtime(worker)
+                && prepared_decode_is_served(serving, worker)
         };
         let asked = PlacementInputs {
             candidate_filter: Some(&ruled),
@@ -3323,10 +3381,14 @@ impl WorkerSelectionStage {
         // The pairs are walked for this answer only where a line below reads it:
         // the refusal reads it under the decode's vision demand, the preference
         // under a media reference with vision.
+        let budget_capable =
+            |worker: &dyn Worker| !demand.needs_thinking_budget || supports_thinking_budget(worker);
         let vision_pair_exists = (demand.decode_vision
             || (demand.encode.media_refs && demand.encode.vision))
             && pair_admitted_by(&pairs, demand.wire, &|worker| {
-                registered_ec(worker) && decode_vision(worker)
+                registered_ec(worker)
+                    && decode_vision(worker)
+                    && (demand.decode_vision || budget_capable(worker))
             });
         if demand.decode_vision && ec_pair_exists && !vision_pair_exists {
             return Err(EpdSelectionFailure::DecodeVisionUnsupported);
@@ -3336,8 +3398,10 @@ impl WorkerSelectionStage {
         // post-encode dispatch check rejects actual grids before sending P/D.
         let prefer_vision = demand.decode_vision
             || (demand.encode.media_refs && demand.encode.vision && vision_pair_exists);
+        let takes_vision = |worker: &dyn Worker| !prefer_vision || decode_vision(worker);
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
-            (!prefer_vision || decode_vision(worker))
+            budget_capable(worker)
+                && takes_vision(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
         let mut fallback_encode = Vec::new();
@@ -3362,7 +3426,7 @@ impl WorkerSelectionStage {
         }
         // A request that asks neither a vision decoder nor an encoder admits
         // every worker: that is read once here, not once a worker.
-        let any_worker = !prefer_vision && !needs_encode;
+        let any_worker = !demand.needs_thinking_budget && !prefer_vision && !needs_encode;
         let eligible = |worker: &dyn Worker| {
             any_worker
                 || eligible_for(&available_encode, worker)
@@ -3385,7 +3449,24 @@ impl WorkerSelectionStage {
             // nobody for.
             || stated().stated,
         )
-        .map_err(EpdSelectionFailure::Placement)?;
+        .map_err(|failure| {
+            if demand.needs_thinking_budget
+                && !matches!(
+                    failure.verdict,
+                    PlacementFailure::NoPlanBound(_) | PlacementFailure::DecisionFailed(_)
+                )
+                && pair_lacks_thinking_budget(&pairs, demand.wire, &|prefill, decode| {
+                    registered_ec(prefill)
+                        && registered_ec(decode)
+                        && takes_vision(prefill)
+                        && takes_vision(decode)
+                })
+            {
+                EpdSelectionFailure::UnsupportedThinkingBudget
+            } else {
+                EpdSelectionFailure::Placement(failure)
+            }
+        })?;
         if missed {
             // The engine placed nobody for the items, and no policy of
             // these lines places them: the pair is let go. The engine
@@ -3507,6 +3588,7 @@ impl WorkerSelectionStage {
 /// E consumes the media; D may still need grids for positional embeddings.
 #[derive(Clone, Copy)]
 struct EpdDemands {
+    needs_thinking_budget: bool,
     wire: Option<WireConstraint>,
     encode: MediaDemands,
     decode_vision: bool,
@@ -4019,6 +4101,7 @@ impl SelectionBench {
     /// counted an item: four images placed on one encoder count four.
     pub fn place_encode(&self, items: &[Vec<u8>]) -> Option<(Arc<dyn Worker>, usize)> {
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -4774,7 +4857,10 @@ mod tests {
             Err(PdSelectionFailure::Placement(_)) => {
                 panic!("a request no island holds is a 400 at selection, not a placement failure")
             }
-            Err(PdSelectionFailure::NoVisionCapablePrefill) => {
+            Err(
+                PdSelectionFailure::NoVisionCapablePrefill
+                | PdSelectionFailure::UnsupportedThinkingBudget,
+            ) => {
                 panic!("a request no island holds is a 400 at selection, not a vision refusal")
             }
         }
@@ -6550,6 +6636,7 @@ mod tests {
             },
         ];
         let demands = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -6678,6 +6765,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1], vec![2]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -6768,6 +6856,7 @@ mod tests {
             )
         };
         let demand = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -6887,6 +6976,7 @@ mod tests {
             None,
         );
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -7023,6 +7113,7 @@ mod tests {
             None,
         );
         let demand = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -7165,6 +7256,7 @@ mod tests {
             None,
         );
         let demand = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: false,
@@ -7264,6 +7356,7 @@ mod tests {
             registry
         };
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -7407,6 +7500,7 @@ mod tests {
     /// to none.
     fn one_image(decode_vision: bool) -> EpdDemands {
         EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -7889,6 +7983,7 @@ mod tests {
         let left = registry.remove_by_url(encoders[1].url());
         assert!(left.is_some(), "the second encoder was registered");
         let demand = |items: bool| EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: items,
@@ -8160,6 +8255,7 @@ mod tests {
             None,
         );
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -8264,6 +8360,7 @@ mod tests {
             );
             let decodes = |items: &[Vec<u8>]| -> Vec<String> {
                 let demand = EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: MediaDemands {
                         vision: !items.is_empty(),
@@ -8479,6 +8576,7 @@ mod tests {
     /// none, for a decode that is held to no images.
     fn image_reference(hints: bool) -> EpdDemands {
         EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -8782,6 +8880,7 @@ mod tests {
         };
         // One forwarded image, and a decode held to no images.
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 media_refs: true,
@@ -8856,6 +8955,7 @@ mod tests {
                 let stage = Arc::clone(&stage);
                 async move {
                     let demand = EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             vision: true,
@@ -9089,6 +9189,7 @@ mod tests {
         for (vision, images) in [(true, 4), (false, 0)] {
             read.store(usize::MAX, Ordering::Relaxed);
             let demand = EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     vision,
@@ -9173,6 +9274,7 @@ mod tests {
         ] {
             let carries = !items.is_empty();
             let demand = EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     vision: carries,
@@ -9344,6 +9446,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1], vec![2]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -9429,6 +9532,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -9655,6 +9759,7 @@ mod tests {
             None,
         );
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -9824,6 +9929,7 @@ mod tests {
     async fn encoders_all_over_their_thresholds_are_shed_alike_and_taken_by_classic_alone() {
         let model = "epd-saturated";
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -9916,6 +10022,7 @@ mod tests {
     async fn a_side_of_the_pair_with_nobody_answers_alike_under_both() {
         let model = "epd-no-pair";
         let demand = EpdDemands {
+            needs_thinking_budget: false,
             wire: None,
             encode: MediaDemands {
                 vision: true,
@@ -10023,6 +10130,7 @@ mod tests {
                 None,
             );
             let demand = EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     media_refs: true,
@@ -10406,6 +10514,7 @@ mod tests {
                         },
                         &[vec![1], vec![2]],
                         EpdDemands {
+                            needs_thinking_budget: false,
                             wire: None,
                             encode: MediaDemands {
                                 media_refs,
@@ -10457,6 +10566,7 @@ mod tests {
                     },
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs,
@@ -10550,6 +10660,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs,
@@ -10782,6 +10893,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![1]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
@@ -10824,6 +10936,7 @@ mod tests {
                             PlacementInputs::default(),
                             &[vec![1]],
                             EpdDemands {
+                                needs_thinking_budget: false,
                                 wire: None,
                                 encode: MediaDemands {
                                     media_refs: false,
@@ -10842,6 +10955,7 @@ mod tests {
                 }
                 if runtime == RuntimeType::Vllm && allowed && !d_vision {
                     let refs = EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: true,
@@ -11591,6 +11705,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![1]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: HINTED_REFS,
                     decode_vision: false,
@@ -11668,6 +11783,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![1]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: HINTED_REFS,
                     decode_vision: false,
@@ -14663,7 +14779,7 @@ mod tests {
         };
         let other = decode_at("grpc://127.0.0.1:9952");
         assert!(
-            takes_the_built_request(decode.as_ref(), other.as_ref(), model_id, wire, true),
+            takes_the_built_request(decode.as_ref(), other.as_ref(), model_id, wire, false, true),
             "a second ask moves the stripped side to another language-model-only decode"
         );
     }
@@ -16494,11 +16610,11 @@ mod tests {
             ..grpc_wire(RuntimeType::Vllm)
         };
         assert!(
-            takes_the_built_request(&first, &other, "m", wire, true),
+            takes_the_built_request(&first, &other, "m", wire, false, true),
             "a stripped side moves"
         );
         assert!(
-            !takes_the_built_request(&first, &other, "m", wire, false),
+            !takes_the_built_request(&first, &other, "m", wire, false, false),
             "a side that keeps its references does not"
         );
     }
@@ -16528,7 +16644,7 @@ mod tests {
         let takes = |processor: Option<&str>, wire: WireConstraint| {
             let other = decode(processor);
             assert!(reads_the_request_alike(&first, &other));
-            takes_the_built_request(&first, &other, "m", wire, false)
+            takes_the_built_request(&first, &other, "m", wire, false, false)
         };
         let gateways = Some(multimodal::GATEWAY_PIPELINE_PROCESSOR);
 
@@ -16581,10 +16697,11 @@ mod tests {
             &decode(true),
             "m",
             hinted,
+            false,
             false
         ));
         assert!(
-            !takes_the_built_request(&first, &decode(false), "m", hinted, false),
+            !takes_the_built_request(&first, &decode(false), "m", hinted, false, false),
             "a decode that applies no hints"
         );
         assert!(takes_the_built_request(
@@ -16592,6 +16709,7 @@ mod tests {
             &decode(false),
             "m",
             plain,
+            false,
             false
         ));
     }
@@ -16665,6 +16783,7 @@ mod tests {
             PlacementInputs::default(),
             &[vec![0xaa, 0xbb]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     media_refs: false,
@@ -16702,6 +16821,7 @@ mod tests {
             PlacementInputs::default(),
             &[vec![0xaa, 0xbb]],
             EpdDemands {
+                needs_thinking_budget: false,
                 wire: None,
                 encode: MediaDemands {
                     media_refs: false,
@@ -16756,6 +16876,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![0xaa, 0xbb]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: MediaDemands {
                         media_refs: false,
@@ -16815,6 +16936,7 @@ mod tests {
                 PlacementInputs::default(),
                 &[vec![0xaa, 0xbb]],
                 EpdDemands {
+                    needs_thinking_budget: false,
                     wire: None,
                     encode: MediaDemands {
                         media_refs: false,
@@ -16855,6 +16977,7 @@ mod tests {
                     PlacementInputs::default(),
                     &[vec![seed, 0xbb]],
                     EpdDemands {
+                        needs_thinking_budget: false,
                         wire: None,
                         encode: MediaDemands {
                             media_refs: false,
