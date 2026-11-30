@@ -396,12 +396,25 @@ fn inferred(text: &str) -> String {
 /// back; a half without the other is not a literal. Anything else, a bare word or an apostrophe in
 /// prose among them, is not a literal.
 pub(crate) fn python_literal(text: &str) -> Option<String> {
+    literal(text, false)
+}
+
+/// [`python_literal`] for a literal a JSON writer wrote parts of, a dict whose values a grammar
+/// writes as JSON: a double-quoted string the strict JSON read takes is that JSON string, its
+/// bytes kept, so JSON's own escapes read as JSON has them (an escaped slash is the slash). Any
+/// other string is Python's.
+pub(crate) fn literal_with_json_strings(text: &str) -> Option<String> {
+    literal(text, true)
+}
+
+fn literal(text: &str, json_strings: bool) -> Option<String> {
     let mut reader = Literal {
         bytes: text.as_bytes(),
         text,
         at: 0,
         out: String::with_capacity(text.len()),
         depth: 0,
+        json_strings,
     };
     reader.value()?;
     reader.skip_space();
@@ -416,6 +429,9 @@ struct Literal<'a> {
     out: String,
     /// Containers open around the value being read; past [`DEEPEST`] the literal is refused.
     depth: usize,
+    /// Whether a double-quoted string is tried as a JSON string before it is read as Python's
+    /// ([`literal_with_json_strings`]).
+    json_strings: bool,
 }
 
 /// The deepest nesting the reader follows: `serde_json`'s own limit, which the result has to pass
@@ -488,6 +504,18 @@ impl Literal<'_> {
 
     fn string(&mut self) -> Option<()> {
         let quote = *self.bytes.get(self.at)?;
+        if self.json_strings && quote == b'"' {
+            // One JSON string, read strictly: where the text opens with one, its bytes are its
+            // JSON and stand as written. A string the read refuses is read as Python's below.
+            let mut strings =
+                serde_json::Deserializer::from_str(&self.text[self.at..]).into_iter::<String>();
+            if let Some(Ok(_)) = strings.next() {
+                let end = self.at + strings.byte_offset();
+                self.out.push_str(&self.text[self.at..end]);
+                self.at = end;
+                return Some(());
+            }
+        }
         self.at += 1;
         let mut value = String::new();
         loop {

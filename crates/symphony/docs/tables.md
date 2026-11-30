@@ -840,6 +840,18 @@ base checkpoints' template (`llama-4-scout-17b-16e`), which writes JSON objects 
 the python markers, another format no table reads yet; and the structural tag of a forced call,
 which writes the bare list as the `xlam` table's does and is not yet proven on an engine.
 
+## Sarashina (`sarashina`)
+
+- **One state, no markers, a list of Python dicts.** As `xlam`, `json` and `llama4`, the output
+  starts in the arguments state and the assembler decides at the first byte that is not
+  whitespace: `[` with a `{` behind it opens the list, `{` is one call alone, anything else is
+  content. The syntax is `CallSyntax::PythonDicts`, read by `pythonic::dicts`.
+- **The call marker is read wherever the prose writes it.** The model writes `<|tool_calls|>`
+  before the list and the decoder usually leaves the token out. Unlike the `json` table's
+  marker, which is read at the output's start alone, this one may follow the turn's text: the
+  text before it is content, as the gateway's older parser of the family read it.
+- **Not in the registry yet.** No model name finds the table; `formats::sarashina()` builds it.
+
 ## The forced call (`forced`)
 
 Not a table an operator names: the format of a request whose `tool_choice` names a function and

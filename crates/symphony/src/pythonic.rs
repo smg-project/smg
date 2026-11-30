@@ -29,6 +29,8 @@
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
 
+pub(crate) mod dicts;
+
 use crate::{
     event::{CallEnd, DropReason, Event, Events, MalformedReason, Text},
     ids::CallIds,
