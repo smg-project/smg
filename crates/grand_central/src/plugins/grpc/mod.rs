@@ -145,7 +145,11 @@
 //! catalog ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)),
 //! by the name of its [`GrpcPluginSpec`], in the spec's `plugins` block. The
 //! block states no address: a host builds a [`GrpcPluginSpec`] itself and
-//! loads it, and a document dials nothing.
+//! loads it, and a document dials nothing. The validator refuses a document
+//! that names the plugin at a place of a stage the ack left out when the
+//! plugin was loaded ([`Plugin::load`]). That ack is the plugin's word for
+//! its life: a later stream whose ack lists fewer stages takes the fallback
+//! at a place it leaves out, as above.
 //!
 //! What is not here yet: a stock program's list of the plugins it loads at
 //! its start, the view messages rendered from the engine's types as the WIT
