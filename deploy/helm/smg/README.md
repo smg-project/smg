@@ -312,6 +312,8 @@ A changed credential rolls the router pods, as a changed store URL does: the pod
 
 The router's liveness probe is `httpGet /health`, which answers 200 while the process serves. Its readiness probe is `httpGet /readiness`, which answers 503 while the gateway has no healthy worker, while a tokenizer is not yet registered and while the gateway drains after SIGTERM, so the Service stops sending new connections to a pod that cannot take them (`router.livenessProbe.path` and `router.readinessProbe.path` override the routes). Both readiness bodies carry a `models` section, one entry per served model with the same predicates applied to that model's workers (`ready`, a `reason` when it is not, its healthy and registered worker counts), for a rollout or traffic switch that keys on one model while the status answers for the gateway as a whole.
 
+Where the router's runtime has one worker thread (`--runtime-worker-threads 1`, or the flag unset with one CPU available to the process), `/health` and `/readiness` on the HTTP port wait while CPU-bound work of one request runs, so a liveness probe there can time out on a healthy process: the gateway's dedicated probe listener (`--health-check-port <port>`, set through `router.extraArgs`) serves `/liveness`, `/readiness` and `/health` on a thread of its own and answers meanwhile, for a liveness probe that names that port (the chart's own probes name the HTTP port).
+
 PD readiness defaults to one healthy prefill and one healthy decode worker. For some
 workloads, that remaining capacity is already insufficient: continued traffic can
 worsen SLA violations until the service fails. Use `router.extraArgs` to set
