@@ -705,6 +705,32 @@ fn a_shed_keeps_a_demands_stage_and_reads_any_other_as_the_controllers() {
     }
 }
 
+/// A shed keeps the engine's own decline of a request no binding takes, by
+/// its name ([`decision::BINDING`]). A host answers that request as one its
+/// own document binds nowhere, as it does in process, and no stage of a
+/// document bears the name. The decline crosses under the reason the
+/// engine declines by, and for no side.
+#[test]
+fn a_shed_keeps_the_engines_decline_of_an_unbound_request() {
+    let unbound = Shed {
+        reason: ShedReason::PolicyDeclined,
+        emptied_by: decision::BINDING,
+        retry_after_secs: 0,
+        wait_allowed: false,
+        side: None,
+        trace: trace(Survivors::counted(0)),
+    };
+    let wire = told(Decision::Shed(unbound), None);
+    let read = match decided(&wire, Instant::now()).expect("a shed").decision {
+        Decision::Shed(shed) => shed,
+        other => panic!("a shed, got {other:?}"),
+    };
+    assert_eq!(
+        (read.reason, read.emptied_by, read.side),
+        (ShedReason::PolicyDeclined, decision::BINDING, None)
+    );
+}
+
 /// A shed made ahead of every profile goes out with the mark over a
 /// zero position. Its record names no profile, and a decision under the
 /// first profile still names that one.
