@@ -3420,14 +3420,6 @@ pub(crate) fn decode_takes_vision(worker: &dyn Worker) -> bool {
         || vision_capable(worker)
 }
 
-/// Whether Grand Central places the encode workers of a request with media
-/// on a pair of `runtime`. It places none for a runtime that hands on a
-/// prepared input ([`encode_offer`]), so the EPD selection refuses that
-/// request by name. The gateway's family draw uses this rule too.
-pub(crate) fn engine_places_encoders(runtime: RuntimeType) -> bool {
-    PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
-}
-
 /// Whether the policy spec in force binds `model_id` a plan with an encode
 /// side ([`Plan::Epd`]). Grand Central reads the plan of the binding for
 /// the model's prefill. Under another plan it places no request with

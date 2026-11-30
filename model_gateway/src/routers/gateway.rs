@@ -75,7 +75,7 @@ use crate::{
         grpc::{
             common::stages::{
                 decode_takes_vision, encode_handoff_carries, encodes_for, engine_binds_encode_plan,
-                engine_places_encoders, uses_overloaded_encoders,
+                uses_overloaded_encoders,
             },
             multimodal::{
                 media_plan_chat, media_plan_messages, model_media_carries_mrope_grids,
@@ -692,11 +692,10 @@ impl Gateway {
     /// overload shedding is off and Grand Central does not place the encode
     /// workers ([`uses_overloaded_encoders`]). Under Grand Central, the
     /// policy spec in force must bind the model an encode plan
-    /// ([`engine_binds_encode_plan`]), and the engine must place encode
-    /// workers for the pair's runtime ([`engine_places_encoders`]). For a
-    /// request that needs vision, the decode worker of the pair must also
-    /// take mRoPE grids ([`decode_takes_vision`]) if the request's images or
-    /// videos carry grids. The EPD router asks this of the prepared media.
+    /// ([`engine_binds_encode_plan`]). For a request that needs vision, the
+    /// decode worker of the pair must also take mRoPE grids
+    /// ([`decode_takes_vision`]) if the request's images or videos carry
+    /// grids. The EPD router asks this of the prepared media.
     /// The draw runs before the request is prepared, so it asks the model's
     /// spec, for each of the two that the request carries
     /// ([`Self::media_grids`]). If the spec needs a config that is not cached,
@@ -787,8 +786,6 @@ impl Gateway {
         // Whether the EPD router uses an overloaded encode worker when it
         // has no other.
         let overloaded = uses_overloaded_encoders(&self.worker_registry, self.policies.as_deref());
-        // Under Grand Central the engine places the encode workers.
-        let engine = engine.is_some();
         // Whether `pool` holds an encode worker that the EPD router can use
         // for `worker`. The EPD router has no fallback to a stalled encode
         // worker, so this does not change with the check.
@@ -802,7 +799,6 @@ impl Gateway {
                         self.prepared_input,
                         samples,
                     )
-                    && (!engine || engine_places_encoders(encoder.metadata().spec.runtime_type))
                     && (!vision || !worker_language_model_only(encoder.as_ref()))
                     && encodes_for(encoder.as_ref(), worker)
             })
@@ -4215,15 +4211,11 @@ mod tests {
     /// Under Grand Central the engine places the encode workers of a request
     /// with media. It places them only if the policy spec in force binds the
     /// model an encode plan, and it places no overloaded encode worker, also
-    /// with overload shedding off. It places none for SGLang, whose runtime
-    /// hands on a prepared input. Where it places none, the EPD router
+    /// with overload shedding off. Where it places none, the EPD router
     /// refuses the request and the HTTP worker gets it. The TokenSpeed EPD
     /// family takes it under an encode plan, also under one that binds the
-    /// model by name to a request that names its alias. With the
-    /// prepared-input adapter on, the SGLang one takes it without Grand
-    /// Central. IGW mode does not turn the adapter on. The test turns it on,
-    /// so that the engine rule decides for SGLang. Text goes to the EPD
-    /// family.
+    /// model by name to a request that names its alias. Text goes to the
+    /// EPD family.
     #[test]
     fn under_grand_central_an_epd_family_takes_media_only_if_the_engine_places_encode_workers() {
         use smg_grand_central::document::{AppliedSpec, PolicySpec};
@@ -4292,19 +4284,6 @@ mod tests {
         let registered = [("grpc_epd", 0.75), ("http", 0.25)];
         assert_drawn(&gateway, EpdDemand::Pair, overloaded, &registered);
         assert_drawn(&gateway, image, overloaded, &[("http", 1.0)]);
-        for (engine, media) in [(false, "grpc_epd"), (true, "http")] {
-            let mut gateway = if engine {
-                under(encode_plan())
-            } else {
-                Gateway::new(Arc::new(WorkerRegistry::new()))
-            };
-            gateway.prepared_input = true;
-            let gateway = named_families_over(gateway, &[(HTTP, Regular, Stalled)]);
-            register_sglang_epd(&gateway);
-            let sglang = ("SGLang with prepared input, Grand Central", engine);
-            assert_drawn(&gateway, image, sglang, &[(media, 1.0)]);
-            assert_drawn(&gateway, EpdDemand::Pair, sglang, &[("grpc_epd", 1.0)]);
-        }
     }
 
     /// Registers a ready SGLang EPD fleet of model `m` with vision encoders,
