@@ -40,6 +40,10 @@ const WAIT: Duration = Duration::from_millis(200);
 const PATIENCE: Duration = Duration::from_secs(20);
 /// The lease each answer of a pick carries.
 const LEASE: u64 = 73;
+/// The dispatch span that lease states: one no case outlives, since an
+/// answer held past its span is not placed. The case of that states its
+/// own.
+const SPAN_MS: u32 = 60_000;
 
 /// A host under a controller: its engine, its link, the holder of its
 /// worker objects with the rows a watch told it, and its list of them.
@@ -192,7 +196,7 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
             id: LEASE,
             kind: proto::LeaseKind::Credit.into(),
             side: proto::Side::Single.into(),
-            dispatch_ttl_ms: 70,
+            dispatch_ttl_ms: SPAN_MS,
             ..proto::Lease::default()
         }],
         outcome: Some(Told::Pick(proto::Pick {
@@ -495,11 +499,11 @@ async fn the_host_decides_where_its_controller_gives_no_answer() {
 }
 
 /// A host reads why its controller gave no answer, ahead of the second
-/// half and as its link said it: the controller's own refusal under its
-/// reason and with the wait it names, an answer nobody can read, an answer
-/// that did not come within the wait, an ask under an id still in flight,
-/// a stream with no credit left, and a session that ended under the ask.
-/// The host's engine decides each.
+/// half and as its link said it: a controller that left the request to
+/// its host, under its reason and with the wait it names, an answer nobody
+/// can read, an answer that did not come within the wait, an ask under an
+/// id still in flight, a stream with no credit left, and a session that
+/// ended under the ask. The host's engine decides each.
 #[tokio::test(start_paused = true)]
 async fn a_host_reads_why_its_controller_gave_no_answer() {
     let mut peer = Peer::new(3);
@@ -667,6 +671,116 @@ async fn an_answer_dropped_unplaced_gives_its_lease_up() {
     assert!(silent(&mut peer));
     drop(asked);
     assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
+    assert!(silent(&mut peer));
+}
+
+/// `told`, a pick, with each of its leases stating `span_ms` as its
+/// dispatch span.
+fn spanning(told: Answer, span_ms: u32) -> Answer {
+    let Answer::Decision(mut told) = told else {
+        panic!("a pick is a decision");
+    };
+    for lease in &mut told.leases {
+        lease.dispatch_ttl_ms = span_ms;
+    }
+    Answer::Decision(told)
+}
+
+/// An answer held past its lease's dispatch deadline is not placed. Its
+/// lease is given up first, as abandoned, and the host's engine decides
+/// the request: a single's lease, and both sides of a pair's in one word.
+/// The host's own placement says nothing to the controller. The deadline
+/// is the span the answer states, counted from the instant the ask left:
+/// a span of zero is past at once, so the case waits for nothing. Inside
+/// its deadline the same answer is placed on the worker it names.
+#[tokio::test(start_paused = true)]
+async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_decides() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let pair = PairHost::new(2, &peer);
+    let host = &pair.host;
+    let late = spanning(pick_of(&[host.rows[1]]), 0);
+    let (_, asked) = host.asked(&mut peer, &host.request(), late).await;
+    assert!(asked.unavailable().is_none(), "a late answer is an answer");
+    let mut placement = asked.place(&host.request()).expect("the host's own");
+    assert!(host.decided_itself(&placement));
+    assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
+    placement.sent(Side::Single);
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(silent(&mut peer), "the host's own placement says nothing");
+
+    let stated = PairHost::request("\u{2}", pair.lists(&Open));
+    let late = spanning(pairs_of(&[pair.rows(1)]), 0);
+    let (_, asked) = host.asked(&mut peer, &stated, late).await;
+    let own = host.engine.place(&stated).map(|placed| placed.profile);
+    assert_ne!(own, Ok("controller"));
+    assert_eq!(asked.place(&stated).map(|placed| placed.profile), own);
+    let both_sides = Frame::Released(proto::Released {
+        what: Some(proto::released::What::LeaseId(LEASE)),
+        reason: Reason::Abandoned.into(),
+        side: proto::Side::Unspecified.into(),
+    });
+    assert_eq!(report(&mut peer).await, both_sides);
+    assert!(silent(&mut peer));
+
+    let in_time = pick_of(&[host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), in_time).await;
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    assert_eq!(placement.profile, "controller");
+    assert!(silent(&mut peer), "its lease stands");
+}
+
+/// A host that waits between the two halves reads its controller's
+/// refusal first. The reader says yes for a shed and for a queue, and the
+/// placing behind it answers that refusal, as it does with no read ahead.
+/// It says no for an answer that picks, and where the controller gave no
+/// answer.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_refusal_is_read_ahead_of_the_placing() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    let shed = proto::Shed {
+        reason: proto::ShedReason::Saturated.into(),
+        emptied_by: "capacity".to_owned(),
+        retry_after_secs: 3,
+        ..proto::Shed::default()
+    };
+    let told = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Shed(shed)),
+        ..proto::Decision::default()
+    });
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    assert!(asked.refused(), "a shed");
+    let answer = Unplaced::Shed {
+        reason: ShedReason::Saturated,
+        emptied_by: "controller",
+        retry_after_secs: 3,
+        side: None,
+    };
+    assert_eq!(asked.place(&host.request()).err(), Some(answer));
+
+    let told = Answer::Decision(proto::Decision {
+        outcome: Some(Told::Queue(proto::Queue::default())),
+        ..proto::Decision::default()
+    });
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    assert!(asked.refused(), "a queue");
+    assert_eq!(asked.place(&host.request()).err(), Some(Unplaced::Queued));
+    assert!(silent(&mut peer), "neither answer holds a lease");
+
+    let told = pick_of(&[host.rows[0]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    assert!(!asked.refused(), "a pick");
+    drop(asked);
+    assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
+
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    assert!(!asked.refused(), "no answer");
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert!(host.decided_itself(&placement));
     assert!(silent(&mut peer));
 }
 
@@ -978,7 +1092,7 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
         id: LEASE,
         kind: proto::LeaseKind::Credit.into(),
         side: side.into(),
-        dispatch_ttl_ms: 70,
+        dispatch_ttl_ms: SPAN_MS,
         ..proto::Lease::default()
     };
     Answer::Decision(proto::Decision {

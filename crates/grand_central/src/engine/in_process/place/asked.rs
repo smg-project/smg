@@ -34,10 +34,13 @@
 //! states the route's rule: the rule is asked of the answer's targets, here.
 //!
 //! **What the host decides itself.** A request the controller gave no
-//! answer for, whatever the cause, and one none of whose targets holds. A
-//! controller's shed and its queue are the request's answer. A host reads
-//! the cause of a missing answer ahead of the second half
-//! ([`Asked::unavailable`]).
+//! answer for, whatever the cause, one whose answer is held past its
+//! lease's dispatch deadline, and one none of whose targets holds. A
+//! controller's shed and its queue are the request's answer, but for an
+//! encode request stated again beside a table of another length than its
+//! list, which the host's own engine declines. A host reads the cause of
+//! a missing answer ahead of the second half ([`Asked::unavailable`]), and
+//! a refusal ahead of a wait of its own ([`Asked::refused`]).
 
 use std::{
     fmt,
@@ -88,6 +91,16 @@ static MINTED: AtomicU64 = AtomicU64::new(0);
 /// ([`Self::place`]), which takes the value whole: an answer is neither
 /// copied nor cloned. One dropped unplaced gives the answer's lease up, as
 /// a guard dropped with a report owed does ([`DecisionGuard`]).
+///
+/// The value stands in one of four states, and [`Self::place`] is the one
+/// mapping of all four. Two readers say what a host may need of them
+/// ahead of the placing:
+///
+/// - the call asks no controller of the request, by its own rule:
+///   [`Self::unavailable`] answers `None`, and [`Self::refused`] `false`;
+/// - the controller gave no answer: the cause, and `false`;
+/// - the answer picks: `None`, and `false`;
+/// - the answer is the controller's shed or its queue: `None`, and `true`.
 #[must_use = "an answer is placed by `Asked::place`: one dropped gives its lease up"]
 pub struct Asked<'k, G> {
     /// The host's engine: it decides the request where the answer places
@@ -596,12 +609,13 @@ fn encoders_hold<G: Generation>(
 
 impl<G: Generation> Asked<'_, G> {
     /// Why the controller gave no answer to place the request by. `None`
-    /// where an answer is held: a pick, the controller's shed or its
-    /// queue. `None` too for a request the call asks no controller of by
-    /// its own rule ([`InProcess::place_asked`]), whatever the link's
-    /// state. It is read ahead of [`Self::place`], which takes the value
-    /// whole: the host's engine decides such a request itself, whatever
-    /// the cause, and a host that counts or logs the cause reads it here.
+    /// where an answer is held: a pick, or the controller's shed or its
+    /// queue, which [`Self::refused`] reads. `None` too for a request the
+    /// call asks no controller of by its own rule
+    /// ([`InProcess::place_asked`]), whatever the link's state. It is read
+    /// ahead of [`Self::place`], which takes the value whole: the host's
+    /// engine decides such a request itself, whatever the cause, and a
+    /// host that counts or logs the cause reads it here.
     ///
     /// The record is the link's own, and it may grow
     /// ([`DecisionUnavailable`]). This call answers:
@@ -621,14 +635,33 @@ impl<G: Generation> Asked<'_, G> {
     ///   one whose hard demand the session's protocol does not state, or
     ///   its answer could not be read.
     ///
-    /// An answer none of whose targets holds is an answer too: it states
-    /// no cause here, and [`Self::place`] gives it up.
+    /// An answer none of whose targets holds is an answer too, and so is
+    /// one held past its lease's dispatch deadline: neither states a cause
+    /// here, and [`Self::place`] gives each up.
     ///
     /// The cause stands in the answer's place: keeping it allocates
     /// nothing, and an answered request holds none.
     #[must_use]
     pub fn unavailable(&self) -> Option<&DecisionUnavailable> {
         self.answer.as_ref().err().and_then(Option::as_ref)
+    }
+
+    /// Whether the controller's answer is its own refusal of the request:
+    /// its shed, or its queue. `false` for an answer that picks. `false`
+    /// too where the controller gave no answer, as where it left the
+    /// request to its host: [`Self::unavailable`] reads that cause.
+    ///
+    /// For a host that waits between the two halves, as one that queues a
+    /// request at an admission of its own. It reads this first and, where
+    /// it says `true`, places at once: [`Self::place`] answers the refusal,
+    /// as [`Unplaced::Shed`] or [`Unplaced::Queued`], and reads no worker
+    /// of the request's lists for it. So a request its controller refused
+    /// takes no place in that wait. One request is answered otherwise
+    /// there: an encode request stated again beside a table of another
+    /// length than its list, which the host's own engine declines.
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
     }
 
     /// Places the request the controller was asked about: the second half
@@ -667,14 +700,26 @@ impl<G: Generation> Asked<'_, G> {
     /// [`Placement::overlap`] states nothing.
     ///
     /// The host's engine decides the request itself ([`InProcess::place`]),
-    /// under its own document over the same lists, in two cases and no
-    /// other: the controller gave no answer, or none of the answer's
-    /// targets holds. In the second the answer's lease is given up first,
-    /// as a commit that failed. A placement the engine made so says
-    /// nothing to the controller. No target holds for an encode request
-    /// stated again with items beside facts or classes of another length
-    /// than their list, whatever the answer says: a shed and a queue are
-    /// given up for it too, and the engine declines it.
+    /// under its own document over the same lists, in three cases and no
+    /// other: the controller gave no answer, the answer's lease is past
+    /// its dispatch deadline at this call, or none of the answer's targets
+    /// holds. In the second and the third the answer's lease is given up
+    /// first: as abandoned where its deadline passed, which is the
+    /// controller's own word for a lease whose dispatch nobody named in
+    /// time, and as a commit that failed where no target holds. A
+    /// placement the engine made so says nothing to the controller. No
+    /// target holds for an encode request stated again with items beside
+    /// facts or classes of another length than their list, whatever the
+    /// answer says: a shed and a queue are given up for it too, and the
+    /// engine declines it.
+    ///
+    /// The deadline is the one the client keeps
+    /// ([`Leased::due`](crate::engine::Leased::due)): the span the answer
+    /// states, counted from the instant the ask left. So it ends ahead of
+    /// the controller's own, and its test stands first: an answer past it
+    /// is given up as abandoned, whatever the request stated again holds.
+    /// A host that waits between the two halves reads [`Self::refused`]
+    /// first: a controller's refusal is the request's answer at any age.
     ///
     /// A route's rule that panics passes its panic to the caller, and the
     /// answer's lease is given up at the unwinding, as abandoned.
@@ -693,6 +738,15 @@ impl<G: Generation> Asked<'_, G> {
         let Ok((mut held, beside)) = answer else {
             return engine.place(request);
         };
+        // An answer held past its lease's dispatch deadline is not placed:
+        // its controller ends such a lease, and a dispatch said from here
+        // would meet none. The clock is read under a lease alone, once,
+        // and dates what this call gives up.
+        let read = held.lease().map(|leased| (leased.due, Instant::now()));
+        if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
+            held.released(ReleaseReason::Abandoned, now);
+            return engine.place(request);
+        }
         let no_item = |taken| (taken, Encoders::default());
         let taken = match (picked(held.decision()), &request.lists) {
             // The host's own engine declines such a request, whatever the
@@ -714,7 +768,8 @@ impl<G: Generation> Asked<'_, G> {
         };
         let Some(((index, worker, decode), encoders)) = taken else {
             if held.owes() {
-                held.released(ReleaseReason::CommitFailed, Instant::now());
+                let now = read.map_or_else(Instant::now, |(_, now)| now);
+                held.released(ReleaseReason::CommitFailed, now);
             }
             return engine.place(request);
         };
