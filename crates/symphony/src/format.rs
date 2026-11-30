@@ -1030,7 +1030,9 @@ impl Format {
     /// thought, an update and the answer come back as their bodies in the order the model wrote
     /// them, and a plain answer comes back bare. A call's marker reads as a call, or stays shown
     /// where [`Self::without_calls`] showed it: a call written with no tools declared comes back
-    /// behind those bodies as the invoke the model wrote. A table that starts in a framing state
+    /// behind those bodies as the invoke the model wrote. Where
+    /// [`Self::without_calls_as_written`] showed that frame, the thought's header is shown with
+    /// it. A table that starts in a framing state
     /// without that word (one compiled from a response template whose every field has an open)
     /// shows the tags of its thought as every other table does.
     /// A marker whose every row stays in a content state (Command's response tags) frames the
@@ -1052,8 +1054,13 @@ impl Format {
             .states
             .first()
             .is_some_and(|state| state.emits == Emits::Wrapper);
-        let framed =
-            self.addressed_messages && self.states.first().is_some_and(|state| state.framing);
+        // Where the message frame is handed on as written, the thought's opener is too: nothing
+        // is taken out of the text.
+        let mut frame = self.terminals.iter();
+        let written = frame.any(|terminal| terminal.frames_messages && terminal.shown);
+        let framed = !written
+            && self.addressed_messages
+            && self.states.first().is_some_and(|state| state.framing);
         let answers: Vec<usize> = self
             .transitions
             .iter()
@@ -1072,10 +1079,6 @@ impl Format {
             })
             .map(|row| row.on)
             .collect();
-        // Where the message frame is handed on as written, the thought's opener is too: nothing
-        // is taken out of the text.
-        let mut frame = self.terminals.iter();
-        let written = frame.any(|terminal| terminal.frames_messages && terminal.shown);
         for (index, terminal) in self.terminals.iter_mut().enumerate() {
             if !terminal.ignored
                 && !calls.contains(&index)
@@ -1172,7 +1175,15 @@ impl Format {
     /// thought, and the engine drops it with the thought, so the text handed on holds no
     /// opener the reader of calls would take for a name. The space between two messages stays
     /// the template's. With [`Self::without_reasoning`], whichever is made first, the thought's
-    /// opener is shown with the rest of the frame and every byte of the messages is content. A
+    /// opener is shown with the rest of the frame and every byte of the messages is content.
+    /// Where the turn is a run of addressed messages (`Self::addressed_messages`: Muse Spark's,
+    /// which starts in the text between two messages), the markers with a row into or out of
+    /// that first state are the frame the same way, all but the thought's header: the header of
+    /// an answer and of an update, a call's invoke and its close, and the end of every message
+    /// but a call's closed whole (the thought's too, and the end that cuts a call) are shown, so
+    /// the reader of calls finds the answer, an update and each call apart; the text between the
+    /// messages, a call's ` to=NAME<|message|>` header and what follows its close in it, stays
+    /// the template's, dropped. A
     /// table without the frame is its [`Self::without_calls`] but for one thing: under the
     /// JSON-answer option ([`Engine::reads_json_answer`](crate::Engine::reads_json_answer)) the
     /// engine reads the quote state in a call of one JSON value this variant hands on, over the
@@ -1188,9 +1199,14 @@ impl Format {
             let mut rows = self.transitions.iter();
             rows.any(|row| row.on == on && !reasons(row.from) && reasons(row.to))
         };
+        let addressed =
+            self.addressed_messages && self.states.first().is_some_and(|state| state.framing);
         let frame: Vec<usize> = self
-            .message_framing()
-            .into_iter()
+            .transitions
+            .iter()
+            .filter(|row| addressed && (row.from == 0 || row.to == 0))
+            .map(|row| row.on)
+            .chain(self.message_framing())
             .filter(|&on| !thinks(on))
             .collect();
         // No marker, nothing that reads the quote state: such a table flags no state. A variant
@@ -1207,6 +1223,7 @@ impl Format {
         let mut kept = self.without_calls();
         for on in frame {
             kept.terminals[on].shown = true;
+            kept.terminals[on].frames_messages = true;
         }
         for (state, handed) in kept.states.iter_mut().zip(handed) {
             state.json_handed = handed;
