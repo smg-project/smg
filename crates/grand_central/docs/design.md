@@ -1616,8 +1616,9 @@ among them.
 A pair's host states each list's places beside its two lists (`PairLists::prefill_places`,
 `PairLists::decode_places`), and each side is decided among its own. An encode request's host
 states its encoders' places as well (`EncodeLists::encoders_places`). The encode pass decides its
-pair over the workers it admits for the items, and numbers each side's places with them as it
-numbers a mask: a place whose worker it left out opens none. An item's encoder is one at the
+pair over the lists whole. The workers it admits for the items are each side's places, among the
+places its host states: a place whose worker it left out opens none. An item's encoder is one
+at the
 encoders' places, and a prefill that only other encoders hand to is not the pair's.
 
 Where a list's
@@ -1705,25 +1706,24 @@ selection's order (`pair_pass` in `model_gateway/src/routers/common/placement.rs
 3. a prefill that pairs with a decode stands as it is, its admission limit aside: the decode side;
 4. anything else: the prefill side.
 
-That order is read over the lists the decision is handed. Two cuts are made ahead of it. Over lists
+That order is read over the lists the decision is handed. One cut is made ahead of it. Over lists
 that both hold a worker, a request whose hard demand no worker of a list meets is refused for that
-list's side, the prefills' first. An encode request's pass hands the decision the prefills an open
-encoder serves, so a list it leaves nobody reads as one that holds no worker.
+list's side, the prefills' first. An encode request's pass makes no cut. The workers it admits are
+each side's places and the lists stay whole, so the tests of a list whole read every worker of it.
 
-Where both lists hold a worker and no prefill pairs with any decode, both part from that
-selection, which asks the pairing first: section 8.2 names the two open. A demand's cut parts
+Where both lists hold a worker and no prefill pairs with any decode, the demand's refusal parts
+from that selection, which asks the pairing first: section 8.2 names it open. A demand's cut parts
 from it too where a pair stands only among the workers the demand left out: section 8.2 says how.
-So does an encode request's cut of the decodes, where a prefill that stands lost its every partner
-to the cut. So does its cut of the prefills, where no prefill it leaves pairs with a decode and one
-it cut does.
 
 A pair whose named worker's number reaches nobody names the side it reaches nobody on, the
 prefills' first. A named pair that cannot be sent to after all names the decode side where a pair
 of the call's last decision lost its decode alone. It names the prefill side otherwise, as that
-selection asks the prefill first (section 8.2). A pair held to its named prefill alone can be shed
+selection asks the prefill first (section 8.2).
+
+A pair held to its named prefill alone can be shed
 under `target-worker` behind a rule that takes no worker of a list. It then names that list's
 side: the prefill side where the rule refuses the named prefill, whatever it would say of the
-decodes. An encode request the pass is laid for names none there (section 8.2).
+decodes. An encode request that names its prefill is answered so too (section 8.2).
 
 A call's shed as saturated that stands behind a route's rule names the side of
 the list that selection judges among the rule's workers. It is the prefill side where none of the
@@ -2348,7 +2348,7 @@ places: an encode request's pair is filed as a pair's is, each side under its ow
 its encode request's rows name each side's count by the leases it holds.
 
 An encode request's pick states each side's word as a pair's does, also where the encode pass
-numbered a side's rows anew. An item that is shed, queued or finds no encoder turns the request away
+admits a side in part. An item that is shed, queued or finds no encoder turns the request away
 behind its pair. The encode pass then takes back the claims that pair's decision made for the key,
 each side's under its own session (`Engine::decide_encode_pair` in `engine/framework/encode.rs`).
 The key's next request is placed again. Decision 13 records how classic differs there.
@@ -2824,13 +2824,16 @@ of the list a second time. A pair's rule is asked of each of its two lists, amon
 the places its host states for that side, and its later decisions are held to the workers it takes
 on each.
 
-A pair's first decision that sheds the request as saturated has the rule asked the same
-way: it judged the overload over the whole lists, and the next decision judges it over the workers
-the rule takes. So has a pair's first decision that sheds the request with no endpoint for a side
-of the pair. So has one that says the wait for room on the prefill side, for a pair that names no
-worker, or that names its decode alone where no prefill the rule takes opens the pair: its number
-is not read. The next decision says the wait again where the rule's prefills stand at their limit.
-An encode request the encode pass is not laid for is its pair's alone, and has it too.
+A pair's first decision that sheds the request as saturated has the rule asked the same way. It
+judged the overload over the whole lists, and the next decision judges it over the workers the rule
+takes. So has a pair's first decision that sheds the request with no endpoint for a side of the
+pair.
+
+So has one that says the wait for room on the prefill side, for a pair that names no worker. So
+has one for a pair that names its decode alone where no prefill the rule takes opens the pair: its
+number is not read. The next decision says the wait again where the rule's prefills stand at their
+limit. An encode request's first decision has the rule asked in each of those cases too, where it
+answers for its pair, with an item and with none.
 
 Workers that stand in the whole lists and that the rule refuses keep the pair's default from the
 workers the rule takes. Among those alone the default crosses a liveness doubt.
@@ -2842,8 +2845,7 @@ selection answers a list with no worker, and lists where nothing pairs, whatever
 
 A request that states a hard demand keeps its first shed with no endpoint the same way, with its
 stage and its side. Its decision was handed a part of each list, the workers that meet the demand.
-So does an encode request the encode pass is laid for: one that states an item, or holds its decode
-to the ones that take images. The rule is asked behind such a request's shed as saturated alone.
+The rule is asked behind such a request's shed as saturated alone.
 
 So the rule's one worker of a long list is found, one
 over its overload thresholds is answered by the binding's rule for a list wholly over them, and
@@ -2868,10 +2870,6 @@ selection holds no such prefill. So a rule that takes only such prefills is answ
 takes none, by the one test the call holds of the rule's prefills. In the second the rule takes no
 prefill, and the decision shed over the prefills: the decodes are then not asked.
 
-A request the encode pass is laid for keeps the answer it had there. Behind a rule that takes only
-such prefills its decodes are asked too, and a decision among the rule's workers answers where the
-rule takes a decode.
-
 In the third the rule takes a prefill and no decode, and the
 decision said a list. There the shed is the answer where one of the rule's prefills can take the
 request and the decision shed over the decodes, and where none can, one of them is ready and every
@@ -2884,9 +2882,8 @@ request, whichever list the decision said.
 The fourth case stands where the rule takes a prefill and no decode, and no shed as saturated
 stands. So it is behind a first decision that picked, shed the request with no endpoint or said
 the wait. It is also behind a shed as saturated that does not stand. The
-request states no hard demand, its host states no places of the prefills or the decodes, and no
-encode pass is laid for it. One decision more is then held to the rule's prefills, with no decode
-lent.
+request states no hard demand, and its host states no places of the prefills or the decodes. One
+decision more is then held to the rule's prefills, with no decode lent.
 
 Under a binding that sheds a list wholly over its thresholds, that decision may shed the request
 as saturated: that shed is the answer, for the prefill side. It does where the rule's prefills that
@@ -2894,8 +2891,9 @@ pair with a decode are so and none of them stands under the prefill side's hard 
 set aside. Under a side that lists no overload veto, one over its thresholds may stand, and the
 answer stays as it was.
 
-Any other shed of that decision leaves the answer as it was. A decision that panics there is
-answered as refused, as any is. The gateway's own selection judges the rule's prefills
+Any other shed of that decision leaves the answer as it was. So does a shed as saturated that an
+encode request's decision makes over its encoders, which it judges first. A decision that panics
+there is answered as refused, as any is. The gateway's own selection judges the rule's prefills
 first there (`pair_pass` in `model_gateway/src/routers/common/placement.rs`, where no prefill is
 eligible).
 
@@ -2925,13 +2923,15 @@ Where no worker of the list has room, the first worker the count names is asked 
 a list that holds no worker names `partnered`.
 
 The question is asked over whole lists alone. A request's hard demand hands the decision a part of
-each list, the workers that meet it. So does the encode pass where it is laid: for a request that
-states an item, or holds its decode to the ones that take images. Behind either the decision asks
-no question. Its shed keeps the name of the stage that left a pass nobody, the overload veto's too.
+each list, the workers that meet it. Behind it the decision asks no question. Its shed keeps the
+name of the stage that left a pass nobody, the overload veto's too.
 
-A request the pass is laid for is answered so where the pass cut no list too. The gateway's own
-selection judges such a request under its encode filter, and the engine is not told which workers
-that filter leaves out.
+An encode request's pass hands the decision no part. It runs for a request that states an item, or
+holds its decode to the ones that take images. The workers it admits are each side's places: for
+an item the prefills an open encoder serves, and for such a decode the ones that take images. The
+lists stay whole, and
+the decision asks its question as for a pair whose host states those places. Section 8.2 says
+where that parts from the gateway's own selection.
 
 Behind a part the decision says its list as it did before the question stood, where the overload
 veto ended the pass. That is the decode list whole beside a prefill that stands, and else the
@@ -2945,9 +2945,8 @@ where the pair's default takes a prefill at its limit, under a profile that list
 hard filter.
 
 A rule the request states is asked before the call waits. A pair that names a worker has it asked
-at its count, ahead of its first decision. An encode request the pass is laid for, where it names
-no worker, is the exception: it is answered the wait with the rule asked of no worker. A host can
-wait there for a prefill its rule refuses.
+at its count, ahead of its first decision. An encode request is asked as its pair is, with an item
+and with none.
 
 Behind the pair's default and its question of saturation, where no prefill at the request's places
 stands but for its limit, the limit names no shed. The prefill side's stage is read there with the
@@ -2958,19 +2957,21 @@ Under this rule the limit is set aside on the prefill side alone. A decode side 
 limit reads it in its own profile's order, where the pass over the partners names the shed. That
 pass can end at the limit.
 
-The pass takes the decision's word back where it cut a list: to the prefills an open encoder
-serves, or to the decodes that take the images. The places a host states for the prefills or the
-decodes hand the decision the workers at them, and it counts those. Places are judged as stated,
-with no fallback to the list whole. A host that wants the gateway's own selection's filter, with
-its fallback, states it as the route's rule.
+The places a host states for the prefills or the decodes hand the decision the workers at them,
+and it counts those. So do the places of an encode request's pass: the prefills an open encoder
+serves for an item, and the decodes that take images for a decode held to them. Places are judged
+as stated, with no fallback to the
+list whole. A host that wants the gateway's own selection's filter, with its fallback, states it
+as the route's rule.
 
 For a request whose host states such places the call acts on no word of the prefills or the
 decodes. A shed made over the encoders stands for it as for any, ahead of that test.
 
-Places of the encoders alone
-hold an encode request to no part of its pair's two lists: where the encoders at them leave a
-prefill or a decode out, the encode pass takes the word back itself, and where the word stays its
-shed stands.
+Places of the encoders alone hold an encode request to no part of its pair's two lists, and nor
+does its encode pass. Where the pass leaves a prefill or a decode out, the call acts on the
+decision's word of a list all the same. The gateway's own selection judges the workers its filter
+takes there. Where that filter takes none of a list it judges the list whole, which the call does
+not.
 
 The gateway's own pair selection answers its overload shed in both cases, and over the
 lists as the decision counted them the shed stands in no case where that selection answers that it
@@ -2998,18 +2999,16 @@ One answer of a pair stands open there under rule 6. In it the engine's answer i
 than the gateway's own selection's: a shed as saturated beside anything but its overload shed, or
 a shed with no endpoint beside anything but its answer that it has no worker.
 
-- A part of a list. The encode pass is laid for a request that states an item, or holds its decode
-  to the ones that take images. It hands the pair's decision the prefills an open encoder serves
-  and the decodes that take the images.
+- A part of a list. A request's hard demand hands the pair's decision the workers that meet the
+  demand. The places its host states for the prefills or the decodes hand it the workers at them.
 
-  A request's hard demand hands it the workers that
-  meet the demand, and the places its host states for the prefills or the decodes hand it the
-  workers at them. Behind a hard demand, and for a request the encode pass is laid for, the
-  decision asks no question. Where the pass cut a list it takes the decision's word back. The call
-  acts on no word of the prefills or the decodes for a request whose host states places of them, a
-  word of a list that stayed whole too.
+  Behind a hard demand the decision asks no question. The call acts on no word of the prefills or
+  the decodes for a request whose host states places of them, a word of a list that stayed whole
+  too. An encode request's pass makes no part: the workers it admits are places of its pair's
+  decision, and the call acts on that decision's word of a list.
 
-  Where the rule takes no worker of a list the engine sheds such a request with no endpoint. It
+  Where the rule takes no worker of a list the engine sheds a request held to a part with no
+  endpoint. It
   does so under `admits` behind a first decision that picked or that shed it as saturated, as it
   did before a shed stood behind a rule. No decision more is held to the rule's prefills for such
   a request. So where no shed as saturated stands, one whose rule takes prefills wholly over their
@@ -3017,9 +3016,9 @@ a shed with no endpoint beside anything but its answer that it has no worker.
   under a filter that takes those workers.
 
   Behind a first shed with no endpoint, a request whose host states places is shed under that
-  shed's own stage. One that states a hard demand, or that the encode pass is laid for, keeps that
-  shed with its side, whatever the rule takes. Where the rule takes only workers of a list that
-  the demand left out, the decision held to them gives the demand's refusal for that list's side.
+  shed's own stage. One that states a hard demand keeps that shed with its side, whatever the rule
+  takes. Where the rule takes only workers of a list that the demand left out, the decision held to
+  them gives the demand's refusal for that list's side.
 
   The gateway's own
   selection states no places: it holds such a need in its filter and its wire. It judges the
@@ -3034,62 +3033,49 @@ a shed with no endpoint beside anything but its answer that it has no worker.
   worker is on the wire. The two differ in kind where the stage's name and the count read
   otherwise.
 
-  A request the encode pass is laid for keeps the answer it had before the question stood: the
-  decision asks no question for it either. The gateway's own selection judges such a request under
-  its encode filter. That filter takes the workers an encoder it may use is fit for and, for an
-  image need, the decodes that take images (`encode_selection_over` in
-  `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`). The engine is not told
-  which workers it leaves out.
+  An encode request's pass ended its part. Its pair's decision is handed both lists whole and asks
+  its question. The gateway's own selection judges such a request under its encode filter. That
+  filter takes the workers an encoder it may use is fit for and, for an image need, the decodes
+  that take images (`encode_selection_over` in
+  `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`). The pass admits the prefills
+  an open encoder serves, for an item, and the decodes that take images, for a decode held to them.
 
-  So the shed of such a request may differ in kind from that selection's. A probe of 415,800
-  states of a request with one item reads another kind in 56,764 under a binding that sheds, and
-  in 33,172 under one that steers. A probe of 46,200 states of an item that needs a decode that
-  takes images reads another kind in 8,864 and in 3,572. Both probes hold one runtime, open
-  encoders alone and no rule.
+  A probe of 415,800 states of a request with one item reads that selection's kind and its side in
+  each, under a binding that sheds and under one that steers. So does a probe of 46,200 states of
+  an item that needs a decode that takes images. Both probes hold one runtime, open encoders alone
+  and no rule.
 
-  The question, asked of such a request, ends all of the first in those probes, and 3,144 and 972
-  of the second. Outside them it turns answers away from that selection. It does so where a decode
-  is of a runtime no available encoder is of. It does so too where a prefill hands to an encoder
-  that is registered and not open. So the request keeps its answer until the engine is told what
-  that filter leaves out.
+  Outside them two shapes stand open. In the first a decode is of a runtime that no encoder that
+  selection may use is of. Its filter leaves that decode out, and it judges the decodes left. The
+  lists the engine is handed say one state for the two fleets, so it judges that decode too. The
+  kind of a shed can differ, and a request that selection places across a liveness doubt is placed
+  nobody.
 
-  Behind the pass's cut of the decodes a prefill whose every partner takes no images pairs with
-  nobody there. So the shed may name another side: the prefill side, where another prefill pairs
-  with a decode that takes the images.
+  A host that states that filter as its route's rule leaves the decode out of the engine's judgment
+  too. The gateway's encode stage states it where the engine placed nobody under the route's two
+  rules (section 9.2). A case of that stage holds a fleet of two runtimes. For a host that states no
+  such rule the shape stays open.
 
-  The gateway's own selection pairs by its pool's index (`PdPairIndex::build` in
-  `model_gateway/src/routers/common/pair_index.rs`). It holds a decode to images in its filter
-  (`placed_encode_prefill_decode_workers` in
-  `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`). Such a prefill stays
-  eligible there, and that selection refuses for the decode's role.
+  In the second the one prefill an open encoder serves pairs with no decode. The prefill that pairs
+  hands to an encoder that is registered and not open. Where both are over their thresholds under a
+  binding that sheds, the engine sheds with no endpoint under `partnered`, for the prefill side.
+  That selection answers its overload shed there, for the prefill's role (`admitted_pool` in
+  `model_gateway/src/routers/common/placement.rs`): read from its lines, not run.
 
-  A probe of 46,200 such states reads the prefill side against that role in 720 under a binding
-  that sheds, and in 320 under one that steers. No request is placed otherwise: both refuse.
+  One refusal made behind a demand's cut differs too, where no prefill pairs with any decode.
 
-  Behind the pass's cut of the prefills the side may differ the other way. A prefill that pairs
-  hands to an encoder that is registered and not open, and the prefills the pass leaves pair with
-  nobody: the shed names the decode side. That selection judges its prefill list whole there,
-  since its filter takes none of it, and refuses for the prefill's role (`admitted_pool` in
-  `model_gateway/src/routers/common/placement.rs`). Both refuse. No probe counts that shape: the
-  probes hold open encoders alone.
+  It is a request whose hard demand no prefill meets, over lists that both hold a worker. It is
+  given the demand's refusal ahead of the pair's decision: no endpoint under the demand's stage,
+  for the prefill side.
 
-  Two refusals made behind such a cut differ too, where no prefill pairs with any decode.
+  The gateway's own selection tests its pools whole first there and refuses for the decode's role,
+  with no compatible pair or no decode (`pair_pass` in
+  `model_gateway/src/routers/common/placement.rs`). It holds a demand in its filter and its wire
+  (`with_pd_pair_inputs` in `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
 
-  The first is a request whose hard demand no prefill meets, over lists that both hold a worker.
-  It is given the demand's refusal ahead of the pair's decision: no endpoint under the demand's
-  stage, for the prefill side.
-
-  The second is an encode request none of whose open encoders serves a prefill, over a prefill
-  list that holds a worker. Where its pass makes no refusal of its own, it cuts the prefills
-  ahead of the decision. The pair's decision then refuses over a prefill list with no worker, for
-  the prefill side.
-
-  The gateway's own selection tests its pools whole first in both and refuses for the decode's
-  role, with no compatible pair or no decode (`pair_pass` in
-  `model_gateway/src/routers/common/placement.rs`). It holds a demand in its filter and its wire,
-  and hands its pair selection an encode request's cut as a filter (`with_pd_pair_inputs` and
-  `placed_encode_prefill_decode_workers` in
-  `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
+  An encode request none of whose open encoders serves a prefill is refused there as that selection
+  refuses. Where the pass makes no refusal of its own, the pairing is asked of the lists whole
+  ahead of the pass's places, and the shed names the decode side.
 
   A hard demand parts the two further where no pair stands among the workers it leaves and one
   stands among those it left out. The engine refuses over what the demand left: the demand's
@@ -3103,15 +3089,14 @@ a shed with no endpoint beside anything but its answer that it has no worker.
   thresholds. So the kind differs where one of the two sheds for overload and the other does not,
   and the side where the engine named the decodes.
 
-  Each is a defect
-  with its cure owed. The answer ends where the call holds the rule's workers to the part and reads
-  the word of a list that was whole or that a demand alone cut. The shed behind a hard demand ends
-  where the decision judges the list that selection judges there. The shed of a request the encode
-  pass is laid for ends where the engine is told which workers that selection's encode filter
-  leaves out. So does its side behind either cut.
+  Each is a defect with its cure owed. The answer ends where the call holds the rule's workers to
+  the part and reads the word of a list that was whole or that a demand alone cut. The shed behind
+  a hard demand ends where the decision judges the list that selection judges there. An encode
+  request's two shapes end where the engine is told which workers that selection's encode filter
+  leaves out.
 
-  The two refusals end where the pairing of the lists whole is asked ahead of the cut. The last
-  ends where the engine judges the prefills a demand left out as that selection does.
+  The refusal ends where the pairing of the lists whole is asked ahead of the demand's cut. The
+  last ends where the engine judges the prefills a demand left out as that selection does.
 
 **[built]** A single request can name its worker.
 
@@ -3186,21 +3171,28 @@ role, and no decode is picked. Behind the prefill's pick classic reads the pick'
 time. It refuses for the decode's role where none is open, or where its number reaches none.
 
 One such refusal follows the route's rule, for a pair held to its prefill alone. Behind the call's
-first ask of it, where that sent to nobody, the route's rule is asked of the named prefill's place,
-and of the decodes where it takes that prefill. It is asked so behind a first decision's shed that
-goes to the rule too. A pair held on both sides is asked no second time. Where the rule takes no
+first ask of it, where that sent to nobody, the route's rule is asked of the named prefill's place.
+It is asked of the decodes where it takes that prefill. It is asked so behind a first decision's
+shed that goes to the rule too. A pair held on both sides is asked no second time, except its
+encode request behind an encoder alone that could not be sent to.
+
+Where the rule takes no
 worker of a list, the call ends on the rule's refusal there, under `target-worker`, and names that
 list's side. That is the prefill side where the rule refuses the named prefill, and the decode side
 where it takes that prefill and no decode. No decode is asked behind a refused prefill, so a rule
 that refuses both names the prefill side. It needs a rule that took the worker at the count and
-refuses it later in the same call. Classic asks such a rule at other reads than the engine's, and
-of every prefill it can pair, so its answer there can differ: it can place the pair, or refuse for
-the other role. Where the rule turns no more it can differ too: the engine's side is the rule's
-alone, and classic's role follows each worker's state and partners. Behind a refused named prefill
+refuses it later in the same call. An encode request that names its prefill is answered alike,
+with its item or without.
+
+Classic asks such a rule at other reads than the engine's, and of every prefill it can pair. So
+its answer there can differ: it can place the pair, or refuse for the other role. Where the rule
+turns no more it can differ too: the engine's side is the rule's alone, and classic's role follows
+each worker's state and partners.
+
+Behind a refused named prefill
 classic judges the prefills that are left. It can place the pair on one of them, by its number or
 by its fallback over a veto. Where one of them is open and none pairs with an open decode, it
-refuses for the decode's role, unless its fallback finds a pair. An encode request the pass is
-laid for names no side there.
+refuses for the decode's role, unless its fallback finds a pair.
 
 Where no decode can be
 sent to, a decode over its thresholds alone counts as a partner, and the decode goes by load, as
@@ -3317,9 +3309,9 @@ held to the workers the rule takes on each of its pair's two lists, as a pair's 
 behind the first decision none of whose targets holds or whose encoder cannot be sent to.
 
 It is so behind a first decision that sheds the request for its pair as saturated over a list of
-it. A request the encode pass is not laid for states no item and holds its decode to no images. It
-is held so behind a shed with no endpoint for a side of its pair too. That takes a request with no
-hard demand, and a prefill of the lists that pairs with a decode.
+it. It is so behind a shed with no endpoint for a side of its pair too, with an item and with
+none. That takes a request with no hard demand, and a prefill of the lists that pairs with a
+decode.
 
 The rule is asked of no encoder, and the encoders' list is decided as its caller lent it. A shed
 made for the encoders stands, and no rule is asked behind it. One as saturated is told by the
@@ -3682,11 +3674,15 @@ request ──> route (HTTP or gRPC, any family)
 
   Where the prefill's side of the pair runs consistent hashing, a request with an item that names its worker is held by the engine's own count. A count that takes no prefill holds nothing, and the request is placed as one that names none (section 8.2). The count asks the route's one rule of each worker it counts. Classic counts among the workers that an encoder it may use serves.
 
-  So a number can reach another worker under the engine than under classic, reach nobody under one of the two alone, or reach a worker the encode pass refuses. The engine then places nobody where classic places the request, or places it where classic refuses it.
+  So a number can reach another worker under the engine than under classic, reach nobody under one of the two alone, or reach a worker the encode pass refuses. The engine's first ask then places nobody where classic places the request, or places it where classic refuses it. Behind such a miss the number is counted once more, as classic counts it (below).
 
-  Where the decode's side alone runs consistent hashing, the engine places no such request (section 8.2), also where classic places it. A number that reaches no worker is the engine's miss too, said ahead of the binding's verdict below. The gateway's whole rule for a request that names its worker is **[planned]**.
+  Where the decode's side alone runs consistent hashing, the engine places no such request (section 8.2), also where classic places it. A number that reaches no worker is the engine's miss too, said ahead of the binding's verdict below. For the first ask the gateway's whole rule for a request that names its worker is **[planned]**: behind a miss the stage states it (below).
 
-  A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand.
+  A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine the whole request once more, with their own filter of the pair in the two rules' place. That filter leaves out a worker no encoder they may use serves, and such a worker can stand in the way of a pair they place (section 8.2).
+
+  What the engine places then is the answer. Where it places nobody again, they ask it for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand.
+
+  That second ask is a stopgap, as the route's two rules are. Which decode an encoder serves is the class rule's to know, and its read of a decode is **[planned]**: it ends the three.
 
   Encoders that hand a prepared input on are a class the engine reads **[built]**. An encoder serves a prefill of its runtime that states the same contract, one text the engine compares whole (`EncodeHandoff::PreparedInput`). The gateway composes that text from four words of a worker's contract: the model's revision, the processor's contract, the embedding's dtype and its backend. A worker whose contract the classic rule takes on no side states none. The encode pass places one item among those encoders as classic's lines do, by the bounded walk.
 

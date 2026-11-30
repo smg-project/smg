@@ -416,8 +416,8 @@ impl<'a> PairLists<'a> {
     /// then the decodes'. A side reads the places and the mask its host
     /// states beside its list and no other: a request that states places
     /// or a mask of its own is declined ahead of this ([`not_decided`]).
-    /// An encode request's decision hands them to the engine, which
-    /// numbers both with the workers it admits for the items.
+    /// An encode request's decision hands them to the engine, whose pass
+    /// narrows each side's places to the workers it admits for the items.
     pub(super) fn sides_of(&self, cx: &Constraints<'a>) -> [Constraints<'a>; 2] {
         let side = |places, stalled, held| {
             let side = Beside {
