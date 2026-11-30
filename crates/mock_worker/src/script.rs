@@ -1392,10 +1392,11 @@ pub(crate) fn recorded_fetch(call: &str) -> Option<Result<Bytes, tonic::Status>>
 
 /// Why a request with `prompt_ids` that asks `ask` beyond them and found
 /// nothing fails, once the process's store holds a recording: the key it
-/// missed, and whether its prompt is recorded asked otherwise. `None` while
+/// missed, and whether its prompt is recorded asked otherwise, in words and
+/// as the fact (the log of such a request says what it asked). `None` while
 /// the store holds no recording: the request goes on to the engine.
 #[cold]
-pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
+pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<(String, bool)> {
     let store = store();
     if !store.recorded {
         return None;
@@ -1405,7 +1406,7 @@ pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
         held.strip_prefix(key.as_str())
             .is_some_and(|ask| ask.starts_with('/'))
     });
-    Some(format!(
+    let why = format!(
         "mock-worker: no recorded answer under the key {}: {}",
         asked_key(&key, ask),
         if prompt {
@@ -1414,7 +1415,8 @@ pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
         } else {
             "this prompt is not in the record file"
         }
-    ))
+    );
+    Some((why, prompt))
 }
 
 /// A worker that started, by name (`grpc:<port>`, `http:<port>`,

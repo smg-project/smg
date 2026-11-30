@@ -866,7 +866,12 @@ what the engine says; the file replays later with no engine behind it.
   Once a recorded line is held, a gRPC worker of the process fails a request
   that finds nothing with `INTERNAL` and the key it missed (and whether the
   prompt is recorded, asked otherwise) instead of going on to its engine: a
-  recording is replayed whole, or the test learns what was not recorded. A
+  recording is replayed whole, or the test learns what was not recorded. Where
+  the prompt is recorded, asked otherwise, the worker's error log line says
+  the status's words and then what the request asked, as a record file states
+  it under `recorded.asked`, so the two read side by side; the line holds up
+  to 2,048 bytes of the ask and, behind a longer one, the count of the bytes
+  it leaves out; the status says no ask. A
   record file with no line beside its info file (what a session with no
   `Generate` call leaves) is such a recording: every request fails so. The
   HTTP and ZMQ workers do not read what a request asks, so no recorded line
