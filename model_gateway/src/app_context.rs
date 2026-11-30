@@ -1909,6 +1909,70 @@ mod tests {
         assert!(policies.lent_trees().is_some());
     }
 
+    /// Under Grand Central a `cache_aware` policy with a selection
+    /// temperature starts its engine and places its requests. The settings
+    /// write the temperature on the stage that reads a prompt's holders,
+    /// and that stage draws among them: a conversation's next turns go back
+    /// to the one worker its first turn was sent to, which is drawn among
+    /// nobody.
+    ///
+    /// The classic policy draws among the holders of a prefix the same way
+    /// (`model_gateway/src/policies/cost/default.rs`, `AffinityGroupPicker`).
+    #[tokio::test]
+    async fn the_start_under_a_selection_temperature_runs_its_engine_and_places_requests() {
+        use openai_protocol::worker::RuntimeType;
+
+        use crate::routers::common::{
+            placement::{select_single, PlacementInputs, Stated},
+            snapshot::{test_support::grpc_worker, RoutingPool},
+        };
+
+        let mut policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
+        if let PolicyConfig::CacheAware {
+            selection_temperature,
+            ..
+        } = &mut policy
+        {
+            *selection_temperature = 0.05;
+        }
+        let mut config = config_with_policy(policy);
+        config.grand_central = true;
+        config.health_check.disable_health_check = true;
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = context.expect("the gateway starts under a selection temperature");
+        assert!(
+            context.policy_registry.engine().is_some(),
+            "the engine runs"
+        );
+        for at in 0..4 {
+            let url = format!("grpc://w{at}:9000");
+            let worker = grpc_worker(&url, "m", RuntimeType::Vllm, &[]);
+            context.worker_registry.register(worker).expect("a worker");
+        }
+        let turn = |said: &[u32]| {
+            let inputs = PlacementInputs {
+                tokens: Some(said),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &context.worker_registry,
+                &context.policy_registry,
+                "m",
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            placed.expect("a worker").into_worker().url().to_owned()
+        };
+        let mut said: Vec<u32> = (0..256).collect();
+        let first = turn(&said);
+        for next in 1..8_u32 {
+            said.extend(next * 1_000_000..next * 1_000_000 + 16);
+            assert_eq!(turn(&said), first, "turn {next}");
+        }
+    }
+
     /// Under `cache_aware` with a hash index the start lends Grand Central
     /// the gateway's own placement map. A conversation's next turns go back
     /// to the worker its first turn was sent to, and so does a prompt that
@@ -2418,12 +2482,8 @@ mod tests {
         // A setting the check refuses: the settings translate, and the start
         // ends by the refusal alone.
         let mut refused = hashed.clone();
-        if let PolicyConfig::CacheAware {
-            selection_temperature,
-            ..
-        } = &mut refused.policy
-        {
-            *selection_temperature = 0.05;
+        if let PolicyConfig::CacheAware { overlap_decay, .. } = &mut refused.policy {
+            *overlap_decay = 0.5;
         }
         assert!(
             refused.policy_document_in_force().is_ok(),
@@ -2431,7 +2491,7 @@ mod tests {
         );
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses a selection temperature"
+            "the check refuses an overlap decay"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 

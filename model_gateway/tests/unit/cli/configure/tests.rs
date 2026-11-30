@@ -517,11 +517,7 @@ const ROUTING_FLAGS: &[Row] = &[
     kept("worker-overload-token-usage", &[], &["0.9"], THRESHOLDS),
     lands("worker-overload-shed", &[], &[]),
     deferred("overlap-decay", &["0.5"], "the prefix-affinity decay"),
-    deferred(
-        "selection-temperature",
-        &["0.05"],
-        "the best-with-temperature picker",
-    ),
+    lands("selection-temperature", &[], &["0.05"]),
     kept(
         "selection-policy",
         &[],

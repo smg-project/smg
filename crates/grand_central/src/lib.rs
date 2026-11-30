@@ -222,6 +222,9 @@ pub mod worker_host;
 ///   unit is the engine: the seed of the stream that draws between equal
 ///   rows of the engine taken;
 /// - the seed under the `warmup-slice` scorer's mask: that scorer's draws;
+/// - the seed under the `prefix-affinity` scorer's mask and a worker's id:
+///   one value a holder, where that scorer draws among the holders under a
+///   temperature;
 /// - the seed under the alternates' mask: the order of equal counts among
 ///   the workers the count-first picker passed over;
 /// - the first value of the seed's stream: the seed a pair plan hands its

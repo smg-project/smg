@@ -1572,7 +1572,7 @@ mod tests {
             (
                 "a selection temperature",
                 cached("selection_temperature"),
-                1,
+                2,
             ),
             (
                 "an accounting time",

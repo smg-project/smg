@@ -1756,12 +1756,14 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         }
         mains.push((named, main, alone));
     }
-    for setting in [
-        "",
-        "overlap_decay",
-        "selection_temperature",
-        "selection_accounting_ttl_ms",
-        "balance_uncached_credit",
+    // A selection temperature is a setting the build runs: the check
+    // takes it, as it takes a policy that sets none.
+    for (setting, alone) in [
+        ("", false),
+        ("overlap_decay", true),
+        ("selection_temperature", false),
+        ("selection_accounting_ttl_ms", true),
+        ("balance_uncached_credit", true),
     ] {
         let mut main = at_flag_defaults("cache_aware");
         if let PolicySettings::CacheAware {
@@ -1781,7 +1783,7 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             }
         }
         let named = format!("a cache-aware main policy that sets {setting:?}");
-        mains.push((named, main, !setting.is_empty()));
+        mains.push((named, main, alone));
     }
     for (named, main, alone) in mains {
         let round_robin = Some(PolicySettings::RoundRobin);
