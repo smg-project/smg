@@ -82,7 +82,6 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 
 ## What is not built yet
 
-- A client that asks a served controller for a pair's decode call. The controller serves it. The crate's placing call states a pair's later decode, and makes no decode call yet.
 - A later decode stated by a guard asked over a link (`DecisionGuard::asked`). Such a guard's frame drops the word, and its controller issues both sides.
 - A choice by the media a worker can process, outside `epd`. No built-in filter reads it.
 - A binding that matches on labels (`match.labels`). The field is in the schema. A document that sets it is refused. An empty list sets nothing.

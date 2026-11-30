@@ -1543,9 +1543,10 @@ pub struct Constraints<'a> {
     /// carries it, over a session of protocol 2 or later
     /// (`InProcess::place_asked`): the controller issues the prefill alone.
     /// A handle asked over a link sends the field as false, and the
-    /// controller issues both sides at the first ask. No decode call goes
-    /// over a link yet: one on a linked handle answers that the side was
-    /// not chosen.
+    /// controller issues both sides at the first ask. The decode is asked
+    /// again over the link in two halves (`Placement::decode_asked`, then
+    /// `decode_placed`): the engine's own call on a linked handle answers
+    /// that the side was not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that

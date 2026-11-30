@@ -231,7 +231,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 | `PrefillNotHeld` | Its prefill does not stand dispatched. |
 | `DecodeStands` | Its chosen side has already been issued or dispatched, or its gateway ended it, or it took as many calls as one lease takes. |
 
-A guard answers the same four from its own note of the pair. A guard over a link asks its controller nothing and is refused: such a guard sends no decode call.
+A guard answers the same four from its own note of the pair. Over a link the guard's own call asks its controller nothing and is refused. A placement made by a controller's answer asks that decode again over the link in two halves: `Placement::decode_asked`, then `decode_placed`.
 
 ## Signals a decision can read
 

@@ -92,7 +92,7 @@ use std::{
 use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 #[cfg(feature = "client")]
-pub use self::asked::Asked;
+pub use self::asked::{Asked, DecodeAsked};
 use super::{
     encode::{splits, EncodeLists},
     InProcess, LendsLists, Loaded, WorkerLists,

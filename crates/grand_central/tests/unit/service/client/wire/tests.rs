@@ -857,6 +857,45 @@ fn a_pick_under_the_prefills_lease_alone_is_read_behind_a_later_decode() {
     assert!(!later && read.pair(), "both sides were issued");
 }
 
+/// A decode call's pick comes under the decode side's lease alone, under
+/// the id the call named. Under another id it cannot be read, and neither
+/// can a first frame's answer be read as a decode call's, nor a decode
+/// call's as a first frame's.
+#[test]
+fn a_decode_calls_pick_is_read_under_the_lease_its_call_named() {
+    let now = Instant::now();
+    let whole = told(
+        pick(2, true, Survivors::counted(2)),
+        Some(Leased {
+            lease: Lease {
+                id: LeaseId(17),
+                side: Side::Prefill,
+                ..Lease::default()
+            },
+            beside: Beside::Decode(view::Session::NONE),
+            left: Duration::from_secs(1),
+            due: now + Duration::from_secs(1),
+        }),
+    );
+    let mut decode = whole.clone();
+    decode.leases.remove(0);
+    let (read, later) = decided_asking(&decode, now, Asks::DecodeOf(17)).expect("a pick");
+    let side = read
+        .lease
+        .map(|leased| (leased.lease.id, leased.lease.side));
+    assert_eq!((side, later), (Some((LeaseId(17), Side::Decode)), false));
+    let unread = [
+        (&decode, Asks::DecodeOf(18), "leases.id"),
+        (&decode, Asks::Whole, "leases"),
+        (&decode, Asks::Later, "leases.side"),
+        (&whole, Asks::DecodeOf(17), "leases"),
+    ];
+    for (told, asks, path) in unread {
+        let error = decided_asking(told, now, asks).expect_err("an answer of another frame");
+        assert_eq!(error.path, path, "{asks:?}");
+    }
+}
+
 #[test]
 fn a_dispatch_deadline_outside_the_hosts_clock_is_unreadable() {
     let now = Instant::now();

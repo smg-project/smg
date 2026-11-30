@@ -532,7 +532,9 @@ fn demanding(phase: FramePhase, demands: Demands) -> DecideRequest {
 /// range, on an encode request's frame as on any other. Over a session
 /// on protocol 1, one whose welcome states none, or one on a version the
 /// hello did not offer, it refuses every stated demand by `demands`:
-/// each of the six parts, stated alone.
+/// each of the six parts, stated alone. It refuses a frame that names a
+/// decode call's lease there too, by `decode_of`: such a controller may
+/// predate that word.
 ///
 /// Each refusal sends nothing, spends no credit and leaves the link
 /// standing. Over protocol 2 a demand is sent as it is on a frame of
@@ -674,6 +676,19 @@ async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_lin
                 "protocol {protocol}: {part:?}: {refused:?}"
             );
         }
+        // A frame that names a decode call's lease, and states no demand.
+        let named = DecideRequest {
+            decode_of: Some(7),
+            ..demanding(FramePhase::Prefill, Demands::default())
+        };
+        let refused = peer.link.ask(named, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")))
+            ),
+            "protocol {protocol}: {refused:?}"
+        );
         assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
         assert!(peer.link.stands() && peer.link.ended().is_none());
         // A message with no part demands nothing: it is sent as it is.

@@ -430,6 +430,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - A request built for the door states no budget with 0, so set one before you ask. The handle answers a zero budget `DecisionUnavailable::Late` before anything is sent.
 - A request that states a hard demand (`Constraints::demands`) states it on its frame, over a session on protocol 2.
 - Behind the budget's test, a request that states one over a session on protocol 1 is answered `DecisionUnavailable::Unsent` before it is sent.
+- So is a request that names a decode call's lease (`DecideRequest.decode_of`), by `decode_of`. A controller on protocol 1 may predate the word.
 - The separate `budget` is how long the link waits for the answer.
 - The handle counts the time to dispatch and the lease's dispatch span from `now`.
 
@@ -491,9 +492,41 @@ let placement = asked.place(&request)?;
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
-- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. The controller then books the decode at its send.
-- No decode call crosses a link yet. `decode_chosen` answers `false` on such a placement, though nothing is booked for its decode until that decode's send. A host that keeps the placement whole says that send before the prefill's end.
+- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. Its decode then stands chosen, and the controller books it at its send.
+- Its decode call stands in two halves too. The next section has it.
 - An `Asked` that is dropped unplaced releases the answer's lease.
+
+## Asking a pair's decode again under a controller
+
+A pair whose decode stands chosen can ask the controller for its decode behind the prefill's answer. The call stands in two halves around the wait, on a `Placement` and on a pair's decode `PlacementSide`:
+
+```rust
+let asked = placement.decode_asked(&objects, &request, wait).await;
+// The request is not `Send`: state it again behind the await.
+placement.decode_placed(asked, &request)?;
+```
+
+**The first half.**
+
+- It reads the call's turn as `decode_again` does, and sends a frame that names the pair's lease.
+- The future holds the frame and the link. It holds nothing of the request and no lock of the pair.
+- Until the second half, `decode_chosen` answers `false` and a second first half is refused. A send of the decode there says nothing, and the second half then refuses the call.
+- For a placement the host's own engine made, it asks nothing. The second half is then `decode_again`.
+- A placement a controller's answer made has these two halves alone. `decode_again` refuses it by name, where `decode_chosen` answers `true` too.
+- A session on protocol 1 is sent no decode call. The link reads the protocol of the session that takes the frame, as it queues it.
+
+**The second half.**
+
+- It takes the answer's first decode that names the prefill that was sent and stands in the request's decode list.
+- That decode must be ready, pass the route's own rule and pair with the prefill by the host's own word.
+- The placement's `decode` is then that worker, and its send books it.
+
+**With no decode taken.** The placement keeps the first decision's decode, and the host sends it.
+
+- The frame did not leave, the controller refused the call, or its decision placed nobody. The decode then stands chosen again, and its send books it.
+- The frame left and no answer was read, or none of the answer's decodes holds. The side is then given up: the send says nothing, and the controller counts no request on that worker.
+- A `DecodeAsked` that is dropped unplaced gives the side up the same way. Another placement refuses it by name, and it is then dropped.
+- The order is `decode_again`'s, for the two halves together. On a pair's sides, a prefill's end still waits for the decode side's send, for a side given up too. One that comes behind that send is said when it comes.
 
 ## Following a controller's workers
 
