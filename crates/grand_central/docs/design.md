@@ -1927,8 +1927,9 @@ exists only where the document takes a lease event. Where a stage or a count of 
 every pick has a lease. Where the session table alone takes one, a pick the table is told nothing
 of has none, a request with no session key among them. The short path's pick is one of them where
 its worker reads ready a second time, and has a lease where it does not (section 5.6). A pair's
-first pick has one where the document takes a lease event, or where its request states a later
-decode. An encode request's pick always has one.
+first pick has one where a stage or a count of sends takes a lease event, where the session table
+takes one and the request states a session key, or where its request states a later decode. An
+encode request's pick always has one.
 On a controller every pick it answers has one on file: the leases on file are its count of
 requests in flight (section 4.2).
 
@@ -3141,7 +3142,8 @@ What a placement holds, and so what these calls do, depends on the request:
   no lease, `sent` and `ended` tell the engine nothing. `decode_again` refuses a single request with
   a lease or without one: it has no decode side.
 - **A pair.** Its placement holds a lease only where its first pick has one (section 6). That is
-  where the document takes a word of a lease, or the request states a later decode. With no
+  where a stage or a count of sends takes a word of a lease, where the session table takes one
+  and the request states a session key, or where the request states a later decode. With no
   lease, `sent` and `ended` tell the engine nothing.
 - **An encode request.** Its placement always holds a lease: it reports its pair's two sides as
   a pair under a lease does, and nothing of an encode side. No lease stands for an encoder, so

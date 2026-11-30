@@ -1517,6 +1517,96 @@ fn a_pair_that_states_a_later_decode_keeps_its_lease_where_no_word_is_taken() {
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
 }
 
+/// Under the `manual` presets and the stock sessions rule the session
+/// table alone takes a word of a lease. A pair that states no session key
+/// is one the table has no word for: it holds no lease, takes no id and
+/// states no decode session, as a single request with no key holds none.
+/// A pair that states a key is claimed by the table and keeps its lease,
+/// and so does a pair with no key whose decode is decided later.
+#[test]
+fn a_pair_the_session_table_is_told_nothing_of_holds_no_lease() {
+    let pair = PolicySpec::pair_presets("manual", "manual");
+    let mut document = pair.expect("the pair presets");
+    let stock = PolicySpec::preset("manual").expect("a built-in preset");
+    document.bindings[0]
+        .sessions
+        .clone_from(&stock.bindings[0].sessions);
+    let host = host_of(document, 2, 2);
+    let ids = || host.engine.leases.0.load(Ordering::Relaxed);
+    let classes = every(2, 2);
+    let (now, before) = (Instant::now(), ids());
+    for seed in 0..4 {
+        let asks = host.asks_by(&classes, (seed, false), None);
+        let plain = leased(&host, &asks, now);
+        assert!(plain.decision.pick().is_some(), "a pair is picked");
+        assert!(plain.lease.is_none(), "the table has no word for it");
+        assert_eq!(plain.decode_session, Session::NONE);
+    }
+    assert_eq!(ids() - before, 0, "no id is taken");
+    let keyed = leased(&host, &host.asks(&classes, false), now);
+    assert!(keyed.lease.is_some(), "the table claimed its key");
+    let later = leased(&host, &host.asks_by(&classes, (4, true), None), now);
+    assert!(later.lease.is_some(), "held for the decode decided later");
+    assert_eq!(ids() - before, 2, "an id a lease");
+    assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
+}
+
+/// A stage or a count of sends that takes a word of a lease takes it of
+/// every pair, keyed or not. Under such a document a pair that states no
+/// session key holds its lease and takes its id, as it did: the session
+/// table's word is asked of no pair there.
+#[test]
+fn a_keyless_pair_keeps_its_lease_where_a_stage_or_a_count_takes_its_word() {
+    let counting = PolicySpec::pair_presets("least_load", "least_load");
+    let counting = host_of(counting.expect("the pair presets"), 2, 2);
+    for (host, hears) in [(Host::of(2, 2), "a stage"), (counting, "a count")] {
+        let ids = || host.engine.leases.0.load(Ordering::Relaxed);
+        let (classes, now, before) = (every(2, 2), Instant::now(), ids());
+        let asks = host.asks_by(&classes, (1, false), None);
+        let plain = leased(&host, &asks, now);
+        assert!(plain.decision.pick().is_some(), "{hears}: a pair is picked");
+        assert!(plain.lease.is_some(), "{hears}: it hears of every pair");
+        assert_eq!(ids() - before, 1, "{hears}: an id a lease");
+    }
+}
+
+/// A pair that states a session key keeps its lease whichever side its
+/// sessions rule covers. Under a rule that covers the decode side alone
+/// the table claims the decode's key and has no word for the prefill.
+/// Under one that covers the prefill side alone it is the other way
+/// round. The same pair with no key holds no lease under either rule.
+#[test]
+fn a_keyed_pair_keeps_its_lease_whichever_side_its_rule_covers() {
+    use crate::document::spec::Assignment;
+
+    for covered in ["prefill", "decode"] {
+        let pair = PolicySpec::pair_presets("random", "random");
+        let mut document = pair.expect("the pair presets");
+        let manual = PolicySpec::preset("manual").expect("a built-in preset");
+        document.view.headers.clone_from(&manual.view.headers);
+        let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+        (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
+        rule.sides = Some(vec![covered.to_owned()]);
+        document.bindings[0].sessions = Some(rule);
+        let (host, classes) = (host_of(document, 2, 2), every(2, 2));
+        let now = Instant::now();
+        let keyed = leased(&host, &host.asks(&classes, false), now);
+        let pick = keyed.decision.pick().expect("a pair is picked");
+        let decode = pick.targets.first().and_then(|first| first.pair);
+        let decode = decode.expect("a pair").decode_verdict;
+        let told = (
+            pick.session_verdict != SessionVerdict::None,
+            decode != DecodeVerdict::NONE,
+        );
+        let covers = (covered == "prefill", covered == "decode");
+        assert_eq!(told, covers, "{covered}: the side the rule covers");
+        assert!(keyed.lease.is_some(), "{covered}: a key, a lease");
+        let asks = host.asks_by(&classes, (1, false), None);
+        let plain = leased(&host, &asks, now);
+        assert!(plain.lease.is_none(), "{covered}: no key, no lease");
+    }
+}
+
 /// A pair's pick of one prefill (worker 1) with two decodes (workers
 /// 101 and 102), as the forming makes it of its two sides' lists: each
 /// side placed by its stages (`None`), or by the sessions rule alone
