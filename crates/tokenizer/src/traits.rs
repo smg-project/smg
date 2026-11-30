@@ -520,10 +520,19 @@ pub trait Tokenizer: Encoder + Decoder {
 
     /// The places of the request messages whose media the prompt holds, in
     /// the order the prompt holds them, for messages with these `roles`
-    /// rendered through the template of the request (`has_tools` as for
-    /// [`Self::chat_template_content_format_for_request`]). The answer plays
-    /// the role rewrites of a renderer and the merge they end in, and no
-    /// other move: `None` when those leave the request order.
+    /// rendered through the template of the request. The answer plays the
+    /// role rewrites of a renderer and the merge they end in, and no other
+    /// move: `None` when those leave the request order.
+    ///
+    /// `tools` is how many tools the request declares. `None`, a request
+    /// that declares none, renders through the template of a request
+    /// without tools. `Some(0)`, a declared list that holds no tool, renders
+    /// through the template of a request with tools (a declared list picks
+    /// it, as `has_tools` of
+    /// [`Self::chat_template_content_format_for_request`]), and a renderer
+    /// that hands its template the tools as one more message hands it none.
+    /// `Some` of a count above zero renders through that template with that
+    /// message, which the answer plays at its place.
     ///
     /// A renderer hands a template with no branch for a role that message as
     /// a `system` message, and then merges the system messages into one at
@@ -537,8 +546,8 @@ pub trait Tokenizer: Encoder + Decoder {
     /// say) is not played: the answer keeps those messages in request order.
     /// A caller that pairs the media of a request with the placeholders of
     /// its prompt walks the messages by this answer.
-    fn rendered_message_order(&self, roles: &[&str], has_tools: bool) -> Option<Vec<usize>> {
-        let _ = (roles, has_tools);
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let _ = (roles, tools);
         None
     }
 

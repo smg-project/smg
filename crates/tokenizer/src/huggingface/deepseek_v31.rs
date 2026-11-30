@@ -111,16 +111,15 @@ fn system_role(role: Option<&str>) -> bool {
     matches!(role, Some("system" | "developer" | "root"))
 }
 
-/// [`ChatTemplateState::rendered_message_order`] for a request that declares
-/// tools under a template that gets the block: the block is one more system
-/// message, at the place [`messages_with_tools_block`] gives it, the merge it
-/// brings is played with it, and the answer names the request messages
-/// alone. The block moves no message of a template handed strings. Under a
-/// parts list it merges a leading developer or root message that no other
-/// message would merge, and the merge keeps the text of that message alone:
-/// the answer leaves its place out. A request that declares an empty tools
-/// list gets no block and is answered as one that gets it (the caller says
-/// only that tools are declared), so that place is left out for it too.
+/// [`ChatTemplateState::rendered_message_order`] for a request whose tools
+/// list holds a tool under a template that gets the block: the block is one
+/// more system message, at the place [`messages_with_tools_block`] gives it,
+/// the merge it brings is played with it, and the answer names the request
+/// messages alone. The block moves no message of a template handed strings.
+/// Under a parts list it merges a leading developer or root message that no
+/// other message would merge, and the merge keeps the text of that message
+/// alone: the answer leaves its place out. A request that declares an empty
+/// tools list gets no block, and the caller does not ask this answer for it.
 pub(super) fn rendered_message_order(
     template: &ChatTemplateState,
     roles: &[&str],
