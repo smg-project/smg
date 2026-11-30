@@ -1602,6 +1602,77 @@ async fn the_router_sends_its_requests_where_the_controller_decides() {
     served.expect("the controller stops clean");
 }
 
+/// A controller's shed is the request's answer. The controller holds a
+/// spec and no worker of the model, and the gateway holds a ready worker
+/// its controller was never told. A request the controller sheds inside the
+/// wait is answered 503 and sent to nobody: the gateway's own engine is not
+/// asked. A shed is no decline of an unbound request, which answers 501. A
+/// request whose answer came behind the wait is decided here and answered
+/// by that worker, so the case asks until one is shed, and every 200 is one
+/// request at the worker.
+#[tokio::test]
+async fn a_controllers_shed_is_the_requests_answer() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..RouterConfig::default()
+        };
+        let app = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts");
+        let app = Arc::new(app);
+        until("the session with the controller", || link(&app).stands()).await;
+        let (own_url, own) = counting_worker().await;
+        hold_here(&app, &own_url);
+        let router = Router::new(&app).await.expect("the HTTP router");
+
+        let mut served_here = 0;
+        let shed = async {
+            loop {
+                match generate(&router).await {
+                    StatusCode::SERVICE_UNAVAILABLE => break,
+                    StatusCode::OK => served_here += 1,
+                    other => {
+                        panic!("neither the controller's shed nor the worker's answer: {other}")
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(WITHIN, shed)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the controller's shed"));
+        assert_eq!(own.load(Ordering::SeqCst), served_here);
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
 /// A controller that hangs costs a request the wait and no more: the ask
 /// goes out over a session that stands, no answer comes, and at the wait's
 /// end the gateway's own engine decides. The controller is served on a
