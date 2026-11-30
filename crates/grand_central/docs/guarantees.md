@@ -127,7 +127,7 @@ This page says what a decision books and what the service refuses. It also cover
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
-- It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases, the spec and the gateways. An empty list asks for every slice, and is refused the same way.
+- It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases, the spec, the cache index's summary and the gateways. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 - It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
 - The leases slice of `GetSnapshot` keeps bounds of its own: 3,000 rows and 1 MiB, the longest on file first, whatever cap is asked.
@@ -136,6 +136,8 @@ This page says what a decision books and what the service refuses. It also cover
 - Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
 - The gateways slice of `GetSnapshot` tells each gateway the controller holds, by name, under the cap and 512 KiB. It tells every gateway whatever models are asked.
 - A gateway row's `leases` reads 0, and its zone reads empty where the `Hello` stated one over 256 bytes. No decision of a placed decide stream waits for the slice: a stream can at its open, and at its first request under a new term.
+- The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`. With models named it sums their indexes alone, each row under its first model. The counts are read a row at a time: they are not one instant's.
+- A call that asks the summary holds the KV tables' lock for one copy of the rows' ids, then for one lookup a row. A request under a policy spec that reads a block can wait for that copy: under a millisecond as measured. Nothing asks it on a timer.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.
 
 ### Replication
