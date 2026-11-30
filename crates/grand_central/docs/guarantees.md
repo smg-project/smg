@@ -64,6 +64,7 @@ This page says what a decision books and what the service refuses. It also cover
 | The snapshots that wait | 32 |
 | The lease rows of a snapshot | 3,000, and 1 MiB |
 | The sides a snapshot reads of one file of leases | 4,096 |
+| The gateway rows of a snapshot | 512 KiB |
 | The watched events kept for replication | 4,096 |
 | The snapshot restores a leader holds at once | 4 |
 
@@ -125,12 +126,16 @@ This page says what a decision books and what the service refuses. It also cover
 - Its cap of 0 lifts the count alone. The bytes of a worker's row, its health row and its sample stay bound together, but for a first worker, which passes at any size.
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
-- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them. It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases and the spec. An empty list asks for every slice, and is refused the same way.
+- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
+- It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases, the spec and the gateways. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 - It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
 - The leases slice of `GetSnapshot` keeps bounds of its own: 3,000 rows and 1 MiB, the longest on file first, whatever cap is asked.
 - A call that asks the leases reads each deciding thread's file of leases in one pass. A decision that meets the pass waits for it: under a millisecond as measured. Nothing asks the slice on a timer.
-- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set. It is the same part at each call, so a call does not see the rest.
+- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
+- Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
+- The gateways slice of `GetSnapshot` tells each gateway the controller holds, by name, under the cap and 512 KiB. It tells every gateway whatever models are asked.
+- A gateway row's `leases` reads 0, and its zone reads empty where the `Hello` stated one over 256 bytes. No decision of a placed decide stream waits for the slice: a stream can at its open, and at its first request under a new term.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.
 
 ### Replication

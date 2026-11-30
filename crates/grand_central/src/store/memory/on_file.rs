@@ -16,9 +16,11 @@
 //! and takes no other lock.
 //!
 //! The pass reads a file as far as [`SIDES_A_TURN`] sides, so the hold is
-//! bounded whatever the file holds. A longer file is read that far in its
-//! table's order, which is the same part at each read. The rest of it is
-//! not seen, and the read says so.
+//! bounded whatever the file holds. A longer file is read that far, from
+//! its table's start and in its table's order: no read goes on where
+//! another stopped. That order is no order of age, and it moves as leases
+//! are filed and leave. The rest of the file is not seen, and the read
+//! says so: the longest on file are then those of the part read.
 
 use std::{cmp::Ordering, collections::BinaryHeap, time::Instant};
 

@@ -315,7 +315,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES` and `SLICE_SPEC`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES`, `SLICE_SPEC` and `SLICE_GATEWAYS`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
@@ -388,8 +388,13 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The lease rows come the longest on file first, and a cut keeps those: `limit` rows, and 3,000 rows or 1 MiB whatever is asked. With models named, they are the sides on the workers that serve one.
 - A lease row names its gateway by its subject, or by `fingerprint` and sixteen hex digits where the gateway holds no session. It names its request by the fingerprint of its id.
 - Reading the leases makes each deciding thread wait one pass over its own file of leases: under a millisecond as measured. Ask the slice as an operator does, and never on a timer.
-- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set. It is the same part at each call, so a call does not see the rest.
-- The health, the loads and the leases are the leader's own state since it took the lead, and none of the log's.
+- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
+- Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
+- The gateways slice tells each gateway the controller holds: one whose session stands, and one inside its grace period. The rows come by name, and a cut keeps the first: `limit` rows, and 512 KiB whatever is asked.
+- A gateway row tells the generation its latest session last accepted, and 0 before the first. A refusal moves nothing: `GetPolicySpec` tells it.
+- It tells the decide streams the gateway holds open at this replica, and the zone and the protocol version its latest `Hello` stated.
+- Its `idle_ms` counts from the end of the gateway's last session, and reads 0 while one stands. A new leadership term starts a gone gateway's time anew. Its `leases` reads 0: the leases slice names each lease's gateway.
+- The health, the loads, the leases and the gateways are the leader's own state since it took the lead, and none of the log's.
 
 **`StepDown`.**
 

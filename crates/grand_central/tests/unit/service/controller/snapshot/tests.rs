@@ -17,8 +17,8 @@ use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery, WorkerRowsQuery,
-    LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
+    asked, gateway_name, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery,
+    WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
@@ -30,8 +30,9 @@ use crate::{
     },
     service::{
         controller::{
+            decide::{Streams, MAX_STREAMS},
             election::LeasePlace,
-            gateways::{tests::leading, Gateways},
+            gateways::{tests::leading, Gateways, SpecAnswer},
             generations::{tests::LEAST_LOAD, Format, Generations},
             replication::tests::journaled_from,
             watch_workers::{fill_within, PAGE_BYTES},
@@ -55,6 +56,7 @@ const ROWS: SnapshotQuery = SnapshotQuery {
     loads: false,
     leases: false,
     spec: false,
+    gateways: false,
     rows: WorkerRowsQuery {
         models: Vec::new(),
         limit: usize::MAX,
@@ -140,6 +142,9 @@ fn no_report() -> Arc<LoadSnapshot> {
 /// what a take that tells no lease holds of the gateways.
 static NO_GATEWAY: LazyLock<Arc<Gateways>> = LazyLock::new(|| leading(GRACE).2);
 
+/// The open decide streams' counts of a controller no stream is open at.
+static NO_STREAM: LazyLock<Arc<Streams>> = LazyLock::new(|| Arc::new(Streams::new(MAX_STREAMS)));
+
 /// How long a gateway of these cases stays present behind its session.
 const GRACE: Duration = Duration::from_secs(30);
 
@@ -154,6 +159,7 @@ fn held<'a>(
         store,
         loads,
         gateways: &NO_GATEWAY,
+        streams: &NO_STREAM,
     }
 }
 
@@ -184,11 +190,11 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
 
 /// A slice this build does not serve is refused by its name, alone or
 /// beside a served one. A request that names no slice asks for every
-/// one, and is refused by the names of the four not served.
+/// one, and is refused by the names of the three not served.
 #[test]
 fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let unserved: Vec<Slice> = SLICES.into_iter().filter(|slice| !served(*slice)).collect();
-    assert_eq!(unserved.len(), 4);
+    assert_eq!(unserved.len(), 3);
     for slice in unserved {
         for request in [naming(&[slice]), naming(&[Slice::Workers, slice])] {
             let refused = asked(request).expect_err("refused");
@@ -196,7 +202,7 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
             assert_eq!(
                 refused.message(),
                 format!(
-                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC",
+                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_GATEWAYS",
                     slice.as_str_name()
                 )
             );
@@ -206,13 +212,13 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let two = asked(naming(&[Slice::Plugins, Slice::Spec, Slice::Sessions])).expect_err("refused");
     assert_eq!(
         two.message(),
-        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC"
+        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_GATEWAYS"
     );
     let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
     assert_eq!(every.code(), Code::Unimplemented);
     assert_eq!(
         every.message(),
-        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS, SLICE_KV_INDEX, SLICE_GATEWAYS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC"
+        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS, SLICE_KV_INDEX: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_GATEWAYS"
     );
 }
 
@@ -664,6 +670,7 @@ fn the_header_names_the_generation_the_spec_slice_tells() {
     let status = SnapshotQuery {
         workers: false,
         spec: true,
+        gateways: false,
         ..ROWS
     };
     let (objects, loads) = (holder(), no_report());
@@ -1030,6 +1037,7 @@ fn three(limit: usize) -> SnapshotQuery {
         loads: true,
         leases: false,
         spec: false,
+        gateways: false,
         rows: WorkerRowsQuery {
             models: vec!["model-a".to_owned()],
             limit,
@@ -1390,6 +1398,7 @@ fn the_leases_slice_tells_each_side_in_flight() {
         store: &store,
         loads: &loads,
         gateways: &gateways,
+        streams: &NO_STREAM,
     };
     let answer = taken(
         &leases(&[], usize::MAX),
@@ -1462,6 +1471,7 @@ fn a_limit_bounds_the_leases_and_no_limit_keeps_the_answers_own_bound() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || -> Rows { panic!("the leases of every model read no row") };
         taken(
@@ -1530,6 +1540,7 @@ fn the_leases_of_named_models_are_the_sides_on_their_workers() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         taken(
             asked,
@@ -1584,6 +1595,7 @@ fn a_file_past_the_bound_of_a_pass_is_said_truncated() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || super::read(&asked, &readers, (&objects, &store));
         taken(
@@ -1613,7 +1625,8 @@ fn a_file_past_the_bound_of_a_pass_is_said_truncated() {
 /// 253 bytes and every number at its widest. The answer's bound of rows
 /// holds that many under the leases' bytes. Every served slice asked
 /// together stays under a frame, and so does a page of worker rows alone
-/// beside the leases: with leases as wide as a file holds them.
+/// beside the leases. The leases are as wide as a file holds them, and
+/// the table of gateways is at its ceiling, each row at its largest.
 #[test]
 fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     const FRAME: usize = 4 * 1024 * 1024;
@@ -1624,6 +1637,16 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     let _seat = gateways
         .welcome(gateway, &"g".repeat(253), 1, t0)
         .expect("the table takes the Hello");
+    // The table at its ceiling: each gateway with the widest name and zone.
+    let zone = "z".repeat(256);
+    let seats: Vec<_> = (1_u64..1_024)
+        .map(|n| {
+            let seat = gateways.welcome(GatewayId(1_000 + n), &format!("{n:0>253}"), 1, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(u32::MAX, &zone);
+            seat
+        })
+        .collect();
     let far = 360_000 * SECOND;
     let widest = SideOnFile {
         issued_at: t0,
@@ -1642,7 +1665,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
         dp_rank: u16::MAX,
         waits_until: Some(t0 + 2 * far),
     };
-    let row = lease_row(&widest, &gateways, t0 + far);
+    let row = lease_row(&widest, gateway_name(gateway, &gateways), t0 + far);
     assert_eq!(message::encoded_len(8, &row), WIDEST);
     const { assert!(LEASE_ROWS * WIDEST <= LEASES_BYTES) };
 
@@ -1683,6 +1706,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             loads: with_health,
             leases: true,
             spec: true,
+            gateways: true,
             rows: WorkerRowsQuery {
                 models: Vec::new(),
                 limit: usize::MAX,
@@ -1693,6 +1717,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
         taken(
@@ -1725,9 +1750,19 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             .map(|row| message::encoded_len(4, row))
             .sum();
         assert!(workers > PAGE_BYTES * 9 / 10, "a page of rows: {workers}");
+        let told: usize = answer
+            .gateways
+            .iter()
+            .map(|row| message::encoded_len(13, row))
+            .sum();
+        assert!(
+            told > GATEWAYS_BYTES * 9 / 10 && told <= GATEWAYS_BYTES,
+            "the gateways' share: {told}"
+        );
         let measure = answer.encoded_len();
         assert!(measure < FRAME, "{with_health}: {measure}");
     }
+    assert_eq!(seats.len(), 1_023);
 }
 
 /// A name longer than any a caller states stops the leases short of their
@@ -1752,6 +1787,7 @@ fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
         store: &store,
         loads: &loads,
         gateways: &gateways,
+        streams: &NO_STREAM,
     };
     let answer = taken(
         &leases(&[], usize::MAX),
@@ -1802,12 +1838,14 @@ fn the_leases_slice_alone_takes_a_files_turn() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
         taken(asked, 1, "controller-0", read, &held, &generations, t0).expect("the slices")
     };
     let others = SnapshotQuery {
         spec: true,
+        gateways: false,
         ..three(usize::MAX)
     };
     let before = store.turn_takes();
@@ -1826,4 +1864,182 @@ fn the_leases_slice_alone_takes_a_files_turn() {
     let answer = take(&leases(&["model-a"], usize::MAX));
     assert_eq!(lease_ids(&answer), [1]);
     assert_eq!(store.turn_takes(), before + 1, "the one file's turn, once");
+}
+
+/// The gateways slice alone: `limit` rows at most, with `models` named.
+fn gateways_alone(models: &[&str], limit: usize) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: false,
+        gateways: true,
+        rows: WorkerRowsQuery {
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limit,
+        },
+        ..ROWS
+    }
+}
+
+/// The gateways slice as `gateways` and `streams` hold it at `now`: no
+/// worker row is read for it.
+fn gateways_at(
+    asked: &SnapshotQuery,
+    (store, gateways): (&Arc<MemoryStore>, &Gateways),
+    streams: &Streams,
+    now: Instant,
+) -> proto::Snapshot {
+    let (objects, loads) = (holder(), no_report());
+    let generations = Generations::new(Arc::clone(store), Arc::new(StageRegistry::builtin()));
+    let held = Held {
+        objects: &objects,
+        store,
+        loads: &loads,
+        gateways,
+        streams,
+    };
+    let read = || -> Rows { panic!("the gateways read no worker row") };
+    taken(asked, 3, "controller-0", read, &held, &generations, now).expect("the gateways")
+}
+
+/// A session's answer to a pushed policy spec of `generation`.
+fn spec_answer(generation: u64, accepted: bool) -> SpecAnswer {
+    SpecAnswer {
+        generation,
+        accepted,
+        error: String::new(),
+    }
+}
+
+/// The gateways slice tells each gateway the presence table holds, by
+/// name. A gateway whose session stands reads no idle time, the decide
+/// streams it holds open, and what its `Hello` said. Its generation is the
+/// last its session accepted: 0 before the first, and a refusal moves
+/// nothing.
+///
+/// A gateway whose session ended tells its idle time since that end and no
+/// stream, until its grace period is over. A zone over 256 bytes reads
+/// empty, and `leases` reads 0 on every row.
+#[test]
+fn the_gateways_slice_tells_each_gateway_the_table_holds() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    // The table's keys stand in the other order than the names.
+    let (stands, leaves) = (GatewayId(0xb), GatewayId(0xa));
+    let seat = gateways.welcome(stands, "gateway-a", 1, t0);
+    let seat = seat.expect("the table takes the Hello");
+    seat.said(3, "zone-1");
+    let left = gateways.welcome(leaves, "gateway-b", 1, t0);
+    let left = left.expect("the table takes the Hello");
+    left.said(2, &"z".repeat(257));
+    let streams = Arc::new(Streams::new(MAX_STREAMS));
+    let _open = (streams.opened(stands), streams.opened(stands));
+    let every = gateways_alone(&[], usize::MAX);
+    let take = |now: Instant| gateways_at(&every, (&store, &gateways), &streams, now);
+    let standing = |accepted: u64| proto::GatewayRow {
+        gateway_id: "gateway-a".to_owned(),
+        acknowledged_generation: accepted,
+        decide_streams: 2,
+        leases: 0,
+        zone: "zone-1".to_owned(),
+        idle_ms: 0,
+        protocol: 3,
+    };
+    let other = |idle_ms: u32| proto::GatewayRow {
+        gateway_id: "gateway-b".to_owned(),
+        acknowledged_generation: 0,
+        decide_streams: 0,
+        leases: 0,
+        zone: String::new(),
+        idle_ms,
+        protocol: 2,
+    };
+    let first = take(t0 + SECOND);
+    assert_eq!(first.gateways, [standing(0), other(0)], "no answer yet");
+    assert!(!first.truncated && first.workers.is_empty());
+
+    assert!(seat.answered(spec_answer(6, true)));
+    assert_eq!(take(t0 + SECOND).gateways[0], standing(6));
+    assert!(seat.answered(spec_answer(7, false)));
+    let refused = take(t0 + SECOND);
+    assert_eq!(refused.gateways[0], standing(6), "a refusal moves nothing");
+
+    // The session's end is dated by the clock, between these two reads.
+    let before = Instant::now();
+    drop(left);
+    let after = Instant::now();
+    let told = take(after + 7 * SECOND);
+    let idle = told.gateways[1].idle_ms;
+    let slack = u32::try_from((after - before).as_millis()).expect("a short while");
+    assert!((7_000..=7_000 + slack).contains(&idle), "{idle}");
+    assert_eq!(told.gateways, [standing(6), other(idle)]);
+
+    let over = take(after + GRACE);
+    assert_eq!(over.gateways, [standing(6)], "a period that is over");
+}
+
+/// The gateways come by name, bytewise, whatever order their keys have. A
+/// limit keeps the first of that order and says what it left out. Models
+/// name no gateway: every gateway is told whatever models are asked.
+#[test]
+fn the_gateways_come_by_name_and_a_limit_keeps_the_first() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let named = [(1, "gateway-c"), (2, "gateway-a"), (3, "gateway-B")];
+    let seats: Vec<_> = named
+        .iter()
+        .map(|&(key, name)| gateways.welcome(GatewayId(key), name, 1, t0))
+        .collect();
+    assert!(
+        seats.iter().all(Result::is_ok),
+        "the table takes each Hello"
+    );
+    let streams = Streams::new(MAX_STREAMS);
+    let names = |asked: &SnapshotQuery| {
+        let answer = gateways_at(asked, (&store, &gateways), &streams, t0 + SECOND);
+        let rows = answer.gateways.into_iter().map(|row| row.gateway_id);
+        (rows.collect::<Vec<_>>(), answer.truncated)
+    };
+    let by_name = ["gateway-B", "gateway-a", "gateway-c"].map(str::to_owned);
+    assert_eq!(
+        names(&gateways_alone(&[], usize::MAX)),
+        (by_name.to_vec(), false)
+    );
+    assert_eq!(
+        names(&gateways_alone(&[], 2)),
+        (by_name[..2].to_vec(), true),
+        "the first two of the order, and one left out"
+    );
+    assert_eq!(
+        names(&gateways_alone(&["model-a"], usize::MAX)),
+        (by_name.to_vec(), false),
+        "a model names no gateway"
+    );
+}
+
+/// Gateway rows at their largest stop short of the slice's bytes, and the
+/// answer says a gateway was left out. A row with a name of 253 bytes, a
+/// zone of 256 and the widest protocol number measures 524 bytes.
+#[test]
+fn a_cut_under_the_gateways_bytes_is_said() {
+    const WIDEST: usize = 524;
+
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let zone = "z".repeat(256);
+    let seats: Vec<_> = (0_u64..1_024)
+        .map(|n| {
+            let seat = gateways.welcome(GatewayId(n + 1), &format!("{n:0>253}"), 1, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(u32::MAX, &zone);
+            seat
+        })
+        .collect();
+    let streams = Streams::new(MAX_STREAMS);
+    let every = gateways_alone(&[], usize::MAX);
+    let answer = gateways_at(&every, (&store, &gateways), &streams, t0 + SECOND);
+    let measured = |row: &proto::GatewayRow| message::encoded_len(13, row);
+    assert_eq!(measured(&answer.gateways[0]), WIDEST);
+    assert_eq!(answer.gateways[0].gateway_id, format!("{:0>253}", 0));
+    let bytes: usize = answer.gateways.iter().map(measured).sum();
+    assert!(answer.truncated && answer.gateways.len() < seats.len());
+    assert!(
+        bytes <= GATEWAYS_BYTES && bytes + WIDEST > GATEWAYS_BYTES,
+        "{bytes}"
+    );
 }
