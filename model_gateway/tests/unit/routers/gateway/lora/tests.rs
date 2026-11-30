@@ -6,11 +6,11 @@ use axum::{
     Json,
 };
 use openai_protocol::{
-    chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    model_card::ModelCard, worker::WorkerStatus,
+    chat::ChatCompletionRequest, common::CachePartition, completion::CompletionRequest,
+    generate::GenerateRequest, model_card::ModelCard, worker::WorkerStatus,
 };
 use serde_json::{json, Value};
-use smg_worker::identity::basic::WorkerType;
+use smg_worker::{identity::basic::WorkerType, labels::CACHE_PARTITION_FIELDS_LABEL};
 
 use super::*;
 use crate::{
@@ -339,10 +339,66 @@ fn an_adapter_request_goes_to_the_family_that_can_serve_it() {
 
     for draw in 0..100 {
         let router = gateway
-            .select_router_for_adapter("base", Some("adapter"), EpdDemand::Pair)
+            .select_router_for_adapter(
+                "base",
+                Some("adapter"),
+                EpdDemand::Pair,
+                CachePartitionDemand::default(),
+            )
             .expect("the pair serves the adapter");
         assert_eq!(router.router_type(), "grpc_pd", "draw {draw}");
     }
+}
+
+/// The adapter draw weighs only the SGLang workers that give the request's
+/// cache partition fields to their engine. The regular family's worker
+/// lists `cache_salt`, and the PD family's workers list none. So an adapter
+/// request with a salt goes to the regular family, and the PD family still
+/// takes a request with no salt.
+#[test]
+fn an_adapter_request_with_a_cache_salt_goes_to_the_workers_that_give_it() {
+    let registry = Arc::new(WorkerRegistry::new());
+    for (port, role, fields) in [
+        (9670, WorkerType::Regular, "cache_salt"),
+        (9671, WorkerType::Prefill, ""),
+        (9672, WorkerType::Decode, ""),
+    ] {
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                    .model(ModelCard::new("base"))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .label(CACHE_PARTITION_FIELDS_LABEL, fields)
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            ))
+            .unwrap();
+    }
+    let mut gateway = Gateway::new(registry);
+    gateway.enable_igw = true;
+    gateway.register_router(router_ids::GRPC_REGULAR, Arc::new(Capture("grpc")));
+    gateway.register_router(router_ids::GRPC_PD, Arc::new(Capture("grpc_pd")));
+    let draw = |cache_salt| {
+        let partition = CachePartitionDemand::of(&CachePartition {
+            cache_salt,
+            extra_key: None,
+            lora_path: Some("adapter"),
+        });
+        gateway
+            .select_router_for_adapter("base", Some("adapter"), EpdDemand::Pair, partition)
+            .expect("a family serves the adapter")
+            .router_type()
+    };
+    for draw_index in 0..100 {
+        assert_eq!(draw(Some("s")), "grpc", "draw {draw_index}");
+    }
+    let unsalted: Vec<_> = (0..100).map(|_| draw(None)).collect();
+    assert!(
+        unsalted.contains(&"grpc_pd"),
+        "the PD family took no request: {unsalted:?}"
+    );
 }
 
 /// The adapter draw sees the request's media. It counts only SGLang
@@ -380,7 +436,12 @@ fn an_adapter_request_with_media_needs_an_encode_worker_the_epd_router_can_use()
 
     let draw = |epd| {
         gateway
-            .select_router_for_adapter("base", Some("adapter"), epd)
+            .select_router_for_adapter(
+                "base",
+                Some("adapter"),
+                epd,
+                CachePartitionDemand::default(),
+            )
             .expect("a family serves the adapter")
             .router_type()
     };
@@ -425,7 +486,12 @@ fn an_adapter_generate_request_with_media_still_goes_to_a_grpc_family() {
     gateway.enable_igw = true;
     gateway.register_router(router_ids::GRPC_REGULAR, Arc::new(Capture("grpc")));
     let router = gateway
-        .select_router_for_adapter("base", Some("adapter"), EpdDemand::GrpcRefused)
+        .select_router_for_adapter(
+            "base",
+            Some("adapter"),
+            EpdDemand::GrpcRefused,
+            CachePartitionDemand::default(),
+        )
         .expect("the gRPC family answers the refusal");
     assert_eq!(router.router_type(), "grpc");
 }

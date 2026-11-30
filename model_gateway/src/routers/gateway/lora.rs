@@ -8,8 +8,11 @@ use std::sync::Arc;
 use axum::response::Response;
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker};
 
-use super::{route_error, router_ids, EpdDemand, Gateway, RouterTrait};
-use crate::routers::common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt};
+use super::{gives_partition, route_error, router_ids, EpdDemand, Gateway, RouterTrait};
+use crate::routers::{
+    common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+    grpc::common::stages::cache_partition::CachePartitionDemand,
+};
 
 fn sglang_grpc(worker: &dyn Worker) -> bool {
     worker.metadata().spec.runtime_type == RuntimeType::Sglang
@@ -65,11 +68,12 @@ impl Gateway {
         model: &str,
         adapter: Option<&str>,
         epd: EpdDemand,
+        partition: CachePartitionDemand,
     ) -> Option<Arc<dyn RouterTrait>> {
         if adapter.is_some() && has_sglang_grpc(&self.worker_registry, model) {
-            self.select_lora_router(model, epd)
+            self.select_lora_router(model, epd, partition)
         } else {
-            self.select_router_for_demand(Some(model), epd)
+            self.select_router_for_demand(Some(model), epd, partition)
         }
     }
 
@@ -79,6 +83,7 @@ impl Gateway {
         &self,
         model: &str,
         epd: EpdDemand,
+        partition: CachePartitionDemand,
     ) -> Option<Arc<dyn RouterTrait>> {
         if !self.enable_igw {
             let default = self.default_router.load();
@@ -104,8 +109,8 @@ impl Gateway {
                 .count()
         };
         let registered = self.family_weights(size);
-        self.draw_family(&snapshot, &registered, model, epd, |_, worker| {
-            sglang_grpc(worker)
+        self.draw_family(&snapshot, &registered, model, epd, |pool, worker| {
+            sglang_grpc(worker) && gives_partition(partition, pool, worker)
         })
         .or_else(|| {
             self.incomplete_disaggregated_router(

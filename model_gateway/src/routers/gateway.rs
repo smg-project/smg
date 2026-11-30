@@ -32,6 +32,7 @@ use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
+    common::{CachePartition, GenerationRequest},
     completion::CompletionRequest,
     decisions::DecisionsRequest,
     embedding::EmbeddingRequest,
@@ -49,6 +50,7 @@ use openai_protocol::{
     worker::ProviderType,
     UNKNOWN_MODEL_ID,
 };
+use serde_json::{Map, Value};
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
 use smg_worker::identity::basic::{ConnectionMode, Worker};
@@ -74,6 +76,7 @@ use crate::{
         factory::{router_ids, RouterId},
         grpc::{
             common::stages::{
+                cache_partition::{unforwarded_partition, CachePartitionDemand},
                 decode_takes_vision, encode_handoff_carries, encodes_for, engine_binds_encode_plan,
                 uses_overloaded_encoders,
             },
@@ -177,8 +180,9 @@ enum EpdDemand {
     /// route: the family takes no request.
     Refused,
     /// Every gRPC router refuses the request, for example a generate request
-    /// with media: only an HTTP family takes it. The EPD family is a gRPC
-    /// family, so it takes none either.
+    /// with media, or an embedding request with a cache salt or extra key:
+    /// only an HTTP family takes it. The EPD family is a gRPC family, so it
+    /// takes none either.
     GrpcRefused,
     /// A request with no media item: a prefill and decode pair.
     Pair,
@@ -215,6 +219,18 @@ impl EpdDemand {
         }
     }
 
+    /// The demand of an embedding, classify or decisions request, whose
+    /// passthrough map is `body`. The EPD router refuses these routes. The
+    /// gRPC wire forwards no cache partition field on them, so every gRPC
+    /// router refuses a request that carries one ([`unforwarded_partition`]).
+    fn of_unforwarded(body: &Map<String, Value>) -> Self {
+        if unforwarded_partition(body).any() {
+            Self::GrpcRefused
+        } else {
+            Self::Refused
+        }
+    }
+
     /// The `registered` weights of the families that take the request: the
     /// EPD family takes none on a route its router refuses, and no gRPC
     /// family takes a request that every gRPC router refuses.
@@ -244,6 +260,28 @@ impl EpdDemand {
                 samples,
             }
         }
+    }
+}
+
+/// Whether `worker` of `pool` gives the request's cache partition fields
+/// (`partition`) to its engine, where its router needs that. A gRPC router
+/// refuses a request if no prefill, decode or regular worker that it can
+/// select gives them ([`CachePartitionDemand::met_by`]). An encode worker
+/// takes no field. An HTTP router sends the fields in the request body.
+fn gives_partition(
+    partition: CachePartitionDemand,
+    pool: RoutingPool,
+    worker: &dyn Worker,
+) -> bool {
+    match pool {
+        RoutingPool::GrpcPipelineRegular | RoutingPool::GrpcPrefill | RoutingPool::GrpcDecode => {
+            partition.met_by(worker)
+        }
+        RoutingPool::GrpcEncode
+        | RoutingPool::HttpRegular
+        | RoutingPool::HttpPrefill
+        | RoutingPool::HttpDecode
+        | RoutingPool::External => true,
     }
 }
 
@@ -669,17 +707,20 @@ impl Gateway {
     /// Draws the router for one request. `registered` holds each family's
     /// weight from its registered workers, in [`ROUTER_FAMILIES`] order.
     /// `epd` tells what an EPD family needs to take a request to `model_id`,
-    /// and `takes` tells which workers of a pool can take it.
+    /// and `takes` tells which workers of a pool can take it, such as the
+    /// workers that give the request's cache partition fields to their
+    /// engine ([`gives_partition`]).
     ///
     /// A router selects only from its own pools. If no worker there can
     /// serve, it refuses the request. So when more than one family has
     /// weight, a family weighs only its workers that can serve. A PD or EPD
     /// family gets weight only if a compatible prefill and decode pair can
     /// serve. An EPD family gets no weight on a route its router refuses. No
-    /// gRPC family gets weight for a request that every gRPC
-    /// router refuses, such as a generate request with media. If no family
-    /// takes the request, the registered weights decide, so a router of the
-    /// model gives the refusal, not the default router.
+    /// gRPC family gets weight for a request that every gRPC router
+    /// refuses, such as a generate request with media, or an embedding
+    /// request with a cache salt or extra key. If no family takes the
+    /// request, the registered weights decide, so a router of the model
+    /// gives the refusal, not the default router.
     ///
     /// For a request with media, each worker of that pair also needs an
     /// encode worker that the EPD router can use: one that is available
@@ -944,6 +985,7 @@ impl Gateway {
         &self,
         model_id: Option<&str>,
         epd: EpdDemand,
+        partition: CachePartitionDemand,
     ) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry
@@ -956,7 +998,8 @@ impl Gateway {
         let size = |pool: RoutingPool| snapshot.pool(pool).len();
         let registered = self.family_weights(size);
         let model = model_id.unwrap_or(UNKNOWN_MODEL_ID);
-        self.draw_family(&snapshot, &registered, model, epd, |_, _| true)
+        let takes = |pool, worker: &dyn Worker| gives_partition(partition, pool, worker);
+        self.draw_family(&snapshot, &registered, model, epd, takes)
             .or_else(|| {
                 self.incomplete_disaggregated_router(
                     size(RoutingPool::GrpcEncode),
@@ -1110,6 +1153,32 @@ impl Gateway {
         }
     }
 
+    /// The cache partition fields of a request, read by `read` only in IGW
+    /// mode, as [`Self::demand`] reads its media.
+    fn partition<'a>(&self, read: impl FnOnce() -> CachePartition<'a>) -> CachePartitionDemand {
+        if self.enable_igw {
+            CachePartitionDemand::of(&read())
+        } else {
+            CachePartitionDemand::default()
+        }
+    }
+
+    /// The router of an embedding or classify request to `model_id`, whose
+    /// passthrough map is `body`. In IGW mode the draw reads its cache
+    /// partition fields ([`EpdDemand::of_unforwarded`]).
+    fn select_router_for_unforwarded(
+        &self,
+        model_id: &str,
+        body: &Map<String, Value>,
+    ) -> Option<Arc<dyn RouterTrait>> {
+        let epd = if self.enable_igw {
+            EpdDemand::of_unforwarded(body)
+        } else {
+            EpdDemand::Refused
+        };
+        self.select_router_for_demand(Some(model_id), epd, CachePartitionDemand::default())
+    }
+
     fn requires_explicit_generate_model(&self, model_id: &str) -> bool {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
     }
@@ -1120,16 +1189,24 @@ impl Gateway {
         &self,
         model_id: Option<&str>,
     ) -> Option<Arc<dyn RouterTrait>> {
-        self.select_router_for_demand(model_id, EpdDemand::Refused)
+        self.select_router_for_demand(
+            model_id,
+            EpdDemand::Refused,
+            CachePartitionDemand::default(),
+        )
     }
 
     /// [`Self::select_router_for_request`] for a request that needs `epd`
-    /// of an EPD family. The chat, generate, completion and Messages routes
-    /// use it, because the EPD router serves them.
+    /// of an EPD family, and whose workers on a gRPC family must give the
+    /// `partition` fields to their engine. The chat, generate, completion
+    /// and Messages routes use it, because the EPD router serves them. The
+    /// embedding and classify routes use it too, for their cache partition
+    /// fields ([`EpdDemand::of_unforwarded`]).
     fn select_router_for_demand(
         &self,
         model_id: Option<&str>,
         epd: EpdDemand,
+        partition: CachePartitionDemand,
     ) -> Option<Arc<dyn RouterTrait>> {
         // In single-router mode (enable_igw=false), always use the default router
         if !self.enable_igw {
@@ -1143,7 +1220,8 @@ impl Gateway {
             }
         }
 
-        self.select_router_for_model(model_id, epd).or_else(|| {
+        let drawn = self.select_router_for_model(model_id, epd, partition);
+        drawn.or_else(|| {
             if let Some(model) = model_id {
                 if self.external_router_missing(model) {
                     warn!(
@@ -1204,7 +1282,8 @@ impl Gateway {
             self.select_router_for_empty_message(model_id)
         } else {
             let epd = self.demand(|| EpdDemand::of_messages(request));
-            self.select_router_for_demand(Some(model_id), epd)
+            let partition = self.partition(|| request.cache_partition());
+            self.select_router_for_demand(Some(model_id), epd, partition)
         }
     }
 
@@ -1355,6 +1434,7 @@ impl RouterTrait for Gateway {
             model_id,
             body.lora_path.as_deref().or(body.lora_id.as_deref()),
             self.demand(|| EpdDemand::of_generate(&body)),
+            self.partition(|| body.cache_partition()),
         );
         match router {
             Some(router) => {
@@ -1386,10 +1466,11 @@ impl RouterTrait for Gateway {
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
         let epd = self.demand(|| EpdDemand::of_chat(&body));
+        let partition = self.partition(|| body.cache_partition());
         let router = if lora_model.is_some() {
-            self.select_lora_router(model_id, epd)
+            self.select_lora_router(model_id, epd, partition)
         } else {
-            self.select_router_for_adapter(model_id, body.lora_path.as_deref(), epd)
+            self.select_router_for_adapter(model_id, body.lora_path.as_deref(), epd, partition)
         };
         match router {
             Some(router) => {
@@ -1418,10 +1499,12 @@ impl RouterTrait for Gateway {
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
         // A completion request carries no media.
+        let epd = EpdDemand::Pair;
+        let partition = self.partition(|| body.cache_partition());
         let router = if lora_model.is_some() {
-            self.select_lora_router(model_id, EpdDemand::Pair)
+            self.select_lora_router(model_id, epd, partition)
         } else {
-            self.select_router_for_adapter(model_id, body.lora_path.as_deref(), EpdDemand::Pair)
+            self.select_router_for_adapter(model_id, body.lora_path.as_deref(), epd, partition)
         };
         match router {
             Some(router) => {
@@ -1567,7 +1650,8 @@ impl RouterTrait for Gateway {
         body: EmbeddingRequest,
         model_id: &str,
     ) -> Response {
-        self.dispatch(Some(model_id), no_router, |router| async move {
+        let router = self.select_router_for_unforwarded(model_id, &body.other);
+        Self::dispatch_to(router, no_router, |router| async move {
             router
                 .route_embeddings(headers, tenant_meta, body, model_id)
                 .await
@@ -1582,7 +1666,8 @@ impl RouterTrait for Gateway {
         body: ClassifyRequest,
         model_id: &str,
     ) -> Response {
-        self.dispatch(Some(model_id), no_router, |router| async move {
+        let router = self.select_router_for_unforwarded(model_id, &body.other);
+        Self::dispatch_to(router, no_router, |router| async move {
             router
                 .route_classify(headers, tenant_meta, body, model_id)
                 .await
@@ -1631,7 +1716,8 @@ impl RouterTrait for Gateway {
                 );
             }
             let weights = [0, 0, 0, grpc, http];
-            self.draw_family(&snapshot, &weights, model_id, EpdDemand::Refused, takes)
+            let epd = EpdDemand::of_unforwarded(&body.other);
+            self.draw_family(&snapshot, &weights, model_id, epd, takes)
         } else {
             self.select_router_for_request(Some(model_id))
         };
@@ -1840,6 +1926,7 @@ mod tests {
     use smg_worker::{
         health::circuit_breaker::CircuitBreakerConfig,
         identity::basic::{RuntimeType, WorkerType},
+        labels::CACHE_PARTITION_FIELDS_LABEL,
         pd::pairing::PdPairingMode,
         runtime::StallReason,
     };
@@ -2037,7 +2124,7 @@ mod tests {
         RouteRequestMeta::new(TenantKey::from("test-tenant"))
     }
 
-    fn body<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> T {
+    fn body<T: serde::de::DeserializeOwned>(json: Value) -> T {
         serde_json::from_value(json).expect("a request body")
     }
 
@@ -2560,6 +2647,36 @@ mod tests {
             _headers: Option<&HeaderMap>,
             _tenant_meta: &TenantRequestMeta,
             _body: Arc<CreateMessageRequest>,
+            _model_id: &str,
+        ) -> Response {
+            (StatusCode::OK, self.0).into_response()
+        }
+
+        async fn route_embeddings(
+            &self,
+            _headers: Option<&HeaderMap>,
+            _tenant_meta: &TenantRequestMeta,
+            _body: EmbeddingRequest,
+            _model_id: &str,
+        ) -> Response {
+            (StatusCode::OK, self.0).into_response()
+        }
+
+        async fn route_classify(
+            &self,
+            _headers: Option<&HeaderMap>,
+            _tenant_meta: &TenantRequestMeta,
+            _body: ClassifyRequest,
+            _model_id: &str,
+        ) -> Response {
+            (StatusCode::OK, self.0).into_response()
+        }
+
+        async fn route_decisions(
+            &self,
+            _headers: Option<&HeaderMap>,
+            _tenant_meta: &TenantRequestMeta,
+            _body: DecisionsRequest,
             _model_id: &str,
         ) -> Response {
             (StatusCode::OK, self.0).into_response()
@@ -3214,7 +3331,11 @@ mod tests {
 
         for _ in 0..100 {
             let router = manager
-                .select_router_for_demand(Some("model-x"), EpdDemand::Pair)
+                .select_router_for_demand(
+                    Some("model-x"),
+                    EpdDemand::Pair,
+                    CachePartitionDemand::default(),
+                )
                 .expect("expected EPD router");
 
             assert_eq!(router.router_type(), "epd");
@@ -3451,12 +3572,26 @@ mod tests {
         fleet: impl Debug,
         expected: &[(&'static str, f64)],
     ) {
+        let partition = CachePartitionDemand::default();
+        assert_drawn_with(gateway, model, epd, partition, fleet, expected);
+    }
+
+    /// [`assert_drawn_for`] for a request whose workers on a gRPC family
+    /// must give the `partition` fields to their engine.
+    fn assert_drawn_with(
+        gateway: &Gateway,
+        model: &str,
+        epd: EpdDemand,
+        partition: CachePartitionDemand,
+        fleet: impl Debug,
+        expected: &[(&'static str, f64)],
+    ) {
         const DRAWS: u32 = 10_000;
         const TOLERANCE: f64 = 0.05;
         let mut drawn = BTreeMap::<_, f64>::new();
         for _ in 0..DRAWS {
             let router = gateway
-                .select_router_for_demand(Some(model), epd)
+                .select_router_for_demand(Some(model), epd, partition)
                 .expect("a family serves the model");
             *drawn.entry(router.router_type()).or_default() += 1.0 / f64::from(DRAWS);
         }
@@ -3468,7 +3603,7 @@ mod tests {
             });
         assert!(
             within,
-            "{epd:?}, {fleet:?}: drew {drawn:?}, expected {expected:?}"
+            "{epd:?}, {partition:?}, {fleet:?}: drew {drawn:?}, expected {expected:?}"
         );
     }
 
@@ -3795,6 +3930,12 @@ mod tests {
     /// workers share an EC connector. The decode worker's `supports_vision`
     /// label is `decode_vision`.
     fn register_vllm_epd(gateway: &Gateway, decode_vision: &str) {
+        register_vllm_epd_giving(gateway, decode_vision, &[]);
+    }
+
+    /// [`register_vllm_epd`] whose workers of the `giving` roles list
+    /// `cache_salt` in their cache partition fields label.
+    fn register_vllm_epd_giving(gateway: &Gateway, decode_vision: &str, giving: &[WorkerType]) {
         use smg_worker::labels::SUPPORTS_VISION_LABEL;
         for (url, role, labels) in [
             (
@@ -3823,6 +3964,9 @@ mod tests {
                 .status(WorkerStatus::Ready);
             for (key, value) in labels {
                 worker = worker.label(*key, *value);
+            }
+            if giving.contains(&role) {
+                worker = worker.label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt");
             }
             gateway
                 .worker_registry
@@ -4431,6 +4575,187 @@ mod tests {
         }
     }
 
+    /// The cache partition fields of a request with `cache_salt` and
+    /// `extra_key`.
+    fn partition(cache_salt: Option<&str>, extra_key: Option<&str>) -> CachePartitionDemand {
+        CachePartitionDemand::of(&CachePartition {
+            cache_salt,
+            extra_key,
+            lora_path: None,
+        })
+    }
+
+    /// Registers a ready SGLang gRPC regular worker of model `m` at `url`
+    /// whose cache partition fields label is `fields`.
+    fn register_sglang_regular(gateway: &Gateway, url: &str, fields: &str) {
+        let worker = BasicWorkerBuilder::new(url)
+            .connection_mode(GRPC)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .label(CACHE_PARTITION_FIELDS_LABEL, fields)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build();
+        gateway.worker_registry.register(Arc::new(worker)).unwrap();
+    }
+
+    /// A gRPC router refuses a request if no worker that it can select
+    /// gives the request's cache partition fields to its engine. So a gRPC
+    /// family weighs only the workers that give them. The SGLang worker
+    /// gives the fields that its label lists, and the TokenSpeed worker
+    /// lists none. The HTTP worker sends them in the request body.
+    #[test]
+    fn a_grpc_family_weighs_only_the_workers_that_give_the_cache_partition_fields() {
+        use Serving::Yes;
+        use WorkerType::Regular;
+        let gateway = named_family_gateway(&[(HTTP, Regular, Yes), (GRPC, Regular, Yes)]);
+        register_sglang_regular(&gateway, "grpc://s:8000", "cache_salt");
+        let fleet = "HTTP, TokenSpeed gRPC, SGLang gRPC that gives cache_salt";
+        let third = 1.0 / 3.0;
+        for (demand, expected) in [
+            (
+                partition(None, None),
+                &[("http", third), ("grpc", 2.0 * third)][..],
+            ),
+            (partition(Some("s"), None), &[("http", 0.5), ("grpc", 0.5)]),
+            (partition(None, Some("k")), &[("http", 1.0)]),
+        ] {
+            assert_drawn_with(&gateway, "m", EpdDemand::Pair, demand, fleet, expected);
+        }
+    }
+
+    /// The prefill and the decode worker of a pair must both give the
+    /// request's cache partition fields. The encode worker takes no field,
+    /// so it needs no label. The HTTP worker is stalled, so it gets the
+    /// requests that no pair can take. A vLLM wire carries `cache_salt`.
+    #[test]
+    fn a_pair_takes_a_partitioned_request_only_if_both_its_workers_give_the_fields() {
+        use WorkerType::{Decode, Prefill, Regular};
+        let salt = partition(Some("s"), None);
+        let image = media_demand(true);
+        for (giving, expected) in [
+            (&[Prefill, Decode][..], "grpc_epd"),
+            (&[Prefill], "http"),
+            (&[Decode], "http"),
+        ] {
+            let gateway = named_family_gateway(&[(HTTP, Regular, Serving::Stalled)]);
+            register_vllm_epd_giving(&gateway, "true", giving);
+            let fleet = ("vLLM EPD, stalled HTTP, cache_salt given by", giving);
+            assert_drawn_with(&gateway, "m", image, salt, fleet, &[(expected, 1.0)]);
+            assert_drawn_with(
+                &gateway,
+                "m",
+                EpdDemand::Pair,
+                salt,
+                fleet,
+                &[(expected, 1.0)],
+            );
+            assert_drawn(&gateway, image, fleet, &[("grpc_epd", 1.0)]);
+        }
+    }
+
+    /// Each route tells the draw the cache partition fields of its request.
+    /// The SGLang gRPC worker gives `cache_salt` and not `extra_key`, and
+    /// the HTTP worker is stalled. So a chat, generate, completion or
+    /// Messages request with an extra key goes to HTTP. The gRPC wire
+    /// forwards no field on an embedding, classify or decisions request, so
+    /// such a request with a salt goes to HTTP too.
+    #[tokio::test]
+    async fn a_route_draws_by_the_cache_partition_fields_of_its_request() {
+        use serde_json::json;
+        let gateway = named_family_gateway(&[(HTTP, WorkerType::Regular, Serving::Stalled)]);
+        register_sglang_regular(&gateway, "grpc://s:8000", "cache_salt");
+        let tenant = test_tenant_meta();
+        for (field, generation, unforwarded) in [
+            (None, "grpc", "grpc"),
+            (Some("cache_salt"), "grpc", "http"),
+            (Some("extra_key"), "http", "http"),
+        ] {
+            let with = |mut request: Value| {
+                if let Some(field) = field {
+                    request[field] = json!("secret");
+                }
+                request
+            };
+            let chat = with(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+            }));
+            let generate = with(json!({"model": "m", "text": "hi"}));
+            let completion = with(json!({"model": "m", "prompt": "hi"}));
+            let messages = with(json!({
+                "model": "m",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            }));
+            let input = with(json!({"model": "m", "input": "hi"}));
+            let decisions = with(json!({
+                "model": "m",
+                "input": "Evidence.",
+                "questions": [{"type": "predicate", "instructions": "Is it true?"}],
+            }));
+            for draw in 0..20 {
+                let answers = [
+                    (
+                        "chat",
+                        gateway
+                            .route_chat(None, &tenant, Arc::new(body(chat.clone())), "m")
+                            .await,
+                        generation,
+                    ),
+                    (
+                        "generate",
+                        gateway
+                            .route_generate(None, &tenant, body(generate.clone()), "m")
+                            .await,
+                        generation,
+                    ),
+                    (
+                        "completion",
+                        gateway
+                            .route_completion(None, &tenant, body(completion.clone()), "m")
+                            .await,
+                        generation,
+                    ),
+                    (
+                        "messages",
+                        gateway
+                            .route_messages(None, &tenant, Arc::new(body(messages.clone())), "m")
+                            .await,
+                        generation,
+                    ),
+                    (
+                        "embeddings",
+                        gateway
+                            .route_embeddings(None, &tenant, body(input.clone()), "m")
+                            .await,
+                        unforwarded,
+                    ),
+                    (
+                        "classify",
+                        gateway
+                            .route_classify(None, &tenant, body(input.clone()), "m")
+                            .await,
+                        unforwarded,
+                    ),
+                    (
+                        "decisions",
+                        gateway
+                            .route_decisions(None, &tenant, body(decisions.clone()), "m")
+                            .await,
+                        unforwarded,
+                    ),
+                ];
+                for (route, response, expected) in answers {
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    assert_eq!(bytes, expected, "{route}, {field:?}, draw {draw}");
+                }
+            }
+        }
+    }
+
     /// The draw pairs workers by the routers' pairing mode. Under `strict`,
     /// workers that name no runtime cannot pair, so a stalled HTTP worker
     /// gets the requests.
@@ -4626,7 +4951,7 @@ mod tests {
     async fn a_thread_turn_carries_its_client_lineage_as_the_routing_key_under_the_override() {
         use serde_json::json;
 
-        let turn = |rid: serde_json::Value, thread: bool| -> CreateMessageRequest {
+        let turn = |rid: Value, thread: bool| -> CreateMessageRequest {
             let mut request = json!({
                 "model": "m", "max_tokens": 8, "rid": rid,
                 "messages": [{"role": "user", "content": "hi"}]
