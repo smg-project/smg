@@ -895,7 +895,10 @@ pub fn decode_jpeg_rgb(bytes: &[u8]) -> Option<DynamicImage> {
                 return None;
             }
         };
-        let mut buf = buffer_pool::take(nbytes);
+        // A frame under the pool's floor is kept between requests like the
+        // longer ones (`take_kept`): the library writes every byte of it on
+        // the same road, so nothing in it has to be zero.
+        let mut buf = buffer_pool::take_kept(nbytes);
         // The frame's last row carries a sentinel into the call: the library
         // writes the frame top to bottom, so the row is overwritten only when
         // the write reached the end of the frame (`kept` below).
@@ -1053,7 +1056,7 @@ mod tests {
         .expect("fixture")
     }
 
-    fn fnv1a(bytes: &[u8]) -> u64 {
+    pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf29ce484222325_u64, |h, &b| {
             (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
         })
@@ -2047,6 +2050,43 @@ mod buffer_pool_tests {
                 second.as_bytes() == reference.as_slice(),
                 "the pixels differ on the reused buffer"
             );
+        });
+    }
+
+    /// A frame under the pool's floor is a pooled buffer too: the decode of a
+    /// 100x100 image (30,000 bytes) takes the lowest class, the next decode
+    /// takes the buffer the first one returned, and both hold the pixels the
+    /// frame held when it was allocated zeroed for its request (their
+    /// FNV-1a 64 hash, read before the decode took a kept buffer).
+    #[test]
+    fn a_frame_under_the_floor_is_decoded_into_a_kept_buffer_with_the_same_pixels() {
+        if !turbojpeg_or_skip("the small pooled decode test") {
+            return;
+        }
+        static MINE: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            let bytes = std::fs::read(format!(
+                "{}/tests/fixtures/images/small.jpg",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("fixture");
+            let first = decode_jpeg_rgb(&bytes).expect("decoded");
+            assert_eq!(first.as_bytes().len(), 30_000);
+            assert_eq!(tests::fnv1a(first.as_bytes()), 0x4ee5fa805d60fea5);
+            let address = first.as_bytes().as_ptr();
+            buffer_pool::recycle_image(first);
+            assert_eq!(
+                MINE.held(),
+                buffer_pool::SMALLEST,
+                "the small frame's buffer is back in the lowest class"
+            );
+            let second = decode_jpeg_rgb(&bytes).expect("decoded");
+            assert_eq!(
+                second.as_bytes().as_ptr(),
+                address,
+                "the second decode took the first's buffer"
+            );
+            assert_eq!(tests::fnv1a(second.as_bytes()), 0x4ee5fa805d60fea5);
         });
     }
 

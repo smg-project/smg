@@ -502,12 +502,12 @@ struct GenerateStreamContext {
 /// ([`ChatStream::lay_frame_block`]). The first size, not a bound: a burst's
 /// frame takes `CHAT_BURST_ROOM`.
 const CHAT_FIRST_BLOCK: usize = 4096;
-/// The Messages stream's event buffer: every event is split off it to the
-/// connection, and its block is reused in place once those frames are dropped
-/// or replaced by a new block of this size while they are still held. A 16 KiB
-/// block holds about 150 delta frames, so an answer of a few hundred tokens
-/// runs through a handful of blocks.
-const MESSAGES_FIRST_BLOCK: usize = 16 * 1024;
+/// The Messages stream's event buffer: the first size of its block, the chat
+/// stream's. Every event is split off it to the connection, and a stream
+/// whose engine paces its messages keeps the one block, taken back in place
+/// once those frames are dropped. The first size, not a bound: a burst's
+/// frame takes `CHAT_BURST_ROOM` ([`StreamingProcessor::take_burst_room`]).
+const MESSAGES_FIRST_BLOCK: usize = CHAT_FIRST_BLOCK;
 /// The room reserved once per `content_block_delta` frame beyond its string:
 /// the event line, the keys and the delta's tag (138 bytes for the longest,
 /// `input_json_delta` with a wide index) and a margin for the escapes a JSON
@@ -2211,6 +2211,22 @@ impl StreamingProcessor {
                 .map_err(|_| "Failed to send chunks".to_string())?;
         }
         Ok(next.await)
+    }
+
+    /// The room of a burst's frame, taken in one step by the chat loop and
+    /// the Messages loop (`ChatStream::read_engine`,
+    /// `MessagesStream::read_engine`): a message ready with
+    /// [`CHAT_BURST_MARK`] unsent is a burst's and its frame is on the way to
+    /// the flush bound, so the buffer takes [`CHAT_BURST_ROOM`] at once;
+    /// doubled up from the stream's first block, the frame was copied at
+    /// every step. A paced engine's frame has left before its next message:
+    /// it stays under the mark and the stream keeps its first block.
+    #[inline]
+    fn take_burst_room(buffer: &mut BytesMut) {
+        let unsent = buffer.len();
+        if unsent >= CHAT_BURST_MARK {
+            buffer.reserve(CHAT_BURST_ROOM.saturating_sub(unsent));
+        }
     }
 
     /// The flush of the frame being written from inside the poll that found
@@ -4005,18 +4021,9 @@ impl<'a> ChatStream<'a> {
                         .await?;
                         match polled {
                             Some(item) => {
-                                // A message ready with this much unsent
-                                // (`CHAT_BURST_MARK`) is a burst's, and its
-                                // frame is on the way to the flush bound: the
-                                // buffer takes that frame's room in one step
-                                // (`CHAT_BURST_ROOM`). Doubled up from the
-                                // stream's first room, it was copied at every
-                                // step.
-                                let unsent = self.sse_buffer.len();
-                                if unsent >= CHAT_BURST_MARK {
-                                    self.sse_buffer
-                                        .reserve(CHAT_BURST_ROOM.saturating_sub(unsent));
-                                }
+                                // A message ready behind a burst's unsent
+                                // bytes: its frame takes its room in one step.
+                                StreamingProcessor::take_burst_room(&mut self.sse_buffer);
                                 item
                             }
                             None => {
@@ -5759,6 +5766,9 @@ impl<'a> MessagesStream<'a> {
                     false,
                 )
                 .await?;
+                if matches!(next, Some(Ok(_))) {
+                    StreamingProcessor::take_burst_room(&mut self.sse_buffer);
+                }
                 if next.is_none() && grpc_stream.client_left() {
                     // As on the chat path: the departure ends the read before
                     // held-back text is flushed to the closed sender.
