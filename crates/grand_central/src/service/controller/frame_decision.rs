@@ -76,7 +76,7 @@ use tracing::error;
 use super::{
     decision_slots::{DecisionCall, Part},
     frame_request::FrameRequest,
-    gateway_places::{Asking, GatewayPlaces, Held, Taken},
+    gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, Taken},
     lease_words::{issued_later, issuing},
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
 };
@@ -98,8 +98,10 @@ use crate::{
     },
     stages::lifecycle::Lifecycle,
     store::{
-        memory::HeldPair, snapshot::StandingVeto, DecodeIssue, DecodeSide, LeaseRecord,
-        LeaseRefused, LeaseState, MemoryStore, PickRecord, StoreSnapshot,
+        memory::HeldPair,
+        snapshot::{GatewayVetoes, StandingVeto},
+        DecodeIssue, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, MemoryStore, PickRecord,
+        StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, LeaseKind, Side},
     worker_host::{reach::ListReach, Members, Objects, OpenAdmission},
@@ -109,13 +111,16 @@ use crate::{
 /// frame's lists in the engine's form, and the places its gateway may take
 /// of a single request's list or of a pair's prefills, of a pair's
 /// decodes, and of an encode request's encoders, with that request's keys
-/// in the engine's form and where its decision put its items.
+/// in the engine's form and where its decision put its items. Beside them
+/// the thread's joins of a gateway's vetoes to a list, kept from decision
+/// to decision.
 #[derive(Debug, Default)]
 pub(crate) struct FrameBuffers {
     lists: Lists,
     places: GatewayPlaces,
     decode_places: GatewayPlaces,
     encoder_places: GatewayPlaces,
+    joins: Joins,
     /// Empty between frames: an item's key borrows its frame.
     keys: Vec<Identity<'static>>,
     placed: EncodePlaced,
@@ -273,14 +278,19 @@ fn decide_at(
         place.apply_waiting();
     }
     let role = phase.role();
-    let FrameBuffers { lists, places, .. } = buffers;
+    let FrameBuffers {
+        lists,
+        places,
+        joins,
+        ..
+    } = buffers;
     let read = lists.of(frame);
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     // Read once, behind the world and ahead of every read of a list or a
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
     let generation = objects.registry().model_generation(model);
-    let (decision, said) = match generation.as_deref() {
+    let (decision, said) = match generation.as_ref() {
         Some(generation) => {
             let lent = objects.lent(generation, role);
             // The list's value is asked under the world's document, the
@@ -288,10 +298,10 @@ fn decide_at(
             let members = front.members_of(lent);
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
-            let vetoes = world.gateway_vetoes(gateway);
-            let vetoes = vetoes.standing_among(records.by_id(), now);
+            let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
-            let decided = match taken_of(places, leaving, (reach, records), asking, vetoes) {
+            let list = (reach, records);
+            let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
@@ -351,25 +361,32 @@ fn count_undialed(places: &GatewayPlaces, own: &Part) {
 type Leaving<'a> = (&'a MemoryStore, &'a StoreSnapshot);
 
 /// What `asking` may take of one list, its `reach` and its `records`, under
-/// the gateway's standing `vetoes` ([`GatewayPlaces::taken`]). `leaving`
+/// the gateway's `vetoes` as the decision's world lends them: read at `now`
+/// through the thread's join of them to the list, kept in `joins`; the
+/// list is of the generation `of` ([`GatewayPlaces::taken_under`]). `leaving`
 /// is what a decision holds that read a write of the holder between a
 /// row's leave and its object's end: it takes the list's members alone
-/// ([`taken_of_members`]). In line: a decision that read none pays one
-/// test a taking.
+/// ([`taken_of_members`]), under the vetoes joined for it alone. In line:
+/// a decision that read none pays one test a taking.
 #[inline(always)]
 fn taken_of<'a>(
     places: &'a mut GatewayPlaces,
+    joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
     (reach, records): (&ListReach, &PoolRecords),
     asking: Asking,
-    vetoes: impl Iterator<Item = StandingVeto>,
+    (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
     // Each place a veto or a hold states is one of `records`, and it is
     // read in `reach`.
     debug_assert_eq!(reach.workers().len(), records.len(), "one list");
+    let ids = records.by_id();
     match leaving {
-        None => places.taken(reach, asking, vetoes),
-        Some(leaving) => taken_of_members(places, leaving, (reach, records), asking, vetoes),
+        None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),
+        Some(leaving) => {
+            let vetoes = vetoes.standing_among(ids, now);
+            taken_of_members(places, leaving, (reach, records), asking, vetoes)
+        }
     }
 }
 
@@ -778,6 +795,7 @@ fn decide_sides(
         places,
         decode_places,
         encoder_places,
+        joins,
         placed,
         ..
     } = buffers;
@@ -789,7 +807,7 @@ fn decide_sides(
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
     let generation = objects.registry().model_generation(model);
-    let (decision, _) = match generation.as_deref() {
+    let (decision, _) = match generation.as_ref() {
         Some(generation) => {
             // One side as the decision reads it: the list its role lends,
             // its records, and who may dial its workers.
@@ -806,19 +824,17 @@ fn decide_sides(
                 let asking = Asking::of(gateway, frame);
                 // The gateway's vetoes are one run whatever the role: each
                 // side reads it against its own list.
-                let vetoes = world.gateway_vetoes(gateway);
-                let standing = vetoes.standing_among(prefill_records.by_id(), now);
+                let vetoes = (world.gateway_vetoes(gateway), generation, now);
                 let list = (prefill_reach, prefill_records);
-                let prefills = taken_of(places, leaving, list, asking, standing);
-                let standing = vetoes.standing_among(decode_records.by_id(), now);
+                let prefills = taken_of(places, joins, leaving, list, asking, vetoes);
                 let list = (decode_reach, decode_records);
-                let decodes = taken_of(decode_places, leaving, list, asking, standing);
+                let decodes = taken_of(decode_places, joins, leaving, list, asking, vetoes);
                 // The encoders as a request with a key reads them. Any
                 // other request reads none: every place, and no veto.
                 let encoders = if keyed {
                     let (_, records, reach) = side(Role::Encode);
-                    let standing = vetoes.standing_among(records.by_id(), now);
-                    taken_of(encoder_places, leaving, (reach, records), asking, standing)
+                    let list = (reach, records);
+                    taken_of(encoder_places, joins, leaving, list, asking, vetoes)
                 } else {
                     Taken::Held(Held {
                         places: None,
@@ -1475,6 +1491,7 @@ pub(crate) fn decide_decode(
     let FrameBuffers {
         lists,
         decode_places,
+        joins,
         ..
     } = buffers;
     let read = lists.of(frame);
@@ -1496,7 +1513,7 @@ pub(crate) fn decide_decode(
     let generation = objects.registry().model_generation(model);
     // The decodes as the decision reads them: the list their role lends,
     // and its records.
-    let listed = generation.as_deref().map(|generation| {
+    let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
         let records = front.members_of(lent).records(spec, front.clock());
         (generation, lent, records)
@@ -1504,10 +1521,10 @@ pub(crate) fn decide_decode(
     let decision = match listed.filter(|(.., records)| !records.is_empty()) {
         Some((generation, decode, records)) => {
             let reach = objects.reach(generation, Role::Decode);
-            let vetoes = world.gateway_vetoes(gateway);
-            let vetoes = vetoes.standing_among(records.by_id(), now);
+            let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
-            let decided = match taken_of(decode_places, leaving, (reach, records), asking, vetoes) {
+            let list = (reach, records);
+            let decided = match taken_of(decode_places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(decodes) => {
                     let pair = PairLists {
                         prefill: objects.lent(generation, Role::Prefill),

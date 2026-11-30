@@ -45,7 +45,7 @@ fn doubt(id: WorkerId) -> Read {
 /// decision does, the run whole.
 fn read_of(world: &StoreSnapshot, gateway: GatewayId, now: Instant) -> Vec<Read> {
     let run = world.gateway_vetoes(gateway);
-    let listed: Vec<(WorkerId, u32)> = run.vetoes.iter().map(|&(id, _)| id).zip(0..).collect();
+    let listed: Vec<(WorkerId, u32)> = run.vetoes().iter().map(|&(id, _)| id).zip(0..).collect();
     let mut read = Vec::new();
     run.standing_among(&listed, now).for_each(|veto| {
         read.push(Read {

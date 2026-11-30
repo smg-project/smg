@@ -1,7 +1,8 @@
 //! The cases of one gateway's places of one worker list.
 //!
 //! `GatewayPlaces::taken` names the places the asking gateway can use.
-//! The last case asks over a list its holder lends.
+//! The last case asks over a list its holder lends. The joins a deciding
+//! thread remembers have their cases in `joins`.
 
 use std::{
     sync::Arc,
@@ -10,7 +11,7 @@ use std::{
 
 use smg_worker::registry::WorkerRegistry;
 
-use super::{Asking, GatewayPlaces, Held, Taken};
+use super::{Asking, GatewayPlaces, Held, Joins, Listed, Taken, JOINS};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
@@ -20,8 +21,8 @@ use crate::{
     },
     service::{controller::wire::Checked, proto},
     store::{
-        snapshot::StandingVeto, GatewayId, MemoryStore, Reachability, Registrant, VetoWrite,
-        WorkerFacts,
+        snapshot::{GatewayVetoes, StandingVeto},
+        GatewayId, MemoryStore, Reachability, Registrant, VetoWrite, WorkerFacts,
     },
     worker_host::{
         reach::{ListReach, Reach},
@@ -34,6 +35,8 @@ const ASKER: GatewayId = GatewayId(1);
 const OTHER: GatewayId = GatewayId(2);
 const HTTP: WireModes = WireModes::HTTP;
 const GRPC: WireModes = WireModes::GRPC;
+
+mod joins;
 
 /// An engine under the preset `name`.
 fn engine(name: &str) -> InProcess {
@@ -387,10 +390,16 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
 /// Three forms ask over a made list, their vetoes handed by place:
 /// `whole`, a list nothing narrows; `wires`, a list whose every third
 /// worker shares no wire with the gateway; `vetoed`, a whole list under
-/// four standing vetoes. Three ask as a controller's decision does
+/// four standing vetoes. The others ask as a controller's decision does
 /// ([`measure_over_a_lent_list`]): `lent`, with no veto in the store;
 /// `lent-vetoed`, with the gateway's veto on four workers of the list;
-/// `elsewhere`, with its veto on 64 workers of another model.
+/// `elsewhere`, with its veto on 64 workers of another model, and
+/// `elsewhere-<n>` on `n` of them; `mixed` and `mixed-<n>`, with both.
+/// Four ask round several gateways or worlds ([`measure_round`]): `miss`,
+/// under two runs of one gateway in turn, and `two-gateways`, each run of
+/// 64 vetoes on workers of another model; and `bound` and `past`, as many
+/// gateways as a table holds joins and one more, two such vetoes each.
+/// A lent form asks by the road the environment names ([`Road`]).
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn measure_one_ask() {
@@ -402,10 +411,19 @@ fn measure_one_ask() {
     let form = named.next().unwrap_or_default();
     let mut number = || named.next().and_then(|n| n.parse::<usize>().ok());
     let (workers, asks) = (number().expect("the workers"), number().expect("the asks"));
+    // A form's vetoes on workers of another model: 64, or the form's own.
+    let counted = form.rsplit_once('-');
+    let counted = counted.and_then(|(form, count)| Some((form, count.parse::<usize>().ok()?)));
+    let (form, elsewhere) = counted.unwrap_or((form, 64));
     match form {
         "lent" => return measure_over_a_lent_list(workers, asks, (0, 0)),
         "lent-vetoed" => return measure_over_a_lent_list(workers, asks, (4, 0)),
-        "elsewhere" => return measure_over_a_lent_list(workers, asks, (0, 64)),
+        "elsewhere" => return measure_over_a_lent_list(workers, asks, (0, elsewhere)),
+        "mixed" => return measure_over_a_lent_list(workers, asks, (4, elsewhere)),
+        "miss" => return measure_round(workers, asks, 64, (1, true)),
+        "two-gateways" => return measure_round(workers, asks, 64, (2, false)),
+        "bound" => return measure_round(workers, asks, 2, (JOINS, false)),
+        "past" => return measure_round(workers, asks, 2, (JOINS + 1, false)),
         _ => {}
     }
     let reach = ListReach::new((0..workers).map(|at| {
@@ -431,13 +449,54 @@ fn measure_one_ask() {
     assert_eq!(std::hint::black_box(read) % asks.max(1), 0);
 }
 
-/// [`measure_one_ask`] as a controller's decision asks: over a list its
-/// holder lends, the gateway's vetoes read from the store's world at each
-/// ask. The gateway holds a standing veto on `own` workers of the list
-/// and on `elsewhere` workers of another model, which the list does not
-/// hold. An id is the fingerprint of a worker's key, so the other
-/// model's ids stand anywhere among the list's.
-fn measure_over_a_lent_list(workers: usize, asks: usize, (own, elsewhere): (usize, usize)) {
+/// The road a lent form of [`measure_one_ask`] asks by, named in the
+/// environment (`PLACES_ROAD`): as a decision asks
+/// ([`GatewayPlaces::taken_under`]) where it names none; `join`, the join
+/// made at each ask, as a decision did before a thread kept its joins.
+#[derive(Clone, Copy)]
+enum Road {
+    Decision,
+    Join,
+}
+
+impl Road {
+    fn named() -> Self {
+        match std::env::var("PLACES_ROAD").as_deref() {
+            Ok("join") => Self::Join,
+            _ => Self::Decision,
+        }
+    }
+
+    /// One ask by this road, over `list` and its `reach`.
+    #[inline(always)]
+    fn taken<'a>(
+        self,
+        (buffers, joins): (&'a mut GatewayPlaces, &mut Joins),
+        (list, reach): (Listed<'_>, &ListReach),
+        asking: Asking,
+        vetoes: GatewayVetoes<'_>,
+        now: Instant,
+    ) -> Taken<'a> {
+        match self {
+            Self::Decision => buffers.taken_under(joins, reach, asking, vetoes, list, now),
+            Self::Join => buffers.taken(reach, asking, vetoes.standing_among(list.ids, now)),
+        }
+    }
+}
+
+/// A fleet for [`measure_one_ask`] as a controller's decision asks: a list
+/// of `workers` workers its holder lends, and a store in which each of
+/// `gateways` gateways, numbered from [`ASKER`], holds a standing veto on
+/// `own` workers of the list and on `elsewhere` workers of another model,
+/// which the list does not hold. An id is the fingerprint of a worker's
+/// key, so the other model's ids stand anywhere among the list's. `asks`
+/// is handed the store, the list and its reach.
+fn over_a_lent_list(
+    workers: usize,
+    (own, elsewhere): (usize, usize),
+    gateways: usize,
+    asks: impl FnOnce(&MemoryStore, Listed<'_>, &ListReach, &[WorkerId]),
+) {
     let store = MemoryStore::new();
     let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
     let t0 = Instant::now();
@@ -460,9 +519,11 @@ fn measure_over_a_lent_list(workers: usize, asks: usize, (own, elsewhere): (usiz
     let others: Vec<WorkerId> = (0..elsewhere).map(|n| row("model-b", n)).collect();
     store.publish_now();
     let until = Some(t0 + Duration::from_secs(3_600));
-    for &id in listed.iter().take(own).chain(&others) {
-        let written = store.gateway_veto_noted(ASKER, id, until, None, false, t0);
-        assert_eq!(written, VetoWrite::Written);
+    for gateway in (ASKER.0..).take(gateways).map(GatewayId) {
+        for &id in listed.iter().take(own).chain(&others) {
+            let written = store.gateway_veto_noted(gateway, id, until, None, false, t0);
+            assert_eq!(written, VetoWrite::Written);
+        }
     }
     store.publish_now();
 
@@ -475,21 +536,94 @@ fn measure_over_a_lent_list(workers: usize, asks: usize, (own, elsewhere): (usiz
         .records(engine.standing_spec(), engine.clock());
     assert_eq!(records.ids().len(), workers);
     let reach = objects.reach(&generation, Role::Single);
-    let world = store.snapshot();
-    let asking = stating(ASKER, HTTP);
-    let mut buffers = GatewayPlaces::default();
-    let mut read = 0;
-    for _ in 0..asks {
-        let world = std::hint::black_box(&world);
-        let vetoes = world.gateway_vetoes(ASKER);
-        let vetoes = vetoes.standing_among(records.by_id(), t0);
-        if let Taken::Held(held) = buffers.taken(reach, asking, vetoes) {
-            read += held.places.map_or(workers, <[u32]>::len) + held.stalled.len();
+    let list = Listed {
+        of: &generation,
+        ids: records.by_id(),
+    };
+    asks(&store, list, reach, &others);
+}
+
+/// [`measure_one_ask`] as a controller's decision asks: over a list its
+/// holder lends, the gateway's vetoes lent by the store's world at each
+/// ask and read by the road the environment names ([`Road`]). The gateway
+/// holds a standing veto on `own` workers of the list and on `elsewhere`
+/// workers of another model.
+fn measure_over_a_lent_list(workers: usize, asks: usize, (own, elsewhere): (usize, usize)) {
+    over_a_lent_list(workers, (own, elsewhere), 1, |store, list, reach, _| {
+        let now = Instant::now();
+        let world = store.snapshot();
+        let asking = stating(ASKER, HTTP);
+        let (mut buffers, mut joins) = (GatewayPlaces::default(), Joins::default());
+        let road = Road::named();
+        let mut read = 0;
+        for _ in 0..asks {
+            let world = std::hint::black_box(&world);
+            let vetoes = world.gateway_vetoes(ASKER);
+            let tables = (&mut buffers, &mut joins);
+            let taken = road.taken(tables, (list, reach), asking, vetoes, now);
+            if let Taken::Held(held) = taken {
+                read += held.places.map_or(workers, <[u32]>::len) + held.stalled.len();
+            }
         }
-    }
-    // Each answer names the whole list and the list's own vetoed workers.
-    assert_eq!(
-        std::hint::black_box(read),
-        asks * (workers + own.min(workers))
+        // Each answer names the whole list and the list's own vetoed workers.
+        assert_eq!(
+            std::hint::black_box(read),
+            asks * (workers + own.min(workers))
+        );
+    });
+}
+
+/// [`measure_over_a_lent_list`] with its asks going round: each of
+/// `gateways` gateways holds a standing veto on `elsewhere` workers of
+/// another model, and the asks go round the gateways. With `turning` they
+/// go under two worlds in turn, which hold two runs of the one gateway:
+/// each ask finds the join of the other run, and makes its own.
+fn measure_round(
+    workers: usize,
+    asks: usize,
+    elsewhere: usize,
+    (gateways, turning): (usize, bool),
+) {
+    over_a_lent_list(
+        workers,
+        (0, elsewhere),
+        gateways,
+        |store, list, reach, others| {
+            let now = Instant::now();
+            let older = store.snapshot();
+            if turning {
+                // One veto's end moves: another run of the same vetoes.
+                let until = Some(now + Duration::from_secs(7_200));
+                let written = store.gateway_veto_noted(ASKER, others[0], until, None, false, now);
+                assert_eq!(written, VetoWrite::Written);
+            }
+            let worlds = [older, store.snapshot()];
+            let askers: Vec<Asking> = (ASKER.0..)
+                .take(gateways)
+                .map(|gateway| stating(GatewayId(gateway), HTTP))
+                .collect();
+            let (mut buffers, mut joins) = (GatewayPlaces::default(), Joins::default());
+            let road = Road::named();
+            let mut read = 0;
+            let (mut asker, mut turn) = (0, 0);
+            for _ in 0..asks {
+                let world = std::hint::black_box(&worlds[turn]);
+                let asking = askers[asker];
+                let vetoes = world.gateway_vetoes(asking.gateway);
+                let tables = (&mut buffers, &mut joins);
+                let taken = road.taken(tables, (list, reach), asking, vetoes, now);
+                if let Taken::Held(held) = taken {
+                    read += held.places.map_or(workers, <[u32]>::len) + held.stalled.len();
+                }
+                asker = if asker + 1 == askers.len() {
+                    0
+                } else {
+                    asker + 1
+                };
+                turn = usize::from(turning && turn == 0);
+            }
+            // Each answer names the whole list.
+            assert_eq!(std::hint::black_box(read), asks * workers);
+        },
     );
 }
