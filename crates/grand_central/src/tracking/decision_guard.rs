@@ -950,7 +950,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// offer.
     ///
     /// A shed keeps the stage of the demand that left nobody
-    /// (`Shed::emptied_by`), as the door in process names it. Any other
+    /// (`Shed::emptied_by`), as the door in process names it, and the
+    /// name of a request no binding takes (`binding`). Any other
     /// stage of a controller's shed reads `controller`. So do the encode
     /// pass's own stages, which name the shed of an encode request whose
     /// demand no encoder meets. `wires` and `vision` also name the

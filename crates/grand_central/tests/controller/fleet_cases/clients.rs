@@ -515,6 +515,74 @@ async fn a_handle_over_a_link_is_answered_the_worker_its_request_names() {
         .expect("the case ends inside its outer bound");
 }
 
+/// A handle over a link reads the engine's own decline of a request no
+/// binding takes by its name, as the door in process names it. The
+/// controller's spec binds another model's requests alone, so an ask for
+/// the fleet's model is declined under `binding`: a host answers that no
+/// retry changes it. A shed under any other name of the controller's still
+/// reads `controller`: here the worker a request names, which the fleet
+/// does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_over_a_link_reads_an_unbound_requests_decline_by_its_name() {
+    use smg_grand_central::{
+        engine::{
+            Decision as Decided, InProcess, Request, RequestFacts, ShedReason as Why, BINDING,
+        },
+        tracking::DecisionGuard,
+    };
+
+    const GATEWAY: &str = "fleet-unbound";
+    /// A spec that binds the requests of another model alone.
+    const ELSEWHERE: &str = r#"{
+      "apiVersion": "smg.policy/v1",
+      "profiles": { "work": { "filter": ["healthy"], "pick": "round-robin" } },
+      "bindings": [{ "match": { "model": "another-model" }, "profile": "work" }]
+    }"#;
+    /// The reason and the name of the shed one ask for the fleet's model is
+    /// answered, which names the worker `named` where it names one.
+    async fn shed(link: &Link, id: &str, named: Option<Option<u32>>) -> (Why, &'static str) {
+        let asked = Request::of(id.as_bytes(), {
+            let mut facts = RequestFacts::default();
+            facts.model = MODEL;
+            facts.budget_micros = 5_000_000;
+            facts
+        });
+        let started = Instant::now();
+        let held = Box::pin(DecisionGuard::<&InProcess>::asked_naming(
+            link, &asked, named, started, ROOM,
+        ))
+        .await;
+        match held.expect("the controller's decision").decision() {
+            Decided::Shed(shed) => (shed.reason, shed.emptied_by),
+            other => panic!("{id} is answered {other:?}"),
+        }
+    }
+
+    let case = async {
+        let (mut harness, link) = Box::pin(linked_fleet(GATEWAY, 1))
+            .await
+            .expect("a ready fleet");
+        harness
+            .apply("consistent_hashing")
+            .expect("a preset of this build applies");
+        let past = shed(&link, "unbound-named", Some(Some(7))).await;
+        assert_eq!(past, (Why::NoEndpoints, "controller"));
+
+        let elsewhere = serde_json::from_str(ELSEWHERE).expect("a well-formed document");
+        harness
+            .apply_document(elsewhere)
+            .expect("the spec that binds another model");
+        let unbound = shed(&link, "unbound", None).await;
+        assert_eq!(unbound, (Why::PolicyDeclined, BINDING));
+        assert!(link.stands());
+        drop(link);
+        harness.stop().await.expect("a clean stop");
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
 /// A single request's hard demands cross a link, and the controller holds
 /// the request to the workers whose registrations meet them.
 ///

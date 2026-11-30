@@ -12,7 +12,7 @@ use crate::{
     engine::{
         decision::{
             Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, CONTROLLER, MAX_TARGETS, TRACE_TOP,
+            Trace, BINDING, CONTROLLER, MAX_TARGETS, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -239,13 +239,17 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
 /// The stage a shed keeps off the wire. A demand's stage stays by its
 /// name, as the door in process names it, since a host answers by it: a
 /// window that holds too little is the request's fault and none of the
-/// pool's. Any other stage is named by the controller's own document, and
-/// reads `controller`. `wires` and `vision` also name the controller's own
-/// shed of a gateway's reach and of an encode request's media, as they do
-/// in process: a frame that states no demand reads them by name too.
+/// pool's. So does the name the engine declines a request under where no
+/// binding takes it ([`BINDING`]): a host answers that no retry changes
+/// it, and no stage of a document bears the name. Any other stage is
+/// named by the controller's own document, and reads `controller`. `wires`
+/// and `vision` also name the controller's own shed of a gateway's reach
+/// and of an encode request's media, as they do in process: a frame that
+/// states no demand reads them by name too.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
         .map(UnmetDemand::stage)
+        .chain([BINDING])
         .find(|kept| *kept == stage)
         .unwrap_or(CONTROLLER)
 }
