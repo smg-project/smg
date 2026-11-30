@@ -150,6 +150,13 @@ fn a_local_workers_steps_write_the_data_one_after_another() {
         assert_eq!(dependents(pair[0]), [pair[1]], "{}", pair[0]);
     }
     assert_eq!(dependents(CHECK_LOCAL_WORKER_STEP), [REGISTER_WORKERS_STEP]);
+    // The check step as it is defined: one try of five seconds that fails the workflow.
+    let check = step(&workflow, CHECK_LOCAL_WORKER_STEP);
+    assert_eq!(check.id, StepId::new("check_local_worker"));
+    assert_eq!(check.name, "Check Local Worker");
+    assert_eq!(check.timeout, Some(Duration::from_secs(5)));
+    assert!(check.retry_policy.is_none());
+    assert!(matches!(check.on_failure, FailureAction::FailWorkflow));
     let register = step(&workflow, REGISTER_WORKERS_STEP);
     assert_eq!(
         register.depends_on,

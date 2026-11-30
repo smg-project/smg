@@ -277,10 +277,12 @@ pub(crate) enum Reading {
     Fallback(Fallback),
 }
 
-/// What reads `model`'s responses under `parser`: the legacy parsers under `legacy`; else what
-/// [`decision`] gives, the response template's table compiled for the model (an error when the
-/// model has none that compiles, which refuses the request, since the names ask for what the
-/// model cannot give), another table, or the legacy parsers with the reason.
+/// What reads `model`'s responses under `parser`. Under `legacy` the legacy parsers, except for a
+/// model whose cards mark a table (`symphony::formats::table_for_card`): no legacy parser reads
+/// such a model's format, so its table reads it under either choice. Else what [`decision`]
+/// gives, the response template's table compiled for the model (an error when the model has none
+/// that compiles, which refuses the request, since the names ask for what the model cannot
+/// give), another table, or the legacy parsers with the reason.
 pub(crate) fn reading(
     parser: ParserChoice,
     names: &ModelNames<'_>,
@@ -288,7 +290,12 @@ pub(crate) fn reading(
     templates: &Templates,
 ) -> Result<Reading, SymphonyError> {
     if parser != ParserChoice::Symphony {
-        return Ok(Reading::Legacy);
+        // The table the facts of the model's cards mark stands ahead of the choice as it stands
+        // ahead of every name ([`decision`]): the legacy parsers would hand the model's thought
+        // and calls on as content.
+        return Ok(names.labels.table.map_or(Reading::Legacy, |table| {
+            Reading::Table(format_of(table, model), false)
+        }));
     }
     Ok(match decision(names, model) {
         Decision::Template => Reading::Table(
@@ -301,8 +308,8 @@ pub(crate) fn reading(
 }
 
 /// The table that reads `model`'s responses under `parser`, if one does ([`reading`]), and whether
-/// it is the response template's. `None` under `legacy`, and when the legacy parsers read the
-/// response.
+/// it is the response template's. `None` when the legacy parsers read the response, by the
+/// `legacy` choice or under Symphony.
 pub(super) fn table_reading(
     parser: ParserChoice,
     names: &ModelNames<'_>,
@@ -317,7 +324,7 @@ pub(super) fn table_reading(
 
 /// The table that reads `model`'s responses under `parser`, if one does: the response template's,
 /// the registry's, or the one the parser names select, by the precedence [`decision`] states; `None`
-/// under `legacy`, and when the legacy parsers read the response. What a request asks of the
+/// when the legacy parsers read the response ([`reading`]). What a request asks of the
 /// channels takes a variant of the table ([`assign_for`](super::reader::assign_for)). Preparation
 /// decides through [`reading`] once and carries the decision; the `auto` tag decides with this
 /// predicate for the selected worker. The table comes shared, built once for every request and

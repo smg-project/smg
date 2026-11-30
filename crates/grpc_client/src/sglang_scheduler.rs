@@ -397,10 +397,10 @@ impl SglangSchedulerClient {
         }
     }
 
-    /// Build constraint for Responses API
+    /// Build the constraint of a Messages request
     ///
-    /// Handles constraints from Harmony preparation stage (structural_tag for Harmony models,
-    /// structured output via text field, or tool call constraints).
+    /// Handles the constraint its preparation hands over as a kind and a value (a structural
+    /// tag, a JSON schema, a grammar or a regex).
     ///
     /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
@@ -409,7 +409,7 @@ impl SglangSchedulerClient {
         if let Some((constraint_type, constraint_value)) = constraint {
             let parsed_constraint = match constraint_type.as_str() {
                 "structural_tag" => {
-                    // Harmony models: structural tag from preparation stage
+                    // A structural tag from the preparation stage
                     proto::sampling_params::Constraint::StructuralTag(constraint_value)
                 }
                 "json_schema" => proto::sampling_params::Constraint::JsonSchema(constraint_value),

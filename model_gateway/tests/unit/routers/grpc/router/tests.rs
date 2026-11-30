@@ -2065,6 +2065,130 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
     }
 }
 
+/// A served name whose id holds the part a table's row is marked by
+/// (`symphony::formats::table_for_card`).
+const MARKED_MODEL: &str = "acme/gpt-oss-test";
+/// The output the marked table reads: a thought and one call of the declared
+/// `lookup` tool.
+const MARKED_OUTPUT: &str = "<|channel|>analysis<|message|>plan<|end|><|start|>assistant\
+                             <|channel|>commentary to=functions.lookup <|constrain|>json\
+                             <|message|>{\"q\": 1}<|call|>";
+const MARKED_OUTPUT_ID: u32 = 102;
+/// A chat template whose generation prompt ends at the turn opener the marked
+/// table replays from.
+const MARKED_CHAT_TEMPLATE: &str = "{% for message in messages %}<|start|>{{ message.role }}\
+                                    <|message|>{{ message.content }}<|end|>{% endfor %}\
+                                    {% if add_generation_prompt %}<|start|>assistant{% endif %}";
+
+/// One chat completion for the marked model through a router started under
+/// `flag`, sent under `headers`, in both modes: the marked table reads the
+/// answer (the thought and the call leave apart) and the answer names
+/// Symphony.
+async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, MARKED_MODEL)
+            .map(|table| table.name()),
+        Some("gpt_oss")
+    );
+    for mode in [Mode::Regular, Mode::PrefillDecode] {
+        let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+        register_tokenizer_for(
+            &ctx,
+            MARKED_MODEL,
+            MARKED_CHAT_TEMPLATE,
+            (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+        )
+        .await;
+        for worker_type in roles(mode) {
+            let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+            register_worker(
+                &ctx,
+                &format!("grpc://127.0.0.1:{port}"),
+                *worker_type,
+                ModelCard::new(MARKED_MODEL),
+            );
+        }
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let (status, parser, answer) = chat(&router, MARKED_MODEL, headers).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
+        assert_eq!(parser.as_deref(), Some("symphony"), "{mode:?}: {answer}");
+        let message = &answer["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], "plan", "{mode:?}: {answer}");
+        let call = &message["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "lookup", "{mode:?}: {answer}");
+        let arguments: serde_json::Value =
+            serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
+                .unwrap_or_else(|_| json!({}));
+        assert_eq!(arguments["q"], 1, "{mode:?}: {answer}");
+        assert_eq!(
+            answer["choices"][0]["finish_reason"], "tool_calls",
+            "{mode:?}: {answer}"
+        );
+    }
+}
+
+/// A model whose cards mark a table is read by that table where the gateway
+/// starts under `--parser legacy`: no legacy parser reads its format, which
+/// would leave as content.
+#[tokio::test]
+async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_flag() {
+    the_marked_table_reads_under(ParserChoice::Legacy, &HeaderMap::new()).await;
+}
+
+/// The same model is read by its table where the request's
+/// `X-SMG-Parser: legacy` asks for the legacy parsers.
+#[tokio::test]
+async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_header() {
+    let mut legacy = HeaderMap::new();
+    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
+    the_marked_table_reads_under(ParserChoice::Symphony, &legacy).await;
+}
+
+/// A model no card marks keeps its legacy reading under the legacy choice,
+/// by the flag and by the header, in both modes: the legacy parsers read
+/// it, one the registry knows too.
+#[tokio::test]
+async fn a_model_no_card_marks_keeps_its_legacy_reading_under_the_legacy_choice() {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, KNOWN_MODEL),
+        None
+    );
+    let mut legacy = HeaderMap::new();
+    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
+    for (way, flag, headers) in [
+        ("the flag", ParserChoice::Legacy, HeaderMap::new()),
+        ("the header", ParserChoice::Symphony, legacy),
+    ] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+            register_tokenizer_for(
+                &ctx,
+                KNOWN_MODEL,
+                CHAT_TEMPLATE,
+                (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+            )
+            .await;
+            for worker_type in roles(mode) {
+                let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+                register_worker(
+                    &ctx,
+                    &format!("grpc://127.0.0.1:{port}"),
+                    *worker_type,
+                    ModelCard::new(KNOWN_MODEL),
+                );
+            }
+            let router = GrpcRouter::new(&ctx, mode).expect("router");
+            let (status, parser, answer) = chat(&router, KNOWN_MODEL, &headers).await;
+            assert_eq!(status, StatusCode::OK, "{mode:?} by {way}: {answer}");
+            assert_eq!(
+                parser.as_deref(),
+                Some("legacy"),
+                "{mode:?} by {way}: {answer}"
+            );
+        }
+    }
+}
+
 /// The per-request media series count a `max_tokens: 0` request as the
 /// route counts it, as a Messages request; a count_tokens call of the same
 /// prompt is not a request and leaves the series as they were.

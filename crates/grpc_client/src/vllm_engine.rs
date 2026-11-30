@@ -256,10 +256,10 @@ impl VllmEngineClient {
         }
     }
 
-    /// Build constraint for Responses API
+    /// Build the constraint of a Messages request
     ///
-    /// Handles constraints from Harmony preparation stage (structural_tag for Harmony models,
-    /// structured output via text field, or tool call constraints).
+    /// Handles the constraint its preparation hands over as a kind and a value (a structural
+    /// tag, a JSON schema, a grammar or a regex).
     ///
     /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(

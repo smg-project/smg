@@ -200,11 +200,9 @@ pub(crate) async fn ensure_mcp_connection(
 
     // Check for builtin tools that MAY have MCP routing configured.
     //
-    // `ImageGeneration` is included here because gpt-oss via the
-    // harmony pipeline, and Qwen/Llama via the regular pipeline, both
-    // dispatch hosted `image_generation` calls through the same MCP
-    // routing path — the only difference is how the tool is advertised in
-    // the prompt. Without this arm, the short-circuit below would return
+    // `ImageGeneration` is included here because every model dispatches
+    // hosted `image_generation` calls through the same MCP routing path.
+    // Without this arm, the short-circuit below would return
     // `(false, Vec::new())`, the MCP loop would never be entered, and the
     // registered `image_generation` MCP server would receive zero
     // dispatches.
@@ -292,14 +290,8 @@ pub(crate) fn validate_worker_availability(
 /// Extract function tools from ResponseTools
 ///
 /// This utility consolidates the logic for extracting tools with schemas from ResponseTools.
-/// It's used by both Harmony and Regular routers for different purposes:
-///
-/// - **Harmony router**: Extracts function tools because MCP tools are exposed to the model as
-///   function tools (via `convert_mcp_tools_to_response_tools()`), and those are used to
-///   generate structural constraints in the Harmony preparation stage.
-///
-/// - **Regular router**: Extracts function tools during the initial conversion from
-///   ResponsesRequest to ChatCompletionRequest. MCP tools are merged later by the tool loop.
+/// The regular router extracts function tools during the initial conversion from
+/// ResponsesRequest to ChatCompletionRequest. MCP tools are merged later by the tool loop.
 ///
 /// Custom tools (`{"type": "custom"}`) are downgraded to function tools with a
 /// single `input: string` parameter; `chat_to_responses` maps the calls back.
@@ -658,10 +650,8 @@ pub(crate) async fn persist_response_if_needed(
     // is retried: once it landed, the conversation linking runs once (as
     // before), so a retry can neither store the record twice nor link the
     // items twice. A foreground response is written once, as before: its
-    // client is waiting for the answer. A background stream attached through
-    // the Harmony paths receives its terminal event after this persist, so
-    // during a store outage that event can wait for up to the window; the
-    // regular streaming paths emit it first.
+    // client is waiting for the answer. The streaming paths emit a background
+    // stream's terminal event before this persist.
     let every = background::STATUS_WATCH;
     let deadline = tokio::time::Instant::now() + background::terminal_write_window(every);
     let mut attempts = 0u32;

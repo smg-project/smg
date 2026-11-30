@@ -1416,20 +1416,30 @@ fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
 }
 
 #[test]
-fn under_the_legacy_parser_choice_a_table_the_cards_mark_reads_nothing() {
-    // The legacy choice is asked before any name or mark: the legacy parsers read the model.
+fn under_the_legacy_parser_choice_a_table_the_cards_mark_still_reads() {
+    // No legacy parser reads the format of a table the cards mark: the mark stands ahead of the
+    // legacy choice as it stands ahead of every name. With no mark the choice is asked before
+    // any name: the legacy parsers read the model, one the registry knows too.
     let no_flags = Names::default();
-    let names = ModelNames {
-        labels: Names {
-            table: Some(Table::GptOss),
-            ..pair(Some("mistral_v13"), None)
-        },
-        flags: &no_flags,
-        by_alias: &[],
+    let labels = pair(Some("mistral_v13"), None);
+    let read = |table: Option<Table>, model: &str| {
+        let names = ModelNames {
+            labels: Names {
+                table,
+                ..labels.clone()
+            },
+            flags: &no_flags,
+            by_alias: &[],
+        };
+        reads(ParserChoice::Legacy, &names, model, &templates())
+            .map(|format| format.map(|format| format.name().to_string()))
     };
     for model in ["acme/served-name", "Qwen/Qwen3-8B"] {
-        let read = reads(ParserChoice::Legacy, &names, model, &templates())
-            .map(|format| format.map(|format| format.name().to_string()));
-        assert_eq!(read, Ok(None), "{model}");
+        assert_eq!(
+            read(Some(Table::GptOss), model),
+            Ok(Some("gpt_oss".to_string())),
+            "{model}"
+        );
+        assert_eq!(read(None, model), Ok(None), "{model}");
     }
 }

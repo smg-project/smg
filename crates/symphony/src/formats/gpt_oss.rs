@@ -98,8 +98,8 @@ pub fn gpt_oss() -> Format {
 /// gets the same tag. A thought before it closes with `<|end|>` and the next message's
 /// `<|start|>assistant` follows. The answer has no layout of its own.
 ///
-/// The header is the spelling the gateway's Harmony pipeline holds a turn to, with no space before
-/// `<|constrain|>`; the model itself writes a space there, and the reader takes both
+/// The header is written with no space before `<|constrain|>`, as the gateway has always held a
+/// forced call of this format; the model itself writes a space there, and the reader takes both
 /// (`docs/tables.md`). The same layout writes the tag of a request that owes no call, and the
 /// text after the thought's close stands in a JSON answer's tag. That close ends every message
 /// of the conversation, a user's too, so every generation prompt ends with it and the turn's
@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(format.layout(), Some(&layout()));
     }
 
-    /// The bytes the gateway's Harmony pipeline holds a forced call to, before the arguments.
+    /// The bytes a forced call of this format has always been held to, before the arguments.
     /// What the tag takes and refuses around them, wherever the prompt and the engine leave the
     /// model, is held as text in `tests/bellwether_templates.rs`.
     const FORCED: &str =

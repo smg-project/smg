@@ -699,9 +699,8 @@ pub(crate) fn init_metrics() {
     // Layer 2: Router inference metrics (gRPC only). The first-token and
     // per-token families hold streamed answers alone: a collected answer is
     // built from the drained stream and sees no first token. The dispatch
-    // wait needs no first
-    // token (it ends at the dispatch, where the first-token clock starts), so
-    // it holds collected answers as well.
+    // wait needs no first token (it ends at the dispatch, where the
+    // first-token clock starts), so it holds collected answers as well.
     describe_histogram!(
         "smg_router_ttft_seconds",
         "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token); the clock starts at the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"

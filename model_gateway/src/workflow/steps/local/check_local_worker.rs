@@ -368,9 +368,8 @@ fn registry_reads_over_the_flags(
 /// model's first mark, the names its registered workers carry and the gateway's flags, which
 /// every model shares. The model's mark is the walk's: the card in hand or the card of a
 /// registered worker of the model (`ParserResolver::card_names_among`). `None` for a model no
-/// card marks,
-/// names that select the marked table, no name at all, an HTTP worker and the legacy parser
-/// choice.
+/// card marks, names that select the marked table, no name at all, an HTTP worker and the legacy
+/// parser choice.
 fn mark_reads_over_the_names(
     card: &ModelCard,
     worker_url: &str,
