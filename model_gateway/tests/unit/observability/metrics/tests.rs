@@ -2193,7 +2193,7 @@ fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() 
     );
 
     // Past MAX_KEPT_PER_MAP, new tuples fall back without growing the cache.
-    let overflow = smg_external_router::metrics::handles::MAX_KEPT_PER_MAP + 5;
+    let overflow = handles::MAX_KEPT_PER_MAP + 5;
     let capped = render_with_recorder(|| {
         handles::force_on_this_thread(Some(true));
         for i in 0..overflow {
@@ -2208,10 +2208,7 @@ fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() 
         kept_entries = handles::TENANT_TOKENS.with_borrow(handles::TenantTokenCache::len);
         handles::reset();
     });
-    assert_eq!(
-        kept_entries,
-        smg_external_router::metrics::handles::MAX_KEPT_PER_MAP
-    );
+    assert_eq!(kept_entries, handles::MAX_KEPT_PER_MAP);
     assert!(
         capped.lines().any(|line| {
             line == format!(
