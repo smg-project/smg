@@ -1278,6 +1278,13 @@ impl Controller {
 /// included; told at the change alone, the drain would leave that watch
 /// open to the end of the grace period.
 ///
+/// A standby's watch reads its sync at that word too. A move of this loop
+/// falls at the sync's lapse and at each turn of the lag
+/// ([`Readiness::moved_by`]), and the word told there wakes each parked
+/// watch. A watch under no term then reads that its replica is no longer
+/// synced, and ends. Told at the change alone, such a watch would stay
+/// open and silent at a standby cut off from its leader.
+///
 /// The word is the fence's from the first take on ([`Readiness::led`]). A
 /// take lands ahead of the serve's turn to serving, and a move in between
 /// tells the term: told once more that nobody leads here, a watch the
