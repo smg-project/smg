@@ -445,8 +445,9 @@ pub struct L1Cache {
     /// The key of every entry, for uniform eviction sampling. Also the lock
     /// that serializes admission, eviction and clear; busy writers skip caching.
     admission: Mutex<Vec<Blake3Hash>>,
-    /// Maximum retained-entry charge (boundary bytes plus token bytes).
-    /// Excludes map/Arc overhead and allocations still held by readers.
+    /// Maximum charge of the retained entries: for each entry the bytes of
+    /// its ids and [`ENTRY_OVERHEAD`]. Excludes the slack of the containers
+    /// and evicted ids still held by readers.
     max_memory: usize,
     /// Current memory usage estimate
     current_memory: AtomicU64,
