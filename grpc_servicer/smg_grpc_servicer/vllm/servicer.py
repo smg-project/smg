@@ -38,6 +38,7 @@ from smg_grpc_servicer.constrained_decoding import (
     answer_schema_in_place_of_tag,
     answer_schema_the_engine_judges,
     structural_tag_vocabulary,
+    warn_not_a_refusal,
 )
 from smg_grpc_servicer.kv_relay import Engine, relay
 from smg_grpc_servicer.load_record import engine_load_from
@@ -46,7 +47,12 @@ from smg_grpc_servicer.trace_context import trace_headers
 from smg_grpc_servicer.vllm import attach_vllm_logging, settle_logging
 from smg_grpc_servicer.vllm.admin import flush_cache, start_profile, stop_profile
 from smg_grpc_servicer.vllm.config_view import EngineConfigView, uses_mrope
-from smg_grpc_servicer.vllm.errors import GracefulHTTPError, VLLMClientError, grpc_code_for
+from smg_grpc_servicer.vllm.errors import (
+    CLIENT_ERRORS,
+    GracefulHTTPError,
+    VLLMClientError,
+    grpc_code_for,
+)
 from smg_grpc_servicer.vllm.kv_events import (
     rank_sources_for,
     resolve_kv_events_config,
@@ -1401,7 +1407,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 )
                 if schema is None:
                     # The engine validates a request: it is handed one of its
-                    # own that holds the plain schema alone.
+                    # own that holds the plain schema alone, and refuses by
+                    # its client errors.
                     schema = answer_schema_the_engine_judges(
                         params.structural_tag,
                         structured_outputs_backend,
@@ -1413,6 +1420,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                                 )
                             )
                         ),
+                        CLIENT_ERRORS,
                     )
                 if schema is not None:
                     logger.debug(
@@ -1434,8 +1442,10 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                     # refuses it by its table. One rule of the engine is kept
                     # here, as in that table: these two backends compile no
                     # structural tag. The release decides only whether its
-                    # own validation refuses one already, and an error of
-                    # any kind reads as its refusal.
+                    # own validation refuses one already, and the request
+                    # goes on for an error of any kind: one of the engine's
+                    # client errors is its refusal, another kind is a call
+                    # that broke, which a warning says once.
                     validates = _TAGLESS_BACKEND_VALIDATES.get(structured_outputs_backend)
                     if validates is not None:
                         try:
@@ -1449,8 +1459,14 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                                 )
                             )
                         except Exception as error:
+                            if not isinstance(error, CLIENT_ERRORS):
+                                warn_not_a_refusal(
+                                    type(error),
+                                    "the structural tag goes to the engine, which may admit "
+                                    "one its backend cannot compile",
+                                )
                             logger.debug(
-                                "the engine's validation refuses the structural tag itself: %r",
+                                "the engine's validation raised on the structural tag itself: %r",
                                 error,
                             )
                         else:

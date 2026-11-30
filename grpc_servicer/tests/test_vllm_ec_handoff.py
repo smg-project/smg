@@ -349,11 +349,13 @@ async def test_grammar_from_first_token_reaches_engine_as_reasoning_ended(
     assert seen == [True if handed else "unsaid"]
 
 
-def _converter(tagless_backend_validates=None):
+def _converter(tagless_backend_validates=None, xgrammar_validates=None):
     """Compile the actual sampling-params conversion over plain records in
     place of the engine's parameter classes. ``tagless_backend_validates``
     stands in for the engine's own validation under each backend that
-    compiles no structural tag; without it the release has none."""
+    compiles no structural tag; without it the release has none.
+    ``xgrammar_validates`` stands in for the one under xgrammar
+    (:func:`_xgrammar_validates` without it)."""
     path = Path(__file__).parents[1] / "smg_grpc_servicer/vllm/servicer.py"
     function = next(
         n
@@ -370,8 +372,9 @@ def _converter(tagless_backend_validates=None):
         "StructuredOutputsParams": dict,
         "RequestOutputKind": SimpleNamespace(DELTA="delta", FINAL_ONLY="final_only"),
         "logger": logging.getLogger(__name__),
-        "_XGRAMMAR_VALIDATES": _xgrammar_validates,
+        "_XGRAMMAR_VALIDATES": xgrammar_validates or _xgrammar_validates,
         "_TAGLESS_BACKEND_VALIDATES": tagless_backend_validates or {},
+        "CLIENT_ERRORS": (_Refused, ValueError),
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     return namespace["_sampling_params_from_proto"]
@@ -384,15 +387,65 @@ _SCHEMAS = {
 }
 
 
+class _Refused(Exception):
+    """In place of the engine's client error class where it is no ValueError."""
+
+
 def _xgrammar_validates(request):
     """In place of the engine's own validation of a request under xgrammar:
-    it raises for a schema with a feature xgrammar lacks and for one the
-    conversion fails on, each with an error of its own kind."""
+    it refuses a schema with a feature xgrammar lacks and one the conversion
+    fails on, each by one of the two kinds of error it refuses by."""
     schema = request.structured_outputs["json"]
     if schema == _SCHEMAS["lacked"]:
         raise ValueError("a feature xgrammar lacks")
     if schema == _SCHEMAS["unconverted"]:
-        raise RuntimeError("the conversion failed")
+        raise _Refused("the conversion failed")
+
+
+async def _the_engine_is_handed(backend, tag, **validates):
+    """The constraint an engine started with ``backend`` is handed for a
+    request that holds the structural tag ``tag``, through the Generate
+    handler, with ``validates`` in place of the engine's validation
+    (:func:`_converter`)."""
+    request = pb.GenerateRequest(
+        request_id="tag-test",
+        tokenized=pb.TokenizedInput(input_ids=[1, 2]),
+        sampling_params=pb.SamplingParams(structural_tag=tag),
+    )
+    seen = []
+
+    async def generate(**kwargs):
+        """Record the constraint the engine is handed."""
+        seen.append(kwargs["sampling_params"].structured_outputs)
+        if False:
+            yield
+
+    async def abort(code, message):
+        """Make gRPC validation failures observable to the test."""
+        raise _Aborted(code, message)
+
+    handler = _generate()
+    engine = SimpleNamespace(
+        generate=generate,
+        renderer=SimpleNamespace(process_for_engine=lambda prompt, **kwargs: prompt),
+        vllm_config=SimpleNamespace(
+            ec_transfer_config=None,
+            structured_outputs_config=SimpleNamespace(backend=backend),
+        ),
+    )
+    servicer = SimpleNamespace(
+        engine=engine,
+        # The servicer's own read, the one its constructor makes once.
+        _structured_outputs_backend=handler.__globals__["_structured_outputs_backend"](engine),
+        _sampling_params_from_proto=_converter(**validates),
+        _tokenization_kwargs_from_proto=lambda _: {},
+        _loads=Mock(),
+        _notify_kv_transfer_rejected=AsyncMock(),
+    )
+    context = SimpleNamespace(abort=abort, invocation_metadata=lambda: ())
+    assert [reply async for reply in handler(servicer, request, context)] == []
+    (handed,) = seen
+    return handed
 
 
 @pytest.mark.asyncio
@@ -425,50 +478,68 @@ async def test_an_answer_tag_reaches_another_backend_as_its_schema(backend, sche
     schema = _SCHEMAS[schema]
     bound = ',"max_whitespace_cnt":32' if bound == "bound" else ""
     tag = '{"format":{"type":"json_schema","json_schema":' + schema + bound + "}}"
-    request = pb.GenerateRequest(
-        request_id="tag-test",
-        tokenized=pb.TokenizedInput(input_ids=[1, 2]),
-        sampling_params=pb.SamplingParams(structural_tag=tag),
-    )
-    seen = []
-
-    async def generate(**kwargs):
-        """Record the constraint the engine is handed."""
-        seen.append(kwargs["sampling_params"].structured_outputs)
-        if False:
-            yield
-
-    async def abort(code, message):
-        """Make gRPC validation failures observable to the test."""
-        raise _Aborted(code, message)
-
-    handler = _generate()
-    engine = SimpleNamespace(
-        generate=generate,
-        renderer=SimpleNamespace(process_for_engine=lambda prompt, **kwargs: prompt),
-        vllm_config=SimpleNamespace(
-            ec_transfer_config=None,
-            structured_outputs_config=SimpleNamespace(backend=backend),
-        ),
-    )
-    servicer = SimpleNamespace(
-        engine=engine,
-        # The servicer's own read, the one its constructor makes once.
-        _structured_outputs_backend=handler.__globals__["_structured_outputs_backend"](engine),
-        _sampling_params_from_proto=_converter(),
-        _tokenization_kwargs_from_proto=lambda _: {},
-        _loads=Mock(),
-        _notify_kv_transfer_rejected=AsyncMock(),
-    )
-    context = SimpleNamespace(abort=abort, invocation_metadata=lambda: ())
-    assert [reply async for reply in handler(servicer, request, context)] == []
-    assert seen == [{sent_as: schema if sent_as == "json" else tag}]
+    assert await _the_engine_is_handed(backend, tag) == {
+        sent_as: schema if sent_as == "json" else tag
+    }
 
 
 _CALL_TAG = (
     '{"format":{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[{"begin":"<tool_call>",'
     '"content":{"type":"json_schema","json_schema":{"type":"object"}},"end":"</tool_call>"}]}}'
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "tag", "handed"),
+    [
+        # Asked about the plain schema of an answer tag that bounds its white space.
+        (
+            "xgrammar",
+            '{"format":{"type":"json_schema","json_schema":'
+            + _SCHEMAS["plain"]
+            + ',"max_whitespace_cnt":32}}',
+            {"json": _SCHEMAS["plain"]},
+        ),
+        # Asked about the tag itself, under a backend that compiles none.
+        ("outlines", _CALL_TAG, {"structural_tag": _CALL_TAG}),
+    ],
+)
+@pytest.mark.parametrize(
+    ("errors", "said"),
+    [
+        (
+            (TypeError("an argument"), TypeError("the request lacks"), AttributeError("a field")),
+            ["TypeError", "AttributeError"],
+        ),
+        ((_Refused("refused as the caller's own"), ValueError("refused")), []),
+    ],
+)
+async def test_a_validation_that_broke_is_said_once_and_a_refusal_never(
+    backend, tag, handed, errors, said, caplog
+):
+    """The servicer asks the engine's own validation in two places: about the
+    plain schema of an answer tag under xgrammar, and about the tag itself
+    under a backend that compiles none. In both it names the errors that
+    validation refuses by, the engine's client error class and a plain
+    ValueError. An error of another kind is a call that broke: the engine is
+    handed what a refusal hands it all the same, and a warning says so once
+    for each kind of error, however many requests meet it. A refusal of
+    either kind says no warning."""
+    constrained_decoding.warn_not_a_refusal.cache_clear()
+    raised = iter(errors)
+
+    def validates(_request):
+        raise next(raised)
+
+    for _ in errors:
+        assert handed == await _the_engine_is_handed(
+            backend,
+            tag,
+            tagless_backend_validates={"outlines": validates},
+            xgrammar_validates=validates,
+        )
+    assert [r.args[0] for r in caplog.records if r.levelno >= logging.WARNING] == said
 
 
 def _admits_a_tag(request):
@@ -571,10 +642,9 @@ def test_an_engine_without_the_judge_gets_the_schema_for_an_answer_tag():
 
 
 def test_the_judges_error_reaches_the_debug_log(caplog):
-    """An error of the judge reads as a refusal, of whatever kind, and the
-    schema goes as the schema; the debug log holds the error itself, so a
-    request the engine's validation no longer takes does not read as a schema
-    the engine refused."""
+    """Where no error is named as the judge's refusal, an error of whatever
+    kind reads as one and the schema goes as the schema; the debug log holds
+    the error itself and nothing is said above it."""
     schema = '{"type":"object"}'
     tag = '{"format":{"type":"json_schema","json_schema":' + schema + ',"max_whitespace_cnt":32}}'
 
@@ -585,3 +655,4 @@ def test_the_judges_error_reaches_the_debug_log(caplog):
         judged = constrained_decoding.answer_schema_the_engine_judges(tag, "xgrammar", broken)
     assert judged == schema
     assert "TypeError('an argument the request lacks')" in caplog.text
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG]
