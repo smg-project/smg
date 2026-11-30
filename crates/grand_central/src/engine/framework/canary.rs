@@ -274,13 +274,13 @@ impl Engine {
 
     /// What a decision of a binding's place reads ([`Self::reads_for`]),
     /// with the reads of the profile of `canary`, the binding's: its
-    /// needs ([`Self::with_canary_needs`]), and its word that it shows
-    /// its rows to a plugin. A decision of the place may be that
-    /// profile's, and a host that writes its rows for one profile of a
-    /// place writes them for each. The word that a stage may refuse by a
-    /// report of leases stays the binding's own profile's: the host that
-    /// reads it takes no canary yet. One test under a binding that names
-    /// none.
+    /// needs ([`Self::with_canary_needs`]), its word that it shows its
+    /// rows to a plugin, and its word of a stage that may refuse by a
+    /// report of leases. A decision of the place may be that profile's.
+    /// So a host that writes its rows for one profile of a place writes
+    /// them for each, and a host that applies its gateways' reports late
+    /// applies them first for every request of the binding, whichever
+    /// profile decides it. One test under a binding that names none.
     #[inline]
     pub(super) fn with_canary_reads(
         &self,
@@ -292,7 +292,7 @@ impl Engine {
         };
         let own = self.marks.get(canary.at()).copied().unwrap_or_default();
         let needs = self.with_canary_needs(Some(canary), needs);
-        (needs, marks.with_scope_of(own))
+        (needs, marks.with_scope_of(own).with_reports_of(own))
     }
 
     /// [`Self::decide`] for a request its binding's canary decides

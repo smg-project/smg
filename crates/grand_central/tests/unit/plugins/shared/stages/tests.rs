@@ -727,14 +727,12 @@ fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     };
     let hearing = EventSet::of([EventKind::Signal]);
 
-    for catalog in [catalog_of(hearing), catalog_of(hearing).without_lifecycle()] {
-        let served = document()
-            .validate_in(&catalog, &[])
-            .expect("every host makes the calls");
-        assert!(served.needs_lifecycle());
-    }
+    let served = document()
+        .validate_in(&catalog_of(hearing), &[])
+        .expect("every host makes the calls");
+    assert!(served.needs_lifecycle());
     let unheard = document()
-        .validate_in(&catalog_of(EventSet::NONE).without_lifecycle(), &[])
+        .validate_in(&catalog_of(EventSet::NONE), &[])
         .expect("a plugin that hears nothing needs no call");
     assert!(!unheard.needs_lifecycle());
 }
@@ -779,14 +777,12 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let scored = r#"{"apiVersion":"smg.policy/v1","plugins":{"told":{}},"profiles":{"p":{"score":["told"],"pick":"best"}}}"#;
     let hearing = EventSet::of([EventKind::Signal]);
 
-    for catalog in [catalog_of(hearing), catalog_of(hearing).without_lifecycle()] {
-        let served = read(scored)
-            .validate_in(&catalog, &[])
-            .expect("every host makes the calls");
-        assert!(served.needs_lifecycle());
-    }
+    let served = read(scored)
+        .validate_in(&catalog_of(hearing), &[])
+        .expect("every host makes the calls");
+    assert!(served.needs_lifecycle());
     let unheard = read(scored)
-        .validate_in(&catalog_of(EventSet::NONE).without_lifecycle(), &[])
+        .validate_in(&catalog_of(EventSet::NONE), &[])
         .expect("a plugin that hears nothing needs no call");
     assert!(!unheard.needs_lifecycle());
 

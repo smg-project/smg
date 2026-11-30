@@ -386,12 +386,8 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same three words, over the
+    /// their host. Every controller says the same two words, over the
     /// stock build's stages and over a host's own.
-    ///
-    /// It tells a lease's words off a file of leases, so the validator
-    /// refuses through it what needs the decision in a host's own hand: a
-    /// canary.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -400,10 +396,7 @@ impl Controller {
     /// that states no band is in band zero: a binding that matches by a
     /// tenant takes no request of a client that states none.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
-        catalog
-            .without_lifecycle()
-            .stating_tenants()
-            .stating_priorities()
+        catalog.stating_tenants().stating_priorities()
     }
 
     /// Validates the configuration, installs the process crypto provider,
@@ -424,7 +417,10 @@ impl Controller {
     /// controller says of itself, over `catalog`, that it states both
     /// facts. A decision takes them off the frame of the client that asks,
     /// and the controller checks no caller. A frame that states no tenant
-    /// is of none, and one that states no band is in band zero.
+    /// is of none, and one that states no band is in band zero. A `single`
+    /// binding's canary is served as in a host's own process: the frame
+    /// carries the key or the seed its share is drawn by, and the tenant
+    /// a canary by tenants asks.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -443,6 +439,8 @@ impl Controller {
         // does not leave or the gateway's own end of the lease's end: a
         // stage that needs the calls hears every one. Each word is told off
         // the file of leases, which keeps a word for each side of a pair.
+        // A canary's lease needs no word more: every stage that takes a
+        // lease's words hears them, whichever profile decided.
         let catalog = Arc::new(Self::served_catalog(catalog));
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {

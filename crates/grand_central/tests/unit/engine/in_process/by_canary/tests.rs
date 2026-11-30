@@ -1259,6 +1259,10 @@ fn a_canary_that_reads_holders_is_refused_beside_a_request_match_behind_a_profil
 /// takes every miss. The binding's own profile rules by the stock numbers,
 /// by which nobody is thin, and sends none of the same misses there.
 ///
+/// A canary that shows no row itself decides the same behind that profile,
+/// where its two warm-up stages rule by different numbers. It is named no
+/// row there either, and each stage rules the column by its own.
+///
 /// The canary decides the same behind a profile that reads no affinity
 /// column: under a document that asks nothing of a request, its column is
 /// filled there too.
@@ -1318,6 +1322,19 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
     by_events.score[1] = ScoreStage::PrefixAffinity(prefix).into();
     behind_none.profiles.insert("next".into(), by_events);
     behind_none.bindings[0].canary = serde_json::from_value(canary).ok();
+    // A canary that shows no row, of two warm-up stages: the one that rules
+    // by four blocks, then one that rules by seven seconds.
+    let mut twice = next.clone();
+    twice.filter.pop();
+    let later = WarmupSliceParams {
+        weight: 1.0,
+        secs: Some(7),
+        ..WarmupSliceParams::default()
+    };
+    twice.score.push(ScoreStage::WarmupSlice(later).into());
+    let mut two_rulings = shown.clone();
+    two_rulings.profiles.insert("next".into(), twice);
+    two_rulings.bindings[0].canary = with_canary.bindings[0].canary.clone();
     let mut as_own = shown.clone();
     as_own.profiles = [("next".to_owned(), next)].into();
     as_own.bindings[0].profile = Some("next".into());
@@ -1367,6 +1384,8 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
     assert_eq!(sent(&as_own), [(Some(LIVE), THIN); 16]);
     // As the canary behind the binding's own profile, the same.
     assert_eq!(sent(&with_canary), [(Some(NEXT), THIN); 16]);
+    // So does the canary of two rulings that shows no row itself.
+    assert_eq!(sent(&two_rulings), [(Some(NEXT), THIN); 16]);
     // Behind a profile that reads no affinity column the canary is handed
     // the column filled all the same: the needs of the binding's place
     // hold its canary's.

@@ -364,24 +364,22 @@ fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     assert_eq!(placed, [2, 0, 1]);
 }
 
-/// The stage and its preset are built by a host that holds its decisions
-/// and by one whose leases are on file, the standalone controller: each
-/// makes the calls the stage needs.
+/// The stage and its preset are built by the stock catalog, the one a
+/// host that holds its decisions and one whose leases are on file, the
+/// standalone controller, both validate by: each makes the calls the stage
+/// needs.
 #[test]
 fn every_host_builds_the_stage_and_the_preset() {
-    let held = StageRegistry::builtin();
-    let on_file = StageRegistry::builtin().without_lifecycle();
+    let stock = StageRegistry::builtin();
     let named: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["bucket"],"pick":"best"}}}"#,
     )
     .expect("a well-formed document");
     let preset = PolicySpec::preset("bucket").expect("the preset's form");
     for spec in [&named, &preset] {
-        for catalog in [&held, &on_file] {
-            let engine = spec
-                .validate_in(catalog, &[])
-                .expect("every host makes the calls");
-            assert!(engine.needs_lifecycle());
-        }
+        let engine = spec
+            .validate_in(&stock, &[])
+            .expect("every host makes the calls");
+        assert!(engine.needs_lifecycle());
     }
 }

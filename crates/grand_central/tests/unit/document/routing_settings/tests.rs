@@ -1395,7 +1395,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     // The stock controller checks a document in a catalog whose leases
     // are on file. It takes each plan of three sides below: the manual
     // policy's rule tells its stages.
-    let served = StageRegistry::builtin().without_lifecycle();
+    let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
 
     // A pair mode of many routers: the document it said under two
